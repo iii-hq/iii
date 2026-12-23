@@ -338,8 +338,9 @@ function id is the worker's name and the handler's name.
         ```
 
         Node 22.18 and later runs TypeScript with no build step. For the TypeScript that it cannot
-        run, see
-        [TypeScript workers](../creating-workers/worker-manifest#typescript-workers). The SDK reads `iii.worker.yaml` from the folder of the program, so another working folder
+        run, see [TypeScript workers](../creating-workers/worker-manifest#typescript-workers).
+
+        The SDK reads `iii.worker.yaml` from the folder of the program, so another working folder
         gives the same id.
       </Tab>
       <Tab title="Python">

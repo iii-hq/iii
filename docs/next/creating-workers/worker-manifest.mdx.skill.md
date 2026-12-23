@@ -71,7 +71,7 @@ dependencies. A run never repeats them. `start` runs the worker process, and it 
 scripts:
   setup: "apt-get update && apt-get install -y build-essential"
   install: "npm install"
-  start: "node_modules/.bin/nodemon --no-update-notifier --watch src --exec 'exec node' src/index.ts"
+  start: "node node_modules/nodemon/bin/nodemon.js --no-update-notifier --watch src --exec node src/index.ts"
 ```
 
 ```yaml Python
@@ -109,20 +109,23 @@ without a warning.
 Node 22.18 and later removes the types of a `.ts` file and runs it, with no build step. The `Node`
 tab above starts the worker with `node`, and starts it again after each save in `src`:
 
-| Part                        | Effect                                                                                                                                               |
-| --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `node_modules/.bin/nodemon` | Starts the `nodemon` that the `package.json` of the worker installs. A start through `npm run` or `npx` writes a log file, which `fx::check` counts. |
-| `--no-update-notifier`      | `nodemon` does not ask the npm registry for a new version at the start.                                                                              |
-| `--watch src`               | A save in `src` starts the worker again. `node --watch` of Node 24 misses each save of a file after the first one in a VM.                           |
-| `--exec 'exec node'`        | The worker takes the place of the shell that `nodemon` opens, so a stop signal reaches the worker.                                                   |
+| Part                                       | Effect                                                                                                                                                                                    |
+| ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `node node_modules/nodemon/bin/nodemon.js` | Starts the `nodemon` that the `package.json` of the worker installs. A start through `npm run` or `npx` writes a log file, which `fx::check` counts.                                      |
+| `--no-update-notifier`                     | `nodemon` does not ask the npm registry for a new version at the start.                                                                                                                   |
+| `--watch src`                              | A save of a `.ts` or `.json` file in `src` starts the worker again. `node --watch` of Node 22 and 24 misses each save after the first one when the file is written by rename, as in a VM. |
+| `--exec node src/index.ts`                 | The program that `nodemon` starts.                                                                                                                                                        |
 
+- Only `src` is watched. After `fx::generate` changes `worker-clients/`, restart the worker or save a
+  file in `src`.
 - A save ends the worker with `SIGUSR2`, so a `SIGTERM` handler of the worker does not run then.
 - `--signal` stays out of the command: `fx::check` reads the coverage with `SIGUSR2`, and with
   another signal in `nodemon` it fails with `FX_COVERAGE_LOST`.
 - Node removes types only. It cannot run an `enum`, a parameter property
   (`constructor(private id: string)`), or a `namespace` that holds values.
-- An import of a local file has the extension of the file: `./orders.ts`. An import that takes only
-  types is an `import type`.
+- An import of a local file has the extension of the file: `./orders.ts`. For `tsc`, set
+  `rewriteRelativeImportExtensions` in `tsconfig.json` (TypeScript 5.7 and later). An import that
+  takes only types is an `import type`.
 - `start: "node src/index.ts"` starts the worker with no watch.
 
 <Note>

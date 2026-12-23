@@ -109,7 +109,7 @@ runtime:
   base_image: docker.io/iiidev/node:latest
 scripts:
   install: 'npm install'
-  start: "node_modules/.bin/nodemon --no-update-notifier --watch src --exec 'exec node' src/index.ts"
+  start: "node node_modules/nodemon/bin/nodemon.js --no-update-notifier --watch src --exec node src/index.ts"
 ```
 
 <Info>
