@@ -127,7 +127,9 @@ function lines(text, counts) {
   text.split('\n').forEach((line, i) => {
     const code = line.trim()
     // A `*` starts a line of a block comment, not a generator method (`*items() {`).
-    const skip = !code || /^(\/\/|\/\*|\*+(\s|\/|$))/.test(code) || /^[\])};,\s]+$/.test(code)
+    // Code after a comment on its line is code: `/* c8 ignore next */ save()`.
+    const bare = code.replace(/^((\/\*|\*+\s).*?\*\/\s*|\*+\/\s*)+/, '')
+    const skip = !bare || /^(\/\/|\/\*|\*+(\s|\/|$))/.test(bare) || /^[\])};,\s]+$/.test(bare)
     if (!skip) {
       let min = Infinity
       let max = 0

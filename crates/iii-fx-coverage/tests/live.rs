@@ -1234,6 +1234,110 @@ fn coverage_py_has_no_line_of_a_module_that_an_import_hook_changed() {
     assert!(lost.starts_with("moved.py: an import hook"), "{lost}");
 }
 
+/// The snapshot after one call of the worker `main.py`, which `program` starts.
+fn coverage_py_of_a_call(run: &Run, program: &[&str], packages: &[&str]) -> Snapshot {
+    let (venv, env) = python_env(run);
+    let python = venv.join("bin/python");
+    if !packages.is_empty() {
+        let mut pip = vec![python.display().to_string()];
+        pip.extend(["-m", "pip", "install", "-q"].map(String::from));
+        pip.extend(packages.iter().map(|package| package.to_string()));
+        run.exec(&pip, &run.path("work"), &env);
+    }
+    run.prepare(Tool::CoveragePy);
+    let mut host =
+        HostCoverage::new(Tool::CoveragePy, &run.path("work"), &run.path("host")).unwrap();
+    let mut command = Command::new(python);
+    command.args(["-B"]).args(program);
+    let mut worker = run.start(Tool::CoveragePy, command, &env);
+    let (ok, output) = run.snapshot(Tool::CoveragePy, &env);
+    assert!(ok, "{output}");
+    run.take(&mut host, &output, None);
+    worker.call("a");
+    let (ok, output) = run.snapshot(Tool::CoveragePy, &env);
+    assert!(ok, "{output}");
+    let snapshot = run.take(&mut host, &output, None).0.unwrap();
+    assert_eq!(host.lost(), None);
+    snapshot
+}
+
+/// `code` in the loop of a worker, for each call.
+fn python_worker(head: &str, code: &str) -> String {
+    format!(
+        "import sys\n{head}\nprint('ready', flush=True)\nfor line in sys.stdin:\n    \
+         {code}\n    print('done', line.strip(), flush=True)\n"
+    )
+}
+
+/// The settings of the worker for coverage.py and the comments for it take no
+/// line, no branch and no file out.
+#[test]
+#[ignore = "needs python3 with venv and pip access to coverage (or a venv in III_FX_COVERAGE_VENV)"]
+fn coverage_py_has_each_line_that_the_worker_excludes() {
+    let run = Run::empty("coverage-py-exclude");
+    let module = "def f(x):\n    if x:  # pragma: no cover\n        return 1\n    \
+                  if x: return 2  # pragma: no branch\n    if x > 5:\n        return 3\n    \
+                  return save(\n        ...\n    )\n\n\ndef save(x):\n    return x\n";
+    fs::write(run.path("work/part.py"), module).unwrap();
+    fs::write(run.path("work/omitted.py"), module).unwrap();
+    fs::write(
+        run.path("work/pyproject.toml"),
+        "[tool.coverage.run]\nomit = ['omitted.py']\nrelative_files = true\nplugins = ['none']\n\
+         [tool.coverage.report]\nexclude_also = ['if x > 5:']\npartial_also = ['if x > 5:']\n",
+    )
+    .unwrap();
+    let main = python_worker("import omitted\nimport part", "part.f(0), omitted.f(0)");
+    fs::write(run.path("work/main.py"), main).unwrap();
+    let snapshot = coverage_py_of_a_call(&run, &["main.py"], &[]);
+    for file in ["part.py", "omitted.py"] {
+        let total = &snapshot.total[file];
+        assert_eq!(numbers(&total.not_run), [3, 6], "{file}");
+        assert_eq!(numbers(&total.partly), [2, 4, 5], "{file}");
+        assert_eq!(snapshot.last[file], [2, 4, 5, 7, 8, 13], "{file}");
+    }
+}
+
+/// A process that starts the worker (`watchfiles`) has its own data file: its
+/// first save does not remove the lines of the worker.
+#[test]
+#[ignore = "needs python3 with venv and pip access to coverage (or a venv in III_FX_COVERAGE_VENV)"]
+fn coverage_py_has_the_lines_of_each_process() {
+    let run = Run::empty("coverage-py-processes");
+    fs::write(run.path("work/main.py"), python_worker("", "x = 1")).unwrap();
+    // The parent answers the signal after the worker.
+    fs::write(
+        run.path("work/parent.py"),
+        "import signal, subprocess, sys, time\n\nchild = subprocess.Popen([sys.executable, '-B', 'main.py'])\n\
+         save = signal.getsignal(signal.SIGUSR2)\n\
+         signal.signal(signal.SIGUSR2, lambda *a: (time.sleep(1), save(*a)))\nchild.wait()\n",
+    )
+    .unwrap();
+    let snapshot = coverage_py_of_a_call(&run, &["parent.py"], &[]);
+    assert_eq!(snapshot.last["main.py"], [4, 5, 6]);
+    assert_eq!(snapshot.total["main.py"].ran, 4);
+    assert!(snapshot.total["parent.py"].not_run.is_empty());
+}
+
+/// Two greenlets, each one in its own file: each line goes to its file.
+#[test]
+#[ignore = "needs python3 with venv and pip access to coverage and gevent (or a venv in III_FX_COVERAGE_VENV)"]
+fn coverage_py_knows_the_greenlets() {
+    let run = Run::empty("coverage-py-greenlets");
+    let one = "import gevent\n\n\ndef f(x):\n    gevent.sleep(0)\n    if x:\n        gevent.sleep(0)\n    gevent.sleep(0)\n";
+    let two = "import gevent\n\n\ndef g():\n    gevent.sleep(0)\n    gevent.sleep(0)\n    gevent.sleep(0)\n    gevent.sleep(0)\n    return 1\n";
+    fs::write(run.path("work/one.py"), one).unwrap();
+    fs::write(run.path("work/two.py"), two).unwrap();
+    let main = python_worker(
+        "import gevent\nimport one\nimport two",
+        "gevent.joinall([gevent.spawn(one.f, 0), gevent.spawn(two.g)])",
+    );
+    fs::write(run.path("work/main.py"), main).unwrap();
+    let snapshot = coverage_py_of_a_call(&run, &["main.py"], &["gevent"]);
+    assert_eq!(numbers(&snapshot.total["one.py"].not_run), [7]);
+    assert_eq!(snapshot.last["one.py"], [5, 6, 8]);
+    assert_eq!(snapshot.last["two.py"], [5, 6, 7, 8, 9]);
+}
+
 /// The coverage.py summary cannot put out its archive: the snapshot fails,
 /// and the next one has the lines of that interval. A summary that stopped
 /// after its archive was out ends its commit: no line is given twice.

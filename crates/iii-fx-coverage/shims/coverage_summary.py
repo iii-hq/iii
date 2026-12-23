@@ -1,4 +1,4 @@
-import json, os, subprocess, sys, tokenize
+import coverage, glob, json, os, sys, tokenize
 state, root, archive = sys.argv[1], sys.argv[2], sys.argv[3]
 # A context is the time between two snapshots. `last` is each context that no
 # summary printed yet: after a snapshot that failed, it covers that one too.
@@ -33,10 +33,15 @@ except OSError as error:
     print(f"iii-fx-coverage: snapshot failed: cannot end the commit of an earlier summary: {error}",
           file=sys.stderr)
     sys.exit(3)
-# -i: a source file that is gone is left out of the JSON, with a warning on
-# stderr, and does not fail each later summary.
-subprocess.run([sys.executable, "-m", "coverage", "json", "--data-file", f"{state}/coverage.data",
-                "--show-contexts", "-o", f"{state}/coverage.json", "-q", "-i"], cwd=root, check=True)
+os.chdir(root)  # the JSON has the files as paths from here
+cov = coverage.Coverage(data_file=f"{state}/all.data", config_file=False)
+cov.combine(glob.glob(f"{glob.escape(state)}/coverage.data.*"), strict=True, keep=True)
+# Each line and each branch is code, also after `# pragma: no cover`.
+for option in ("exclude_lines", "partial_branches"):
+    cov.set_option(f"report:{option}", [])
+# ignore_errors: a source file that is gone is left out of the JSON, with a
+# warning on stderr, and does not fail each later summary.
+cov.json_report(outfile=f"{state}/coverage.json", show_contexts=True, ignore_errors=True)
 printed = set(json.load(open(printed_file))["printed"]) if os.path.exists(printed_file) else set()
 files = json.load(open(f"{state}/coverage.json"))["files"]
 new = {c for data in files.values() for contexts in data.get("contexts", {}).values() for c in contexts} - printed

@@ -1,4 +1,4 @@
-import json, os, signal, sys, coverage
+import importlib.util, json, os, signal, sys, coverage
 _state = os.environ["III_FX_COVERAGE_STATE"]
 _pids = os.environ["III_FX_COVERAGE_PIDS"]
 _root = os.environ["III_FX_COVERAGE_ROOT"]
@@ -22,16 +22,22 @@ def _check(event, args):
         with open(f"{_state}/other-text", "a") as out:
             out.write(json.dumps(file) + "\n")
 sys.addaudithook(_check)
-_cov = coverage.Coverage(data_file=f"{_state}/coverage.data", branch=True, source=[_root])
+# No setting of the worker for coverage.py is in effect (`omit`, `exclude_also`,
+# a plugin): it can take a line out. Greenlets (gevent, eventlet, SQLAlchemy)
+# need a word, or their lines go to other files. Each process has its own data
+# file: the first save of a process removes the file of that name.
+_ways = ["thread"] + (["greenlet"] if importlib.util.find_spec("greenlet") else [])
+_cov = coverage.Coverage(data_file=f"{_state}/coverage.data", data_suffix=True, config_file=False,
+                         branch=True, source=[_root], concurrency=_ways)
 _cov.start()
-_cov.switch_context("c0")
+_cov.switch_context(f"{os.getpid()}.0")
 _n = [0]
 os.makedirs(_pids, exist_ok=True)
 open(f"{_pids}/{os.getpid()}", "w").close()
 def _snapshot(signum, frame):
     _cov.save()
     _n[0] += 1
-    _cov.switch_context(f"c{_n[0]}")
+    _cov.switch_context(f"{os.getpid()}.{_n[0]}")
     with open(f"{_pids}/{os.getpid()}.ack", "w") as ack:
         ack.write(str(_n[0]))
 signal.signal(signal.SIGUSR2, _snapshot)
