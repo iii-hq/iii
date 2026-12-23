@@ -159,6 +159,15 @@ fn a_member_that_the_code_writes_is_not_known() {
         (spread, "db::a"),
         (&*format!("{same}\nids.OTHER = 'db::b'"), "db::a"),
         (&*format!("{same}\nother[key] = 'db::b'"), "db::a"),
+        // The objects of a class have the field.
+        (
+            &*format!("{same}\nclass A {{ SAVE = 1; constructor() {{ this.SAVE = 2 }} }}"),
+            "db::a",
+        ),
+        (
+            &*format!("{same}\nother = {{ set() {{ this.SAVE = 2 }} }}"),
+            "?",
+        ),
         (&*format!("{same}\nids.SAVE = 'db::b'"), "?"),
         (&*format!("{spread}\nids.SAVE = 'db::b'"), "?"),
         (&*format!("{same}\nids['SAVE'] = 'db::b'"), "?"),
@@ -184,6 +193,10 @@ fn a_member_that_the_code_writes_is_not_known() {
     for (before, expected) in [
         (own, "db::a"),
         (&*format!("{own}\nIds.OTHER = 'db::b'"), "db::a"),
+        (
+            &*format!("{own}\n    def f(self):\n        self.SAVE = 1"),
+            "db::a",
+        ),
         (&*format!("{own}\nIds.SAVE = 'db::b'"), "?"),
         (&*format!("{own}\nsetattr(Ids, 'SAVE', 'db::b')"), "?"),
         (&*format!("{own}\nsetattr(Ids, key, 'db::b')"), "?"),
@@ -195,7 +208,7 @@ fn a_member_that_the_code_writes_is_not_known() {
     let held = [
         (
             "held.cjs",
-            "const SAVE = 'db::a'\nmodule.exports = { SAVE }\n",
+            "exports.SAVE = void 0\nconst SAVE = 'db::a'\nexports.SAVE = SAVE\n",
         ),
         ("ids.py", "class Ids:\n    SAVE = 'db::a'\n"),
     ];

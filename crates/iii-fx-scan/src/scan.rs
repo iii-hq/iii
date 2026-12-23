@@ -213,9 +213,9 @@ struct Scanner<'a> {
     ambiguous: HashSet<(Lang, String)>,
     /// The constants in the body of a Python class: (file, class, name). None: two values.
     in_classes: HashMap<(usize, String, String), Constant>,
-    /// The Python names with a type in a class, `SAVE: str = ..`: a dataclass takes the value
-    /// of each object as a parameter.
-    typed: HashSet<String>,
+    /// The Python names that an object can have its own value for: `self.SAVE = ..`, and
+    /// `SAVE: str = ..` in a class, which a dataclass takes as a parameter.
+    own_fields: HashSet<String>,
     /// The members of objects that the worker writes: `ids.SAVE = ..`.
     written: HashSet<(Lang, String)>,
     /// The Rust constants with another value in another build, with their crate:
@@ -291,7 +291,7 @@ impl<'a> Scanner<'a> {
             constants: vec![HashMap::new()],
             ambiguous: HashSet::new(),
             in_classes: HashMap::new(),
-            typed: HashSet::new(),
+            own_fields: HashSet::new(),
             written: HashSet::new(),
             varied: HashSet::new(),
             crate_of: vec![0; files.len()],
@@ -399,7 +399,7 @@ impl<'a> Scanner<'a> {
             let class = around.iter().find(|part| part.kind() == "class_definition");
             if let Some(class) = class.filter(|_| ["self", "cls"].contains(&&*written)) {
                 // The object, or a class that extends this one, can have another value.
-                let one = !self.ambiguous.contains(&member) && !self.typed.contains(name);
+                let one = !self.ambiguous.contains(&member) && !self.own_fields.contains(name);
                 let own = of_class(file, text(class.field("name")));
                 return own.flatten().filter(|_| one);
             }
@@ -1612,7 +1612,7 @@ fn scan_files(
                 let class = around.iter().find(scope);
                 if let Some(class) = class.filter(|part| part.kind() == "class_definition") {
                     if node.field("type").is_some() {
-                        s.typed.insert(name.clone());
+                        s.own_fields.insert(name.clone());
                     }
                     let class = text(class.field("name"));
                     let known = s.in_classes.entry((file, class, name.clone()));
@@ -1631,6 +1631,12 @@ fn scan_files(
             }
         }
         for node in root.walk() {
+            if lang == Lang::Python && node.is(&["assignment", "augmented_assignment"]) {
+                let left = node.field("left").map(N::walk).into_iter().flatten();
+                let fields = left.filter(|part| part.kind() == "attribute");
+                s.own_fields
+                    .extend(fields.map(|field| text(field.field("attribute"))));
+            }
             if node.is(lang.function_types()) && !in_tests(lang, node) {
                 for key in lang.definition_keys(node, file, s.exported[file], &s.held) {
                     s.definitions.entry(key).or_default().push((file, node));

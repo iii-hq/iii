@@ -370,9 +370,10 @@ impl Lang {
     }
 
     /// The members that the file writes: `SAVE` of `ids.SAVE = ..`, `setattr(ids, "SAVE", ..)`.
+    /// Not the ones that a class gives its own objects.
     pub(crate) fn written_members(self, scopes: &Scopes) -> HashSet<String> {
         match self {
-            Lang::JavaScript => javascript::all_uses(scopes).members.clone(),
+            Lang::JavaScript => javascript::member_writes(scopes),
             Lang::Python => python::member_writes(scopes.root),
             _ => HashSet::new(),
         }

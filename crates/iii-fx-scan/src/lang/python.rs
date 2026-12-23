@@ -387,14 +387,15 @@ fn written_members(target: N) -> Vec<String> {
     attributes.map(|name| nfkc(&name.text())).collect()
 }
 
-/// The members of objects that the file writes: `SAVE` of `self.SAVE = ..` and of
-/// `setattr(ids, "SAVE", ..)`.
+/// The members of objects that the file writes: `SAVE` of `ids.SAVE = ..` and of
+/// `setattr(ids, "SAVE", ..)`. Not `self.SAVE = ..`, which only the one object has.
 pub(super) fn member_writes(root: N) -> HashSet<String> {
     let mut out = HashSet::new();
     for node in root.walk() {
         if node.is(&["assignment", "augmented_assignment", "for_statement"]) {
             let left = node.field("left").map(N::walk).into_iter().flatten();
-            let members = left.filter(|part| part.kind() == "attribute");
+            let members = left
+                .filter(|part| part.kind() == "attribute" && text(part.field("object")) != "self");
             out.extend(members.map(|member| text(member.field("attribute"))));
         } else if node.kind() == "call" && text(node.field("function")) == "setattr" {
             let args = node.field("arguments").map(N::named).unwrap_or_default();
