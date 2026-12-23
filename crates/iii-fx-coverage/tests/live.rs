@@ -1190,6 +1190,53 @@ fn coverage_py_summary_reads_each_source_in_its_encoding() {
     );
 }
 
+/// An import hook that puts two lines before the text of a module: the lines
+/// that ran are not the lines of its file. The summary leaves it out, with a
+/// note. A hook that changes nothing (`plain`) leaves its module as it is.
+#[test]
+#[ignore = "needs python3 with venv and pip access to coverage (or a venv in III_FX_COVERAGE_VENV)"]
+fn coverage_py_has_no_line_of_a_module_that_an_import_hook_changed() {
+    let run = Run::empty("coverage-py-hook");
+    let module = "def f(x):\n    if x:\n        return 1\n    return 2\n";
+    fs::write(run.path("work/moved.py"), module).unwrap();
+    fs::write(run.path("work/plain.py"), module).unwrap();
+    fs::write(
+        run.path("work/main.py"),
+        "import importlib.machinery as m, os, sys\n\nsys.path.insert(0, os.getcwd())\n\n\n\
+         class Loader(m.SourceFileLoader):\n    def get_code(self, name):\n        \
+         text = self.get_data(self.path)\n        if name == 'moved':\n            \
+         text = b'import os\\nimport sys\\n' + text\n        \
+         return compile(text, self.path, 'exec')\n\n\n\
+         class Finder(m.PathFinder):\n    @classmethod\n    \
+         def find_spec(cls, name, path=None, target=None):\n        \
+         spec = super().find_spec(name, path, target)\n        \
+         if name in ('moved', 'plain'):\n            \
+         spec.loader = Loader(name, spec.origin)\n        return spec\n\n\n\
+         sys.meta_path.insert(0, Finder)\nimport moved\nimport plain\n\n\
+         print('ready', flush=True)\nfor line in sys.stdin:\n    \
+         moved.f(0)\n    plain.f(0)\n    print('done', line.strip(), flush=True)\n",
+    )
+    .unwrap();
+    let (venv, env) = python_env(&run);
+    run.prepare(Tool::CoveragePy);
+    let mut host =
+        HostCoverage::new(Tool::CoveragePy, &run.path("work"), &run.path("host")).unwrap();
+    let mut python = Command::new(venv.join("bin/python"));
+    python.args(["-I", "-B", "main.py"]);
+    let mut worker = run.start(Tool::CoveragePy, python, &env);
+    worker.call("a");
+    let (ok, output) = run.snapshot(Tool::CoveragePy, &env);
+    assert!(ok, "{output}");
+    let snapshot = run.take(&mut host, &output, None).0.unwrap();
+    assert_eq!(
+        snapshot.total.keys().collect::<Vec<_>>(),
+        ["main.py", "plain.py"]
+    );
+    assert_eq!(numbers(&snapshot.total["plain.py"].not_run), [3]);
+    let lost = host.lost().unwrap_or_default();
+    assert!(lost.starts_with("`moved.py`: an import hook"), "{lost}");
+}
+
 /// The coverage.py summary cannot put out its archive: the snapshot fails,
 /// and the next one has the lines of that interval. A summary that stopped
 /// after its archive was out ends its commit: no line is given twice.

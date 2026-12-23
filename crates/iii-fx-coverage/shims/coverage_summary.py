@@ -41,7 +41,14 @@ printed = set(json.load(open(printed_file))["printed"]) if os.path.exists(printe
 files = json.load(open(f"{state}/coverage.json"))["files"]
 new = {c for data in files.values() for contexts in data.get("contexts", {}).values() for c in contexts} - printed
 result = {"last": {}, "total": {}}
+other_file = f"{state}/other-text"
+other = {json.loads(line) for line in open(other_file)} if os.path.exists(other_file) else set()
 for file, data in files.items():
+    if os.path.join(root, file) in other:
+        result.setdefault("notes", []).append(
+            f"`{file}`: an import hook changes the code of this file, "
+            "so the check does not know which of its lines ran")
+        continue
     # The text in the encoding that the file declares: a coding line or a BOM.
     try:
         with tokenize.open(os.path.join(root, file)) as source:

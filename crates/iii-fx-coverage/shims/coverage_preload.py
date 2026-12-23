@@ -1,7 +1,28 @@
-import os, signal, coverage
+import json, os, signal, sys, coverage
 _state = os.environ["III_FX_COVERAGE_STATE"]
 _pids = os.environ["III_FX_COVERAGE_PIDS"]
-_cov = coverage.Coverage(data_file=f"{_state}/coverage.data", branch=True, source=[os.environ["III_FX_COVERAGE_ROOT"]])
+_root = os.environ["III_FX_COVERAGE_ROOT"]
+def _places(code):
+    lines = getattr(code, "co_linetable", None) or code.co_lnotab
+    return [code.co_firstlineno, code.co_code, lines, *(_places(c) for c in code.co_consts if hasattr(c, "co_code"))]
+# Each module that runs. An import hook can change the text of a file: then the
+# lines that run are not the lines of the file, and the summary leaves it out.
+def _check(event, args):
+    if event != "exec" or not hasattr(args[0], "co_filename"):
+        return
+    file = args[0].co_filename
+    if not file.startswith(_root + "/") or "/site-packages/" in file:
+        return
+    try:
+        with open(file, "rb") as source:
+            same = _places(compile(source.read(), file, "exec", dont_inherit=True)) == _places(args[0])
+    except Exception:
+        same = False
+    if not same:
+        with open(f"{_state}/other-text", "a") as out:
+            out.write(json.dumps(file) + "\n")
+sys.addaudithook(_check)
+_cov = coverage.Coverage(data_file=f"{_state}/coverage.data", branch=True, source=[_root])
 _cov.start()
 _cov.switch_context("c0")
 _n = [0]
