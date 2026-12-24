@@ -3,6 +3,7 @@
 // you may not use this file except in compliance with the Elastic License 2.0.
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
+
 //! iii fx: the evidence of the grade `proven`.
 //!
 //! Two halves, kept apart (`iii_sandbox_contract::proof_control`):

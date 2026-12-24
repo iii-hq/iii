@@ -41,7 +41,7 @@ A function touches the world only by asking, so its effects are the ones of its 
 | call a function | `call state::on-changed` |
 
 A step can store a value or leave the entry as it is. It can not remove one: only `delete` does, so a
-function that claims just `write` never makes an entry go away.
+function that claims only `write` never makes an entry go away.
 
 ## The store under it
 
@@ -219,7 +219,7 @@ An answer gives no authority. It holds for `graph_version`, and each call is dec
 | Limit | Effect |
 |---|---|
 | Compose knows only what `fx::prove`, `iii build` or a `scripts.build` in the sandbox made on this machine. | A worker from the registry has no record here, so its functions stay at `enforced` or lower. The registry must build and sign it. |
-| A `path://` worker is known by its image and its source. | After a change of its source, prove it and build it again. Until then its functions are not proven. A program in the folder that is not built from its source is not seen: that is your own folder. |
+| A `path://` worker is known by its image and its source. | After a change of its source, prove it and build it again. Until then its functions are not proven. A program that you put in the folder yourself, from another source, is not noticed. |
 | The translation knows part of Rust: no `unsafe`, no other crate, no call of the standard library that Aeneas does not have. | `fx::prove` says which line it can not read. Keep the decision in a file of its own: `src/decide.rs`, with its modules in `src/decide/`. |
 | Only Rust is translated now. | A function in another language stays at `enforced` or lower. |
 | A connection, a clock and a random number have no word in the library yet. | A function that uses one itself can not be proven. Put it behind a function of its own. |

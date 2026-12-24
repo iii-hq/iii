@@ -3,6 +3,7 @@
 // you may not use this file except in compliance with the Elastic License 2.0.
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
+
 //! The check of one proof: two checkers, each in a process of its own, with less priority than
 //! the engine and a limit on memory and time. Nothing of a proof runs in the engine.
 //!
