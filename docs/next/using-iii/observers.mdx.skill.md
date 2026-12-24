@@ -905,12 +905,12 @@ after a number of calls or after a time, set `max_fires` or `expires_in_ms` in t
 - An observer belongs to the connection that created it. When that worker disconnects, its observers
   become `suspended` for `observers.observer_grace_ms` (30 s by default). If the worker reconnects
   in this time, it keeps its observers and their counters. If not, the observers become `disposed`.
-- A restarted worker is a new connection. With an `id` of your own (see
-  [Policy and metadata](#policy-and-metadata)), the restarted worker's observe of that `id` replaces
-  its `suspended` observer, when both connections have the same worker name, namespace and
-  principal: both on ports without `rbac`, or both RBAC sessions whose auth function gave them the
-  same non-empty `context`. An observer with a random `id` stays `suspended` until the grace period
-  ends.
+- A restarted worker is a new connection. With an `id` of your own (see [Policy and
+  metadata](#policy-and-metadata)), the restarted worker's observe of that `id` replaces its
+  `suspended` observer, when both connections have the same worker name, namespace and principal:
+  both on ports without `rbac`, or both RBAC sessions whose auth function gave them the same
+  non-empty `context`, and the same `caller_context` if it gives one. An observer with a random `id`
+  stays `suspended` until the grace period ends.
 - Set the worker name with `III_WORKER_NAME` or the worker name option of the SDK; a worker that
   [iii compose](./compose) starts gets `III_WORKER_NAME` from it. The default name, `hostname:pid`,
   changes when the process restarts, so the restarted worker's observe of the `id` fails with
