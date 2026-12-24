@@ -449,9 +449,15 @@ fn project_init_failure_emits_problem_cause_fix() {
     );
 }
 
-/// Runs `iii project init` with telemetry on and pointed at `posthog`, in a
-/// throwaway HOME so the run reads and writes no real `~/.iii`.
-fn init_reporting_to(posthog: &str, home: &Path, project: &Path) -> std::process::Output {
+/// Runs `iii project init` with `III_TELEMETRY_ENABLED` as given and telemetry
+/// pointed at `posthog`, in a throwaway HOME so the run reads and writes no
+/// real `~/.iii`. No other opt-out reaches the run.
+fn init_reporting_to(
+    posthog: &str,
+    enabled: Option<&str>,
+    home: &Path,
+    project: &Path,
+) -> std::process::Output {
     let mut cmd = iii_bin();
     cmd.args(["project", "init", "--template-dir"])
         .arg(fixtures())
@@ -463,6 +469,9 @@ fn init_reporting_to(posthog: &str, home: &Path, project: &Path) -> std::process
         .env_remove("III_PROJECT_ROOT")
         .env_remove("III_TELEMETRY_ENABLED")
         .env_remove("III_TELEMETRY_DEV");
+    if let Some(enabled) = enabled {
+        cmd.env("III_TELEMETRY_ENABLED", enabled);
+    }
     for ci in [
         "CI",
         "GITHUB_ACTIONS",
@@ -512,7 +521,7 @@ async fn bare_init_reports_project_created_once_per_project() {
     let home = tempdir().unwrap();
     let project = home.path().join("my-bare-app");
 
-    let first = init_reporting_to(&server.uri(), home.path(), &project);
+    let first = init_reporting_to(&server.uri(), Some("true"), home.path(), &project);
     assert!(
         first.status.success(),
         "init failed: {}",
@@ -538,7 +547,7 @@ async fn bare_init_reports_project_created_once_per_project() {
 
     // Re-init keeps the project_id, so it is the same project: no second
     // project_created.
-    let second = init_reporting_to(&server.uri(), home.path(), &project);
+    let second = init_reporting_to(&server.uri(), Some("true"), home.path(), &project);
     assert!(second.status.success());
     let events = received_events(&server).await;
     assert_eq!(
@@ -547,4 +556,47 @@ async fn bare_init_reports_project_created_once_per_project() {
         "events: {events:#?}"
     );
     assert_eq!(named(&events, "project_init_succeeded").len(), 2);
+}
+
+/// The binary under test runs from `target/`, as every `cargo run` and
+/// `target/release/iii` does: that is work on iii, not use of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_binary_built_from_source_reports_nothing_unless_asked_to() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
+
+    let server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let home = tempdir().unwrap();
+
+    let silent = init_reporting_to(
+        &server.uri(),
+        None,
+        home.path(),
+        &home.path().join("silent-app"),
+    );
+    assert!(
+        silent.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&silent.stderr)
+    );
+    let events = received_events(&server).await;
+    assert!(events.is_empty(), "events: {events:#?}");
+
+    // The same run does report when asked, so the silence above is the opt-out.
+    let asked = init_reporting_to(
+        &server.uri(),
+        Some("true"),
+        home.path(),
+        &home.path().join("asked-app"),
+    );
+    assert!(asked.status.success());
+    let events = received_events(&server).await;
+    assert_eq!(
+        named(&events, "project_created").len(),
+        1,
+        "events: {events:#?}"
+    );
 }
