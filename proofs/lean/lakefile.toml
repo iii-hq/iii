@@ -1,0 +1,9 @@
+name = "iii"
+defaultTargets = ["Iii", "Stock"]
+
+[[lean_lib]]
+name = "Iii"
+
+[[lean_lib]]
+name = "Stock"
+srcDir = "examples"

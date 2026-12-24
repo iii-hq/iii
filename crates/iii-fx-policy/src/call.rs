@@ -7,12 +7,12 @@
 //! ceiling in Rust, and keeps the lowest of them with the function that set it.
 //!
 //! The JSON grade is a file grade (`unknown` to `confirmed`): `enforced` and
-//! `proven` are refused here. Only `CallBuilder::link_sealed`, through
-//! `run_grade`, gives `enforced`.
+//! `proven` are refused here. Only `CallBuilder::link_live`, through
+//! `run_grade`, gives `enforced` or `proven`.
 
 use serde::Deserialize;
 
-use crate::grade::{EarnedGrade, run_grade};
+use crate::grade::{EarnedGrade, Evidence, run_grade};
 use crate::limit::Level;
 use crate::names::{Connection, EffectName, FunctionId};
 
@@ -242,22 +242,22 @@ impl CallBuilder {
 
     /// Links a function of the chain with its earned grade and its ceiling. The
     /// chain keeps the lowest `min(earned, ceiling)`, and names that function.
-    /// On a tie the first linked function is kept. Without a seal the function
-    /// counts at most `confirmed`.
+    /// On a tie the first linked function is kept. Without live evidence the
+    /// function counts at most `confirmed`.
     pub fn link(self, function: &FunctionId, earned: EarnedGrade, ceiling: EarnedGrade) -> Self {
-        self.link_sealed(function, earned, ceiling, false)
+        self.link_live(function, earned, ceiling, Evidence::NONE)
     }
 
-    /// Links a function at its `run_grade`: `sealed` says that its worker has a
-    /// live seal now. The boundary of the seal is not an input.
-    pub fn link_sealed(
+    /// Links a function at its `run_grade`, with what the engine knows of it now. The
+    /// boundary of the seal and the tool of the proof are not inputs.
+    pub fn link_live(
         mut self,
         function: &FunctionId,
         earned: EarnedGrade,
         ceiling: EarnedGrade,
-        sealed: bool,
+        evidence: Evidence,
     ) -> Self {
-        let capped = run_grade(earned, ceiling, sealed);
+        let capped = run_grade(earned, ceiling, evidence);
         let lower = self
             .lowest
             .as_ref()

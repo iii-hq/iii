@@ -2,6 +2,33 @@
   "description": "iii fx R6 PR 1: black-box cases for the pure tier evaluator (crates/iii-fx-policy). A case gives a path (ordered scopes, outermost first), a call summary, and the expected outcome: {\"allow\": true} or {\"deny\": Denial}. A Denial is compared as the JSON of the crate's Denial struct. validation_cases give one input that the crate must refuse (target: named_tier, scope or call). Every SDK or language that evaluates tiers runs these cases with the same meaning; field names follow earned-effects.md 11.4 (Limit, Tier, NamedTier, Allowed, FunctionId, EffectName, Grade, Refusal). Omitted limit keys are closed, and a known empty list also allows nothing. A call summary carries a file grade: unknown, self-declared, declared, confirmed. Only the engine earns enforced, from a live seal; no call summary carries it. Policy grades: self-declared, declared, confirmed, enforced, proven.",
   "cases": [
     {
+      "name": "an enforced or lower chain does not meet proven, and a grant at a lower grade admits the same call",
+      "path": [{"origin": {"worker": "agent"}, "tiers": [
+        {"name": "strict-writes", "effects": {"write": ["stock:Stock"], "connects": "all"}, "grade": "proven"},
+        {"name": "reads", "effects": {"read": "all", "connects": "all"}, "grade": "declared"}
+      ]}],
+      "call": {"function_id": "stock::adjust", "read": [], "write": ["stock:Stock"], "delete": [], "connects": [], "io": false, "grade": "confirmed", "unknown": []},
+      "expect": {"deny": {"function_id": "stock::adjust", "origin": {"worker": "agent"}, "tier": "strict-writes", "reason": {"kind": "grade", "required": "proven", "found": "confirmed", "source": {"kind": "effect", "level": "write", "name": "stock:Stock"}}}}
+    },
+    {
+      "name": "the user accepts less for the same write: a second grant at confirmed admits it",
+      "path": [{"origin": {"worker": "agent"}, "tiers": [
+        {"name": "strict-writes", "effects": {"write": ["stock:Stock"], "connects": "all"}, "grade": "proven"},
+        {"name": "tested-writes", "effects": {"write": ["stock:Stock"], "connects": "all"}, "grade": "confirmed"}
+      ]}],
+      "call": {"function_id": "stock::adjust", "read": [], "write": ["stock:Stock"], "delete": [], "connects": [], "io": false, "grade": "confirmed", "unknown": []},
+      "expect": {"allow": true}
+    },
+    {
+      "name": "a stricter outer scope still asks for proven",
+      "path": [
+        {"origin": {"session": "s1"}, "tiers": [{"name": "strict", "effects": {"delete": "all", "connects": "all"}, "grade": "proven"}]},
+        {"origin": {"worker": "agent"}, "tiers": [{"name": "loose", "effects": {"delete": "all", "connects": "all"}, "grade": "self-declared"}]}
+      ],
+      "call": {"function_id": "stock::adjust", "read": [], "write": ["stock:Stock"], "delete": [], "connects": [], "io": false, "grade": "confirmed", "unknown": []},
+      "expect": {"deny": {"function_id": "stock::adjust", "origin": {"session": "s1"}, "tier": "strict", "reason": {"kind": "grade", "required": "proven", "found": "confirmed", "source": {"kind": "effect", "level": "write", "name": "stock:Stock"}}}}
+    },
+    {
       "name": "an unnamed connection still needs the grade of a block that allows all connections",
       "path": [{"origin": {"worker": "support"}, "tiers": [{"name": "open", "effects": {"connects": "all"}, "grade": "enforced"}]}],
       "call": {"function_id": "files::get", "read": [], "write": [], "delete": [], "connects": [], "unnamed_connections": 1, "io": false, "grade": "confirmed", "unknown": []},

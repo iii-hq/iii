@@ -26,13 +26,13 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 use iii_sandbox_contract::{
     ADAPTER_INFO_SUFFIX, AdapterInfo, AdapterInfoRequest, BOUNDARY_JAIL, BOUNDARY_VM,
-    ContentDigest, ControlSecret, SEAL_ARM, SEAL_ARM_DEADLINE_MS, SEAL_EVENTS, SEAL_READY,
-    SEAL_REVOKE, SealArmRequest, SealBoundary, SealControlResponse, SealEvent, SealEventsRequest,
-    SealId, SealLimits, SealReadyRequest, SealRevokeReason, SealRevokeRequest, SealRun, SealState,
-    State, TokenHash, WORKER_SEAL_EVENTS, WORKER_START_SEALED, WORKER_STATUS, WORKER_STOP,
-    WorkerBuildRef, WorkerSealEventsRequest, WorkerSealEventsResponse, WorkerSource,
-    WorkerStartSealedRequest, WorkerStartSealedResponse, WorkerStatus, WorkerStatusRequest,
-    WorkerStopRequest,
+    ContentDigest, ControlSecret, PROOF_VOUCH, ProofVouchRequest, SEAL_ARM, SEAL_ARM_DEADLINE_MS,
+    SEAL_EVENTS, SEAL_READY, SEAL_REVOKE, SealArmRequest, SealBoundary, SealControlResponse,
+    SealEvent, SealEventsRequest, SealId, SealLimits, SealReadyRequest, SealRevokeReason,
+    SealRevokeRequest, SealRun, SealState, State, TokenHash, WORKER_SEAL_EVENTS,
+    WORKER_START_SEALED, WORKER_STATUS, WORKER_STOP, WorkerBuildRef, WorkerSealEventsRequest,
+    WorkerSealEventsResponse, WorkerSource, WorkerStartSealedRequest, WorkerStartSealedResponse,
+    WorkerStatus, WorkerStatusRequest, WorkerStopRequest,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -172,6 +172,46 @@ async fn engine_call(
     let payload = serde_json::to_value(request).map_err(invalid)?;
     let reply = transport.engine(function, payload, CALL_TIMEOUT).await?;
     serde_json::from_value(reply).map_err(invalid)
+}
+
+/// Tells the engine which programs a live run executes, when a build on this machine knows them.
+/// The answer is a line for the operator. No failure here stops the worker: it runs sealed and
+/// registers, with the grade that it has without a proof.
+async fn vouch(
+    transport: &dyn SealTransport,
+    ready: &SealReadyRequest,
+    seal_id: &SealId,
+    request: &WorkerStartSealedRequest,
+) -> Option<String> {
+    use crate::fx::prove::programs;
+    let start = super::proof::Started {
+        source: &request.source,
+        build: request.build.as_ref(),
+        env: &request.env,
+        package: &ready.package,
+    };
+    let programs = match super::proof::vouched(&start, programs) {
+        Ok(programs) if programs.is_empty() => return None,
+        Ok(programs) => programs,
+        Err(reason) => return Some(format!("no function of it can be proven: {reason}")),
+    };
+    let known = programs.len();
+    let vouch = ProofVouchRequest {
+        control_token: ready.control_token.clone(),
+        namespace: ready.namespace.clone(),
+        worker: ready.worker.clone(),
+        seal_id: seal_id.clone(),
+        package: ready.package.clone(),
+        programs,
+    };
+    let payload = serde_json::to_value(&vouch).ok()?;
+    match transport.engine(PROOF_VOUCH, payload, CALL_TIMEOUT).await {
+        Ok(_) => Some(format!("{known} of its functions can be proven")),
+        Err(error) => Some(format!(
+            "no function of it can be proven: {}",
+            error.message
+        )),
+    }
 }
 
 fn invalid(error: serde_json::Error) -> CallError {
@@ -919,6 +959,9 @@ impl SealedRun {
                 ..boot
             };
             return Err(failed(t, &revoke, Some(boot), refusal).await.into());
+        }
+        if let Some(line) = vouch(t, &ready, &arm.seal_id, &request).await {
+            crate::report::daemon_line(&format!("{}: {line}", start.worker), false);
         }
         // The boundary and the seal's digest only: a value of the seal can be a secret.
         crate::report::daemon_line(

@@ -23,8 +23,8 @@ use std::{
 };
 
 use dashmap::DashMap;
-use iii_fx_policy::graph::{Snapshot, SummaryMode};
-use iii_fx_policy::{EarnedGrade, FunctionId};
+use iii_fx_policy::graph::{OwnItems, Snapshot, SummaryMode};
+use iii_fx_policy::{EarnedGrade, Evidence, FunctionId};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -286,10 +286,17 @@ impl FxGraphs {
         Some((link.seals.upgrade()?, link.workers.upgrade()?))
     }
 
-    /// Whether the connection `owner` has a live seal now.
-    fn owner_sealed(&self, owner: &Uuid) -> bool {
-        self.seal_link()
-            .is_some_and(|(seals, _)| sealed_now(&seals, *owner))
+    /// The live evidence of a function that `owner` registers with `items`.
+    fn evidence(&self, owner: &Uuid, id: &FunctionId, items: &OwnItems) -> Evidence {
+        let Some((seals, _)) = self.seal_link() else {
+            return Evidence::NONE;
+        };
+        Evidence {
+            sealed: sealed_now(&seals, *owner),
+            proved: seals
+                .standing(owner, id, items)
+                .is_some_and(|standing| standing.proved()),
+        }
     }
 
     /// The effective ceiling of the connection `owner` (`Engine::effective_ceiling`).
@@ -302,7 +309,7 @@ impl FxGraphs {
         }
     }
 
-    /// Reads the live seal and the effective ceiling of each of `owners` again, under
+    /// Reads the live seal, the proofs and the effective ceiling of each of `owners` again, under
     /// the graph shard that a registration commits in: neither answer can be lost to
     /// a commit at the same time. Returns whether any function changed.
     pub(super) fn sync_owners(&self, namespace: &str, owners: &[Uuid]) -> bool {
@@ -316,6 +323,10 @@ impl FxGraphs {
         for owner in owners {
             let key = owner.to_string();
             changed |= state.graph.set_owner_seal(&key, sealed_now(&seals, *owner));
+            changed |= state.graph.set_owner_proofs(&key, |id, items| {
+                let standing = seals.standing(owner, id, items);
+                standing.is_some_and(|standing| standing.proved())
+            });
             changed |= state
                 .graph
                 .set_owner_ceiling(&key, ceiling_now(&seals, &workers, owner));
@@ -569,7 +580,7 @@ impl FxGraphs {
             (Some(id), Some((worker, workers))) => {
                 let effects = worker.effects.as_deref();
                 // Read under the shard that `sync_owners` takes: no change of the
-                // seal or the breach is lost between this read and the commit.
+                // seal, a proof or the breach is lost between this read and the commit.
                 let mut registration = project_registration(
                     id.clone(),
                     worker.owner.to_string(),
@@ -577,7 +588,10 @@ impl FxGraphs {
                     effects.map_or(EarnedGrade::Unknown, |data| data.grade.into()),
                     effects.and_then(|data| data.list.as_deref()),
                 );
-                registration.sealed = self.owner_sealed(&worker.owner);
+                registration.items.proof = effects.and_then(|data| data.proof.clone());
+                let stores = effects.into_iter().flat_map(|data| &data.stores);
+                registration.items.stores = stores.cloned().collect();
+                registration.evidence = self.evidence(&worker.owner, &id, &registration.items);
                 match state.graph.register_changed(registration) {
                     Ok((_, changed)) => {
                         let hosted = state.graph.set_hosted(&id, false);
@@ -731,8 +745,27 @@ impl FxGraphs {
         });
     }
 
-    #[cfg(test)]
-    pub(super) fn snapshot(&self, namespace: &str) -> Option<Arc<crate::fx::graph::Snapshot>> {
+    /// The connections with a live function that names `proof`, by namespace.
+    pub(crate) fn owners_of_proof(&self, proof: &str) -> Vec<(String, Vec<Uuid>)> {
+        let graphs = self.namespaces.iter();
+        let owners = |snapshot: &Snapshot| {
+            let mut owners: Vec<Uuid> = snapshot
+                .functions()
+                .filter(|(_, view)| view.live && view.own.proof.as_deref() == Some(proof))
+                .filter_map(|(_, view)| view.owner.parse().ok())
+                .collect();
+            owners.sort_unstable();
+            owners.dedup();
+            owners
+        };
+        graphs
+            .map(|graph| (graph.key().clone(), owners(&graph.graph.snapshot())))
+            .filter(|(_, owners)| !owners.is_empty())
+            .collect()
+    }
+
+    /// The facts of `namespace` now: `None` when nothing was registered in it.
+    pub(crate) fn snapshot(&self, namespace: &str) -> Option<Arc<crate::fx::graph::Snapshot>> {
         self.namespaces
             .get(namespace)
             .map(|graph| graph.graph.snapshot())
@@ -1083,12 +1116,25 @@ impl Engine {
         snapshot
             .function(&id)
             .filter(|view| view.live && view.owner == owner.to_string())
-            .map(|view| match view.run_grade() {
-                EarnedGrade::Enforced if !sealed_now(&self.fx_seal, owner) => {
-                    EarnedGrade::Confirmed
+            .map(|view| {
+                let grade = view.run_grade();
+                if grade >= EarnedGrade::Enforced && !sealed_now(&self.fx_seal, owner) {
+                    return iii_fx_policy::run_grade(view.grade, view.ceiling, Evidence::NONE);
                 }
-                grade => grade,
+                grade
             })
+    }
+
+    /// The facts of the functions of `namespace` now.
+    pub(crate) fn fx_snapshot(&self, namespace: &str) -> Option<Arc<Snapshot>> {
+        self.fx_graphs.snapshot(namespace)
+    }
+
+    /// Reads the evidence again of every connection with a function that names `proof`.
+    pub(crate) fn fx_sync_proof(&self, proof: &str) {
+        for (namespace, owners) in self.fx_graphs.owners_of_proof(proof) {
+            self.sync_fx_seal(&namespace, &owners);
+        }
     }
 
     /// The body of [`Engine::sync_fx_seal`]: the live seal and the effective ceiling of

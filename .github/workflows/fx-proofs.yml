@@ -1,0 +1,45 @@
+name: fx proofs
+
+# The theorems of iii fx, from source. proofs/lean: what `proven` means, which the engine must know by its
+# fingerprint, and the proof that its tests read, which the real checkers must accept. proofs/coq: the
+# rules of the engine, with no axiom, four broken variants that must fail, and the cases that the Rust
+# tests replay.
+
+on:
+  pull_request:
+    paths: ["proofs/**", "crates/iii-fx-*/**", "engine/src/fx/**", ".github/workflows/fx-proofs.yml"]
+  push:
+    branches: [main]
+    paths: ["proofs/**", "crates/iii-fx-*/**", "engine/src/fx/**", ".github/workflows/fx-proofs.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  lean:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - name: Install Lean
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Check the library and the proof of the tests
+        run: proofs/lean/check.sh
+      - name: The checkers accept the proof, and refuse a false one
+        run: |
+          export III_FX_CHECKERS="$(dirname "$(cd proofs/lean && lake env which con-ron)")"
+          cargo test --locked -p iii-fx-proof
+          cargo test --locked -p iii --lib enforced::proven::the_real_checkers_decide
+
+  coq:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Coq 8.18
+        run: sudo apt-get update && sudo apt-get install -y coq
+      - name: Check the proofs
+        run: proofs/coq/check.sh

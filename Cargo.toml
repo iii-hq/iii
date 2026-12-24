@@ -15,6 +15,7 @@ members = [
   "crates/iii-fx-coverage",
   "crates/iii-fx-scan",
   "crates/iii-fx-policy",
+  "crates/iii-fx-proof",
   "crates/iii-sandbox-contract",
   "crates/scaffolder-core",
 ]

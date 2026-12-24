@@ -260,7 +260,7 @@ The door runs only a payload that a trusted key signed for its role (`jail`: `ii
 | `declared` | The check read every effect of the function in its code. | Mistakes on the paths that the scan can read. |
 | `confirmed` | `declared`, a case of `cases.json` calls the function, the coverage of the run shows no line of the function that did not run, and a case showed each table of a database that a type of the function names. | Mistakes on the paths that the run took. |
 | `enforced` | `confirmed`, from a trusted package, and its worker runs under a live seal now. | A worker that opens a connection or a file that it does not declare: the boundary refuses it. A call to a function of another worker is not held by the boundary: the seal opens the worker functions of its namespace, and does not read `interface.json` for them. Only the tiers and the bounds on the path of the call hold it, at each hop; with none, no limit on effects holds it. See [A sealed worker](../using-iii/compose#a-sealed-worker). |
-| `proven` | Reserved. No function reaches it. | A tier that requires `proven` admits no function. |
+| `proven` | Under a live seal, from a trusted package, and two checkers accepted a proof about the program that runs. | An effect that the function does not state, in any execution, a call to another function included. And a break of each law that the proof has, such as `retry`. Not a mistake that no law is about. See [iii fx proofs](./fx-proof). |
 
 A worker whose author hides on purpose what it does can get `confirmed`: it can act in the check in
 one way and later in another. Run a worker that you do not trust sealed: the
@@ -505,7 +505,7 @@ does not see each such call:
 |---|---|
 | A tier guards routed iii calls. | It is not an OS sandbox and not a seal. A worker that does not go through the engine is not limited by its tier. |
 | A tier requires a grade, never a kind of boundary. | No tier requires `vm` or `jail`. |
-| The grade `proven` | Reserved. A tier that requires it admits no function. |
+| The grade `proven` | Needs the binary that `fx::prove` built on this machine, and Rust that can be translated: see [iii fx proofs](./fx-proof#limits). |
 | The engine does not verify that a declaration is true. | An unsealed worker's effects are its own assertion. |
 | The built-in tier `read-only` protects from mistakes of the author, not from a crafted parameter. | It admits a function with the type `Read<Orders>` at `declared`, whatever its SQL does. When the function puts a parameter in the text of its SQL, a caller under `read-only` can make it write. A seal does not stop it: the connection to the database is declared. |
 | No tier and no seal reads the SQL that a function sends to a database. | The protection comes from the database: a login that can only read, or a read-only transaction. `database::query` of the `database` worker asks the database to run each statement as read-only. For a hard guarantee, give the connection a login that can only read. |

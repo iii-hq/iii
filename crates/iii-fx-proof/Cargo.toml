@@ -1,0 +1,30 @@
+[package]
+name = "iii-fx-proof"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.90"
+license = "Elastic-2.0"
+publish = false
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Reads what a Lean proof claims of a Function, and of which program"
+
+[lib]
+name = "iii_fx_proof"
+path = "src/lib.rs"
+
+[[bin]]
+name = "iii-fx-claims"
+path = "src/main.rs"
+
+[dependencies]
+hex = "0.4"
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.10"
+thiserror = { workspace = true }
+
+[dev-dependencies]
+flate2 = "1"
+tempfile = "3"

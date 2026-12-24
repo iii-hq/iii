@@ -891,6 +891,7 @@ use crate::{
     },
     observable::{FunctionEntry, HookOp, Observer},
     observe::{NOT_SENT, ObserverEntry, ObserverReason},
+    proof::Proof,
     protocol::{
         Activation, CallAction, CallRequestWithMetadata, Caller, Dispatch, ErrorBody,
         FEATURE_FX_FUNCTION_POLICY_V1, FEATURE_OBSERVE_V1, FEATURE_OBSERVE_V2,
@@ -2151,6 +2152,7 @@ fn empty_message() -> RegisterFunctionMessage {
 /// Builder methods (all consume `self`):
 /// - [`description`](Self::description)
 /// - [`metadata`](Self::metadata)
+/// - [`proof`](Self::proof)
 /// - [`request_format`](Self::request_format): overrides any auto-extracted schema.
 /// - [`response_format`](Self::response_format): overrides any auto-extracted
 ///   schema; it describes what observers observe.
@@ -2170,6 +2172,9 @@ pub struct RegisterFunction {
     derived: DerivedSchemas,
     handler: Option<RemoteFunctionHandlerWithMetadata>,
     local_dispatch: bool,
+    /// iii fx: the proof that names this function.
+    proof: Option<&'static Proof>,
+    stores: Vec<&'static str>,
 }
 
 /// The request and response schemas of a handler's types.
@@ -2184,6 +2189,8 @@ pub(crate) struct RegistrationParts {
     pub message: RegisterFunctionMessage,
     pub handler: Option<RemoteFunctionHandlerWithMetadata>,
     pub local_dispatch: bool,
+    pub proof: Option<&'static Proof>,
+    pub stores: Vec<&'static str>,
 }
 
 impl RegisterFunction {
@@ -2203,6 +2210,8 @@ impl RegisterFunction {
             },
             handler: Some(f.into_handler()),
             local_dispatch: true,
+            proof: None,
+            stores: Vec::new(),
         }
     }
 
@@ -2222,6 +2231,8 @@ impl RegisterFunction {
             },
             handler: Some(f.into_handler()),
             local_dispatch: true,
+            proof: None,
+            stores: Vec::new(),
         }
     }
 
@@ -2238,12 +2249,30 @@ impl RegisterFunction {
             derived: DerivedSchemas::default(),
             handler: None,
             local_dispatch: true,
+            proof: None,
+            stores: Vec::new(),
         }
     }
 
     /// Set the function description.
     pub fn description(mut self, desc: impl Into<String>) -> Self {
         self.message.description = Some(desc.into());
+        self
+    }
+
+    /// Names the [`Proof`] of this function (iii fx): the engine has it checked, and the grade of
+    /// the function rises to `proven`. Without a proof, with a wrong one and while the engine
+    /// checks it, the function registers and runs in the same way.
+    pub fn proof(mut self, proof: &'static Proof) -> Self {
+        self.proof = Some(proof);
+        self
+    }
+
+    /// Says that this worker keeps `entity`, such as `state:Entry`, in the store that its [`Proof`]
+    /// is about. Leave it out when the worker is set to another store: the engine then says that
+    /// the proof of this function takes the store for granted.
+    pub fn store(mut self, entity: &'static str) -> Self {
+        self.stores.push(entity);
         self
     }
 
@@ -2344,6 +2373,8 @@ impl RegisterFunction {
             derived,
             handler,
             local_dispatch,
+            proof,
+            stores,
         } = self;
         let first = |option: Option<Value>, derived: Option<Value>| {
             option
@@ -2356,6 +2387,8 @@ impl RegisterFunction {
             message,
             handler,
             local_dispatch,
+            proof,
+            stores,
         }
     }
 }
@@ -2463,6 +2496,8 @@ pub(crate) struct IIIInner {
     /// This worker as a caller: `worker_id` from the engine, `worker_name`.
     identity: ArcSwap<Caller>,
     reporter: Reporter,
+    /// The proofs that the registrations name (iii fx), offered on each connection.
+    proofs: Mutex<Vec<&'static Proof>>,
     /// Added hook timeout; shortened by tests.
     hook_timeout_ms: AtomicU64,
     /// Observe messages queued on a connection that dropped, waiting for the
@@ -2564,6 +2599,7 @@ impl IIIClient {
             observers: Mutex::new(ObserverBook::default()),
             engine_features: AtomicU8::new(ENGINE_FEATURES_UNKNOWN),
             hello_epoch: AtomicU64::new(NO_HELLO),
+            proofs: Mutex::default(),
             hello_frames: Mutex::new(Vec::new()),
             engine_observe_last: AtomicBool::new(false),
             legacy_on_warned: AtomicBool::new(false),
@@ -3017,7 +3053,41 @@ impl IIIClient {
             message,
             handler,
             local_dispatch: true,
+            proof: None,
+            stores: Vec::new(),
         })
+    }
+
+    /// Puts the digest of `proof` beside the effects of a registration, and offers it to the
+    /// engine: now when there is one, and to each engine that this worker connects to later.
+    fn name_proof(
+        &self,
+        message: &mut RegisterFunctionMessage,
+        proof: &'static Proof,
+        stores: &[&'static str],
+    ) {
+        let Some(Value::Object(effects)) = &mut message.effects else {
+            tracing::warn!(
+                function_id = message.id,
+                "the function has a proof and no effects in interface.json: the proof counts for nothing"
+            );
+            return;
+        };
+        effects.insert("proof".into(), proof.digest().into());
+        if !stores.is_empty() {
+            effects.insert("stores".into(), stores.into());
+        }
+        let new = {
+            let mut proofs = self.inner.proofs.lock_or_recover();
+            let new = !proofs.iter().any(|known| known.digest() == proof.digest());
+            if new {
+                proofs.push(proof);
+            }
+            new
+        };
+        if new && self.inner.hello_epoch.load(Ordering::SeqCst) == self.connection_epoch() {
+            crate::proof::offer(self, vec![proof]);
+        }
     }
 
     fn register_function_parts(&self, parts: RegistrationParts) -> FunctionRef {
@@ -3025,6 +3095,8 @@ impl IIIClient {
             mut message,
             handler,
             local_dispatch,
+            proof,
+            stores,
         } = parts;
         let id = message.id.clone();
         if id.trim().is_empty() {
@@ -3037,6 +3109,9 @@ impl IIIClient {
             tracing::warn!("{warning}");
         }
         message.effects = effects;
+        if let Some(proof) = proof {
+            self.name_proof(&mut message, proof, &stores);
+        }
         // The schemas: the options, then the handler's types (both merged in
         // `into_parts`), then the entry of `interface.json`. A `null` left
         // here means neither the options nor the types gave a schema.
@@ -5431,6 +5506,7 @@ impl IIIClient {
             .hello_epoch
             .store(self.connection_epoch(), Ordering::SeqCst);
         self.register_negotiated_functions(v2);
+        crate::proof::offer(self, self.inner.proofs.lock_or_recover().clone());
         let epoch = self.connection_epoch();
         let held = std::mem::take(&mut *self.inner.held_frames.lock_or_recover());
         if observe {

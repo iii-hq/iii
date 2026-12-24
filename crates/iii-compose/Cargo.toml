@@ -27,6 +27,8 @@ iii-sdk = { workspace = true }
 iii-helpers = { workspace = true }
 # The shared policy types validate Compose tier definitions and assignments.
 iii-fx-policy = { path = "../iii-fx-policy" }
+# fx::prove: what a proof claims, and of which program.
+iii-fx-proof = { path = "../iii-fx-proof" }
 # The router's default adapter name is the contract's, so both sides agree on it.
 iii-sandbox-contract = { path = "../iii-sandbox-contract" }
 # The registry client: tokens, authenticated resolve and artefact download.
@@ -81,6 +83,10 @@ fslock = "0.2"
 sysinfo = "0.38"
 # fx::check: the path dependencies of a Rust worker, for the `source` of its interface.
 toml = "1"
+# fx::prove: the Rust of a worker with no `async`, for its translation to Lean.
+syn = { version = "2", features = ["full", "visit-mut"] }
+prettyplease = "0.2"
+tempfile = { workspace = true }
 # fx::generate: a name of a call is a name of Rust, Python and Go (XID), and two
 # names that the compiler reads as one (NFC, NFKC) are a clash.
 unicode-ident = "1"
@@ -110,7 +116,6 @@ windows-sys = { version = "0.60", features = [
 # The filter of each observer in the examples of the docs.
 iii-filter = { workspace = true }
 iii-registry = { path = "../iii-registry", features = ["test-support"] }
-tempfile = { workspace = true }
 jsonschema = { version = "0.47", default-features = false }
 wiremock = { workspace = true }
 vt100 = "0.16"

@@ -22,7 +22,8 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::{
-    CallSummary, Connection, Denial, EarnedGrade, EffectName, FunctionId, Level, ScopeLimit,
+    CallSummary, Connection, Denial, EarnedGrade, EffectName, Evidence, FunctionId, Level,
+    ScopeLimit,
 };
 
 /// The namespace an iii graph belongs to. It is always given explicitly: the
@@ -109,7 +110,7 @@ pub enum Fact {
 }
 
 /// A `from` item: inherited evidence. It can only add restrictions at entry,
-/// at the grade the file declares for `from` (`enforced` only while `from` is).
+/// at the grade the file declares for `from` (`enforced` or `proven` only while `from` is).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CopyItem {
     pub from: FunctionId,
@@ -129,6 +130,11 @@ pub struct OwnItems {
     pub calls: BTreeSet<FunctionId>,
     pub unknown: BTreeSet<FunctionId>,
     pub copies: BTreeSet<CopyItem>,
+    /// The proof that the worker names for this function, by digest. Its word: the engine
+    /// decides what it is worth (`Evidence::proved`).
+    pub proof: Option<String>,
+    /// The entities that the worker keeps in the store that the proof is about: its word too.
+    pub stores: BTreeSet<String>,
 }
 
 /// Where a registration comes from. Engine-hosted functions join nothing.
@@ -149,9 +155,10 @@ pub struct Registration {
     pub grade: EarnedGrade,
     /// The ceiling of the worker that registers it (`fx.ceiling`).
     pub ceiling: EarnedGrade,
-    /// Whether the registering connection has a live seal now. Only the engine
-    /// sets it, from its own seal evidence; the boundary is not an input.
-    pub sealed: bool,
+    /// The live seal of the registering connection and the checked proof of this
+    /// function. Only the engine sets it, from its own records; the boundary of the seal
+    /// is not an input.
+    pub evidence: Evidence,
     pub items: OwnItems,
 }
 
@@ -185,8 +192,8 @@ pub struct FunctionView {
     pub own: OwnItems,
     pub grade: EarnedGrade,
     pub ceiling: EarnedGrade,
-    /// Whether its connection had a live seal. It counts only while `live`.
-    pub sealed: bool,
+    /// The seal and the proof it had. They count only while `live`.
+    pub evidence: Evidence,
     /// The local calls the engine learned from this function's routed calls.
     pub learned: BTreeSet<FunctionId>,
     /// Calls to other namespaces, kept as evidence of an unknown target. They
@@ -222,6 +229,11 @@ struct Lowest {
     guard: Option<FunctionId>,
 }
 
+/// The evidence that counts: a function that is not live has none.
+fn live(live: bool, evidence: Evidence) -> Evidence {
+    if live { evidence } else { Evidence::NONE }
+}
+
 /// Selects the called function's base evidence for summary composition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SummaryMode {
@@ -232,10 +244,10 @@ pub enum SummaryMode {
 }
 
 impl FunctionView {
-    /// The function's own grade now: its entry under its ceiling, and
-    /// `enforced` only while it is live, `confirmed` and sealed.
+    /// The function's own grade now: its entry under its ceiling, and `enforced` or
+    /// `proven` only while it is live with that evidence.
     pub fn run_grade(&self) -> EarnedGrade {
-        crate::run_grade(self.grade, self.ceiling, self.sealed && self.live)
+        crate::run_grade(self.grade, self.ceiling, live(self.live, self.evidence))
     }
 
     /// Composes `(effective, restriction_guard)` for the called function.
@@ -301,6 +313,7 @@ impl FunctionView {
     }
 }
 
+mod find;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -309,10 +322,13 @@ mod tests_entry;
 #[cfg(test)]
 mod tests_flow;
 #[cfg(test)]
+mod tests_proof;
+#[cfg(test)]
 mod tests_seal;
 mod view;
 mod wire;
 
+pub use find::{Act, Findings, Found, Gap, Query, Reader};
 pub use state::{NamespaceGraph, NamespaceGraphs};
 pub use wire::project_registration;
 

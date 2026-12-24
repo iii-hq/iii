@@ -129,6 +129,13 @@ fn missing_text(denial: &Denial, origin: &str) -> String {
                      now: it does not run under a live seal, or its worker has a recorded breach.",
                 );
             }
+            if *required == PolicyGrade::Proven {
+                text.push_str(
+                    " A function on the chain, or one whose effects it copies, is not proven now: \
+                     the engine holds no checked proof for the program that its worker runs, the \
+                     proof was withdrawn, or the worker does not run under a live seal.",
+                );
+            }
             text
         }
     }
@@ -163,16 +170,13 @@ fn remediation(denial: &Denial, origin: &str) -> String {
              effects of {function_id} are not known, its chain has no known effect, and that tier \
              allows all connections. Add one only if that trust is intended."
         ),
-        // No grade of the chain meets it: raising the chain cannot help.
         Reason::Grade {
             required: PolicyGrade::Proven,
-            source,
             ..
         } => format!(
-            "No chain earns proven in this runtime, so tier {} refuses every call that needs \
-             it. Only a tier that requires enforced or lower for {} can admit {function_id}.",
-            denial.tier,
-            source_label(source)
+            "Give every function on the chain of {function_id} a proof, or let a tier of {origin} \
+             admit it at a lower grade: that changes what you accept, not what the function \
+             earned. {PROOF_RULE}"
         ),
         Reason::Grade {
             required, found, ..
@@ -210,6 +214,12 @@ fn remediation(denial: &Denial, origin: &str) -> String {
 const SEAL_RULE: &str = "A function earns enforced only while it is confirmed, from a trusted \
      package, under a live seal and with no recorded breach. The tier's requirement stays as \
      written.";
+
+/// What earns `proven`. It names no language and no prover: neither counts.
+const PROOF_RULE: &str = "A function earns proven only while it is declared or better, from a \
+     trusted package, under a live seal, and the engine holds a checked proof for the program that \
+     runs, whose effects are among those that the function states. engine::functions::info says \
+     what is missing. The tier's requirement stays as written.";
 
 fn source_label(source: &GradeSource) -> String {
     match source {
@@ -251,6 +261,7 @@ fn earned_label(grade: EarnedGrade) -> &'static str {
         EarnedGrade::Declared => "declared",
         EarnedGrade::Confirmed => "confirmed",
         EarnedGrade::Enforced => "enforced",
+        EarnedGrade::Proven => "proven",
     }
 }
 
@@ -422,7 +433,7 @@ mod tests {
     }
 
     #[test]
-    fn a_proven_requirement_says_no_chain_earns_it() {
+    fn a_proven_requirement_says_what_a_proof_needs_and_that_the_user_can_accept_less() {
         for found in [
             EarnedGrade::Declared,
             EarnedGrade::Confirmed,
@@ -439,9 +450,12 @@ mod tests {
             let details = denial_details(&denial, found, &["orders::create".to_owned()], None);
             let change = details["change"].as_str().unwrap();
             assert!(
-                change.contains("No chain earns proven") && change.contains("tier enforced"),
+                change.contains("a checked proof for the program that runs")
+                    && change.contains("at a lower grade")
+                    && change.contains("not what the function earned"),
                 "{change}"
             );
+            // Neither more cases nor a seal alone gives a proof.
             assert!(
                 !change.contains("fx::check") && !change.contains("fx.sealed"),
                 "{change}"

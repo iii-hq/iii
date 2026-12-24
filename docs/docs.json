@@ -284,6 +284,7 @@
                   "next/reference/vm-workers",
                   "next/reference/fx-check",
                   "next/reference/fx-generate",
+                  "next/reference/fx-proof",
                   "next/reference/fx-known-limits"
                 ]
               },

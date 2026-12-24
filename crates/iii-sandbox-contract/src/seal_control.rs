@@ -30,7 +30,14 @@ pub const SEAL_EVENTS: &str = "engine::fx::seal::events";
 /// Ends the binding of a run.
 pub const SEAL_REVOKE: &str = "engine::fx::seal::revoke";
 /// Every control function. A guest connection can call none of them.
-pub const SEAL_CONTROL_FUNCTIONS: [&str; 4] = [SEAL_ARM, SEAL_READY, SEAL_EVENTS, SEAL_REVOKE];
+pub const SEAL_CONTROL_FUNCTIONS: [&str; 6] = [
+    SEAL_ARM,
+    SEAL_READY,
+    SEAL_EVENTS,
+    SEAL_REVOKE,
+    crate::PROOF_VOUCH,
+    crate::PROOF_WITHDRAW,
+];
 
 /// Public: clears the breach of one (namespace, worker). Operator only.
 pub const FX_CLEAR_BREACH: &str = "engine::fx::clear-breach";
@@ -47,13 +54,15 @@ pub const ON_FX_BREACH: &str = "engine::on-fx-breach";
 ///
 /// `engine::workers::list` is a read: a sealed worker sees the connected workers, as any
 /// worker does.
-pub const SEALED_ENGINE_FUNCTIONS: [&str; 14] = [
+pub const SEALED_ENGINE_FUNCTIONS: [&str; 16] = [
     "engine::workers::register",
     "engine::workers::list",
     "engine::channels::create",
     "engine::functions::list",
     "engine::functions::info",
     "engine::fx::check",
+    "engine::fx::find",
+    crate::PROOF_OFFER,
     "engine::log::info",
     "engine::log::warn",
     "engine::log::error",

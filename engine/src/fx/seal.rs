@@ -35,6 +35,7 @@ pub(crate) mod check;
 mod check_tests;
 pub(crate) mod denials;
 pub mod listener;
+pub(crate) mod proof;
 #[cfg(test)]
 pub(crate) mod testing;
 #[cfg(test)]
@@ -262,6 +263,8 @@ pub struct SealRegistry {
     /// The breach table. Its lock is never taken under the bindings lock's caller chain
     /// in the other order: bindings, when held, come first.
     pub(crate) breaches: breach::BreachBook,
+    /// The proofs that workers offered, and what the checkers said.
+    proofs: std::sync::Mutex<proof::Proofs>,
     /// The refusals logged lately, to log each once per window.
     denials: denials::Denials,
     /// The engine of `fx::check` only: the token of the check's own connections.
@@ -1196,6 +1199,7 @@ impl Engine {
 
     /// A worker connection closed (`cleanup_worker`).
     pub(crate) fn fx_seal_connection_closed(&self, connection: Uuid, bond: Option<&Arc<SealBond>>) {
+        self.fx_seal.forget_offers(&connection);
         for sync in self.fx_seal.connection_closed(connection, bond) {
             self.sync_fx_seal(&sync.namespace, &sync.owners);
         }

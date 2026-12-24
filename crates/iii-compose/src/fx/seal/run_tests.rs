@@ -2590,3 +2590,60 @@ async fn a_breach_not_persisted_on_the_final_page_outranks_a_retryable_catch_up(
     assert_eq!(failure.code, BREACH_NOT_PERSISTED, "{failure:?}");
     assert!(failure.reason.contains("FX_SEAL_GAP"), "{failure:?}");
 }
+
+/// A binary that `fx::prove` made on this machine: Compose vouches for its programs once the run is
+/// live, for the package and the seal of the run. It sends no proof: the worker offers its own.
+#[tokio::test]
+async fn a_binary_with_a_record_is_vouched_for_after_the_receipt() {
+    let folder = tempfile::tempdir().unwrap();
+    // The state folder is one for all tests, so the binary is one that no other test has.
+    let binary = format!("the state worker {}", folder.path().display());
+    std::fs::write(folder.path().join("state"), &binary).unwrap();
+    let start = || SealedStart {
+        source: WorkerSource::Binary {
+            package: "state".into(),
+            host_path: folder.path().display().to_string(),
+            executable: "state".into(),
+        },
+        ..sealed_start()
+    };
+
+    // Nobody proved it: the worker runs all the same.
+    let fake = Fake::new();
+    let run = SealedRun::start(fake.clone(), start(), same_package)
+        .await
+        .unwrap();
+    assert_eq!(fake.count(PROOF_VOUCH), 0);
+    drop(run);
+
+    let program = ContentDigest::of(b"its lean");
+    let programs = BTreeMap::from([("state::compare-and-set".to_owned(), program.clone())]);
+    let digest = ContentDigest::of(binary.as_bytes());
+    let known = move |ran: crate::fx::prove::Ran<'_>| match ran {
+        crate::fx::prove::Ran::Binary(of) if *of == digest => programs.clone(),
+        _ => BTreeMap::new(),
+    };
+    for engine_takes_it in [true, false] {
+        let fake = Fake::with(move |name, _, _| {
+            (name == PROOF_VOUCH && !engine_takes_it)
+                .then(|| refused("FX_PROOF_PACKAGE", false))
+                .flatten()
+        });
+        let run = crate::fx::prove::KNOWN
+            .scope(
+                Box::new(known.clone()),
+                SealedRun::start(fake.clone(), start(), same_package),
+            )
+            .await
+            .unwrap();
+        let sent = &fake.payloads(PROOF_VOUCH)[0];
+        assert_eq!(sent["seal_id"], fake.payloads(SEAL_ARM)[0]["seal_id"]);
+        assert_eq!(sent["package"], PACKAGE);
+        assert_eq!(sent["programs"]["state::compare-and-set"], program.as_str());
+        let names = fake.names();
+        let at = |name: &str| names.iter().position(|called| called == name).unwrap();
+        assert!(at(SEAL_READY) < at(PROOF_VOUCH));
+        assert_eq!(fake.count(SEAL_REVOKE), 0, "a refusal ends nothing");
+        drop(run);
+    }
+}

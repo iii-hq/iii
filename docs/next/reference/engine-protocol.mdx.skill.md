@@ -1485,8 +1485,9 @@ cannot read, makes the grade `unknown`. The engine computes the grade when a cal
 order of `RegisterFunction` and `engine::workers::register` does not change it.
 
 A function whose grade that counts is `confirmed` counts as `enforced` while the connection that
-registered it has a live seal (`fx.sealed: true`) and its worker has no recorded breach. Only the
-engine earns `enforced`: an `interface.json` grade or an `fx.ceiling` cannot be `enforced`. When the
+registered it has a live seal (`fx.sealed: true`) and its worker has no recorded breach. It counts
+as `proven` while the engine also holds a checked proof of it: see [iii fx proofs](./fx-proof). Only
+the engine gives either: an `interface.json` grade or an `fx.ceiling` cannot be one. When the
 seal is lost, the grade goes back to `confirmed` and the engine checks the observers of the
 namespace again. While a worker has a recorded breach, its ceiling is `unknown`: every function it
 registers counts as `unknown`, sealed or not. The kind of sealed boundary does not change any grade
@@ -1494,7 +1495,7 @@ or decision.
 
 | Surface                      | Field       | Meaning                                                                                                                                                                                                                                                                                                 |
 | ---------------------------- | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `engine::functions::info`    | `grade`     | The grade that counts for this function: `unknown` to `confirmed`, or `enforced` under a live seal. A call can count lower when a function it calls counts lower. Absent when the function has no `effects`, or when it was replaced or removed during the call. `effects` stays as the worker sent it. |
+| `engine::functions::info`    | `grade`     | The grade that counts for this function: `unknown` to `confirmed`, or `enforced` or `proven` under a live seal. A call can count lower when a function it calls counts lower. Absent when the function has no `effects`, or when it was replaced or removed during the call. `effects` stays as the worker sent it. |
 | `engine::workers::info`      | `worker.fx` | The `fx` that the worker sent. Absent when it sent none.                                                                                                                                                                                                                                                |
 | `iii call <function> --help` | `Effects`   | The grade that counts. When it is lower than `effects.grade`: both, as `self-declared (file: confirmed, ceiling: self-declared)`; for `unknown`: `unknown (file: confirmed; a ceiling, a recorded breach, or an item the check cannot read)`. Under a live seal: `enforced (file: confirmed, sealed)`.  |
 
@@ -1652,8 +1653,8 @@ knows that the function called one with a known effect, each tier refuses it.
 or a list of workers or `worker:Type` selectors; connections are `"all"` or a list of
 `worker:VARIABLE` names. Omitted grants are closed. Within a worker the tiers combine per effect;
 across workers the limits intersect. `enforced` and `proven` are valid requirements. A function
-earns `enforced` only at run time, under a live seal (see [Effects grade](#effects-grade)); no
-function earns `proven`. A tier requires a grade, never a kind of boundary.
+earns either only at run time: `enforced` under a live seal (see [Effects grade](#effects-grade)),
+and `proven` with a proof too (see [iii fx proofs](./fx-proof)). A tier requires a grade, never a kind of boundary.
 
 The engine checks the effective graph at the entry and current own effects at subsequent routed
 hops. A refusal returns `FX_DENIED` before delivery; policy diagnostics can include `tier`,
@@ -1722,6 +1723,9 @@ selected and the worker has since replaced A with B, the SDK returns `FX_DENIED`
 A fresh call is checked against B normally. Callers do not select the publication, and the UUID does
 not grant permission. A restricted call also requires `fx.context.v1` to preserve the limit on
 subsequent hops. A target that cannot provide the required guarantee does not receive that call.
+While a worker runs a restricted call, the engine refuses each call of that worker that does not say
+which delivery it belongs to. `engine::fx::proof::offer` is the one exception: a proof is about the
+worker, it gives no authority, and it can come at any time.
 Ordinary legacy calls keep their wire shape; the Browser does not advertise these FX capabilities.
 `engine::functions::info` can report `bound` and `bound_owner_id` for an exact public publication;
 neither field is emitted for a private function.

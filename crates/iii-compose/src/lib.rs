@@ -1124,6 +1124,7 @@ async fn serve_daemon(
     remote::register_mutations(&daemon);
     fx::register(&daemon);
     fx::generate::register(&daemon);
+    fx::prove::register(&daemon);
     fx::tiers::register(&daemon);
 
     // Serve until asked to stop, or until the engine refuses this identity.

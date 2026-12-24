@@ -39,7 +39,7 @@ pub(super) fn reg(id: &str, owner: &str, grade: G) -> Registration {
         owner: owner.to_owned(),
         grade,
         ceiling: G::Confirmed,
-        sealed: false,
+        evidence: crate::Evidence::NONE,
         items: OwnItems::default(),
     }
 }

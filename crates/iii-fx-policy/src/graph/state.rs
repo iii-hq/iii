@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::{EarnedGrade, FunctionId};
+use crate::{EarnedGrade, Evidence, FunctionId};
 use sha2::{Digest, Sha256};
 
 use super::view::Enc;
@@ -26,8 +26,8 @@ pub(super) struct Node {
     pub(super) live: bool,
     pub(super) grade: EarnedGrade,
     pub(super) ceiling: EarnedGrade,
-    /// Whether the owner had a live seal. Counts only while `live`.
-    pub(super) sealed: bool,
+    /// The seal of the owner and the proof of this function. Count only while `live`.
+    pub(super) evidence: Evidence,
     pub(super) items: OwnItems,
     /// Local calls the engine learned from this function. Owned by this caller only.
     pub(super) learned: BTreeSet<FunctionId>,
@@ -40,7 +40,12 @@ pub(super) struct Node {
 impl Node {
     /// The grade this node gives a chain now (`run_grade`).
     pub(super) fn run_grade(&self) -> EarnedGrade {
-        crate::run_grade(self.grade, self.ceiling, self.sealed && self.live)
+        crate::run_grade(self.grade, self.ceiling, self.live_evidence())
+    }
+
+    /// The evidence that counts now.
+    pub(super) fn live_evidence(&self) -> Evidence {
+        super::live(self.live, self.evidence)
     }
 
     /// The functions this node calls: its `call` items and its learned calls.
@@ -184,7 +189,7 @@ impl NamespaceGraph {
             live: true,
             grade: registration.grade,
             ceiling: registration.ceiling,
-            sealed: registration.sealed,
+            evidence: registration.evidence,
             items: registration.items,
             learned: BTreeSet::new(),
             foreign: BTreeSet::new(),
@@ -399,8 +404,33 @@ impl NamespaceGraph {
     pub fn set_owner_seal(&mut self, owner: &str, sealed: bool) -> bool {
         let mut changed = Vec::new();
         for (id, node) in &mut self.nodes {
-            if node.live && node.owner == owner && node.sealed != sealed {
-                node.sealed = sealed;
+            if node.live && node.owner == owner && node.evidence.sealed != sealed {
+                node.evidence.sealed = sealed;
+                changed.push(id.clone());
+            }
+        }
+        for id in &changed {
+            self.invalidate(id);
+        }
+        !changed.is_empty()
+    }
+
+    /// Sets whether each live registration of `owner` has a proof, and publishes once.
+    /// `proved` gets the effects that the function registered: a proof counts only for a
+    /// registration whose effects cover its bound. Returns whether any mark changed.
+    pub fn set_owner_proofs(
+        &mut self,
+        owner: &str,
+        mut proved: impl FnMut(&FunctionId, &OwnItems) -> bool,
+    ) -> bool {
+        let mut changed = Vec::new();
+        for (id, node) in &mut self.nodes {
+            if !node.live || node.owner != owner {
+                continue;
+            }
+            let mark = proved(id, &node.items);
+            if node.evidence.proved != mark {
+                node.evidence.proved = mark;
                 changed.push(id.clone());
             }
         }
@@ -427,8 +457,8 @@ impl NamespaceGraph {
                     mark
                 }
             };
-            if node.sealed != mark {
-                node.sealed = mark;
+            if node.evidence.sealed != mark {
+                node.evidence.sealed = mark;
                 changed.push(id.clone());
             }
         }
@@ -613,7 +643,7 @@ mod tests {
             owner: "worker".into(),
             grade: EarnedGrade::Declared,
             ceiling: EarnedGrade::Declared,
-            sealed: false,
+            evidence: Evidence::NONE,
             items: OwnItems::default(),
         };
         assert_eq!(
