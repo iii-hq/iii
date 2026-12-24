@@ -34,6 +34,7 @@ pub(super) mod shapes;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+pub(super) use self::later::gives_data;
 use self::later::{Gives, Origins};
 use super::held::Around;
 use super::held::Known;

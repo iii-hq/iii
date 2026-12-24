@@ -773,13 +773,17 @@ pub struct Plan {
     pub implicit: Risks,
     /// The code around the functions of Rust that only give back what they get (see `Scan::echoes`).
     pub echoes: BTreeMap<String, Echo>,
+    /// Why no function of the target is `confirmed` (see `Doubt::limits`).
+    pub limits: Vec<String>,
 }
 
 /// The code of which `interface.json` can say too much or nothing: a hook that each function
 /// has, and an effect that no function has.
 fn not_shown(scan: &Scan) -> Vec<String> {
     let doubts = scan.doubts.iter().map(|doubt| {
-        let Doubt { file, line, why } = doubt;
+        let Doubt {
+            file, line, why, ..
+        } = doubt;
         format!("{file}:{line}: {why}.")
     });
     let calls = scan.calls.iter().filter(|call| call.functions.is_empty());
@@ -882,6 +886,13 @@ impl Plan {
             plan.flows = scan.flows.clone();
             plan.implicit = scan.implicit.clone();
             plan.echoes = scan.echoes.clone();
+            let limits = scan.doubts.iter().filter(|doubt| doubt.limits);
+            let limits = limits.map(
+                |Doubt {
+                     file, line, why, ..
+                 }| format!("{file}:{line}: {why}"),
+            );
+            plan.limits = limits.collect();
             plan.laws = scan.laws.clone();
             plan.inferred = scan.inferred.clone();
             plan.schemas = scan.schemas.clone();

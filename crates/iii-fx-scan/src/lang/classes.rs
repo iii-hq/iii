@@ -541,7 +541,7 @@ impl Lang {
     }
 
     /// The nodes of the function, without the ones of a function in it.
-    fn own_nodes(self, function: N) -> Vec<N> {
+    pub(crate) fn own_nodes(self, function: N) -> Vec<N> {
         let mut out = Vec::new();
         let mut walk = function.walk();
         while let Some(node) = walk.next() {
