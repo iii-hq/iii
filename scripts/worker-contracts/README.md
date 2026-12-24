@@ -5,6 +5,10 @@ Generate app source from a reviewed JSON batch in the shape returned by
 projection in the [codegen design](../../tech-specs/2026-06-29-codegen/README.md)
 using today's `call` and `observe` APIs. It never connects to an engine.
 
+This first set of targets covers web, desktop and mobile app clients. Python,
+Rust and Go have no emitter here. Each would need its own schema mapping
+and compiler tests against the corresponding SDK.
+
 From the repository root, try the sample worker in a dedicated output directory.
 
 ```sh
@@ -115,8 +119,10 @@ errors so cancellation and transport failures reach the caller.
 
 ## Verify
 
-After installing the workspace dependencies and building the SDK helpers, run
-these from this directory. The TypeScript check uses both SDK source trees.
+The SDK Node CI job runs the generator tests and compiles both TypeScript
+consumers against the SDK source trees. Swift and Kotlin checks stay manual
+while the bindings are unreleased. After installing the workspace dependencies
+and building the SDK helpers, run these commands from this directory.
 The Swift and Kotlin tests run real serializers against small SDK test doubles.
 They check call routing, decoding, failure classification and observation
 arguments without a device, native library or engine.

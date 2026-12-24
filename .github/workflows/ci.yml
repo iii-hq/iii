@@ -502,6 +502,11 @@ jobs:
       - name: Test helper package
         run: pnpm --filter @iii-dev/helpers type-check && pnpm --filter @iii-dev/helpers test
 
+      - name: Test worker contracts and type-check generated clients
+        run: |
+          pnpm exec tsx --test scripts/worker-contracts/contracts.test.mjs
+          bash scripts/worker-contracts/test/compile.sh typescript
+
       - name: Type check
         run: pnpm --filter iii-sdk exec tsc --noEmit
 
