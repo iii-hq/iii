@@ -3,8 +3,8 @@
 //! and the built-in `enforced` tier.
 
 use iii_fx_policy::{
-    CallBuilder, EarnedGrade, EffectName, FunctionId, Level, Origin, PolicyGrade, ScopeLimit,
-    builtin, evaluate,
+    CallBuilder, EarnedGrade, EffectName, Evidence, FunctionId, Level, Origin, PolicyGrade,
+    ScopeLimit, builtin, evaluate,
 };
 use serde_json::json;
 
@@ -155,17 +155,17 @@ fn write_orders(function: &str) -> CallBuilder {
 #[test]
 fn a_chain_of_sealed_confirmed_functions_meets_the_built_in_enforced_tier() {
     let (call, _) = write_orders("orders::create")
-        .link_sealed(
+        .link_live(
             &id("orders::create"),
             EarnedGrade::Confirmed,
             EarnedGrade::Confirmed,
-            true,
+            Evidence::SEALED,
         )
-        .link_sealed(
+        .link_live(
             &id("pricing::quote"),
             EarnedGrade::Confirmed,
             EarnedGrade::Confirmed,
-            true,
+            Evidence::SEALED,
         )
         .build();
     assert_eq!(call.effective_grade(), EarnedGrade::Enforced);
@@ -175,17 +175,17 @@ fn a_chain_of_sealed_confirmed_functions_meets_the_built_in_enforced_tier() {
 #[test]
 fn one_unsealed_function_keeps_the_chain_confirmed_and_names_it() {
     let (call, evidence) = write_orders("orders::create")
-        .link_sealed(
+        .link_live(
             &id("orders::create"),
             EarnedGrade::Confirmed,
             EarnedGrade::Confirmed,
-            true,
+            Evidence::SEALED,
         )
-        .link_sealed(
+        .link_live(
             &id("pricing::quote"),
             EarnedGrade::Confirmed,
             EarnedGrade::Confirmed,
-            false,
+            Evidence::NONE,
         )
         .build();
     assert_eq!(call.effective_grade(), EarnedGrade::Confirmed);
@@ -209,11 +209,11 @@ fn link_without_a_seal_never_gives_enforced() {
         .build();
     assert_eq!(call.effective_grade(), EarnedGrade::Confirmed);
     let (capped, _) = write_orders("orders::create")
-        .link_sealed(
+        .link_live(
             &id("orders::create"),
             EarnedGrade::Confirmed,
             EarnedGrade::SelfDeclared,
-            true,
+            Evidence::SEALED,
         )
         .build();
     assert_eq!(capped.effective_grade(), EarnedGrade::SelfDeclared);

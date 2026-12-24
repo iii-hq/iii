@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::{Access, CopyItem, Fact, OwnItems, Registration, Source};
-use crate::{Connection, EarnedGrade, EffectName, FunctionId};
+use crate::{Connection, EarnedGrade, EffectName, Evidence, FunctionId};
 
 /// Projects a worker's normalized effect list into graph evidence without I/O.
 ///
@@ -43,7 +43,7 @@ pub fn project_registration(
         owner,
         grade,
         ceiling,
-        sealed: false,
+        evidence: Evidence::NONE,
         items,
     }
 }

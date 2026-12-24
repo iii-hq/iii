@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::{CallBuilder, CallSummary, EarnedGrade, FunctionId, Level};
+use crate::{CallBuilder, CallSummary, EarnedGrade, Evidence, FunctionId, Level};
 use sha2::{Digest, Sha256};
 
 use super::state::{NamespaceGraph, Node};
@@ -108,7 +108,7 @@ impl NamespaceGraph {
             own: node.items.clone(),
             grade: node.grade,
             ceiling: node.ceiling,
-            sealed: node.sealed,
+            evidence: node.evidence,
             learned: node.learned.clone(),
             foreign: node.foreign.clone(),
             opaque_target: node.opaque_target,
@@ -191,15 +191,19 @@ impl NamespaceGraph {
     /// One copy as a restriction: its fact, and a placeholder unknown when `from`
     /// cannot be proven in this namespace. A copy counts at the grade its file
     /// declares for `from`; the live grade of `from` counts where `from` runs, on
-    /// the chain. A file grade cannot say `enforced`: a `confirmed` copy counts as
-    /// `enforced` only while its `from` is `enforced` now, never past the live `from`.
+    /// the chain. A file grade cannot say `enforced` or `proven`: a `confirmed` copy counts
+    /// as either only while its `from` does now, never past the live `from`.
     fn restrict(&self, builder: CallBuilder, restriction: &Restriction) -> CallBuilder {
         let copy: &CopyItem = &restriction.copy;
-        let from_enforced = self
+        let from = self
             .nodes
             .get(&copy.from)
-            .is_some_and(|node| node.run_grade() == EarnedGrade::Enforced);
-        let mut builder = builder.link_sealed(&copy.from, copy.grade, copy.grade, from_enforced);
+            .map_or(EarnedGrade::Unknown, |node| node.run_grade());
+        let evidence = Evidence {
+            sealed: from >= EarnedGrade::Enforced,
+            proved: from == EarnedGrade::Proven,
+        };
+        let mut builder = builder.link_live(&copy.from, copy.grade, copy.grade, evidence);
         if !self.nodes.contains_key(&copy.from) && !self.hosts(&copy.from) {
             builder = builder.unknown(copy.from.clone());
         }
@@ -241,9 +245,9 @@ fn own_into(mut builder: CallBuilder, id: &FunctionId, node: &Node) -> CallBuild
     link_node(builder, id, node)
 }
 
-/// Links a node at its run grade: `enforced` only while it is live and sealed.
+/// Links a node at its run grade, with the evidence that counts while it is live.
 fn link_node(builder: CallBuilder, id: &FunctionId, node: &Node) -> CallBuilder {
-    builder.link_sealed(id, node.grade, node.ceiling, node.sealed && node.live)
+    builder.link_live(id, node.grade, node.ceiling, node.live_evidence())
 }
 
 /// `sha256:` of the canonical bytes.
@@ -341,6 +345,11 @@ fn own(enc: &mut Enc, items: &OwnItems) {
     for item in &items.copies {
         copy(enc, item);
     }
+    enc.str(items.proof.as_deref().unwrap_or_default());
+    enc.len(items.stores.len());
+    for store in &items.stores {
+        enc.str(store);
+    }
 }
 
 /// The canonical bytes of a view, without its version. Every fact that differs
@@ -352,7 +361,8 @@ fn canonical(view: &FunctionView) -> Vec<u8> {
     enc.bool(view.live);
     grade(&mut enc, view.grade);
     grade(&mut enc, view.ceiling);
-    enc.bool(view.sealed);
+    enc.bool(view.evidence.sealed);
+    enc.bool(view.evidence.proved);
     own(&mut enc, &view.own);
     enc.len(view.learned.len());
     for learned in &view.learned {

@@ -12,7 +12,7 @@ use super::tests::*;
 use super::*;
 
 fn sealed(mut registration: Registration) -> Registration {
-    registration.sealed = true;
+    registration.evidence.sealed = true;
     registration
 }
 
@@ -115,7 +115,7 @@ fn a_retained_node_is_never_enforced() {
 
     graph.disconnect(&f("x::run"), "x").unwrap();
     let retained = view(&graph, "x::run");
-    assert!(!retained.live && retained.sealed);
+    assert!(!retained.live && retained.evidence.sealed);
     assert_eq!(retained.run_grade(), G::Confirmed);
     assert_eq!(view(&graph, "a::run").entry.effective_grade(), G::Confirmed);
     assert!(
@@ -398,7 +398,7 @@ fn set_seals_asks_once_per_owner_and_marks_only_live_registrations() {
     assert_eq!(view(&graph, "a::one").run_grade(), G::Enforced);
     assert_eq!(view(&graph, "a::two").run_grade(), G::Enforced);
     assert_eq!(view(&graph, "b::run").run_grade(), G::Confirmed);
-    assert!(!view(&graph, "gone::run").sealed);
+    assert!(!view(&graph, "gone::run").evidence.sealed);
     assert!(!graph.set_seals(|owner| owner != "b"), "no change");
     assert!(graph.set_seals(|_| false));
     assert_eq!(view(&graph, "a::one").run_grade(), G::Confirmed);
