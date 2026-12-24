@@ -1968,6 +1968,63 @@ pub(crate) fn get_query_span_keys_with_attribute(
     matched
 }
 
+/// Traces that can overlap the window from `since_ns` to `until_ns`, in the
+/// hot or the durable view, without reading an archived span. A superset:
+/// each bound is met by either copy of any span, internal ones included, and a
+/// pending span counts as not ended, so callers only narrow candidates with
+/// it. `None` leaves every trace a candidate: no bound was given, or the
+/// archive could not answer.
+pub(crate) fn get_query_trace_ids_in_window(
+    since_ns: Option<u64>,
+    until_ns: Option<u64>,
+) -> Option<HashSet<String>> {
+    let archive = get_trace_disk_storage();
+    // Hot before durable: a span written between the two reads is seen twice.
+    // One evicted under memory pressure before its write commits is in neither
+    // for that moment, and the next call finds it.
+    let bound = |in_hot: &dyn Fn(&StoredSpan) -> bool,
+                 in_archive: &dyn Fn(
+        &super::trace_store::TraceDiskStore,
+    ) -> Result<HashSet<String>, String>| {
+        let mut trace_ids = HashSet::new();
+        if let Some(storage) = get_span_storage() {
+            storage.for_each_span(|span| {
+                if in_hot(span) && !trace_ids.contains(&span.trace_id) {
+                    trace_ids.insert(span.trace_id.clone());
+                }
+            });
+        }
+        if let Some(archive) = archive.as_ref() {
+            match in_archive(archive) {
+                Ok(archived) => trace_ids.extend(archived),
+                Err(error) => {
+                    archive.mark_degraded(error);
+                    return None;
+                }
+            }
+        }
+        Some(trace_ids)
+    };
+    let ending = since_ns.and_then(|since| {
+        bound(
+            &|span| span.pending || span.end_time_unix_nano >= since,
+            &|archive| archive.trace_ids_ending_since(since),
+        )
+    });
+    let started = until_ns.and_then(|until| {
+        bound(&|span| span.start_time_unix_nano <= until, &|archive| {
+            archive.trace_ids_started_by(until)
+        })
+    });
+    match (ending, started) {
+        (Some(mut ending), Some(started)) => {
+            ending.retain(|trace_id| started.contains(trace_id));
+            Some(ending)
+        }
+        (ending, started) => ending.or(started),
+    }
+}
+
 /// Trace ids with a span whose lowercased name contains `needle` (already
 /// lowercased), in the hot or the durable view, without decoding a payload.
 /// A superset: a trace counts when either copy of a span matches, so callers

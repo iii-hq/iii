@@ -921,8 +921,8 @@ fn span_matches_attribute_pairs(span: &otel::StoredSpan, pairs: &[Vec<String>]) 
 /// names, before any payload is decoded.
 #[derive(Default)]
 struct IndexedListFilters {
-    /// Traces that can satisfy the `search_all_spans` name and attribute
-    /// filters; `None` leaves every trace a candidate.
+    /// Traces that can satisfy the time window and the `search_all_spans` name
+    /// and attribute filters; `None` leaves every trace a candidate.
     traces: Option<HashSet<String>>,
     /// Spans carrying every `attributes` pair, when the pairs apply to the
     /// representative root alone (`search_all_spans` off).
@@ -961,9 +961,14 @@ impl IndexedListFilters {
             })
             .flatten()
             .collect();
+        let to_ns = |time_ms: u64| time_ms.saturating_mul(1_000_000);
+        let in_window = otel::get_query_trace_ids_in_window(
+            input.start_time.map(to_ns),
+            input.end_time.map(to_ns),
+        );
         if !search_all {
             return Self {
-                traces: None,
+                traces: in_window,
                 representative_attributes: with_attributes,
                 excluded,
             };
@@ -975,19 +980,28 @@ impl IndexedListFilters {
             .name
             .as_deref()
             .map(|name| otel::get_query_trace_ids_with_span_name(&name.to_lowercase()));
-        let traces = match (attribute_traces, named_traces) {
-            (Some(mut attributed), Some(named)) => {
-                attributed.retain(|trace_id| named.contains(trace_id));
-                Some(attributed)
-            }
-            (attributed, named) => attributed.or(named),
-        };
+        let traces = [in_window, attribute_traces, named_traces]
+            .into_iter()
+            .flatten()
+            .reduce(|mut all, set| {
+                all.retain(|trace_id| set.contains(trace_id));
+                all
+            });
         Self {
             traces,
             representative_attributes: None,
             excluded,
         }
     }
+}
+
+/// Whether a filter is decided by a trace's representative root, so that the
+/// root keys can reject traces.
+fn filters_by_root(input: &TracesListInput) -> bool {
+    input.service_name.is_some()
+        || input.name.is_some()
+        || input.attributes.is_some()
+        || input.exclude_attributes.is_some()
 }
 
 /// Apply the filters that the root keys and the attribute index decide,
@@ -1009,8 +1023,8 @@ fn trace_might_match_root_filters(
         return false;
     };
 
-    // Search-all matches cover every span, internal ones included, so they
-    // hold whichever span ends up representing the trace.
+    // The window and the search-all matches cover every span, internal ones
+    // included, so they hold whichever span ends up representing the trace.
     if indexed
         .traces
         .as_ref()
@@ -2575,14 +2589,23 @@ impl ObservabilityWorker {
                     } else if let Some(trace_ids) = query_trace_ids {
                         (otel::get_query_span_headers_by_trace_ids(&trace_ids), None)
                     } else {
-                        // The root keys and the attribute index reject
-                        // traces before any span is read; the headers of
-                        // the candidates left feed the exact pass below.
-                        // ponytail: status, duration and time filters, and
+                        // The trace bounds, the root keys and the attribute
+                        // index reject traces before any span is read; the
+                        // headers of the candidates left feed the exact
+                        // pass below.
+                        // ponytail: status and duration filters, and
                         // hidden-function exclusions alone, narrow nothing
                         // here, so they still read most traces' headers; a
                         // per-trace aggregate query would page them too.
-                        let indexed = IndexedListFilters::load(&query_input);
+                        let mut indexed = IndexedListFilters::load(&query_input);
+                        // Nothing here asks about a root, so the root keys,
+                        // one per stored trace at least, are not read either.
+                        if !filters_by_root(&query_input)
+                            && let Some(traces) = indexed.traces.take()
+                        {
+                            let trace_ids: Vec<String> = traces.into_iter().collect();
+                            return (otel::get_query_span_headers_by_trace_ids(&trace_ids), None);
+                        }
                         let mut roots_by_trace =
                             HashMap::<String, Vec<trace_store::RootSpanKey>>::new();
                         for root in otel::get_query_root_span_keys() {
@@ -10155,6 +10178,187 @@ mod tests {
             .expect("archive should be configured")
             .flush()
             .expect("flush trace archive");
+    }
+
+    /// A time window is answered from the bounds kept per trace. Whatever the
+    /// window, that must list what the whole list holds inside it: traces that
+    /// overlap it from outside, ones still running, and archived ones with
+    /// newer spans in the hot cache, but none for an internal span alone.
+    #[tokio::test]
+    #[serial]
+    async fn test_list_traces_window_matches_the_whole_list() {
+        const MS: u64 = 1_000_000;
+        reset_observability_test_state();
+        let directory = tempfile::tempdir().expect("temp trace directory");
+        let _guard = attach_test_archive(directory.path());
+        let module = make_test_module(Arc::new(Engine::new()));
+        let span_storage = otel::get_span_storage().expect("span storage should exist");
+        span_storage.clear();
+        let span = |trace: &str, id: &str, parent: Option<&str>, from: u64, to: u64, internal| {
+            make_span(
+                trace,
+                id,
+                parent,
+                trace,
+                "svc",
+                from * MS,
+                to * MS,
+                "OK",
+                if internal {
+                    vec![("iii.function.kind", "internal")]
+                } else {
+                    vec![]
+                },
+            )
+        };
+
+        span_storage.add_spans(vec![
+            span("early", "early-1", None, 10, 20, false),
+            // Its child ends long after its root.
+            span("long", "long-1", None, 15, 25, false),
+            span("long", "long-2", Some("long-1"), 60, 90, false),
+            // Internal around a visible child, before and after it.
+            span("wrapped", "wrapped-1", None, 5, 95, true),
+            span("wrapped", "wrapped-2", Some("wrapped-1"), 40, 50, false),
+            span("internal", "internal-1", None, 40, 50, true),
+            span("grows", "grows-1", None, 30, 35, false),
+        ]);
+        flush_test_archive();
+        span_storage.clear();
+        let mut running = span("running", "running-1", None, 45, 0, false);
+        running.pending = true;
+        span_storage.add_spans(vec![
+            span("grows", "grows-2", Some("grows-1"), 70, 80, false),
+            span("hot", "hot-1", None, 75, 85, false),
+            running,
+        ]);
+
+        let list = async |input: TracesListInput| match module.list_traces(input).await {
+            FunctionResult::Success(value) => (value.total, value.traces),
+            _ => panic!("expected list_traces success"),
+        };
+        for include_internal in [false, true] {
+            // Any filter but a window, since the list without one leaves out a
+            // trace whose root is internal.
+            let (_, whole) = list(TracesListInput {
+                include_internal: Some(include_internal),
+                min_duration_ms: Some(0.0),
+                ..Default::default()
+            })
+            .await;
+            assert_eq!(whole.len(), if include_internal { 7 } else { 6 });
+            let bounds: Vec<Option<u64>> = std::iter::once(None)
+                .chain((0..=100).step_by(5).map(Some))
+                .collect();
+            for since in &bounds {
+                for until in &bounds {
+                    if since.is_none() && until.is_none() {
+                        continue;
+                    }
+                    let expected: Vec<&str> = whole
+                        .iter()
+                        .filter(|trace| {
+                            since.is_none_or(|since| {
+                                trace.end_time_unix_nano.is_none_or(|end| end >= since * MS)
+                            }) && until.is_none_or(|until| trace.start_time_unix_nano <= until * MS)
+                        })
+                        .map(|trace| trace.trace_id.as_str())
+                        .collect();
+                    // Alone, and beside a filter that the root keys decide.
+                    for service_name in [None, Some("svc".to_string())] {
+                        let (total, traces) = list(TracesListInput {
+                            start_time: *since,
+                            end_time: *until,
+                            include_internal: Some(include_internal),
+                            service_name,
+                            ..Default::default()
+                        })
+                        .await;
+                        let listed: Vec<&str> =
+                            traces.iter().map(|trace| trace.trace_id.as_str()).collect();
+                        assert_eq!(listed, expected, "from {since:?} to {until:?}");
+                        assert_eq!(total, expected.len());
+                    }
+                }
+            }
+        }
+
+        // Beside any other filter, a window only takes away what is outside it.
+        let internal = || {
+            Some(vec![vec![
+                "iii.function.kind".to_string(),
+                "internal".to_string(),
+            ]])
+        };
+        for filter in [
+            TracesListInput {
+                status: Some("ok".to_string()),
+                ..Default::default()
+            },
+            TracesListInput {
+                name: Some("s".to_string()),
+                search_all_spans: Some(true),
+                ..Default::default()
+            },
+            TracesListInput {
+                attributes: internal(),
+                name: Some("wrapped".to_string()),
+                search_all_spans: Some(true),
+                include_internal: Some(true),
+                ..Default::default()
+            },
+            TracesListInput {
+                exclude_attributes: internal(),
+                include_internal: Some(true),
+                ..Default::default()
+            },
+        ] {
+            let (_, whole) = list(filter.clone()).await;
+            assert!(!whole.is_empty(), "{filter:?}");
+            for (since, until) in [(Some(40), Some(80)), (Some(92), None), (None, Some(12))] {
+                let expected: Vec<&str> = whole
+                    .iter()
+                    .filter(|trace| {
+                        since.is_none_or(|since| {
+                            trace.end_time_unix_nano.is_none_or(|end| end >= since * MS)
+                        }) && until.is_none_or(|until| trace.start_time_unix_nano <= until * MS)
+                    })
+                    .map(|trace| trace.trace_id.as_str())
+                    .collect();
+                let (_, traces) = list(TracesListInput {
+                    start_time: since,
+                    end_time: until,
+                    ..filter.clone()
+                })
+                .await;
+                let listed: Vec<&str> =
+                    traces.iter().map(|trace| trace.trace_id.as_str()).collect();
+                assert_eq!(listed, expected, "{filter:?} from {since:?} to {until:?}");
+            }
+        }
+
+        // Only what can be in the window is a candidate.
+        let candidates = |since: Option<u64>, until: Option<u64>| {
+            let mut ids: Vec<String> = otel::get_query_trace_ids_in_window(
+                since.map(|since| since * MS),
+                until.map(|until| until * MS),
+            )
+            .expect("a window has candidates")
+            .into_iter()
+            .collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(
+            candidates(Some(92), None),
+            ["running", "wrapped"].map(String::from)
+        );
+        assert_eq!(
+            candidates(None, Some(12)),
+            ["early", "wrapped"].map(String::from)
+        );
+        assert_eq!(candidates(Some(92), Some(4)), Vec::<String>::new());
+        assert_eq!(otel::get_query_trace_ids_in_window(None, None), None);
     }
 
     #[tokio::test]
