@@ -1,0 +1,8 @@
+{
+  "name": "iii-electron-example",
+  "private": true,
+  "main": "dist/main.js",
+  "devDependencies": {
+    "electron": "44.12.2"
+  }
+}
