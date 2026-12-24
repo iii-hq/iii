@@ -1540,6 +1540,73 @@ async function f() {
     );
 }
 
+/// The class `Store` with `save` under `@audit`, and `audit` with this code.
+fn audited(audit: &str) -> String {
+    format!(
+        "
+function logged(save) {{
+  return function (...given) {{
+    gone()
+    return save.apply(this, given)
+  }}
+}}
+{audit}
+class Store {{
+  @audit
+  save() {{
+    return 1
+  }}
+}}
+const store = new Store()
+async function f() {{
+  return store.save()
+}}
+"
+    )
+}
+
+/// A decorator writes the descriptor by another name than the one of its parameter.
+#[test]
+fn a_decorator_of_typescript_that_writes_by_another_name() {
+    let mut wrong = Vec::new();
+    for audit in [
+        "function audit(target, key, descriptor) {\n  let other = descriptor\n  other = descriptor\n  other.value = logged(other.value)\n}",
+        "function audit(...args) {\n  const [target, key, descriptor] = args\n  descriptor.value = logged(descriptor.value)\n}",
+        "function audit(...args) {\n  args[2].value = logged(args[2].value)\n}",
+        "function audit() {\n  arguments[2].value = logged(arguments[2].value)\n}",
+        "function audit(target, key, { descriptor }) {\n  descriptor.get = logged(descriptor.get)\n}",
+        "function audit(...args) {\n  args[0][args[1]] = logged(args[0][args[1]])\n}",
+        "let last\nfunction audit(target, key, descriptor) {\n  last = descriptor\n  last.value = logged(last.value)\n}",
+        "function audit(target, key, descriptor?: any) {\n  descriptor!.value = logged(descriptor!.value)\n}",
+        "function audit(target, key, descriptor) {\n  (descriptor as any).value = logged(descriptor.value)\n}",
+    ] {
+        let code = format!("{JAVASCRIPT}{}", audited(audit));
+        if found(&[("a.ts", code)], &["gone()"]).is_empty() {
+            wrong.push(audit);
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Another write of a decorator gives no code to the function under it.
+#[test]
+fn a_decorator_of_typescript_that_writes_something_else() {
+    let mut wrong = Vec::new();
+    for audit in [
+        "function audit(...args) {\n  const text = 'body'\n  args[2].enumerable = true\n}",
+        "function audit(target, key, descriptor) {\n  const text = 'body'\n  let other = descriptor\n  other = descriptor\n  other.enumerable = false\n}",
+        "const names = {}\nfunction audit(target, key, descriptor) {\n  const text = 'body'\n  names[key] = logged(kept)\n}",
+        "const cache = { value: null }\nfunction audit(...args) {\n  const text = 'body'\n  const [, key] = args\n  cache.value = key\n}",
+    ] {
+        let code = format!("{JAVASCRIPT}{}", audited(audit));
+        let found = found(&[("a.ts", code)], &["gone()", "'body'"]);
+        if !found.is_empty() {
+            wrong.push((audit, found));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 #[test]
 fn a_new_object_of_python_runs_its_methods() {
     let methods = |name: &str, code: &str, of: &str| {

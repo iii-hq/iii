@@ -467,14 +467,16 @@ impl<'a> Scanner<'a> {
         let mut is_known = true;
         let mut values = lang.returned(maker);
         let returned = values.len();
-        let is_local = |name: &N<'a>| {
-            let bound = lang.bound(&self.scopes[file], *name);
-            matches!(bound, Some(Bound::Value(_, scope)) if within(scope, maker))
+        // Not a name of the file with one value: `cache.value = ..`.
+        let can_be_param = |name: &N<'a>| match lang.bound(&self.scopes[file], *name) {
+            Some(Bound::Value(_, scope)) => within(scope, maker),
+            Some(Bound::Outside) => name.text() == "arguments",
+            bound => bound.is_some(),
         };
         if calls == 0 {
             // `descriptor.value = logged(save)`, `cls.save = logged(cls.save)`, also by another
-            // name in the decorator.
-            let is_part = |name: &N<'a>| is_param(name) || !is_inner(name) && is_local(name);
+            // name: `args[2].value = ..`.
+            let is_part = |name: &N<'a>| is_param(name) || !is_inner(name) && can_be_param(name);
             values.extend(lang.assigned(maker, &is_part, true));
         }
         let mut is_sure = true;

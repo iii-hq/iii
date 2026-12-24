@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::javascript::{FUNCTIONS, WRAPPERS};
+use super::javascript::{FUNCTIONS, WRAPPERS, inside};
 use super::{Bound, Key, Lang, Part, Scopes, Shapes, javascript, python};
 use crate::tree::{N, called, last_part, text};
 
@@ -521,7 +521,7 @@ impl Lang {
             .collect()
     }
 
-    /// The first object of a member: `target` of `target[key].value`.
+    /// The first object of a member: `target` of `target[key].value` and of `(target as any).value`.
     pub(crate) fn root_of(self, member: N) -> N {
         const MEMBERS: [&str; 4] = [
             "attribute",
@@ -533,7 +533,7 @@ impl Lang {
         while first.is(&MEMBERS)
             && let Some(object) = first.field("object").or(first.field("value"))
         {
-            first = object;
+            first = inside(object);
         }
         first
     }
