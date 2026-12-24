@@ -442,7 +442,10 @@ function: its types, its calls, and its grade.
   `self.put = logged(save)`, reaches `save` and the function that `logged` gives, when the code calls
   the field or gives it to other code. The code of a function that gives data, as `connect` of
   `self.db = connect()`, does not count. When the scan cannot tell what the function gives, all of its
-  code counts.
+  code counts. The return type of TypeScript can say that a function gives data (`: string`). The one
+  of Python (`-> str`) cannot, because Python does not check it. When more than 64 calls can give the
+  function of one name, no function of the worker is `confirmed`, and a warning names the first of
+  these places.
 - JavaScript, TypeScript, and Python: when the files need more than 100 million steps, the scan
   does not read the ones that need the most, and a warning names each file. Each function with a
   handler in the language of such a file is `unknown`, and the start has an `unknown` item.
