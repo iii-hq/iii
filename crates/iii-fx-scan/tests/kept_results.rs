@@ -384,9 +384,25 @@ fn a_member_keeps_data_that_the_maker_takes() {
         "const store: any = { put: (() => { gone(); return { url: 'x' } })() }",
         "function first(url: any) { gone(); return [url, 'x'].pop() }\nconst store: any = { put: first('y') }",
         "function first(url: any) { gone(); const rows = [{ url }]; return rows.find((row) => row.url) }\nconst store: any = { put: first('y') }",
+        "function make(call: any) { const all = ['x'], other = [logged(call)]; other.pop(); return all.pop() }\nconst store: any = { put: make(save) }",
+        "function first() { gone(); return [/* the first */ 'x'].pop() }\nconst store: any = { put: first() }",
     ];
     let typescript: Vec<_> = typescript.map(|code| (code, "store.put(x)")).into();
     assert_eq!(wrong("a.ts", &typescript, false), Vec::<&str>::new());
+}
+
+/// A list with more things than the scan reads: all the code of the maker counts.
+#[test]
+fn a_maker_that_takes_from_a_long_list() {
+    for count in [1, 63, 64, 65, 200] {
+        let things = "'x', ".repeat(count);
+        let code = format!(
+            "function make(call: any) {{ return [{things}logged(call)].pop() }}\n\
+             const store: any = {{ put: make(save) }}"
+        );
+        let found = wrong("a.ts", &[(&code, "store.put(x)")], true);
+        assert_eq!(found, [""; 0], "{count}");
+    }
 }
 
 /// Python does not check the type that a function states: what it gives decides.
@@ -448,4 +464,19 @@ fn a_member_with_many_makers() {
         limits || has_gone(&[("a.ts", &code)])
     };
     assert_eq!([3, 60, 70, 300].map(limits), [true; 4]);
+    // Each one is a call of the same name, so the scan finds all of them again from each one.
+    let has_doubt = |count: usize| {
+        let many: String = (0..count)
+            .map(|n| format!("const kit{n}: any = {{ wrap: kit0.wrap({n}) }}\n"))
+            .collect();
+        let code = format!(
+            "{TYPESCRIPT}{many}const store: any = {{ put: kit0.wrap(save) }}\n\
+             iii.registerFunction('w::f', async (x: any) => {{ return store.put(x) }})\n"
+        );
+        let folder = tempfile::tempdir().expect("a folder");
+        std::fs::write(folder.path().join("a.ts"), &code).expect("write");
+        let doubts = scan(folder.path(), None).expect("the scan").doubts;
+        doubts.iter().any(|doubt| doubt.limits)
+    };
+    assert_eq!([2, 63, 64].map(has_doubt), [false, false, true]);
 }

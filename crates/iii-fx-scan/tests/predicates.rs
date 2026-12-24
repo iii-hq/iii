@@ -1091,6 +1091,15 @@ fn rust() {
                 LIMITS,
             ),
             (
+                "a closure of the attribute with a pattern for its input",
+                "#[iii_sdk::function(function_id = \"w::a\", trace_payloads_when = |(_)| is_on())]\n\
+                 async fn a(e: Value) -> Result<Value, Error> { Ok(e) }\n\
+                 fn is_on() -> bool { log(); true }\n\
+                 fn register(iii: &IIIClient) {}",
+                &[],
+                LIMITS,
+            ),
+            (
                 "a closure of the attribute with no name for its input",
                 "#[iii_sdk::function(function_id = \"w::a\", trace_payloads_when = |_| is_on())]\n\
                  async fn a(e: Value) -> Result<Value, Error> { Ok(e) }\n\
@@ -1128,6 +1137,60 @@ fn rust() {
                  fn register(iii: &IIIClient) {}",
                 &[],
                 LIMITS,
+            ),
+            (
+                "an enum of the worker with the name `String`",
+                "#[iii_sdk::function(function_id = \"w::a\", trace_payloads_when = |input| make(input).get())]\n\
+                 async fn a(e: Value) -> Result<Value, Error> { Ok(e) }\n\
+                 enum String { Kept }\n\
+                 impl String { fn get(&self) -> bool { log(); true } }\n\
+                 fn make(input: &Value) -> String { String::Kept }\n\
+                 fn register(iii: &IIIClient) {}",
+                &[],
+                LIMITS,
+            ),
+            (
+                "a union of the worker with the name `String`",
+                "#[iii_sdk::function(function_id = \"w::a\", trace_payloads_when = |input| make(input).get())]\n\
+                 async fn a(e: Value) -> Result<Value, Error> { Ok(e) }\n\
+                 union String { kept: u8 }\n\
+                 impl String { fn get(&self) -> bool { log(); true } }\n\
+                 fn make(input: &Value) -> String { String { kept: 0 } }\n\
+                 fn register(iii: &IIIClient) {}",
+                &[],
+                LIMITS,
+            ),
+            (
+                "another type with the name `String`",
+                "#[iii_sdk::function(function_id = \"w::a\", trace_payloads_when = |input| make(input).get())]\n\
+                 async fn a(e: Value) -> Result<Value, Error> { Ok(e) }\n\
+                 type String = kit::Rule;\n\
+                 fn make(input: &Value) -> String { kit::rule() }\n\
+                 fn register(iii: &IIIClient) {}",
+                &[],
+                LIMITS,
+            ),
+            (
+                "an enum of the worker with the name `Option`",
+                "#[iii_sdk::function(function_id = \"w::a\", trace_payloads_when = |input| make(input).get())]\n\
+                 async fn a(e: Value) -> Result<Value, Error> { Ok(e) }\n\
+                 enum Option<T> { Kept(T) }\n\
+                 impl Option<&str> { fn get(&self) -> bool { log(); true } }\n\
+                 fn make(input: &Value) -> Option<&str> { Option::Kept(\"x\") }\n\
+                 fn register(iii: &IIIClient) {}",
+                &[],
+                LIMITS,
+            ),
+            (
+                "another name for `String`, and a field with it",
+                "#[iii_sdk::function(function_id = \"w::a\", trace_payloads_when = |input| is_public(input) && name(input).is_empty())]\n\
+                 async fn a(e: Value) -> Result<Value, Error> { Ok(e) }\n\
+                 type Name = String;\n\
+                 struct Row { name: String, other: Option<String> }\n\
+                 fn name(input: &Value) -> String { String::new() }\n\
+                 fn register(iii: &IIIClient) {}",
+                &[],
+                A,
             ),
             (
                 "a function that gives a `String`",
