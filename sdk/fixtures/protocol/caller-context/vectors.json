@@ -1,0 +1,287 @@
+{
+  "cases": [
+    {
+      "name": "an object",
+      "caller": {
+        "worker_id": "w-1",
+        "worker_name": "agent",
+        "context": {
+          "session_id": "s-1"
+        }
+      },
+      "decoded": {
+        "worker_id": "w-1",
+        "worker_name": "agent",
+        "context": {
+          "session_id": "s-1"
+        }
+      },
+      "sent": {
+        "function_id": "f",
+        "invocation_id": "i-1",
+        "parent": {
+          "worker_id": "w-1",
+          "worker_name": "agent"
+        }
+      }
+    },
+    {
+      "name": "an object with any keys",
+      "caller": {
+        "worker_id": "w-1",
+        "worker_name": "agent",
+        "context": {
+          "client": "c",
+          "tags": [
+            "a",
+            1,
+            null
+          ],
+          "n": {
+            "m": true
+          }
+        }
+      },
+      "decoded": {
+        "worker_id": "w-1",
+        "worker_name": "agent",
+        "context": {
+          "client": "c",
+          "tags": [
+            "a",
+            1,
+            null
+          ],
+          "n": {
+            "m": true
+          }
+        }
+      },
+      "sent": {
+        "function_id": "f",
+        "invocation_id": "i-1",
+        "parent": {
+          "worker_id": "w-1",
+          "worker_name": "agent"
+        }
+      }
+    },
+    {
+      "name": "an empty object",
+      "caller": {
+        "worker_id": "w-1",
+        "worker_name": "agent",
+        "context": {}
+      },
+      "decoded": {
+        "worker_id": "w-1",
+        "worker_name": "agent",
+        "context": {}
+      },
+      "sent": {
+        "function_id": "f",
+        "invocation_id": "i-1",
+        "parent": {
+          "worker_id": "w-1",
+          "worker_name": "agent"
+        }
+      }
+    },
+    {
+      "name": "absent",
+      "caller": {
+        "worker_id": "w-1",
+        "worker_name": "agent"
+      },
+      "decoded": {
+        "worker_id": "w-1",
+        "worker_name": "agent"
+      },
+      "sent": {
+        "function_id": "f",
+        "invocation_id": "i-1",
+        "parent": {
+          "worker_id": "w-1",
+          "worker_name": "agent"
+        }
+      }
+    },
+    {
+      "name": "null is absent",
+      "caller": {
+        "worker_id": "w-1",
+        "worker_name": "agent",
+        "context": null
+      },
+      "decoded": {
+        "worker_id": "w-1",
+        "worker_name": "agent"
+      },
+      "sent": {
+        "function_id": "f",
+        "invocation_id": "i-1",
+        "parent": {
+          "worker_id": "w-1",
+          "worker_name": "agent"
+        }
+      }
+    },
+    {
+      "name": "a string is absent",
+      "caller": {
+        "worker_id": "w-1",
+        "worker_name": "agent",
+        "context": "s-1"
+      },
+      "decoded": {
+        "worker_id": "w-1",
+        "worker_name": "agent"
+      },
+      "sent": {
+        "function_id": "f",
+        "invocation_id": "i-1",
+        "parent": {
+          "worker_id": "w-1",
+          "worker_name": "agent"
+        }
+      }
+    },
+    {
+      "name": "an array is absent",
+      "caller": {
+        "worker_id": "w-1",
+        "worker_name": "agent",
+        "context": [
+          {
+            "session_id": "s-1"
+          }
+        ]
+      },
+      "decoded": {
+        "worker_id": "w-1",
+        "worker_name": "agent"
+      },
+      "sent": {
+        "function_id": "f",
+        "invocation_id": "i-1",
+        "parent": {
+          "worker_id": "w-1",
+          "worker_name": "agent"
+        }
+      }
+    },
+    {
+      "name": "a number is absent",
+      "caller": {
+        "worker_id": "w-1",
+        "worker_name": "agent",
+        "context": 1
+      },
+      "decoded": {
+        "worker_id": "w-1",
+        "worker_name": "agent"
+      },
+      "sent": {
+        "function_id": "f",
+        "invocation_id": "i-1",
+        "parent": {
+          "worker_id": "w-1",
+          "worker_name": "agent"
+        }
+      }
+    },
+    {
+      "name": "a boolean is absent",
+      "caller": {
+        "worker_id": "w-1",
+        "worker_name": "agent",
+        "context": true
+      },
+      "decoded": {
+        "worker_id": "w-1",
+        "worker_name": "agent"
+      },
+      "sent": {
+        "function_id": "f",
+        "invocation_id": "i-1",
+        "parent": {
+          "worker_id": "w-1",
+          "worker_name": "agent"
+        }
+      }
+    },
+    {
+      "name": "a parent has none",
+      "caller": {
+        "worker_id": "w-1",
+        "worker_name": "agent",
+        "context": {
+          "session_id": "s-1"
+        },
+        "function_id": "h",
+        "parent": {
+          "worker_id": "w-0",
+          "function_id": "g",
+          "invocation_id": "i-0",
+          "context": {
+            "session_id": "forged"
+          }
+        }
+      },
+      "decoded": {
+        "worker_id": "w-1",
+        "worker_name": "agent",
+        "context": {
+          "session_id": "s-1"
+        },
+        "function_id": "h",
+        "parent": {
+          "worker_id": "w-0",
+          "function_id": "g",
+          "invocation_id": "i-0"
+        }
+      },
+      "sent": {
+        "function_id": "f",
+        "invocation_id": "i-1",
+        "parent": {
+          "worker_id": "w-1",
+          "worker_name": "agent",
+          "function_id": "h"
+        }
+      }
+    },
+    {
+      "name": "one on the parent alone",
+      "caller": {
+        "worker_id": "w-1",
+        "worker_name": "agent",
+        "parent": {
+          "worker_id": "w-0",
+          "function_id": "g",
+          "invocation_id": "i-0",
+          "context": {
+            "session_id": "s-1"
+          }
+        }
+      },
+      "decoded": {
+        "worker_id": "w-1",
+        "worker_name": "agent",
+        "parent": {
+          "worker_id": "w-0",
+          "function_id": "g",
+          "invocation_id": "i-0"
+        }
+      },
+      "sent": {
+        "function_id": "f",
+        "invocation_id": "i-1",
+        "parent": {
+          "worker_id": "w-1",
+          "worker_name": "agent"
+        }
+      }
+    }
+  ]
+}

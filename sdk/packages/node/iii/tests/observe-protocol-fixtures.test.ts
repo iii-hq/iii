@@ -688,16 +688,16 @@ describe('engine → worker: the SDK decodes without loss', () => {
       activation: null,
     })
     expect(invoke).toEqual({ function_id: 'f', data: 1, caller: { worker_id: 'w', parent: { worker_id: 'p' } } })
-    // `context` is an object on the caller alone
-    const context = { session_id: 's-1' }
-    expect(wire.decodeCaller({ worker_id: 'w', context, parent: { worker_id: 'p', context } })).toEqual({
-      worker_id: 'w',
-      context,
-      parent: { worker_id: 'p' },
-    })
-    for (const malformed of ['s-1', ['s-1'], 1, null]) {
-      expect(wire.decodeCaller({ worker_id: 'w', context: malformed })).toEqual({ worker_id: 'w' })
-    }
+  })
+})
+
+describe('caller.context (sdk/fixtures/protocol/caller-context)', () => {
+  type Case = { name: string; caller: Json; decoded: Json; sent: Json }
+  const { cases } = JSON.parse(readFileSync(join(DIR, '../caller-context/vectors.json'), 'utf8')) as { cases: Case[] }
+  it.each(cases)('$name', ({ caller: received, decoded, sent }) => {
+    const caller = wire.decodeCaller(received)
+    expect(asJson(caller)).toEqual(decoded)
+    expect(asJson(wire.callerFor({ function_id: 'f', invocation_id: 'i-1', caller }))).toEqual(sent)
   })
 })
 

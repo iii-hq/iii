@@ -2,6 +2,7 @@ package iii
 
 import (
 	"encoding/json"
+	"os"
 	"testing"
 )
 
@@ -51,11 +52,39 @@ func TestCallerContext(t *testing.T) {
 	if got := stripCaller(&Caller{Context: json.RawMessage(`{}`)}); got != nil {
 		t.Errorf("nothing is left of a context alone: %+v", got)
 	}
+}
 
-	for _, malformed := range []string{`"s-1"`, `["s-1"]`, `1`, `null`} {
-		c := decodeCaller(json.RawMessage(`{"worker_id":"w","context":`+malformed+`}`), 0)
-		if c == nil || c.WorkerID != "w" || c.Context != nil {
-			t.Errorf("context %s: %+v", malformed, c)
+// The vectors every SDK runs: sdk/fixtures/protocol/caller-context.
+func TestCallerContextVectors(t *testing.T) {
+	raw, err := os.ReadFile("../../../fixtures/protocol/caller-context/vectors.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vectors struct {
+		Cases []struct {
+			Name                  string
+			Caller, Decoded, Sent json.RawMessage
 		}
+	}
+	if err := json.Unmarshal(raw, &vectors); err != nil || len(vectors.Cases) == 0 {
+		t.Fatalf("no cases: %v", err)
+	}
+	for _, c := range vectors.Cases {
+		t.Run(c.Name, func(t *testing.T) {
+			caller := decodeCaller(c.Caller, 0)
+			decoded, err := json.Marshal(caller)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertJSONEqual(t, "decoded", decoded, c.Decoded)
+			outbound := callerFor(&invocation{functionID: "f", invocationID: "i-1", caller: caller})
+			for name, sent := range map[string]*Caller{"sent": outbound, "reported": reportCaller(outbound)} {
+				got, err := json.Marshal(sent)
+				if err != nil {
+					t.Fatal(err)
+				}
+				assertJSONEqual(t, name, got, c.Sent)
+			}
+		})
 	}
 }

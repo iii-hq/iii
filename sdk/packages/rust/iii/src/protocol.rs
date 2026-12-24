@@ -631,6 +631,14 @@ where
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
+/// An object; anything else reads as absent instead of failing the frame.
+fn object_or_absent<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<Value>::deserialize(deserializer)?.filter(Value::is_object))
+}
+
 fn default_true() -> bool {
     true
 }
@@ -993,7 +1001,11 @@ pub struct Caller {
     /// Absent when the auth function said nothing, on a listener without one,
     /// on a call through an observer, and from an engine that does not support
     /// it. Absent means unknown, never allowed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "object_or_absent",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub context: Option<Value>,
     /// The handler the call was made from; absent for a top-level call.
     #[serde(default, skip_serializing_if = "Option::is_none")]

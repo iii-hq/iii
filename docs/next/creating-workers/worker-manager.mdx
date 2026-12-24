@@ -347,6 +347,9 @@ capture `caller` receive it too, and filters can read it:
   context in its own `caller`, whether the engine calls it or the observed function's worker does.
 - **It lasts as long as the connection.** The auth function runs once per connection, so revoking a
   token does not end the sessions already open with it.
+- **Return the same context for the same credential.** An SDK that reconnects sends the calls and
+  observer reports it still holds on the new connection, and they get that connection's context. A
+  client that is to act for someone else must be a new client.
 - **It turns local dispatch off.** A connection with a `caller_context` calls its own functions
   through the engine too, so that those calls carry the context. They then need the connection: a
   call made while it is down is sent on reconnect, and fails with `function_not_found` when it
