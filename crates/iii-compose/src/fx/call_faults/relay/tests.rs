@@ -394,6 +394,8 @@ async fn a_call_that_waits_at_the_end_is_of_its_own_case() {
 }
 
 /// The engine takes no message: the check ends with an error, and not with a grade.
+// Windows takes one send of any size into its own buffer, so this call goes on there.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_call_that_cannot_go_on_ends_the_check() {
     let (engine, relay) = bench().await;
