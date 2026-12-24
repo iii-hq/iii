@@ -362,12 +362,13 @@ Every listener, trusted or RBAC, accepts two more keys:
   disconnect, which frees its worker name, functions, and observers. The engine pings a session
   quiet for a third of it, and every SDK and browser answers, so an idle worker stays connected.
   A handler that blocks the thread of the connection for 40 s or longer cannot answer. With the
-  default, the worker can then lose its session: the engine stops the calls that the worker still
-  runs, and their callers get `invocation_stopped`. Each Rust handler runs on that thread. Code that
-  blocks the event loop of a Node worker, or of an `async` Python handler, does the same. A larger
-  value does not solve this: the Rust and Node SDKs also leave a connection that gave no frame for
-  60 s. In Rust, register the handler with `RegisterFunction::new_async`, and await the work that
-  blocks in `tokio::task::spawn_blocking`.
+  default, the worker can then lose its session: the engine no longer waits for the calls that the
+  worker still runs, and their callers get `invocation_stopped`. The handler itself does not stop,
+  so a caller that calls again can start the same work a second time. Each Rust handler runs on that
+  thread. Code that blocks the event loop of a Node worker, or of an `async` Python handler, does
+  the same. A larger value helps only when the handler blocks for less than 60 s: the Rust and Node
+  SDKs leave a connection that gave no frame for 60 s. In Rust, register the handler with
+  `RegisterFunction::new_async`, and await the work that blocks in `tokio::task::spawn_blocking`.
 - `worker_name_conflict`: with `wait`, a worker whose name another live connection holds stays
   connected and takes the name when that connection closes, instead of being rejected with
   `WORKER_NAMESPACE_CONFLICT`. See
