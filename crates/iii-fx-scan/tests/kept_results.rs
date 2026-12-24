@@ -524,6 +524,42 @@ fn a_maker_gives_back_what_it_put_into_an_object() {
     assert_eq!(wrong("a.py", &programs, true), [""; 0]);
 }
 
+/// The worker has a method `wrap` or `compose` that gives data. The one of an object that the scan
+/// does not know can give a function.
+#[test]
+fn a_method_of_another_object_has_the_name_of_one_of_the_worker() {
+    let own = "class Page { wrap(text: any) { return '<p>' + text } catch(error: any) {} compose(to: any) { return { to } } }";
+    let forms = [
+        "function make(kit: any, call: any) { return kit.wrap(logged(call)) }\nconst store: any = { put: make(library, save) }",
+        "function make(kit: any, call: any) { return kit.open().catch(() => logged(call)) }\nconst store: any = { put: make(library, save) }",
+        "class Store { put: any; constructor(kit: any) { this.put = kit.compose(logged)(save) } }\nconst store = new Store(library)",
+    ];
+    let programs: Vec<_> = (forms.iter())
+        .flat_map(|form| [form.to_string(), format!("{own}\n{form}")])
+        .collect();
+    let programs: Vec<_> = (programs.iter())
+        .map(|code| (code.as_str(), "store.put(x)"))
+        .collect();
+    assert_eq!(wrong("a.ts", &programs, true), [""; 0]);
+    // The method of the same object gives data.
+    let data = "class Page {\n  put: any\n  constructor() { this.put = this.text() }\n  \
+         text() { return this.each((x: any) => { gone(); return x }) }\n  \
+         each(of: any) { return '<p>' + of('x') }\n}\nconst store = new Page()";
+    assert_eq!(wrong("a.ts", &[(data, "store.put(x)")], false), [""; 0]);
+    let own = "class Page:\n    def wrap(self, text):\n        return '<p>'\n    def compose(self, to):\n        return {}\n";
+    let forms = [
+        "def make(kit, call):\n    return kit.wrap(logged(call))\nclass Store:\n    def __init__(self, kit):\n        self.put = make(kit, save)\nstore = Store(library)",
+        "class Store:\n    def __init__(self, kit):\n        self.put = kit.compose(logged)(save)\nstore = Store(library)",
+    ];
+    let programs: Vec<_> = (forms.iter())
+        .flat_map(|form| [form.to_string(), format!("{own}{form}")])
+        .collect();
+    let programs: Vec<_> = (programs.iter())
+        .map(|code| (code.as_str(), "store.put(x)"))
+        .collect();
+    assert_eq!(wrong("a.py", &programs, true), [""; 0]);
+}
+
 /// A list with more things than the scan reads: all the code of the maker counts.
 #[test]
 fn a_maker_that_takes_from_a_long_list() {

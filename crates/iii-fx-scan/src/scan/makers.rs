@@ -110,7 +110,7 @@ impl<'a> Scanner<'a> {
             }
             let named = self.functions_named(file, first);
             // `logged` of `compose(logged)(save)`, and of `wrap = compose(logged)`, `wrap(save)`
-            if !self.givers(&named).is_data {
+            if !self.givers(&named).is_data || self.is_of_other(file, first) {
                 let is_call = |of: &N| of.is(&CALLS);
                 let around = std::iter::successors(function.parent(), |of| of.parent());
                 let around = around.filter(|_| !is_first).find(is_call);
@@ -343,27 +343,43 @@ impl<'a> Scanner<'a> {
 
     /// What a call of `function` gives.
     fn given_by(&self, file: usize, function: N<'a>, look: &mut Look<'a>) -> Gives {
-        let (lang, scopes) = (self.langs[file], &self.scopes[file]);
+        let lang = self.langs[file];
         let (function, calls) = first_of(function);
         if function.is(lang.function_types()) {
             // `(() => { .. })()`
             return self.gives((file, function), look);
         }
         let named = self.functions_named(file, function);
-        if !named.functions.is_empty() {
-            let mut gives = Gives::Data;
-            for &of in &named.functions {
-                gives = gives.max(self.gives(of, look));
-                if gives == Gives::Function {
-                    break;
-                }
+        let mut own = Gives::Data;
+        for &of in &named.functions {
+            own = own.max(self.gives(of, look));
+            if own == Gives::Function {
+                break;
             }
-            return match gives {
-                // `retry(3)(run)`, when `retry(3)` gives no function of the worker
-                Gives::Argument | Gives::Result if calls > 0 => Gives::Function,
-                gives => gives,
-            };
         }
+        // `retry(3)(run)`, when `retry(3)` gives no function of the worker
+        if calls > 0 && [Gives::Argument, Gives::Result].contains(&own) {
+            own = Gives::Function;
+        }
+        if own == Gives::Function
+            || !named.functions.is_empty() && !self.is_of_other(file, function)
+        {
+            return own;
+        }
+        own.max(self.given_by_other(file, function))
+    }
+
+    /// The member can be of an object that has no code in the worker, also when the worker has a
+    /// method with its name: `limiter.wrap`, and not `this.wrap`.
+    fn is_of_other(&self, file: usize, member: N<'a>) -> bool {
+        const OWN: [&str; 4] = ["cls", "self", "super", "this"];
+        let member = self.langs[file].member(member);
+        member.is_some_and(|(object, _)| !OWN.contains(&object.text().as_str()))
+    }
+
+    /// What a call of `function` gives, when no function of the worker is known for it.
+    fn given_by_other(&self, file: usize, function: N<'a>) -> Gives {
+        let (lang, scopes) = (self.langs[file], &self.scopes[file]);
         if !self.classes_named(file, function).is_empty() || gives_data(function, lang) {
             return Gives::Data;
         }
