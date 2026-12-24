@@ -1342,6 +1342,16 @@ impl Engine {
         }
     }
 
+    /// Whether `worker_id` may still register: its `engine::workers::register`
+    /// has not arrived, or waits for a name another connection holds. The name
+    /// is stored before this turns false. In-process workers never wait.
+    pub(crate) fn registration_pending(&self, worker_id: &Uuid) -> bool {
+        matches!(
+            self.namespace_states.get(worker_id).as_deref(),
+            Some(NamespaceState::Pending(..))
+        )
+    }
+
     /// Queues `msg` when the connection's namespace is not known yet.
     /// Returns `true` when the message was queued and must not be dispatched.
     fn buffer_until_namespace_known(&self, worker: &WorkerConnection, msg: &Message) -> bool {

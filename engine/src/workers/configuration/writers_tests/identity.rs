@@ -55,6 +55,52 @@ async fn a_connection_with_no_name_is_never_a_writer() {
 }
 
 #[tokio::test]
+async fn a_worker_that_is_still_registering_is_told_to_retry() {
+    let f = fixture().await;
+    let mut billing = f.connect(None, Some("billing"));
+    let mut early = f.connect(None, None);
+    f.engine.begin_namespace_resolution(&early.worker);
+    f.engine.cancel_namespace_grace_timer(&early.worker.id);
+    owned_entry(&f, &mut billing).await;
+    for (function, input) in [
+        ("configuration::set", set("billing", 2, true)),
+        ("configuration::set", set("billing", 2, false)),
+        ("configuration::register", register("billing", 2, None)),
+        ("configuration::ensure", ensure("billing", None)),
+        ("configuration::migrate", migrate("billing", "moved")),
+        (
+            "configuration::register",
+            register("fresh", 1, Some(json!(["self"]))),
+        ),
+    ] {
+        refused(
+            f.call(&mut early, function, input).await,
+            "REGISTRATION_PENDING",
+            "retry",
+        );
+    }
+    assert!(f.worker.store.get("fresh").await.is_none());
+    f.call(
+        &mut early,
+        "configuration::register",
+        register("open", 1, None),
+    )
+    .await
+    .expect("an entry without a list needs no name");
+
+    // As when the grace period ends without a registration.
+    f.engine
+        .resolve_connection_namespace(&early.worker, "default")
+        .await;
+    refused(
+        f.call(&mut early, "configuration::set", set("billing", 2, true))
+            .await,
+        "NOT_A_WRITER",
+        "billing",
+    );
+}
+
+#[tokio::test]
 async fn self_is_stored_as_the_callers_name() {
     let f = fixture().await;
     let mut billing = f.connect(None, Some("billing"));

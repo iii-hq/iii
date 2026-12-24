@@ -10,9 +10,9 @@
 use uuid::Uuid;
 
 use crate::{
+    engine::Engine,
     observer::InvocationCtx,
     protocol::{DEFAULT_NAMESPACE, effective_namespace},
-    worker_connections::WorkerConnectionRegistry,
     workers::configuration::{store::StoreError, structs::ConfigurationEntry},
 };
 
@@ -41,13 +41,16 @@ pub enum WriteCaller {
     /// A caller is present but has no connection with a leased name.
     /// Never a writer on a listed entry.
     Unnamed,
+    /// A connection that has not finished registering, so its name is not
+    /// known yet. The same call can succeed later.
+    Registering,
 }
 
 impl WriteCaller {
     /// The caller of the invocation whose handler is running. Name and
     /// namespace are read from the connection in one lookup; a connection
     /// that has gone is no longer a writer.
-    pub fn current(workers: &WorkerConnectionRegistry) -> Self {
+    pub fn current(engine: &Engine) -> Self {
         let Some(ctx) = InvocationCtx::current() else {
             return Self::Engine;
         };
@@ -61,21 +64,20 @@ impl WriteCaller {
         else {
             return Self::Unnamed;
         };
-        workers
-            .workers
-            .get(&worker_id)
-            .and_then(|worker| {
-                let worker = worker.value();
-                worker
-                    .name
-                    .as_ref()
-                    .filter(|name| crate::workers::engine_fn::leases_worker_name(name))
-                    .map(|name| Self::Worker {
-                        namespace: effective_namespace(&worker.namespace).to_string(),
-                        name: name.clone(),
-                    })
-            })
-            .unwrap_or(Self::Unnamed)
+        // Read before the name, which is stored first: a registration that
+        // finishes in between is seen by its name.
+        let pending = engine.registration_pending(&worker_id);
+        let Some(worker) = engine.worker_registry.workers.get(&worker_id) else {
+            return Self::Unnamed;
+        };
+        match &worker.name {
+            Some(name) if crate::workers::engine_fn::leases_worker_name(name) => Self::Worker {
+                namespace: effective_namespace(&worker.namespace).to_string(),
+                name: name.clone(),
+            },
+            None if pending => Self::Registering,
+            _ => Self::Unnamed,
+        }
     }
 
     /// Use the short spelling only when it decodes to this same worker.
@@ -98,7 +100,7 @@ impl WriteCaller {
         };
         match self {
             Self::Engine => true,
-            Self::Unnamed => false,
+            Self::Unnamed | Self::Registering => false,
             Self::Worker { namespace, name } => writers
                 .iter()
                 .any(|writer| writer_parts(writer) == Some((namespace.as_str(), name.as_str()))),
@@ -109,6 +111,9 @@ impl WriteCaller {
     pub fn check(&self, entry: &ConfigurationEntry) -> Result<(), StoreError> {
         if self.may_write(entry.writers.as_deref()) {
             return Ok(());
+        }
+        if *self == Self::Registering {
+            return Err(StoreError::RegistrationPending);
         }
         Err(StoreError::NotAWriter {
             id: entry.id.clone(),
@@ -161,6 +166,9 @@ impl WriteCaller {
                 }
                 if writer != SELF {
                     return Ok(writer);
+                }
+                if *self == Self::Registering {
+                    return Err(StoreError::RegistrationPending);
                 }
                 self.writer_name().ok_or_else(|| {
                     StoreError::InvalidWriters(

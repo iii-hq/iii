@@ -175,6 +175,11 @@ without an auth function binds no names. Engine releases and prereleases through
 Before you rely on `writers` to keep other workers out, bind names on every listener and proxy
 they can reach.
 
+SDKs register a worker's name in the background, so a call made right after connecting can reach
+the engine before the name does. A write that depends on the name then returns
+`REGISTRATION_PENDING`. Retry it. On a listener with `worker_name_conflict: wait`, this lasts until
+the connection that holds the name closes.
+
 The list applies from the moment the store accepts it. If a memory-only override was already
 active, creating the entry with `register` or `ensure` keeps that override. The list governs
 subsequent writes. To cover startup overrides, define the list in the entry's file before startup.
@@ -186,6 +191,11 @@ can differ from the project's. Without an explicit `config_name`, Compose calls
 a non-null merged value with `flush: false`, even without a `config_override`. A refusal
 stops the worker from starting. Listing the daemon grants it the same write access as any
 other listed worker.
+
+On a listener with `middleware_function_id`, the middleware forwards each call itself, so the check
+sees the worker that hosts the middleware, not the one that made the call. A listed worker is
+refused there, and `self` stores the middleware worker's name. Listing the middleware worker lets
+through every write it forwards, so don't list it.
 
 A worker can set the list when it creates an entry. In a call, `self` stands for the calling
 worker. The engine stores the worker's name, including the namespace when needed. In `default`,

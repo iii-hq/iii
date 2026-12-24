@@ -171,6 +171,10 @@ pub enum StoreError {
         "configuration '{id}' names the workers that may write it, and {caller} is not one of them"
     )]
     NotAWriter { id: String, caller: String },
+    #[error(
+        "the calling worker has not finished registering, so its name is not known yet; retry the call"
+    )]
+    RegistrationPending,
     #[error("invalid writers: {0}")]
     InvalidWriters(String),
     #[error(

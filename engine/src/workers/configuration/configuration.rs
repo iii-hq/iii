@@ -172,7 +172,7 @@ impl ConfigurableWorker for ConfigurationWorker {
 impl ConfigurationWorker {
     /// The caller of the running write, for its entry's `writers`.
     fn write_caller(&self) -> WriteCaller {
-        WriteCaller::current(&self.engine.worker_registry)
+        WriteCaller::current(&self.engine)
     }
 
     /// Construct a worker with explicit pieces — used by tests so they don't
@@ -329,6 +329,7 @@ fn store_error_to_failure(err: StoreError) -> ErrorBody {
         StoreError::SchemaInvalid(_) => "SCHEMA_INVALID",
         StoreError::SchemaUnavailable(_) => "SCHEMA_UNAVAILABLE",
         StoreError::NotAWriter { .. } => "NOT_A_WRITER",
+        StoreError::RegistrationPending => "REGISTRATION_PENDING",
         StoreError::InvalidWriters(_) => "INVALID_WRITERS",
         StoreError::WritersMismatch { .. } => "WRITERS_MISMATCH",
         StoreError::Adapter(_) => "ADAPTER_ERROR",
