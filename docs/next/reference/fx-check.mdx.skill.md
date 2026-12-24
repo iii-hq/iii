@@ -1735,7 +1735,7 @@ the worker folder.
 
 The check refuses these with `FX_BAD_REQUEST`, before it builds a worker:
 
-- a file that is not there, that is not a regular file, or that is out of the worker folder, also
+- a file that does not exist, a folder or a device, and a file that is out of the worker folder, also
   behind a link;
 - a file that git ignores, and one with a name on its path that the upload leaves out: a name that
   starts with a dot, such as `.env`, or `target`, `node_modules` and `effects.json`;
