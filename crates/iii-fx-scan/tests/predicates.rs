@@ -1044,6 +1044,62 @@ fn rust() {
                 A,
             ),
             (
+                "a type for the input of a closure of the attribute",
+                "#[iii_sdk::function(function_id = \"w::a\", trace_payloads_when = |input: &Value| -> bool { is_public(input) })]\n\
+                 async fn a(e: Value) -> Result<Value, Error> { Ok(e) }\n\
+                 fn other() {}\n\
+                 fn register(iii: &IIIClient) {}",
+                &[],
+                A,
+            ),
+            (
+                "the path of the type for the input of a closure of the attribute",
+                "#[iii_sdk::function(function_id = \"w::a\", trace_payloads_when = move |input: &serde_json::Value| is_public(input))]\n\
+                 async fn a(e: Value) -> Result<Value, Error> { Ok(e) }\n\
+                 fn other() {}\n\
+                 fn register(iii: &IIIClient) {}",
+                &[],
+                A,
+            ),
+            (
+                "a type for the input, and a closure that only reads",
+                "#[iii_sdk::function(function_id = \"w::a\", trace_payloads_when = |input: &Value| input[\"db\"] == \"public\")]\n\
+                 async fn a(e: Value) -> Result<Value, Error> { Ok(e) }\n\
+                 fn other() {}\n\
+                 fn register(iii: &IIIClient) {}",
+                &[],
+                NONE,
+            ),
+            (
+                "a type for the input, and a function of a library",
+                "#[iii_sdk::function(function_id = \"w::a\", trace_payloads_when = |input: &Value| kit::admits(input))]\n\
+                 async fn a(e: Value) -> Result<Value, Error> { Ok(e) }\n\
+                 fn other() {}\n\
+                 fn register(iii: &IIIClient) {}",
+                &[],
+                LIMITS,
+            ),
+            (
+                "a type for the input, and a type of the worker",
+                "#[iii_sdk::function(function_id = \"w::a\", trace_payloads_when = |input: &Value| make(input).get())]\n\
+                 async fn a(e: Value) -> Result<Value, Error> { Ok(e) }\n\
+                 struct Rule;\n\
+                 impl Rule { fn get(&self) -> bool { log(); true } }\n\
+                 fn make(input: &Value) -> Rule { Rule }\n\
+                 fn register(iii: &IIIClient) {}",
+                &[],
+                LIMITS,
+            ),
+            (
+                "a closure of the attribute with no name for its input",
+                "#[iii_sdk::function(function_id = \"w::a\", trace_payloads_when = |_| is_on())]\n\
+                 async fn a(e: Value) -> Result<Value, Error> { Ok(e) }\n\
+                 fn is_on() -> bool { log(); true }\n\
+                 fn register(iii: &IIIClient) {}",
+                &[],
+                A,
+            ),
+            (
                 "functions that give plain values to a closure of the attribute",
                 "#[iii_sdk::function(function_id = \"w::a\", trace_payloads_when = |input| db_of(input).len() > 1 && is_public(input) && kind(input) == \"db\" && input[\"db\"].is_string())]\n\
                  async fn a(e: Value) -> Result<Value, Error> { Ok(e) }\n\
