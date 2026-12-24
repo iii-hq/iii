@@ -19,9 +19,16 @@ use uuid::Uuid;
 
 use super::{Deps, FnKey, Observer, ObserverRegistry};
 use crate::{
-    engine::fx_graph::{EndpointEvidence, RouteEvidence, RouteInput},
+    engine::{
+        ENQUEUE_PROVIDER_FUNCTION_ID,
+        fx_graph::{EndpointEvidence, RouteEvidence, RouteInput},
+    },
     function::HandlerFn,
-    fx::{context::FxPath, function_policy::ReferencePlan, route::RouteCheck},
+    fx::{
+        context::FxPath,
+        function_policy::ReferencePlan,
+        route::{RouteCheck, projected_job},
+    },
     protocol::ErrorBody,
     worker_connections::WorkerConnection,
 };
@@ -305,6 +312,48 @@ impl ObserverRegistry {
         }
     }
 
+    /// Whether each activation of `observer` is checked.
+    pub(super) fn checks_activations(deps: &Deps, observer: &Observer) -> bool {
+        deps.workers.has_fx_scope()
+            || deps.fx.has_policy()
+            || queues(observer)
+                && observer
+                    .observing()
+                    .session
+                    .is_some_and(|session| session.fx_seal.is_some())
+    }
+
+    /// The seal of the creator, for an observer that calls the queue provider. An event gives the
+    /// names of the job and not its data: a read of its own configuration entry stays closed.
+    fn check_sealed_job(
+        observer: &Observer,
+        job: impl FnOnce() -> serde_json::Value,
+    ) -> Result<(), ErrorBody> {
+        if !queues(observer) {
+            return Ok(());
+        }
+        let observing = observer.observing();
+        let Some(session) = observing.session else {
+            return Ok(());
+        };
+        let Some(bond) = &session.fx_seal else {
+            return Ok(());
+        };
+        session
+            .engine
+            .check_sealed_job(&session, Some(&observer.target.0), &job())
+            .map_err(|refused| {
+                session.engine.log_sealed_refusal(
+                    bond,
+                    observing.connection,
+                    refused.namespace,
+                    refused.function_id,
+                    "observer",
+                );
+                refused.error
+            })
+    }
+
     /// Check an event before it can consume a fire or enter the activation queue,
     /// and again against the exact handler the activation will dispatch to.
     pub(super) fn check_fx_activation(
@@ -315,6 +364,7 @@ impl ObserverRegistry {
         handler: &Arc<HandlerFn>,
         project: &mut dyn FnMut(&ReferencePlan) -> serde_json::Value,
     ) -> Result<Option<FxPath>, ErrorBody> {
+        Self::check_sealed_job(observer, || projected_job(project))?;
         let scope = self.fx_observer_scope(deps, observer)?;
         if let Some(scope) = &scope {
             source.check_read(&observer.function, scope)?;
@@ -354,6 +404,7 @@ impl ObserverRegistry {
             .functions
             .get_handler(&target.0, &target.1)
             .ok_or_else(|| target_not_found(target))?;
+        Self::check_sealed_job(observer, || payload.clone())?;
         let scope = self.fx_observer_scope(deps, observer)?;
         if let Some(scope) = &scope {
             self.current_source(&observer.function)
@@ -375,6 +426,10 @@ impl ObserverRegistry {
         )?;
         Ok((handler, path))
     }
+}
+
+fn queues(observer: &Observer) -> bool {
+    observer.target.1 == ENQUEUE_PROVIDER_FUNCTION_ID
 }
 
 pub(super) fn target_not_found((namespace, function): &FnKey) -> ErrorBody {

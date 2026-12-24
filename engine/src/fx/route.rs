@@ -95,22 +95,15 @@ impl RouteCheck<'_> {
                 Ok(true)
             }
             RouteInput::Projected(project) => {
-                let job = project(&ReferencePlan::object([
-                    ("function_id", true, ReferencePlan::Reference),
-                    ("namespace", false, ReferencePlan::Reference),
-                ]));
+                let job = project(&names());
                 let Some((namespace, function_id)) = target(&job) else {
                     return Ok(false);
-                };
-                let mut data = |plan: &ReferencePlan| {
-                    let mut job = project(&ReferencePlan::object([("data", false, plan.clone())]));
-                    job.get_mut("data").map(Value::take).unwrap_or_default()
                 };
                 self.job(
                     namespace,
                     function_id,
                     Some(path),
-                    RouteInput::Projected(&mut data),
+                    RouteInput::Projected(&mut |plan| data(project, plan)),
                 )?;
                 Ok(true)
             }
@@ -118,10 +111,31 @@ impl RouteCheck<'_> {
     }
 }
 
+fn names() -> ReferencePlan {
+    ReferencePlan::object([
+        ("function_id", true, ReferencePlan::Reference),
+        ("namespace", false, ReferencePlan::Reference),
+    ])
+}
+
+fn data(project: &mut dyn FnMut(&ReferencePlan) -> Value, plan: &ReferencePlan) -> Value {
+    let mut job = project(&ReferencePlan::object([("data", false, plan.clone())]));
+    job.get_mut("data").map(Value::take).unwrap_or_default()
+}
+
+/// A job with only what names its function, and the function of a job in its data.
+pub(crate) fn projected_job(project: &mut dyn FnMut(&ReferencePlan) -> Value) -> Value {
+    let mut job = project(&names());
+    if job.get("function_id").and_then(Value::as_str) == Some(ENQUEUE_PROVIDER_FUNCTION_ID) {
+        job["data"] = projected_job(&mut |plan| data(project, plan));
+    }
+    job
+}
+
 /// The namespace and the id of the function that a job names, read as the queue worker reads them:
 /// no namespace, and `null`, is `default`. A projected job has `null` also for another type, which
 /// the queue worker refuses.
-fn target(job: &Value) -> Option<(&str, &str)> {
+pub(crate) fn target(job: &Value) -> Option<(&str, &str)> {
     let function_id = job.get("function_id")?.as_str()?;
     let namespace = match job.get("namespace") {
         None | Some(Value::Null) => DEFAULT_NAMESPACE,

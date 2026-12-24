@@ -234,7 +234,7 @@ impl Engine {
         FxCheckOutput { scopes, decisions }
     }
 
-    fn preview_fx_route(
+    pub(crate) fn preview_fx_route(
         &self,
         session: Option<(Uuid, &Session)>,
         caller: Option<Uuid>,
@@ -254,7 +254,8 @@ impl Engine {
                 function_id,
                 &payload,
                 false,
-            )?;
+            )
+            .map_err(|refused| refused.error)?;
             if let Some(middleware) =
                 self.invoke_middleware(session, namespace, function_id, caller)
             {

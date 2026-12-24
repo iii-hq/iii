@@ -772,6 +772,31 @@ impl Engine {
             && !adapter
     }
 
+    /// What opens a function that [`Self::sealed_allows`] refuses, for its message: a worker of
+    /// the bound namespace that registers it. Empty when that is no answer: the engine hosts it, or
+    /// calls of it always go to `default`. It does not say whether a worker has the function.
+    pub(crate) fn sealed_refusal_hint(
+        &self,
+        bond: &SealBond,
+        requested_ns: Option<&str>,
+        function_id: &str,
+    ) -> String {
+        if bond.check
+            || requested_ns.unwrap_or(DEFAULT_NAMESPACE) == bond.namespace
+            || !sealed_may_register(function_id)
+            || function_id.starts_with("engine::")
+            || function_id.starts_with("configuration::")
+            || self.hosts_in_default(function_id)
+        {
+            return String::new();
+        }
+        format!(
+            ": run the worker of that function in namespace '{}', and name that namespace in the \
+             call",
+            bond.namespace
+        )
+    }
+
     /// Whether a connection bound to `bond` may call `function_id` with `data` as a call of
     /// its own configuration entry ([`SealBond::calls_own_configuration`]), to the function
     /// the engine hosts now (a worker cannot take an id the engine hosts), never a worker's

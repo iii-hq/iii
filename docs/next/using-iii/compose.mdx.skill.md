@@ -1535,6 +1535,10 @@ The seal opens only these functions to the worker:
 - `configuration::on-updated`, only as the source of an observer, never as a call. The engine
   narrows the observer to the events of the `III_CONFIG_NAME` entry, whatever filters it gives.
 
+A job in a queue opens no more than a call. The seal checks the function that the job names, in the
+namespace that it names, for the action `Enqueue` and for a direct call of `engine::queue::enqueue`.
+A job for a function that no worker registered yet is refused.
+
 Every other function is refused with `FORBIDDEN`, and the refusal names the fx seal. The engine logs
 each refusal at warn with the worker, the function id, and its namespace, once per connection,
 namespace, and function each minute. A run logs at most 32 such lines in a minute, whatever its

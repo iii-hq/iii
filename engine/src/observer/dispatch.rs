@@ -1807,7 +1807,7 @@ impl ObserverRegistry {
         }
         let mut fx_activation_id = None;
         if let Some(deps) = self.deps.get()
-            && (deps.workers.has_fx_scope() || deps.fx.has_policy())
+            && Self::checks_activations(deps, observer)
         {
             let (namespace, target) = &*observer.target;
             let Some((handler, encoded)) = deps.functions.get_handlers(namespace, target) else {

@@ -82,6 +82,15 @@ const MAX_FX_ADMISSION_FRAMES: usize = 4096;
 
 type FxAdmission = futures_util::future::BoxFuture<'static, anyhow::Result<()>>;
 
+/// A call that the session of its caller does not open: the call itself, or the one of the job
+/// that it queues.
+pub(crate) struct RefusedCall<'a> {
+    pub namespace: Option<&'a str>,
+    pub function_id: &'a str,
+    pub data: &'a Value,
+    pub error: ErrorBody,
+}
+
 /// Function provided by the standalone `queue` worker in each project
 /// namespace. The engine owns receipt generation and uses this function only
 /// as the durable transport boundary.
@@ -1825,14 +1834,20 @@ impl Engine {
     }
 
     /// `queued`: the call goes through a queue (`Enqueue`), and its consumer runs it later.
-    fn check_invoke_permission(
+    fn check_invoke_permission<'a>(
         &self,
         session: &Session,
-        namespace: Option<&str>,
-        function_id: &str,
-        data: &Value,
+        namespace: Option<&'a str>,
+        function_id: &'a str,
+        data: &'a Value,
         queued: bool,
-    ) -> Result<(), ErrorBody> {
+    ) -> Result<(), RefusedCall<'a>> {
+        let refused = |error| RefusedCall {
+            namespace,
+            function_id,
+            data,
+            error,
+        };
         let queues_own_write = crate::fx::seal::queues_own_write(function_id, queued);
         if session.fx_seal.as_ref().is_some_and(|bond| {
             (!queues_own_write
@@ -1842,16 +1857,18 @@ impl Engine {
                     && self.sealed_calls_about_own_function(bond, namespace, function_id, data))
         }) || self.is_function_allowed(session, namespace, function_id)
         {
+            if session.fx_seal.is_some() && function_id == ENQUEUE_PROVIDER_FUNCTION_ID {
+                return self.check_sealed_job(session, namespace, data);
+            }
             return Ok(());
         }
         // A sealed session reaches only what its seal opens: no RBAC grant changes that.
         if let Some(bond) = &session.fx_seal {
             let own = bond.calls_own_configuration(namespace, function_id, data);
             if own && let Some(unlisted) = bond.sets_unlisted_reference(function_id, data) {
-                return Err(crate::fx::seal::unlisted_write_refusal(&unlisted));
+                return Err(refused(crate::fx::seal::unlisted_write_refusal(&unlisted)));
             }
-            let refused = if own && crate::fx::seal::SealBond::seeds_placeholder(function_id, data)
-            {
+            let reason = if own && crate::fx::seal::SealBond::seeds_placeholder(function_id, data) {
                 "the fx seal of this sealed run does not open a ${VAR} reference in \
                  initial_value"
             } else if own && queues_own_write {
@@ -1860,20 +1877,48 @@ impl Engine {
             } else {
                 "the fx seal of this sealed run does not open it"
             };
-            return Err(ErrorBody::new(
+            let hint = self.sealed_refusal_hint(bond, namespace, function_id);
+            return Err(refused(ErrorBody::new(
                 crate::protocol::FORBIDDEN,
-                format!("function '{function_id}' not allowed ({refused})"),
-            ));
+                format!("function '{function_id}' not allowed ({reason}{hint})"),
+            )));
         }
         let remediation = if session.forbidden_functions.iter().any(|f| f == function_id) {
             "remove from rbac.forbidden_functions"
         } else {
             "add to rbac.expose_functions"
         };
-        Err(ErrorBody::new(
+        Err(refused(ErrorBody::new(
             crate::protocol::FORBIDDEN,
             format!("function '{}' not allowed ({})", function_id, remediation),
-        ))
+        )))
+    }
+
+    /// The queue calls the function of `job` later, from its own connection, which has no seal. So
+    /// a sealed `session` queues only what it may `enqueue`, also by a call of the provider, which
+    /// `namespace` has.
+    pub(crate) fn check_sealed_job<'a>(
+        &self,
+        session: &Session,
+        namespace: Option<&'a str>,
+        job: &'a Value,
+    ) -> Result<(), RefusedCall<'a>> {
+        let Some((target_namespace, function_id)) = crate::fx::route::target(job) else {
+            return Err(RefusedCall {
+                namespace,
+                function_id: ENQUEUE_PROVIDER_FUNCTION_ID,
+                data: job,
+                error: ErrorBody::new(
+                    crate::protocol::FORBIDDEN,
+                    format!(
+                        "function '{ENQUEUE_PROVIDER_FUNCTION_ID}' not allowed (the fx seal of \
+                         this sealed run opens it only for a job that names a function)"
+                    ),
+                ),
+            });
+        };
+        let data = job.get("data").unwrap_or(&Value::Null);
+        self.check_invoke_permission(session, Some(target_namespace), function_id, data, true)
     }
 
     fn invoke_middleware<'a>(
@@ -2865,7 +2910,7 @@ impl Engine {
                     // hands RBAC `None` exactly as before, so a forbidden id that
                     // does not exist still answers FORBIDDEN rather than leaking
                     // its absence.
-                    if let Err(error) = self.check_invoke_permission(
+                    if let Err(refused) = self.check_invoke_permission(
                         session,
                         namespace.as_deref(),
                         function_id,
@@ -2876,18 +2921,19 @@ impl Engine {
                             self.log_sealed_refusal(
                                 bond,
                                 worker.id,
-                                namespace.as_deref(),
-                                function_id,
+                                refused.namespace,
+                                refused.function_id,
                                 "call",
                             );
                             self.record_refused_call(
                                 bond,
-                                namespace.as_deref(),
-                                function_id,
+                                refused.namespace,
+                                refused.function_id,
                                 caller.as_deref(),
-                                data,
+                                refused.data,
                             );
                         }
+                        let error = refused.error;
                         if restricted_void {
                             return Ok(());
                         }

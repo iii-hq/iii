@@ -2659,3 +2659,211 @@ async fn a_sealed_listing_never_reaches_a_worker_function() {
     let answer = list_observers(&engine, &cron, &mut cron_rx, own, json!({})).await;
     assert_closed(answer, "a worker's function");
 }
+
+const PROVIDER: &str = crate::engine::ENQUEUE_PROVIDER_FUNCTION_ID;
+
+/// A sealed guest of `orders`. In `orders` a plain worker has the queue provider and `x::foo`, and
+/// in `default` one has `billing::pay`.
+struct Queued {
+    engine: Arc<Engine>,
+    guest: WorkerConnectionHandle,
+    answers: mpsc::Receiver<crate::engine::Outbound>,
+    jobs: mpsc::Receiver<crate::engine::Outbound>,
+    host: WorkerConnectionHandle,
+    _others: mpsc::Receiver<crate::engine::Outbound>,
+}
+
+async fn queued() -> Queued {
+    let engine = Arc::new(engine());
+    let (host, jobs) = plain(&engine, "orders").await;
+    for id in [PROVIDER, "x::foo", "x::source"] {
+        register(&engine, &host, id).await;
+    }
+    let (other, _others) = plain(&engine, "default").await;
+    register(&engine, &other, "billing::pay").await;
+    let seal = testing::arm(&engine, "orders", "orders", None);
+    let (guest, answers) = testing::connect(&engine, &seal).await;
+    Queued {
+        engine,
+        guest,
+        answers,
+        jobs,
+        host,
+        _others,
+    }
+}
+
+/// The function of the next job that arrives at the provider, if one does.
+async fn job_of(jobs: &mut mpsc::Receiver<crate::engine::Outbound>) -> Option<Value> {
+    loop {
+        let outbound = tokio::time::timeout(Duration::from_millis(100), jobs.recv());
+        let message = outbound.await.ok()??.into_message();
+        if let Some(Message::InvokeFunction { data, .. }) = message {
+            return Some(data["function_id"].clone());
+        }
+    }
+}
+
+fn job(namespace: Value, function_id: &str, data: Value) -> Value {
+    json!({"queue": "default", "function_id": function_id, "namespace": namespace, "data": data,
+        "messageReceiptId": "r-1"})
+}
+
+/// The jobs that a sealed worker cannot queue, and the ones that it can.
+fn jobs_of_a_seal() -> ([(Value, &'static str); 5], [Value; 3]) {
+    let own = json!({"id": "orders-orders", "value": {"port": 2}});
+    let refused = [
+        (job(json!(null), "billing::pay", json!({})), "billing::pay"),
+        (
+            job(json!("default"), "configuration::set", own),
+            "configuration::set",
+        ),
+        (
+            job(
+                json!("default"),
+                "configuration::get",
+                json!({"id": "billing-billing"}),
+            ),
+            "configuration::get",
+        ),
+        (
+            job(
+                json!("orders"),
+                PROVIDER,
+                job(json!(null), "billing::pay", json!({})),
+            ),
+            "billing::pay",
+        ),
+        (json!({"queue": "default"}), PROVIDER),
+    ];
+    let open = [
+        job(json!("orders"), "x::foo", json!({})),
+        job(json!(null), "engine::workers::list", json!({})),
+        job(
+            json!("orders"),
+            PROVIDER,
+            job(json!("orders"), "x::foo", json!({})),
+        ),
+    ];
+    (refused, open)
+}
+
+/// The queue calls the function of a job from its own connection, which has no seal.
+#[tokio::test]
+async fn a_sealed_worker_queues_only_what_its_seal_opens() {
+    let mut on = queued().await;
+    let (refused, open) = jobs_of_a_seal();
+    let send = async |on: &mut Queued, function_id: &str, namespace: Value, data: Value, more| {
+        let invocation_id = Uuid::new_v4();
+        let mut message = json!({"type": "invokefunction", "invocation_id": invocation_id,
+            "function_id": function_id, "namespace": namespace, "data": data});
+        if let Value::Object(more) = more {
+            message.as_object_mut().unwrap().extend(more);
+        }
+        let message: Message = serde_json::from_value(message).unwrap();
+        on.engine.router_msg(&on.guest, &message).await.unwrap();
+    };
+    let answer = async |on: &mut Queued| loop {
+        let outbound = tokio::time::timeout(Duration::from_secs(1), on.answers.recv());
+        let message = outbound
+            .await
+            .expect("an answer")
+            .expect("open")
+            .into_message();
+        if let Some(Message::InvocationResult { error, .. }) = message {
+            break error;
+        }
+    };
+    let session = on.guest.session.clone().expect("a sealed session");
+    let preview = |on: &Queued, input: &Value| {
+        let guest = on.guest.id;
+        on.engine
+            .preview_fx_route(
+                Some((guest, &session)),
+                Some(guest),
+                Some("orders"),
+                PROVIDER,
+                None,
+                input.clone(),
+            )
+            .map_err(|error| error.message)
+    };
+    for (input, named) in refused {
+        send(
+            &mut on,
+            PROVIDER,
+            json!("orders"),
+            input.clone(),
+            json!(null),
+        )
+        .await;
+        assert_eq!(job_of(&mut on.jobs).await, None, "{input}");
+        let error = answer(&mut on).await.expect("refused");
+        assert_eq!(error.code, crate::protocol::FORBIDDEN, "{input}");
+        assert!(error.message.contains(named), "{}", error.message);
+        assert_eq!(preview(&on, &input), Err(error.message.clone()));
+        // Only the worker of `billing::pay` can run in the namespace of the seal.
+        let hint = "run the worker of that function in namespace 'orders', and name that \
+                    namespace in the call";
+        assert_eq!(error.message.contains(hint), named == "billing::pay");
+        if input["function_id"].is_null() || input["function_id"] == PROVIDER {
+            continue;
+        }
+        // The action gets the same error.
+        let (id, namespace) = (
+            input["function_id"].as_str().unwrap(),
+            input["namespace"].clone(),
+        );
+        let action = json!({"action": {"type": "enqueue", "queue": "default"}});
+        send(&mut on, id, namespace, input["data"].clone(), action).await;
+        let queued = answer(&mut on).await.expect("refused");
+        assert_eq!(queued.message, error.message);
+    }
+    for input in open {
+        let named = input["function_id"].clone();
+        send(
+            &mut on,
+            PROVIDER,
+            json!("orders"),
+            input.clone(),
+            json!(null),
+        )
+        .await;
+        assert_eq!(job_of(&mut on.jobs).await, Some(named), "{input}");
+    }
+}
+
+/// An observer of a sealed worker calls the provider with the input of its source.
+#[tokio::test]
+async fn an_observer_of_a_sealed_worker_queues_only_what_its_seal_opens() {
+    use crate::observer::events::test_support;
+    let mut on = queued().await;
+    let features = test_support::CAPTURE_ONLY.iter().map(|f| f.to_string());
+    assert!(on.guest.features.set(&features.collect::<Vec<_>>()));
+    let mut request = observe_request("watch", "x::source", PROVIDER);
+    request.source.raw_input = true;
+    // Only an open job takes a fire: three events, and three calls of the host.
+    request.max_fires = Some(6);
+    test_support::observe_request(&on.engine, &on.guest, request).await;
+    let (refused, open) = jobs_of_a_seal();
+    let refused = refused.map(|(input, _)| (input, false));
+    let open = open.map(|input| (input, true));
+    for (input, opened) in refused.into_iter().chain(open) {
+        let report = json!({"type": "invocationsobserved", "items": [{
+            "function_id": "x::source", "invocation_id": Uuid::new_v4(), "matched": ["watch"],
+            "status": "success", "started_at_ms": 1, "duration_ms": 0, "input": input
+        }]});
+        let report = Message::from_frame(&report.to_string()).unwrap();
+        on.engine.router_msg(&on.host, &report).await.unwrap();
+        let named = opened.then(|| input["function_id"].clone());
+        assert_eq!(job_of(&mut on.jobs).await, named, "{input}");
+
+        let call: Message = serde_json::from_value(json!({
+            "type": "invokefunction", "function_id": PROVIDER, "data": input,
+            "activation": {"observer_id": "watch"}
+        }))
+        .unwrap();
+        on.engine.router_msg(&on.host, &call).await.unwrap();
+        assert_eq!(job_of(&mut on.jobs).await, named, "{input}");
+    }
+}
