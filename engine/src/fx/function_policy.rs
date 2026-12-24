@@ -400,7 +400,8 @@ impl<'a> Compiler<'a> {
         }
         let list = self.lists && schema.get("items").is_some_and(Value::is_object);
         if list && let Some(item) = self.visit(&schema["items"])? {
-            if !nullable_type(schema, "array") {
+            // `items` is not each item when there are `prefixItems`.
+            if !nullable_type(schema, "array") || schema.contains_key("prefixItems") {
                 return Err(UNSUPPORTED);
             }
             candidates.push(ReferencePlan::List(Box::new(item)));
@@ -494,6 +495,7 @@ mod tests {
             json!({"type":"array", "items":[marker]}),
             json!({"items":marker}),
             json!({"type":"array", "items":marker, "contains":marker}),
+            json!({"type":"array", "items":marker, "prefixItems":[{"type":"string"}]}),
             json!({"type":"object", "additionalProperties":marker}),
         ] {
             assert!(ReferencePlan::compile_args(&unclear).is_err(), "{unclear}");
