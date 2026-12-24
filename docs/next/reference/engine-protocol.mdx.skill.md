@@ -1447,7 +1447,9 @@ the answer leaves them out:
 ```
 
 Otherwise it has the current `functions` and their new `version`, and no `unchanged`. Call it this
-way after a reconnect, or when `engine::on-functions-changed` runs.
+way after a reconnect, or when `engine::on-functions-changed` runs. A worker that takes its name
+after it registered its functions changes their rows without that event: a caller that shows worker
+names also observes `engine::on-workers-changed`.
 
 - The version is computed from the answer the caller gets: its filters, its `fields`, and the
   functions its session may see. It stays the same when a worker or the engine restarts with the

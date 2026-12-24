@@ -440,9 +440,28 @@ pub struct FunctionRow {
     pub observer_count: Option<usize>,
 }
 
+/// The fields a request asks for, one bit each: made once per request, so a
+/// row costs the same however long the request's list is.
+#[derive(Clone, Copy)]
+struct FieldSet(u16);
+
+impl FieldSet {
+    fn new(fields: Option<&[FunctionField]>) -> Self {
+        Self(fields.map_or(u16::MAX, |fields| {
+            fields
+                .iter()
+                .fold(0, |set, field| set | 1 << (*field as u16))
+        }))
+    }
+
+    fn has(self, field: FunctionField) -> bool {
+        self.0 & (1 << (field as u16)) != 0
+    }
+}
+
 impl FunctionRow {
-    fn new(summary: FunctionSummary, fields: Option<&[FunctionField]>) -> Self {
-        let has = |field| fields.is_none_or(|fields| fields.contains(&field));
+    fn new(summary: FunctionSummary, fields: FieldSet) -> Self {
+        let has = |field| fields.has(field);
         let observe = summary.observe;
         Self {
             function_id: summary.function_id,
@@ -1468,9 +1487,10 @@ impl EngineFunctionsWorker {
             }),
         }
 
+        let fields = FieldSet::new(input.fields.as_deref());
         let rows: Vec<FunctionRow> = functions
             .into_iter()
-            .map(|summary| FunctionRow::new(summary, input.fields.as_deref()))
+            .map(|summary| FunctionRow::new(summary, fields))
             .collect();
         let version = rows_version(&rows);
         let unchanged = input.known_version.as_deref() == Some(version.as_str());
@@ -3182,6 +3202,13 @@ mod tests {
         let described = serde_json::json!({ "fields": ["function_id", "description"] });
         assert_eq!(
             row(list(&module, described).await),
+            serde_json::json!({
+                "function_id": "alpha::one", "namespace": "default", "description": "first"
+            })
+        );
+        let twice = serde_json::json!({ "fields": ["description", "namespace", "description"] });
+        assert_eq!(
+            row(list(&module, twice).await),
             serde_json::json!({
                 "function_id": "alpha::one", "namespace": "default", "description": "first"
             })
