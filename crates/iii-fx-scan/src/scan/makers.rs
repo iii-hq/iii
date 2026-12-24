@@ -513,11 +513,15 @@ impl<'a> Scanner<'a> {
                 Form::Parts(parts) => parts,
                 _ => lang.assigned(maker, &|name| name.text() == list.text(), false),
             };
-            if let Some(Bound::Value(first, scope)) = lang.bound(&self.scopes[file], list)
-                && within(scope, maker)
-            {
-                more.push(first);
-            }
+            // `let all = [logged(run)]`, also when the code writes `all` again.
+            let declares = |of: &N| {
+                let name = of
+                    .field("name")
+                    .filter(|_| of.kind() == "variable_declarator");
+                name.is_some_and(|name| name.text() == list.text())
+            };
+            let declared = lang.own_nodes(maker).into_iter().filter(declares);
+            more.extend(declared.filter_map(|of| of.field("value")));
             more.retain(|of| !lists.iter().any(|known| known.same(*of)));
             lists.extend(more);
         }
