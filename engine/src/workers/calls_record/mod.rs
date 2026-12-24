@@ -38,6 +38,7 @@ use uuid::Uuid;
 use crate::{
     engine::{Engine, EngineTrait, Handler, InvocationKind, RegisterFunctionRequest},
     function::{FunctionResult, FunctionsRegistry},
+    fx::seal::check::kept,
     observer::lifecycle::Observing,
     protocol::{ErrorBody, Message},
     worker_connections::{WorkerConnection, WorkerConnectionRegistry},
@@ -416,7 +417,7 @@ pub struct Sent {
     /// The worker, by its token.
     pub worker: String,
     pub message: SentMessage,
-    /// The call that an `invocationresult` answers.
+    /// The call that an `invocationresult` answers, also one that is too large.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invocation_id: Option<String>,
 }
@@ -645,13 +646,13 @@ pub struct CallRecord {
 }
 
 /// What a check reads of a payload: the entry, the function and the namespace that it names, each one
-/// as a text. A namespace that is no text is its JSON.
+/// as a text, a long one as in [`kept`]. A namespace that is no text is its JSON.
 fn names_of(payload: &Value) -> Value {
-    let text = |key: &str| payload.get(key).filter(|value| value.is_string()).cloned();
+    let text = |key: &str| payload.get(key).and_then(Value::as_str).map(kept);
     let namespace = payload.get("namespace").filter(|value| !value.is_null());
     let namespace = namespace.map(|value| match value {
-        Value::String(_) => value.clone(),
-        _ => Value::String(value.to_string()),
+        Value::String(name) => kept(name),
+        _ => kept(&value.to_string()),
     });
     let names = [
         ("id", text("id")),
@@ -660,7 +661,7 @@ fn names_of(payload: &Value) -> Value {
     ];
     let names = names
         .into_iter()
-        .filter_map(|(key, name)| Some((key.to_string(), name?)));
+        .filter_map(|(key, name)| Some((key.to_string(), Value::String(name?))));
     Value::Object(names.collect())
 }
 

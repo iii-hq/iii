@@ -36,15 +36,15 @@ use crate::protocol::DEFAULT_NAMESPACE;
 use crate::worker_connections::WorkerConnection;
 use crate::workers::calls_record::{self, CallEvent, Refused, RefusedAction, Sent, SentMessage};
 
-/// The longest id, in bytes, that the record of a refusal has whole.
+/// The longest id, in bytes, that the record of a check has whole.
 const MAX_ID: usize = 4096;
 
 /// The refused connections that the record names. A port scan must not fill it.
 const MAX_REFUSED_CONNECTIONS: usize = 8;
 
-/// `id` as the record of a refusal has it: two different ids are never one. One past [`MAX_ID`]
+/// `id` as the record of a check has it: two different ids are never one. One past [`MAX_ID`]
 /// is its start, its length and its hash.
-fn kept(id: &str) -> String {
+pub(crate) fn kept(id: &str) -> String {
     if id.len() <= MAX_ID {
         return id.to_owned();
     }

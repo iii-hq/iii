@@ -4928,7 +4928,10 @@ impl Engine {
             }
             let (decoded, bytes) = match inbound {
                 Inbound::Oversized(message) => {
-                    self.record_sent(&worker, SentMessage::Unreadable, None);
+                    let envelope = message.envelope();
+                    let is_answer = envelope.message_type.as_deref() == Some("invocationresult");
+                    let answers = envelope.invocation_id.filter(|_| is_answer);
+                    self.record_sent(&worker, SentMessage::Unreadable, answers);
                     self.answer_oversized(&worker, peer, message, &mut oversized_warnings)
                         .await;
                     continue;
