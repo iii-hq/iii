@@ -445,15 +445,15 @@ impl ObserverRegistry {
         deps.workers.has_fx_scope()
             || deps.fx.has_policy()
             || queues(observer)
-                && observer
-                    .observing()
-                    .session
-                    .is_some_and(|session| session.fx_seal.is_some())
+                && observer.observing().session.is_some_and(|session| {
+                    session.fx_seal.is_some() || !session.forbidden_functions.is_empty()
+                })
     }
 
-    /// The seal of the creator, for an observer that calls the queue provider. An event gives the
-    /// names of the job and not its data: a read of its own configuration entry stays closed.
-    fn check_sealed_job(
+    /// The session of the creator, for an observer that calls the queue provider. An event gives
+    /// the names of the job and not its data: with a seal, a read of its own configuration entry
+    /// stays closed.
+    fn check_queued_job(
         observer: &Observer,
         job: impl FnOnce() -> serde_json::Value,
     ) -> Result<(), ErrorBody> {
@@ -464,20 +464,22 @@ impl ObserverRegistry {
         let Some(session) = observing.session else {
             return Ok(());
         };
-        let Some(bond) = &session.fx_seal else {
+        if session.fx_seal.is_none() && session.forbidden_functions.is_empty() {
             return Ok(());
-        };
+        }
         session
             .engine
-            .check_sealed_job(&session, Some(&observer.target.0), &job())
+            .check_queued_job(&session, Some(&observer.target.0), &job())
             .map_err(|refused| {
-                session.engine.log_sealed_refusal(
-                    bond,
-                    observing.connection,
-                    refused.namespace,
-                    refused.function_id,
-                    "observer",
-                );
+                if let Some(bond) = &session.fx_seal {
+                    session.engine.log_sealed_refusal(
+                        bond,
+                        observing.connection,
+                        refused.namespace,
+                        refused.function_id,
+                        "observer",
+                    );
+                }
                 refused.error
             })
     }
@@ -492,7 +494,7 @@ impl ObserverRegistry {
         handler: &Arc<HandlerFn>,
         project: &mut dyn FnMut(&ReferencePlan) -> serde_json::Value,
     ) -> Result<Option<FxPath>, ErrorBody> {
-        Self::check_sealed_job(observer, || projected_job(project))?;
+        Self::check_queued_job(observer, || projected_job(project))?;
         let scope = self.fx_observer_scope(deps, observer)?;
         if let Some(scope) = &scope {
             source.check_read(&observer.function, scope)?;
@@ -532,7 +534,7 @@ impl ObserverRegistry {
             .functions
             .get_handler(&target.0, &target.1)
             .ok_or_else(|| target_not_found(target))?;
-        Self::check_sealed_job(observer, || payload.clone())?;
+        Self::check_queued_job(observer, || payload.clone())?;
         let scope = self.fx_observer_scope(deps, observer)?;
         if let Some(scope) = &scope {
             self.current_source(&observer.function)

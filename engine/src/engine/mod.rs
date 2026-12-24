@@ -1864,8 +1864,8 @@ impl Engine {
         }) || (!queues_own_connection
             && self.is_function_allowed(session, namespace, function_id))
         {
-            if session.fx_seal.is_some() && function_id == ENQUEUE_PROVIDER_FUNCTION_ID {
-                return self.check_sealed_job(session, namespace, data);
+            if function_id == ENQUEUE_PROVIDER_FUNCTION_ID {
+                return self.check_queued_job(session, namespace, data);
             }
             return Ok(());
         }
@@ -1903,31 +1903,49 @@ impl Engine {
         )))
     }
 
-    /// The queue calls the function of `job` later, from its own connection, which has no seal. So
-    /// a sealed `session` queues only what it may `enqueue`, also by a call of the provider, which
-    /// `namespace` has.
-    pub(crate) fn check_sealed_job<'a>(
+    /// The queue calls the function of `job` later, from its own connection, which has no limits
+    /// of `session`. So a sealed `session` queues only what it may `enqueue`, also by a call of the
+    /// provider, which `namespace` has, and no session queues a function that it forbids.
+    pub(crate) fn check_queued_job<'a>(
         &self,
         session: &Session,
         namespace: Option<&'a str>,
         job: &'a Value,
     ) -> Result<(), RefusedCall<'a>> {
+        let sealed = session.fx_seal.is_some();
+        if !sealed && session.forbidden_functions.is_empty() {
+            return Ok(());
+        }
         let Some((target_namespace, function_id)) = crate::fx::route::target(job) else {
+            let reason = if sealed {
+                "the fx seal of this sealed run opens it only for a job that names a function"
+            } else {
+                "rbac.forbidden_functions opens it only for a job that names a function"
+            };
             return Err(RefusedCall {
                 namespace,
                 function_id: ENQUEUE_PROVIDER_FUNCTION_ID,
                 data: job,
                 error: ErrorBody::new(
                     crate::protocol::FORBIDDEN,
-                    format!(
-                        "function '{ENQUEUE_PROVIDER_FUNCTION_ID}' not allowed (the fx seal of \
-                         this sealed run opens it only for a job that names a function)"
-                    ),
+                    format!("function '{ENQUEUE_PROVIDER_FUNCTION_ID}' not allowed ({reason})"),
                 ),
             });
         };
         let data = job.get("data").unwrap_or(&Value::Null);
-        self.check_invoke_permission(session, Some(target_namespace), function_id, data, true)
+        if sealed || session.forbidden_functions.iter().any(|f| f == function_id) {
+            return self.check_invoke_permission(
+                session,
+                Some(target_namespace),
+                function_id,
+                data,
+                true,
+            );
+        }
+        if function_id == ENQUEUE_PROVIDER_FUNCTION_ID {
+            return self.check_queued_job(session, Some(target_namespace), data);
+        }
+        Ok(())
     }
 
     fn invoke_middleware<'a>(

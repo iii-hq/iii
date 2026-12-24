@@ -30,9 +30,15 @@ fn queues() -> Value {
     json!({"read":"all","write":["queue:Jobs"],"connects":"all"})
 }
 
-/// The function of the job that arrives at the provider.
+/// The function of the job that arrives at the provider. An event comes as an encoded frame.
 async fn arrives(queue: &mut Queue) -> Value {
-    let frame = next_protocol_frame(&mut queue.inbox).await;
+    let wait = std::time::Duration::from_secs(5);
+    let frame = loop {
+        let frame = tokio::time::timeout(wait, queue.inbox.recv()).await;
+        if let Some(message) = frame.expect("a job").expect("open").into_message() {
+            break message;
+        }
+    };
     let Message::InvokeFunction {
         function_id, data, ..
     } = frame
@@ -505,5 +511,116 @@ async fn the_preview_says_what_a_direct_call_gets() {
         let call = direct(job(target));
         let error = refused(&engine, &support, &mut replies, &mut queue, &call).await;
         assert_eq!(preview["decisions"][index]["error"], error);
+    }
+}
+
+/// `forbidden_functions` takes precedence over the grant of the provider, also for a job.
+#[tokio::test]
+async fn a_session_queues_no_function_that_it_forbids() {
+    use crate::observer::events::test_support;
+    ensure_default_meter();
+    let engine = Arc::new(Engine::new());
+    let (host, mut reports) = orders(&engine).await;
+    register_fx(&engine, &host, &mut reports, "orders::source", None).await;
+    let update = effects(json!([{"kind":"write","name":"orders:Orders"}]));
+    register_fx(&engine, &host, &mut reports, "orders::update", update).await;
+    let mut queue = queue(&engine, jobs()).await;
+    let mut session = super::super::session_with_hooks(None, None);
+    session.engine = engine.clone();
+    session.config = Arc::default();
+    session.forbidden_functions.push("orders::create".into());
+    let (tx, mut replies) = mpsc::channel(32);
+    let mut client = WorkerConnection::new(tx);
+    client.session = Some(Arc::new(session));
+    engine.worker_registry.register_worker(client.clone());
+    engine.begin_namespace_resolution(&client);
+    engine.resolve_connection_namespace(&client, NS).await;
+
+    let nested = |target: &str| {
+        let mut input = job(PROVIDER);
+        input["data"] = job(target);
+        input
+    };
+    let mut nested_action = enqueue(PROVIDER, NS);
+    if let Message::InvokeFunction { data, .. } = &mut nested_action {
+        *data = job("orders::create");
+    }
+    for call in [
+        enqueue("orders::create", NS),
+        direct(job("orders::create")),
+        direct(nested("orders::create")),
+        nested_action,
+    ] {
+        let error = refused(&engine, &client, &mut replies, &mut queue, &call).await;
+        assert_eq!(error["code"], json!("FORBIDDEN"));
+        let text = "function 'orders::create' not allowed (remove from rbac.forbidden_functions)";
+        assert_eq!(error["message"], json!(text));
+    }
+
+    let call = direct(json!({}));
+    let error = refused(&engine, &client, &mut replies, &mut queue, &call).await;
+    assert_eq!(error["code"], json!("FORBIDDEN"));
+
+    let features = test_support::CAPTURE_ONLY.iter().map(|f| f.to_string());
+    assert!(client.features.set(&features.collect::<Vec<_>>()));
+    let mut request = test_support::request("watch", "orders::source", PROVIDER, None);
+    request.source.namespace = Some(NS.into());
+    request.source.raw_input = true;
+    request.target.namespace = Some(NS.into());
+    test_support::observe_request(&engine, &client, request).await;
+    let host_call = |input: &Value| -> Message {
+        serde_json::from_value(json!({"type":"invokefunction", "function_id":PROVIDER,
+            "data":input, "activation":{"observer_id":"watch"}}))
+        .unwrap()
+    };
+    let report = async |input: &Value| {
+        let report = json!({"type":"invocationsobserved","items":[{
+            "function_id":"orders::source", "invocation_id":Uuid::new_v4(), "matched":["watch"],
+            "status":"success", "started_at_ms":1, "duration_ms":0, "input":input
+        }]});
+        let report = Message::from_frame(&report.to_string()).unwrap();
+        engine.router_msg(&host, &report).await.unwrap();
+    };
+    // The engine reads no function in an event that is this deep.
+    let mut deep = job("orders::create");
+    deep["data"] = (0..100).fold(json!([]), |inner, _| json!([inner]));
+    for input in [
+        job("orders::create"),
+        nested("orders::create"),
+        deep.clone(),
+        json!({}),
+    ] {
+        report(&input).await;
+        silent(&mut queue.inbox).await;
+        if input != deep {
+            let call = host_call(&input);
+            engine.router_msg(&host, &call).await.unwrap();
+            silent(&mut queue.inbox).await;
+        }
+    }
+
+    // No other function changes.
+    let mut other = job("orders::missing");
+    other["namespace"] = json!("other");
+    for input in [job("orders::get"), nested("orders::get"), other] {
+        let call = direct(input.clone());
+        engine.router_msg(&client, &call).await.unwrap();
+        assert_eq!(arrives(&mut queue).await, input["function_id"], "{input}");
+        report(&input).await;
+        assert_eq!(arrives(&mut queue).await, input["function_id"], "{input}");
+        engine.router_msg(&host, &host_call(&input)).await.unwrap();
+        assert_eq!(arrives(&mut queue).await, input["function_id"], "{input}");
+    }
+
+    // The tier refuses a function that the session opens: the reason is the one of the tier.
+    set_tier(&engine, &client, queues(), json!([]));
+    while replies.try_recv().is_ok() {}
+    for call in [
+        direct(job("orders::update")),
+        direct(nested("orders::update")),
+    ] {
+        let error = refused(&engine, &client, &mut replies, &mut queue, &call).await;
+        assert_eq!(error["code"], json!("FX_DENIED"));
+        assert_eq!(error["details"]["function_id"], json!("orders::update"));
     }
 }
