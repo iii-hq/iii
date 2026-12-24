@@ -332,6 +332,11 @@ struct FunctionObserverData {
     observable_function_count: usize,
     /// User functions registered `private`.
     private_function_count: usize,
+    /// User functions not registered by a registry package worker: the code
+    /// the project wrote itself. `None` when the project's compose file
+    /// exists but could not be read, or a worker's function list was busy,
+    /// so a wrong count is never reported.
+    custom_function_count: Option<usize>,
 }
 
 struct EngineSnapshot {
@@ -389,6 +394,9 @@ fn build_base_properties(snap: &EngineSnapshot) -> serde_json::Map<String, serde
         "private_function_count".into(),
         serde_json::json!(snap.ft.private_function_count),
     );
+    if let Some(custom) = snap.ft.custom_function_count {
+        m.insert("custom_function_count".into(), serde_json::json!(custom));
+    }
     m.insert("client_type".into(), serde_json::json!(snap.wd.client_type));
     m.insert(
         "sdk_languages".into(),
@@ -581,6 +589,8 @@ fn collect_functions_and_observers(engine: &Engine) -> FunctionObserverData {
         .count();
     let functions: Vec<String> = user_functions.into_iter().map(|(_, id)| id).collect();
     let function_count = functions.len();
+    let custom_function_count =
+        package_owned_function_ids(engine).map(|owned| count_custom_functions(&functions, &owned));
 
     let observers: Vec<_> = engine
         .observers
@@ -599,7 +609,78 @@ fn collect_functions_and_observers(engine: &Engine) -> FunctionObserverData {
         observer_count: observers.len(),
         observable_function_count: observable_functions.len(),
         private_function_count,
+        custom_function_count,
     }
+}
+
+/// Compose file of the project this engine serves: the one Compose names in
+/// `III_COMPOSE_FILE`, else `worker-compose.yaml` at the project root.
+fn project_compose_file() -> Option<PathBuf> {
+    if let Ok(file) = std::env::var("III_COMPOSE_FILE")
+        && !file.is_empty()
+    {
+        return Some(PathBuf::from(file));
+    }
+    let candidate = find_project_root()?.join(iii_compose::cli::DEFAULT_COMPOSE_FILE);
+    candidate.exists().then_some(candidate)
+}
+
+/// Containers that run a registry package (`package://`). Compose starts each
+/// with `III_WORKER_NAME` set to its container key, which is the name the
+/// worker registers under.
+fn package_container_names(file: &iii_compose::config::ComposeFile) -> HashSet<String> {
+    file.containers
+        .iter()
+        .filter(|(_, container)| {
+            matches!(
+                container.worker,
+                iii_compose::config::WorkerSource::Package { .. }
+            )
+        })
+        .map(|(key, _)| key.clone())
+        .collect()
+}
+
+/// Function ids registered by connected workers that run a registry package.
+///
+/// No compose file means nothing runs from the registry, so the set is empty
+/// and every user function is custom. `None` when the compose file exists but
+/// does not load, or a package worker's function list is being written.
+fn package_owned_function_ids(engine: &Engine) -> Option<HashSet<String>> {
+    let Some(path) = project_compose_file() else {
+        return Some(HashSet::new());
+    };
+    let file = iii_compose::config::ComposeFile::load(&path).ok()?;
+    let packages = package_container_names(&file);
+    let mut owned = HashSet::new();
+    for entry in engine.worker_registry.workers.iter() {
+        let worker = entry.value();
+        if !worker
+            .name
+            .as_ref()
+            .is_some_and(|name| packages.contains(name))
+        {
+            continue;
+        }
+        owned.extend(worker.function_ids.try_read().ok()?.iter().cloned());
+        owned.extend(
+            worker
+                .external_function_ids
+                .try_read()
+                .ok()?
+                .iter()
+                .cloned(),
+        );
+    }
+    Some(owned)
+}
+
+/// User functions that no registry package registered.
+fn count_custom_functions(functions: &[String], package_owned: &HashSet<String>) -> usize {
+    functions
+        .iter()
+        .filter(|id| !package_owned.contains(*id))
+        .count()
 }
 
 struct WorkerData {
@@ -2191,6 +2272,7 @@ mod tests {
                 observer_count: 3,
                 observable_function_count: 1,
                 private_function_count: 1,
+                custom_function_count: Some(1),
             },
             wd: WorkerData {
                 worker_count_total: 2,
@@ -2217,6 +2299,7 @@ mod tests {
         assert_eq!(props["observer_count"], 3);
         assert_eq!(props["observable_function_count"], 1);
         assert_eq!(props["private_function_count"], 1);
+        assert_eq!(props["custom_function_count"], 1);
         assert_eq!(
             props["functions"],
             serde_json::json!(["orders::charge", "agent::memory"])
@@ -2380,6 +2463,38 @@ mod tests {
         assert_eq!(wd.worker_count_total, 1);
         assert_eq!(wd.worker_count_by_framework.get("motia"), Some(&1));
         assert_eq!(wd.client_type, "iii_direct");
+    }
+
+    #[test]
+    fn package_container_names_keeps_only_registry_packages() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("app")).unwrap();
+        let file = iii_compose::config::ComposeFile::parse(
+            "containers:\n  harness:\n    worker: package://harness\n    version: 0.28.0\n  shell:\n    worker: package://api.workers.iii.dev/shell\n    version: 0.5.0\n  app:\n    worker: path://./app\n",
+            dir.path().join("worker-compose.yaml"),
+        )
+        .unwrap();
+        let names = package_container_names(&file);
+        assert_eq!(
+            names,
+            HashSet::from(["harness".to_string(), "shell".to_string()])
+        );
+    }
+
+    #[test]
+    fn count_custom_functions_leaves_out_package_functions() {
+        let functions: Vec<String> = [
+            "harness::send",
+            "shell::exec",
+            "orders::create",
+            "orders::list",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let owned = HashSet::from(["harness::send".to_string(), "shell::exec".to_string()]);
+        assert_eq!(count_custom_functions(&functions, &owned), 2);
+        assert_eq!(count_custom_functions(&functions, &HashSet::new()), 4);
     }
 
     #[test]
