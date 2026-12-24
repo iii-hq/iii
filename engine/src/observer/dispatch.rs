@@ -2083,11 +2083,10 @@ impl ObserverRegistry {
                 );
             }
         }
-        let (worker_name, caller_context) = self
+        let worker_name = self
             .deps
             .get()
-            .map(|deps| deps.workers.caller_identity(&connection))
-            .unwrap_or_default();
+            .and_then(|deps| deps.workers.get_worker_name(&connection));
         let invocations = self.deps.get().and_then(|deps| deps.invocations.upgrade());
 
         for item in items.items {
@@ -2147,11 +2146,13 @@ impl ObserverRegistry {
                     .add(1, &[KeyValue::new("function_id", key.1.clone())]);
             }
             // The reporting connection is where the invocation ran: its
-            // identity is stamped, whatever the item says.
+            // identity is stamped, whatever the item says. Without a `context`:
+            // a connection that has one runs no call in-process, so a call it
+            // reports ran before it had one, on an earlier connection.
             let mut caller = caller.unwrap_or_default();
             caller.worker_id = Some(connection.to_string());
             caller.worker_name = worker_name.clone();
-            caller.context = caller_context.clone();
+            caller.context = None;
             // The payloads stay the text the host sent: a worker's activation
             // sends it as is, a target that takes a value decodes it, once
             // for all of the event's activations. `output_is_input` holds

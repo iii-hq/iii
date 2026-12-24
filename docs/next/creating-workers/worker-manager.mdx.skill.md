@@ -331,8 +331,9 @@ capture `caller` receive it too, and filters can read it:
   Node), not by a `caller` inside a payload: the worker that hosts an observed function can send its
   observers any payload.
 - **Absent means unknown.** The field is missing when the auth function returns none, on a listener
-  without `rbac`, on a call through an observer, and from an engine that does not support it yet. A
-  function that decides by the context must refuse a call without one.
+  without `rbac`, on a call through an observer, on a call that a worker reports to observers after
+  it ran it in-process, and from an engine that does not support it yet. A function that decides by
+  the context must refuse a call without one.
 - **Everyone who is called sees it.** Put IDs in it, never tokens or other secrets. `context` stays
   between the auth function, the middleware, and the registration hooks.
 - **It covers one hop.** When the called function calls another one, that function sees the first
@@ -341,12 +342,11 @@ capture `caller` receive it too, and filters can read it:
   context in its own `caller`, whether the engine calls it or the observed function's worker does.
 - **It lasts as long as the connection.** The auth function runs once per connection, so revoking a
   token does not end the sessions already open with it.
-- **Return the same context for the same credential.** An SDK that reconnects sends the calls and
-  observer reports it still holds on the new connection, and they get that connection's context. A
-  client that is to act for someone else must be a new client. A cookie can change under a page that
-  keeps its client, for example when someone else signs in in another tab: name the user or chat in
-  the connection URL's query as well, and have the auth function refuse a cookie that belongs to
-  another.
+- **Return the same context for the same credential.** An SDK that reconnects sends the calls it
+  still holds on the new connection, and they get that connection's context. A client that is to act
+  for someone else must be a new client. A cookie can change under a page that keeps its client, for
+  example when someone else signs in in another tab: name the user or chat in the connection URL's
+  query as well, and have the auth function refuse a cookie that belongs to another.
 - **It turns local dispatch off.** A connection with a `caller_context` calls its own functions
   through the engine too, so that those calls carry the context. The message size limits apply to
   those calls, and they need the connection: a call made while it is down is sent on reconnect, and

@@ -87,15 +87,6 @@ impl WorkerConnectionRegistry {
         self.workers.get(id).and_then(|w| w.value().name.clone())
     }
 
-    /// What the engine stamps on a caller besides its id: the connection's
-    /// name and what its auth function said about it.
-    pub(crate) fn caller_identity(&self, id: &Uuid) -> (Option<String>, Option<Arc<Value>>) {
-        self.workers
-            .get(id)
-            .map(|w| (w.value().name.clone(), w.value().caller_context()))
-            .unwrap_or_default()
-    }
-
     /// Effective namespace of a connection: the namespace it registered with,
     /// or [`DEFAULT_NAMESPACE`] when it sent none (or is unknown).
     pub fn get_namespace(&self, id: &Uuid) -> String {

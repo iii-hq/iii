@@ -997,10 +997,11 @@ pub struct Caller {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_name: Option<String>,
     /// What the auth function of the calling worker's listener said about its
-    /// connection (`AuthResult.caller_context`): a caller cannot set it.
-    /// Absent when the auth function said nothing, on a listener without one,
-    /// on a call through an observer, and from an engine that does not support
-    /// it. Absent means unknown, never allowed.
+    /// connection (`AuthResult.caller_context`): a caller cannot set it. Absent
+    /// when the auth function said nothing, on a listener without one, on a
+    /// call through an observer or one a worker reports having run itself, and
+    /// from an engine that does not support it. Absent means unknown, never
+    /// allowed.
     #[serde(
         default,
         deserialize_with = "object_or_absent",

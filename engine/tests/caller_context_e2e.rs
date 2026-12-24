@@ -187,17 +187,15 @@ async fn an_activation_carries_no_context_of_the_connection_that_observes() {
     assert!(observed.get("context").is_none(), "{activation}");
 }
 
-/// A worker reports the calls it made in process: they are its own, so they
-/// carry its own context, not one the report names.
+/// A connection with a context runs no call in process, so one it reports is
+/// from before it had one: it carries neither that context nor one the report
+/// names.
 #[tokio::test]
-async fn a_reported_call_carries_the_context_of_the_reporting_connection() {
+async fn a_reported_call_carries_no_context() {
     let (t, open) = engine().await;
     let mut panel = host(&t, open, "panel", "panel::refresh").await;
 
-    for (query, port, expected) in [
-        ("chat=a", t.port, Some(json!({ "session_id": "a" }))),
-        ("", open, None),
-    ] {
+    for (query, port) in [("chat=a", t.port), ("", open)] {
         let id = format!("agent::step-{port}");
         let mut agent = Client::open_query(port, &format!("agent-{port}"), query).await;
         agent.announce_with(OBSERVE_V2).await;
@@ -231,7 +229,7 @@ async fn a_reported_call_carries_the_context_of_the_reporting_connection() {
         let activation = panel.invoked("panel::refresh").await;
         let caller = &activation["data"]["caller"];
         assert_eq!(caller["worker_id"], agent.worker_id.to_string());
-        assert_eq!(caller.get("context"), expected.as_ref(), "{activation}");
+        assert!(caller.get("context").is_none(), "{activation}");
         assert!(caller["parent"].get("context").is_none(), "{activation}");
     }
 }

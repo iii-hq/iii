@@ -260,10 +260,10 @@ type Caller struct {
 	WorkerName string `json:"worker_name,omitempty"`
 	// Context is what the auth function of the calling worker's listener said about its
 	// connection (AuthResult.CallerContext in package helpers/workerconnection), a JSON
-	// object stamped by the engine: a caller cannot set it, and a Parent has none. nil
-	// when the auth function said nothing, on a listener without one, on a call
-	// through an observer, and from an engine that does not support it. nil means
-	// unknown, never allowed.
+	// object stamped by the engine: a caller cannot set it, and a Parent has none. nil when
+	// the auth function said nothing, on a listener without one, on a call through an
+	// observer or one a worker reports having run itself, and from an engine that does not
+	// support it. nil means unknown, never allowed.
 	Context      json.RawMessage `json:"context,omitempty"`
 	FunctionID   string          `json:"function_id,omitempty"`
 	InvocationID string          `json:"invocation_id,omitempty"`

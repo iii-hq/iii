@@ -34,8 +34,9 @@ export interface Caller {
    * What the auth function of the calling worker's listener said about its
    * connection (`AuthResult.caller_context`), stamped by the engine: a caller
    * cannot set it. Absent when the auth function said nothing, on a listener
-   * without one, on a call through an observer, and from an engine that does
-   * not support it. Absent means unknown, never allowed.
+   * without one, on a call through an observer or one a worker reports having run
+   * itself, and from an engine that does not support it. Absent means unknown,
+   * never allowed.
    */
   context?: Record<string, unknown>
   /** The handler the call was made from; absent for top-level calls. */
