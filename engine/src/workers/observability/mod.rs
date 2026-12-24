@@ -2604,7 +2604,9 @@ impl ObservabilityWorker {
                             && let Some(traces) = indexed.traces.take()
                         {
                             let trace_ids: Vec<String> = traces.into_iter().collect();
-                            return (otel::get_query_span_headers_by_trace_ids(&trace_ids), None);
+                            let mut spans = otel::get_query_span_headers_by_trace_ids(&trace_ids);
+                            otel::retain_traces_with_root(&mut spans);
+                            return (spans, None);
                         }
                         let mut roots_by_trace =
                             HashMap::<String, Vec<trace_store::RootSpanKey>>::new();
@@ -10222,6 +10224,8 @@ mod tests {
             span("wrapped", "wrapped-2", Some("wrapped-1"), 40, 50, false),
             span("internal", "internal-1", None, 40, 50, true),
             span("grows", "grows-1", None, 30, 35, false),
+            // Its own parent, so without a root: no list has it.
+            span("loop", "loop-1", Some("loop-1"), 40, 50, false),
         ]);
         flush_test_archive();
         span_storage.clear();
@@ -10336,6 +10340,40 @@ mod tests {
                 assert_eq!(listed, expected, "{filter:?} from {since:?} to {until:?}");
             }
         }
+
+        // Nothing else is read: the headers of the candidates alone, and no
+        // root keys. Without a window every trace is.
+        let archive = otel::get_trace_disk_storage().expect("archive should be configured");
+        let reads = async |input: TracesListInput| {
+            let (headers, root_keys) = archive.list_reads();
+            list(input).await;
+            let (headers_after, root_keys_after) = archive.list_reads();
+            (headers_after - headers, root_keys_after - root_keys)
+        };
+        assert_eq!(
+            reads(TracesListInput {
+                start_time: Some(92),
+                ..Default::default()
+            })
+            .await,
+            (2, 0)
+        );
+        assert_eq!(
+            reads(TracesListInput {
+                end_time: Some(12),
+                ..Default::default()
+            })
+            .await,
+            (2, 0)
+        );
+        assert_eq!(
+            reads(TracesListInput {
+                min_duration_ms: Some(0.0),
+                ..Default::default()
+            })
+            .await,
+            (7, 1)
+        );
 
         // Only what can be in the window is a candidate.
         let candidates = |since: Option<u64>, until: Option<u64>| {

@@ -278,6 +278,11 @@ pub struct TraceDiskStore {
     scratch_dir_override: Mutex<Option<PathBuf>>,
     #[cfg(test)]
     scratch_measurements: AtomicU64,
+    /// Traces whose span headers were asked for, over all reads.
+    #[cfg(test)]
+    header_traces_read: AtomicU64,
+    #[cfg(test)]
+    root_key_reads: AtomicU64,
 }
 
 const CAPACITY_WARNING_INTERVAL: Duration = Duration::from_secs(60);
@@ -371,6 +376,10 @@ impl TraceDiskStore {
             scratch_dir_override: Mutex::new(None),
             #[cfg(test)]
             scratch_measurements: AtomicU64::new(0),
+            #[cfg(test)]
+            header_traces_read: AtomicU64::new(0),
+            #[cfg(test)]
+            root_key_reads: AtomicU64::new(0),
         });
 
         set_clean_shutdown(&connection, false)
@@ -591,6 +600,8 @@ impl TraceDiskStore {
     /// and no payload overflow page is read: the cost tracks the number of
     /// roots, not the size of the history.
     pub(crate) fn get_root_span_keys(&self) -> Result<Vec<RootSpanKey>, String> {
+        #[cfg(test)]
+        self.root_key_reads.fetch_add(1, Ordering::Relaxed);
         let mut connection = Connection::open(&self.database_path)
             .map_err(|err| database_error(&self.database_path, "root keys open", err))?;
         configure_read_connection(&mut connection)
@@ -1007,6 +1018,9 @@ impl TraceDiskStore {
             .iter()
             .filter_map(|id| unique_ids.insert(id.as_str()).then_some(id.as_str()))
             .collect();
+        #[cfg(test)]
+        self.header_traces_read
+            .fetch_add(trace_ids.len() as u64, Ordering::Relaxed);
 
         let mut connection = Connection::open(&self.database_path)
             .map_err(|err| format!("cannot open trace archive for reading: {err}"))?;
@@ -1476,6 +1490,15 @@ impl TraceDiskStore {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.unpersisted_dropped = state.unpersisted_dropped.saturating_sub(count);
+    }
+
+    /// Traces whose headers were asked for so far, and reads of the root keys.
+    #[cfg(test)]
+    pub(crate) fn list_reads(&self) -> (u64, u64) {
+        (
+            self.header_traces_read.load(Ordering::Relaxed),
+            self.root_key_reads.load(Ordering::Relaxed),
+        )
     }
 
     #[cfg(test)]

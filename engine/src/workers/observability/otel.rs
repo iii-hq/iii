@@ -2005,17 +2005,22 @@ pub(crate) fn get_query_trace_ids_in_window(
         }
         Some(trace_ids)
     };
-    let ending = since_ns.and_then(|since| {
-        bound(
+    // A bound that was asked for and could not be read leaves every trace a
+    // candidate, whatever the other one says.
+    let ending = match since_ns {
+        Some(since) => Some(bound(
             &|span| span.pending || span.end_time_unix_nano >= since,
             &|archive| archive.trace_ids_ending_since(since),
-        )
-    });
-    let started = until_ns.and_then(|until| {
-        bound(&|span| span.start_time_unix_nano <= until, &|archive| {
-            archive.trace_ids_started_by(until)
-        })
-    });
+        )?),
+        None => None,
+    };
+    let started = match until_ns {
+        Some(until) => Some(bound(
+            &|span| span.start_time_unix_nano <= until,
+            &|archive| archive.trace_ids_started_by(until),
+        )?),
+        None => None,
+    };
     match (ending, started) {
         (Some(mut ending), Some(started)) => {
             ending.retain(|trace_id| started.contains(trace_id));
@@ -2023,6 +2028,28 @@ pub(crate) fn get_query_trace_ids_in_window(
         }
         (ending, started) => ending.or(started),
     }
+}
+
+/// Drop the traces without a root, given every span of each: one that names no
+/// parent, or a parent that its trace does not hold. A listing by root keys
+/// never sees them either.
+pub(crate) fn retain_traces_with_root(spans: &mut Vec<StoredSpan>) {
+    let rooted: HashSet<String> = {
+        let present: HashSet<(&str, &str)> = spans
+            .iter()
+            .map(|span| (span.trace_id.as_str(), span.span_id.as_str()))
+            .collect();
+        spans
+            .iter()
+            .filter(|span| {
+                span.parent_span_id
+                    .as_deref()
+                    .is_none_or(|parent| !present.contains(&(span.trace_id.as_str(), parent)))
+            })
+            .map(|span| span.trace_id.clone())
+            .collect()
+    };
+    spans.retain(|span| rooted.contains(&span.trace_id));
 }
 
 /// Trace ids with a span whose lowercased name contains `needle` (already
