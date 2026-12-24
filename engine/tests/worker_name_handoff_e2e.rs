@@ -329,8 +329,10 @@ async fn a_peer_whose_queue_is_full_is_still_dropped() {
     let t = engine().await;
     let caller = connect(&t, "caller", true).await;
     let stuck = unread_worker(&t, "stuck", &["stuck::sink"]).await;
-    let flood = fill_queue(&t, caller, stuck.worker_id, "stuck::sink").await;
+    // Pinging from the start: a peer silent while its queue fills (more than
+    // `idle_timeout_ms` on a busy machine) was dropped as idle before it.
     let pinger = keep_pinging(stuck.sink);
+    let flood = fill_queue(&t, caller, stuck.worker_id, "stuck::sink").await;
 
     assert!(
         within(IDLE_TIMEOUT_MS / 1000 + 10, || !named(&t, "stuck")).await,

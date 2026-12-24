@@ -76,6 +76,10 @@ pub(crate) struct Deps {
     /// The engine's `(namespace, function_id)` → owning connection map: who
     /// may report for, deliver for and ack observers of a function.
     pub function_owners: Arc<DashMap<FnKey, (Uuid, crate::engine::InvocationKind)>>,
+    /// The replicas of the functions more than one connection of a worker
+    /// registered (`worker_name_conflict: share`). `function_owners` names
+    /// the first, which hosts the function's observers.
+    pub replicas: Arc<DashMap<FnKey, Arc<crate::worker_connections::replicas::ReplicaSet>>>,
 }
 
 /// One observer in an index, by identity: two observers under the same id
@@ -202,6 +206,13 @@ struct Departed {
     /// connection; at the end of the grace period they join the
     /// connection's [`lifecycle::Expired`] record.
     disposed: Vec<(Arc<str>, Arc<crate::protocol::ErrorBody>)>,
+    /// The observers the connection shared with replicas when it closed,
+    /// which the others kept, with the id it knew each by. A `Reattach` owns
+    /// again each of them still observed: that observer, not a later one
+    /// under its id. One used up meanwhile (`max_fires`, `expires_in_ms`, an
+    /// admin's dispose) joins `disposed` then, so its replay does not make
+    /// it again with fresh counters.
+    shares: Vec<(String, Arc<lifecycle::Observer>)>,
 }
 
 /// Grace periods in progress, by deadline. The task that exports drop counts
@@ -318,6 +329,18 @@ pub struct ObserverRegistry {
     /// transition reads before it looks for them (set with `routed`).
     observers_changed_watched: std::sync::atomic::AtomicBool,
     notifiers: ByConnection<Arc<lifecycle::Notifier>>,
+    /// Observers replicas share (`worker_name_conflict: share`), by id: every
+    /// connection that owns one, with the id it observed under. Absent for an
+    /// observer one connection owns.
+    owners: DashMap<String, Vec<(Uuid, String)>>,
+    /// By `(connection, the id it observed under)`: the id of the shared
+    /// observer it owns.
+    aliases: DashMap<(Uuid, String), String>,
+    /// Held from looking for a shared observer to creating one, so replicas
+    /// observing at once make one observer.
+    // ponytail: one lock for every `share` worker's observe; per function if
+    // replicas observing at once ever contend on it.
+    share_gate: Mutex<()>,
     departed: ByConnection<Departed>,
     /// The grace periods of `departed` that the drop-export task ends.
     graces: Arc<Graces>,
@@ -401,6 +424,9 @@ impl ObserverRegistry {
             rebuild: lifecycle::Lock::new(()),
             observers_changed_watched: std::sync::atomic::AtomicBool::new(false),
             notifiers: ByConnection::default(),
+            owners: DashMap::new(),
+            aliases: DashMap::new(),
+            share_gate: Mutex::new(()),
             departed: ByConnection::default(),
             graces: Arc::default(),
             state_counts: lifecycle::StateCounts::default(),
@@ -435,6 +461,7 @@ impl ObserverRegistry {
         workers: Arc<WorkerConnectionRegistry>,
         invocations: Weak<InvocationHandler>,
         function_owners: Arc<DashMap<FnKey, (Uuid, crate::engine::InvocationKind)>>,
+        replicas: Arc<DashMap<FnKey, Arc<crate::worker_connections::replicas::ReplicaSet>>>,
     ) {
         let _ = self.this.set(Arc::downgrade(self));
         let _ = self.deps.set(Deps {
@@ -442,6 +469,7 @@ impl ObserverRegistry {
             workers,
             invocations,
             function_owners,
+            replicas,
         });
     }
 
@@ -559,6 +587,17 @@ impl ObserverRegistry {
 
     pub fn get(&self, id: &str) -> Option<Arc<Observer>> {
         self.by_id.get(id).map(|o| o.key().0.clone())
+    }
+
+    /// The connections that own observer `id`: the replicas of a function it
+    /// targets take its activations in their turn (`ReplicaSet`).
+    pub(crate) fn owning_connections(&self, id: &str) -> Vec<Uuid> {
+        if let Some(owners) = self.owners.get(id) {
+            return owners.iter().map(|(connection, _)| *connection).collect();
+        }
+        self.get(id)
+            .map(|observer| vec![observer.observing_connection()])
+            .unwrap_or_default()
     }
 
     pub fn observers(&self) -> Vec<Arc<Observer>> {

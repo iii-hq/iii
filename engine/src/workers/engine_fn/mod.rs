@@ -190,6 +190,10 @@ pub struct FunctionSummary {
     pub metadata: Option<Value>,
     #[serde(flatten)]
     pub observe: FunctionObserveInfo,
+    /// How many connections of its worker host the function, when more than
+    /// one does (`worker_name_conflict: share`); absent for one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replicas: Option<usize>,
 }
 
 /// What a function row says about observing the function (decision 6): the
@@ -242,6 +246,9 @@ impl FunctionSummary {
         }
         if let Some(observable) = self.observe.observable {
             fields.insert("observable".to_string(), Value::Bool(observable));
+        }
+        if let Some(replicas) = self.replicas {
+            fields.insert("replicas".to_string(), Value::from(replicas));
         }
         fields.insert(
             "observer_count".to_string(),
@@ -375,6 +382,36 @@ pub struct FunctionsListResult {
 pub struct WorkersListResult {
     pub workers: Vec<WorkerSummary>,
 }
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct DrainWorkersInput {
+    /// How long to wait for the drained connections' calls in flight, in
+    /// milliseconds: 0 to 600000, 20000 when absent. 0 drains without
+    /// waiting.
+    #[serde(default)]
+    pub timeout_ms: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct DrainWorkersOutput {
+    /// The connections drained, those drained by an earlier call included.
+    pub connections: u32,
+    /// The (connection, function) pairs whose calls another replica takes
+    /// from now on, for connections this call drained first.
+    pub released: u32,
+    /// The (connection, function) pairs that keep serving: no other replica
+    /// hosts the function.
+    pub kept: u32,
+    /// The drained connections' calls in flight and open channels (a
+    /// response still streaming) when it returned: 0 once drained, more
+    /// when `timeout_ms` passed first or the caller left.
+    pub in_flight_left: u64,
+}
+
+/// `engine::workers::drain`'s longest wait.
+const MAX_DRAIN_TIMEOUT_MS: u64 = 600_000;
+/// `engine::workers::drain`'s wait when the call names none.
+const DEFAULT_DRAIN_TIMEOUT_MS: u64 = 20_000;
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct RegisterWorkerResult {
@@ -684,6 +721,7 @@ impl EngineFunctionsWorker {
                 // `(namespace, function_id)`. No worker field can stand in for
                 // it — a function is in the namespace it was registered under.
                 let namespace = entry.key().0.clone();
+                let namespace_key = namespace.clone();
                 let f = entry.value();
                 let worker_name =
                     Self::worker_name_for_function_id(&index, &namespace, &f._function_id);
@@ -695,9 +733,19 @@ impl EngineFunctionsWorker {
                     description: f._description.clone(),
                     metadata: f.metadata.clone(),
                     observe,
+                    replicas: self.replica_count(&namespace_key, &f._function_id),
                 }
             })
             .collect()
+    }
+
+    /// How many replicas host `(namespace, function_id)`, when more than one.
+    fn replica_count(&self, namespace: &str, function_id: &str) -> Option<usize> {
+        self.engine
+            .replicas
+            .get(&(namespace.to_string(), function_id.to_string()))
+            .map(|set| set.len())
+            .filter(|count| *count > 1)
     }
 
     /// What a function row says about observing `(namespace, function_id)`.
@@ -1004,6 +1052,7 @@ impl EngineFunctionsWorker {
                 let worker_name =
                     Self::worker_name_for_function_id(&index, &worker_namespace, &fn_id);
                 let observe = self.observe_info(&worker_namespace, &fn_id);
+                let replicas = self.replica_count(&worker_namespace, &fn_id);
                 Some(FunctionSummary {
                     function_id: fn_id,
                     // Mirrors the lookup directly above: this row *is* the
@@ -1012,6 +1061,7 @@ impl EngineFunctionsWorker {
                     worker_name,
                     description,
                     metadata,
+                    replicas,
                     observe,
                 })
             })
@@ -1469,6 +1519,63 @@ impl EngineFunctionsWorker {
         match self.build_worker_detail(&input.name, &namespace).await {
             Some(detail) => FunctionResult::Success(detail),
             None => FunctionResult::Failure(self.worker_not_found(&input.name, &[])),
+        }
+    }
+
+    #[function(
+        id = "engine::workers::drain",
+        description = "Drain the caller's pod: the other connections through a \
+                       `worker_name_conflict: share` listener with the caller's source IP and \
+                       principal take a call only when no other replica does, pass the hosting \
+                       of their functions and shared observers to one that is not drained, and \
+                       are waited for until no call is in flight and no channel is open, \
+                       `timeout_ms` (default 20000, at most 600000) passes, or the caller \
+                       leaves. The drain expires `timeout_ms` plus 30 seconds later."
+    )]
+    pub async fn drain_workers(
+        &self,
+        input: DrainWorkersInput,
+        session: Option<Arc<Session>>,
+    ) -> FunctionResult<DrainWorkersOutput, ErrorBody> {
+        let timeout_ms = match &input.timeout_ms {
+            None | Some(Value::Null) => DEFAULT_DRAIN_TIMEOUT_MS,
+            Some(value) => match value.as_u64() {
+                Some(ms) if ms <= MAX_DRAIN_TIMEOUT_MS => ms,
+                _ => {
+                    return FunctionResult::Failure(ErrorBody {
+                        code: "INVALID_ARGUMENTS".into(),
+                        message: format!(
+                            "timeout_ms is a whole number of milliseconds from 0 to \
+                             {MAX_DRAIN_TIMEOUT_MS}, not {value}"
+                        ),
+                        stacktrace: None,
+                    });
+                }
+            },
+        };
+        // The caller is the connection whose session the call came with.
+        let report = match session {
+            Some(session) => {
+                self.engine
+                    .drain_connections_of(&session, std::time::Duration::from_millis(timeout_ms))
+                    .await
+            }
+            None => None,
+        };
+        match report {
+            Some(report) => FunctionResult::Success(DrainWorkersOutput {
+                connections: report.connections,
+                released: report.released,
+                kept: report.kept,
+                in_flight_left: report.in_flight_left,
+            }),
+            None => FunctionResult::Failure(ErrorBody {
+                code: "NO_CALLER_CONNECTION".into(),
+                message: "engine::workers::drain drains the caller's pod: call it from a worker \
+                          connection"
+                    .into(),
+                stacktrace: None,
+            }),
         }
     }
 
@@ -2222,6 +2329,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    delivery_hooks: None,
                 },
             )
             .await
@@ -2269,6 +2377,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    delivery_hooks: None,
                 },
             )
             .await
@@ -2336,6 +2445,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    delivery_hooks: None,
                 },
             )
             .await
@@ -2367,6 +2477,7 @@ mod tests {
             description: Some("desc".to_string()),
             metadata: None,
             observe: FunctionObserveInfo::default(),
+            replicas: None,
         };
         let json = serde_json::to_value(&summary).expect("serialize");
         assert_eq!(json["function_id"], "my::func");
@@ -2383,6 +2494,7 @@ mod tests {
             description: None,
             metadata: None,
             observe: FunctionObserveInfo::default(),
+            replicas: None,
         };
         let json = serde_json::to_value(&summary).expect("serialize");
         assert!(json.get("description").is_none());
@@ -2398,6 +2510,7 @@ mod tests {
             description: None,
             metadata: None,
             observe: FunctionObserveInfo::default(),
+            replicas: None,
         };
         let json = serde_json::to_value(&without).expect("serialize");
         assert!(
@@ -2413,6 +2526,7 @@ mod tests {
             description: None,
             metadata: Some(serde_json::json!({ "internal": true })),
             observe: FunctionObserveInfo::default(),
+            replicas: None,
         };
         let json = serde_json::to_value(&with).expect("serialize");
         assert_eq!(json["metadata"]["internal"], true);

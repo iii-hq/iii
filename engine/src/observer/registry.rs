@@ -291,6 +291,29 @@ fn left_behind(flags: &Flags) -> bool {
     flags.disposed.is_none() && flags.failed.is_none() && !flags.observing_connected
 }
 
+/// Whether `reason` disposed an observer for one of its owners alone (its
+/// connection did not come back, or may not observe): the replicas that
+/// shared it may observe it again.
+pub(super) fn ended_with_its_owner(reason: &ErrorBody) -> bool {
+    [
+        observe_codes::OBSERVER_DISCONNECTED,
+        observe_codes::FORBIDDEN,
+    ]
+    .contains(&reason.code.as_str())
+}
+
+/// The observers of `shares` that were used up, each under the id its replica
+/// knew it by, with why.
+fn used_up(
+    shares: &[(String, Arc<Observer>)],
+) -> impl Iterator<Item = (Arc<str>, Arc<ErrorBody>)> + '_ {
+    shares.iter().filter_map(|(alias, observer)| {
+        let reason = observer
+            .with_flags(|flags| flags.tombstone.then(|| flags.disposed.clone()).flatten())?;
+        (!ended_with_its_owner(&reason)).then(|| (Arc::from(alias.as_str()), reason))
+    })
+}
+
 impl ObserverRegistry {
     /// Handles `observe` from `worker`: creates the observer, or answers a
     /// replay, and replies with `observeresult`. Every reply and every later
@@ -352,6 +375,39 @@ impl ObserverRegistry {
         // A replay: the same spec from the observing connection is a no-op
         // that answers with the current state.
         let spec = request.spec(self.config().default_max_in_flight, resolved);
+        // A replay of an observer this connection shares with replicas.
+        if let Some(shared) = self
+            .aliases
+            .get(&(worker.id, request.id.clone()))
+            .map(|shared| shared.clone())
+        {
+            match self.get(&shared) {
+                Some(observer) if observer.spec_matches(&spec) => {
+                    self.notify(
+                        worker.id,
+                        Message::ObserveResult {
+                            id: request.id,
+                            state: observer.state(),
+                            error: None,
+                            warnings: Vec::new(),
+                        },
+                    );
+                    return Ok(());
+                }
+                Some(_) => {
+                    return Err(reject(
+                        observe_codes::OBSERVER_ID_CONFLICT,
+                        format!(
+                            "observer `{}` already exists with a different spec",
+                            request.id
+                        ),
+                    ));
+                }
+                None => {
+                    self.aliases.remove(&(worker.id, request.id.clone()));
+                }
+            }
+        }
         let existing = self.get(&request.id);
         if let Some(existing) = &existing
             && existing.observing_connection() == worker.id
@@ -403,11 +459,17 @@ impl ObserverRegistry {
         // 51) when the new observer is created: every check below runs
         // first, and the suspended observer keeps the id meanwhile. Anyone
         // else waits for the grace period to end.
-        let replacing = match existing {
-            Some(existing) if self.left_behind_by(&existing, worker) => Some(existing),
+        let (mut replacing, mut join) = (None, None);
+        match existing {
+            Some(existing) if self.left_behind_by(&existing, worker) => replacing = Some(existing),
+            // A replica observing under the same id (one its code fixed):
+            // the observer is theirs to share, once the checks below pass.
+            Some(existing) if self.shares_with(engine, &existing, worker, &spec) => {
+                join = Some(existing);
+            }
             Some(_) => return Err(owned_by_another_connection(&request.id)),
-            None => None,
-        };
+            None => {}
+        }
 
         for (field, function_id) in [
             ("source.function_id", &request.source.function_id),
@@ -559,6 +621,69 @@ impl ObserverRegistry {
             None => Filter::match_all(),
         };
 
+        // Replicas (`worker_name_conflict: share`): one observer for all of
+        // them. Held until the observer is created, so replicas observing at
+        // once make one, and a replica leaving (`connection_closed`) does not
+        // suspend an observer another one joins.
+        let share_gate = crate::engine::shares_its_name(worker)
+            .then(|| self.share_gate.lock().unwrap_or_else(|e| e.into_inner()));
+        // A connection whose teardown began owns nothing more: its
+        // `connection_closed` may have run already, and nobody would take
+        // the observer from it.
+        if share_gate.is_some()
+            && worker
+                .cleanup_claimed
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(reject(
+                observe_codes::OBSERVER_DISCONNECTED,
+                "the observing connection is closing",
+            ));
+        }
+        // What the hook and the prefix made of the request: replicas share an
+        // observer only when theirs came out the same, whatever they asked.
+        let effective = share_gate.is_some().then(|| ObserveSpec {
+            function: function.clone(),
+            target: target_key.clone(),
+            args: args.clone(),
+            filters: filter.to_normalized(),
+            metadata: activation_metadata.clone(),
+            ..spec.clone()
+        });
+        let same = |observer: &Observer| {
+            effective
+                .as_ref()
+                .is_some_and(|effective| observer.has_spec(effective))
+        };
+        if let Some(existing) = join {
+            if same(&existing) && self.shares_with(engine, &existing, worker, &spec) {
+                self.check_connection_limit(worker)?;
+                self.co_own(&existing, worker.id, id, true);
+                return Ok(());
+            }
+            // Its owners left meanwhile.
+            if !self.left_behind_by(&existing, worker) {
+                return Err(owned_by_another_connection(&id));
+            }
+            replacing = Some(existing);
+        }
+        if share_gate.is_some() {
+            if let Some(shared) = self.shared_twin(engine, worker, &function, &spec, same) {
+                self.check_connection_limit(worker)?;
+                self.co_own(&shared, worker.id, id, true);
+                return Ok(());
+            }
+            if let Some(suspended) = self.suspended_twin(worker, &function, &spec, same) {
+                self.check_connection_limit(worker)?;
+                if self.take_left_behind(&suspended, worker.id, &id) {
+                    drop(share_gate);
+                    self.announce_returned(&[suspended]);
+                    return Ok(());
+                }
+            }
+            self.warn_near_twin(engine, worker, &function, &spec);
+        }
+
         let formats = self.function_formats(&function);
         let warnings = if let Some((request_format, response_format)) = &formats {
             let options = self.function_entry(&function).and_then(|e| e.options());
@@ -572,19 +697,7 @@ impl ObserverRegistry {
         };
 
         let config = self.config();
-        let owned = self
-            .by_connection
-            .get(&worker.id)
-            .map(|ids| ids.len())
-            .unwrap_or(0);
-        if owned >= config.max_per_connection {
-            return Err(reject(
-                observe_codes::LIMIT_EXCEEDED,
-                format!(
-                    "this connection already owns {owned} observers (observers.max_per_connection)"
-                ),
-            ));
-        }
+        self.check_connection_limit(worker)?;
         // The observer this one replaces leaves the function as it joins.
         let replaced_here = usize::from(replacing.as_ref().is_some_and(|replaced| {
             *replaced.function == function && replaced.with_flags(left_behind)
@@ -651,6 +764,12 @@ impl ObserverRegistry {
         }));
 
         let inserted = self.publish(&observer, worker.id, warnings, replacing.as_ref());
+        if inserted && let Some((_, stale)) = self.owners.remove(&observer.id) {
+            // The observer it replaced was shared: the new one is not, yet.
+            for (owner, alias) in stale {
+                self.aliases.remove(&(owner, alias));
+            }
+        }
         if !inserted {
             // The suspended observer's connection came back meanwhile, or
             // another `observe` created the id first.
@@ -672,6 +791,7 @@ impl ObserverRegistry {
             flags.target_available = target_available;
         });
         self.arm_expiry(&observer);
+        drop(share_gate);
         // The connection went away while this `observe` was being handled:
         // its teardown may already have suspended its other observers, so
         // this one joins them (suspended, grace timer) instead of staying
@@ -820,6 +940,357 @@ impl ObserverRegistry {
         (name, namespace)
     }
 
+    /// Whether `worker` may share `existing`, which a replica of its worker
+    /// owns (`worker_name_conflict: share`): the same spec, a source a
+    /// worker hosts (each replica keeps its own observer of an
+    /// engine-hosted source), and `existing` live, its owner connected.
+    fn shares_with(
+        &self,
+        engine: &Engine,
+        existing: &Arc<Observer>,
+        worker: &WorkerConnection,
+        spec: &ObserveSpec,
+    ) -> bool {
+        let Some(deps) = self.deps.get() else {
+            return false;
+        };
+        !existing.is_engine_owned()
+            && existing.observing_connection() != worker.id
+            && !self
+                .owners
+                .get(&existing.id)
+                .is_some_and(|owners| owners.iter().any(|(owner, _)| *owner == worker.id))
+            && existing.spec_matches(spec)
+            && !(self.is_registered(&existing.function)
+                && self.owner_of(&existing.function).is_none())
+            && existing.with_flags(|flags| {
+                flags.disposed.is_none() && flags.failed.is_none() && flags.observing_connected
+            })
+            && deps
+                .workers
+                .get_worker(&existing.observing_connection())
+                .is_some_and(|owner| engine.same_replicas(worker, &owner))
+    }
+
+    /// The observer of `function` with `spec` that a replica of `worker`
+    /// owns and `worker` may share, if any.
+    fn shared_twin(
+        &self,
+        engine: &Engine,
+        worker: &WorkerConnection,
+        function: &FnKey,
+        spec: &ObserveSpec,
+        same: impl Fn(&Observer) -> bool,
+    ) -> Option<Arc<Observer>> {
+        self.function_entry(function)?
+            .observers()
+            .into_iter()
+            .find(|observer| same(observer) && self.shares_with(engine, observer, worker, spec))
+    }
+
+    /// The suspended observer of `function` with `spec` that a replica of
+    /// `worker` left behind, if any. `worker` observes with it rather than
+    /// with one of its own, which would run beside it once that replica came
+    /// back.
+    fn suspended_twin(
+        &self,
+        worker: &WorkerConnection,
+        function: &FnKey,
+        spec: &ObserveSpec,
+        same: impl Fn(&Observer) -> bool,
+    ) -> Option<Arc<Observer>> {
+        if self.is_registered(function) && self.owner_of(function).is_none() {
+            return None;
+        }
+        self.function_entry(function)?
+            .observers()
+            .into_iter()
+            .find(|observer| {
+                same(observer)
+                    && observer.spec_matches(spec)
+                    && observer.with_flags(left_behind)
+                    && self.left_behind_by(observer, worker)
+            })
+    }
+
+    /// `connection` observes with `observer`, which a replica left behind, as
+    /// `id` and with the counters it has. That replica owns it again when it
+    /// comes back (`departed`, or its replay when it is on its way). Returns
+    /// `false` when its grace period ended meanwhile. The caller holds
+    /// `share_gate`, and then announces the observer.
+    fn take_left_behind(&self, observer: &Arc<Observer>, connection: Uuid, id: &str) -> bool {
+        let previous = observer.observing_connection();
+        let mut taken = false;
+        self.update(observer, |flags| {
+            if left_behind(flags) {
+                flags.observing_connected = true;
+                flags.returning = true;
+                taken = true;
+            }
+        });
+        if !taken {
+            return false;
+        }
+        self.co_own(observer, connection, id.to_string(), false);
+        if let Some(alias) = self.leave_shared(observer, previous)
+            && let Some(mut departed) = self.departed.get_mut(&previous)
+        {
+            departed.shares.push((alias, observer.clone()));
+        }
+        self.notify(
+            connection,
+            Message::ObserveResult {
+                id: id.to_string(),
+                state: observer.state(),
+                error: None,
+                warnings: Vec::new(),
+            },
+        );
+        true
+    }
+
+    /// `connection` owns `observer` too, which it observed as `id`: its
+    /// host is told nothing, and `connection` gets the observer's state when
+    /// `answer` (its `observe` waits for it). The caller holds `share_gate`.
+    fn co_own(&self, observer: &Arc<Observer>, connection: Uuid, id: String, answer: bool) {
+        // Read before the entry is taken: a transition holds the status lock
+        // while it reads `owners`.
+        let creator = observer.observing_connection();
+        {
+            let mut owners = self
+                .owners
+                .entry(observer.id.clone())
+                .or_insert_with(|| vec![(creator, observer.id.clone())]);
+            if !owners.iter().any(|(owner, _)| *owner == connection) {
+                owners.push((connection, id.clone()));
+            }
+            observer.count_owners(owners.len());
+        }
+        self.aliases
+            .insert((connection, id.clone()), observer.id.clone());
+        // Disposed meanwhile: `forget` was done with both maps.
+        let live = self
+            .get(&observer.id)
+            .is_some_and(|current| Arc::ptr_eq(&current, observer));
+        if !live {
+            self.aliases.remove(&(connection, id.clone()));
+            self.owners.remove_if(&observer.id, |_, owners| {
+                owners.iter().any(|(owner, _)| *owner == connection)
+            });
+        }
+        tracing::debug!(
+            observer_id = %observer.id,
+            connection = %connection,
+            alias = %id,
+            "a replica shares the observer"
+        );
+        if !answer {
+            return;
+        }
+        self.notify(
+            connection,
+            Message::ObserveResult {
+                id,
+                state: observer.state(),
+                error: None,
+                warnings: Vec::new(),
+            },
+        );
+    }
+
+    /// `connection` stops owning `observer`, which replicas shared. Returns
+    /// the id `connection` knew it by when other owners keep it: when
+    /// `connection` observed for it, the next one does from now on, a
+    /// connected one first. `None` (nothing changed) for an observer nobody
+    /// shares, `connection` does not own, or `connection` alone owns: the
+    /// last owner keeps the id it knows it by, for a replay after a
+    /// reattach. The caller holds `share_gate`, so the next owner, if it is
+    /// closing too, leaves after this one.
+    pub(super) fn leave_shared(
+        &self,
+        observer: &Arc<Observer>,
+        connection: Uuid,
+    ) -> Option<String> {
+        let (id, rest) = {
+            let mut owners = self.owners.get_mut(&observer.id)?;
+            let at = owners.iter().position(|(owner, _)| *owner == connection)?;
+            if owners.len() == 1 {
+                return None;
+            }
+            let (_, id) = owners.remove(at);
+            observer.count_owners(owners.len());
+            self.aliases.remove(&(connection, id.clone()));
+            (id, owners.clone())
+        };
+        // A connected owner first, one not drained before the others.
+        let drained = |owner: &Uuid| {
+            self.deps
+                .get()
+                .and_then(|deps| deps.workers.get_worker(owner))
+                .is_some_and(|worker| worker.is_draining())
+        };
+        let (next, _) = rest
+            .iter()
+            .find(|(owner, _)| self.notifiers.contains_key(owner) && !drained(owner))
+            .or_else(|| {
+                rest.iter()
+                    .find(|(owner, _)| self.notifiers.contains_key(owner))
+            })
+            .or(rest.first())?;
+        if observer.observing_connection() == connection {
+            self.hand_over(observer, connection, *next);
+        }
+        Some(id)
+    }
+
+    /// The observers `connection` owns, its shares included, against
+    /// `observers.max_per_connection`.
+    fn check_connection_limit(&self, worker: &WorkerConnection) -> Result<(), ErrorBody> {
+        let connection = worker.id;
+        let observing = self
+            .by_connection
+            .get(&connection)
+            .map(|ids| ids.len())
+            .unwrap_or(0);
+        // Only replicas share. ponytail: scans every alias; an index by
+        // connection if replicas share thousands of observers.
+        let shares = if crate::engine::shares_its_name(worker) {
+            self.aliases
+                .iter()
+                .filter(|alias| alias.key().0 == connection)
+                .filter(|alias| {
+                    self.get(alias.value())
+                        .is_some_and(|observer| observer.observing_connection() != connection)
+                })
+                .count()
+        } else {
+            0
+        };
+        let owned = observing + shares;
+        if owned >= self.config().max_per_connection {
+            return Err(reject(
+                observe_codes::LIMIT_EXCEEDED,
+                format!(
+                    "this connection already owns {owned} observers (observers.max_per_connection)"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Warns when a replica of `worker` observes `function` with an
+    /// observer that differs from `spec` only in fields other than its
+    /// function, target and args: the two do not merge, and each runs.
+    fn warn_near_twin(
+        &self,
+        engine: &Engine,
+        worker: &WorkerConnection,
+        function: &FnKey,
+        spec: &ObserveSpec,
+    ) {
+        let Some(deps) = self.deps.get() else {
+            return;
+        };
+        let Some(entry) = self.function_entry(function) else {
+            return;
+        };
+        for observer in entry.observers() {
+            let differences = observer.spec_differences(spec);
+            if differences.is_empty()
+                || !deps
+                    .workers
+                    .get_worker(&observer.observing_connection())
+                    .is_some_and(|owner| engine.same_replicas(worker, &owner))
+            {
+                continue;
+            }
+            tracing::warn!(
+                observer_id = %observer.id,
+                function_id = %function.1,
+                differs_in = %differences.join(", "),
+                "A replica of this worker observes this function with an observer that \
+                 differs only in {}: replicas share an observer only when its spec is \
+                 identical, so both run",
+                differences.join(", ")
+            );
+            return;
+        }
+    }
+
+    /// A reattached connection owns, under the same ids, the shared
+    /// observers its previous connection owned.
+    fn move_shares(&self, previous: Uuid, connection: Uuid) {
+        let moved: Vec<(String, String)> = self
+            .aliases
+            .iter()
+            .filter(|alias| alias.key().0 == previous)
+            .map(|alias| (alias.key().1.clone(), alias.value().clone()))
+            .collect();
+        for (alias, shared) in moved {
+            self.aliases.remove(&(previous, alias.clone()));
+            self.aliases.insert((connection, alias), shared.clone());
+            if let Some(mut owners) = self.owners.get_mut(&shared) {
+                for owner in owners.iter_mut().filter(|(owner, _)| *owner == previous) {
+                    owner.0 = connection;
+                }
+            }
+        }
+    }
+
+    /// Takes `observer`, just filed under `connection`, out again when it was
+    /// disposed meanwhile: its other index entries are gone, and this one
+    /// would count against the connection's cap forever. Returns whether it
+    /// did.
+    fn unfile_if_gone(&self, observer: &Arc<Observer>, connection: Uuid) -> bool {
+        let live = self
+            .by_id
+            .get(&observer.id)
+            .is_some_and(|current| Arc::ptr_eq(&current.key().0, observer));
+        if !live {
+            let gone = Held(observer.clone());
+            self.by_connection
+                .remove_if_mut(&connection, |_, observing| {
+                    observing.remove(&gone);
+                    observing.is_empty()
+                });
+        }
+        !live
+    }
+
+    /// `observer` observes for `to` from now on, in `from`'s place: the
+    /// activations run with `to`'s session, and its state goes to `to`.
+    fn hand_over(&self, observer: &Arc<Observer>, from: Uuid, to: Uuid) {
+        let observing = observer.observing();
+        let session = self
+            .deps
+            .get()
+            .and_then(|deps| deps.workers.get_worker(&to))
+            .and_then(|worker| worker.session)
+            .or(observing.session);
+        observer.set_observing(Observing {
+            connection: to,
+            worker_name: observing.worker_name,
+            namespace: observing.namespace,
+            session,
+            answered: true,
+        });
+        let held = Held(observer.clone());
+        // `Held` hashes the observer's address, not its mutable state.
+        #[allow(clippy::mutable_key_type)]
+        let _ = self.by_connection.remove_if_mut(&from, |_, observing| {
+            observing.remove(&held);
+            observing.is_empty()
+        });
+        self.by_connection.entry(to).or_default().insert(held);
+        self.unfile_if_gone(observer, to);
+        tracing::info!(
+            observer_id = %observer.id,
+            from = %from,
+            to = %to,
+            "a shared observer's owner left; a replica observes for it"
+        );
+    }
+
     /// Whether `worker`, observing under the id of `existing` (another
     /// connection's observer), is that observer's worker back on a new
     /// connection while the observer is suspended: the same worker name in
@@ -838,19 +1309,10 @@ impl ObserverRegistry {
         }
         let observing = existing.observing();
         let (worker_name, namespace) = self.worker_identity(worker.id);
-        let names_someone =
-            |c: &Value| !matches!(c, Value::Null) && !matches!(c, Value::Object(m) if m.is_empty());
-        let same_principal = match (&observing.session, &worker.session) {
-            (None, None) => true,
-            (Some(before), Some(now)) => match (&before.config.rbac, &now.config.rbac) {
-                (None, None) => true,
-                (Some(_), Some(_)) => {
-                    names_someone(&before.context) && before.context == now.context
-                }
-                _ => false,
-            },
-            _ => false,
-        };
+        let same_principal = crate::workers::worker::rbac_session::same_principal(
+            observing.session.as_deref(),
+            worker.session.as_deref(),
+        );
         if worker_name.is_none()
             || observing.worker_name != worker_name
             || observing.namespace != namespace
@@ -898,6 +1360,37 @@ impl ObserverRegistry {
     /// Handles `unobserve` from `connection`: only the observing connection may
     /// dispose its observer this way.
     pub fn unobserve(&self, connection: Uuid, id: &str) {
+        // A replica leaves an observer it shares, or disposes one it owns
+        // alone, under the gate a joining replica holds: none joins an
+        // observer being disposed. Only replicas share.
+        let _gate = self
+            .shares(connection)
+            .then(|| self.share_gate.lock().unwrap_or_else(|e| e.into_inner()));
+        // An observer this connection shares with replicas under `id`: it
+        // stops owning it, the others keep it.
+        if let Some(shared) = self
+            .aliases
+            .get(&(connection, id.to_string()))
+            .map(|shared| shared.clone())
+        {
+            match self.get(&shared) {
+                Some(observer) => {
+                    #[cfg(test)]
+                    super::interleave::point();
+                    if self.leave_shared(&observer, connection).is_none()
+                        && observer.observing_connection() == connection
+                    {
+                        #[cfg(test)]
+                        super::interleave::point();
+                        self.dispose_unobserved(&observer);
+                    }
+                }
+                None => {
+                    self.aliases.remove(&(connection, id.to_string()));
+                }
+            }
+            return;
+        }
         let Some(observer) = self.get(id) else {
             tracing::debug!(observer_id = %id, "unobserve for an unknown observer; ignoring");
             // Its handle is disposed: a tombstone of this connection (an
@@ -917,6 +1410,12 @@ impl ObserverRegistry {
                 .remove_if(id, |_, tombstone| tombstone.connection == connection);
             return;
         }
+        // Shared with replicas: the next one observes for it.
+        if self.leave_shared(&observer, connection).is_some() {
+            return;
+        }
+        #[cfg(test)]
+        super::interleave::point();
         // A tombstone answers a replay of an observer disposed while its worker
         // was not looking. This worker asked for the disposal and replays no
         // handle it disposed, so the id is free for a new observer of its own
@@ -925,6 +1424,59 @@ impl ObserverRegistry {
         self.dispose_unobserved(&observer);
         self.tombstones
             .remove_if(id, |_, tombstone| tombstone.connection == connection);
+    }
+
+    /// `connection` is drained (`engine::workers::drain`): each shared
+    /// observer it observes for passes to a connected co-owner that is not
+    /// drained, if one is. It stays a co-owner: once the drain expires, or
+    /// if that replica leaves first, it may observe again.
+    pub(crate) fn drain_shares(&self, connection: Uuid) {
+        let _gate = self.share_gate.lock().unwrap_or_else(|e| e.into_inner());
+        let owned: Vec<String> = self
+            .owners
+            .iter()
+            .filter(|owners| owners.value().iter().any(|(owner, _)| *owner == connection))
+            .map(|owners| owners.key().clone())
+            .collect();
+        for id in owned {
+            let heir = self.owners.get(&id).and_then(|owners| {
+                owners.iter().map(|(owner, _)| *owner).find(|owner| {
+                    *owner != connection
+                        && self.notifiers.contains_key(owner)
+                        && !self
+                            .deps
+                            .get()
+                            .and_then(|deps| deps.workers.get_worker(owner))
+                            .is_some_and(|worker| worker.is_draining())
+                })
+            });
+            if let Some(heir) = heir
+                && let Some(observer) = self.get(&id)
+                && observer.observing_connection() == connection
+            {
+                // Its creator, which observes for it no more, is found by its
+                // alias from now on, as the others are.
+                let known_as = self.owners.get(&id).and_then(|owners| {
+                    owners
+                        .iter()
+                        .find(|(owner, _)| *owner == connection)
+                        .map(|(_, alias)| alias.clone())
+                });
+                if let Some(alias) = known_as {
+                    self.aliases.insert((connection, alias), id.clone());
+                }
+                self.hand_over(&observer, connection, heir);
+            }
+        }
+    }
+
+    /// Whether `connection` may share observers: a replica
+    /// (`worker_name_conflict: share`), or one the engine no longer knows.
+    fn shares(&self, connection: Uuid) -> bool {
+        self.deps
+            .get()
+            .and_then(|deps| deps.workers.get_worker(&connection))
+            .is_none_or(|worker| crate::engine::shares_its_name(&worker))
     }
 
     /// The observing connection is gone: its observers are `suspended` for
@@ -938,15 +1490,50 @@ impl ObserverRegistry {
     pub fn connection_closed(self: &Arc<Self>, connection: Uuid, reattach_token: Uuid) {
         // Nothing more is queued for this connection.
         self.notifiers.remove(&connection);
+        // Replicas leave the observers they share one at a time, and none is
+        // suspended while a replica joins it (`create` holds the gate then):
+        // an observer stays with a live owner, or is suspended with the last.
+        // Held to the end: a replica takes an observer left behind once its
+        // host let it go, and finds the record of who left it.
+        // Only replicas share: another connection takes no lock here.
+        let share_gate = self
+            .shares(connection)
+            .then(|| self.share_gate.lock().unwrap_or_else(|e| e.into_inner()));
+        // The observers it shares with replicas stay with them, and a
+        // `Reattach` within the grace period takes its shares back.
+        let aliased: Vec<String> = if share_gate.is_some() {
+            self.aliases
+                .iter()
+                .filter(|alias| alias.key().0 == connection)
+                .map(|alias| alias.value().clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut shares = Vec::new();
+        for id in aliased {
+            if let Some(observer) = self.get(&id)
+                && let Some(alias) = self.leave_shared(&observer, connection)
+            {
+                shares.push((alias, observer));
+            }
+        }
         let observers: Vec<Arc<Observer>> = self
             .observing_for(connection)
             .into_iter()
             .filter(|o| o.observing_connection() == connection)
+            .filter(|o| match self.leave_shared(o, connection) {
+                Some(alias) => {
+                    shares.push((alias, o.clone()));
+                    false
+                }
+                None => true,
+            })
             .collect();
         // After the index read: an observer `forget` took out of it filed
         // its tombstone first.
         let disposed = self.tombstones_in_effect(connection);
-        if observers.is_empty() && disposed.is_empty() {
+        if observers.is_empty() && disposed.is_empty() && shares.is_empty() {
             return;
         }
         // Suspended one by one, and taken out of their functions' active
@@ -999,16 +1586,18 @@ impl ObserverRegistry {
                 deadline,
                 timer: None,
                 disposed,
+                shares,
             },
         ) {
             if let Some(timer) = previous.timer {
                 timer.abort();
             }
             // A second close keeps what the first one kept.
-            if !previous.disposed.is_empty()
+            if (!previous.disposed.is_empty() || !previous.shares.is_empty())
                 && let Some(mut current) = self.departed.get_mut(&connection)
             {
                 current.disposed.extend(previous.disposed);
+                current.shares.extend(previous.shares);
             }
         }
         if self.queue_grace(deadline, connection) {
@@ -1086,14 +1675,17 @@ impl ObserverRegistry {
         // the close took them.
         self.tombstoned.remove(&connection);
         for observer in self.observing_for(connection) {
-            if observer.observing_connection() == connection
-                && !observer.with_flags(|flags| flags.observing_connected)
-            {
-                self.dispose(
-                    &observer,
-                    observe_codes::OBSERVER_DISCONNECTED,
-                    "the observing worker did not reattach within observers.observer_grace_ms",
-                );
+            if observer.observing_connection() == connection {
+                // Read as it is disposed: a replica may take it meanwhile.
+                self.update(&observer, |flags| {
+                    if !flags.observing_connected && flags.disposed.is_none() {
+                        flags.disposed = Some(Arc::new(ErrorBody::new(
+                            observe_codes::OBSERVER_DISCONNECTED,
+                            "the observing worker did not reattach within \
+                             observers.observer_grace_ms",
+                        )));
+                    }
+                });
             }
         }
         // Every observer the connection owned is disposed now, each with a
@@ -1103,6 +1695,7 @@ impl ObserverRegistry {
         // back late.
         let now = Instant::now();
         let mut disposed = departed.disposed;
+        disposed.extend(used_up(&departed.shares));
         disposed.extend(
             self.tombstones
                 .iter()
@@ -1157,6 +1750,9 @@ impl ObserverRegistry {
             .map(|(_, held)| held)
             .unwrap_or_default();
         let mut admitted = Vec::new();
+        // A replica that takes one of them does it before or after all this.
+        let share_gate = crate::engine::shares_its_name(new_connection)
+            .then(|| self.share_gate.lock().unwrap_or_else(|e| e.into_inner()));
         for Held(observer) in held {
             let observing = observer.observing();
             if observing.connection != previous {
@@ -1173,20 +1769,14 @@ impl ObserverRegistry {
                 .entry(connection)
                 .or_default()
                 .insert(Held(observer.clone()));
-            // Disposed meanwhile: its index entries are gone, and so must the
-            // one just added, or it would count against the cap forever.
-            let live = self
-                .by_id
-                .get(&observer.id)
-                .is_some_and(|current| Arc::ptr_eq(&current.key().0, &observer));
-            if !live {
-                let gone = Held(observer.clone());
-                self.by_connection
-                    .remove_if_mut(&connection, |_, observing| {
-                        observing.remove(&gone);
-                        observing.is_empty()
-                    });
+            if self.unfile_if_gone(&observer, connection) {
                 continue;
+            }
+            // Its creator has no alias for `move_shares` to find it by.
+            if let Some(mut owners) = self.owners.get_mut(&observer.id) {
+                for owner in owners.iter_mut().filter(|(owner, _)| *owner == previous) {
+                    owner.0 = connection;
+                }
             }
             if let Some(session) = &observer.observing().session {
                 let denied = [&*observer.function, &*observer.target].into_iter().find(
@@ -1209,6 +1799,71 @@ impl ObserverRegistry {
             }
             admitted.push(observer);
         }
+        self.move_shares(previous, connection);
+        drop(share_gate);
+        let hook = new_connection.session.as_ref().and_then(|session| {
+            let hook = session
+                .config
+                .rbac
+                .as_ref()?
+                .on_observer_registration_function_id
+                .as_ref()?;
+            Some((hook, &session.context))
+        });
+        // The observers it shared with replicas when it closed, those still
+        // observed: it owns them again under the ids it knew them by, when
+        // the registration hook lets it, as it does its own observers.
+        if !departed.shares.is_empty() {
+            let mut granted = Vec::with_capacity(departed.shares.len());
+            for (alias, observer) in &departed.shares {
+                if observer.with_flags(|flags| flags.disposed.is_some()) {
+                    continue;
+                }
+                if let Some((hook, context)) = hook {
+                    let input = requested_registration_hook_input(observer, context);
+                    if registration_hook(engine, hook, connection, alias, input)
+                        .await
+                        .is_none()
+                    {
+                        continue;
+                    }
+                }
+                granted.push((alias, observer));
+            }
+            let _gate = self.share_gate.lock().unwrap_or_else(|e| e.into_inner());
+            // A connection whose teardown began owns nothing more (as in
+            // `create`): its `connection_closed` may have run already. Nor
+            // does one on a listener whose workers do not share.
+            let closing = !crate::engine::shares_its_name(new_connection)
+                || new_connection
+                    .cleanup_claimed
+                    .load(std::sync::atomic::Ordering::SeqCst);
+            for (alias, observer) in granted {
+                // The observer it shared, still under its id: not another
+                // one created under the id since.
+                if closing
+                    || !self
+                        .get(&observer.id)
+                        .is_some_and(|current| Arc::ptr_eq(&current, observer))
+                {
+                    continue;
+                }
+                let observed = observer.with_flags(|flags| {
+                    flags.disposed.is_none() && flags.failed.is_none() && flags.observing_connected
+                });
+                let allowed = new_connection.session.as_ref().is_none_or(|session| {
+                    [&*observer.function, &*observer.target].into_iter().all(
+                        |(namespace, function)| {
+                            engine.is_function_allowed(session, Some(namespace), function)
+                        },
+                    )
+                });
+                if observed && allowed && observer.observing_connection() != connection {
+                    self.co_own(observer, connection, alias.clone(), false);
+                }
+            }
+        }
+        let used = used_up(&departed.shares);
         let mut given = Vec::new();
         for mut tombstone in self.tombstones.iter_mut() {
             if tombstone.connection == previous {
@@ -1220,7 +1875,7 @@ impl ObserverRegistry {
         // The observers disposed shortly before `previous` closed get their
         // tombstones here, for the replay that follows.
         let until = Instant::now() + Duration::from_millis(self.config().observer_grace_ms);
-        for (id, reason) in departed.disposed {
+        for (id, reason) in departed.disposed.into_iter().chain(used) {
             self.remember_tombstone(
                 id.clone(),
                 Tombstone {
@@ -1237,23 +1892,14 @@ impl ObserverRegistry {
         given.sort_unstable_by_key(|(until, _)| *until);
         self.tombstoned.remove(&previous);
         self.note_tombstones(connection, given);
-        let hook = new_connection.session.as_ref().and_then(|session| {
-            let hook = session
-                .config
-                .rbac
-                .as_ref()?
-                .on_observer_registration_function_id
-                .as_ref()?;
-            Some((hook, &session.context))
-        });
         let mut moved = Vec::with_capacity(admitted.len());
         for observer in admitted {
             if let Some((hook, context)) = hook {
                 let input = requested_registration_hook_input(&observer, context);
-                if registration_hook(engine, hook, connection, &observer.id, input)
+                let denied = registration_hook(engine, hook, connection, &observer.id, input)
                     .await
-                    .is_none()
-                {
+                    .is_none();
+                if denied && observer.observing_connection() == connection {
                     self.dispose(
                         &observer,
                         observe_codes::FORBIDDEN,
@@ -1264,10 +1910,20 @@ impl ObserverRegistry {
                     continue;
                 }
             }
-            self.update(&observer, |flags| {
-                flags.observing_connected = true;
-                flags.returning = true;
-            });
+            {
+                // A replica observing the same finds it suspended or back,
+                // not in between.
+                let _gate = crate::engine::shares_its_name(new_connection)
+                    .then(|| self.share_gate.lock().unwrap_or_else(|e| e.into_inner()));
+                // A replica took it meanwhile: the replay joins that one.
+                if observer.observing_connection() != connection {
+                    continue;
+                }
+                self.update(&observer, |flags| {
+                    flags.observing_connected = true;
+                    flags.returning = true;
+                });
+            }
             moved.push(observer);
         }
         // Each function's owner let them go when the worker left; it hears
@@ -2510,5 +3166,603 @@ mod tests {
             registry.get("obs").unwrap().observing().connection,
             second.id
         );
+    }
+
+    // ── Replicas (`worker_name_conflict: share`) ────────────────────────
+
+    /// A replica named `api` (`worker_name_conflict: share`, no RBAC).
+    async fn replica(
+        engine: &Arc<Engine>,
+    ) -> (
+        crate::worker_connections::WorkerConnection,
+        tokio::sync::mpsc::Receiver<crate::engine::Outbound>,
+    ) {
+        let (worker, socket) = crate::engine::tests::named_connection(
+            engine,
+            "api",
+            crate::workers::worker::WorkerNameConflict::Share,
+            None,
+        )
+        .await;
+        assert!(worker.features.set(&["observe.capture".to_string()]));
+        (worker, socket)
+    }
+
+    /// A replica whose SDK does not speak observe was to host the function,
+    /// and another one did before the engine got to say so: what was
+    /// announced to that one stands. Before, its observers went back to
+    /// `pending`, with nothing left to announce them.
+    #[tokio::test]
+    async fn a_host_passed_late_leaves_the_next_ones_observers() {
+        let engine = engine_with_functions();
+        let registry = engine.observers.clone();
+        let (late, _late_socket) = replica(&engine).await;
+        let (host, _host_socket) = crate::engine::tests::named_connection(
+            &engine,
+            "api",
+            crate::workers::worker::WorkerNameConflict::Share,
+            None,
+        )
+        .await;
+        assert!(host.features.set(&["observe.v1".to_string()]));
+        crate::engine::tests::register(&engine, &host, "test::replicated").await;
+        let (watcher, _socket) = test_support::worker(&engine);
+        let request = test_support::request("obs", "test::replicated", "test::dst", None);
+        registry.observe(&engine, &watcher, request).await;
+        let active = || registry.get("obs").unwrap().is_active();
+        assert!(!active(), "it waits for the ack of its host");
+        registry.observer_ack(
+            host.id,
+            "default",
+            "test::replicated",
+            None,
+            "obs",
+            u64::MAX,
+            None,
+        );
+        assert!(active());
+
+        registry.host_passed(&engine, &late, "default", "test::replicated");
+        assert!(active(), "its host is still the one that acked it");
+    }
+
+    /// `test::hosted`, hosted by a connection of its own: an observer of it
+    /// is one replicas share.
+    async fn hosted(
+        engine: &Arc<Engine>,
+    ) -> (
+        crate::worker_connections::WorkerConnection,
+        tokio::sync::mpsc::Receiver<crate::engine::Outbound>,
+    ) {
+        let (host, socket) = test_support::worker_with(engine, &[]);
+        crate::engine::tests::register(engine, &host, "test::hosted").await;
+        (host, socket)
+    }
+
+    /// A replica whose connection began its teardown does not become an
+    /// owner of the observer its replicas share, under its id or another.
+    /// Before, it did, after its `connection_closed` had run, and nothing
+    /// took the observer from it.
+    #[tokio::test]
+    async fn a_closing_replica_does_not_join_a_shared_observer() {
+        let engine = engine_with_functions();
+        let registry = engine.observers.clone();
+        let (_host, _host_socket) = hosted(&engine).await;
+        let (first, _first_socket) = replica(&engine).await;
+        let request = test_support::request("obs", "test::hosted", "test::dst", None);
+        test_support::observe_request(&engine, &first, request.clone()).await;
+        // Their `connection_closed` ran: nothing follows that would take
+        // the observer from them.
+        for id in ["obs", "obs-twin"] {
+            let (closing, _closing_socket) = replica(&engine).await;
+            closing.cleanup_claimed.store(true, Ordering::SeqCst);
+            registry.connection_closed(closing.id, closing.reattach_token);
+            registry
+                .observe(
+                    &engine,
+                    &closing,
+                    test_support::request(id, "test::hosted", "test::dst", None),
+                )
+                .await;
+            assert_eq!(registry.owning_connections("obs"), vec![first.id], "{id}");
+            assert!(
+                registry
+                    .aliases
+                    .get(&(closing.id, id.to_string()))
+                    .is_none(),
+                "{id}"
+            );
+        }
+    }
+
+    /// Connections that do not share (`wait`, `reject`) unobserve and close
+    /// without the gate the replicas' shares take. Before, every connection
+    /// took it.
+    #[test]
+    fn a_connection_that_does_not_share_takes_no_share_gate() {
+        use crate::workers::worker::WorkerNameConflict::{Reject, Wait};
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        for conflict in [Wait, Reject] {
+            let engine = runtime.block_on(async { engine_with_functions() });
+            let registry = engine.observers.clone();
+            let (worker, _socket) = runtime.block_on(async {
+                let (worker, socket) =
+                    crate::engine::tests::named_connection(&engine, "solo", conflict, None).await;
+                assert!(worker.features.set(&["observe.capture".to_string()]));
+                (worker, socket)
+            });
+            for id in ["obs-1", "obs-2"] {
+                runtime.block_on(test_support::observe_request(
+                    &engine,
+                    &worker,
+                    test_support::request(id, "test::src", "test::dst", None),
+                ));
+            }
+            let gate = registry.share_gate.lock().unwrap();
+            let closing = {
+                let registry = registry.clone();
+                let (id, token) = (worker.id, worker.reattach_token);
+                std::thread::spawn(move || {
+                    registry.unobserve(id, "obs-1");
+                    registry.connection_closed(id, token);
+                })
+            };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !closing.is_finished() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let finished = closing.is_finished();
+            drop(gate);
+            closing.join().unwrap();
+            assert!(finished, "{conflict:?}: waited for the share gate");
+        }
+    }
+
+    /// A replica unobserving the observer it alone owns disposes of it
+    /// while another replica observes the same spec: the other one ends up
+    /// with an observer that lives, never an owner of the disposed one.
+    /// Threads pause at random inside the unobserve.
+    #[test]
+    fn a_replica_does_not_join_an_observer_being_disposed() {
+        use std::sync::Barrier;
+
+        use super::super::interleave;
+        use crate::{engine::Outbound, protocol::Message};
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let engine = runtime.block_on(async { engine_with_functions() });
+        let registry = engine.observers.clone();
+        let (_host, _host_socket) = runtime.block_on(hosted(&engine));
+        let (leaving, _leaving_socket) = runtime.block_on(replica(&engine));
+        let (joining, mut socket) = runtime.block_on(replica(&engine));
+        for round in 0..300u64 {
+            let leaving_id = format!("obs-{round}");
+            let joining_id = format!("twin-{round}");
+            // A spec of this round only.
+            let filters = Some(serde_json::json!({ "input.round": { "$eq": round } }));
+            runtime.block_on(test_support::observe_request(
+                &engine,
+                &leaving,
+                test_support::request(&leaving_id, "test::hosted", "test::dst", filters.clone()),
+            ));
+            while socket.try_recv().is_ok() {}
+            let barrier = Arc::new(Barrier::new(2));
+            let unobserving = {
+                let (registry, barrier, id) =
+                    (registry.clone(), barrier.clone(), leaving_id.clone());
+                let connection = leaving.id;
+                std::thread::spawn(move || {
+                    interleave::enable(0x51_7cc1_b727_220a ^ (round + 1));
+                    barrier.wait();
+                    registry.unobserve(connection, &id);
+                })
+            };
+            let observing = {
+                let (engine, joining, barrier) = (engine.clone(), joining.clone(), barrier.clone());
+                let handle = runtime.handle().clone();
+                let request =
+                    test_support::request(&joining_id, "test::hosted", "test::dst", filters);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    for _ in 0..(round % 32) {
+                        std::hint::spin_loop();
+                    }
+                    handle.block_on(engine.observers.observe(&engine, &joining, request));
+                })
+            };
+            unobserving.join().unwrap();
+            observing.join().unwrap();
+            let mut active = false;
+            while let Ok(Outbound::Protocol(message)) = socket.try_recv() {
+                if let Message::ObserveResult { state, .. } = message {
+                    active = state != ObserverState::Error && state != ObserverState::Disposed;
+                }
+            }
+            if !active {
+                continue;
+            }
+            let observed = registry
+                .aliases
+                .get(&(joining.id, joining_id.clone()))
+                .map(|shared| shared.clone())
+                .unwrap_or_else(|| joining_id.clone());
+            assert!(
+                registry
+                    .get(&observed)
+                    .is_some_and(|observer| observer.with_flags(|flags| flags.disposed.is_none())),
+                "{joining_id}: answered {observed} active, which is disposed"
+            );
+            registry.unobserve(joining.id, &joining_id);
+        }
+    }
+
+    /// A replica coming back (`Reattach`) owns again the observers it
+    /// shared: the same observer, not a later one under its id. Before, it
+    /// joined whatever observer had the id, whatever its spec.
+    #[tokio::test]
+    async fn a_reattach_takes_back_only_the_observer_it_shared() {
+        let engine = engine_with_functions();
+        let registry = engine.observers.clone();
+        let (_host, _host_socket) = hosted(&engine).await;
+        let (keeper, _keeper_socket) = replica(&engine).await;
+        let (away, _away_socket) = replica(&engine).await;
+        test_support::observe_request(
+            &engine,
+            &keeper,
+            test_support::request("obs", "test::hosted", "test::dst", None),
+        )
+        .await;
+        registry
+            .observe(
+                &engine,
+                &away,
+                test_support::request("obs-away", "test::hosted", "test::dst", None),
+            )
+            .await;
+        assert_eq!(registry.owning_connections("obs").len(), 2);
+        registry.connection_closed(away.id, away.reattach_token);
+        // The observer it shared goes; another one takes its id.
+        registry.unobserve(keeper.id, "obs");
+        assert!(registry.get("obs").is_none());
+        test_support::observe_request(
+            &engine,
+            &keeper,
+            test_support::request(
+                "obs",
+                "test::hosted",
+                "test::dst",
+                Some(serde_json::json!({ "input.kind": { "$eq": "other" } })),
+            ),
+        )
+        .await;
+
+        let (back, _back_socket) = replica(&engine).await;
+        let token = away.reattach_token.to_string();
+        assert!(
+            registry
+                .reattach(&engine, away.id, Some(&token), &back)
+                .await
+        );
+        assert_eq!(registry.owning_connections("obs"), vec![keeper.id]);
+        assert!(
+            registry
+                .aliases
+                .get(&(back.id, "obs-away".to_string()))
+                .is_none()
+        );
+    }
+
+    /// A replica coming back (`Reattach`) on a connection whose teardown
+    /// began owns none of the observers it shared: its `connection_closed`
+    /// ran, and nothing would take them from it. Before, it owned them.
+    #[tokio::test]
+    async fn a_reattach_on_a_closing_connection_takes_back_no_share() {
+        let engine = engine_with_functions();
+        let registry = engine.observers.clone();
+        let (_host, _host_socket) = hosted(&engine).await;
+        let (keeper, _keeper_socket) = replica(&engine).await;
+        let (away, _away_socket) = replica(&engine).await;
+        let request = test_support::request("obs", "test::hosted", "test::dst", None);
+        test_support::observe_request(&engine, &keeper, request).await;
+        registry
+            .observe(
+                &engine,
+                &away,
+                test_support::request("obs-away", "test::hosted", "test::dst", None),
+            )
+            .await;
+        registry.connection_closed(away.id, away.reattach_token);
+
+        let (back, _back_socket) = replica(&engine).await;
+        back.cleanup_claimed.store(true, Ordering::SeqCst);
+        registry.connection_closed(back.id, back.reattach_token);
+        let token = away.reattach_token.to_string();
+        registry
+            .reattach(&engine, away.id, Some(&token), &back)
+            .await;
+        assert_eq!(registry.owning_connections("obs"), vec![keeper.id]);
+        assert!(
+            registry
+                .aliases
+                .get(&(back.id, "obs-away".to_string()))
+                .is_none()
+        );
+    }
+
+    /// A replica coming back (`Reattach`) owns again the observers it shared
+    /// only when the listener's observer registration hook lets it, as for
+    /// its own observers. Before, the shares skipped the hook.
+    #[tokio::test]
+    async fn a_reattach_takes_back_a_share_only_past_the_registration_hook() {
+        use std::sync::atomic::AtomicBool;
+
+        let engine = engine_with_functions();
+        let registry = engine.observers.clone();
+        let allow = Arc::new(AtomicBool::new(true));
+        {
+            let allow = allow.clone();
+            engine.register_function_handler(
+                RegisterFunctionRequest {
+                    function_id: "test::observer-hook".to_string(),
+                    description: None,
+                    request_format: None,
+                    response_format: None,
+                    metadata: None,
+                },
+                Handler::new(move |_: Value| {
+                    let allow = allow.load(Ordering::SeqCst);
+                    async move { FunctionResult::Success(allow.then(|| serde_json::json!({}))) }
+                }),
+            );
+        }
+        let hooked = |engine: &Arc<Engine>| {
+            let engine = engine.clone();
+            async move {
+                let (worker, socket) = crate::engine::tests::named_connection_with(
+                    &engine,
+                    "api",
+                    crate::workers::worker::WorkerNameConflict::Share,
+                    Some("tenant"),
+                    Some("test::observer-hook"),
+                )
+                .await;
+                assert!(worker.features.set(&["observe.capture".to_string()]));
+                (worker, socket)
+            }
+        };
+        let (_host, _host_socket) = hosted(&engine).await;
+        let (keeper, _keeper_socket) = hooked(&engine).await;
+        let (away, _away_socket) = hooked(&engine).await;
+        test_support::observe_request(
+            &engine,
+            &keeper,
+            test_support::request("obs", "test::hosted", "test::dst", None),
+        )
+        .await;
+        registry
+            .observe(
+                &engine,
+                &away,
+                test_support::request("obs-away", "test::hosted", "test::dst", None),
+            )
+            .await;
+        assert_eq!(registry.owning_connections("obs").len(), 2);
+        registry.connection_closed(away.id, away.reattach_token);
+
+        allow.store(false, Ordering::SeqCst);
+        let (back, _back_socket) = hooked(&engine).await;
+        let token = away.reattach_token.to_string();
+        assert!(
+            registry
+                .reattach(&engine, away.id, Some(&token), &back)
+                .await
+        );
+        assert_eq!(registry.owning_connections("obs"), vec![keeper.id]);
+        assert!(
+            registry
+                .aliases
+                .get(&(back.id, "obs-away".to_string()))
+                .is_none()
+        );
+    }
+
+    /// Two replicas of one worker, `first` observing `request` as `obs` and
+    /// `second` sharing it as `obs-2`, both gone: `second` first.
+    async fn both_gone(
+        engine: &Arc<Engine>,
+        request: impl Fn(&str) -> super::ObserveRequest,
+    ) -> [crate::worker_connections::WorkerConnection; 2] {
+        let registry = engine.observers.clone();
+        let (first, _first_socket) = replica(engine).await;
+        let (second, _second_socket) = replica(engine).await;
+        test_support::observe_request(engine, &first, request("obs")).await;
+        registry.observe(engine, &second, request("obs-2")).await;
+        assert_eq!(registry.owning_connections("obs").len(), 2);
+        registry.connection_closed(second.id, second.reattach_token);
+        registry.connection_closed(first.id, first.reattach_token);
+        assert_eq!(state(engine, "obs"), Some(ObserverState::Suspended));
+        [first, second]
+    }
+
+    /// `gone` comes back on a new connection.
+    async fn back(
+        engine: &Arc<Engine>,
+        gone: &crate::worker_connections::WorkerConnection,
+    ) -> (
+        crate::worker_connections::WorkerConnection,
+        tokio::sync::mpsc::Receiver<crate::engine::Outbound>,
+    ) {
+        let (back, socket) = replica(engine).await;
+        let token = gone.reattach_token.to_string();
+        engine
+            .observers
+            .reattach(engine, gone.id, Some(&token), &back)
+            .await;
+        (back, socket)
+    }
+
+    /// Every replica dropped at once: whichever is back first observes with
+    /// the observer they shared, and the others own it again. Before, one
+    /// back before the last to leave made an observer of its own, and both
+    /// ran: a cron tick ran twice. And its creator, back first, left it to
+    /// nobody when it left again.
+    #[tokio::test]
+    async fn replicas_back_in_any_order_share_the_observer_they_had() {
+        let request = |id: &str| test_support::request(id, "test::hosted", "test::dst", None);
+        for second_first in [true, false] {
+            let engine = engine_with_functions();
+            let registry = engine.observers.clone();
+            let (_host, _host_socket) = hosted(&engine).await;
+            let mut gone = both_gone(&engine, request)
+                .await
+                .into_iter()
+                .zip(["obs", "obs-2"])
+                .collect::<Vec<_>>();
+            if second_first {
+                gone.reverse();
+            }
+            let shared = registry.get("obs").unwrap();
+            let mut owners = Vec::new();
+            let mut sockets = Vec::new();
+            for (replica, id) in gone {
+                let (back, socket) = back(&engine, &replica).await;
+                registry.observe(&engine, &back, request(id)).await;
+                owners.push(back.id);
+                sockets.push(socket);
+            }
+            assert!(Arc::ptr_eq(&registry.get("obs").unwrap(), &shared));
+            assert!(registry.get("obs-2").is_none(), "an observer of its own");
+            let mut owning = registry.owning_connections("obs");
+            owning.sort_unstable();
+            owners.sort_unstable();
+            assert_eq!(owning, owners);
+            assert_eq!(shared.state(), ObserverState::Active);
+            // The first one back leaves it to the other.
+            let left = registry.owning_connections("obs")[0];
+            registry.connection_closed(left, uuid::Uuid::new_v4());
+            assert_eq!(shared.state(), ObserverState::Active);
+            assert_eq!(registry.owning_connections("obs").len(), 1);
+        }
+    }
+
+    /// A new replica observing what one that is away left behind takes it,
+    /// with its counters; the one away owns it again once back. Before, each
+    /// had its own, and both ran. The grace period of the one away disposes
+    /// of nothing it no longer observes.
+    #[tokio::test]
+    async fn a_new_replica_takes_the_observer_left_behind() {
+        let request = |id: &str| test_support::request(id, "test::hosted", "test::dst", None);
+        for returns in [true, false] {
+            let engine = engine_with_functions();
+            let registry = engine.observers.clone();
+            let (_host, _host_socket) = hosted(&engine).await;
+            let (away, _away_socket) = replica(&engine).await;
+            test_support::observe_request(&engine, &away, request("obs")).await;
+            registry.connection_closed(away.id, away.reattach_token);
+
+            let (new, _new_socket) = replica(&engine).await;
+            registry.observe(&engine, &new, request("obs-new")).await;
+            assert!(registry.get("obs-new").is_none(), "an observer of its own");
+            assert_eq!(registry.owning_connections("obs"), vec![new.id]);
+            assert_eq!(state(&engine, "obs"), Some(ObserverState::Active));
+            if returns {
+                let (back, _back_socket) = back(&engine, &away).await;
+                registry.observe(&engine, &back, request("obs")).await;
+                assert_eq!(registry.owning_connections("obs"), vec![new.id, back.id]);
+            } else {
+                registry.grace_elapsed(away.id);
+            }
+            assert_eq!(state(&engine, "obs"), Some(ObserverState::Active));
+        }
+    }
+
+    /// The same under an id their code fixed: the one that comes back last
+    /// shares it. Before, its replay was answered with the disposal of the
+    /// observer the first one had replaced, and it observed nothing.
+    #[tokio::test]
+    async fn replicas_back_under_one_fixed_id_share_it() {
+        let engine = engine_with_functions();
+        let registry = engine.observers.clone();
+        let (_host, _host_socket) = hosted(&engine).await;
+        let fixed = |_: &str| test_support::request("obs", "test::hosted", "test::dst", None);
+        let [first, second] = both_gone(&engine, fixed).await;
+        let (second, _second_socket) = back(&engine, &second).await;
+        registry.observe(&engine, &second, fixed("")).await;
+        let (first, _first_socket) = back(&engine, &first).await;
+        registry.observe(&engine, &first, fixed("")).await;
+        assert_eq!(
+            registry.owning_connections("obs"),
+            vec![second.id, first.id]
+        );
+    }
+
+    /// A shared observer used up while one of its replicas was away, or gone
+    /// without the engine knowing yet, stays disposed for that one, back
+    /// within the grace period or after it.
+    /// Before, its replay made the observer again, with fresh counters: a
+    /// `max_fires: 1` observer ran twice.
+    #[tokio::test]
+    async fn an_observer_used_up_while_a_replica_was_away_stays_disposed() {
+        let request = |id: &str| super::ObserveRequest {
+            max_fires: Some(1),
+            ..test_support::request(id, "test::hosted", "test::dst", None)
+        };
+        for (closes_first, late) in [(true, false), (true, true), (false, false), (false, true)] {
+            let engine = engine_with_functions();
+            let registry = engine.observers.clone();
+            let (_host, _host_socket) = hosted(&engine).await;
+            let (keeper, _keeper_socket) = replica(&engine).await;
+            let (away, _away_socket) = replica(&engine).await;
+            test_support::observe_request(&engine, &keeper, request("obs")).await;
+            registry.observe(&engine, &away, request("obs-away")).await;
+            let shared = registry.get("obs").unwrap();
+            if closes_first {
+                registry.connection_closed(away.id, away.reattach_token);
+            }
+            registry.dispose(&shared, observe_codes::MAX_FIRES, "used up");
+            if !closes_first {
+                registry.connection_closed(away.id, away.reattach_token);
+            }
+            if late {
+                registry.grace_elapsed(away.id);
+            }
+
+            let (back, _back_socket) = back(&engine, &away).await;
+            registry.observe(&engine, &back, request("obs-away")).await;
+            assert!(
+                registry.is_empty(),
+                "made again (closes first: {closes_first}, late: {late})"
+            );
+        }
+    }
+
+    /// An observer disposed as it passes to another owner, or as one joins
+    /// it, leaves nothing in the indexes. Before, it counted against that
+    /// one's cap for good.
+    #[tokio::test]
+    async fn an_observer_disposed_as_it_is_handed_over_is_not_filed() {
+        let engine = engine_with_functions();
+        let registry = engine.observers.clone();
+        let (_host, _host_socket) = hosted(&engine).await;
+        let (from, _from_socket) = replica(&engine).await;
+        let (to, _to_socket) = replica(&engine).await;
+        let request = test_support::request("obs", "test::hosted", "test::dst", None);
+        test_support::observe_request(&engine, &from, request).await;
+        let observer = registry.get("obs").unwrap();
+        registry.dispose(&observer, observe_codes::EXPIRED, "expired");
+        registry.hand_over(&observer, from.id, to.id);
+        assert!(registry.by_connection.get(&to.id).is_none());
+        registry.co_own(&observer, to.id, "obs-2".to_string(), false);
+        assert!(registry.owners.is_empty());
+        assert!(registry.aliases.is_empty());
     }
 }

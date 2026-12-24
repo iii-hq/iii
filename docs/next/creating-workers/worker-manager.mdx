@@ -355,7 +355,7 @@ Every listener, trusted or RBAC, accepts two more keys:
   config:
     port: 49134
     idle_timeout_ms: 60000 # default; 0 turns it off, otherwise at least 1000
-    worker_name_conflict: reject # default; or wait
+    worker_name_conflict: reject # default; or wait, share
 ```
 
 - `idle_timeout_ms`: a session that sends nothing for this long is closed and cleaned up like a
@@ -365,6 +365,9 @@ Every listener, trusted or RBAC, accepts two more keys:
   connected and takes the name when that connection closes, instead of being rejected with
   `WORKER_NAMESPACE_CONFLICT`. See
   [Let a replacement wait for the name](../using-iii/namespaces#let-a-replacement-wait-for-the-name).
+  With `share`, connections with the same name run as replicas of one worker: they share its
+  functions and observers, and each call goes to one of them. See
+  [Run replicas of a worker](../using-iii/namespaces#run-replicas-of-a-worker).
 
 ## Intercept calls with middleware
 

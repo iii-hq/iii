@@ -261,10 +261,12 @@ Every frame is a JSON object discriminated by `type` (the lowercased variant nam
 | `private`                 | `false` | `true`: the engine accepts an `InvokeFunction` of the function only from the connection that hosts it. Other workers may observe it. A private function cannot be an observer's target. Needs `observe.v2`. |
 | `observable`              | `true`  | `false`: every `Observe` of the function fails with `NOT_OBSERVABLE`.                                                                                                                                       |
 | `invocation`              | none    | Reserved for external HTTP functions (`HttpInvocationRef`). Leave it out for in-process handlers.                                                                                                           |
+| `delivery_hooks`          | none    | `false`: the function has no observation match or deliver hook in this worker, so a replica that says so may answer the observed calls of a function whose observers another replica hosts. `true`, or absent: it has one. The SDK registers the function again when this changes. |
 
 A field that is not set is left out, and so are `private: false` and `observable: true`. The engine
 leaves out `request_format` and `response_format` when it sends a registration that has none. The
-SDK's observer hooks stay in the worker and never travel. See
+SDK's observer hooks stay in the worker and never travel; `delivery_hooks` only says whether a
+match or deliver hook exists. See
 [Observable functions](../creating-workers/observable-functions) for the provider side.
 
 An event source sets the v2 fields. This `cron::on-tick` validates its observers' `args`, may be
@@ -681,6 +683,19 @@ It holds the worker's `engine::workers::register` until the owner's connection c
 registers the worker and processes its held messages. A `Reattach` takes the previous connection's
 observers only once the worker holds its name: a worker refused its name, or still waiting for it,
 gets none of them back.
+
+On a listener with `worker_name_conflict: share`, a connection that registers a live worker's name
+in the same namespace, under the same principal, is a replica of that worker, and also gets no
+`WORKER_NAMESPACE_CONFLICT`. Its `RegisterFunction` of a function the worker hosts joins the
+function's replicas, and is refused with `FUNCTION_NAMESPACE_CONFLICT` when its description,
+formats, metadata, or options differ. Only the first replica gets
+`FunctionRegistered` and `ObserverAdded` for a function; the next one gets them when it leaves, or
+when `engine::workers::drain` drains it. A drained replica then gets a `FunctionRegistered` with
+`local_dispatch: false` and no observers, once it holds no call of the function; the engine takes its
+`InvocationsObserved` for the function as long as it is a replica. An
+`Observe` with the spec of a replica's observer of a worker-hosted source joins that observer: the
+engine answers it with `ObserveResult` under the id it sent, sends `ObserverStateChanged` under that
+id, and the source's host hears of one observer.
 
 A function id refused because it is [reserved](#reserved-ids) also arrives as
 `FUNCTION_NAMESPACE_CONFLICT`. No worker owns it, so `owner_worker_id` is `engine (reserved prefix)`.
@@ -1427,6 +1442,7 @@ lifecycle. Defined in
 | `engine::workers::list`      | List every connected worker with metrics.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | `engine::workers::info`      | Inspect one connected worker's full surface: the `functions` it hosts and the `observers` it created. Takes `name` plus an optional `namespace`.                                                                                                                                                                                                                                                                                                                                                                              |
 | `engine::workers::register`  | Publish the calling worker's metadata (runtime, version, OS, PID, isolation, optional `namespace`, optional `description`, and `features`).                                                                                                                                                                                                                                                                                                                                                                                   |
+| `engine::workers::drain`     | Drain the caller's pod: the other `worker_name_conflict: share` connections with its source IP and principal take a call only when no other replica does, pass the hosting of their functions and shared observers to a replica that is not drained, and are waited for until no call is in flight and no channel they made is open, the caller leaves, or `timeout_ms` passes (20000 by default, at most 600000). Expires `timeout_ms` plus 30 s later. Returns `{ connections, released, kept, in_flight_left }`.                                                  |
 | `engine::observers::list`    | List observers. Optional filters: `function_id`, `namespace`, and `worker` (the observing worker's name or connection id). Returns `{ observers: [...] }`: id, function, `args`, normalized `filters`, `target`, `capture`, `fires_on` (the outcomes that fire it), observing worker, `state`, `reason`, `fires` (the number of activations), drops and activation failures by reason, the policy (`max_fires`, `expires_in_ms`, `max_in_flight`), and `created_at_ms`. Never the observer's metadata. Under RBAC, only observers of functions the caller may invoke are listed. |
 | `engine::observers::get`     | Inspect one observer by `id`, in the same shape. An observer the caller may not see fails with `OBSERVER_NOT_FOUND`.                                                                                                                                                                                                                                                                                                                                                                                                          |
 | `engine::observers::dispose` | Dispose an observer by `id`; returns `{ disposed: true }`. Only the observing worker or an unrestricted caller (an in-process engine call, or a connection without an `rbac` section) may dispose it; anyone else gets `FORBIDDEN`.                                                                                                                                                                                                                                                                                           |

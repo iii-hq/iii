@@ -274,6 +274,121 @@ comes back after its replacement took the name does not get its functions or obs
 For the wire fields and the exact conflict sequence, see
 [`RegistrationRejected`](../reference/engine-protocol#registrationrejected).
 
+### Run replicas of a worker
+
+Set `worker_name_conflict: share` on the listener, and connections that register the same worker
+name in the same namespace, under the same RBAC principal, run as replicas of one worker instead of
+conflicting:
+
+```yaml config.yaml
+workers:
+  - name: iii-worker-manager
+    config:
+      port: 49134
+      worker_name_conflict: share # default: reject
+```
+
+- **Functions.** Each replica that registers a function the others host joins its replicas. A call
+  goes to the replica with the fewest calls in flight, and replicas with the same load take turns.
+  A call the engine could not hand to a replica (it is closing, or its queue is full and another
+  one has room) moves to the next one; a call handed to a replica
+  stays with it, so a replica that disconnects fails the calls it held with `invocation_stopped`.
+  `engine::functions::list` reports `replicas` on a function more than one connection hosts.
+- **Same registration.** A replica must register a function with the same description, formats,
+  metadata, and options as the others. A different one is refused with
+  `FUNCTION_NAMESPACE_CONFLICT`. A refused replica hosts the function when the last of the others
+  leaves, on the connection it has, so a rolling deploy that changes a function moves it to the new
+  replicas. Refused replicas get the function in the order they were refused, ahead of any replica
+  that registers it while the last host is leaving; one that unregistered the function, or
+  registered it again, meanwhile, is skipped. A replica that registers one of its functions again
+  differently, while others serve it, leaves them the same way, and is a replica again once they
+  register it that way too. Another worker, an HTTP-invoked registration, or a
+  connection under another principal is refused while any replica hosts the function, or is
+  leaving it.
+- **Private functions.** A private function joins its replicas too, and each replica may call it:
+  an event source such as `http::on-request` gets the events of every replica. Another worker's
+  call is still refused with `FORBIDDEN`. A call of a private source with a match or deliver hook
+  runs on the replica that hosts its observers (see Observer hosts), whichever replica made it, so
+  a hook that needs what only the calling replica holds (a request it keeps open, say) does not
+  work with replicas: run one instance of such a worker.
+- **Observers.** Replicas share one observer, whatever id each gave it, when their observers match
+  in every field: source, args, filters, `on`, `deliver`, target, metadata, `max_fires`,
+  `expires_in_ms`, and `max_in_flight`, both as they asked for it and as a registration hook left
+  it. A cron schedule then fires once, and an HTTP route is added
+  once. Observers that differ in any field stay apart and each one runs, and the engine logs a
+  warning naming the fields when they differ only outside source, args, and target (metadata with a
+  hostname in it, say). Each replica hears the observer's state under its own id. A replica that
+  observes the same spec under a second id gets a second observer. A shared observer counts toward
+  each owner's `observers.max_per_connection`.
+- **`max_in_flight`.** A shared observer's `max_in_flight` counts once per replica, so the limit is
+  for all of them together: a cron observer with `max_in_flight: 1` on 3 replicas can run 3 ticks
+  at once.
+- **Leaving an observer.** The last replica to unobserve or disconnect removes it, and replicas
+  that leave at once leave it to a connected one. A replica that comes back with a `Reattach`
+  within `observers.observer_grace_ms` owns the observers it shared again. When every replica
+  dropped, the first one back, or a new one that observes the same, takes the observer they left,
+  with its counters. An observer of an engine-hosted source, such as
+  `engine::on-functions-changed`, stays with the replica that made it.
+- **Observer hosts.** The first replica gets the observers of the functions it hosts. When its SDK
+  declares `observe.v2` and the function has a match or deliver hook, every call of the observed
+  function goes to it, since only it knows the observers. A registration says that the function
+  has no such hook with `delivery_hooks: false`. When the first replica says so, calls go to every
+  replica with `observe.v2` that says the same, a replica that joins later included: one with a
+  hook, or whose SDK does not say, gets none, so no call is lost to a replica that cannot match the
+  observers. A function nobody observes splits its calls whatever its SDK says. When the first replica leaves, the next one takes over and acknowledges the
+  observers; a call answered before that activates none of them.
+- **Leaving.** A replica that disconnects or unregisters a function takes only itself out. The
+  answers of the calls it still holds count for the function's observers. A replica that stops
+  answering without disconnecting holds its calls until the listener's `idle_timeout_ms` closes
+  it; the caller's own timeout applies meanwhile. To stop a replica without failing calls, drain
+  it first (see [Drain a pod from the platform](#drain-a-pod-from-the-platform)).
+
+### Drain a pod from the platform
+
+A platform that stops a pod can drain the pod's workers without their SDKs, older ones included.
+Before the pod gets SIGTERM (in place of a `preStop` sleep), a connection inside the pod, such as
+a shim in each container, calls `engine::workers::drain`:
+
+```json
+{ "timeout_ms": 20000 }
+```
+
+The call drains every other connection through a `worker_name_conflict: share` listener with the
+caller's source IP and principal. The caller is the connection that made the call. Connections of
+`wait` and `reject` listeners, and those of another principal, stay as they are. Each drained
+connection stays a replica of its functions, but:
+
+- gets a call only when no other replica takes it;
+- passes the hosting of each function, and of each observer it shares, to a live replica that is
+  not drained, and keeps serving the functions only it hosts. Once it has answered the calls of a
+  function it holds, its SDK hears that the function has no observers there, so an event source (a
+  cron schedule, say) stops in it and runs in the replica that took over;
+- joins the replicas of another function last.
+
+All of them are drained before any passes anything on, so nothing goes to another connection of
+the same pod. A connection that comes from the pod during the drain (a reconnect) is drained as it
+registers, and takes calls again once the drain expires.
+
+The call then waits until the drained connections have no call in flight and no open channel they
+made (a response they still stream), `timeout_ms` (0 to 600000, 20000 by default) passes, or the
+caller disconnects. A channel another connection made and a drained one still writes to (a sink a
+caller passed it) does not count: such a stream ends when the platform stops the pod. It answers `{ "connections": 1, "released": 3, "kept": 1, "in_flight_left": 0 }`.
+`released` counts the functions whose calls another replica takes from now on, and `kept` those
+only the connection hosts, per drained connection. A second call releases nothing again. Give the
+call itself a timeout longer than `timeout_ms`.
+
+The drain lasts `timeout_ms` plus 30 seconds. A drained connection that is still open then (the
+platform restarted one container of the pod and not the pod, say) is a replica as before, and
+takes calls again.
+
+It fails with `INVALID_ARGUMENTS` for a `timeout_ms` out of range, and with
+`NO_CALLER_CONNECTION` when no worker connection made the call. An engine without it answers
+`function_not_found`. On a listener with RBAC, expose the function like any other. The engine sees
+the IP of each socket: behind a proxy, NAT, or `hostNetwork`, where pods share a source IP, one
+pod's call drains every pod. The same holds for a pod that reuses a drained pod's IP within
+`timeout_ms` plus 30 seconds: its connections take calls only when no other replica does until the
+drain expires.
+
 ## Configure RBAC for a namespace
 
 An `iii-worker-manager` `expose_functions` rule without a namespace applies to `default` only. Add

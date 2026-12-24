@@ -33,7 +33,10 @@ use crate::{
         ingest_otlp_json, ingest_otlp_logs, ingest_otlp_metrics, inject_baggage_from_context,
         inject_traceparent_from_context,
     },
-    worker_connections::{RuntimeWorkerInfo, WorkerConnection, WorkerConnectionRegistry},
+    worker_connections::{
+        RuntimeWorkerInfo, WorkerConnection, WorkerConnectionRegistry,
+        replicas::{ReplicaRouter, ReplicaSet},
+    },
     workers::worker::rbac_session::Session,
     workers::{
         http_functions::HttpFunctionsWorker,
@@ -67,6 +70,9 @@ const MAX_WAITING_REGISTRATION_BYTES: usize = crate::workers::worker::MAX_JSON_M
 /// namespace. The engine owns receipt generation and uses this function only
 /// as the durable transport boundary.
 const ENQUEUE_PROVIDER_FUNCTION_ID: &str = "engine::queue::enqueue";
+
+/// Drains the caller's pod as it is called, so it is not enqueued.
+const DRAIN_FUNCTION_ID: &str = "engine::workers::drain";
 
 /// Engine-shaped functions that the standalone queue worker provides inside
 /// each project namespace. These IDs are safe exceptions to the reserved
@@ -164,6 +170,155 @@ fn waits_for_its_name(worker: &WorkerConnection) -> bool {
     worker.session.as_ref().is_some_and(|session| {
         session.config.worker_name_conflict == crate::workers::worker::WorkerNameConflict::Wait
     })
+}
+
+/// Whether `worker` connected through a listener with `worker_name_conflict:
+/// share`, where the connections of one name are replicas of one worker.
+pub(crate) fn shares_its_name(worker: &WorkerConnection) -> bool {
+    worker.session.as_ref().is_some_and(|session| {
+        session.config.worker_name_conflict == crate::workers::worker::WorkerNameConflict::Share
+    })
+}
+
+/// Whether `a` and `b` may share a worker name: both connected through
+/// `worker_name_conflict: share` listeners, as the same principal.
+fn shares_name(a: &WorkerConnection, b: &WorkerConnection) -> bool {
+    shares_its_name(a)
+        && shares_its_name(b)
+        && crate::workers::worker::rbac_session::same_principal(
+            a.session.as_deref(),
+            b.session.as_deref(),
+        )
+}
+
+/// How often the replay of a refused registration looks whether the
+/// connection's queue is empty.
+const REPLAY_TICK: Duration = Duration::from_millis(5);
+
+/// How often a waiting drain looks for calls in flight, open channels and
+/// connections that came from the pod.
+const DRAIN_TICK: Duration = Duration::from_millis(50);
+
+/// How long a drain outlasts its `timeout_ms` by default: the platform's
+/// SIGTERM follows the drain, and an SDK may drain again on it before the
+/// process ends (Kubernetes' grace period is 30 seconds by default).
+const DRAIN_GRACE_MS: u64 = 30_000;
+
+/// An `engine::workers::drain` that has not expired: it drains the
+/// connections through a `worker_name_conflict: share` listener with its
+/// caller's source IP and principal, the caller aside, until `until`
+/// (`timeout_ms` plus the drain grace). Past it, a drained connection still
+/// open is a replica as before: its pod was not stopped (a probe restarted
+/// one of its containers, say).
+#[derive(Clone)]
+struct ActiveDrain {
+    caller: Uuid,
+    session: Arc<crate::workers::worker::rbac_session::Session>,
+    until: std::time::Instant,
+}
+
+impl ActiveDrain {
+    fn drains(&self, worker: &WorkerConnection) -> bool {
+        worker.id != self.caller
+            && shares_its_name(worker)
+            && worker
+                .session
+                .as_ref()
+                .is_some_and(|s| s.ip_address == self.session.ip_address)
+            && crate::workers::worker::rbac_session::same_principal(
+                worker.session.as_deref(),
+                Some(&self.session),
+            )
+            && !worker
+                .cleanup_claimed
+                .load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// Counts a waiting `engine::workers::drain` while it lives.
+struct Waiting<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl<'a> Waiting<'a> {
+    fn new(count: &'a std::sync::atomic::AtomicUsize) -> Self {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(count)
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// What `engine::workers::drain` did (see [`Engine::drain_connections_of`]).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DrainReport {
+    /// The connections drained, those drained before included.
+    pub connections: u32,
+    /// The (connection, function) pairs whose calls another replica takes
+    /// from now on, for connections this call drained first.
+    pub released: u32,
+    /// The (connection, function) pairs that keep serving: no other replica
+    /// hosts the function.
+    pub kept: u32,
+    /// The drained connections' calls in flight and open channels when it
+    /// returned.
+    pub in_flight_left: u64,
+}
+
+/// The `registerfunction`s of one function refused to replicas, with the
+/// connection each came from and whether that connection is of another
+/// principal than the hosts that refused it: in the order they are
+/// replayed, those of the hosts' principal first, each group in the order
+/// they came.
+type RefusedRegistrations = Vec<(Uuid, Arc<Message>, bool)>;
+
+/// Queues `worker_id`'s `register` behind the others of its group (see
+/// [`RefusedRegistrations`]), in place of one it queued before.
+fn enqueue_refused(
+    waiting: &mut RefusedRegistrations,
+    worker_id: Uuid,
+    register: &Message,
+    foreign: bool,
+) {
+    waiting.retain(|(id, ..)| *id != worker_id);
+    let at = if foreign {
+        waiting.len()
+    } else {
+        waiting
+            .iter()
+            .position(|(.., foreign)| *foreign)
+            .unwrap_or(waiting.len())
+    };
+    waiting.insert(at, (worker_id, Arc::new(register.clone()), foreign));
+}
+
+/// What a regular `registerfunction` did to its `(namespace, function_id)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Claimed {
+    /// The connection hosts it: a first registration, its own again, or a
+    /// takeover from a connection that is gone.
+    Owner,
+    /// It joined the replicas of the function. `replaces`: the connection
+    /// that hosted the function's observers, gone or drained, when this one
+    /// hosts them from now on.
+    Replica { replaces: Option<Uuid> },
+    /// It registered again, as it did before: only what is outside the
+    /// descriptor (`delivery_hooks`) may have changed. The function did not
+    /// change, so nothing is told it did. `host`: it hosts the function,
+    /// whose observers are announced to it again, as a registration does.
+    Unchanged { host: bool },
+}
+
+/// What a replica's registration must match to join the others: everything a
+/// registration says about the function (after the registration hook).
+pub(crate) struct Descriptor {
+    pub description: Option<String>,
+    pub request_format: Option<Value>,
+    pub response_format: Option<Value>,
+    pub metadata: Option<Value>,
+    pub options: crate::observer::FunctionOptions,
 }
 
 /// The 0.25 message types this engine does not decode, with what replaces
@@ -482,6 +637,24 @@ pub struct Engine {
     /// other. The `kind` records how the current owner registered so a release
     /// can branch on it if needed; the CAS key for release is the owner id.
     pub(crate) function_owners: Arc<DashMap<(String, String), (Uuid, InvocationKind)>>,
+    /// The replicas of each function more than one connection of a worker
+    /// registered (`worker_name_conflict: share`), which the function's
+    /// handler routes between. Its `function_owners` entry names the first
+    /// of them: the one that hosts the function's observers. Locked after
+    /// `function_owners` when both are.
+    pub(crate) replicas: Arc<DashMap<(String, String), Arc<ReplicaSet>>>,
+    /// The registrations of each function refused to replicas of its hosts
+    /// because they register it differently (a rolling deploy that changes
+    /// it): registered again, in order, when the function's last host
+    /// leaves. Locked after `function_owners`.
+    refused_replicas: Arc<DashMap<(String, String), RefusedRegistrations>>,
+    /// The `engine::workers::drain`s that have not expired: a connection of
+    /// theirs that comes meanwhile (a reconnect) is drained too.
+    drains: Arc<std::sync::Mutex<Vec<ActiveDrain>>>,
+    /// How long a drain outlasts its `timeout_ms` (see [`ActiveDrain`]).
+    drain_grace_ms: Arc<std::sync::atomic::AtomicU64>,
+    /// The `engine::workers::drain` calls waiting for calls in flight.
+    drains_waiting: Arc<std::sync::atomic::AtomicUsize>,
     /// Striped by (namespace, id): one regular owner publishes its handler and
     /// options before a restarting successor can claim the same function.
     /// Independent of `function_owners`, which publication callbacks read.
@@ -544,11 +717,13 @@ impl Engine {
         let invocations = Arc::new(InvocationHandler::new());
         let observers = Arc::new(crate::observer::ObserverRegistry::new());
         let function_owners = Arc::new(DashMap::new());
+        let replicas = Arc::new(DashMap::new());
         observers.attach(
             functions.clone(),
             worker_registry.clone(),
             Arc::downgrade(&invocations),
             Arc::clone(&function_owners),
+            Arc::clone(&replicas),
         );
         invocations.set_observers(observers.clone());
         // Weak: the registry is owned by this engine through `observers`.
@@ -570,6 +745,11 @@ impl Engine {
             observers,
             configuration_listeners: Arc::new(Default::default()),
             function_owners,
+            replicas,
+            refused_replicas: Arc::new(DashMap::new()),
+            drains: Arc::default(),
+            drain_grace_ms: Arc::new(std::sync::atomic::AtomicU64::new(DRAIN_GRACE_MS)),
+            drains_waiting: Arc::default(),
             publication_gates: Arc::new(std::array::from_fn(|_| tokio::sync::Mutex::new(()))),
             #[cfg(test)]
             pause_after_claim: None,
@@ -621,6 +801,12 @@ impl Engine {
         let Some((_, (owner, _))) = self.function_owners.remove(&key) else {
             return;
         };
+        // Its replicas lose it too, and the ones refused it stop waiting.
+        let hosts: Vec<Uuid> = match self.replicas.remove(&key) {
+            Some((_, set)) => set.members().iter().map(|member| member.id).collect(),
+            None => vec![owner],
+        };
+        self.refused_replicas.remove(&key);
         tracing::warn!(
             namespace = %namespace,
             function_id = %function_id,
@@ -633,16 +819,18 @@ impl Engine {
             "'{function_id}' in namespace '{namespace}' is hosted by the engine from now on; \
              the worker that registered it loses it"
         );
-        self.observers.notify(
-            owner,
-            Message::RegistrationRejected {
-                code: crate::protocol::FUNCTION_NAMESPACE_CONFLICT.to_string(),
-                namespace: namespace.to_string(),
-                worker_name: None,
-                function_id: Some(function_id.to_string()),
-                owner_worker_id: String::new(),
-            },
-        );
+        for host in hosts {
+            self.observers.notify(
+                host,
+                Message::RegistrationRejected {
+                    code: crate::protocol::FUNCTION_NAMESPACE_CONFLICT.to_string(),
+                    namespace: namespace.to_string(),
+                    worker_name: None,
+                    function_id: Some(function_id.to_string()),
+                    owner_worker_id: String::new(),
+                },
+            );
+        }
     }
 
     pub fn remove_runtime_worker(&self, worker_id: &str) {
@@ -1592,6 +1780,12 @@ impl Engine {
             // is part of that chain: `engine::on-functions-changed` takes its
             // depth (see `WorkerConnection::inflight_depth`).
             msg @ (Message::RegisterFunction { .. } | Message::UnregisterFunction { .. }) => {
+                // After a refused registration being queued again
+                // (`replay_refused`): only when one waits.
+                let _turn = match shares_its_name(worker) || !self.refused_replicas.is_empty() {
+                    true => Some(worker.registering.lock().await),
+                    false => None,
+                };
                 match worker.inflight_depth() {
                     Some(depth) => {
                         crate::observer::InvocationCtx::scope(
@@ -1951,6 +2145,41 @@ impl Engine {
                 }
 
                 match action {
+                    Some(crate::protocol::CallAction::Enqueue { .. })
+                        if function_id == DRAIN_FUNCTION_ID
+                            && self
+                                .functions
+                                .get(effective_namespace(namespace), function_id)
+                                .is_some()
+                            && !self.function_owners.contains_key(&(
+                                effective_namespace(namespace).to_string(),
+                                function_id.to_string(),
+                            )) =>
+                    {
+                        if let Some(invocation_id) = invocation_id {
+                            self.send_msg(
+                                worker,
+                                Message::InvocationResult {
+                                    invocation_id: *invocation_id,
+                                    function_id: function_id.to_string(),
+                                    result: None,
+                                    error: Some(ErrorBody::new(
+                                        "enqueue_not_supported",
+                                        format!(
+                                            "{function_id} drains the caller's pod now: call it \
+                                             instead of enqueuing it"
+                                        ),
+                                    )),
+                                    traceparent: traceparent.clone(),
+                                    baggage: baggage.clone(),
+                                    matched: None,
+                                    delivered: false,
+                                },
+                            )
+                            .await;
+                        }
+                        Ok(())
+                    }
                     Some(crate::protocol::CallAction::Enqueue { queue }) => {
                         let engine = self.clone();
                         let worker = worker.clone();
@@ -2183,6 +2412,9 @@ impl Engine {
 
                 // A routed call an `observe.v2` host answered: its report
                 // items for it are refused after the answer too (decision 38).
+                // The engine sent this connection the call: its answer
+                // counts for the observers wherever the function is now.
+                let sent_here = shares_its_name(worker) && worker.is_executing(invocation_id);
                 if worker.remove_invocation(invocation_id).await && worker.features.observe_v2() {
                     worker.routed_answers.record(*invocation_id);
                 }
@@ -2210,6 +2442,7 @@ impl Engine {
                             .observe_v2()
                             .then(|| crate::observer::HostDelivery {
                                 host: worker.id,
+                                sent_here,
                                 delivery: crate::observer::RoutedDelivery::of(matched, delivered),
                             });
                     let result = match error {
@@ -2245,6 +2478,9 @@ impl Engine {
                 // namespace the registration was written to, and re-reading it
                 // per call site invites the two halves to drift apart.
                 let namespace = self.connection_namespace(worker);
+                // A refused registration it takes back waits no more.
+                self.stop_waiting(&(namespace.clone(), resolved_id.clone()), worker.id);
+                worker.declare_delivery_hooks(&resolved_id, None);
                 if worker.has_external_function_id(&resolved_id).await {
                     worker.remove_external_function_id(&resolved_id).await;
                     // Only tear down the engine-global registration if this
@@ -2304,6 +2540,7 @@ impl Engine {
                 private,
                 observable,
                 observe,
+                delivery_hooks,
             } => {
                 tracing::debug!(
                     worker_id = %worker.id,
@@ -2502,7 +2739,7 @@ impl Engine {
 
                 // For regular handlers, cleanup reads this same set after setting
                 // its flag. Do not hold a write guard across legacy HTTP registration.
-                let function_ids_guard = if invocation.is_none() {
+                let mut function_ids_guard = if invocation.is_none() {
                     Some(worker.function_ids.write().await)
                 } else {
                     None
@@ -2537,30 +2774,95 @@ impl Engine {
                 // registry untouched, so nothing below this point runs.
                 let claim = if invocation.is_some() {
                     self.claim_external_function(&namespace, worker.id, &reg_id)
+                        .map(|()| Claimed::Owner)
                 } else {
-                    self.claim_function(&namespace, worker.id, &reg_id)
+                    let descriptor = Descriptor {
+                        description: reg_description.clone(),
+                        request_format: req.clone(),
+                        response_format: res.clone(),
+                        metadata: reg_metadata.clone(),
+                        options: options.clone(),
+                    };
+                    self.claim_or_join(&namespace, worker, &reg_id, &descriptor, msg.as_ref())
                 };
-                if let Err(conflict) = claim {
-                    // Release the write guard before awaiting the rejection send.
+                let claim = match claim {
+                    Ok(claim) => {
+                        worker.declare_delivery_hooks(&reg_id, *delivery_hooks);
+                        claim
+                    }
+                    Err(conflict) => {
+                        // A replica that registered it differently serves it no
+                        // more: the calls go to the others.
+                        if let Some(ids) = function_ids_guard.as_mut()
+                            && shares_its_name(worker)
+                            && self.release_function_if_owner(&worker.id, &namespace, &reg_id)
+                        {
+                            ids.remove(&reg_id);
+                        }
+                        // Release the write guard before awaiting the rejection send.
+                        drop(publication_guard);
+                        drop(function_ids_guard);
+                        // Unlike a worker-name conflict, this costs the worker one
+                        // function, not its connection: the rest of its exports are
+                        // still valid, so it stays connected and serving them.
+                        self.send_msg(
+                            worker,
+                            Message::RegistrationRejected {
+                                code: FUNCTION_NAMESPACE_CONFLICT.to_string(),
+                                namespace: conflict.namespace,
+                                worker_name: None,
+                                function_id: Some(conflict.name),
+                                owner_worker_id: conflict.owner_worker_id,
+                            },
+                        )
+                        .await;
+                        return Ok(());
+                    }
+                };
+                // One more replica: the function, its options and its
+                // service are already there, and its handler routes to this
+                // connection too. Only a replica that now hosts the
+                // function's observers is told about them.
+                if let Claimed::Unchanged { host } = claim {
                     drop(publication_guard);
-                    drop(function_ids_guard);
-                    // Unlike a worker-name conflict, this costs the worker one
-                    // function, not its connection: the rest of its exports are
-                    // still valid, so it stays connected and serving them.
-                    self.send_msg(
-                        worker,
-                        Message::RegistrationRejected {
-                            code: FUNCTION_NAMESPACE_CONFLICT.to_string(),
-                            namespace: conflict.namespace,
-                            worker_name: None,
-                            function_id: Some(conflict.name),
-                            owner_worker_id: conflict.owner_worker_id,
-                        },
-                    )
-                    .await;
+                    if host {
+                        // The ack a registration gets: its observers are
+                        // announced again (a new revision the host acks),
+                        // without the functions-changed event of a
+                        // function registered anew.
+                        self.observers.on_function_change(
+                            crate::function::FunctionChange::Registered,
+                            &namespace,
+                            &reg_id,
+                        );
+                        self.observers
+                            .function_registered(self, worker, &namespace, &reg_id);
+                        // Its drain passed the function on meanwhile: the
+                        // observers go back to the replica that hosts it.
+                        let owner = self.function_owner(&namespace, &reg_id);
+                        if let Some(next) = owner
+                            .filter(|owner| *owner != worker.id)
+                            .and_then(|owner| self.worker_registry.get_worker(&owner))
+                        {
+                            self.observers.host_passed(self, &next, &namespace, &reg_id);
+                        }
+                    }
                     return Ok(());
                 }
-
+                if let Claimed::Replica { replaces } = claim {
+                    if let Some(mut ids) = function_ids_guard {
+                        ids.insert(reg_id.clone());
+                    }
+                    drop(publication_guard);
+                    if let Some(former) = replaces {
+                        self.observers
+                            .host_passed(self, worker, &namespace, &reg_id);
+                        if let Some(former) = self.worker_registry.get_worker(&former) {
+                            self.retire_host(&former, vec![(namespace, reg_id)]);
+                        }
+                    }
+                    return Ok(());
+                }
                 #[cfg(test)]
                 if let Some((id, resume)) = &self.pause_after_claim
                     && *id == worker.id
@@ -2570,6 +2872,20 @@ impl Engine {
 
                 self.service_registry
                     .register_service_from_function_id(&namespace, &reg_id);
+
+                // A replica's function it had HTTP-invoked is one no more:
+                // unregistering it later takes out only this replica.
+                if invocation.is_none()
+                    && shares_its_name(worker)
+                    && worker.remove_external_function_id(&reg_id).await
+                    && let Some(http_module) = self
+                        .service_registry
+                        .get_service::<HttpFunctionsWorker>("http_functions")
+                {
+                    http_module
+                        .http_functions()
+                        .remove(&(namespace.clone(), reg_id.clone()));
+                }
 
                 // Before the function lands in the registry: the observers
                 // that registration activates must see these options.
@@ -2585,13 +2901,13 @@ impl Engine {
                             function_id = %reg_id,
                             "HTTP functions module not loaded"
                         );
-                        self.release_external_function_if_owner(&worker.id, &namespace, &reg_id);
                         // Nothing was registered: neither are its options.
                         self.observers.set_options(
                             &namespace,
                             &reg_id,
                             crate::observer::FunctionOptions::default(),
                         );
+                        self.release_external_function_if_owner(&worker.id, &namespace, &reg_id);
                         return Ok(());
                     };
 
@@ -2619,12 +2935,12 @@ impl Engine {
                             error = ?err,
                             "Failed to register HTTP invocation function"
                         );
-                        self.release_external_function_if_owner(&worker.id, &namespace, &reg_id);
                         self.observers.set_options(
                             &namespace,
                             &reg_id,
                             crate::observer::FunctionOptions::default(),
                         );
+                        self.release_external_function_if_owner(&worker.id, &namespace, &reg_id);
                         return Ok(());
                     }
 
@@ -2634,6 +2950,15 @@ impl Engine {
 
                 // Must match the namespace used for the service above, and the
                 // one the unregister/cleanup paths resolve from the connection.
+                // A function with replicas keeps routing between them.
+                let handler: Box<dyn FunctionHandler + Send + Sync> = match self
+                    .replicas
+                    .get(&(namespace.clone(), reg_id.clone()))
+                    .map(|set| Arc::clone(&set))
+                {
+                    Some(set) if set.contains(&worker.id) => Box::new(ReplicaRouter(set)),
+                    _ => Box::new(worker.clone()),
+                };
                 self.register_function_ns(
                     &namespace,
                     RegisterFunctionRequest {
@@ -2643,7 +2968,7 @@ impl Engine {
                         response_format: res.clone(),
                         metadata: reg_metadata,
                     },
-                    Box::new(worker.clone()),
+                    handler,
                 );
 
                 if let Some(mut ids) = function_ids_guard {
@@ -2653,6 +2978,10 @@ impl Engine {
                 // function's observers (protocol.md §2.3).
                 self.observers
                     .function_registered(self, worker, &namespace, &reg_id);
+                // Replicas refused as they registered it this way already.
+                if shares_its_name(worker) {
+                    self.rehost_refused(&(namespace, reg_id));
+                }
                 Ok(())
             }
             Message::RegisterService {
@@ -3718,8 +4047,7 @@ impl Engine {
                 // CAS-release ownership. A racing claim will have overwritten
                 // the entry with a new owner id; that predicate fails and we
                 // leave their ownership intact.
-                self.function_owners
-                    .remove_if(&owner_key, |_, (owner, _kind)| *owner == worker.id);
+                self.release_external_function_if_owner(&worker.id, &namespace, function_id);
             }
         }
 
@@ -3730,6 +4058,11 @@ impl Engine {
                 tracing::debug!(invocation_id = %invocation_id, "Halting invocation");
                 self.invocations.halt_invocation(&invocation_id);
             }
+            worker
+                .executing
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
         }
 
         self.channel_manager
@@ -3739,6 +4072,10 @@ impl Engine {
         // `Reattach` moved to it but it never claimed included. By owner, so
         // a restart that already reclaimed a name is not clobbered.
         self.release_worker_names(worker.id, None);
+        self.refused_replicas.retain(|_, waiting| {
+            waiting.retain(|(id, ..)| *id != worker.id);
+            !waiting.is_empty()
+        });
         self.worker_registry.unregister_worker(&worker.id);
         // Cancel the grace timer task (a no-op if it already fired) so its
         // `engine`/`worker` clones drop now instead of at the grace deadline.
@@ -3779,7 +4116,9 @@ impl Engine {
     /// free.
     ///
     /// The check and the write share one `DashMap` entry lock, so two
-    /// concurrent claims cannot both observe a free lease.
+    /// concurrent claims cannot both observe a free lease. A registration
+    /// claims through [`Self::claim_or_join`].
+    #[cfg(test)]
     fn claim_function(
         &self,
         namespace: &str,
@@ -3793,6 +4132,397 @@ impl Engine {
             InvocationKind::Regular,
             "Function",
         )
+    }
+
+    /// [`Self::claim_function`] for a regular registration from `worker`,
+    /// which joins the function's replicas instead of being refused when the
+    /// live connection that hosts it is a replica of the same worker
+    /// ([`Self::same_replicas`]) and `descriptor` is what that one
+    /// registered. A private function joins too, and each replica calls it
+    /// with its own events.
+    ///
+    /// The check, the join and the switch of the function's handler to its
+    /// replicas happen under the owner entry's lock, as a release does.
+    pub(crate) fn claim_or_join(
+        &self,
+        namespace: &str,
+        worker: &WorkerConnection,
+        function_id: &str,
+        descriptor: &Descriptor,
+        register: &Message,
+    ) -> Result<Claimed, NamespaceConflict> {
+        let key = (namespace.to_string(), function_id.to_string());
+        self.drain_if_pending(worker);
+        match self.function_owners.entry(key.clone()) {
+            dashmap::mapref::entry::Entry::Occupied(mut occupied) => {
+                let (previous, kind) = *occupied.get();
+                let set = self.replicas.get(&key).map(|set| Arc::clone(&set));
+                let again = previous == worker.id
+                    || set.as_ref().is_some_and(|set| set.contains(&worker.id));
+                let differs = "it registers the function with a different description, \
+                               request_format, response_format, metadata or options";
+                // Only on a `share` listener: elsewhere a function registered
+                // again is published again, as it always was.
+                if again
+                    && shares_its_name(worker)
+                    && kind == InvocationKind::Regular
+                    && self.same_descriptor(namespace, function_id, descriptor)
+                {
+                    self.stop_waiting(&key, worker.id);
+                    return Ok(Claimed::Unchanged {
+                        host: previous == worker.id,
+                    });
+                }
+                // Registered differently while other replicas serve it: they
+                // keep it as it is, and this one leaves them (the caller
+                // releases it) until the last of them does.
+                let host = self.live_host(&key, previous, worker.id);
+                if again && let Some(peer) = &host {
+                    let mut waiting = self.refused_replicas.entry(key).or_default();
+                    enqueue_refused(&mut waiting, worker.id, register, false);
+                    return Err(self.replica_conflict(
+                        namespace,
+                        function_id,
+                        worker.id,
+                        peer.id,
+                        differs,
+                    ));
+                }
+                if previous == worker.id {
+                    self.stop_waiting(&key, worker.id);
+                    // It may have been an HTTP-invoked one until now.
+                    occupied.insert((worker.id, InvocationKind::Regular));
+                    self.host_as_replica(&key, worker);
+                    return Ok(Claimed::Owner);
+                }
+                if let Some(peer) = host {
+                    // Only a replica of a live host joins it, also while
+                    // the first one tears down.
+                    if kind != InvocationKind::Regular || !self.same_replicas(worker, &peer) {
+                        return Err(self.conflict(
+                            "Function",
+                            namespace,
+                            function_id,
+                            worker.id,
+                            peer.id,
+                        ));
+                    }
+                    // A private function joins too: its replicas are one
+                    // worker, and each calls it (its events).
+                    if !self.same_descriptor(namespace, function_id, descriptor) {
+                        // It hosts the function when the last of them leaves.
+                        let mut waiting = self.refused_replicas.entry(key).or_default();
+                        enqueue_refused(&mut waiting, worker.id, register, false);
+                        return Err(self.replica_conflict(
+                            namespace,
+                            function_id,
+                            worker.id,
+                            peer.id,
+                            differs,
+                        ));
+                    }
+                    self.stop_waiting(&key, worker.id);
+                    let replicas = self.host_as_replica(&key, worker);
+                    // It hosts the observers when the one before is gone,
+                    // or drained and it is not. A drained connection (one
+                    // that came from a pod being drained) joins last: it
+                    // gets a call only when no other replica takes it, and
+                    // is a replica as any once the drain expires.
+                    let primary =
+                        !self.is_live(&previous) || (peer.is_draining() && !worker.is_draining());
+                    let replaces = primary.then_some(previous);
+                    if primary {
+                        occupied.insert((worker.id, InvocationKind::Regular));
+                    }
+                    tracing::info!(
+                        namespace = %namespace,
+                        function_id = %function_id,
+                        worker_id = %worker.id,
+                        replicas,
+                        "Function '{function_id}' gained a replica"
+                    );
+                    return Ok(Claimed::Replica { replaces });
+                }
+                // Nobody hosts it any more. A replica's function goes to a
+                // replica of the same principal first: another connection
+                // hosts it after them, when none of them does.
+                let leaving = self.worker_registry.get_worker(&previous).or_else(|| {
+                    set.as_ref()
+                        .and_then(|set| set.members().into_iter().next())
+                });
+                if let Some(leaving) = leaving
+                    && shares_its_name(&leaving)
+                    && !self.same_replicas(worker, &leaving)
+                {
+                    let mut waiting = self.refused_replicas.entry(key).or_default();
+                    enqueue_refused(&mut waiting, worker.id, register, true);
+                    drop(waiting);
+                    return Err(self.conflict(
+                        "Function",
+                        namespace,
+                        function_id,
+                        worker.id,
+                        leaving.id,
+                    ));
+                }
+                if let Some(first) = self.waits_behind_refused(&key, worker, register) {
+                    return Err(self.replica_conflict(
+                        namespace,
+                        function_id,
+                        worker.id,
+                        first,
+                        "the replicas refused before it host the function first",
+                    ));
+                }
+                // A takeover, on the handler of its replicas, if it had any.
+                self.host_as_replica(&key, worker);
+                self.stop_waiting(&key, worker.id);
+                occupied.insert((worker.id, InvocationKind::Regular));
+            }
+            dashmap::mapref::entry::Entry::Vacant(vacant) => {
+                if self
+                    .functions
+                    .with_function(namespace, function_id, |function| function.is_some())
+                {
+                    return Err(self.engine_hosted_conflict(
+                        "Function",
+                        namespace,
+                        function_id,
+                        worker.id,
+                    ));
+                }
+                // Released a moment ago: those refused before host it first,
+                // as their replay (`rehost_refused`, which replays this one
+                // after them) runs.
+                if let Some(first) = self.waits_behind_refused(&key, worker, register) {
+                    return Err(self.replica_conflict(
+                        namespace,
+                        function_id,
+                        worker.id,
+                        first,
+                        "the replicas refused before it host the function first",
+                    ));
+                }
+                self.stop_waiting(&key, worker.id);
+                self.host_as_replica(&key, worker);
+                vacant.insert((worker.id, InvocationKind::Regular));
+            }
+        }
+        Ok(Claimed::Owner)
+    }
+
+    /// `worker` hosts `key`: on a `share` listener, as its first replica, so
+    /// every call goes through the function's replicas, one that began before
+    /// the next of them joined included. Returns how many host it.
+    fn host_as_replica(&self, key: &(String, String), worker: &WorkerConnection) -> usize {
+        if !shares_its_name(worker) {
+            return 1;
+        }
+        let set = self.replicas.entry(key.clone()).or_insert_with(|| {
+            let observers = Arc::downgrade(&self.observers);
+            Arc::new(ReplicaSet::new(key.clone(), Vec::new(), observers))
+        });
+        set.add(worker.clone());
+        set.len()
+    }
+
+    /// Whether `id`'s connection is in the registry and not tearing down.
+    fn is_live(&self, id: &Uuid) -> bool {
+        self.worker_registry.workers.contains_key(id) && !self.is_connection_tearing_down(id)
+    }
+
+    /// The live connection other than `except` that hosts `key`, whose owner
+    /// is `owner`: the owner, or another of the function's replicas.
+    fn live_host(
+        &self,
+        key: &(String, String),
+        owner: Uuid,
+        except: Uuid,
+    ) -> Option<WorkerConnection> {
+        if owner != except && self.is_live(&owner) {
+            return self.worker_registry.get_worker(&owner);
+        }
+        let set = self.replicas.get(key).map(|set| Arc::clone(&set))?;
+        set.members()
+            .into_iter()
+            .find(|member| ![owner, except].contains(&member.id) && self.is_live(&member.id))
+    }
+
+    /// `worker_id`'s refused registration of `key`, if any, is not waiting
+    /// any more.
+    fn stop_waiting(&self, key: &(String, String), worker_id: Uuid) {
+        self.refused_replicas.remove_if_mut(key, |_, waiting| {
+            waiting.retain(|(id, ..)| *id != worker_id);
+            waiting.is_empty()
+        });
+    }
+
+    /// The first live connection refused `key` that comes before `worker`
+    /// in the replay (see [`RefusedRegistrations`]) and still waits for it,
+    /// if any: `worker` then waits behind them with `register`. One not
+    /// refused yet goes with the replicas waiting that share its principal,
+    /// or after all of them.
+    fn waits_behind_refused(
+        &self,
+        key: &(String, String),
+        worker: &WorkerConnection,
+        register: &Message,
+    ) -> Option<Uuid> {
+        let mut waiting = self.refused_replicas.get_mut(key)?;
+        let mine = waiting.iter().position(|(id, ..)| *id == worker.id);
+        let foreign = match mine {
+            Some(at) => waiting[at].2,
+            None => {
+                let ours: Vec<WorkerConnection> = waiting
+                    .iter()
+                    .filter(|(.., foreign)| !*foreign)
+                    .filter_map(|(id, ..)| self.worker_registry.get_worker(id))
+                    .filter(|waiter| self.is_live(&waiter.id))
+                    .collect();
+                !ours.is_empty() && !ours.iter().any(|waiter| self.same_replicas(worker, waiter))
+            }
+        };
+        let at = mine.unwrap_or_else(|| {
+            if foreign {
+                waiting.len()
+            } else {
+                waiting
+                    .iter()
+                    .position(|(.., foreign)| *foreign)
+                    .unwrap_or(waiting.len())
+            }
+        });
+        let first = waiting[..at]
+            .iter()
+            .map(|(id, ..)| *id)
+            .find(|id| self.is_live(id))?;
+        enqueue_refused(&mut waiting, worker.id, register, foreign);
+        Some(first)
+    }
+
+    /// `key` lost its last host: the replicas refused it because they
+    /// registered it differently register it again, in the order they were
+    /// refused, the first as its owner and the next ones as its replicas (or
+    /// refused again, waiting for it once more). Each replays its own
+    /// registration in its turn among its (un)registrations, and only while
+    /// it still waits with it: not after it unregistered the function or
+    /// registered it again.
+    fn rehost_refused(&self, key: &(String, String)) {
+        if !self.refused_replicas.contains_key(key) {
+            return;
+        }
+        let engine = self.clone();
+        let key = key.clone();
+        tokio::spawn(async move {
+            let mut replayed = std::collections::HashSet::new();
+            loop {
+                let next = engine.refused_replicas.get(&key).and_then(|waiting| {
+                    waiting
+                        .iter()
+                        .find(|(id, ..)| !replayed.contains(id))
+                        .map(|(id, register, _)| (*id, Arc::clone(register)))
+                });
+                let Some((id, register)) = next else {
+                    break;
+                };
+                replayed.insert(id);
+                // One that left, or is leaving, hosts nothing.
+                let Some(worker) = engine.worker_registry.get_worker(&id).filter(|worker| {
+                    engine.is_live(&worker.id)
+                        && !worker
+                            .cleanup_claimed
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                }) else {
+                    continue;
+                };
+                engine.replay_refused(&key, &worker, &register).await;
+                // It had its turn: hosting the function, refused again (a
+                // new registration waits), or not registered (none does).
+                engine.refused_replicas.remove_if_mut(&key, |_, waiting| {
+                    waiting.retain(|(waiter, waits, _)| {
+                        !(*waiter == id && Arc::ptr_eq(waits, &register))
+                    });
+                    waiting.is_empty()
+                });
+            }
+        });
+    }
+
+    /// Registers `key` for `worker` again with `register`, which was refused
+    /// and still waits. It goes through the connection's queue, emptied first
+    /// if it is being drained: what `worker` sends meanwhile comes after it,
+    /// and is still read, so a registration hook `worker` hosts can answer.
+    async fn replay_refused(
+        &self,
+        key: &(String, String),
+        worker: &WorkerConnection,
+        register: &Arc<Message>,
+    ) {
+        loop {
+            {
+                let _turn = worker.registering.lock().await;
+                let still_waiting = self.refused_replicas.get(key).is_some_and(|waiting| {
+                    waiting
+                        .iter()
+                        .any(|(id, waits, _)| *id == worker.id && Arc::ptr_eq(waits, register))
+                });
+                if !still_waiting {
+                    return;
+                }
+                let Some(mut state) = self.namespace_states.get_mut(&worker.id) else {
+                    return;
+                };
+                match &*state {
+                    NamespaceState::Resolved(namespace) => {
+                        let queue = VecDeque::from([Message::clone(register)]);
+                        *state = NamespaceState::Draining(namespace.clone(), queue);
+                        break;
+                    }
+                    NamespaceState::Aborted(_) => return,
+                    NamespaceState::Pending(..) | NamespaceState::Draining(..) => {}
+                }
+            }
+            tokio::time::sleep(REPLAY_TICK).await;
+        }
+        self.drain_connection(worker).await;
+    }
+
+    /// Whether `descriptor` is how `(namespace, function_id)` is registered.
+    fn same_descriptor(&self, namespace: &str, function_id: &str, descriptor: &Descriptor) -> bool {
+        self.functions
+            .with_function(namespace, function_id, |function| {
+                function.is_some_and(|function| {
+                    function._description == descriptor.description
+                        && function.request_format == descriptor.request_format
+                        && function.response_format == descriptor.response_format
+                        && function.metadata == descriptor.metadata
+                })
+            })
+            && self.observers.options(namespace, function_id) == descriptor.options
+    }
+
+    /// A replica's registration refused: `reason` says why it cannot join.
+    fn replica_conflict(
+        &self,
+        namespace: &str,
+        function_id: &str,
+        rejected: Uuid,
+        replica: Uuid,
+        reason: &str,
+    ) -> NamespaceConflict {
+        tracing::warn!(
+            namespace = %namespace,
+            function_id = %function_id,
+            rejected_worker_id = %rejected,
+            replica_worker_id = %replica,
+            "Function '{function_id}' in namespace '{namespace}' is hosted by a replica of \
+             this worker, and this connection cannot join it: {reason}"
+        );
+        NamespaceConflict {
+            namespace: namespace.to_string(),
+            name: function_id.to_string(),
+            owner_worker_id: replica.to_string(),
+        }
     }
 
     /// True when `worker_id`'s connection has entered teardown — its namespace
@@ -3829,26 +4559,95 @@ impl Engine {
         worker_name: &str,
     ) -> Result<(), NamespaceConflict> {
         let key = (namespace.to_string(), worker_name.to_string());
-        match self.worker_name_owners.entry(key) {
+        let newcomer = self.worker_registry.get_worker(&worker_id);
+        // Under the lease's lock, so a release that hands the name over sees
+        // whoever shares it.
+        let claimed = || {
+            if let Some(newcomer) = &newcomer {
+                *newcomer
+                    .claimed_name
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(key.clone());
+            }
+        };
+        match self.worker_name_owners.entry(key.clone()) {
             dashmap::mapref::entry::Entry::Occupied(mut occupied) => {
                 let previous = *occupied.get();
-                if previous != worker_id
-                    && self.worker_registry.workers.contains_key(&previous)
-                    && !self.is_connection_tearing_down(&previous)
-                {
-                    return Err(NamespaceConflict {
-                        namespace: namespace.to_string(),
-                        name: worker_name.to_string(),
-                        owner_worker_id: previous.to_string(),
-                    });
+                if previous == worker_id {
+                    claimed();
+                    return Ok(());
                 }
-                occupied.insert(worker_id);
+                // Who uses the name now: its holder, or, while the holder
+                // tears down, a replica of it that shares it.
+                let holder = self.worker_registry.get_worker(&previous);
+                let user = if self.is_live(&previous) {
+                    holder
+                } else {
+                    holder.and_then(|holder| {
+                        self.live_sharer(&holder, namespace, worker_name, worker_id)
+                    })
+                };
+                match user {
+                    // Replicas: one more connection of the same worker. The
+                    // name stays with a live holder.
+                    Some(user)
+                        if newcomer
+                            .as_ref()
+                            .is_some_and(|newcomer| shares_name(newcomer, &user)) =>
+                    {
+                        if !self.is_live(&previous) {
+                            occupied.insert(worker_id);
+                        }
+                    }
+                    Some(user) => {
+                        return Err(NamespaceConflict {
+                            namespace: namespace.to_string(),
+                            name: worker_name.to_string(),
+                            owner_worker_id: user.id.to_string(),
+                        });
+                    }
+                    None => {
+                        occupied.insert(worker_id);
+                    }
+                }
+                claimed();
             }
             dashmap::mapref::entry::Entry::Vacant(vacant) => {
                 vacant.insert(worker_id);
+                claimed();
             }
         }
         Ok(())
+    }
+
+    /// A live connection other than `holder` and `except` that shares
+    /// `(namespace, worker_name)` with `holder` (`worker_name_conflict:
+    /// share`, the same principal).
+    fn live_sharer(
+        &self,
+        holder: &WorkerConnection,
+        namespace: &str,
+        worker_name: &str,
+        except: Uuid,
+    ) -> Option<WorkerConnection> {
+        if !shares_its_name(holder) {
+            return None;
+        }
+        self.worker_registry.list_workers().into_iter().find(|w| {
+            w.id != except
+                && w.id != holder.id
+                && shares_name(holder, w)
+                && self.is_live(&w.id)
+                && !w.cleanup_claimed.load(std::sync::atomic::Ordering::SeqCst)
+                && (w
+                    .claimed_name
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .is_some_and(|(ns, name)| ns == namespace && name == worker_name)
+                    || self.worker_registry.get_worker_name(&w.id).as_deref() == Some(worker_name)
+                        && self.connection_namespace(w) == namespace)
+        })
     }
 
     /// [`Self::claim_worker_name`], except that on a listener with
@@ -3928,17 +4727,317 @@ impl Engine {
         }
     }
 
+    /// How many connections host `(namespace, function_id)`: its replicas,
+    /// one for a function hosted alone, 0 for one no connection hosts.
+    pub fn function_replicas(&self, namespace: &str, function_id: &str) -> usize {
+        let key = (namespace.to_string(), function_id.to_string());
+        match self.replicas.get(&key) {
+            Some(set) => set.len(),
+            None => usize::from(self.function_owners.contains_key(&key)),
+        }
+    }
+
+    /// `engine::workers::drain`, called by the connection whose session is
+    /// `session` (the caller; never one a payload names): every other
+    /// connection through a `worker_name_conflict: share` listener with the
+    /// caller's source IP and principal is drained until `timeout` plus the
+    /// drain grace (see [`ActiveDrain`]), all of them before any hands
+    /// anything over. Each stays a replica of its functions, but gets a call
+    /// only when no other replica takes it; it passes the hosting of each
+    /// function, and of each shared observer, to a live replica that is not
+    /// drained; and it joins any other function's replicas last. A
+    /// connection that comes from the pod meanwhile is drained as it
+    /// registers.
+    ///
+    /// Then waits until the drained connections have no call in flight and
+    /// no open channel, `timeout` passed, or the caller left. `None`: no
+    /// worker connection has `session`.
+    pub(crate) async fn drain_connections_of(
+        &self,
+        session: &Arc<crate::workers::worker::rbac_session::Session>,
+        timeout: Duration,
+    ) -> Option<DrainReport> {
+        let caller = self.worker_registry.list_workers().into_iter().find(|w| {
+            w.session
+                .as_ref()
+                .is_some_and(|own| Arc::ptr_eq(own, session))
+        })?;
+        let drain = ActiveDrain {
+            caller: caller.id,
+            session: Arc::clone(session),
+            until: std::time::Instant::now() + timeout + self.drain_grace(),
+        };
+        {
+            let mut drains = self.drains.lock().unwrap_or_else(|e| e.into_inner());
+            let now = std::time::Instant::now();
+            drains.retain(|active| active.until > now);
+            drains.push(drain.clone());
+        }
+        let _waiting = Waiting::new(&self.drains_waiting);
+        let mut report = DrainReport::default();
+        let mut drained: Vec<WorkerConnection> = Vec::new();
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            // The pod's connections, those that came since the last turn
+            // included: all marked before any hands anything over, so no
+            // one hands over to another that is about to be drained.
+            let new: Vec<(WorkerConnection, bool)> = self
+                .worker_registry
+                .list_workers()
+                .into_iter()
+                .filter(|w| drain.drains(w) && !drained.iter().any(|d| d.id == w.id))
+                .map(|w| {
+                    let fresh = !w.is_draining();
+                    w.drain_until(drain.until);
+                    (w, fresh)
+                })
+                .collect();
+            for (worker, fresh) in new {
+                self.hand_off(&worker, fresh, &mut report).await;
+                tracing::info!(
+                    worker_id = %worker.id,
+                    caller = %caller.id,
+                    "Connection drained"
+                );
+                drained.push(worker);
+            }
+            report.connections = drained.len() as u32;
+            let left: u64 = drained
+                .iter()
+                .map(|w| {
+                    w.executing_count() as u64 + self.channel_manager.count_by_worker(&w.id) as u64
+                })
+                .sum();
+            if left == 0 || tokio::time::Instant::now() >= deadline || !self.is_live(&caller.id) {
+                report.in_flight_left = left;
+                return Some(report);
+            }
+            tokio::time::sleep(DRAIN_TICK).await;
+        }
+    }
+
+    /// `worker`, just drained, passes the hosting of each function another
+    /// live replica that is not drained also hosts to that replica (and
+    /// counts it in `released` when `fresh`: not drained before), counts
+    /// those it alone hosts in `kept`, and passes its shared observers on.
+    async fn hand_off(&self, worker: &WorkerConnection, fresh: bool, report: &mut DrainReport) {
+        let namespace = self.connection_namespace(worker);
+        let hosted: Vec<String> = worker.function_ids.read().await.iter().cloned().collect();
+        let mut passed = Vec::new();
+        for function_id in hosted {
+            let key = (namespace.clone(), function_id.clone());
+            let heir = self
+                .replicas
+                .get(&key)
+                .map(|set| Arc::clone(&set))
+                .and_then(|set| {
+                    set.members()
+                        .into_iter()
+                        .find(|m| m.id != worker.id && self.is_live(&m.id) && !m.is_draining())
+                });
+            match heir {
+                None => report.kept += 1,
+                Some(heir) => {
+                    if self.pass_host(&key, worker.id, &heir) {
+                        passed.push(key);
+                    }
+                    if fresh {
+                        report.released += 1;
+                    }
+                }
+            }
+        }
+        self.retire_host(worker, passed);
+        self.observers.drain_shares(worker.id);
+    }
+
+    /// `former` hosted `keys` until another replica took them over, and is
+    /// still one of their replicas: once it has answered the calls of each it
+    /// holds, whose observers its hooks still match, it hears that it hosts
+    /// none of its observers (`functionregistered`, with no observers and no
+    /// local dispatch). An event source stops there: the new host runs it.
+    fn retire_host(&self, former: &WorkerConnection, mut keys: Vec<(String, String)>) {
+        if keys.is_empty() || !former.features.observe_v1() {
+            return;
+        }
+        let (engine, former) = (self.clone(), former.clone());
+        tokio::spawn(async move {
+            loop {
+                let waits = former.is_draining() && engine.is_live(&former.id);
+                keys.retain(|key| {
+                    let busy = waits
+                        && former
+                            .executing_ids()
+                            .iter()
+                            .any(|id| engine.invocations.is_pending(id, &key.1));
+                    if !busy {
+                        engine.observers.host_retired(former.id, key);
+                    }
+                    busy
+                });
+                if keys.is_empty() {
+                    return;
+                }
+                tokio::time::sleep(DRAIN_TICK).await;
+            }
+        });
+    }
+
+    /// `from` hosted `key` and is drained: replica `to` hosts it from now
+    /// on, and its observers with it (`functionregistered`). `from` stays
+    /// one of its replicas. Returns whether it passed.
+    fn pass_host(&self, key: &(String, String), from: Uuid, to: &WorkerConnection) -> bool {
+        let passed = match self.function_owners.get_mut(key) {
+            // Under the entry's lock, as a release takes it: an heir that
+            // left since it was picked released the function while `from`
+            // still owned it, and would own it dead.
+            Some(mut owner)
+                if owner.0 == from
+                    && self.is_live(&to.id)
+                    && self
+                        .replicas
+                        .get(key)
+                        .is_some_and(|set| set.contains(&to.id)) =>
+            {
+                owner.0 = to.id;
+                true
+            }
+            _ => false,
+        };
+        // After the entry's lock: the announcement reads the owner.
+        if passed {
+            self.observers.host_passed(self, to, &key.0, &key.1);
+        }
+        passed
+    }
+
+    /// Drains `worker` when a drain that has not expired covers it: a
+    /// connection that comes from a pod being drained (a reconnect).
+    fn drain_if_pending(&self, worker: &WorkerConnection) {
+        let until = self
+            .drains
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|drain| drain.until > std::time::Instant::now() && drain.drains(worker))
+            .map(|drain| drain.until)
+            .max();
+        if let Some(until) = until {
+            worker.drain_until(until);
+        }
+    }
+
+    fn drain_grace(&self) -> Duration {
+        Duration::from_millis(
+            self.drain_grace_ms
+                .load(std::sync::atomic::Ordering::SeqCst),
+        )
+    }
+
+    /// Sets how long a drain outlasts its `timeout_ms` (tests).
+    #[doc(hidden)]
+    pub fn set_drain_grace(&self, grace: Duration) {
+        self.drain_grace_ms.store(
+            grace.as_millis() as u64,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+    }
+
+    /// How many `engine::workers::drain` calls wait for calls in flight.
+    #[doc(hidden)]
+    pub fn drains_waiting(&self) -> usize {
+        self.drains_waiting
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Whether connection `worker` is drained (`engine::workers::drain`).
+    #[doc(hidden)]
+    pub fn is_draining(&self, worker: Uuid) -> bool {
+        self.worker_registry
+            .get_worker(&worker)
+            .is_some_and(|worker| worker.is_draining())
+    }
+
+    /// The connection observer `id` observes for (among its owners).
+    #[doc(hidden)]
+    pub fn observer_host(&self, id: &str) -> Option<Uuid> {
+        self.observers
+            .get(id)
+            .map(|observer| observer.observing_connection())
+    }
+
+    /// The connections that own observer `id`: those sharing it, or the one
+    /// that made it.
+    #[doc(hidden)]
+    pub fn observer_owners(&self, id: &str) -> Vec<Uuid> {
+        self.observers.owning_connections(id)
+    }
+
+    /// Whether connection `worker_id` registered `function_id` saying it has
+    /// no match or deliver hook (`delivery_hooks: false`).
+    #[doc(hidden)]
+    pub fn declares_no_delivery_hooks(&self, worker_id: Uuid, function_id: &str) -> bool {
+        self.worker_registry
+            .get_worker(&worker_id)
+            .is_some_and(|worker| worker.has_no_delivery_hooks(function_id))
+    }
+
+    /// The connection that owns `(namespace, function_id)`, if one does.
+    #[doc(hidden)]
+    pub fn function_owner(&self, namespace: &str, function_id: &str) -> Option<Uuid> {
+        self.function_owners
+            .get(&(namespace.to_string(), function_id.to_string()))
+            .map(|owner| owner.0)
+    }
+
+    /// Whether `a` and `b` are replicas of one worker: two connections
+    /// through `worker_name_conflict: share` listeners, with the same name
+    /// and namespace, as the same principal.
+    pub(crate) fn same_replicas(&self, a: &WorkerConnection, b: &WorkerConnection) -> bool {
+        a.id != b.id
+            && shares_its_name(a)
+            && shares_its_name(b)
+            && self.connection_namespace(a) == self.connection_namespace(b)
+            && matches!(
+                (
+                    self.worker_registry.get_worker_name(&a.id),
+                    self.worker_registry.get_worker_name(&b.id),
+                ),
+                (Some(x), Some(y)) if x == y
+            )
+            && crate::workers::worker::rbac_session::same_principal(
+                a.session.as_deref(),
+                b.session.as_deref(),
+            )
+    }
+
     /// Releases the worker-name leases `worker_id` holds (only `only`, when
     /// given) and wakes the connections waiting for a name. A lease a racing
-    /// restart already took over names another owner and is left alone.
+    /// restart already took over names another owner and is left alone. A
+    /// name other live replicas share (`worker_name_conflict: share`) goes
+    /// to one of them.
     pub(crate) fn release_worker_names(&self, worker_id: Uuid, only: Option<&(String, String)>) {
-        let mut released = false;
+        let holder = self.worker_registry.get_worker(&worker_id);
+        let mut changed = false;
         self.worker_name_owners.retain(|key, owner| {
-            let release = *owner == worker_id && only.is_none_or(|only| only == key);
-            released |= release;
-            !release
+            if *owner != worker_id || only.is_some_and(|only| only != key) {
+                return true;
+            }
+            changed = true;
+            // A replica of the holder that shares the name inherits it, in
+            // the same step: no other principal takes it in between.
+            match holder
+                .as_ref()
+                .and_then(|holder| self.live_sharer(holder, &key.0, &key.1, worker_id))
+            {
+                Some(heir) => {
+                    *owner = heir.id;
+                    true
+                }
+                None => false,
+            }
         });
-        if released {
+        if changed {
             self.worker_names_released.notify_waiters();
         }
     }
@@ -3989,6 +5088,8 @@ impl Engine {
         worker_id: Uuid,
         function_id: &str,
     ) -> Result<(), NamespaceConflict> {
+        // It takes the place of a registration of its own that waits.
+        self.stop_waiting(&(namespace.to_string(), function_id.to_string()), worker_id);
         self.claim_in(
             namespace,
             worker_id,
@@ -4026,18 +5127,19 @@ impl Engine {
         match self.function_owners.entry(key) {
             dashmap::mapref::entry::Entry::Occupied(mut occupied) => {
                 let (previous, _prev_kind) = *occupied.get();
-                if previous != worker_id
-                    && self.worker_registry.workers.contains_key(&previous)
-                    && !self.is_connection_tearing_down(&previous)
-                {
+                // A live host refuses it, a replica while the first one tears
+                // down, or registers it another way, too.
+                if let Some(host) = self.live_host(occupied.key(), previous, worker_id) {
                     return Err(self.conflict(
                         kind_label,
                         namespace,
                         function_id,
                         worker_id,
-                        previous,
+                        host.id,
                     ));
                 }
+                // The replicas it had are gone.
+                self.replicas.remove(occupied.key());
                 occupied.insert((worker_id, kind));
             }
             dashmap::mapref::entry::Entry::Vacant(vacant) => {
@@ -4135,23 +5237,74 @@ impl Engine {
     /// caller holds the `WorkerConnection`, so it is passed in rather than
     /// re-derived from the registry (which would silently fall back to
     /// `DEFAULT_NAMESPACE` for a connection already unregistered).
+    ///
+    /// A function with other replicas stays: only `worker_id` leaves them,
+    /// and when it hosted the function's observers the next replica does
+    /// from then on (it gets `functionregistered`). Returns true when
+    /// `worker_id` hosted the function or was one of its replicas.
     fn release_function_if_owner(
         &self,
         worker_id: &Uuid,
         namespace: &str,
         function_id: &str,
     ) -> bool {
-        match self
-            .function_owners
-            .entry((namespace.to_string(), function_id.to_string()))
-        {
-            dashmap::mapref::entry::Entry::Occupied(entry) if entry.get().0 == *worker_id => {
-                self.remove_function_from_engine(namespace, function_id);
-                entry.remove();
-                true
+        let key = (namespace.to_string(), function_id.to_string());
+        let promoted = match self.function_owners.entry(key.clone()) {
+            dashmap::mapref::entry::Entry::Occupied(mut entry) => {
+                let owner = entry.get().0;
+                let set = self.replicas.get(&key).map(|set| Arc::clone(&set));
+                match set {
+                    Some(set) if set.remove(worker_id) => {
+                        if set.is_empty() {
+                            self.replicas.remove(&key);
+                            if owner == *worker_id {
+                                self.remove_function_from_engine(namespace, function_id);
+                                entry.remove();
+                                self.rehost_refused(&key);
+                            }
+                            return true;
+                        }
+                        tracing::info!(
+                            namespace = %namespace,
+                            function_id = %function_id,
+                            worker_id = %worker_id,
+                            replicas = set.len(),
+                            "Function '{function_id}' lost a replica"
+                        );
+                        if owner != *worker_id {
+                            return true;
+                        }
+                        let members = set.members();
+                        let closing = |m: &&WorkerConnection| {
+                            m.cleanup_claimed.load(std::sync::atomic::Ordering::SeqCst)
+                        };
+                        let Some(next) = members
+                            .iter()
+                            .find(|m| !closing(m) && !m.is_draining())
+                            .or_else(|| members.iter().find(|m| !closing(m)))
+                            .or(members.first())
+                            .cloned()
+                        else {
+                            return true;
+                        };
+                        entry.insert((next.id, InvocationKind::Regular));
+                        next
+                    }
+                    _ if owner == *worker_id => {
+                        self.remove_function_from_engine(namespace, function_id);
+                        entry.remove();
+                        self.rehost_refused(&key);
+                        return true;
+                    }
+                    _ => return false,
+                }
             }
-            _ => false,
-        }
+            dashmap::mapref::entry::Entry::Vacant(_) => return false,
+        };
+        // After the entry's lock: the announcement reads the owner.
+        self.observers
+            .host_passed(self, &promoted, namespace, function_id);
+        true
     }
 
     /// Removes an HTTP-invoked registration (the `http_functions` entry and
@@ -4200,12 +5353,15 @@ impl Engine {
         namespace: &str,
         function_id: &str,
     ) -> bool {
-        self.function_owners
-            .remove_if(
-                &(namespace.to_string(), function_id.to_string()),
-                |_, (owner, _kind)| owner == worker_id,
-            )
-            .is_some()
+        let key = (namespace.to_string(), function_id.to_string());
+        let released = self
+            .function_owners
+            .remove_if(&key, |_, (owner, _kind)| owner == worker_id)
+            .is_some();
+        if released {
+            self.rehost_refused(&key);
+        }
+        released
     }
 }
 
@@ -4419,7 +5575,7 @@ fn protocol_message_type(message: &Message) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{
         collections::HashMap,
         sync::{
@@ -4536,6 +5692,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            delivery_hooks: None,
         };
 
         engine
@@ -4642,6 +5799,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    delivery_hooks: None,
                 },
             )
             .await
@@ -4712,6 +5870,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            delivery_hooks: None,
         };
 
         engine
@@ -4797,6 +5956,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            delivery_hooks: None,
         };
 
         engine
@@ -5201,6 +6361,651 @@ mod tests {
             .expect("a tearing-down owner must not block a restart's function");
     }
 
+    /// A connection named `name` in `default`, through a listener with
+    /// `conflict`, as the principal `principal` names (`None`: no `rbac`).
+    /// A connection named `name` through a listener with `conflict`, as
+    /// `principal` (none: no RBAC).
+    pub(crate) async fn named_connection(
+        engine: &Arc<Engine>,
+        name: &str,
+        conflict: crate::workers::worker::WorkerNameConflict,
+        principal: Option<&str>,
+    ) -> (WorkerConnection, mpsc::Receiver<Outbound>) {
+        named_connection_with(engine, name, conflict, principal, None).await
+    }
+
+    /// [`named_connection`] whose listener's RBAC (with `principal`) runs
+    /// `observer_hook` on each observer registration, and grants every
+    /// `test::` function.
+    pub(crate) async fn named_connection_with(
+        engine: &Arc<Engine>,
+        name: &str,
+        conflict: crate::workers::worker::WorkerNameConflict,
+        principal: Option<&str>,
+        observer_hook: Option<&str>,
+    ) -> (WorkerConnection, mpsc::Receiver<Outbound>) {
+        use crate::workers::worker::{
+            WorkerManagerConfig, rbac_config::RbacConfig, rbac_session::Session,
+        };
+        let (tx, rx) = mpsc::channel::<Outbound>(256);
+        let mut worker = WorkerConnection::new(tx);
+        worker.session = Some(Arc::new(Session {
+            engine: engine.clone(),
+            config: Arc::new(WorkerManagerConfig {
+                worker_name_conflict: conflict,
+                rbac: principal.map(|_| RbacConfig {
+                    auth_function_id: None,
+                    expose_functions: vec![],
+                    on_function_registration_function_id: None,
+                    on_observer_registration_function_id: observer_hook.map(str::to_string),
+                }),
+                ..WorkerManagerConfig::default()
+            }),
+            ip_address: "127.0.0.1".to_string(),
+            session_id: uuid::Uuid::new_v4(),
+            namespaces: if observer_hook.is_some() {
+                [(DEFAULT_NAMESPACE.to_string(), vec!["test::*".to_string()])].into()
+            } else {
+                Default::default()
+            },
+            allowed_functions: vec![],
+            forbidden_functions: vec![],
+            allow_function_registration: true,
+            context: principal.map_or(json!({}), |p| json!({ "tenant": p })),
+            function_registration_prefix: None,
+        }));
+        engine.worker_registry.register_worker(worker.clone());
+        engine.worker_registry.update_worker_metadata(
+            &worker.id,
+            "node".to_string(),
+            None,
+            Some(name.to_string()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(DEFAULT_NAMESPACE.to_string()),
+        );
+        engine.begin_namespace_resolution(&worker);
+        engine
+            .resolve_connection_namespace(&worker, DEFAULT_NAMESPACE)
+            .await;
+        (worker, rx)
+    }
+
+    pub(crate) async fn register(engine: &Engine, worker: &WorkerConnection, function_id: &str) {
+        let msg: Message = serde_json::from_value(json!({
+            "type": "registerfunction",
+            "id": function_id,
+        }))
+        .unwrap();
+        engine.router_msg(worker, &msg).await.unwrap();
+    }
+
+    /// `worker` registers `function_id` with `description`.
+    async fn register_described(
+        engine: &Engine,
+        worker: &WorkerConnection,
+        function_id: &str,
+        description: &str,
+    ) {
+        let msg: Message = serde_json::from_value(json!({
+            "type": "registerfunction",
+            "id": function_id,
+            "description": description,
+        }))
+        .unwrap();
+        engine.router_msg(worker, &msg).await.unwrap();
+    }
+
+    async fn unregister(engine: &Engine, worker: &WorkerConnection, function_id: &str) {
+        let msg: Message = serde_json::from_value(json!({
+            "type": "unregisterfunction",
+            "id": function_id,
+        }))
+        .unwrap();
+        engine.router_msg(worker, &msg).await.unwrap();
+    }
+
+    /// Lets spawned work (a replay of refused replicas) run.
+    async fn settle() {
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    fn description_of(engine: &Engine, function_id: &str) -> Option<String> {
+        engine
+            .functions
+            .with_function(DEFAULT_NAMESPACE, function_id, |function| {
+                function.and_then(|function| function._description.clone())
+            })
+    }
+
+    /// While every host of a replica's function tears down, a connection of
+    /// another principal is refused it. Before, any connection took it over.
+    #[tokio::test]
+    async fn only_a_replica_takes_over_a_function_its_replicas_are_leaving() {
+        use crate::workers::worker::WorkerNameConflict::Share;
+        ensure_default_meter();
+        let engine = Arc::new(Engine::new());
+        let key = (DEFAULT_NAMESPACE.to_string(), "api::work".to_string());
+        let (first, _first_rx) = named_connection(&engine, "api", Share, None).await;
+        register(&engine, &first, "api::work").await;
+        engine.abort_namespace_resolution(&first);
+
+        let (stranger, _stranger_rx) =
+            named_connection(&engine, "api", Share, Some("another")).await;
+        register(&engine, &stranger, "api::work").await;
+        assert_eq!(
+            engine.function_owners.get(&key).unwrap().0,
+            first.id,
+            "another principal took the function over"
+        );
+        let (replica, _replica_rx) = named_connection(&engine, "api", Share, None).await;
+        register(&engine, &replica, "api::work").await;
+        assert_eq!(engine.function_owners.get(&key).unwrap().0, replica.id);
+    }
+
+    /// While every host of a function tears down, a replica refused it
+    /// before (it registered it differently) hosts it first, and the next
+    /// replica joins it. Before, the next one took it over, and the refused
+    /// one waited for good.
+    #[tokio::test]
+    async fn a_refused_replica_hosts_the_function_before_a_later_one() {
+        use crate::workers::worker::WorkerNameConflict::Share;
+        ensure_default_meter();
+        let engine = Arc::new(Engine::new());
+        let key = (DEFAULT_NAMESPACE.to_string(), "api::work".to_string());
+        let (first, _first_rx) = named_connection(&engine, "api", Share, None).await;
+        register_described(&engine, &first, "api::work", "v1").await;
+        let (refused, _refused_rx) = named_connection(&engine, "api", Share, None).await;
+        register_described(&engine, &refused, "api::work", "v2").await;
+        assert_eq!(engine.function_replicas(DEFAULT_NAMESPACE, "api::work"), 1);
+        engine.abort_namespace_resolution(&first);
+
+        let (later, _later_rx) = named_connection(&engine, "api", Share, None).await;
+        register_described(&engine, &later, "api::work", "v2").await;
+        assert_ne!(
+            engine.function_owners.get(&key).unwrap().0,
+            later.id,
+            "the later replica took the function over"
+        );
+        engine.release_function_if_owner(&first.id, DEFAULT_NAMESPACE, "api::work");
+        settle().await;
+        assert_eq!(engine.function_owners.get(&key).unwrap().0, refused.id);
+        assert!(engine.replicas.get(&key).unwrap().contains(&later.id));
+        assert_eq!(description_of(&engine, "api::work").as_deref(), Some("v2"));
+        assert!(engine.refused_replicas.get(&key).is_none());
+    }
+
+    /// A refused replica that unregisters the function before its replay
+    /// runs does not host it. Before, the replay registered it anyway.
+    #[tokio::test]
+    async fn a_refused_replica_that_unregisters_is_not_replayed() {
+        use crate::workers::worker::WorkerNameConflict::Share;
+        ensure_default_meter();
+        let engine = Arc::new(Engine::new());
+        let key = (DEFAULT_NAMESPACE.to_string(), "api::work".to_string());
+        let (first, _first_rx) = named_connection(&engine, "api", Share, None).await;
+        register_described(&engine, &first, "api::work", "v1").await;
+        let (refused, _refused_rx) = named_connection(&engine, "api", Share, None).await;
+        register_described(&engine, &refused, "api::work", "v2").await;
+
+        engine.release_function_if_owner(&first.id, DEFAULT_NAMESPACE, "api::work");
+        unregister(&engine, &refused, "api::work").await;
+        settle().await;
+        assert!(
+            engine.function_owners.get(&key).is_none(),
+            "the replay registered a function its replica unregistered"
+        );
+    }
+
+    /// A refused replica that registers the function again before its
+    /// replay runs keeps its new registration. Before, the replay of the
+    /// old one overwrote it.
+    #[tokio::test]
+    async fn a_replay_does_not_overwrite_a_newer_registration() {
+        use crate::workers::worker::WorkerNameConflict::Share;
+        ensure_default_meter();
+        let engine = Arc::new(Engine::new());
+        let key = (DEFAULT_NAMESPACE.to_string(), "api::work".to_string());
+        let (first, _first_rx) = named_connection(&engine, "api", Share, None).await;
+        register_described(&engine, &first, "api::work", "v1").await;
+        let (refused, _refused_rx) = named_connection(&engine, "api", Share, None).await;
+        register_described(&engine, &refused, "api::work", "v2").await;
+
+        engine.release_function_if_owner(&first.id, DEFAULT_NAMESPACE, "api::work");
+        register_described(&engine, &refused, "api::work", "v3").await;
+        settle().await;
+        assert_eq!(engine.function_owners.get(&key).unwrap().0, refused.id);
+        assert_eq!(description_of(&engine, "api::work").as_deref(), Some("v3"));
+    }
+
+    /// The same while the connection's earlier frames are still buffered
+    /// (its namespace just resolved): the `unregisterfunction` among them
+    /// came after the refused registration, which does not outlive it.
+    #[tokio::test]
+    async fn a_replay_does_not_outlive_a_buffered_unregister() {
+        use crate::workers::worker::WorkerNameConflict::Share;
+        ensure_default_meter();
+        let engine = Arc::new(Engine::new());
+        let key = (DEFAULT_NAMESPACE.to_string(), "api::work".to_string());
+        let (first, _first_rx) = named_connection(&engine, "api", Share, None).await;
+        register_described(&engine, &first, "api::work", "v1").await;
+        let (refused, _refused_rx) = named_connection(&engine, "api", Share, None).await;
+        register_described(&engine, &refused, "api::work", "v2").await;
+        let buffered = Message::UnregisterFunction {
+            id: "api::work".to_string(),
+        };
+        engine.namespace_states.insert(
+            refused.id,
+            super::NamespaceState::Draining(DEFAULT_NAMESPACE.to_string(), [buffered].into()),
+        );
+
+        engine.release_function_if_owner(&first.id, DEFAULT_NAMESPACE, "api::work");
+        settle().await;
+        engine.drain_connection(&refused).await;
+        settle().await;
+        assert!(
+            engine.function_owners.get(&key).is_none(),
+            "the replay registered a function its replica unregistered"
+        );
+    }
+
+    /// A host that registers the function differently while another replica
+    /// serves it leaves it to that one, whose registration stays. Before, the
+    /// new registration was published and both served it. It is a replica
+    /// again once the other registers the function that way too.
+    #[tokio::test]
+    async fn a_host_registering_differently_leaves_its_replicas() {
+        use crate::workers::worker::WorkerNameConflict::Share;
+        ensure_default_meter();
+        let engine = Arc::new(Engine::new());
+        let key = (DEFAULT_NAMESPACE.to_string(), "api::work".to_string());
+        let (host, _host_rx) = named_connection(&engine, "api", Share, None).await;
+        let (other, _other_rx) = named_connection(&engine, "api", Share, None).await;
+        register_described(&engine, &host, "api::work", "v1").await;
+        register_described(&engine, &other, "api::work", "v1").await;
+        assert_eq!(engine.function_replicas(DEFAULT_NAMESPACE, "api::work"), 2);
+
+        register_described(&engine, &host, "api::work", "v2").await;
+        settle().await;
+        assert_eq!(description_of(&engine, "api::work").as_deref(), Some("v1"));
+        assert_eq!(engine.function_owners.get(&key).unwrap().0, other.id);
+        assert!(!engine.replicas.get(&key).unwrap().contains(&host.id));
+
+        register_described(&engine, &other, "api::work", "v2").await;
+        settle().await;
+        assert_eq!(description_of(&engine, "api::work").as_deref(), Some("v2"));
+        assert_eq!(engine.function_replicas(DEFAULT_NAMESPACE, "api::work"), 2);
+        assert!(engine.refused_replicas.get(&key).is_none());
+    }
+
+    /// A replica that had the function HTTP-invoked before takes only itself
+    /// out when it unregisters it. Before, it took the function from the
+    /// others too.
+    #[tokio::test]
+    async fn a_replica_that_had_its_function_http_invoked_leaves_alone() {
+        use crate::workers::worker::WorkerNameConflict::Share;
+        ensure_default_meter();
+        let engine = Arc::new(Engine::new());
+        let key = (DEFAULT_NAMESPACE.to_string(), "api::work".to_string());
+        let (first, _first_rx) = named_connection(&engine, "api", Share, None).await;
+        engine
+            .claim_external_function(DEFAULT_NAMESPACE, first.id, "api::work")
+            .unwrap();
+        first.include_external_function_id("api::work").await;
+        register(&engine, &first, "api::work").await;
+        assert!(engine.replicas.get(&key).unwrap().contains(&first.id));
+        let (second, _second_rx) = named_connection(&engine, "api", Share, None).await;
+        register(&engine, &second, "api::work").await;
+        assert_eq!(engine.function_replicas(DEFAULT_NAMESPACE, "api::work"), 2);
+
+        // Nor does one replica make it HTTP-invoked under the other.
+        engine
+            .claim_external_function(DEFAULT_NAMESPACE, first.id, "api::work")
+            .expect_err("the other replica serves it");
+        unregister(&engine, &first, "api::work").await;
+        assert_eq!(engine.function_owners.get(&key).unwrap().0, second.id);
+        assert!(
+            engine
+                .functions
+                .get(DEFAULT_NAMESPACE, "api::work")
+                .is_some()
+        );
+    }
+
+    /// A regular registration by the connection that had the function
+    /// HTTP-invoked makes it a regular one.
+    #[tokio::test]
+    async fn a_function_registered_over_its_http_one_is_regular() {
+        use crate::workers::worker::WorkerNameConflict::Reject;
+        ensure_default_meter();
+        let engine = Arc::new(Engine::new());
+        let key = (DEFAULT_NAMESPACE.to_string(), "api::work".to_string());
+        let (worker, _rx) = named_connection(&engine, "api", Reject, None).await;
+        engine
+            .claim_external_function(DEFAULT_NAMESPACE, worker.id, "api::work")
+            .unwrap();
+        register(&engine, &worker, "api::work").await;
+        assert_eq!(
+            *engine.function_owners.get(&key).unwrap(),
+            (worker.id, super::InvocationKind::Regular)
+        );
+    }
+
+    /// A replica refused with one registration that then registers the
+    /// function HTTP-invoked waits with neither. Before, the replay published
+    /// the registration it had replaced.
+    #[tokio::test]
+    async fn an_http_registration_replaces_the_one_that_waits() {
+        use crate::workers::worker::WorkerNameConflict::Share;
+        ensure_default_meter();
+        let engine = Arc::new(Engine::new());
+        let key = (DEFAULT_NAMESPACE.to_string(), "api::work".to_string());
+        let (first, _first_rx) = named_connection(&engine, "api", Share, None).await;
+        register_described(&engine, &first, "api::work", "v1").await;
+        let (refused, _refused_rx) = named_connection(&engine, "api", Share, None).await;
+        register_described(&engine, &refused, "api::work", "v2").await;
+        engine
+            .claim_external_function(DEFAULT_NAMESPACE, refused.id, "api::work")
+            .expect_err("the first replica serves it");
+
+        engine.release_function_if_owner(&first.id, DEFAULT_NAMESPACE, "api::work");
+        settle().await;
+        assert!(engine.function_owners.get(&key).is_none());
+    }
+
+    /// An HTTP-invoked function its worker lets go of passes to the replicas
+    /// that were refused it. Before, they waited for good, and every later
+    /// replica behind them.
+    #[tokio::test]
+    async fn a_released_http_function_passes_to_the_replicas_waiting() {
+        use crate::workers::worker::WorkerNameConflict::Share;
+        ensure_default_meter();
+        let engine = Arc::new(Engine::new());
+        let key = (DEFAULT_NAMESPACE.to_string(), "api::work".to_string());
+        let (first, _first_rx) = named_connection(&engine, "api", Share, None).await;
+        register_described(&engine, &first, "api::work", "v1").await;
+        let (refused, _refused_rx) = named_connection(&engine, "api", Share, None).await;
+        register_described(&engine, &refused, "api::work", "v2").await;
+        // The first one is leaving, and an HTTP-invoked function takes its
+        // place before it is gone.
+        engine.abort_namespace_resolution(&first);
+        let (http, _http_rx) = named_connection(&engine, "http-api", Share, None).await;
+        engine
+            .claim_external_function(DEFAULT_NAMESPACE, http.id, "api::work")
+            .unwrap();
+        engine.release_function_if_owner(&first.id, DEFAULT_NAMESPACE, "api::work");
+        settle().await;
+        assert_eq!(engine.function_owners.get(&key).unwrap().0, http.id);
+
+        engine.remove_external_function_if_owner(&http.id, DEFAULT_NAMESPACE, "api::work", None);
+        engine.release_external_function_if_owner(&http.id, DEFAULT_NAMESPACE, "api::work");
+        settle().await;
+        assert_eq!(engine.function_owners.get(&key).unwrap().0, refused.id);
+    }
+
+    /// Two replicas refused with different registrations: the first hosts
+    /// the function, the second is refused again and waits for it; one that
+    /// left before the replay is skipped.
+    #[tokio::test]
+    async fn refused_replicas_host_the_function_in_their_order() {
+        use crate::workers::worker::WorkerNameConflict::Share;
+        ensure_default_meter();
+        let engine = Arc::new(Engine::new());
+        let key = (DEFAULT_NAMESPACE.to_string(), "api::work".to_string());
+        let (first, _first_rx) = named_connection(&engine, "api", Share, None).await;
+        register_described(&engine, &first, "api::work", "v1").await;
+        let (gone, _gone_rx) = named_connection(&engine, "api", Share, None).await;
+        register_described(&engine, &gone, "api::work", "v0").await;
+        let (second, _second_rx) = named_connection(&engine, "api", Share, None).await;
+        register_described(&engine, &second, "api::work", "v2").await;
+        let (third, _third_rx) = named_connection(&engine, "api", Share, None).await;
+        register_described(&engine, &third, "api::work", "v3").await;
+        assert_eq!(engine.refused_replicas.get(&key).unwrap().len(), 3);
+        engine.cleanup_worker(&gone).await;
+
+        engine.release_function_if_owner(&first.id, DEFAULT_NAMESPACE, "api::work");
+        settle().await;
+        assert_eq!(engine.function_owners.get(&key).unwrap().0, second.id);
+        assert_eq!(description_of(&engine, "api::work").as_deref(), Some("v2"));
+        let waiting: Vec<uuid::Uuid> = engine
+            .refused_replicas
+            .get(&key)
+            .map(|waiting| waiting.iter().map(|(id, ..)| *id).collect())
+            .unwrap_or_default();
+        assert_eq!(waiting, vec![third.id], "the third waits for the second");
+
+        engine.release_function_if_owner(&second.id, DEFAULT_NAMESPACE, "api::work");
+        settle().await;
+        assert_eq!(engine.function_owners.get(&key).unwrap().0, third.id);
+        assert_eq!(description_of(&engine, "api::work").as_deref(), Some("v3"));
+    }
+
+    /// A connection of another principal refused while every host of a
+    /// replica's function tears down hosts it once they left, when no
+    /// replica of theirs does. Before, nobody hosted it until that
+    /// connection registered it again (an SDK does not retry a
+    /// `FUNCTION_NAMESPACE_CONFLICT`).
+    #[tokio::test]
+    async fn another_principal_refused_while_the_replicas_leave_hosts_it_after_them() {
+        use crate::workers::worker::WorkerNameConflict::Share;
+        ensure_default_meter();
+        let engine = Arc::new(Engine::new());
+        let key = (DEFAULT_NAMESPACE.to_string(), "api::work".to_string());
+        let (first, _first_rx) = named_connection(&engine, "api", Share, None).await;
+        register(&engine, &first, "api::work").await;
+        engine.abort_namespace_resolution(&first);
+        let (stranger, _stranger_rx) =
+            named_connection(&engine, "api", Share, Some("another")).await;
+        register(&engine, &stranger, "api::work").await;
+        assert_eq!(engine.function_owners.get(&key).unwrap().0, first.id);
+
+        engine.release_function_if_owner(&first.id, DEFAULT_NAMESPACE, "api::work");
+        settle().await;
+        assert_eq!(
+            engine.function_owners.get(&key).map(|owner| owner.0),
+            Some(stranger.id),
+            "nobody hosts the function"
+        );
+    }
+
+    /// A drained host passes the function only to a replica still there:
+    /// one that left between the drain's pick and the pass (its release ran
+    /// with the drained host still owning) would own it dead, its observers
+    /// pending and the function never removed.
+    #[tokio::test]
+    async fn a_drained_host_passes_nothing_to_a_replica_that_left() {
+        use crate::workers::worker::WorkerNameConflict::Share;
+        ensure_default_meter();
+        let engine = Arc::new(Engine::new());
+        let key = (DEFAULT_NAMESPACE.to_string(), "api::work".to_string());
+        let (first, _first_rx) = named_connection(&engine, "api", Share, None).await;
+        register(&engine, &first, "api::work").await;
+        let (heir, _heir_rx) = named_connection(&engine, "api", Share, None).await;
+        register(&engine, &heir, "api::work").await;
+        assert_eq!(engine.function_replicas(DEFAULT_NAMESPACE, "api::work"), 2);
+
+        // The heir leaves after the drain picked it.
+        engine.release_function_if_owner(&heir.id, DEFAULT_NAMESPACE, "api::work");
+        engine.worker_registry.unregister_worker(&heir.id);
+        engine.pass_host(&key, first.id, &heir);
+        assert_eq!(engine.function_owners.get(&key).unwrap().0, first.id);
+    }
+
+    /// Replicas of the leaving hosts' principal come first, whenever they
+    /// were refused: the other principal is refused again once one of them
+    /// hosts the function.
+    #[tokio::test]
+    async fn the_leaving_hosts_principal_hosts_before_another() {
+        use crate::workers::worker::WorkerNameConflict::Share;
+        ensure_default_meter();
+        let engine = Arc::new(Engine::new());
+        let key = (DEFAULT_NAMESPACE.to_string(), "api::work".to_string());
+        let (first, _first_rx) = named_connection(&engine, "api", Share, None).await;
+        register_described(&engine, &first, "api::work", "v1").await;
+        let (refused, _refused_rx) = named_connection(&engine, "api", Share, None).await;
+        register_described(&engine, &refused, "api::work", "v2").await;
+        engine.abort_namespace_resolution(&first);
+        let (stranger, _stranger_rx) =
+            named_connection(&engine, "api", Share, Some("another")).await;
+        register_described(&engine, &stranger, "api::work", "v1").await;
+        let (later, _later_rx) = named_connection(&engine, "api", Share, None).await;
+        register_described(&engine, &later, "api::work", "v2").await;
+        let waiting: Vec<uuid::Uuid> = engine
+            .refused_replicas
+            .get(&key)
+            .map(|waiting| waiting.iter().map(|(id, ..)| *id).collect())
+            .unwrap_or_default();
+        assert_eq!(waiting, vec![refused.id, later.id, stranger.id]);
+
+        engine.release_function_if_owner(&first.id, DEFAULT_NAMESPACE, "api::work");
+        settle().await;
+        assert_eq!(engine.function_owners.get(&key).unwrap().0, refused.id);
+        assert!(engine.replicas.get(&key).unwrap().contains(&later.id));
+        assert!(!engine.replicas.get(&key).unwrap().contains(&stranger.id));
+        assert!(engine.refused_replicas.get(&key).is_none());
+    }
+
+    /// A replica whose register shared the name, before the registry has
+    /// its name, inherits the lease when the holder leaves. Before, the
+    /// lease was released, and another principal took the name.
+    #[tokio::test]
+    async fn a_replica_sharing_the_name_inherits_it_before_its_name_is_written() {
+        use crate::workers::worker::WorkerNameConflict::Share;
+        ensure_default_meter();
+        let engine = Arc::new(Engine::new());
+        let key = (DEFAULT_NAMESPACE.to_string(), "api".to_string());
+        let (holder, _holder_rx) = named_connection(&engine, "api", Share, None).await;
+        engine
+            .claim_worker_name(DEFAULT_NAMESPACE, holder.id, "api")
+            .expect("the holder claims the name");
+        // Its register claimed the name; its metadata comes after.
+        let (replica, _replica_rx) = named_connection(&engine, "pending", Share, None).await;
+        engine
+            .claim_worker_name(DEFAULT_NAMESPACE, replica.id, "api")
+            .expect("a replica shares the name");
+        engine.abort_namespace_resolution(&holder);
+        engine.release_worker_names(holder.id, None);
+        assert_eq!(
+            engine.worker_name_owners.get(&key).map(|id| *id),
+            Some(replica.id)
+        );
+        let (stranger, _stranger_rx) =
+            named_connection(&engine, "api", Share, Some("another")).await;
+        engine
+            .claim_worker_name(DEFAULT_NAMESPACE, stranger.id, "api")
+            .expect_err("another principal takes a name a replica uses");
+    }
+
+    /// While the function's first replica tears down, a connection that is
+    /// not a replica of the one left (another name, a listener that does not
+    /// share, another principal) is refused it, as it is while the first one
+    /// lives: it does not take the function over, regular or HTTP-invoked.
+    #[tokio::test]
+    async fn only_a_replica_joins_a_function_while_one_of_its_replicas_lives() {
+        use crate::workers::worker::WorkerNameConflict::{Reject, Share};
+        ensure_default_meter();
+        let engine = Arc::new(Engine::new());
+        let key = (DEFAULT_NAMESPACE.to_string(), "api::work".to_string());
+        let (first, _first_rx) = named_connection(&engine, "api", Share, None).await;
+        let (second, _second_rx) = named_connection(&engine, "api", Share, None).await;
+        register(&engine, &first, "api::work").await;
+        register(&engine, &second, "api::work").await;
+        assert_eq!(engine.function_replicas(DEFAULT_NAMESPACE, "api::work"), 2);
+        engine.abort_namespace_resolution(&first);
+
+        let mut strangers = Vec::new();
+        for (name, conflict, principal) in [
+            ("billing", Share, None),
+            ("api", Reject, None),
+            ("api", Share, Some("another")),
+        ] {
+            let (stranger, rx) = named_connection(&engine, name, conflict, principal).await;
+            register(&engine, &stranger, "api::work").await;
+            let owner = engine.function_owners.get(&key).unwrap().0;
+            assert_ne!(
+                owner, stranger.id,
+                "{name} ({principal:?}) took the function"
+            );
+            assert!(
+                !engine.replicas.get(&key).unwrap().contains(&stranger.id),
+                "{name} ({principal:?}) joined the replicas"
+            );
+            strangers.push((stranger, rx));
+        }
+        for (stranger, _) in &strangers {
+            engine
+                .claim_external_function(DEFAULT_NAMESPACE, stranger.id, "api::work")
+                .expect_err("an HTTP-invoked registration takes it over");
+        }
+    }
+
+    /// While the name's holder tears down, a connection that is not a
+    /// replica of the ones left is refused the name, as it is while the
+    /// holder lives. The lease then goes to a replica, never to a connection
+    /// of the name with another principal.
+    #[tokio::test]
+    async fn only_a_replica_takes_a_shared_name() {
+        use crate::workers::worker::WorkerNameConflict::{Reject, Share};
+        ensure_default_meter();
+        let engine = Arc::new(Engine::new());
+        let key = (DEFAULT_NAMESPACE.to_string(), "api".to_string());
+        let holder_of = |engine: &Engine| engine.worker_name_owners.get(&key).map(|id| *id);
+        let (holder, _holder_rx) = named_connection(&engine, "api", Share, None).await;
+        engine
+            .claim_worker_name_or_wait(DEFAULT_NAMESPACE, holder.id, "api")
+            .await
+            .expect("the holder claims the name");
+        let (stray, _stray_rx) = named_connection(&engine, "api", Share, Some("another")).await;
+        let (replica, _replica_rx) = named_connection(&engine, "api", Share, None).await;
+        engine
+            .claim_worker_name_or_wait(DEFAULT_NAMESPACE, replica.id, "api")
+            .await
+            .expect("a replica shares the name");
+        assert_eq!(holder_of(&engine), Some(holder.id));
+
+        engine.abort_namespace_resolution(&holder);
+        for (conflict, principal) in [(Reject, None), (Share, Some("another"))] {
+            let (stranger, _rx) = named_connection(&engine, "api", conflict, principal).await;
+            engine
+                .claim_worker_name(DEFAULT_NAMESPACE, stranger.id, "api")
+                .expect_err("a stranger takes a name a replica still uses");
+            assert_eq!(holder_of(&engine), Some(holder.id));
+        }
+
+        engine.release_worker_names(holder.id, None);
+        assert_ne!(
+            holder_of(&engine),
+            Some(stray.id),
+            "another principal inherits"
+        );
+        assert_eq!(holder_of(&engine), Some(replica.id));
+    }
+
+    /// A function the engine starts hosting takes its replicas with it: the
+    /// replica set goes, so the replicas' routing never comes back with it.
+    #[tokio::test]
+    async fn release_to_engine_forgets_the_replicas() {
+        use crate::workers::worker::WorkerNameConflict::Share;
+        ensure_default_meter();
+        let engine = Arc::new(Engine::new());
+        let key = (DEFAULT_NAMESPACE.to_string(), "api::work".to_string());
+        let (first, _first_rx) = named_connection(&engine, "api", Share, None).await;
+        let (second, _second_rx) = named_connection(&engine, "api", Share, None).await;
+        register(&engine, &first, "api::work").await;
+        register(&engine, &second, "api::work").await;
+        assert!(engine.replicas.contains_key(&key));
+
+        engine.release_to_engine(DEFAULT_NAMESPACE, "api::work");
+        assert!(!engine.function_owners.contains_key(&key));
+        assert!(!engine.replicas.contains_key(&key), "a stale replica set");
+    }
+
     /// `cleanup_worker` releases the worker-name lease, reading the name back
     /// from the registry (the connection snapshot never carries it).
     #[tokio::test]
@@ -5363,6 +7168,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    delivery_hooks: None,
                 },
             )
             .await
@@ -5404,6 +7210,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            delivery_hooks: None,
         };
         engine
             .router_msg(&worker, &register_msg)
@@ -5491,6 +7298,7 @@ mod tests {
                 private: false,
                 observable: true,
                 observe: None,
+                delivery_hooks: None,
             };
             engine
                 .dispatch_msg(&worker, &reserved)
@@ -5516,6 +7324,7 @@ mod tests {
                 private: false,
                 observable: true,
                 observe: None,
+                delivery_hooks: None,
             };
             engine
                 .dispatch_msg(&worker, &queue_provider)
@@ -5546,6 +7355,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            delivery_hooks: None,
         };
         engine
             .dispatch_msg(&dflt, &allowed)
@@ -5588,6 +7398,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            delivery_hooks: None,
         };
 
         // A WS worker resolved to `default` cannot shadow the router.
@@ -5695,6 +7506,7 @@ mod tests {
                 private: false,
                 observable: true,
                 observe: None,
+                delivery_hooks: None,
             };
             engine.router_msg(&worker, &shadow).await.unwrap();
             let Message::RegistrationRejected {
@@ -5791,6 +7603,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            delivery_hooks: None,
         };
         engine.router_msg(&worker, &early).await.unwrap();
         let key = (
@@ -5864,6 +7677,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            delivery_hooks: None,
         };
         engine
             .router_msg(&worker, &register_msg)
@@ -5961,6 +7775,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            delivery_hooks: None,
         };
         engine
             .router_msg(&worker, &register_msg)
@@ -6071,6 +7886,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            delivery_hooks: None,
         };
         engine
             .router_msg(&worker, &register_msg)
@@ -6140,6 +7956,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    delivery_hooks: None,
                 },
             )
             .await
@@ -6243,6 +8060,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    delivery_hooks: None,
                 },
             )
             .await
@@ -7008,6 +8826,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            delivery_hooks: None,
         };
 
         engine
@@ -7137,6 +8956,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            delivery_hooks: None,
         };
         engine
             .router_msg(&worker, &msg)
@@ -7189,6 +9009,7 @@ mod tests {
                 private: false,
                 observable: true,
                 observe: None,
+                delivery_hooks: None,
             };
             engine
                 .router_msg(&worker, &msg)
@@ -7578,6 +9399,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            delivery_hooks: None,
         };
         engine
             .router_msg(&worker, &msg)
@@ -7634,6 +9456,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            delivery_hooks: None,
         };
         engine
             .router_msg(&old_worker, &register_msg)
@@ -7739,6 +9562,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            delivery_hooks: None,
         };
 
         let (tx_old, _rx_old) = mpsc::channel::<Outbound>(8);
@@ -7878,6 +9702,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    delivery_hooks: None,
                 },
             )
             .await
@@ -7972,6 +9797,7 @@ mod tests {
                         private: false,
                         observable: true,
                         observe: None,
+                        delivery_hooks: None,
                     },
                 )
                 .await
@@ -8003,6 +9829,7 @@ mod tests {
                             private: false,
                             observable: true,
                             observe: None,
+                            delivery_hooks: None,
                         },
                     )
                     .await
@@ -8070,6 +9897,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    delivery_hooks: None,
                 },
             )
             .await
@@ -8128,6 +9956,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    delivery_hooks: None,
                 },
             )
             .await
@@ -8203,6 +10032,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    delivery_hooks: None,
                 },
             )
             .await
@@ -8367,6 +10197,7 @@ mod tests {
                 private: false,
                 observable: true,
                 observe: None,
+                delivery_hooks: None,
             };
             engine
                 .router_msg(&old_worker, &reg_fn)
@@ -8458,6 +10289,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    delivery_hooks: None,
                 },
             )
             .await
@@ -8486,6 +10318,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    delivery_hooks: None,
                 },
             )
             .await
@@ -8586,6 +10419,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            delivery_hooks: None,
         };
 
         let (tx_a, _rx_a) = mpsc::channel::<Outbound>(8);
@@ -8864,6 +10698,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            delivery_hooks: None,
         }
     }
 
@@ -9649,6 +11484,7 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    delivery_hooks: None,
                 },
             )
             .await
@@ -10026,6 +11862,7 @@ mod tests {
             private: false,
             observable,
             observe: None,
+            delivery_hooks: None,
         };
         let answer = |function_id: &str, output: &str| Message::InvocationResult {
             invocation_id: uuid::Uuid::new_v4(),
