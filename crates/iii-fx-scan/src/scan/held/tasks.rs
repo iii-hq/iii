@@ -9,8 +9,10 @@
 //!
 //! ```text
 //! tokio::spawn(keep(rx));            a task: `keep` waits, `rx.recv()`
-//! while let Some(job) = rx.recv()    also the start: the statement of `main` that waits, and
+//! while let Some(job) = rx.recv()    also the start: each statement of `main` that waits, with
 //!                                    the ones after it
+//! run(rx, late).await;               the same, in doubt: `run` waits, and the scan does not know
+//!                                    which of the lines run after a message
 //! tx.send(job).await                 a function that sends
 //! ```
 //!
@@ -44,6 +46,8 @@ const ENDS: [&str; 7] = [
     "UnboundedReceiverStream",
     "WatchStream",
 ];
+
+const LOOPS: [&str; 3] = ["for_expression", "loop_expression", "while_expression"];
 
 /// The end of a channel.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -175,7 +179,8 @@ impl<'a> Scanner<'a> {
             known: HashMap::new(),
         };
         channels.read_names();
-        let mut found: Vec<(At<'a>, Vec<At<'a>>, HashSet<End>)> = Vec::new();
+        // The place that starts it, its code, what it waits for, and if it is in doubt.
+        let mut found: Vec<(At<'a>, Vec<At<'a>>, HashSet<End>, bool)> = Vec::new();
         for (file, root) in self.rust_files() {
             let mut todo = vec![root];
             while let Some(node) = todo.pop() {
@@ -189,17 +194,24 @@ impl<'a> Scanner<'a> {
                 let roots: Vec<At> = roots.collect();
                 let waits = channels.waits(&self.reach(&roots, &channels.not_in_a_task()));
                 if !waits.is_empty() {
-                    found.push(((file, node), self.reach(&roots, stop), waits));
+                    found.push(((file, node), self.reach(&roots, stop), waits, false));
                 }
             }
         }
         let main = [Key::Name("main".to_string()), Key::Fn("main".to_string())];
         let main = main.iter().filter_map(|key| self.definitions.get(key));
         for &(file, function) in main.flatten().filter(|at| self.langs[at.0] == Lang::Rust) {
-            let mut roots = Vec::new();
-            let waits = channels.after_a_wait((file, function), &mut roots, &mut HashSet::new());
-            if let Some(&first) = roots.first().filter(|_| !waits.is_empty()) {
-                found.push((first, self.reach(&roots, stop), waits));
+            let body = function.field("body").map(built_parts).unwrap_or_default();
+            let body: Vec<At> = body.into_iter().map(|part| (file, part)).collect();
+            for (index, &at) in body.iter().enumerate() {
+                let waits = channels.waits(&self.reach(&[at], &channels.not_in_a_task()));
+                if waits.is_empty() {
+                    continue;
+                }
+                // A loop runs all of its code again after a message.
+                let is_loop = at.1.walk().any(|n| n.is(&LOOPS));
+                let in_doubt = channels.ends(at).waits.is_empty() && !is_loop;
+                found.push((at, self.reach(&body[index..], stop), waits, in_doubt));
             }
         }
         let mut senders: Vec<(&String, HashSet<Span>, HashSet<End>)> = Vec::new();
@@ -214,7 +226,7 @@ impl<'a> Scanner<'a> {
             }
         }
         let mut out: Vec<Task> = Vec::new();
-        for ((file, at), reached, waits) in found {
+        for ((file, at), reached, waits, in_doubt) in found {
             let is_sent = |sends: &HashSet<End>| {
                 (sends.iter()).any(|send| waits.iter().any(|wait| send.meets(wait)))
             };
@@ -227,7 +239,7 @@ impl<'a> Scanner<'a> {
                 })
             };
             let functions = (senders.iter())
-                .filter(|(_, own, sends)| is_sent(sends) && is_other(own))
+                .filter(|(_, own, sends)| is_sent(sends) && (in_doubt || is_other(own)))
                 .map(|(id, ..)| id.to_string());
             let functions: Vec<String> = functions.collect();
             if functions.is_empty() {
@@ -243,6 +255,7 @@ impl<'a> Scanner<'a> {
                 line: at.first_line(),
                 lines: lines.into_iter().collect(),
                 functions,
+                in_doubt,
             });
         }
         out.sort_by(|a, b| (&a.file, a.line).cmp(&(&b.file, b.line)));
@@ -496,48 +509,6 @@ impl<'s, 'a> Channels<'s, 'a> {
     fn not_in_a_task(&self) -> impl Fn(usize, N<'a>) -> bool + 's {
         let stop = self.stop;
         move |file, node| stop(file, node) || is_given_to_spawn(node)
-    }
-
-    /// The statements of the function `at` that run after it waits: into `roots`.
-    fn after_a_wait(
-        &mut self,
-        (file, function): At<'a>,
-        roots: &mut Vec<At<'a>>,
-        seen: &mut HashSet<Span>,
-    ) -> HashSet<End> {
-        let Some(body) = function
-            .field("body")
-            .filter(|_| seen.insert(span_of(file, function)))
-        else {
-            return HashSet::new();
-        };
-        let statements = built_parts(body);
-        for (index, &statement) in statements.iter().enumerate() {
-            let at = (file, statement);
-            let own = self.ends(at).waits;
-            let stop = self.not_in_a_task();
-            let reached = self.scanner.reach(&[at], &stop);
-            let all = self.waits(&reached);
-            if all.is_empty() {
-                continue;
-            }
-            const LOOPS: [&str; 3] = ["for_expression", "loop_expression", "while_expression"];
-            if own.is_empty() && !statement.walk().any(|n| n.is(&LOOPS)) {
-                // `run(rx).await;`
-                let before = roots.len();
-                for &called in reached.iter().filter(|(_, f)| f.kind() == "function_item") {
-                    self.after_a_wait(called, roots, seen);
-                }
-                if roots.len() == before {
-                    roots.push(at);
-                }
-            } else {
-                roots.push(at);
-            }
-            roots.extend(statements[index + 1..].iter().map(|&next| (file, next)));
-            return all;
-        }
-        HashSet::new()
     }
 }
 

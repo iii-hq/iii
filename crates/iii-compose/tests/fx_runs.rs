@@ -4272,6 +4272,124 @@ fn a_task_does_work_of_the_function() {
     assert_eq!(of(&forgot, "w::f", &["task", "job"]), confirmed());
 }
 
+/// `w::f` sends a job to the start of the worker. `start`: the code of `main` that waits for it.
+/// `ONE` is a delete with a type, and `TWO` one with no type, on a line with the mark `job`.
+fn with_start(start: &str, functions: &str) -> Source {
+    let text = "use iii_sdk::fx::{Delete, Fx, Location, Place, Resource};\n\
+         use tokio::sync::{mpsc, oneshot};\n\
+         struct Notes;\n\
+         impl Resource for Notes {\n\
+             const PLACE: Place = Place::Folder { path: Location::Fixed { path: \"/work/notes\" } };\n\
+         }\n\
+         struct Job(bool);\n\
+         #[tokio::main]\n\
+         async fn main() {\n\
+             let iii = register_worker(\"x\", InitOptions::default());\n\
+             let (ready, is_ready) = oneshot::channel::<()>();\n\
+             let (tx, mut rx) = mpsc::channel(8);\n\
+             iii.register_function(\"w::f\", RegisterFunction::new_async(move |job: Job| f(tx.clone(), job)));\n\
+             START\n\
+         }\n\
+         async fn f(tx: mpsc::Sender<Job>, job: Job) {\n\
+             tx.send(job).await.ok();\n\
+         }\n\
+         FUNCTIONS\n";
+    let text = text.replace("START", start).replace("FUNCTIONS", functions);
+    let text = text.replace(
+        "ONE",
+        "std::fs::remove_file(\"/work/notes/a\").fx::<Delete<Notes>>().ok();",
+    );
+    let text = text.replace(
+        "TWO",
+        "std::fs::remove_file(\"/work/notes/b\").ok(); // job",
+    );
+    let folder = tempfile::tempdir().expect("a folder");
+    std::fs::create_dir(folder.path().join("src")).expect("src");
+    Source::of(folder.path(), "src/main.rs", Tool::Llvm, text)
+}
+
+/// The start waits for the message in a function that it calls: the check does not know which lines
+/// run after it. When the start waits itself, it does.
+#[test]
+fn a_start_that_waits_does_work_of_the_function() {
+    const LOOP: &str = "while let Some(job) = rx.recv().await {";
+    let of = |start: &str, functions: &str, marks| {
+        let source = with_start(start, functions);
+        let checked = check(&source, &[run(FIRST, vec![did("w::f", marks)])]);
+        assert_eq!(checked.error_texts(), [""; 0], "{start}");
+        grade_and_not_seen(&checked, "w::f")
+    };
+
+    let late = "fn late(job: Job) {\nTWO\n}";
+    let run_with = format!(
+        "async fn run<F: Fn(Job)>(mut rx: mpsc::Receiver<Job>, f: F) {{\n{LOOP}\nf(job)\n}}\n}}\n{late}"
+    );
+    let next = format!(
+        "async fn next(rx: &mut mpsc::Receiver<Job>) -> Option<Job> {{\nrx.recv().await\n}}\n{late}"
+    );
+    let run_job = format!("async fn run(mut rx: mpsc::Receiver<Job>) {{\n{LOOP}\nTWO\n}}\n}}");
+    let type_first = run_job.replace(LOOP, &format!("ONE\n{LOOP}"));
+    let keeper = "struct Keeper { rx: mpsc::Receiver<Job> }\nimpl Keeper {\nasync fn run(mut self) {\n\
+         while let Some(job) = self.rx.recv().await {\nTWO\n}\n}\n}";
+    let called: [(&str, &str); 8] = [
+        ("run(rx, late).await;", &run_with),
+        ("run(rx, |job| late(job)).await;", &run_with),
+        (
+            "if let Some(job) = next(&mut rx).await {\nlate(job)\n}",
+            &next,
+        ),
+        ("late(next(&mut rx).await.unwrap());", &next),
+        // The type is on a line that runs before the message.
+        ("run(rx).await;", &type_first),
+        ("run(rx).await;", &run_job),
+        ("Keeper { rx }.run().await;", keeper),
+        ("is_ready.await.ok();\nrun(rx).await;", &type_first),
+    ];
+    for (start, functions) in called {
+        let line = 14
+            + start
+                .lines()
+                .take_while(|line| !line.contains("rx"))
+                .count();
+        let why = format!(
+            "the task of src/main.rs:{line} does work of the function. It is the start of the \
+             worker, which waits there in a function that it calls: the check cannot tell which \
+             lines do the work"
+        );
+        // Also when each line ran.
+        assert_eq!(
+            of(start, functions, &["task"]),
+            ("declared".to_string(), vec![why.clone()]),
+            "{start}\n{functions}"
+        );
+        assert_eq!(
+            of(start, functions, &["task", "job"]),
+            ("declared".to_string(), vec![why]),
+            "{start}\n{functions}"
+        );
+    }
+
+    // The start waits itself, also after another message, and a task is not the start.
+    let itself = format!("{LOOP}\nTWO\n}}");
+    let second = format!("is_ready.await.ok();\n{itself}");
+    let known: [(&str, &str); 3] = [
+        (&itself, ""),
+        (&second, ""),
+        ("tokio::spawn(run(rx));", &run_job),
+    ];
+    for (start, functions) in known {
+        let (grade, not_seen) = of(start, functions, &["task"]);
+        assert_eq!(grade, "declared", "{start}");
+        let why = "does work of the function. It has no effect type, and its line";
+        assert!(
+            not_seen.iter().all(|text| text.contains(why)),
+            "{not_seen:?}"
+        );
+        let confirmed = ("confirmed".to_string(), vec![]);
+        assert_eq!(of(start, functions, &["task", "job"]), confirmed, "{start}");
+    }
+}
+
 /// A loop of the worker calls another one, and a mock of the run answers. A later call of it can be
 /// for each function that ran and states no effect, whatever the case is in which it comes.
 #[test]

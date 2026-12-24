@@ -131,7 +131,16 @@ have an effect that the function does not have, and that did not run:
   src/jobs.rs:31 did not run`: the author can have forgotten the type
 
 The effects of the function do not change. Add a case that runs the line: the check then sees what the
-line does. The rules:
+line does.
+
+When `main` waits for the message in a function that it calls, in a statement with no loop, as in
+`run(rx).await`, the task has one text, whatever ran:
+
+- `the task of src/main.rs:40 does work of the function. It is the start of the worker, which waits
+  there in a function that it calls: the check cannot tell which lines do the work`
+
+No case removes this text. Give the call to `tokio::spawn`, or wait for the message in `main`, as in
+`while let Some(job) = rx.recv().await`. The rules:
 
 | The function calls                                                                            | The task waits with                                               |
 | --------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
@@ -141,7 +150,7 @@ line does. The rules:
 | `notify_one`, `notify_waiters` of a `Notify`                                                  | `notified`                                                        |
 
 - A task is what a call `spawn..(..)` gets: `tokio::spawn`, `std::thread::spawn`, `JoinSet::spawn`. The
-  code of `main` from its first statement that waits is one too. A signal of the system (from
+  code of `main` from each of its statements that waits is one too. A signal of the system (from
   `tokio::signal`) is no message.
 - The scan pairs a function with each task that waits on the same kind of channel, and not with one
   whose messages are of another type of the worker (`Sender<Job>` and `Receiver<Row>`). When it does not

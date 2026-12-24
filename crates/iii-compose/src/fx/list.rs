@@ -255,7 +255,8 @@ fn not_measured(file: &str, coverage: &Coverage) -> Option<String> {
 
 /// What the check did not see of the work that the function gives to the tasks of the worker: an
 /// effect of a task that the function does not have, on a line that no run ran. When a task has no
-/// effect type, each of its lines counts: an author can forget the type.
+/// effect type, each of its lines counts: an author can forget the type. A task in doubt has one
+/// text, whatever ran.
 ///
 /// `has`: the function, or one that it calls, has this.
 fn given_to_tasks(
@@ -281,6 +282,13 @@ fn given_to_tasks(
             "the task of {}:{} does work of the function",
             task.file, task.line
         );
+        if task.in_doubt {
+            out.push(format!(
+                "{of}. It is the start of the worker, which waits there in a function that it \
+                 calls: the check cannot tell which lines do the work"
+            ));
+            continue;
+        }
         if types.is_empty() {
             for (file, lines) in not_reached(&task.lines, Some(coverage)) {
                 out.push(format!(

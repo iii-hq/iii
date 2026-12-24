@@ -303,8 +303,13 @@ pub struct Task {
     pub line: usize,
     /// Its lines, as the ones of a function in [`Scan::functions`].
     pub lines: Vec<(String, usize, usize)>,
-    /// The registered functions that can send it a message, and do not have all of its code.
+    /// The registered functions that can send it a message, without the ones that have all of its
+    /// code. A task in doubt has those too.
     pub functions: Vec<String>,
+    /// `run(rx, late).await` in `main`: the start waits in a function that it calls, so the scan
+    /// does not know which of the lines run after a message.
+    #[serde(default)]
+    pub in_doubt: bool,
 }
 
 /// What the scan of a worker folder finds.
