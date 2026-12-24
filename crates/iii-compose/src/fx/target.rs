@@ -3538,7 +3538,7 @@ containers:
             ),
             (
                 r#"{"cases": [], "observe": [{"function": "w::e", "type": "x"}]}"#,
-                "observer 1 of `w` has the key `type`. The keys are: function, args, filters, capture, metadata, max_fires, max_in_flight, error.",
+                "observer 1 of `w` has the key `type`. The keys are: function, args, filters, capture, metadata, max_fires, max_in_flight, error, refused.",
             ),
             (
                 r#"{"cases": [], "config": "x"}"#,

@@ -400,6 +400,25 @@ fn javascript_call_of_a_function_is_no_call_of_the_client() {
             "async function run(p) { Object.prototype.toString.call(p); p.done.call(this); return p.own.call(p, 'a') }",
             "",
         ),
+        // The object of the method is its `this`, or the file writes the method.
+        (
+            "async function run(p) { p.store.quiet.call(p.store); await p?.quiet.call(p); return p.other['quiet'].call((p.other)) }",
+            "",
+        ),
+        (
+            "const store = { quiet() {} }\nasync function run(p) { return store.quiet.call(p) }",
+            "",
+        ),
+        (
+            "class Store { quiet() {} }\nconst store = new Store()\nasync function run(p) { return store.quiet.call(p) }",
+            "",
+        ),
+        // The client in a field of an object, with a request that has its name.
+        (
+            "async function run(p) { return p.iii.call(p.request) }",
+            "?",
+        ),
+        ("async function run(iii) { return p.iii.call(iii) }", "?"),
         // The observer has the function: a call by it has no id.
         (
             "async function run(p) { const r = { observer: p.observer }; return iii.call(r) }",
@@ -1724,7 +1743,7 @@ fn a_package_that_gets_a_wrapper_can_call_it() {
             "? db::b",
         ),
         ("import { serve } from 'http-kit'", "serve(", "? db::b"),
-        ("import { Store } from 'http-kit'", "new Store(", "?"),
+        ("import { Store } from 'http-kit'", "new Store(", "? db::b"),
         (
             "import kit from 'http-kit'\nconst server = kit.create()",
             "server.serve(",

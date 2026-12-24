@@ -55,6 +55,9 @@ pub struct EngineCall {
     /// Nobody had the function: nothing ran.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub nobody: bool,
+    /// The worker got no error for that: it waits for no answer, or a mock gave it one.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub no_error: bool,
 }
 
 /// What is the worker's own in a run of the check.

@@ -13,6 +13,7 @@ use iii_fx_coverage::FileTotal;
 use iii_fx_scan::{Derived, START, Task};
 use indexmap::{IndexMap, IndexSet};
 
+use super::helpers::without_hooks;
 use super::hide::Hidden;
 use super::json::{Json, Obj, dumps_sorted};
 use super::judge::{
@@ -254,7 +255,8 @@ fn not_measured(file: &str, coverage: &Coverage) -> Option<String> {
 
 /// What the check did not see of the work that the function gives to the tasks of the worker: an
 /// effect of a task that the function does not have, on a line that no run ran. When a task has no
-/// effect type, each of its lines counts: an author can forget the type.
+/// effect type, each of its lines counts: an author can forget the type. A task in doubt has one
+/// text, whatever ran.
 ///
 /// `has`: the function, or one that it calls, has this.
 fn given_to_tasks(
@@ -280,6 +282,13 @@ fn given_to_tasks(
             "the task of {}:{} does work of the function",
             task.file, task.line
         );
+        if task.in_doubt {
+            out.push(format!(
+                "{of}. It is the start of the worker, which waits there in a function that it \
+                 calls: the check cannot tell which lines do the work"
+            ));
+            continue;
+        }
         if types.is_empty() {
             for (file, lines) in not_reached(&task.lines, Some(coverage)) {
                 out.push(format!(
@@ -1090,17 +1099,6 @@ fn unread_faults(runs: &Runs, listed: &Obj, errors: &[Fault]) -> Vec<Fault> {
 /// (file, first, last)
 type Span = (String, usize, usize);
 
-/// The lines of a function that its handler runs, and not only a hook of it.
-fn without_hooks(plan: &Plan, function_id: &str, lines: &[Span]) -> Vec<Span> {
-    let of_hooks = plan.hooks.get(function_id);
-    let is_hook = |span: &&Span| of_hooks.is_some_and(|hooks| hooks.contains(span));
-    lines
-        .iter()
-        .filter(|span| !is_hook(span))
-        .cloned()
-        .collect()
-}
-
 /// The first line of a hook of the function that did not run. A call of the function does not run
 /// it, but for an observer.
 fn no_observer_ran(
@@ -1109,8 +1107,8 @@ fn no_observer_ran(
     coverage: Option<&Coverage>,
     not_its: &Open,
 ) -> Option<String> {
-    let hooks = plan.hooks.get(function_id)?;
-    let first = first_unrun(hooks, coverage, not_its, &HashMap::new())?;
+    let hooks: Vec<Span> = plan.hooks.get(function_id)?.all().cloned().collect();
+    let first = first_unrun(&hooks, coverage, not_its, &HashMap::new())?;
     Some(format!(
         "{first}: it is code of a hook, for an observer of the function. Add a run with `observe`"
     ))
@@ -1575,6 +1573,7 @@ pub fn build_list(runs: &Runs) -> (Obj, Vec<Fault>, Vec<String>) {
                 .chain(runs.not_of_loop(function_id))
                 .chain(not_measured)
                 .chain(no_observer_ran(plan, function_id, coverage, &not_its))
+                .chain(runs.helpers.not_read(function_id))
                 .chain(
                     not_called
                         .into_iter()

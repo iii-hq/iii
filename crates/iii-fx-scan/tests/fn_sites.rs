@@ -42,6 +42,7 @@ fn assert_golden(name: &str, bindings: Option<&Bindings>, expected: &str, blesse
     let mut compared = Scan {
         entries: BTreeMap::new(),
         called: BTreeMap::new(),
+        echoes: BTreeMap::new(),
         bodies: BTreeMap::new(),
         risks: BTreeMap::new(),
         parts: BTreeMap::new(),
@@ -116,6 +117,62 @@ fn orders_typescript_is_the_registration_form() {
 fn stock_go_is_the_registration_form() {
     let found = assert_golden("stock", None, "stock.json", false);
     assert_eq!(found.inferred, []);
+}
+
+/// What the expected files do not have: the functions that each one calls, the lines with a value,
+/// the risks. The lines of the definition and of its end have other code in each form.
+#[test]
+fn the_two_forms_have_the_same_code() {
+    for (name, file) in [("orders", "worker.ts"), ("stock", "main.go")] {
+        let of = |folder: &str| {
+            let folder = fixtures().join(folder).join(name);
+            let text = fs::read_to_string(folder.join(file)).expect("the source");
+            let scan = scan_worker(&folder, None, Some(name)).expect("the scan");
+            (text, scan)
+        };
+        let (first, second) = (of("workers"), of("workers/fn"));
+        let lines = first.0.lines().zip(second.0.lines());
+        let same: BTreeSet<usize> = (1..)
+            .zip(lines)
+            .filter(|(_, (a, b))| a == b)
+            .map(|(line, _)| line)
+            .collect();
+        let is_same = |of: &str, line: usize| of != file || same.contains(&line);
+        let code = |scan: &Scan| {
+            let names = |of: &BTreeMap<String, Vec<(String, usize, usize)>>| {
+                let of = of.iter().map(|(id, all)| (id.clone(), all.len()));
+                of.collect::<BTreeMap<_, _>>()
+            };
+            let hooks = scan.hooks.iter().map(|(id, of)| {
+                let lines = (of.of_calls.len(), of.of_observers.len());
+                (id.clone(), lines)
+            });
+            let risks = |of: &iii_fx_scan::Risks| {
+                let of = of
+                    .iter()
+                    .flat_map(|(file, all)| all.iter().map(move |risk| (file, risk)));
+                let of = of.filter(|(file, risk)| is_same(file, risk.line as usize));
+                of.map(|(file, risk)| format!("{file} {risk:?}"))
+                    .collect::<Vec<_>>()
+            };
+            let values = scan.values.iter().flat_map(|(file, all)| {
+                let all = all.iter().filter(|line| is_same(file, **line as usize));
+                all.map(move |line| (file.clone(), *line as usize))
+            });
+            (
+                (
+                    names(&scan.entries),
+                    names(&scan.called),
+                    hooks.collect::<Vec<_>>(),
+                ),
+                (risks(&scan.risks), risks(&scan.implicit)),
+                values.collect::<Vec<_>>(),
+            )
+        };
+        assert!(same.len() > 60, "{name}: {}", same.len());
+        assert!(!first.1.risks.is_empty() && !first.1.values.is_empty());
+        assert_eq!(code(&first.1), code(&second.1), "{name}");
+    }
 }
 
 #[test]

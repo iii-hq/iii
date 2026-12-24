@@ -1634,8 +1634,8 @@ fn a_line_of_a_hook_that_did_not_run() {
         Some(line.to_string().as_str())
     );
     assert_eq!(grade(&checked, "w::private").0, "declared");
-    // The caller has each line of its own.
-    assert_eq!(grade(&checked, "w::f").0, "confirmed");
+    // A call of `w::f` runs the hook: the line is one of `w::f` too.
+    assert_eq!(grade(&checked, "w::f").0, "declared");
     assert_eq!(chain(&checked), (EarnedGrade::Declared, false));
     assert!(!chain_in(&checked, serde_json::json!([])).1);
 }

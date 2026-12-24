@@ -12,13 +12,14 @@ use std::sync::LazyLock;
 use anyhow::Result;
 use regex::Regex;
 
+use super::classes::Makes;
 use super::scopes::{Declared, Origins, Own, Scopes, Uses};
 use super::{
     Asked, Bound, Lang, Part, REQUEST_STEPS, Site, TypeDefinition, bound, fn_id, is_field,
     walk_down,
 };
 use crate::Bindings;
-use crate::tree::{N, called, object_of, strip_chars, text, unquote, within};
+use crate::tree::{N, called, object_of, starts_upper, strip_chars, text, unquote, within};
 use crate::value::{effect_kind, value_of};
 
 /// The package of the library of `fx::generate`.
@@ -58,7 +59,7 @@ pub(super) fn engine_calls<'a>(scopes: &Scopes<'a>) -> Vec<(N<'a>, Vec<Asked<'a>
             });
             continue;
         }
-        if !is_client_call(scopes, function) {
+        if !is_client_call(scopes, function) || method == "call" && is_this(function, first) {
             continue;
         }
         // The code of `bump.call` is in the file: a request that `bump.call(r)` names is one
@@ -87,6 +88,14 @@ pub(super) fn engine_calls<'a>(scopes: &Scopes<'a>) -> Vec<(N<'a>, Vec<Asked<'a>
         out.push((node, asked));
     }
     out
+}
+
+/// The first argument of a call is the object of the method that it calls, and no request:
+/// `store.quiet.call(store)`.
+fn is_this(function: N, first: N) -> bool {
+    let method = function.field("object").map(inside);
+    let object = method.and_then(|method| method.field("object")).map(inside);
+    object.is_some_and(|object| object.text() == inside(first).text())
 }
 
 /// The function of a call is `call` or `trigger` of an object: `iii.call`,
@@ -385,8 +394,8 @@ pub(super) fn fields(root: N) -> Vec<(String, N)> {
     out
 }
 
-/// The object is a function, so its `call` is the one of JavaScript:
-/// `(function () {})`, a function of the file, `[].slice`, `Array.prototype.slice`.
+/// The object is a function, so its `call` is the one of JavaScript: `(function () {})`, a function
+/// or a method of the file, `[].slice`, `Array.prototype.slice`.
 fn is_function<'a>(scopes: &Scopes<'a>, object: N<'a>) -> bool {
     let object = inside(object);
     if object.is(&FUNCTIONS) {
@@ -398,7 +407,8 @@ fn is_function<'a>(scopes: &Scopes<'a>, object: N<'a>) -> bool {
     let (start, names) = chain(Some(object));
     !names.is_empty()
         && (names.iter().any(|name| name == "prototype")
-            || start.is_some_and(|start| start.is(&["array", "string", "object"])))
+            || start.is_some_and(|start| start.is(&["array", "string", "object"]))
+            || own_method(scopes, object).is_some_and(|own| own.sure))
 }
 
 /// The method that the file writes for the object of a call: `bump.call` of
@@ -693,7 +703,7 @@ pub(super) fn inside(node: N) -> N {
     node
 }
 
-const WRAPPERS: [&str; 6] = [
+pub(super) const WRAPPERS: [&str; 6] = [
     "parenthesized_expression",
     "as_expression",
     "satisfies_expression",
@@ -1230,6 +1240,92 @@ pub(super) fn function_name(node: N) -> Option<String> {
     }
 }
 
+/// `new Store()`: the code makes an object of the value `node`.
+pub(super) fn is_made<'a>(scopes: &Scopes<'a>, node: N<'a>) -> bool {
+    let (value, around) = whole_value(scopes, node);
+    around.first().is_some_and(|parent| {
+        parent.kind() == "new_expression"
+            && (parent.field("constructor")).is_some_and(|of| of.same(value))
+    })
+}
+
+/// What the node says about the class that it names (see [`Makes`]).
+pub(super) fn makes<'a>(scopes: &Scopes<'a>, node: N<'a>) -> Option<Makes> {
+    let is_name = node.is(&[
+        "call_expression",
+        "identifier",
+        "member_expression",
+        "shorthand_property_identifier",
+        "subscript_expression",
+        "this",
+    ]);
+    if !is_name {
+        return None;
+    }
+    let (value, around) = whole_value(scopes, node);
+    let parent = *around.first()?;
+    // `import { Store } from './store'` only gives the name.
+    if parent.is(&["import_clause", "import_specifier", "namespace_import"]) {
+        return None;
+    }
+    let is = |field: &str| parent.field(field).is_some_and(|f| f.same(value));
+    let is_new = parent.kind() == "new_expression" && is("constructor");
+    // `new this()` in a static method, and `new this.constructor()`.
+    if node.kind() == "this" || node.text() == "this.constructor" {
+        return is_new.then_some(Makes::Own);
+    }
+    if is_new {
+        return Some(Makes::Object);
+    }
+    if node.is(&["call_expression", "subscript_expression"]) {
+        return None;
+    }
+    if parent.kind() == "member_expression" && is("object") {
+        let call = around.get(1)?;
+        let is_called = call.kind() == "call_expression"
+            && call.field("function").is_some_and(|f| f.same(parent));
+        return is_called.then_some(Makes::Member);
+    }
+    // A member that is no callee is in most cases data: `row.name`.
+    let is_value = match node.kind() {
+        "member_expression" => {
+            starts_upper(&member(node)?) && !(parent.kind() == "call_expression" && is("function"))
+        }
+        _ => !(parent.kind() == "call_expression" && is("function")),
+    };
+    (is_value && !is_data(scopes, node)).then_some(Makes::Object)
+}
+
+/// See [`Lang::decorators`].
+pub(super) fn decorators(function: N) -> Vec<N> {
+    const PARTS: [&str; 7] = [
+        "abstract_class_declaration",
+        "class",
+        "class_body",
+        "class_declaration",
+        "export_statement",
+        "field_definition",
+        "public_field_definition",
+    ];
+    let mut out = Vec::new();
+    let mut part = function;
+    // `@audit save() {}` has them before it; a field, a class and an `export` have them in it.
+    while let Some(around) = part.parent().filter(|around| around.is(&PARTS)) {
+        let all = around.children();
+        let is_one = |n: &&N| n.is(&["comment", "decorator"]);
+        let before: Vec<&N> = match around.kind() {
+            "class_body" => {
+                let own = all.iter().position(|n| n.same(part)).unwrap_or(0);
+                all[..own].iter().rev().take_while(is_one).collect()
+            }
+            _ => all.iter().collect(),
+        };
+        out.extend(before.into_iter().filter(|n| n.kind() == "decorator"));
+        part = around;
+    }
+    out
+}
+
 /// The function has its name only from a member: `client.save = (x) => ..`.
 pub(super) fn of_member(node: N) -> bool {
     if node.field("name").is_some() {
@@ -1744,7 +1840,7 @@ fn bindings<'a>(statement: N<'a>, scope: N<'a>, out: &mut HashMap<String, Vec<Bo
 }
 
 /// The nodes of a function: their parameters and their `var` names are theirs.
-const FUNCTIONS: [&str; 8] = [
+pub(super) const FUNCTIONS: [&str; 8] = [
     "function_declaration",
     "function_expression",
     "function",
@@ -1943,4 +2039,18 @@ pub(super) fn type_definitions(root: N) -> Result<Vec<TypeDefinition>> {
         out.push((text(node.field("name")), kind, Vec::new(), values));
     }
     Ok(out)
+}
+
+/// The object whose field the pattern takes for the key `key`: `pg` of `const { Pool } = pg`.
+pub(super) fn taken_from<'a>(scopes: &Scopes<'a>, key: N<'a>) -> Option<N<'a>> {
+    const PATTERN: [&str; 4] = [
+        "object_pattern",
+        "pair_pattern",
+        "shorthand_property_identifier_pattern",
+        "object_assignment_pattern",
+    ];
+    let around = scopes.around(key).into_iter();
+    let declarator = around.into_iter().find(|part| !part.is(&PATTERN))?;
+    let is_one = declarator.kind() == "variable_declarator";
+    declarator.field("value").filter(|_| is_one).map(inside)
 }

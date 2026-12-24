@@ -677,6 +677,99 @@ mod tests {
         assert_eq!(ready(port(&inner), 100), 4);
     }
 
+    /// The guest side of the relay, on this host: with bash, and with `nc` of BusyBox when the host has it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_worker_sees_that_the_server_ended_the_connection() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        let state = tempfile::tempdir().expect("a folder");
+        let script = state.path().join("relay.sh");
+        std::fs::write(&script, RELAY).expect("the script");
+        let limit = Some(Duration::from_secs(10));
+        let accept = |of: &TcpListener| {
+            let (stream, _) = of.accept().expect("a connection");
+            stream.set_read_timeout(limit).expect("a limit");
+            stream
+        };
+        // It reads no more than the line.
+        let line = |mut of: &TcpStream| {
+            let mut out = String::new();
+            let mut one = [0];
+            while !out.ends_with('\n') {
+                of.read_exact(&mut one).expect("a line");
+                out.push(one[0] as char);
+            }
+            out
+        };
+        let listen = || TcpListener::bind(("127.0.0.1", 0)).expect("a socket");
+        let port = |of: &TcpListener| of.local_addr().expect("an address").port();
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let busybox = std::env::split_paths(&path).map(|folder| folder.join("busybox"));
+        let mut ways = vec!["bash"];
+        if let Some(busybox) = busybox.into_iter().find(|file| file.exists()) {
+            for name in ["sh", "nc", "cat", "sleep"] {
+                std::os::unix::fs::symlink(&busybox, state.path().join(name)).expect("a link");
+            }
+            ways.push("nc");
+        }
+        for way in ways {
+            let (host, server) = (listen(), listen());
+            let mut command = match way {
+                "nc" => std::process::Command::new(state.path().join("sh")),
+                _ => std::process::Command::new("bash"),
+            };
+            if way == "nc" {
+                command.env("PATH", state.path());
+            }
+            let port_of_host = port(&host).to_string();
+            let mut relay = command
+                .arg(&script)
+                .args([way, "127.0.0.1", &port_of_host])
+                .env(relay::TOKEN_ENV, "token")
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("the relay");
+            let mut control = accept(&host);
+            assert_eq!(line(&control), "token 0\n", "{way}");
+            let mut connect = |id: u32| {
+                writeln!(control, "{id} {}", port(&server)).expect("the relay reads");
+                let worker = accept(&host);
+                assert_eq!(line(&worker), format!("token {id}\n"), "{way}");
+                (worker, accept(&server))
+            };
+            // The server answers and closes.
+            let (mut worker, of_server) = connect(1);
+            worker.write_all(b"ask\n").expect("the relay reads");
+            let mut read = BufReader::new(of_server);
+            let mut asked = String::new();
+            read.read_line(&mut asked).expect("the question");
+            assert_eq!(asked, "ask\n", "{way}");
+            read.get_mut()
+                .write_all(b"answer")
+                .expect("the relay reads");
+            drop(read);
+            let mut answer = String::new();
+            worker.read_to_string(&mut answer).expect("the answer");
+            assert_eq!(answer, "answer", "{way}");
+            // The server resets: Linux does that for a socket that closes with bytes that nobody read.
+            let (mut worker, of_server) = connect(2);
+            worker.write_all(b"ask\n").expect("the relay reads");
+            of_server.peek(&mut [0]).expect("the question");
+            let start = std::time::Instant::now();
+            drop(of_server);
+            let end = worker.read(&mut [0]);
+            let time = start.elapsed();
+            assert!(
+                time < Duration::from_secs(2),
+                "{way}: {end:?} after {time:?}"
+            );
+            assert!(!matches!(end, Ok(1..)), "{way}: {end:?}");
+            relay.kill().expect("the relay");
+            relay.wait().expect("the relay");
+        }
+    }
+
     async fn service() -> (Services, tokio::net::TcpStream, tokio::net::TcpStream) {
         let at = Destination {
             host: "redis".into(),

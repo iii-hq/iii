@@ -149,22 +149,30 @@ fn the_fn_form_checks_as_the_registration_form() {
         let fixture = Fixture::new(worker);
         let observed: Observed = fixture.json("observed.json");
         let scan = fn_form_scan(worker, &fixture);
-        let recorded: Scan = fixture.json("scan.json");
-        let without_inferred = Scan {
+        // What the recorded scans do not have, or have with the lines of the other form.
+        // `the_two_forms_have_the_same_code` of iii-fx-scan compares it.
+        let compared = |scan: Scan| Scan {
             inferred: Vec::new(),
-            entries: recorded.entries.clone(),
-            // The lines of the `fn` form are other ones.
-            called: recorded.called.clone(),
-            bodies: recorded.bodies.clone(),
-            risks: recorded.risks.clone(),
-            values: recorded.values.clone(),
-            flows: recorded.flows.clone(),
-            implicit: recorded.implicit.clone(),
-            parts: recorded.parts.clone(),
-            hooks: recorded.hooks.clone(),
-            ..scan.clone()
+            entries: Default::default(),
+            called: Default::default(),
+            bodies: Default::default(),
+            risks: Default::default(),
+            values: Default::default(),
+            flows: Default::default(),
+            implicit: Default::default(),
+            parts: Default::default(),
+            hooks: Default::default(),
+            ..scan
         };
-        assert_eq!(without_inferred, recorded, "{worker}: the scan");
+        let recorded: Scan = fixture.json("scan.json");
+        // The recorded scan does not say which lines give no value.
+        let values = recorded.values.clone();
+        assert_eq!(
+            compared(scan.clone()),
+            compared(recorded),
+            "{worker}: the scan"
+        );
+        let scan = Scan { values, ..scan };
         replay_plan(worker, fixture.plan_with(&observed, Some(scan)));
     }
 }

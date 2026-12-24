@@ -13,8 +13,12 @@
 //!   that calls it ran it. The private function lists each use of the step, or
 //!   nothing on the line can have an effect                                     it counts
 //!   a clean step ran it, and the function lists each use that the check saw     it counts
+//!   a clean step ran it, nothing on the line can have an effect, as in a log
+//!   line, and it gives no value to another line                                 it counts
 //!   only the start ran it, and no case ran a function around it: code of the
 //!   registration                                                                it counts
+//!   it counts, but in each such step a server gave no answer                    but for what that
+//!                                                                               can hide
 //!   else                                                                        it did not run
 //!
 //! a clean step   the start, or a step of a case that breaks nothing, with no mock that answers with
@@ -45,8 +49,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use iii_fx_scan::Call;
 
 use super::acts::Acts;
-use super::judge::{Found, Ran, Thing, covers, kind_of};
-use super::run::{Case, Lines, OneRun, Plan, Step, does_call, is_private, spans};
+use super::call_faults::relay::ENQUEUE;
+use super::helpers::code_of;
+use super::judge::{Found, NAME, Ran, TRIED, Thing, covers, kind_of};
+use super::refusals::shown;
+use super::run::{Case, Lines, OneRun, Plan, Request, Step, does_call, is_private, spans};
 use super::runs::Runs;
 
 /// Something that a step did, and the functions that list it.
@@ -91,6 +98,33 @@ pub struct Shown {
     pub off: Calls,
     /// `None`: the step is not clean.
     pub uses: Option<Vec<Use>>,
+    /// The step failed without the mocks of its case, or see [`silent_server`].
+    pub no_answer: bool,
+    /// The server or the name of [`silent_server`], as the author reads it.
+    pub silent: Option<String>,
+    /// See [`to_nobody`].
+    pub to_nobody: BTreeSet<String>,
+    /// Each function that the worker called.
+    pub called: BTreeSet<String>,
+    pub answered: Vec<Answered>,
+}
+
+/// See [`answered`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Answered {
+    pub file: String,
+    /// The statement that the type marks: (first, last).
+    pub lines: (usize, usize),
+    pub text: String,
+}
+
+/// What a step can hide of a line.
+pub enum Doubt<'a> {
+    /// Another function can have done what the check saw.
+    Another,
+    /// A server gave no answer, or nobody had a function that the worker called. An operation shows what
+    /// it did, and so does a call with the type of an effect that the step showed with an answer.
+    NoAnswer(&'a Shown),
 }
 
 /// The function and what it calls: the list of the function says what each of them lists.
@@ -105,13 +139,14 @@ pub fn of_private(
     lines: BTreeMap<String, Lines>,
     step: &Step,
     seen: &[Thing],
+    in_process: &BTreeSet<String>,
     plan: &Plan,
 ) -> BTreeMap<String, Its> {
     if lines.is_empty() {
         return BTreeMap::new();
     }
     let ran = step.snapshot.as_ref().map(|snapshot| &snapshot.last);
-    let no_line = with_no_line(seen, &step.calls, ran, &plan.sites);
+    let no_line = with_no_line(seen, &step.calls, in_process, ran, &plan.sites);
     let uses = seen.iter().filter_map(|thing| {
         let types = plan.types.iter();
         let types = types.filter(|found| covers(found.effect.as_ref(), thing));
@@ -128,12 +163,41 @@ pub fn of_private(
     its.collect()
 }
 
+/// The functions of the worker that ran in the step, and that no call of the record reached. The SDK
+/// runs a call to an own function in the process, so the record does not have it. `function`: the one of
+/// the case. None: the start, which runs the first and the last line of a handler to register it.
+pub fn in_process(plan: &Plan, step: &Step, function: Option<&str>) -> BTreeSet<String> {
+    let Some(snapshot) = &step.snapshot else {
+        return BTreeSet::new();
+    };
+    let reached = step.reached.iter().map(String::as_str).chain(function);
+    let reached: BTreeSet<&str> = reached.collect();
+    let of_reached: Vec<&(String, usize, usize)> =
+        reached.iter().flat_map(|id| code_of(plan, id)).collect();
+    let ran = |(file, first, last): &(String, usize, usize)| {
+        let mut lines = snapshot.last.get(file).into_iter().flatten();
+        lines.any(|&line| {
+            let line = line as usize;
+            let is_edge = line == *first || line == *last;
+            let is_other =
+                |of: &&(String, usize, usize)| of.0 == *file && (of.1..=of.2).contains(&line);
+            (*first..=*last).contains(&line)
+                && (function.is_some() || !is_edge)
+                && !of_reached.iter().any(is_other)
+        })
+    };
+    let entries = plan.entries.iter();
+    let own = entries.filter(|(id, of)| !reached.contains(id.as_str()) && of.iter().any(ran));
+    own.map(|(id, _)| id.clone()).collect()
+}
+
 /// The called functions that no line of the step explains. A line that ran with a call of an unknown id
 /// explains one that no line with its id does. That one can be a function of the worker: it is in
-/// `calls`, the ones of the step, and `seen` does not have it.
+/// `calls`, the ones of the step, or in `in_process` (see [`in_process`]), and `seen` does not have it.
 fn with_no_line<'a>(
     seen: &'a [Thing],
     calls: &'a [String],
+    in_process: &BTreeSet<String>,
     ran: Option<&Ran>,
     sites: &[Call],
 ) -> BTreeSet<&'a String> {
@@ -149,7 +213,9 @@ fn with_no_line<'a>(
     let called = called.chain(calls);
     let left: BTreeSet<&String> = called.filter(|called| !known.contains(called)).collect();
     let places: BTreeSet<_> = unknown.iter().map(|site| (&site.file, site.line)).collect();
-    match left.len() > places.len() {
+    let own = in_process.iter();
+    let own = own.filter(|id| !known.contains(id) && !left.contains(id));
+    match left.len() + own.count() > places.len() {
         true => left,
         false => BTreeSet::new(),
     }
@@ -192,7 +258,10 @@ fn unclear(step: &Step) -> Option<Use> {
 /// The first thing that a function does not list, or `None`.
 pub fn not_listed<'a>(uses: &'a Option<Vec<Use>>, function_id: &str) -> Option<&'a str> {
     let Some(uses) = uses else {
-        return Some("the case has a second call, or ran without its mocks");
+        return Some(
+            "the case has a second call, or ran without its mocks, or while a call of an earlier \
+             case had no answer",
+        );
     };
     let unlisted = |one: &&Use| !one.listed_by.contains(function_id);
     uses.iter().find(unlisted).map(|one| one.what.as_str())
@@ -206,6 +275,7 @@ pub fn uses_of(
     seen: &[Thing],
     types: &[Found],
     no_count: &BTreeSet<usize>,
+    in_process: &BTreeSet<String>,
     sites: &[Call],
 ) -> Option<Vec<Use>> {
     if !step.second.is_empty() {
@@ -222,7 +292,7 @@ pub fn uses_of(
             )
         })
         .collect();
-    let no_line = with_no_line(seen, &step.calls, ran, sites);
+    let no_line = with_no_line(seen, &step.calls, in_process, ran, sites);
     let mut out = Vec::new();
     for thing in seen {
         let by = || {
@@ -276,6 +346,32 @@ pub fn lines_of(step: &Step) -> Lines {
     files.collect()
 }
 
+/// Takes away the lines that ran in no step of the run, as `total` says.
+///
+/// ```text
+/// if rx.recv()? { a() } else { b() }    LLVM: the count of `b` is the one of the `if` without the one of `a`
+///    the step ends while `recv` waits: 1 - 0    `b` looks as if it ran
+///    `a` runs in a later step: 1 - 1            the total says that it did not
+/// ```
+pub fn only_ran(lines: &mut Lines, total: &BTreeMap<String, iii_fx_coverage::FileTotal>) {
+    for (file, lines) in lines {
+        let not_run = total.get(file).into_iter().flat_map(|total| &total.not_run);
+        not_run.for_each(|(line, _)| _ = lines.remove(line));
+    }
+}
+
+/// The same for a step with a fault, which has only lines of which each part ran (see `Record::add`):
+///
+/// ```text
+/// let Ok(note) = rx.recv() else { return purge() };    `purge` can be the part that never ran
+/// ```
+pub fn only_ran_in_full(lines: &mut Lines, total: &BTreeMap<String, iii_fx_coverage::FileTotal>) {
+    for (file, lines) in lines {
+        let total = total.get(file).filter(|total| !total.unknown());
+        lines.retain(|line| total.is_some_and(|total| total.ran_in_full(*line)));
+    }
+}
+
 /// The calls on the lines of `step` that did not run.
 pub fn off_of(step: &Step) -> Calls {
     let mut out = Calls::new();
@@ -287,6 +383,88 @@ pub fn off_of(step: &Step) -> Calls {
         }
     }
     out
+}
+
+/// A server that the worker used and that gave it no answer, or a name for it: nobody has the
+/// name, the check refused the connection, or no mock answered the request. Not one over TLS: no
+/// mock can answer it, so nothing that the author does would show the line with an answer.
+pub fn silent_server(step: &Step) -> Option<Thing> {
+    let external = |protocol: &str, host: &str, port: u16| Thing::External {
+        protocol: protocol.into(),
+        host: host.into(),
+        port,
+    };
+    let of = |step: &Step| {
+        let name = step.dns_only.first().map(|name| external(NAME, name, 53));
+        let refused = || {
+            let flow = step.found.iter().find(|flow| flow.action == "refused")?;
+            Some(external(&flow.protocol, &flow.host, flow.port))
+        };
+        let open = || {
+            let mut open = step.requests.iter();
+            let request = open.find(|request| request.mock.is_none() && !request.tls)?;
+            Some(external(&request.kind, &request.host, request.port))
+        };
+        name.or_else(refused).or_else(open)
+    };
+    of(step).or_else(|| step.second.iter().find_map(|second| of(&second.step)))
+}
+
+/// The functions that the worker called when nobody had them. The error is not what the function gives,
+/// so the code after it can do less. An old record does not say that the worker waits for no answer.
+pub fn to_nobody(step: &Step) -> BTreeSet<String> {
+    let steps = std::iter::once(step).chain(step.second.iter().map(|second| &second.step));
+    let calls = steps.flat_map(|step| &step.engine);
+    let calls = calls.filter(|call| call.nobody && !call.no_error);
+    calls.map(|call| call.function_id.clone()).collect()
+}
+
+/// Each function that the worker called in the step, also one that nobody had.
+pub fn called(step: &Step) -> BTreeSet<String> {
+    let engine = step.engine.iter().map(|call| &call.function_id);
+    engine.chain(&step.calls).cloned().collect()
+}
+
+/// The effect types on lines that ran, when the step showed their effect and no server of it was down: the
+/// second server of `first.get() || second.get()` answers in no other step.
+pub fn answered(step: &Step, seen: &[Thing], types: &[Found]) -> Vec<Answered> {
+    if !step.second.is_empty() {
+        return vec![];
+    }
+    let ran = step.snapshot.as_ref().map(|snapshot| &snapshot.last);
+    let seen = seen.iter().filter(|thing| did_answer(step, thing));
+    let seen: Vec<_> = seen.collect();
+    let is_shown = |found: &&Found| {
+        let mut seen = seen.iter();
+        is_in(ran, &found.file, found.line)
+            && seen.any(|thing| covers(found.effect.as_ref(), thing))
+    };
+    let its = types.iter().filter(is_shown);
+    let its = its.map(|found| Answered {
+        file: found.file.clone(),
+        lines: found.lines,
+        text: found.text.clone(),
+    });
+    its.collect()
+}
+
+/// False when the server of the thing gave no answer to something in the step, or when the worker only
+/// asked for its name (`dns`).
+fn did_answer(step: &Step, thing: &Thing) -> bool {
+    let (host, port) = match thing {
+        Thing::External { protocol, .. } if protocol == TRIED || protocol == NAME => return false,
+        Thing::External { host, port, .. } | Thing::Http { host, port, .. } => (host, port),
+        // The database told the check what it did.
+        Thing::Table { .. } | Thing::File { .. } | Thing::Folder { .. } | Thing::Call(_) => {
+            return true;
+        }
+    };
+    let is_its = |of: &str, at: u16| of == host && at == *port;
+    let mut requests = step.requests.iter();
+    let is_open = |request: &Request| request.mock.is_none() && !request.tls;
+    let mut flows = step.found.iter();
+    !requests.any(|request| is_its(&request.host, request.port) && is_open(request))
+        && !flows.any(|flow| is_its(&flow.host, flow.port) && flow.action == "refused")
 }
 
 /// Keeps the calls that hold a function.
@@ -353,6 +531,12 @@ impl Runs {
     /// The lines of the function that ran, and that do not count for it (see the module). `strict`:
     /// no line of the case of another function counts.
     pub(super) fn not_its(&self, function_id: &str, strict: bool) -> Open {
+        // With `strict`, an open line is an ERROR, and a doubt only holds the function.
+        self.not_its_with(function_id, strict, !strict)
+    }
+
+    /// As [`Runs::not_its`]. `in_doubt`: what a step with no answer of a server can hide is open too.
+    pub(super) fn not_its_with(&self, function_id: &str, strict: bool, in_doubt: bool) -> Open {
         let mut open = Open::new();
         let handlers = self.plan.handlers.as_ref();
         let Some(own) = handlers.and_then(|handlers| handlers.get(function_id)) else {
@@ -366,9 +550,10 @@ impl Runs {
             let its = step.private.get(function_id);
             its.is_none_or(|its| its.not_listed.is_empty())
         };
-        // The steps in which another function can have done something come last.
+        // The steps that can hide something come last.
         let steps = self.shown_to(function_id);
-        let (last, first): (Vec<_>, _) = steps.partition(|step| !is_all_of(step));
+        let had_none = |step: &Shown| step.no_answer || !step.to_nobody.is_empty();
+        let (last, first): (Vec<_>, _) = steps.partition(|step| had_none(step) || !is_all_of(step));
         for step in first.into_iter().chain(last) {
             let is_in = |ids: &[String]| ids.iter().any(|id| id == function_id);
             let is_its = is_in(&step.functions) || is_shown && is_in(&step.bare);
@@ -383,13 +568,22 @@ impl Runs {
                     let left = into.entry(line).or_default();
                     let is_private = private.is_some_and(|private| private.contains(&line));
                     if !(counts || is_private) {
+                        // Another function did what this one does not list, on another line.
+                        let is_clean = !strict && step.uses.is_some();
+                        if is_clean && self.does_nothing(function_id, own, &file, line) {
+                            ran(left, &step.off, &file, line);
+                        }
                         continue;
                     }
-                    if !counts && !is_all {
-                        self.ran_with_another(own, left, &step.off, (&file, line));
-                    } else {
-                        ran(left, &step.off, &file, line);
-                    }
+                    let doubt = match !counts && !is_all {
+                        true => Doubt::Another,
+                        false if in_doubt && had_none(step) => Doubt::NoAnswer(step),
+                        false => {
+                            ran(left, &step.off, &file, line);
+                            continue;
+                        }
+                    };
+                    self.ran_in_doubt(function_id, own, left, &step.off, (&file, line), &doubt);
                 }
             }
         }
@@ -397,7 +591,9 @@ impl Runs {
             let no_code = self.plan.no_code.get(file);
             lines.retain(|line, left| {
                 if let Some(calls) = left {
-                    calls.retain(|column| self.is_its_code(function_id, file, *line, *column));
+                    calls.retain(|column| {
+                        (self.helpers).is_code_of(&self.plan, function_id, file, *line, *column)
+                    });
                 }
                 !left.as_ref().is_some_and(BTreeSet::is_empty)
                     && !no_code.is_some_and(|lines| lines.contains(line))
@@ -407,15 +603,6 @@ impl Runs {
         }
         open.retain(|_, lines| !lines.is_empty());
         open
-    }
-
-    /// Whether this place on a line of the function is its code. The other part of its first line can
-    /// be the call that registers it.
-    fn is_its_code(&self, function_id: &str, file: &str, line: u32, column: u32) -> bool {
-        let parts = self.plan.parts.get(function_id).into_iter().flatten();
-        let mut parts = parts.filter(|part| part.0 == file && part.1 == line as usize);
-        let mut parts = parts.by_ref().peekable();
-        parts.peek().is_none() || parts.any(|part| (part.2..part.3).contains(&(column as usize)))
     }
 
     /// The functions around the line, the innermost one first: a closure and a loop are one too (see
@@ -515,133 +702,49 @@ impl Runs {
             let of_private = of_private.and_then(|its| its.not_listed.first());
             let what = of_private.map(|one| one.what.as_str());
             let what = what.or_else(|| not_listed(&step.uses, function_id));
-            let why = match what {
+            let is_own = step.functions.iter().any(|id| id == function_id);
+            let why = match what.filter(|_| !is_own) {
                 Some(what) => format!(", with a use that this function does not list ({what})"),
+                None if step.no_answer => {
+                    let silent = step.silent.iter().map(|server| format!(" (`{server}`)"));
+                    let silent: String = silent.collect();
+                    format!(
+                        ", where a server gave the worker no answer{silent}, which can hide what \
+                         a call does"
+                    )
+                }
                 None => String::new(),
             };
-            out.push(format!("{lines} ran only {of}{why}: {to_do}"));
+            let nobody = step.to_nobody.first().filter(|_| why.is_empty());
+            let nobody = nobody.map(|called| {
+                // No mock answers the call that the engine makes for a worker.
+                let with = match called == ENQUEUE {
+                    true => "in a run with a worker that has it",
+                    false => "with a mock of it",
+                };
+                let called = self.hidden.id(called);
+                let called = shown(&called);
+                format!(", where nobody has `{called}`, which the worker called: {to_do}, {with}")
+            });
+            let end = nobody.unwrap_or_else(|| format!("{why}: {to_do}"));
+            out.push(format!("{lines} ran only {of}{end}"));
         }
         out
     }
-
-    /// For the author: what a private function ran only in a step with a use that it does not list,
-    /// when a function that calls it, and that `is_sure` names, does not list the use, and no case of
-    /// that function ran the line. When the private function did it, that list is without it.
-    pub(super) fn only_with_others(&self, is_sure: impl Fn(&str) -> bool) -> Vec<String> {
-        let steps = || self.each.iter().flat_map(|one| &one.run.steps);
-        let with_faults = self.written.iter().flat_map(|written| &written.each);
-        let with_faults = with_faults.flat_map(|one| &one.run.faults.steps);
-        let of_cases = steps().map(|s| (&s.functions, &s.lines, &s.off, false));
-        let of_cases = of_cases.chain(with_faults.map(|s| (&s.functions, &s.lines, &s.off, true)));
-        let of_cases: Vec<(&Vec<String>, &Lines, &Calls, bool)> = of_cases.collect();
-        let callers = self.plan.handlers.iter().flat_map(BTreeMap::keys);
-        let callers = callers.filter(|id| is_sure(id));
-        let callers: Vec<_> = callers.map(|id| (id, chain_of(id, &self.plan))).collect();
-        let private: BTreeSet<&String> = steps().flat_map(|step| step.private.keys()).collect();
-        // Of each private function, case and use: what ran, and the callers that do not say it.
-        let mut found: BTreeMap<[&str; 3], (BTreeSet<String>, BTreeSet<&str>)> = BTreeMap::new();
-        for id in private {
-            let its = || steps().filter_map(|step| Some((step, step.private.get(id)?)));
-            let mut open = Open::new();
-            for (file, lines) in its().flat_map(|(_, its)| &its.lines) {
-                let no_code = self.plan.no_code.get(file);
-                let lines = lines
-                    .iter()
-                    .filter(|line| !no_code.is_some_and(|no| no.contains(line)));
-                let into = open.entry(file.clone()).or_default();
-                into.extend(lines.map(|line| (*line, None)));
-            }
-            let own = self.plan.handlers.as_ref().and_then(|all| all.get(id));
-            let own = own.map(Vec::as_slice).unwrap_or_default();
-            let take = |open: &mut Open, lines: &Lines, off: &Calls, can_hide: bool| {
-                each_of(open, lines, |open, file, line| match can_hide {
-                    true => self.ran_with_another(own, open, off, (file, line)),
-                    false => ran(open, off, file, line),
-                });
-            };
-            for (step, its) in its() {
-                let can_hide = !its.not_listed.is_empty();
-                take(&mut open, &its.lines, &step.off, can_hide);
-            }
-            for (caller, chain) in callers.iter().filter(|(_, chain)| chain.contains(id)) {
-                let mut open = open.clone();
-                for (functions, lines, off, can_hide) in &of_cases {
-                    if functions.contains(caller) {
-                        take(&mut open, lines, off, *can_hide);
-                    }
-                }
-                for (step, its) in its() {
-                    let is_new = |one: &&Use| one.listed_by.is_disjoint(chain);
-                    let (Some(one), Some(case)) = (its.not_listed.iter().find(is_new), &step.case)
-                    else {
-                        continue;
-                    };
-                    let what = open_in(&open, &its.lines, &step.off);
-                    if !what.is_empty() {
-                        let of = [id.as_str(), case.as_str(), one.what.as_str()];
-                        let (all, callers) = found.entry(of).or_default();
-                        all.extend(what);
-                        callers.insert(caller);
-                    }
-                }
-            }
-        }
-        let texts = found.into_iter().map(|([id, case, what], (lines, callers))| {
-            let lines = Vec::from_iter(lines).join(", ");
-            let callers = Vec::from_iter(callers).join(", ");
-            format!(
-                "{id}: {lines} ran in the case {case}, with a use that {id} does not list ({what}). \
-                 The check does not know which function did it. When it was {id}, add the type: \
-                 without it, interface.json does not show the use on {callers}, and no case of \
-                 {callers} ran this."
-            )
-        });
-        texts.collect()
-    }
-}
-
-/// Each line of `open` that is one of these.
-fn each_of(
-    open: &mut Open,
-    lines: &Lines,
-    mut of: impl FnMut(&mut Option<BTreeSet<u32>>, &str, u32),
-) {
-    for (file, open) in open {
-        let Some(lines) = lines.get(file) else {
-            continue;
-        };
-        for (line, open) in open.iter_mut().filter(|(line, _)| lines.contains(line)) {
-            of(open, file, *line);
-        }
-    }
-}
-
-/// For the author: what the step ran of what is open.
-fn open_in(open: &Open, lines: &Lines, off: &Calls) -> Vec<String> {
-    let (mut whole, mut calls) = (Lines::new(), Vec::new());
-    for (file, lines) in lines {
-        let of_file = open.get(file).into_iter().flatten();
-        for (line, open) in of_file.filter(|(line, _)| lines.contains(line)) {
-            let off = off.get(file).and_then(|lines| lines.get(line));
-            match open {
-                None => drop(whole.entry(file.clone()).or_default().insert(*line)),
-                Some(open) => {
-                    let ran = open
-                        .iter()
-                        .filter(|at| !off.is_some_and(|off| off.contains(at)));
-                    calls.extend(ran.map(|column| call_at(file, *line, *column)));
-                }
-            }
-        }
-    }
-    if !whole.is_empty() {
-        calls.insert(0, text_of(&whole));
-    }
-    calls
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_step_with_no_answer_names_the_server() {
+        let step = super::Step {
+            dns_only: vec!["db.internal".into()],
+            ..Default::default()
+        };
+        let silent = super::silent_server(&step).map(|thing| thing.text());
+        assert_eq!(silent.as_deref(), Some("dns db.internal"));
+    }
+
     use iii_fx_coverage::Snapshot;
     use iii_fx_scan::Risk;
     use indexmap::IndexMap;
@@ -698,6 +801,7 @@ mod tests {
             seen,
             types,
             &BTreeSet::new(),
+            &BTreeSet::new(),
             sites,
         );
         not_listed(&uses, A).is_none()
@@ -736,7 +840,8 @@ mod tests {
         }];
         let types = [found(1, &at("get"), &[A, B]), found(2, &at("post"), &[B])];
         let with = |no_count: BTreeSet<usize>| {
-            let uses = uses_of(None, &step(&[1]), &seen, &types, &no_count, &[]);
+            let none = BTreeSet::new();
+            let uses = uses_of(None, &step(&[1]), &seen, &types, &no_count, &none, &[]);
             not_listed(&uses, A).is_none()
         };
         assert!(with([].into()));
@@ -844,7 +949,16 @@ mod tests {
                 mocks: vec![obj(mock)],
                 ..Case::default()
             };
-            uses_of(Some(&case), &step(&[1]), &[], &types, &BTreeSet::new(), &[])
+            let none = BTreeSet::new();
+            uses_of(
+                Some(&case),
+                &step(&[1]),
+                &[],
+                &types,
+                &none,
+                &BTreeSet::new(),
+                &[],
+            )
         };
         let is_listed = |mock: &str| not_listed(&with(mock), A).is_none();
         assert!(is_listed(
@@ -870,6 +984,7 @@ mod tests {
                 &second,
                 &[],
                 &[],
+                &BTreeSet::new(),
                 &BTreeSet::new(),
                 &[]
             )
@@ -934,6 +1049,17 @@ mod tests {
         one
     }
 
+    #[test]
+    fn a_reason_names_a_called_function_with_no_value_of_a_case() {
+        let mut one = run_of(&[(20, 22)], &[], &[(A, &[20, 21, 22], &[])]);
+        one.hidden.take("begin", "/n", &serde_json::json!("4821"));
+        one.run.steps[1].to_nobody.insert("job::4821".into());
+        let runs = Runs::new(vec![one]).expect("a run");
+        let open = Open::from([("w.ts".to_string(), [(21, None)].into())]);
+        let why = runs.why_not_its(A, &open).join("\n");
+        assert!(why.contains("nobody has `job::<take begin /n>`,"), "{why}");
+    }
+
     fn open(runs: &Runs) -> String {
         text_of_open(&runs.not_its(A, false))
     }
@@ -964,7 +1090,49 @@ mod tests {
             is_call: true,
             own: vec![],
             is_operation: false,
+            typed: None,
         }
+    }
+
+    #[test]
+    fn a_type_is_answered_when_the_step_shows_its_effect_and_its_server_was_up() {
+        let get = r#"{"kind": "get", "host": "other.mock", "port": 80}"#;
+        let types = [found(3, get, &[A]), found(4, get, &[A])];
+        let request = |host: &str, mock: Option<usize>| Request {
+            kind: "http".into(),
+            host: host.into(),
+            port: 80,
+            method: Some("GET".into()),
+            mock,
+            ..Request::default()
+        };
+        let of = |ran: &[u32], method: &str, more: Vec<Request>| {
+            let mut requests = vec![request("other.mock", Some(0))];
+            requests.extend(more);
+            let step = Step {
+                requests,
+                ..step(ran)
+            };
+            let seen = Thing::Http {
+                host: "other.mock".into(),
+                port: 80,
+                method: method.into(),
+            };
+            let of = answered(&step, &[seen], &types);
+            of.into_iter().map(|of| of.text).collect::<Vec<_>>()
+        };
+        let none: [&str; 0] = [];
+        assert_eq!(of(&[3], "GET", vec![]), ["T3"]);
+        assert_eq!(of(&[3, 4], "GET", vec![]), ["T3", "T4"]);
+        assert_eq!(of(&[3], "POST", vec![]), none);
+        assert_eq!(of(&[3], "GET", vec![request("api.mock", None)]), ["T3"]);
+        assert_eq!(of(&[3], "GET", vec![request("other.mock", None)]), none);
+        let name = Thing::External {
+            protocol: NAME.into(),
+            host: "other.mock".into(),
+            port: 80,
+        };
+        assert_eq!(answered(&step(&[3]), &[name], &types), vec![]);
     }
 
     fn off(calls: &[(u32, u32)]) -> Calls {
@@ -1088,6 +1256,55 @@ mod tests {
         assert_eq!(open(&two), "");
     }
 
+    /// Line 21 is a log and line 22 deletes a file. Line 23 gives a value.
+    #[test]
+    fn a_line_that_can_do_nothing_counts_in_the_step_of_another_function() {
+        let own = [(10, 12), (20, 23)];
+        let a: (&str, &[u32], &[&str]) = (A, &[10, 11, 12, 20], &[]);
+        let b: (&str, &[u32], &[&str]) = (B, &[20, 21, 22, 23], &[B]);
+        let file = || "w.ts".to_string();
+        let run = |change: &dyn Fn(&mut OneRun)| {
+            let mut one = run_of(&own, &[], &[a, b]);
+            one.plan.risks = [(file(), vec![risk(22, 5)])].into();
+            one.plan.values = [(file(), [23].into())].into();
+            change(&mut one);
+            Runs::new(vec![one]).expect("a run")
+        };
+        let with = |change: &dyn Fn(&mut OneRun)| open(&run(change));
+        assert_eq!(with(&|_| {}), "w.ts:22-23");
+        let nothing = "w.ts:21-23";
+        // For a function that states no effect, no step of another function is enough.
+        assert_eq!(text_of_open(&run(&|_| {}).not_its(A, true)), nothing);
+        // The scan did not read the file.
+        assert_eq!(with(&|one| one.plan.risks.clear()), nothing);
+        assert_eq!(with(&|one| one.plan.values.clear()), nothing);
+        // A second statement on the line, and a call of code that is not of the function.
+        let add = |one: &mut OneRun, new: Risk| {
+            let risks = one.plan.risks.get_mut("w.ts").expect("the file");
+            risks.insert(0, new);
+        };
+        assert_eq!(with(&|one| add(one, risk(21, 30))), nothing);
+        let of_code = |lines: (usize, usize)| Risk {
+            own: vec![(file(), lines.0, lines.1)],
+            ..risk(21, 5)
+        };
+        assert_eq!(with(&|one| add(one, of_code((40, 42)))), nothing);
+        // Each line of this code counts by itself.
+        assert_eq!(with(&|one| add(one, of_code((10, 12)))), "w.ts:22-23");
+        // `Display` of a type can delete a file, or only makes a text.
+        let implicit = |one: &mut OneRun, lines: (usize, usize)| {
+            one.plan.implicit = [(file(), vec![of_code(lines)])].into();
+            one.plan.flows = [(file(), Default::default())].into();
+        };
+        assert_eq!(with(&|one| implicit(one, (22, 22))), nothing);
+        assert_eq!(with(&|one| implicit(one, (30, 31))), "w.ts:22-23");
+        // A call on the line did not run.
+        let part = |one: &mut OneRun| one.run.steps[2].off = off(&[(21, 9)]);
+        assert_eq!(with(&part), "w.ts:22-23, w.ts:21:9");
+        // The step is not clean.
+        assert_eq!(with(&|one| one.run.steps[2].uses = None), nothing);
+    }
+
     /// The engine refuses the cases of a private function: the case of the one that calls it is its
     /// case, for the lines that only it has.
     #[test]
@@ -1151,7 +1368,7 @@ mod tests {
                 }],
                 &IndexMap::new(),
             );
-            let mut its = of_private(ran(), step, seen, &plan);
+            let mut its = of_private(ran(), step, seen, &BTreeSet::new(), &plan);
             let its = its.remove(A).expect("w::a").not_listed;
             Vec::from_iter(its.into_iter().map(|one| one.what))
         };
@@ -1203,80 +1420,6 @@ mod tests {
             ..DbSeen::default()
         }];
         assert_eq!(with(&unread, &[], vec![], vec![]).len(), 1);
-    }
-
-    /// `w::p` is private, of 10-12. `w::b` deletes a file and calls it, and `w::a` calls it too.
-    #[test]
-    fn a_caller_that_did_not_run_a_line_with_a_use_of_another_function_gets_a_warning() {
-        const P: &str = "w::p";
-        type Of<'a> = (&'a str, &'a [u32], &'a [&'a str], &'a [(u32, u32)]);
-        let with_risks = |cases: &[Of], risks: &[Risk], is_sure: &dyn Fn(&str) -> bool| {
-            let steps = cases.iter().map(|(id, ran, by, _)| (*id, *ran, *by));
-            let mut one = run_of(&[(30, 31)], &[], &Vec::from_iter(steps));
-            let handlers = one.plan.handlers.as_mut().expect("handlers");
-            handlers.insert(P.into(), vec![("w.ts".into(), 10, 19)]);
-            handlers.insert(B.into(), vec![("w.ts".into(), 40, 41)]);
-            let call = |id: &str| Call {
-                file: "w.ts".into(),
-                line: 1,
-                target: Some(P.into()),
-                how: String::new(),
-                text: String::new(),
-                functions: vec![id.into()],
-            };
-            one.plan.sites = vec![call(A), call(B)];
-            one.plan.types = vec![found(2, r#"{"kind": "write", "folder": "/p/"}"#, &[P])];
-            one.plan.project = project_of(
-                &[Scanned {
-                    name: "w",
-                    types: &one.plan.types,
-                    sites: &one.plan.sites,
-                    functions: &[A, B, P].map(|id| (id.to_string(), vec![])).into(),
-                    unread: &[],
-                }],
-                &IndexMap::new(),
-            );
-            for (step, (_, ran, _, calls)) in one.run.steps[1..].iter_mut().zip(cases) {
-                step.off = off(calls);
-                let its = ran.iter().copied().filter(|line| (10..=19).contains(line));
-                let not_listed = step.uses.iter().flatten();
-                let not_listed = not_listed.filter(|one| !one.listed_by.contains(P));
-                let its = Its {
-                    lines: [("w.ts".to_string(), its.collect())].into(),
-                    not_listed: not_listed.cloned().collect(),
-                };
-                step.private = [(P.to_string(), its)].into();
-            }
-            one.plan.risks = [("w.ts".to_string(), risks.to_vec())].into();
-            let runs = Runs::new(vec![one]).expect("a run");
-            runs.only_with_others(is_sure)
-        };
-        let with = |cases: &[Of], is_sure: &dyn Fn(&str) -> bool| {
-            with_risks(cases, &[risk(12, 7)], is_sure)
-        };
-        let all = |id: &str| id != P;
-        let of_b: Of = (B, &[10, 11, 12, 19], &[B], &[]);
-        let some: Of = (A, &[10, 11], &[A, B, P], &[]);
-        let why = "w::p: the call at w.ts:12:7 ran in the case `x` of w::b, with a use that w::p does \
-                   not list (delete of the file /d/x). The check does not know which function did it. \
-                   When it was w::p, add the type: without it, interface.json does not show the use \
-                   on w::a, and no case of w::a ran this.";
-        assert_eq!(with(&[of_b, some], &all), [why]);
-        let none: [&str; 0] = [];
-        // Nothing on line 12 can have an effect.
-        assert_eq!(with_risks(&[of_b, some], &[risk(11, 7)], &all), none);
-        // A function that is not `confirmed` has its own reasons.
-        assert_eq!(with(&[of_b, some], &|id| id == B), none);
-        // It ran the line, or it lists the use, or a step with no such use ran the line.
-        let whole: Of = (A, &[10, 11, 12], &[B], &[]);
-        assert_eq!(with(&[of_b, whole], &all), none);
-        let listed: Of = (B, &[10, 11, 12], &[A, B], &[]);
-        assert_eq!(with(&[listed, some], &all), none);
-        let clean: Of = (B, &[12], &[B, P], &[]);
-        assert_eq!(with(&[of_b, some, clean], &all), none);
-        // Its case ran the line, and not the call on it.
-        let not_called: Of = (A, &[10, 11, 12], &[A, B, P], &[(12, 7)]);
-        assert_eq!(with(&[of_b, not_called], &all), [why]);
     }
 
     /// The start is a step too. And it can run code that is not of the function: the registration, and a

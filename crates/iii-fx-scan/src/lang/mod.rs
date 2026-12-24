@@ -6,6 +6,7 @@
 
 //! The shapes of each language in its tree-sitter grammar.
 
+mod classes;
 mod go;
 mod hooks;
 mod javascript;
@@ -15,7 +16,10 @@ mod packages;
 mod python;
 mod scopes;
 
-pub(crate) use go::imports as go_imports;
+#[cfg(test)]
+pub(crate) use classes::READ;
+pub(crate) use classes::{Form, Makes, runs_for_object};
+pub(crate) use go::{held_by_vars, imports as go_imports};
 pub(crate) use hooks::{
     Hook, Of as HookOf, Use as HookUse, When, hook_name, object_of_hook as hook_object,
     uses as hook_uses,
@@ -600,7 +604,9 @@ impl Lang {
             ),
             Lang::Go => (
                 node.kind() == "method_declaration",
-                exported && node.kind() == "function_declaration" && starts_upper(&name),
+                exported
+                    && (node.kind() == "function_declaration" || go::of_var(node).is_some())
+                    && starts_upper(&name),
             ),
             _ => (
                 !javascript::is_declaration(node),
@@ -709,6 +715,14 @@ impl Lang {
         }
         scopes.step(out.len());
         out
+    }
+
+    /// The parts of each value that the name `name` can have.
+    fn origins_of_name<'a>(self, scopes: &Scopes<'a>, name: N<'a>) -> scopes::Origins<'a> {
+        match self {
+            Lang::JavaScript => javascript::origins(scopes, name),
+            _ => python::origins(scopes, name),
+        }
     }
 
     /// The name can be the one of a function of the worker: not a parameter, or a variable
@@ -856,6 +870,9 @@ impl Lang {
     /// name (`save`) a free function (see [`Lang::definition_keys`]).
     pub(crate) fn reference_keys(self, node: N, file: usize, shapes: &Shapes) -> Vec<Key> {
         match self {
+            Lang::Go if node.kind() == "type_conversion_expression" => {
+                go::generic_call(node).into_iter().collect()
+            }
             Lang::Rust => {
                 let keys = rust::reference_keys(node, file, &shapes.renames);
                 keys.into_iter().map(|(key, _)| key).collect()

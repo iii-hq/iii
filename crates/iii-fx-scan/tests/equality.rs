@@ -34,6 +34,7 @@ fn assert_equal(folder: &Path, bindings: Option<&Bindings>, expected: &Path) {
     let mut found = scan(folder, bindings).expect("the scan");
     found.entries.clear();
     found.called.clear();
+    found.echoes.clear();
     found.bodies.clear();
     found.risks.clear();
     found.parts.clear();

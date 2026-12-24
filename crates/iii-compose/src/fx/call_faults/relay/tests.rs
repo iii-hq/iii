@@ -375,7 +375,7 @@ async fn a_call_that_waits_at_the_end_is_of_its_own_case() {
         relay.hold(std::slice::from_ref(&wait));
         there.worker_sends(&call("shop::job", id)).await;
         waiting(&relay).await;
-        relay.let_all_go().await.expect("no call waits");
+        relay.let_all_go(WAIT).await.expect("no call waits");
         let first = relay.close();
         relay.open(&[fail("NEXT")]);
         if fails_there {
@@ -393,25 +393,43 @@ async fn a_call_that_waits_at_the_end_is_of_its_own_case() {
     }
 }
 
-/// The engine takes no message: the check ends with an error, and not with a grade.
+/// The peer takes no message: the check ends with an error that names the call and the peer.
 // Windows takes one send of any size into its own buffer, so this call goes on there.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_call_that_cannot_go_on_ends_the_check() {
+    let (relay, _beside, _here, mut there) = with_a_peer().await;
+    relay.open(&[]);
+    relay.hold(&[CallWait {
+        peer: Some(peer(1)),
+        ..waits("shop::job", 0)
+    }]);
+    let mut large = call("shop::job", 1);
+    large["data"]["text"] = "a".repeat(12 << 20).into();
+    there.worker_sends(&large).await;
+    waiting(&relay).await;
+    let error = relay.let_all_go(Duration::from_secs(1)).await;
+    let error = error.expect_err("it does not go on").to_string();
+    let call = "a call of `shop::job` to the engine of the `peer` main:1 waited";
+    assert!(error.contains(call), "{error}");
+}
+
+/// After the end of the connection of a case nobody lets a call go: not one that waits, and not a
+/// later one.
+#[tokio::test]
+async fn with_no_more_steps_no_call_of_the_step_waits() {
     let (engine, relay) = bench().await;
     let mut line = Line::new(&relay, &engine, "/").await;
     relay.open(&[]);
-    relay.hold(&[waits("shop::job", 0)]);
-    let mut large = call("shop::job", 1);
-    large["data"]["text"] = "a".repeat(12 << 20).into();
-    line.worker_sends(&large).await;
+    relay.hold(&[waits("shop::job", 0), waits("shop::job", 1)]);
+    line.worker_sends(&call("shop::job", 1)).await;
     waiting(&relay).await;
-    let error = relay.let_all_go().await.expect_err("it does not go on");
-    let error = error.to_string();
-    assert!(
-        error.contains("a call that waited did not go on"),
-        "{error}"
-    );
+    relay.let_all_go(WAIT).await.expect("no call waits");
+    line.worker_sends(&call("shop::job", 2)).await;
+    for id in [1, 2] {
+        assert_eq!(line.engine_gets().await, call("shop::job", id));
+    }
+    assert_eq!(relay.close().waited, BTreeSet::from([0]));
 }
 
 /// What the engine calls itself is no call of the worker, and nobody waits for a `void`.
@@ -440,7 +458,13 @@ async fn which_messages_are_the_call() {
     line.worker_sends(&with("activation", Value::Null)).await;
     // The first answer is the one of the last call.
     assert_eq!(line.worker_gets().await["invocation_id"], 1);
-    assert_eq!(relay.close().stopped.len(), 3);
+    // Only a call that waits for an answer has its id in the record.
+    let ids = relay
+        .close()
+        .stopped
+        .into_iter()
+        .map(|call| call.invocation_id);
+    assert_eq!(ids.collect::<Vec<_>>(), [None, None, Some("1".into())]);
 }
 
 /// The engine reads a call in a binary message as one in a text. Another binary message goes on as

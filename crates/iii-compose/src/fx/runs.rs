@@ -27,7 +27,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use iii_fx_coverage::{FileTotal, NotCalled};
-use iii_fx_scan::{Risk, START};
+use iii_fx_scan::{Call, Risk, START};
 use indexmap::{IndexMap, IndexSet};
 
 use super::acts::Acts;
@@ -35,17 +35,20 @@ use super::databases::Databases;
 use super::faults::record::{
     Broken, FaultStep, can_be_of_called, does_not_count, is_beside_a_use, not_of_it,
 };
+use super::helpers::Helpers;
 use super::hide::Hidden;
 use super::json::{Json, Obj};
-use super::judge::{self, Found, Thing, calls_of, covers, does, is_on_the_way, kind_of, not_seen};
-use super::list::{self, Fault, numbers_of, own_types};
+use super::judge::{
+    self, Found, Thing, calls_of, covers, does, is_name, is_on_the_way, kind_of, not_seen,
+};
+use super::list::{self, Fault, not_reached, numbers_of, own_types};
 use super::places::resolved;
 use super::refusals::{Act, Did};
 use super::run::{
     Case, Coverage, Function, Lines, MockSums, OneRun, Plan, PrivateRun, RunError, RunResult,
     Start, Told, does_call, source_of, spans, take_background,
 };
-use super::shared::{self, Open, Shown};
+use super::shared::{self, Answered, Doubt, Open, Shown};
 
 /// The runs of a check, and what they are as one.
 #[derive(Clone, Debug, Default)]
@@ -81,6 +84,8 @@ pub struct Runs {
     without: BTreeMap<BTreeSet<usize>, RunResult>,
     /// The lines that ran in a case of any run, for the lines that functions share.
     pub(super) in_cases: Lines,
+    acts: Acts,
+    pub(super) helpers: Helpers,
 }
 
 /// See [`Runs::known`].
@@ -95,6 +100,16 @@ pub struct Known<'a> {
 }
 
 const OTHER_SCAN: &str = "the runs of the check have other effect types";
+
+/// The methods of the SDK that call a function. A type of another library can have them too.
+const SDK_CALLS: [&str; 6] = [
+    "call",
+    "call_async",
+    "trigger",
+    "trigger_async",
+    "Call",
+    "Trigger",
+];
 
 /// What the runs saw of an effect type of a function.
 #[derive(Clone, Debug, Default)]
@@ -254,6 +269,13 @@ impl Runs {
                 calls.retain(|call| acts.holds(file, call.line, call.column));
             }
         }
+        let helpers = Helpers::new(&each);
+        for run in each.iter_mut().map(|one| &mut one.run) {
+            let steps = run.steps.iter_mut().map(|step| &mut step.uses);
+            let of_faults = run.faults.steps.iter_mut();
+            let of_faults = of_faults.flat_map(|step| [&mut step.uses, &mut step.uses_of_called]);
+            steps.chain(of_faults).for_each(|uses| helpers.add_to(uses));
+        }
         let Some(first) = each.first() else {
             return Err(RunError::Driver("the check has no run".into()));
         };
@@ -284,6 +306,7 @@ impl Runs {
                 }
             }
         }
+        helpers.give_lines(&mut plan);
         let mut events = BTreeMap::new();
         let mut owners = IndexMap::new();
         for one in &each {
@@ -311,6 +334,8 @@ impl Runs {
             owners,
             of,
             in_cases: shared::in_cases(&each),
+            acts,
+            helpers,
             each,
             ..Runs::default()
         };
@@ -342,7 +367,8 @@ impl Runs {
             START => Some(&self.run.start.seen),
             id => self.run.functions.get(id).map(|function| &function.seen),
         };
-        seen.into_iter().flat_map(|seen| seen.keys()).collect()
+        let things = seen.into_iter().flat_map(|seen| seen.keys());
+        things.filter(|thing| !is_name(thing)).collect()
     }
 
     /// The runs of a check with one run.
@@ -446,7 +472,7 @@ impl Runs {
             let its = seen
                 .into_iter()
                 .flatten()
-                .filter(move |(_, by)| by.contains(&t));
+                .filter(move |(thing, by)| by.contains(&t) && !is_name(thing));
             let effect = one.plan.types[t].effect.as_ref();
             its.map(move |(thing, _)| (thing, is_on_the_way(effect, thing)))
         };
@@ -729,6 +755,22 @@ impl Runs {
                 }
             }
         }
+        // A line that no case ran holds the function already, and a case that runs it can give the
+        // answers too: until then, only what is open with them is of use to the author.
+        let handlers = self.plan.handlers.as_ref();
+        let own = handlers.and_then(|handlers| handlers.get(function_id));
+        let own = own.map(Vec::as_slice).unwrap_or_default();
+        if !not_reached(own, coverage.as_deref()).is_empty() {
+            let mut sure = self.not_its_with(function_id, strict, false);
+            not_its.retain(|file, open| {
+                let mut sure = sure.remove(file).unwrap_or_default();
+                open.retain(|line, calls| {
+                    let left = sure.remove(line);
+                    left.map(|left| *calls = left).is_some()
+                });
+                !open.is_empty()
+            });
+        }
         Known {
             not_clear,
             coverage,
@@ -827,7 +869,7 @@ impl Runs {
         // not run can have no effect when nothing on the line can, but for calls with a count.
         let in_part = |(file, open): (&String, &BTreeMap<u32, Option<BTreeSet<u32>>>)| {
             let has_counts = |line: u32| {
-                let risks = self.risks_at(own, file, line);
+                let risks = self.risks_at(function_id, own, file, line);
                 risks.iter().all(|risk| risk.is_call)
             };
             let lines = open.iter();
@@ -940,7 +982,7 @@ impl Runs {
                     let open = left.entry(*line).or_default();
                     let before = open.clone();
                     shared::ran(open, &step.off, file, *line);
-                    let risks = self.risks_at(own, file, *line);
+                    let risks = self.risks_at(function_id, own, file, *line);
                     // A call that a clean run ran is no risk here.
                     let risks = risks.iter().filter(|risk| match &before {
                         Some(before) if risk.is_call => before.contains(&risk.column),
@@ -1034,6 +1076,21 @@ impl Runs {
         out
     }
 
+    /// Whether nothing on the line can have an effect, and no other line gets a value from it. What the
+    /// check saw in the step is then not of this line.
+    pub(super) fn does_nothing(
+        &self,
+        function_id: &str,
+        own: &[(String, usize, usize)],
+        file: &str,
+        line: u32,
+    ) -> bool {
+        let values = self.plan.values.get(file);
+        values.is_some_and(|values| !values.contains(&line))
+            && self.acts.knows(file)
+            && self.all_risks_at(function_id, own, file, line).is_empty()
+    }
+
     /// Takes the lines that give a value out of `lines`.
     fn values_of(&self, lines: &mut Lines) -> Lines {
         let mut out = Lines::new();
@@ -1050,18 +1107,41 @@ impl Runs {
         out
     }
 
-    /// As [`shared::ran`], for a step in which another function can have done what the check saw: what
-    /// can have an effect on the line stays open, but for what another step showed.
-    pub(super) fn ran_with_another(
+    /// As [`shared::ran`], for a step that can hide what the line did: what can have an effect on it
+    /// stays open, but for what another step showed.
+    pub(super) fn ran_in_doubt(
         &self,
+        function_id: &str,
         own: &[(String, usize, usize)],
         open: &mut Option<BTreeSet<u32>>,
         off: &shared::Calls,
         (file, line): (&str, u32),
+        doubt: &Doubt,
     ) {
         let before = open.clone();
         shared::ran(open, off, file, line);
-        let mut acts = self.all_risks_at(own, file, line);
+        let mut acts = match doubt {
+            Doubt::Another => self.all_risks_at(function_id, own, file, line),
+            Doubt::NoAnswer(step) => {
+                let is_in = |of: &&Answered| {
+                    of.file == file && (of.lines.0..=of.lines.1).contains(&(line as usize))
+                };
+                let of_line: Vec<_> = step.answered.iter().filter(is_in).collect();
+                let is_answered = |text: &String| of_line.iter().any(|of| of.text == *text);
+                let mut acts = self.risks_at(function_id, own, file, line);
+                acts.retain(|risk| !risk.typed.as_ref().is_some_and(is_answered));
+                if !step.no_answer {
+                    // The engine saw a call, and no site with a known id is it. So it can be the one of a
+                    // site whose id the scan did not read: `iii.trigger({ function_id: input.target })`.
+                    let is_its = |site: &&Call| site.functions.iter().any(|id| id == function_id);
+                    let sites = self.plan.sites.iter().filter(is_its);
+                    let known: Vec<_> = sites.filter_map(|site| site.target.as_ref()).collect();
+                    let is_open = step.called.iter().any(|id| !known.contains(&id));
+                    acts.retain(|risk| !self.is_sdk_call(file, risk, is_open));
+                }
+                acts
+            }
+        };
         acts.retain(|risk| match &before {
             Some(before) if risk.is_call => before.contains(&risk.column),
             Some(before) => !before.is_empty(),
@@ -1072,16 +1152,66 @@ impl Runs {
         }
     }
 
+    /// A call of the SDK or of a binding, which the engine sees, or the `.catch` of its promise.
+    /// `is_open`: one whose id the scan did not read counts too.
+    fn is_sdk_call(&self, file: &str, risk: &Risk, is_open: bool) -> bool {
+        // `trigger` of `const { trigger } = iii` has no dot.
+        fn name(risk: &Risk) -> &str {
+            risk.what.strip_prefix('.').unwrap_or(&risk.what)
+        }
+        let of_file = self.plan.risks.get(file).into_iter().flatten();
+        let is_its = |site: &Call, of: &Risk| match site.how.as_str() {
+            "binding" => site.text.rsplit('.').next() == Some(name(of)),
+            // The site is a call of the helper.
+            "helper" => false,
+            _ => SDK_CALLS.contains(&name(of)),
+        };
+        // A site has the first line of its call, and the name can be on one of the next lines: the first
+        // such name. In Rust it has the line of the request, which can be far before the call.
+        let last = |site: &Call| match file.ends_with(".rs") {
+            true => usize::MAX,
+            false => site.line + 9,
+        };
+        let is_call = |site: &&Call| {
+            let mut before = of_file.clone().filter(|of| of.line < risk.line);
+            site.file == file
+                && (site.target.is_some() || is_open)
+                && (site.line..=last(site)).contains(&(risk.line as usize))
+                && is_its(site, risk)
+                && !before.any(|of| of.line as usize >= site.line && is_its(site, of))
+        };
+        let sites: Vec<&Call> = self.plan.sites.iter().filter(is_call).collect();
+        // With more such names than sites on the line, one of them is of another object.
+        let is_sure = |site: &&Call| {
+            let of_line = of_file.clone().filter(|of| of.line == risk.line);
+            of_line.filter(|of| is_its(site, of)).count() <= sites.len()
+        };
+        let is_of_promise = [".catch", ".finally"].contains(&risk.what.as_str());
+        risk.is_call && risk.own.is_empty() && (is_of_promise || sites.first().is_some_and(is_sure))
+    }
+
     /// What the line can do that a fault can hide: not one operation.
-    fn risks_at(&self, own: &[(String, usize, usize)], file: &str, line: u32) -> Vec<Risk> {
-        let mut risks = self.all_risks_at(own, file, line);
+    fn risks_at(
+        &self,
+        function_id: &str,
+        own: &[(String, usize, usize)],
+        file: &str,
+        line: u32,
+    ) -> Vec<Risk> {
+        let mut risks = self.all_risks_at(function_id, own, file, line);
         risks.retain(|risk| !risk.is_operation);
         risks
     }
 
     /// What the line can do. `own`: the lines of a function. A call of code that is all in them is no
-    /// risk: each line of it counts by itself, or not.
-    fn all_risks_at(&self, own: &[(String, usize, usize)], file: &str, line: u32) -> Vec<Risk> {
+    /// risk: each line of it counts by itself, or not. Nor is the call that registers the function.
+    fn all_risks_at(
+        &self,
+        function_id: &str,
+        own: &[(String, usize, usize)],
+        file: &str,
+        line: u32,
+    ) -> Vec<Risk> {
         let Some(risks) = self.plan.risks.get(file) else {
             return vec![Risk {
                 line,
@@ -1090,6 +1220,7 @@ impl Runs {
                 is_call: false,
                 own: vec![],
                 is_operation: false,
+                typed: None,
             }];
         };
         let first = risks.partition_point(|risk| risk.line < line);
@@ -1099,7 +1230,11 @@ impl Runs {
             own.any(|(file, from, to)| file == of && from <= first && last <= to)
         };
         let is_risk = |risk: &&Risk| risk.own.is_empty() || !risk.own.iter().all(is_own);
-        its.filter(is_risk).cloned().collect()
+        let is_its = |risk: &&Risk| {
+            let plan = &self.plan;
+            (self.helpers).is_code_of(plan, function_id, file, line, risk.column)
+        };
+        its.filter(is_risk).filter(is_its).cloned().collect()
     }
 }
 
@@ -1590,6 +1725,10 @@ fn sum(each: &[&OneRun]) -> RunResult {
             }
         }
         out.no_answer.extend(run.no_answer.iter().cloned());
+        for (id, slow) in &run.beside {
+            let into = out.beside.entry(id.clone());
+            into.or_insert_with(|| slow.clone());
+        }
         out.absent.extend(run.absent.iter().cloned());
     }
     out
@@ -1795,6 +1934,7 @@ mod tests {
                     is_call: true,
                     own: vec![],
                     is_operation: false,
+                    typed: None,
                 };
                 let risks = acts.iter().map(risk).collect();
                 one.plan.risks = [("a.rs".to_string(), risks)].into();

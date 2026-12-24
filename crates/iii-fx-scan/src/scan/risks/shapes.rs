@@ -26,7 +26,7 @@ const MOST_DEEP: usize = 100;
 
 /// The methods of a value in memory, by its type: the ones that only read it, and the ones that
 /// change it or give a `&mut` to it.
-const OF_TYPES: [(&str, &str, &str); 37] = [
+const OF_TYPES: [(&str, &str, &str); 39] = [
     ("()", "clone", ""),
     (
         "Atomic",
@@ -38,6 +38,11 @@ const OF_TYPES: [(&str, &str, &str); 37] = [
         "Cell",
         "borrow get into_inner try_borrow",
         "borrow_mut get_mut try_borrow_mut",
+    ),
+    (
+        "CallRequest",
+        "action dispatch metadata namespace timeout",
+        "",
     ),
     (
         "DateTime",
@@ -165,6 +170,8 @@ const OF_TYPES: [(&str, &str, &str); 37] = [
          to_ascii_uppercase to_digit to_lowercase to_uppercase",
         "",
     ),
+    // The macro takes no first value, so no code runs before the closure. A `thread_local!` has one.
+    ("TaskLocal", "try_with with", ""),
     ("parking_lot Lock", LOCK, "get_mut"),
     ("tokio Lock", LOCK, "get_mut"),
     ("pg Row", "columns is_empty len", ""),
@@ -241,8 +248,8 @@ const RUN_CODE: &str = "
     reduce replace replacen retain rfind rposition rsplit rsplit_once rsplitn skip_while sort_by
     sort_by_cached_key sort_by_key sort_unstable_by sort_unstable_by_key split split_inclusive
     split_once split_terminator splitn starts_with strip_prefix strip_suffix take_while then then_with
-    trim_end_matches trim_matches trim_start_matches try_fold try_for_each unwrap_or_else
-    with_context";
+    trim_end_matches trim_matches trim_start_matches try_fold try_for_each try_with unwrap_or_else
+    with with_context";
 /// The ones of these that get a value when the receiver is a collection, and not a text. `split` of
 /// a list gets a function too.
 const OF_TEXT: &str = "contains ends_with replace starts_with strip_prefix";
@@ -252,7 +259,7 @@ const CHANGES_BY_NAME: &str = "as_deref_mut as_mut sort";
 const READ_ITERATORS: &str = "chain extend flat_map flatten zip";
 const NUMBERS: &str = "char f32 f64 i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize";
 /// The functions that make a value in memory, by their full path, with the type of the value.
-const PATHS: [(&str, &str, &str); 52] = [
+const PATHS: [(&str, &str, &str); 54] = [
     ("Box", "new", ""),
     ("Default", "default", ""),
     ("String", "from from_utf8_lossy new with_capacity", "str"),
@@ -268,6 +275,8 @@ const PATHS: [(&str, &str, &str); 52] = [
         "Duration",
     ),
     ("chrono::Utc", "now", "DateTime"),
+    ("iii_sdk::CallRequest", "new", "CallRequest"),
+    ("iii_sdk::TriggerRequest", "new", "CallRequest"),
     (
         "serde_json",
         "from_slice from_str from_value to_string to_string_pretty to_value to_vec",
@@ -988,6 +997,9 @@ impl<'a> File<'_, 'a> {
     /// The type of a local name, or of a constant of the worker.
     fn shape_of_name(&self, name: N<'a>) -> Option<Shape<'a>> {
         if !self.scanner.is_local(name) {
+            if let Some(of) = self.task_local(name) {
+                return Some(of);
+            }
             let of = self
                 .constants
                 .get(&name.text())
@@ -1047,6 +1059,41 @@ impl<'a> File<'_, 'a> {
         part(self, pattern, of, &word)
     }
 
+    /// The `static` of a `tokio::task_local!` in the module of the name.
+    fn task_local(&self, name: N<'a>) -> Option<Shape<'a>> {
+        let word = name.text();
+        let [(made, of)] = &self.task_locals.get(&word)?[..] else {
+            return None;
+        };
+        let module = |of: N<'a>| {
+            let mut up = of.parent();
+            while let Some(at) = up.filter(|at| !at.is(&["mod_item"])) {
+                up = at.parent();
+            }
+            up.map(N::start)
+        };
+        let name_of_macro = text(made.field("macro"));
+        let has_value = of.iter().any(|n| n.text() == "=");
+        if self.constants.contains_key(&word)
+            || self.uses.0.contains_key(&word)
+            || self.full(&name_of_macro)? != "tokio::task_local"
+            || self.own.has("task_local!")
+            || has_value
+            || module(*made) != module(name)
+        {
+            return None;
+        }
+        let path = of.iter().map(|n| n.text());
+        let path: String = path.take_while(|part| part != "<").collect();
+        let is_cell = !self.scanner.has_type("RefCell")
+            && self.full(&path).as_deref() == Some("std::cell::RefCell");
+        let value = match is_cell {
+            true => Shape::of("Cell"),
+            false => Shape::Unknown,
+        };
+        Some(Shape::Of("TaskLocal", vec![value]))
+    }
+
     /// The type of the name `word`, a parameter of a closure: `row` of `rows.iter().map(|row| ..)`.
     fn shape_of_argument(&self, all: N<'a>, word: &str) -> Option<Shape<'a>> {
         let has = |n: &N<'a>| n.walk().any(|n| n.is(&["identifier"]) && n.text() == word);
@@ -1101,6 +1148,7 @@ impl<'a> File<'_, 'a> {
             ) => first(),
             ("Map" | "JsonMap", "retain") => value.given(at),
             ("Entry", "and_modify") => value.given(1),
+            ("TaskLocal", "try_with" | "with") => first(),
             ("str", name) if is_one_of(RUN_CODE, name) => Shape::of("char"),
             _ => return None,
         };
@@ -1486,6 +1534,9 @@ impl<'a> File<'_, 'a> {
             ("Duration", "as_millis" | "as_secs" | "as_micros" | "as_nanos") => int,
             ("Instant", "elapsed") => Shape::of("Duration"),
             ("Atomic", "load") => int,
+            ("CallRequest", "action" | "dispatch" | "metadata" | "namespace" | "timeout") => {
+                of.clone()
+            }
             (
                 "OpenOptions",
                 "append" | "create" | "create_new" | "custom_flags" | "mode" | "read" | "truncate"
@@ -1560,6 +1611,22 @@ impl<'a> File<'_, 'a> {
             _ => Shape::Unknown,
         }
     }
+}
+
+/// `static NAME: Type;` in the tokens of a macro: the name, and the tokens of the type.
+pub(super) fn statics_in(node: N) -> Vec<(String, Vec<N>)> {
+    let list = node.named().into_iter().find(|n| n.is(&["token_tree"]));
+    let list = list.filter(|_| node.is(&["macro_invocation"]));
+    let all = list.map(N::children).unwrap_or_default();
+    let each = all.split(|n| n.text() == ";");
+    let each = each.filter_map(|tokens| {
+        let at = tokens.iter().position(|n| n.text() == "static")?;
+        let [name, colon, of @ ..] = &tokens[at + 1..] else {
+            return None;
+        };
+        (colon.text() == ":").then(|| (name.text(), of.to_vec()))
+    });
+    each.collect()
 }
 
 /// The value of a block is the one of its end.

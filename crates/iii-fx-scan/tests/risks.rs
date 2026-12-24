@@ -64,7 +64,7 @@ fn check(file: &str, source: &str, bodies: &[(&str, &[&str])]) {
 const RUST: &str = r#"
 use std::time::Duration;
 use anyhow::{Context, anyhow, bail};
-use iii_sdk::{RegisterFunction, register_worker};
+use iii_sdk::{CallRequest, RegisterFunction, register_worker};
 use tracing::warn;
 use tokio::fs::remove_file;
 use std::fs;
@@ -107,6 +107,8 @@ fn a_rust_line_that_only_makes_a_value_is_known() {
         "std::thread::sleep(std::time::Duration::from_secs(1));",
         "return Err(std::io::Error::other(e));",
         "for n in 0..3 { count += n; }",
+        "let request = CallRequest::new(\"feed::last\", json!({ \"path\": path }));",
+        "let request = iii_sdk::TriggerRequest::new(ID, Value::Null).timeout(WAIT).metadata(Value::Null);",
         // One operation, with its type.
         "remove_file(path).await.fx::<Delete<Notes>>();",
         "let _ = (fs::rename(path, to)).fx::<Write<Notes>>();",
@@ -129,6 +131,15 @@ fn a_rust_line_that_a_fault_can_hide() {
         ),
         ("tracing::warn!(x = job.await, \"no\");", &["`await`"]),
         ("logs::warn!(path);", &["logs::warn!"]),
+        // Of another crate, or with a call in it.
+        (
+            "let request = store::CallRequest::new(path);",
+            &["store::CallRequest::new"],
+        ),
+        (
+            "let request = CallRequest::new(ID, self.client.get(path)).metadata(row.metadata());",
+            &[".get", ".metadata"],
+        ),
         ("(on_error)(path);", &["a function"]),
         // A file with no type, two operations, or another `remove_file`.
         ("fs::remove_file(path);", &["fs::remove_file"]),
@@ -231,9 +242,10 @@ fn a_call_of_the_worker_has_the_lines_of_its_function() {
 }
 
 const TYPESCRIPT: &str = "
-import { registerWorker } from 'iii-sdk'
+import { CallAction as Action, registerWorker, TriggerAction } from 'iii-sdk'
+import * as sdk from 'iii-sdk'
 import type { Delete, Fx, Write } from 'iii-sdk/fx'
-import { rename, unlink, copyFile } from 'node:fs/promises'
+import { rename, unlink, copyFile, writeFile } from 'node:fs/promises'
 import { setTimeout as sleep } from 'node:timers/promises'
 import * as fs from 'node:fs'
 import { discard } from './store.js'
@@ -265,6 +277,15 @@ fn a_typescript_line_that_only_makes_a_value_is_known() {
         "for (const key in e) count += 1",
         "const all = [...names, 'c']",
         "const all = { ...e, ok: false }",
+        // The input, and a value that the code makes.
+        "return input.id",
+        "const text = `no ${e}`; return text",
+        "const all = { ok: false, id: input.id }; return all",
+        // The actions of the SDK.
+        "const action = TriggerAction.Enqueue({ queue: 'jobs' }); return { action }",
+        "return { action: Action.Void() }",
+        "return { iii }",
+        "const action = sdk.CallAction.Enqueue({ queue: 'jobs' }); return { action }",
         // One operation, with its type.
         "await unlink(path) satisfies Fx<Delete<Notes>>",
         ";(await rename(path, to)) satisfies Fx<Write<Notes>>",
@@ -293,6 +314,16 @@ fn a_name_of_the_language_that_a_parameter_has_is_not_known() {
         ("String", "const text = String => String(1)", "String"),
         ("String", "for (const String of names) String(1)", "String"),
         ("String", "const text = ([String]) => String(1)", "String"),
+        (
+            "TriggerAction.Void",
+            "const undo = (TriggerAction) => TriggerAction.Void()",
+            ".Void",
+        ),
+        (
+            "TriggerAction.Void",
+            "TriggerAction.Void = () => client.del('x1')",
+            ".Void",
+        ),
     ] {
         let source = format!("{code}\n{TYPESCRIPT}");
         let found = risks_in("worker.ts", &source, &format!("{name}('y')"));
@@ -309,6 +340,33 @@ fn a_typescript_line_that_a_fault_can_hide() {
             &[".del", ".catch"],
         ),
         ("console.log(await client.del('x1'))", &[".del"]),
+        // With types, the grammar puts the `await` in the call.
+        (
+            "const one = await client\n  .del<{ id: string }>(path)\n  .catch(() => null)\nreturn { one }",
+            &[".del", ".catch"],
+        ),
+        (
+            "const all = names.each(async (id) => await open<string>(id)).rows; return { all }",
+            &[
+                "`names.each(async (id) => await open<stri..`",
+                ".each",
+                "open",
+                "`all`",
+            ],
+        ),
+        (
+            "const all = (await open<string>(path)).pipe(to); return { all }",
+            &["open", ".pipe", "`all`"],
+        ),
+        // Not of the SDK, or with another call in it.
+        (
+            "return { action: client.TriggerAction.Enqueue({}) }",
+            &[".Enqueue"],
+        ),
+        (
+            "return { action: TriggerAction.Enqueue({ queue: client.next() }) }",
+            &[".next"],
+        ),
         ("throw new Error(client.del('x1'))", &[".del"]),
         (
             "setTimeout(() => client.del('x1'), 50)",
@@ -329,9 +387,25 @@ fn a_typescript_line_that_a_fault_can_hide() {
             &[".unlink"],
         ),
         // It starts what an earlier line made.
-        ("await later", &["`await later`"]),
-        ("return later", &["`return later`"]),
-        ("return e ? null : later", &["`return e ? null : later`"]),
+        ("await later", &["`await later`", "`later`"]),
+        ("return later", &["`return later`", "`later`"]),
+        (
+            "return e ? null : later",
+            &["`return e ? null : later`", "`later`"],
+        ),
+        ("return { rows: later }", &["`later`"]),
+        ("count = later", &["`later`"]),
+        ("await sleep(50, later)", &["`later`"]),
+        (
+            "await writeFile(path, later) satisfies Fx<Write<Notes>>",
+            &["`later`"],
+        ),
+        ("const one = job(path); return { one }", &["`one`"]),
+        ("using file = later", &["`using file = later`", "`later`"]),
+        (
+            "using file = open(path); if (e) return null",
+            &["`using file = open(path);`", "open", "`return null`"],
+        ),
         (
             "for await (const row of input.rows) count += 1",
             &["`for await (const row of input.rows) coun..`"],
@@ -343,7 +417,20 @@ fn a_typescript_line_that_a_fault_can_hide() {
         ("const all = [...input.rows]", &["`...input.rows`"]),
         ("const [first] = input.rows", &["`[first]`"]),
         (";[first] = input.rows", &["`[first]`"]),
-        ("const undo = async () => later", &["`later`"]),
+        ("const undo = async () => later", &["`later`", "`later`"]),
+        // Each line has a count of its own.
+        (
+            "const rows = await sleep(1); return e\n  ? rows\n  : null",
+            &["`return e`", "`rows`"],
+        ),
+        (
+            "const undo = async (rows) => { await (e\n  ? rows\n  : null) }",
+            &["`await (e ? rows : null)`", "`rows`"],
+        ),
+        (
+            "for (const row of e\n  ? path\n  : to) count += 1",
+            &["`for (const row of e`", "`path`", "`to`"],
+        ),
         ("yield* input.rows", &["`yield* input.rows`"]),
         ("await query`delete from notes`", &["query"]),
         ("await import('./later.js')", &["import"]),
@@ -355,6 +442,369 @@ fn a_typescript_line_that_a_fault_can_hide() {
         .map(|risk| (risk.what.as_str(), risk.own.len()))
         .collect();
     assert_eq!(found, [("undo", 1), ("`await job(path)`", 0), ("job", 1)]);
+    let typed = "await undo<string>(path); await job<string>(path)";
+    let typed = risks_in("worker.ts", TYPESCRIPT, typed);
+    let typed: Vec<usize> = typed.iter().map(|risk| risk.own.len()).collect();
+    assert_eq!(typed, [1, 0, 1]);
+}
+
+/// A value of a library that starts with its first use, made on the first line. Each use of it is a risk
+/// on its own line.
+#[test]
+fn a_use_of_a_value_that_starts_later_is_a_risk_on_its_line() {
+    let source = "
+import { registerWorker } from 'iii-sdk'
+import type { Fx, Write } from 'iii-sdk/fx'
+import { writeFile } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { setTimeout as sleep } from 'node:timers/promises'
+import * as store from 'keystore'
+import { NAMES, load, makeId } from './own.js'
+
+const iii = registerWorker()
+function same(value) { return value }
+function pick(input) { return { id: input.id } }
+function select(id) { const rows = store.select(id); return rows }
+const pull = (id) => store.select(id)
+const short = (id) => id.slice(0, 8)
+function* each(id) { yield store.select(id) }
+class Page { constructor(rows) { this.rows = rows } }
+class Rows { rows = store.select('x'); size() { return 1 } }
+class Box { constructor() { this.rows = store.select('x') } }
+class Late extends Box {}
+export function b() { const out = { rows: [] }; return out.rows }
+export function a(input) {
+BODY
+}
+iii.registerFunction('w::f', a)
+";
+    let has: &[(&str, &[(u32, &str)])] = &[
+        ("const q = store.del('x')\nreturn q", &[(1, "q")]),
+        ("const q = store.del('x')\nreturn { rows: q }", &[(1, "q")]),
+        ("const q = store.del('x')\nreturn { q }", &[(1, "q")]),
+        ("const q = store.del('x')\nreturn [1, q]", &[(1, "q")]),
+        ("const q = store.del('x')\nreturn same(q)", &[(1, "q")]),
+        (
+            "const q = store.del('x')\nreturn bad\n  ? q\n  : other",
+            &[(2, "q")],
+        ),
+        ("const q = store.del('x')\nreturn bad ||\n  q", &[(2, "q")]),
+        ("const q = store.del('x')\nreturn sleep(5, q)", &[(1, "q")]),
+        (
+            "const q = store.del('x')\nlet undo = null\nundo = q",
+            &[(2, "q")],
+        ),
+        (
+            "const q = store.del('x')\nwriteFile(path, q) satisfies Fx<Write<Notes>>",
+            &[(1, "q")],
+        ),
+        ("const q = new store.Query('x')\nreturn q", &[(1, "q")]),
+        (
+            "const q = store.sql`delete from notes`\nreturn q",
+            &[(1, "q")],
+        ),
+        // Through another name, a branch, an object, a function or a file of the worker.
+        (
+            "const q = store.del('x'); const p = q\nreturn p",
+            &[(0, "q"), (1, "p")],
+        ),
+        (
+            "const q = bad ? null : store.del('x')\nreturn q",
+            &[(1, "q")],
+        ),
+        ("let q\nq = store.del('x')\nreturn q", &[(2, "q")]),
+        (
+            "let q\nconst set = () => { q = store.del('x') }\nreturn q",
+            &[(2, "q")],
+        ),
+        (
+            "const box = { q: store.del('x') }\nreturn box",
+            &[(1, "box")],
+        ),
+        (
+            "const box = { q: store.del('x') }\nreturn box.q",
+            &[(1, "box.q")],
+        ),
+        (
+            "const box = {}\nbox.q = store.del('x')\nreturn box.q",
+            &[(2, "box.q")],
+        ),
+        (
+            "const all = [store.del('x')]\nreturn all[0]",
+            &[(1, "all[0]")],
+        ),
+        (
+            "const all = []; all.push(store.del('x'))\nreturn all",
+            &[(1, "all")],
+        ),
+        // The object has what each of its fields has, and an object of a class too.
+        (
+            "const out = { ok: true }; out.rows = store.del('x')\nreturn out",
+            &[(1, "out")],
+        ),
+        (
+            "const out = {}; out['rows'] = store.del('x')\nreturn out",
+            &[(1, "out")],
+        ),
+        (
+            "const out = {}; Object.assign(out, { rows: store.del('x') })\nreturn out",
+            &[(0, "out"), (1, "out")],
+        ),
+        (
+            "const out = { jobs: [] }; out.jobs.push(store.del('x'))\nreturn out",
+            &[(1, "out")],
+        ),
+        (
+            "const out = { box: {} }; out.box.rows = store.del('x')\nreturn out.box",
+            &[(1, "out.box")],
+        ),
+        ("const page = new Rows()\nreturn page", &[(1, "page")]),
+        (
+            "const page = new Box()\nreturn page.rows",
+            &[(1, "page.rows")],
+        ),
+        ("const page = new Late()\nreturn { page }", &[(1, "page")]),
+        // Another function has an `out.rows` of its own.
+        (
+            "const out = store.open('x')\nreturn out.rows",
+            &[(1, "out.rows")],
+        ),
+        // A library can have the name of a method of a text.
+        ("const rows = store.split('x')\nreturn rows", &[(1, "rows")]),
+        (
+            "const client = store.open('x'); const rows = client.split('x')\nreturn rows",
+            &[(1, "rows")],
+        ),
+        (
+            "const { rows: q } = store.open('x')\nreturn { q }",
+            &[(1, "q")],
+        ),
+        (
+            "const { rows } = store.open('x')\nreturn { rows }",
+            &[(1, "rows")],
+        ),
+        ("const q = select('x')\nreturn q", &[(1, "q")]),
+        ("const q = same(store.del('x'))\nreturn q", &[(1, "q")]),
+        ("const q = new Page(store.del('x'))\nreturn q", &[(1, "q")]),
+        ("const q = load('x')\nreturn q", &[(1, "q")]),
+        ("const q = pull('x')\nreturn q", &[(1, "q")]),
+        ("const q = each('x')\nreturn q", &[(1, "q")]),
+        (
+            "const q = store.del('x'); let undo\nundo ??= q",
+            &[(1, "q")],
+        ),
+        (
+            "const q = Object.values(store.del('x'))\nreturn q",
+            &[(1, "q")],
+        ),
+    ];
+    let has_none = [
+        "return { ok: false, error: message }",
+        "return input.id",
+        "const id = randomUUID()\nreturn { id }",
+        "const now = Date.now(); const at = new Date(now).toISOString()\nreturn { now, at }",
+        "const body = JSON.parse(input.text)\nreturn { body }",
+        "const name = input.name.trim().toLowerCase()\nreturn { name }",
+        "const ids = input.rows.map((row) => row.id)\nreturn { ids }",
+        "const page = pick(input)\nreturn page",
+        "const id = short(input.id)\nreturn { id }",
+        "const page = new Page([])\nreturn page",
+        "const id = makeId('x')\nreturn { id }",
+        "const parsed = store.parse('x'); const id = String(parsed.id)\nreturn { id }",
+        "const out = { ok: true }; out.id = input.id\nreturn out",
+        "const out = { q: store.del('x'), id: input.id }\nreturn out.id",
+        "const names = NAMES.split(',')\nreturn names",
+        "const row = same(input)\nreturn { row }",
+        "let message = 'no'\nif (bad) message = String(bad)\nreturn { message }",
+        "const same = input.id === bad\nreturn same",
+        // It does not give the value on.
+        "const q = store.del('x')\nif (q === null) return null",
+        "const q = store.del('x')\nif (q && !q.id) return `no ${q}`",
+        "const q = store.del('x')\nconst twice = (q) => q",
+        // The call is the risk.
+        "const q = store.del('x')\nq.run()",
+    ];
+    let own = "import { select } from 'sql'
+export function load(id) { return select(id) }
+export const makeId = (name) => `${name}_${Date.now()}`
+export const NAMES = 'a,b'
+";
+    let check = |code: &str, expected: &[(u32, &str)]| {
+        let found = risks_with("worker.ts", source, code, &[("own.ts", own)]);
+        let first = source.lines().position(|line| line == "BODY");
+        let first = first.expect("BODY") as u32 + 1;
+        let is_name = |what: &str| what.starts_with('`') && !what.contains([' ', '(']);
+        let found = found.iter().filter(|risk| is_name(&risk.what));
+        let found: Vec<(u32, &str)> = found
+            .map(|risk| (risk.line - first, risk.what.trim_matches('`')))
+            .collect();
+        assert_eq!(found, expected, "{code}");
+    };
+    has.iter()
+        .for_each(|(code, expected)| check(code, expected));
+    has_none.iter().for_each(|code| check(code, &[]));
+}
+
+/// In Python, the code of an `async` function or of a generator starts only when somebody waits for it.
+#[test]
+fn a_use_of_a_python_value_that_starts_later_is_a_risk() {
+    let source = "
+import json
+import os
+import iii_sdk
+import keystore
+from datetime import datetime
+from uuid import uuid4
+from .own import NAMES, load, make_id
+iii = iii_sdk.register_worker()
+async def undo(path):
+    await store.delete(path)
+def rows(path):
+    yield store.read(path)
+def pick(input):
+    return {'id': input['id']}
+def select(path):
+    return store.select(path)
+def name_of(data: dict[str, str] | None):
+    name = data.get('name')
+    return name
+def ids_of(rows: list[str]):
+    ids = list(rows)
+    return ids
+def read(redis):
+    name = redis.get('name')
+    return name
+class Page:
+    def __init__(self, id):
+        self.id = id
+        self.rows = store.select('x1')
+class Note:
+    def __init__(self, id):
+        self.id = id
+def save(input):
+BODY
+    return None
+iii.register_function('w::f', save)
+";
+    let has = [
+        (
+            "job = {'ok': True}; job['rows'] = store.delete('x1')",
+            "return job",
+            "job",
+        ),
+        (
+            "job = {}; job.rows = store.delete('x1')",
+            "return job",
+            "job",
+        ),
+        (
+            "job = {}; job.update(rows=store.delete('x1'))",
+            "return job",
+            "job",
+        ),
+        (
+            "job = {}; job.update({'rows': store.delete('x1')})",
+            "return job",
+            "job",
+        ),
+        (
+            "job = {}; job.setdefault('rows', store.delete('x1'))",
+            "return job",
+            "job",
+        ),
+        ("job = dict(rows=store.delete('x1'))", "return job", "job"),
+        ("job = list([store.delete('x1')])", "return job", "job"),
+        ("job = Page('x1')", "return {'rows': job.rows}", "job.rows"),
+        ("job = keystore.split('x1')", "return job", "job"),
+        (
+            "late = keystore.open('x1'); job = late.split('x1')",
+            "return job",
+            "job",
+        ),
+        ("job = store.delete('x1')", "return job", "job"),
+        ("job = undo('x1')", "return job", "job"),
+        ("job = rows('x1')", "return job", "job"),
+        ("job = select('x1')", "return job", "job"),
+        ("job = load('x1')", "return job", "job"),
+        ("job = read(redis)", "return job", "job"),
+        (
+            "job = (store.read(one) for one in input)",
+            "return job",
+            "job",
+        ),
+        ("job = store.delete('x1')", "return {'rows': job}", "job"),
+        (
+            "job = store.delete('x1')",
+            "return None if input else job",
+            "job",
+        ),
+        ("job = store.delete('x1')", "return input or job", "job"),
+        ("job = store.delete('x1')", "late = job", "job"),
+        ("job = store.delete('x1')", "late = [job]", "job"),
+        ("job = store.open('x1')", "return job.rows", "job.rows"),
+        ("job = [store.delete('x1')]", "return job[0]", "job[0]"),
+        ("late = store.delete('x1'); job = late", "return job", "job"),
+        (
+            "job = None\n    def start():\n        nonlocal job\n        job = store.delete('x1')\n    start()",
+            "return job",
+            "job",
+        ),
+    ];
+    let has_none = [
+        ("job = input['id']", "return job"),
+        ("job = input.get('id')", "return {'id': job}"),
+        ("job = input.get('name', '').strip().lower()", "return job"),
+        ("job = str(uuid4())", "return job"),
+        ("job = json.loads(input['text'])", "return job"),
+        ("job = datetime.now().isoformat()", "return job"),
+        ("job = pick(input)", "return job"),
+        ("job = name_of(input)", "return job"),
+        ("job = make_id('x')", "return job"),
+        (
+            "job = {'id': input['id']}; job['n'] = len(input)",
+            "return job",
+        ),
+        // It reads the rows to the end.
+        ("job = list(store.read('x1'))", "return job"),
+        ("job = ids_of(input['ids'])", "return job"),
+        ("job = Note(input['id'])", "return {'id': job.id}"),
+        ("job = NAMES.split(',')", "return job"),
+        ("job = os.environ['NAMES'].split(',')", "return job"),
+        ("job = ', '.join(input['ids'])", "return job"),
+        (
+            "job = store.delete('x1')",
+            "return None if job is None else 1",
+        ),
+        ("job = 'x1'", "return {'why': f'{job}', 'job': job}"),
+        (
+            "job = None\n    def start():\n        nonlocal job\n        job = 'x1'\n    start()",
+            "return job",
+        ),
+        // Another name with the same text.
+        (
+            "job = None\n    def start():\n        job = store.delete('x1')\n    start()",
+            "return job",
+        ),
+    ];
+    let own =
+        "def load(id):\n    return store.select(id)\ndef make_id(name):\n    return f'{name}_1'\n";
+    let of_second = |before: &str, line: &str| {
+        let body = format!("    {before}\n    {line}");
+        let found = risks_with("worker.py", source, &body, &[("own.py", own)]);
+        let first = source.lines().position(|line| line == "BODY");
+        let second = first.expect("BODY") + before.lines().count() + 1;
+        let found = found.into_iter();
+        let found = found.filter(|risk| risk.line == second as u32 && !risk.is_operation);
+        found.map(|risk| risk.what).collect::<Vec<_>>()
+    };
+    for (before, line, name) in has {
+        let expected = format!("`{name}`");
+        let found = of_second(before, line);
+        assert!(found.contains(&expected), "{before}; {line}: {found:?}");
+    }
+    for (before, line) in has_none {
+        assert_eq!(of_second(before, line), [""; 0], "{before}; {line}");
+    }
 }
 
 #[test]
@@ -435,7 +885,12 @@ iii.register_function('w::f', save)
         ),
         ("        store.delete('x1')", &["`store.delete('x1')`"]),
         ("        await job", &["`await job`"]),
+        ("        return f'{job}'", &["`job`"]),
         ("        with lock: pass", &["`with lock: pass`"]),
+        (
+            "        with lock:\n            return None",
+            &["`with lock:`"],
+        ),
         (
             "        for row in rows: pass",
             &["`for row in rows: pass`"],
@@ -456,6 +911,12 @@ iii.register_function('w::f', save)
         let first = found.first().map(|risk| risk.what.as_str());
         assert_eq!(first, expected.first().copied(), "{body}: {found:?}");
     }
+    let body = "        with lock:\n            return None";
+    let found = risks_in("worker.py", source, body);
+    assert!(
+        found.iter().any(|risk| risk.what == "`return None`"),
+        "{found:?}"
+    );
     // coverage.py counts a statement by its first line.
     let body = "        return {\n            'ok': store.delete('x1'),\n        }";
     let found = risks_in("worker.py", source, body);
@@ -464,6 +925,53 @@ iii.register_function('w::f', save)
         .collect();
     let call = "`store.delete('x1')`";
     assert_eq!(found, [(9, call), (10, call)]);
+    // Code of a library runs on the line: `__bool__`, `__str__`.
+    for (body, expected) in [
+        ("        code = 1 if job else 2", Some("`job`")),
+        ("        if not job: raise", Some("`job`")),
+        ("        code = f'{job}'", Some("`job`")),
+        ("        code = job == input", Some("`job`")),
+        ("        raise ValueError(job)", Some("`job`")),
+        ("        code = job is None", None),
+        ("        code = 1 if input else 2", None),
+    ] {
+        let found = risks_in("worker.py", source, body);
+        let first = found.first().map(|risk| risk.what.as_str());
+        assert_eq!(first, expected, "{body}: {found:?}");
+    }
+    // Each line of a statement has its lines in the data of coverage.py.
+    for (body, name) in [
+        (
+            "        return (\n            job\n            if e else None)",
+            "`job`",
+        ),
+        (
+            "        await (\n            job\n            if e else None)",
+            "`job`",
+        ),
+        (
+            "        for row in (\n            job\n            if e else []): pass",
+            "`job`",
+        ),
+        (
+            "        rows = await e.all()\n        await (e or\n            rows)",
+            "`rows`",
+        ),
+    ] {
+        let found = risks_in("worker.py", source, body);
+        let place = body
+            .lines()
+            .position(|line| line.trim() == name.trim_matches('`'));
+        let place = place
+            .or(body.lines().count().checked_sub(1))
+            .expect("a line") as u32;
+        let first = source
+            .lines()
+            .position(|line| line.trim() == "BODY")
+            .expect("BODY") as u32;
+        let is_it = |risk: &Risk| risk.line == first + 1 + place && risk.what == name;
+        assert!(found.iter().any(is_it), "{body}: {found:?}");
+    }
     // Another thing has the name of the exception.
     let own = source.replace(
         "import iii_sdk",
@@ -514,6 +1022,10 @@ func main() {
         ("go undo(id)", &["`go undo(id)`"]),
         ("defer undo(id)", &["`defer undo(id)`"]),
         (
+            "defer mu.Unlock(); return nil, err",
+            &["`defer mu.Unlock()`"],
+        ),
+        (
             "for range rows { count++ }",
             &["`for range rows { count++ }`"],
         ),
@@ -528,6 +1040,245 @@ func main() {
         let first = found.first().map(|risk| risk.what.as_str());
         assert_eq!(first, expected.first().copied(), "{body}: {found:?}");
     }
+}
+
+/// A `defer` runs code of a library at the `return`, which shows no line of it.
+#[test]
+fn a_go_return_after_a_defer_is_a_risk() {
+    let source = "package main
+
+func finish(tx Tx) { tx.Rollback() }
+func save(ctx context.Context, in In) (any, error) {
+BODY
+}
+func main() {
+\tclient.RegisterFunction(\"w::f\", save)
+}
+";
+    let has = |source: &str, body: &str| {
+        let found = risks_in("main.go", source, &format!("{body}\nreturn nil, err"));
+        found.iter().any(|risk| risk.what == "`return nil, err`")
+    };
+    for (body, is_one) in [
+        ("defer undo(id)", true),
+        ("defer tx.Rollback()", true),
+        ("defer mu.Unlock()", false),
+        // The lines of the closure count by themselves, but a rollback does nothing after a commit.
+        ("defer func() { count++ }()", false),
+        ("defer func() { store.Delete(id) }()", false),
+        ("defer func() { _ = tx.Rollback(ctx) }()", true),
+        ("defer func() { if !done { tx.Rollback() } }()", true),
+        ("defer func() { finish(tx) }()", true),
+        (
+            "defer func(undo func() error) { undo() }(tx.Rollback)",
+            true,
+        ),
+        (
+            "undo := func() { tx.Rollback() }\ndefer func() { undo() }()",
+            true,
+        ),
+        ("defer func() { db.ExecContext(ctx, `rollback;`) }()", true),
+        // The same for the other ends of a value: the second call does nothing.
+        ("defer func() { _ = w.Close() }()", true),
+        (
+            "defer func() { if err := w.Close(); err != nil { count++ } }()",
+            true,
+        ),
+        ("defer func() { _ = w.Flush() }()", true),
+        ("defer func() { txn.Discard() }()", true),
+        ("defer func() { _ = session.AbortTransaction(ctx) }()", true),
+        ("defer func() { session.EndSession(ctx) }()", true),
+        ("defer func() { _ = res.Body.Close() }()", false),
+        (
+            "defer func() { io.Copy(io.Discard, res.Body); res.Body.Close() }()",
+            false,
+        ),
+        (
+            "defer func() { io.Copy(ioutil.Discard, res.Body); use(slog.DiscardHandler) }()",
+            false,
+        ),
+        ("defer func() { took = span.End.Sub(span.Start) }()", false),
+        ("defer func() { io.Close() }()", true),
+        ("defer func() { page.End.Flush() }()", true),
+        ("defer func(end func()) { end() }(txn.Discard)", true),
+        ("defer func() { page.Endpoints = nil }()", false),
+        ("defer func() { count += res.Closed }()", false),
+        // The answer is read. Another `Close` can write.
+        ("defer res.Body.Close()", false),
+        ("defer res.Close()", true),
+        ("defer body.Close()", true),
+        ("defer res.Body.Flush()", true),
+        ("defer res.Body().Close()", true),
+        (
+            "ctx, cancel := context.WithTimeout(ctx, 1)\ndefer cancel()",
+            false,
+        ),
+        (
+            "ctx, cancel := context.WithCancel(ctx)\ncancel = undo\ndefer cancel()",
+            true,
+        ),
+        (
+            "ctx, cancel := context.WithCancel(ctx)\nselect {\ncase cancel = <-ends:\n}\ndefer cancel()",
+            true,
+        ),
+        (
+            "defer cancel()\nfunc() { ctx, cancel := context.WithCancel(ctx); use(ctx, cancel) }()\nvar cancel = undo",
+            true,
+        ),
+    ] {
+        assert_eq!(has(source, body), is_one, "{body}");
+    }
+    // The body of an answer is not the `Hub` of the worker, which has a `Close` too.
+    let hub = format!("{source}func (h *Hub) Close() error {{ return h.conn.Close() }}\n");
+    for (body, is_one) in [
+        ("defer func() { _ = res.Body.Close() }()", false),
+        ("defer func() { _ = h.Close() }()", true),
+        ("defer func() { res.Body.Close(); h.Close() }()", true),
+    ] {
+        assert_eq!(has(&hub, body), is_one, "{body}");
+    }
+    for (body, is_one) in [
+        ("Body io.WriteCloser", true),
+        ("Head, Body *gzip.Writer", true),
+        ("Body", true),
+        ("*Body", true),
+        ("Body io.ReadCloser", false),
+        ("Body string", false),
+        ("Body []byte", false),
+        ("Head io.WriteCloser", false),
+    ] {
+        let source = format!("{source}type Page struct {{\n\t{body}\n}}\n");
+        for end in [
+            "defer res.Body.Close()",
+            "defer func() { _ = res.Body.Close() }()",
+        ] {
+            assert_eq!(has(&source, end), is_one, "{body}: {end}");
+        }
+    }
+}
+
+/// The end of a transaction, or of a temporary file, runs code that has no line there.
+#[test]
+fn a_line_that_leaves_a_block_with_a_guard_of_a_library_is_a_risk() {
+    let begin = "let mut tx = self.client.begin();";
+    for (body, expected) in [
+        ("return Err(bad);", "`return Err(bad)`"),
+        ("bail!(\"no\");", "`bail!(\"no\")`"),
+        ("bad?;", "`bad?`"),
+    ] {
+        let first = risks_in("src/main.rs", RUST, body);
+        assert!(!first.iter().any(|risk| risk.what == expected), "{first:?}");
+        for guard in [begin, "let file = tempfile::NamedTempFile::new();"] {
+            let with = format!("{guard}\n{body}");
+            let found = risks_in("src/main.rs", RUST, &with);
+            assert!(
+                found.iter().any(|risk| risk.what == expected),
+                "{with}: {found:?}"
+            );
+        }
+        let after = format!("{{ {begin} }}\n{body}");
+        let found = risks_in("src/main.rs", RUST, &after);
+        assert!(!found.iter().any(|risk| risk.what == expected), "{found:?}");
+        // A type of the worker, with nothing of a library in it.
+        for (field, is_one) in [("u64", false), ("sql::Transaction", true)] {
+            let page = format!(
+                "struct Page {{ of: {field} }}\nimpl Page {{ fn begin() -> Self {{ page() }} }}\n{RUST}"
+            );
+            let body = format!("let page = Page::begin();\n{body}");
+            let found = risks_in("src/main.rs", &page, &body);
+            let has = found.iter().any(|risk| risk.what == expected);
+            assert_eq!(has, is_one, "{field}: {found:?}");
+        }
+    }
+}
+
+/// `if let` and `while let` hold a value to the end of their block, and a `break` leaves only the
+/// blocks in its loop.
+#[test]
+fn a_guard_of_a_library_ends_with_its_block() {
+    let begin = "self.client.begin()";
+    let bodies = [
+        ("if let Ok(tx) = BEGIN { LEAVE }", "bad?;", true),
+        ("if bad && let Ok(tx) = BEGIN { LEAVE }", "bad?;", true),
+        ("while let Some(tx) = BEGIN { LEAVE }", "break;", true),
+        ("if let Ok(tx) = BEGIN { undo(tx); }\nLEAVE", "bad?;", false),
+        (
+            "if let Ok(tx) = BEGIN { undo(tx); } else { LEAVE }",
+            "bad?;",
+            false,
+        ),
+        ("loop { let tx = BEGIN; LEAVE }", "break;", true),
+        ("loop { let tx = BEGIN; LEAVE }", "continue;", true),
+        ("let tx = BEGIN;\nloop { LEAVE }", "break;", false),
+        ("let tx = BEGIN;\nloop { LEAVE }", "bad?;", true),
+        (
+            "'all: loop { let tx = BEGIN; loop { LEAVE } }",
+            "break;",
+            false,
+        ),
+        (
+            "'all: loop { let tx = BEGIN; loop { LEAVE } }",
+            "break 'all;",
+            true,
+        ),
+    ];
+    for (body, leave, is_one) in bodies {
+        let body = body.replace("BEGIN", begin).replace("LEAVE", leave);
+        let found = risks_in("src/main.rs", RUST, &body);
+        let what = format!("`{}`", leave.trim_end_matches(';'));
+        let has = found.iter().any(|risk| risk.what == what);
+        assert_eq!(has, is_one, "{body}: {found:?}");
+    }
+    for begin in ["begin_transaction", "unchecked_transaction"] {
+        let body = format!("let tx = self.client.{begin}();\nreturn Err(bad);");
+        let found = risks_in("src/main.rs", RUST, &body);
+        let has = found.iter().any(|risk| risk.what == "`return Err(bad)`");
+        assert!(has, "{body}: {found:?}");
+    }
+}
+
+/// The path says which one of two types with one name the line makes.
+#[test]
+fn a_type_of_the_worker_is_no_guard_when_a_library_has_its_name() {
+    let own =
+        "pub struct Page { at: u64 }\nimpl Page { pub fn begin() -> Self { Self { at: 1 } } }";
+    let taken = "use sql::Page;\npub fn len(page: &Page) -> usize { 1 }";
+    let given = "pub use sql::Page;";
+    for (import, pages, rows, is_one) in [
+        ("use crate::pages::Page;", own, taken, false),
+        ("use crate::pages::{self, Page};", own, taken, false),
+        ("use crate::pages::Page;", given, taken, true),
+        ("use crate::rows::Page;", own, given, true),
+        ("use sql::Page;", own, taken, true),
+        ("use sql::*;", own, taken, true),
+    ] {
+        let uses = format!("use std::fs;\n{import}\nmod pages;\nmod rows;");
+        let source = RUST.replacen("use std::fs;", &uses, 1);
+        let body = "let page = Page::begin();\nreturn Err(bad);";
+        let others = [
+            (
+                "Cargo.toml",
+                "[package]\nname = \"notes\"\nedition = \"2024\"\n",
+            ),
+            ("src/pages.rs", pages),
+            ("src/rows.rs", rows),
+        ];
+        let found = risks_with("src/main.rs", &source, body, &others);
+        let has = found.iter().any(|risk| risk.what == "`return Err(bad)`");
+        assert_eq!(has, is_one, "{import} {pages} {rows}: {found:?}");
+    }
+}
+
+#[test]
+fn a_function_of_c_is_no_value() {
+    let bodies: [(&str, &[&str]); 5] = [
+        ("unsafe { PQexec(path) };", &["PQexec"]),
+        ("ffi::SSL_write(path);", &["ffi::SSL_write"]),
+        ("let page = Page(path);", &[]),
+        ("let page = Some(path);", &[]),
+        ("unsafe { Some(path) };", &[]),
+    ];
+    check("src/main.rs", RUST, &bodies);
 }
 
 /// The places of the code that runs with no call, with the lines of each one.
@@ -574,12 +1325,13 @@ mod tests { impl Drop for Note { fn drop(&mut self) {} } }
             place(19, "`Debug` in `shown!`", 0),
         ]
     );
-    // The code that it calls has its risks too, also when no function calls it.
+    // The code that it calls has its risks too, also when no function calls it. So has the code that
+    // reads the parts of a log, at 18.
     let folder = tempfile::tempdir().expect("a folder");
     std::fs::write(folder.path().join("main.rs"), rust).expect("write");
     let scan = scan(folder.path(), None).expect("the scan");
     let lines: BTreeSet<u32> = scan.risks["main.rs"].iter().map(|risk| risk.line).collect();
-    assert_eq!(lines, BTreeSet::from([9, 12]));
+    assert_eq!(lines, BTreeSet::from([9, 12, 18]));
 
     let typescript = "
 class Note {
@@ -590,6 +1342,8 @@ class Note {
 const lazy = { then(done) { store.get(done) }, value: 1 }
 const seen = new Proxy(lazy, {})
 Object.defineProperty(lazy, 'x', { value: 1 })
+class Box { [inspect.custom]() { return load(this.id) } }
+const box = { [util.inspect.custom]: () => load(1), [key]: load }
 ";
     assert_eq!(
         implicit_in("main.ts", typescript),
@@ -599,6 +1353,8 @@ Object.defineProperty(lazy, 'x', { value: 1 })
             place(7, "`then`", 1),
             place(8, "`Proxy`", 0),
             place(9, "`defineProperty`", 0),
+            place(10, "`[inspect.custom]`", 1),
+            place(11, "`[util.inspect.custom]`", 1),
         ]
     );
     let python = "
@@ -638,6 +1394,182 @@ fn an_operation_with_its_type_is_in_the_list() {
         of.map(|risk| &risk.what).collect::<Vec<_>>(),
         ["remove_file"]
     );
+}
+
+/// A task local has no first value: only the closure runs, and its lines are read where they are.
+#[test]
+fn a_task_local_gives_its_value_to_a_closure_of_the_worker() {
+    let source = |head: &str, body: &str| {
+        format!(
+            "use std::cell::RefCell;
+{head}
+fn save(kept: &RefCell<Option<String>>) {{ store.write(kept); }}
+fn main() {{
+    client.register_function(\"w::f\", RegisterFunction::new(|input: In| {{
+{body}
+        Ok(())
+    }}));
+}}
+"
+        )
+    };
+    let tokio = "tokio::task_local! {
+    /// The last answer.
+    static LAST: RefCell<Option<String>>;
+    pub static OPEN: Store;
+}";
+    let set = "let _ = LAST.try_with(|slot| { *slot.borrow_mut() = Some(name.to_string()); });";
+    let risks = |head: &str, body: &str| {
+        let source = source(head, body);
+        let folder = tempfile::tempdir().expect("a folder");
+        std::fs::write(folder.path().join("main.rs"), &source).expect("write");
+        let at = source.find(body).expect("the body");
+        let first = source[..at].lines().count() as u32 + 1;
+        let lines = first..first + body.lines().count() as u32;
+        let scan = scan(folder.path(), None).expect("the scan");
+        let found = scan.risks["main.rs"].iter();
+        let found = found.filter(|risk| lines.contains(&risk.line) && !risk.is_operation);
+        found.map(|risk| risk.what.clone()).collect::<Vec<_>>()
+    };
+    let none: [&str; 0] = [];
+    assert_eq!(risks(tokio, set), none);
+    // As a worker keeps an answer for one request: `borrow_mut` can only panic, and changes a flag.
+    let kept = "tokio::task_local! {
+    static KEPT: RefCell<Option<(String, Arc<Vec<Note>>)>>;
+}
+struct Note { text: String }";
+    let keep = "    let _ = KEPT.try_with(|slot| {
+        *slot.borrow_mut() = Some((input.id.to_string(), notes));
+    });";
+    assert_eq!(risks(kept, keep), none);
+    let forget = "    let _ = KEPT.try_with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.as_ref().is_some_and(|(id, _)| id == name) {
+            *slot = None;
+        }
+    });";
+    assert_eq!(risks(kept, forget), none);
+    let read = "let one = LAST.with(|slot| slot.borrow().is_some());";
+    assert_eq!(risks(tokio, read), none);
+    let imported = tokio.replace("tokio::task_local", "use tokio::task_local;\ntask_local");
+    assert_eq!(risks(&imported, set), none);
+    for (head, body, expected) in [
+        // The closure acts, or it is a function, or the value is no `RefCell` of `std`.
+        (tokio, "LAST.with(|slot| store.del(slot));", ".del"),
+        (tokio, "LAST.with(save);", "save"),
+        (
+            tokio,
+            "OPEN.with(|store| store.borrow_mut().del(1));",
+            ".del",
+        ),
+        // It can run a whole request.
+        (
+            tokio,
+            "LAST.sync_scope(RefCell::new(None), || 1);",
+            ".sync_scope",
+        ),
+    ] {
+        let found = risks(head, body);
+        assert!(
+            found.iter().any(|what| what.contains(expected)),
+            "{body}: {found:?}"
+        );
+    }
+    for head in [
+        // The first use runs the first value.
+        "thread_local! { static LAST: RefCell<Option<String>> = store.open(); }",
+        "macro_rules! task_local { () => {} }\ntask_local! { static LAST: RefCell<Option<String>>; }",
+        "logs::task_local! { static LAST: RefCell<Option<String>>; }",
+        "mod old { tokio::task_local! { static LAST: RefCell<Option<String>>; } }\nuse kept::*;",
+    ] {
+        let found = risks(head, set);
+        assert!(
+            found.contains(&".try_with".to_string()),
+            "{head}: {found:?}"
+        );
+    }
+}
+
+/// The type says what the calls of its chain do, and not what a call in their arguments does.
+#[test]
+fn a_call_with_a_type_and_the_ones_before_it_are_typed() {
+    let python = "
+import iii_sdk
+iii = iii_sdk.register_worker()
+def save(input):
+BODY
+iii.register_function('w::f', save)
+";
+    let go = "package main
+
+func save(ctx context.Context, in In) (any, error) {
+BODY
+\treturn nil, nil
+}
+func main() {
+\tclient.RegisterFunction(\"w::f\", save)
+}
+";
+    let table: [(&str, &str, &str, &[&str]); 4] = [
+        (
+            "src/main.rs",
+            RUST,
+            "let up = self.client.get(self.client.key()).send().await.fx::<Connect<Other>>()?;",
+            &[".get", ".send"],
+        ),
+        (
+            "worker.ts",
+            TYPESCRIPT,
+            "const up = await query.get(query.key()).send() satisfies Fx<Connect<Other>>",
+            &[".get", ".send"],
+        ),
+        (
+            "worker.py",
+            python,
+            "    up = fx[Connect[Other]](store.get(store.key()).send())",
+            &[
+                "`store.get(store.key())`",
+                "`store.get(store.key()).send()`",
+            ],
+        ),
+        (
+            "main.go",
+            go,
+            "\tup := fx.Do[Connect[Other]](store.Get(store.Key()).Send())",
+            &[
+                "`store.Get(store.Key())`",
+                "`store.Get(store.Key()).Send()`",
+            ],
+        ),
+    ];
+    for (file, source, body, typed) in table {
+        let found = risks_in(file, source, body);
+        let of = |name: &str| {
+            found
+                .iter()
+                .filter(|risk| risk.what == name)
+                .collect::<Vec<_>>()
+        };
+        for name in typed {
+            let its = of(name);
+            assert!(
+                !its.is_empty() && its.iter().all(|risk| risk.typed.is_some()),
+                "{found:?}"
+            );
+        }
+        let is_key = |risk: &&Risk| {
+            risk.what
+                .to_lowercase()
+                .trim_matches('`')
+                .ends_with("key()")
+        };
+        let is_key = |risk: &&Risk| risk.what == ".key" || is_key(risk);
+        let keys: Vec<&Risk> = found.iter().filter(is_key).collect();
+        assert!(
+            !keys.is_empty() && keys.iter().all(|risk| risk.typed.is_none()),
+            "{file}: {found:?}"
+        );
+    }
 }
 
 /// The lines of an own function say what a call of it does, so its risks are in the list too.
@@ -803,6 +1735,85 @@ fn a_method_of_a_type_that_the_scan_knows_only_changes_a_value() {
         ("self.client.set_username(path);", &[".set_username"]),
     ];
     check("src/main.rs", TYPES, &bodies);
+}
+
+/// The code that takes the logs runs in each log line.
+#[test]
+fn a_log_line_can_do_what_takes_the_logs() {
+    let body = "warn!(%path, \"no note\");";
+    let with = |code: &str| {
+        let source = format!("{RUST}\n{code}\n");
+        let found = risks_in("src/main.rs", &source, body);
+        let found = found.into_iter().map(|risk| (risk.what, risk.own.len()));
+        found.collect::<Vec<_>>()
+    };
+    for code in [
+        "fn logs() { tracing_subscriber::fmt().with_env_filter(filter()).init(); }",
+        "fn logs() { tracing_subscriber::registry().with(tracing_opentelemetry::layer()).init(); }",
+        "#[cfg(test)]\nmod tests { fn logs() { tracing_subscriber::fmt().with_writer(file()).init(); } }",
+        "#[cfg(test)]\nmod tests { impl<S> Layer<S> for Audit { fn on_event(&self) { save(); } } }",
+        "struct Catalog; fn read() { Catalog::new(); }",
+        "fn logs() { registry().with(layer().with_filter(filter_fn(is_ours))).init(); }",
+        "impl Display for Audit { fn fmt(&self) {} }",
+        "impl Accounts { fn set_default(&self) {} }\nfn read(of: Accounts) { of.set_default(); }",
+        "use store::set_default;\nfn read() { set_default(); }",
+    ] {
+        assert_eq!(with(code), [], "{code}");
+    }
+    let not_known = [("warn!".to_string(), 0)];
+    for code in [
+        "fn logs() { tracing_subscriber::fmt().with_writer(file()).init(); }",
+        "fn logs() { log::set_boxed_logger(Box::new(Audit)); }",
+        "fn logs() { registry().with(layer().map_writer(move |out| out.and(file))).init(); }",
+        "fn logs() { fmt().map_event_format(|format| { save(); format }).init(); }",
+        "fn logs() { fmt().fmt_fields(debug_fn(|out, field, value| save())).init(); }",
+        "fn logs() { let writer = tracing_appender::rolling::daily(\"x\", \"y\"); }",
+        "use tracing_loki as loki;",
+        "fn logs() { let _on = tracing::subscriber::set_default(Audit); }",
+        "use tracing::subscriber;\nfn logs() { let _on = subscriber::set_default(Audit); }",
+        "use tracing::subscriber::set_default;\nfn logs() { let _on = set_default(Audit); }",
+        "use tracing::dispatcher::*;\nfn logs() { let _on = set_default(&audit()); }",
+        "use tracing::subscriber::{set_default as keep};\nfn logs() { let _on = keep(Audit); }",
+        "use tracing::*;\nfn logs() { let _on = subscriber::set_default(Audit); }",
+        "impl<S> Layer<S> for Audit { make_methods!(); }",
+    ] {
+        assert_eq!(with(code), not_known, "{code}");
+    }
+    for code in [
+        "impl<S> Layer<S> for Audit { fn on_event(&self) { std::fs::write(PATH, \"\"); } }",
+        "use tracing::Subscriber as Takes; impl Takes for Audit { fn event(&self) { save(); } }",
+        "impl log::Log for Audit { fn log(&self) { save(); } }",
+        "impl<S> layer::Filter<S> for Audit { fn enabled(&self) -> bool { save(); true } }",
+    ] {
+        assert_eq!(with(code), [("warn!".to_string(), 1)], "{code}");
+    }
+}
+
+/// The same for the `console` of JavaScript.
+#[test]
+fn a_console_that_the_worker_changes_can_do_anything() {
+    let risks = |code: &str| {
+        let others = [("logs.ts", code)];
+        let found = risks_with("worker.ts", TYPESCRIPT, "console.log('down')", &others);
+        found.into_iter().map(|risk| risk.what).collect::<Vec<_>>()
+    };
+    for code in [
+        "console.log = (...all) => appendFileSync(file, String(all))",
+        "console['log'] = keep",
+        "Object.assign(console, mine)",
+        "const out = console\nout.log = keep",
+        "globalThis.console = mine",
+        "process.stdout.write = keep",
+    ] {
+        assert_eq!(risks(code), [".log"], "{code}");
+    }
+    for code in [
+        "console.log('up')",
+        "state.log = keep",
+        "process.stdout.write(text)",
+    ] {
+        assert_eq!(risks(code), [""; 0], "{code}");
+    }
 }
 
 #[test]

@@ -26,6 +26,7 @@
 //! `(x.f)(..)` after `let x = self.clone();` is a call `(self.f)(..)`.
 
 mod client;
+mod echo;
 mod ended;
 mod hooks;
 mod kept;
@@ -72,6 +73,7 @@ const DATA: &str = "
     Self Send Sender Serialize Sized String Sync SystemTime ToOwned ToString TryFrom
     TryInto Unpin Uuid Value Vec VecDeque";
 
+pub(super) use echo::{Around, Registration};
 pub(super) use kept::Kept;
 pub(super) use receiver::Known;
 
