@@ -14,10 +14,16 @@ const never: TracePayloadsRule = () => false
 /** Swallows the rejection of an async predicate's promise, whose result is not used. */
 const ignoreRejection = (): undefined => undefined
 
-/** The rule of a function's `tracePayloads` option; `undefined`: every call. */
+/**
+ * The rule of a function's `tracePayloads` option; `undefined`: every call.
+ * A value that is neither a boolean nor a function is a `TypeError`: read as
+ * `true`, it would record what its author wants to keep out.
+ */
 export function tracePayloadsRule(option: RegisterFunctionOptions['tracePayloads']): TracePayloadsRule | undefined {
+  if (option === undefined || option === true) return undefined
+  if (option === false) return never
   if (typeof option === 'function') return option
-  return option === false ? never : undefined
+  throw new TypeError(`tracePayloads must be a boolean or a function, got ${option === null ? 'null' : typeof option}`)
 }
 
 /** Whether the process records payloads at all: `III_DISABLE_TRACE_PAYLOADS` is not `1` or `true`. */

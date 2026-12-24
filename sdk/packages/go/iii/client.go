@@ -335,8 +335,9 @@ type RegisterFunctionOptions struct {
 	// in it records nothing, and the call proceeds. What is still recorded is as for
 	// TracePayloads. Admit what is known to be safe rather than exclude what is not, so
 	// an input that names nothing records nothing. It runs on the dispatch path of every
-	// recorded call, concurrently for concurrent calls: keep it cheap, with no I/O. Set
-	// at most one of TracePayloads and TracePayloadsWhen.
+	// recorded call, concurrently for concurrent calls: keep it cheap, with no I/O. It
+	// gets no context, so it must only look at its input and must not call a function.
+	// Set at most one of TracePayloads and TracePayloadsWhen.
 	TracePayloadsWhen func(input json.RawMessage) bool
 }
 

@@ -29,9 +29,10 @@ from pydantic import BaseModel
 
 import iii._fn as fn_module
 import iii.invocation_context as invocation_context
-from iii import InvocationError, fn
+from iii import CallAction, InvocationError, fn
 from iii._interface import INTERFACE_ENV
 from iii.iii import III, _records_payloads
+from iii.iii_types import HttpInvocationConfig
 
 #: A caller's trace that is not sampled (flags ``00``).
 UNSAMPLED = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00"
@@ -509,6 +510,70 @@ def test_a_bound_function_follows_its_option(engine_factory: Any, connect: Any, 
     recorded = [json for json, _ in events if json is not None]
     assert len(recorded) == 2 and all("public" in json for json in recorded), events
     assert all((json is not None) == output for json, output in events), events
+
+
+def test_the_option_has_no_effect_on_an_http_function(
+    engine: FakeEngine, connect: Any, spans: InMemorySpanExporter
+) -> None:
+    """It runs no handler here, and the engine gets nothing of the option."""
+    client = connect(engine)
+    http = HttpInvocationConfig(url="https://example.com/invoke")
+    predicate, asked = counting()
+    client.register_function("tp::http", http)
+    client.register_function("tp::http-off", http, trace_payloads=False)
+    client.register_function("tp::http-when", http, trace_payloads=predicate)
+    engine.wait_for(lambda: len(engine.frames_of("registerfunction")) == 3, what="the registrations")
+    plain, *others = engine.frames_of("registerfunction")
+    assert [{**frame, "id": "tp::http"} for frame in others] == [plain, plain]
+    assert "error" in call_routed(engine, "tp::http-when", {"db": "public"}, "http-1")
+    assert asked == []
+    assert payload_events(spans, "tp::http-when") == []
+
+
+def test_a_predicate_runs_inside_the_invocation_scope(
+    engine_factory: Any, connect: Any, spans: InMemorySpanExporter
+) -> None:
+    """What a predicate calls keeps the limits (``fx_context``) of the call."""
+    engine = engine_factory(
+        ["observe.v1", "observe.v2", "local-dispatch.v1", "fx.context.v1", "fx.function-policy.v1", "fx.publication.v1"]
+    )
+    client = connect(engine)
+    ran_here: list[Any] = []
+    called: list[asyncio.Task[Any]] = []
+
+    def predicate(data: Any) -> bool:
+        void = client.call_async({"function_id": "other::void", "payload": 1, "action": CallAction.Void()})
+        call = client.call_async({"function_id": "tp::target", "payload": 2})
+        called.extend(asyncio.ensure_future(one) for one in (void, call))
+        return True
+
+    async def entry(data: Any) -> Any:
+        return (await asyncio.gather(*called))[1]
+
+    client.register_function("tp::target", ran_here.append)
+    client.register_function("tp::entry", entry, trace_payloads=predicate)
+    engine.wait_for(lambda: len(engine.frames_of("registerfunction")) == 2, what="the registrations")
+    tokens = {f["id"]: f["publication_id"] for f in engine.frames_of("registerfunction")}
+    for function_id, token in tokens.items():
+        engine.deliver({**function_registered(function_id), "publication_id": token})
+    settle(client, engine)
+
+    def refuse(frame: dict[str, Any]) -> list[dict[str, Any]]:
+        if frame.get("function_id") != "tp::target":
+            return []
+        error = {"code": "FX_DENIED", "message": "not permitted"}
+        return [{"type": "invocationresult", "invocation_id": frame["invocation_id"], "error": error}]
+
+    engine.on_frame = refuse
+    evidence = {"publication_id": tokens["tp::entry"], "fx_context": "ref-1"}
+    answer = call_routed(engine, "tp::entry", {}, "restricted", **evidence)
+    assert answer["error"]["code"] == "FX_DENIED"
+    calls = {f["function_id"]: f for f in engine.frames_of("invokefunction")}
+    for function_id in ("other::void", "tp::target"):
+        assert calls[function_id]["fx_context"] == "ref-1"
+        assert calls[function_id]["caller"]["function_id"] == "tp::entry"
+        assert calls[function_id]["caller"]["invocation_id"] == "restricted"
+    assert ran_here == []
 
 
 # ── the process switch ───────────────────────────────────────────────────

@@ -118,8 +118,8 @@ export type RegisterFunctionOptions = Omit<RegisterFunctionMessage, 'message_typ
    * are a person's own data; a predicate decides per call from the call's
    * input. Default `true`, unless the process sets
    * `III_DISABLE_TRACE_PAYLOADS`, which turns them off for every function;
-   * `true` does not override it. Stays on this worker: it is not sent to the
-   * engine.
+   * `true` does not override it. Any other value is refused with a
+   * `TypeError`. Stays on this worker: it is not sent to the engine.
    *
    * The predicate runs before the handler, on the input the handler gets, and
    * only while payloads are recorded at all (a recording span, without

@@ -18,9 +18,10 @@ use serde_json::{Value, json};
 
 use common::mock_engine::MockEngine;
 use common::trace_payloads::{
-    answer_to, call_routed, call_routed_in, confirm_bound, echo, host, host_with, hosted_worker,
+    WAIT, answer_to, call_routed, call_routed_in, confirm, echo, host, host_with, hosted_worker,
     payload_events,
 };
+use iii_helpers::http::{HttpInvocationConfig, HttpMethod};
 use iii_sdk::{CallRequest, Error, RegisterFunction};
 
 /// `#[iii_sdk::function]` takes the same two options.
@@ -35,6 +36,17 @@ fn defined_off(input: Value) -> Result<Value, Error> {
 )]
 async fn defined_when(input: Value) -> Result<Value, Error> {
     Ok(input)
+}
+
+#[allow(deprecated)] // HTTP functions still take the options.
+fn http() -> RegisterFunction {
+    RegisterFunction::http(HttpInvocationConfig {
+        url: "https://example.com/invoke".into(),
+        method: HttpMethod::Post,
+        timeout_ms: None,
+        headers: Default::default(),
+        auth: None,
+    })
 }
 
 #[tokio::test]
@@ -190,6 +202,27 @@ async fn a_function_keeps_its_calls_payloads_out_of_the_traces() {
             assert_eq!(reply["result"], json!({ "db": db }), "{reply}");
         }
     }
+    // and called locally: no call of them goes to the engine
+    for id in ["tp::defined-off", "tp::defined-when"] {
+        confirm(&mock, id).await;
+    }
+    mock.send_to_client(json!({ "type": "ping" }));
+    mock.wait_for(|m| m.iter().any(|f| f["type"] == "pong"), WAIT)
+        .await;
+    for db in ["public", "private"] {
+        for id in ["tp::defined-off", "tp::defined-when"] {
+            let request = CallRequest::new(id, json!({ "db": db }));
+            assert_eq!(iii.call(request).await.unwrap(), json!({ "db": db }));
+        }
+    }
+    let sent = mock.received_messages();
+    let routed = |f: &&Value| {
+        f["type"] == "invokefunction"
+            && f["function_id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("tp::"))
+    };
+    assert_eq!(sent.iter().find(routed), None);
     // a bound function: its calls carry the engine's evidence, and are never local
     let bound = iii.register_function(
         "tp::bound",
@@ -197,7 +230,7 @@ async fn a_function_keeps_its_calls_payloads_out_of_the_traces() {
             .bound("read-only")
             .trace_payloads_when(|input| input["db"] == "public"),
     );
-    let publication_id = confirm_bound(&mock, "tp::bound").await;
+    let publication_id = confirm(&mock, "tp::bound").await;
     for (n, db) in ["public", "private"].into_iter().enumerate() {
         let invocation = format!("33333333-0000-4000-8000-00000000000{n}");
         mock.send_to_client(json!({
@@ -287,6 +320,29 @@ async fn a_function_keeps_its_calls_payloads_out_of_the_traces() {
         json!({ "db": "c" })
     );
 
+    // an HTTP function runs no handler here: the options have no effect on
+    // it, and the engine gets nothing of them
+    let mut registered = Vec::new();
+    for (id, registration) in [
+        ("tp::http", http()),
+        ("tp::http-off", http().trace_payloads(false)),
+        ("tp::http-when", http().trace_payloads_when(|_| true)),
+    ] {
+        iii.register_function(id, registration);
+        confirm(&mock, id).await;
+        let is_it = |f: &&Value| f["type"] == "registerfunction" && f["id"] == id;
+        let mut frame = mock.received_messages().iter().find(is_it).unwrap().clone();
+        frame["id"] = Value::Null;
+        frame["publication_id"] = Value::Null;
+        registered.push(frame);
+    }
+    assert_eq!(registered[1], registered[0]);
+    assert_eq!(registered[2], registered[0]);
+    let invocation = "11111111-0000-4000-8000-00000000000b";
+    let reply = call_routed(&mock, invocation, "tp::http-when", json!({})).await;
+    assert_eq!(reply["error"]["code"], "function_not_invokable", "{reply}");
+    assert_eq!(payload_events(&exporter, "tp::http-when"), vec![]);
+
     // default and `true`: input and output recorded, routed or local
     for function in ["tp::default", "tp::on"] {
         let events = payload_events(&exporter, function);
@@ -366,21 +422,20 @@ async fn a_function_keeps_its_calls_payloads_out_of_the_traces() {
     let events = payload_events(&exporter, "tp::when-input");
     assert_eq!(events, vec![(None, false)]);
 
-    // the attribute's options, and those of a bound function
+    // the attribute's options (routed, then local), and those of a bound function
     let events = payload_events(&exporter, "tp::defined-off");
-    assert_eq!(events, vec![(None, false), (None, false)]);
-    for function in ["tp::defined-when", "tp::bound"] {
+    assert_eq!(events, vec![(None, false); 4]);
+    for (function, calls) in [("tp::defined-when", 4), ("tp::bound", 2)] {
         let events = payload_events(&exporter, function);
-        assert_eq!(events.len(), 2, "{function}: {events:?}");
-        assert!(
-            events[0]
-                .0
-                .as_deref()
-                .is_some_and(|json| json.contains("public"))
-                && events[0].1,
-            "{function}: {events:?}"
-        );
-        assert_eq!(events[1], (None, false), "{function}");
+        assert_eq!(events.len(), calls, "{function}: {events:?}");
+        for pair in events.chunks(2) {
+            let recorded = pair[0].0.as_deref();
+            assert!(
+                recorded.is_some_and(|json| json.contains("public")) && pair[0].1,
+                "{function}: {events:?}"
+            );
+            assert_eq!(pair[1], (None, false), "{function}");
+        }
     }
 
     iii.shutdown_async().await;

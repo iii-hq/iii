@@ -89,9 +89,9 @@ async fn publication_id(mock: &MockEngine, id: &str) -> String {
         .to_string()
 }
 
-/// Has the engine confirm the bound function `id`, and returns the
+/// Has the engine confirm the function `id`, and returns the
 /// `publication_id` that its deliveries carry.
-pub async fn confirm_bound(mock: &MockEngine, id: &str) -> String {
+pub async fn confirm(mock: &MockEngine, id: &str) -> String {
     let publication_id = publication_id(mock, id).await;
     mock.send_to_client(json!({
         "type": "functionregistered", "id": id, "namespace": "default", "revision": 1,

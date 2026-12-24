@@ -13,7 +13,7 @@ use syn::{
 use crate::manifest::{self, NameError};
 
 const OPTIONS: &str = "`function_id`, `description`, `metadata`, `request_format`, \
-    `response_format`, `args_format`, `args_format_value`, `private`, `observable`, \\
+    `response_format`, `args_format`, `args_format_value`, `private`, `observable`, \
     `local_dispatch`, `trace_payloads`, `trace_payloads_when` and `bound`";
 
 /// The options of the attribute: the options of the registration call, and
@@ -399,7 +399,7 @@ mod tests {
     #[test]
     fn the_errors() {
         let dot = temp_worker("orders.v2");
-        let cases: [(&str, &str, Option<&Path>, &str); 13] = [
+        let cases: [(&str, &str, Option<&Path>, &str); 14] = [
             (
                 "",
                 "fn a(p: Value) -> R { p }",
@@ -447,6 +447,12 @@ mod tests {
                 "fn a(p: V) -> R { p }",
                 None,
                 "set at most one of `trace_payloads` and `trace_payloads_when`",
+            ),
+            (
+                "function_id = \"a::b\", retries = 3",
+                "fn a(p: V) -> R { p }",
+                None,
+                "`observable`, `local_dispatch`, `trace_payloads`",
             ),
             (
                 "function_id = \"a::b\"",

@@ -46,7 +46,7 @@ use iii_helpers::observability::opentelemetry::Context as OtelContext;
 use serde_json::{Value, json, value::to_raw_value};
 
 use crate::{
-    context::{Frame, InvocationCtx, local_depth, scope_frame, with_current},
+    context::{Frame, InvocationCtx, in_frame, local_depth, scope_frame, with_current},
     error::Error,
     hooks::{Call, ErasedDeliverHook, same_json},
     iii::{
@@ -175,12 +175,19 @@ pub(crate) async fn execute(
         streams: Some(streams.clone()),
     });
 
-    let trace_payloads = records_payloads(
-        otel_cx.span().is_recording(),
-        trace_payloads_enabled(),
-        trace_payloads_rule,
-        &data,
-    );
+    // The rule runs inside the scope and the span, as the handler: a call
+    // that it makes keeps the limits of this invocation.
+    let trace_payloads = {
+        let _span = otel_cx.clone().attach();
+        in_frame(frame.clone(), || {
+            records_payloads(
+                otel_cx.span().is_recording(),
+                trace_payloads_enabled(),
+                trace_payloads_rule,
+                &data,
+            )
+        })
+    };
     let payload_max_bytes = if trace_payloads {
         iii_helpers::observability::resolve_max_bytes_from_env()
     } else {

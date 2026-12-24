@@ -401,3 +401,34 @@ func TestFnTakesTheTracePayloadsOptions(t *testing.T) {
 		}
 	}
 }
+
+// A function of RegisterHTTPFunction runs no handler here: the options have no effect on
+// it and the engine gets nothing of them. Setting both is refused, as for any function.
+func TestTracePayloadsOnAnHTTPFunction(t *testing.T) {
+	m := newMockEngine(t)
+	c := connectClient(t, m)
+	off := false
+	predicate := func(json.RawMessage) bool {
+		t.Error("the predicate was asked")
+		return true
+	}
+	for id, opts := range map[string]RegisterFunctionOptions{
+		"tp::http":      {},
+		"tp::http-off":  {TracePayloads: &off},
+		"tp::http-when": {TracePayloadsWhen: predicate},
+	} {
+		if _, err := c.RegisterHTTPFunction(id, HTTPInvocationRef{URL: "https://example.com"}, opts); err != nil {
+			t.Fatal(err)
+		}
+		frame := waitFrame(t, m, MsgRegisterFunction, id)
+		for key := range frame {
+			if strings.Contains(strings.ToLower(key), "trace") {
+				t.Errorf("%s: the engine got %q", id, key)
+			}
+		}
+	}
+	both := RegisterFunctionOptions{TracePayloads: &off, TracePayloadsWhen: predicate}
+	if _, err := c.RegisterHTTPFunction("tp::http-both", HTTPInvocationRef{URL: "https://example.com"}, both); err == nil || !strings.Contains(err.Error(), "at most one of TracePayloads and TracePayloadsWhen") {
+		t.Fatalf("both set: error = %v", err)
+	}
+}

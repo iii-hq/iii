@@ -2366,12 +2366,13 @@ impl RegisterFunction {
     /// Records a call's input and output on the function's own `execute`
     /// span only when `record` returns `true` for the call's input: a
     /// function that serves many callers can keep some calls out of the
-    /// traces, by what the input names. `record` runs before the handler, on
-    /// the input the handler gets, and only while payloads are recorded at
-    /// all (a recording span, without `III_DISABLE_TRACE_PAYLOADS`); the output
-    /// follows the same decision. A panic in it records nothing (where
-    /// panics unwind), but its message still reaches the process's panic hook,
-    /// which by default prints it to stderr: return `false` rather than panic,
+    /// traces, by what the input names. `record` runs before the handler, in
+    /// the same invocation scope and on the same input, and only while
+    /// payloads are recorded at all (a recording span, without
+    /// `III_DISABLE_TRACE_PAYLOADS`); the output follows the same decision. A
+    /// panic in it records nothing (where panics unwind), but its message
+    /// still reaches the process's panic hook, which by default prints it to
+    /// stderr: return `false` rather than panic,
     /// since a panic's message (an `unwrap`'s error too) can quote the input.
     /// What is still recorded is as for
     /// [`trace_payloads`](Self::trace_payloads); admit what is known to be safe

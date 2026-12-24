@@ -171,7 +171,7 @@ import {
   mapStreams,
   wireRef,
 } from './stream-walk'
-import { recordsPayloads, tracePayloadsEnabled, tracePayloadsRule } from './trace-payloads'
+import { recordsPayloads, type TracePayloadsRule, tracePayloadsEnabled, tracePayloadsRule } from './trace-payloads'
 import type {
   FunctionRef,
   HandlerOutcome,
@@ -692,6 +692,7 @@ class Sdk implements IIIClient {
       bound: givenBound,
       ...wireOptions
     } = options ?? {}
+    const traceRule = tracePayloadsRule(tracePayloads)
     const bound = parseFunctionBound(givenBound)
     // iii fx: a schema of the options wins; else the one of `interface.json`.
     const schemas = this.interface.schemas(functionId)
@@ -753,7 +754,7 @@ class Sdk implements IIIClient {
     )
     const fn: RemoteFunctionData = { message: fullMessage, observe, requiresFunctionPolicy }
     if (isHandler) {
-      fn.handler = this.wrapHandler(functionId, handlerOrInvocation as RemoteFunctionHandler, tracePayloads)
+      fn.handler = this.wrapHandler(functionId, handlerOrInvocation as RemoteFunctionHandler, traceRule)
     }
     this.functions.set(functionId, fn)
     if (this.mayRegister(functionId, fn)) {
@@ -815,14 +816,13 @@ class Sdk implements IIIClient {
    * The user handler wrapped for the SDK: its `execute <fn>` span, the payload
    * events, and `settle`, which runs inside them (the call's delivery). The
    * call's input and output are recorded on the span unless the process or the
-   * function's `tracePayloads` says no.
+   * function's `tracePayloads` (`rule`) says no.
    */
   private wrapHandler(
     functionId: string,
     handler: RemoteFunctionHandler,
-    tracePayloadsOption: RegisterFunctionOptions['tracePayloads'],
+    rule: TracePayloadsRule | undefined,
   ): RemoteFunctionData['handler'] {
-    const rule = tracePayloadsRule(tracePayloadsOption)
     return async (input, metadata, traceparent, baggage, settle) => {
       const runHandler = async () => {
         const tracePayloads = recordsPayloads(currentSpanIsRecording(), tracePayloadsEnabled(), rule, input)

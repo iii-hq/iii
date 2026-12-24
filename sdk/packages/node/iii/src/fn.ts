@@ -12,6 +12,7 @@ import { programDir } from './interface'
 import { liveClients } from './invocation-context'
 import { findManifest, type Manifest, WORKER_FILE } from './manifest'
 import type { MatchHook } from './observe-types'
+import { tracePayloadsRule } from './trace-payloads'
 import type { FunctionRef, IIIClient, RegisterFunctionOptions, RemoteFunctionHandler } from './types'
 
 /** Options of {@link fn}: the options of `registerFunction`, and the id of the function. */
@@ -142,6 +143,7 @@ export function fn<I = any, O = any>(handler: RemoteFunctionHandler<I, O>, optio
   const id = function_id ?? inferId(handler)
   if (definitions.has(id)) throw new Error(`function id already registered: ${id}`)
   const bound = parseFunctionBound(givenBound)
+  tracePayloadsRule(tracePayloads) // refuses a wrong value here, not in a client made later
   // A copy, as the registration call takes it: options that are not JSON fail
   // here, not in a client made later.
   let registration: RegisterFunctionOptions
