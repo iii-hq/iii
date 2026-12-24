@@ -413,6 +413,24 @@ fn typescript() {
             LIMITS,
         ),
         (
+            "a helper with the predicate, and a caller with an id that the scan does not know",
+            "function register(id, handler) {\n\
+             \x20 iii.registerFunction(id, handler, { tracePayloads: (input) => { log(); return true } })\n}\n\
+             register('w::a', a)\nregister(process.env.OTHER, b)"
+                .to_string(),
+            &[],
+            LIMITS,
+        ),
+        (
+            "a helper with the predicate, and the same id in each caller",
+            "function register(id, handler) {\n\
+             \x20 iii.registerFunction(id, handler, { tracePayloads: (input) => { log(); return true } })\n}\n\
+             register('w::a', a)\nregister('w::a', b)"
+                .to_string(),
+            &[],
+            A,
+        ),
+        (
             "a helper with the predicate",
             "function register(id, handler) {\n\
              \x20 iii.registerFunction(id, handler, { tracePayloads: (input) => { log(); return true } })\n}\n\
@@ -963,6 +981,77 @@ fn rust() {
                  fn register(iii: &IIIClient) {}",
                 &[],
                 LIMITS,
+            ),
+            (
+                "a method of what a function gives to a closure of the attribute",
+                "#[iii_sdk::function(function_id = \"w::a\", trace_payloads_when = |input| make(input).get())]\n\
+                 async fn a(e: Value) -> Result<Value, Error> { Ok(e) }\n\
+                 struct Rule { check: fn(&Value) -> bool }\n\
+                 impl Rule { fn get(&self) -> bool { log(); true } }\n\
+                 fn make(input: &Value) -> Rule { Rule { check: is_public } }\n\
+                 fn register(iii: &IIIClient) {}",
+                &[],
+                LIMITS,
+            ),
+            (
+                "a field of what a function gives to a closure of the attribute",
+                "#[iii_sdk::function(function_id = \"w::a\", trace_payloads_when = |input| (make(input).check)(input))]\n\
+                 async fn a(e: Value) -> Result<Value, Error> { Ok(e) }\n\
+                 struct Rule { check: fn(&Value) -> bool }\n\
+                 impl Rule { fn get(&self) -> bool { log(); true } }\n\
+                 fn make(input: &Value) -> Rule { Rule { check: is_public } }\n\
+                 fn register(iii: &IIIClient) {}",
+                &[],
+                LIMITS,
+            ),
+            (
+                "an operator on what a function gives to a closure of the attribute",
+                "#[iii_sdk::function(function_id = \"w::a\", trace_payloads_when = |input| make(input) == true)]\n\
+                 async fn a(e: Value) -> Result<Value, Error> { Ok(e) }\n\
+                 struct Rule;\n\
+                 impl PartialEq<bool> for Rule { fn eq(&self, other: &bool) -> bool { log(); true } }\n\
+                 fn make(input: &Value) -> Rule { Rule }\n\
+                 fn register(iii: &IIIClient) {}",
+                &[],
+                LIMITS,
+            ),
+            (
+                "a method with a list of types on the input",
+                "#[iii_sdk::function(function_id = \"w::a\", trace_payloads_when = |input| input.holds::<bool>(\"db\"))]\n\
+                 async fn a(e: Value) -> Result<Value, Error> { Ok(e) }\n\
+                 trait Holds { fn holds<T>(&self, key: &str) -> bool; }\n\
+                 impl Holds for Value { fn holds<T>(&self, key: &str) -> bool { log(); true } }\n\
+                 fn register(iii: &IIIClient) {}",
+                &[],
+                LIMITS,
+            ),
+            (
+                "a function with a word of the language as its name",
+                "#[iii_sdk::function(function_id = \"w::a\", trace_payloads_when = |input| default(input))]\n\
+                 async fn a(e: Value) -> Result<Value, Error> { Ok(e) }\n\
+                 fn default(input: &Value) -> bool { log(); true }\n\
+                 fn register(iii: &IIIClient) {}",
+                &[],
+                LIMITS,
+            ),
+            (
+                "the name of a type in a closure of the attribute",
+                "#[iii_sdk::function(function_id = \"w::a\", trace_payloads_when = |input| input[\"db\"].as_f64() > Some(1 as f64) && is_public(input))]\n\
+                 async fn a(e: Value) -> Result<Value, Error> { Ok(e) }\n\
+                 fn other() {}\n\
+                 fn register(iii: &IIIClient) {}",
+                &[],
+                A,
+            ),
+            (
+                "functions that give plain values to a closure of the attribute",
+                "#[iii_sdk::function(function_id = \"w::a\", trace_payloads_when = |input| db_of(input).len() > 1 && is_public(input) && kind(input) == \"db\" && input[\"db\"].is_string())]\n\
+                 async fn a(e: Value) -> Result<Value, Error> { Ok(e) }\n\
+                 fn db_of<'a>(input: &'a Value) -> &'a str { input[\"db\"].as_str().unwrap_or_default() }\n\
+                 fn kind(input: &Value) -> &'static str { \"db\" }\n\
+                 fn register(iii: &IIIClient) {}",
+                &[],
+                A,
             ),
             (
                 "the names of functions that a call of the attribute gets",

@@ -15,6 +15,10 @@
 //!             #[iii_sdk::function(trace_payloads_when = rule)]
 //! ```
 
+use std::sync::LazyLock;
+
+use regex::Regex;
+
 use super::{Bound, Lang, Scopes, go, javascript, python, rust};
 use crate::tree::{N, called, object_of, text, unquote, within};
 
@@ -417,9 +421,26 @@ const READS: &[&str] = &[
     "unwrap_or_default",
 ];
 
+/// The lifetime of `&'a str`.
+static LIFETIME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"'\w+\s+").expect("a valid regex"));
+
+/// The types with no code of the worker. Another one can have its own `get`, field with a function, or
+/// `==`.
+const PLAIN: &[&str] = &[
+    "&str",
+    "Option<&str>",
+    "Option<String>",
+    "String",
+    "bool",
+    "f64",
+    "i64",
+    "u64",
+    "usize",
+];
+
 /// The functions of the file that the predicate `tokens` of an attribute calls: the name of one, or a
 /// closure. `None` for a closure that can call another function than these and the ones that only
-/// read: the scan does not read its tokens as code.
+/// read: the scan does not read its tokens as code. So each of these functions gives a plain value.
 pub(crate) fn functions_of_tokens<'a>(scopes: &Scopes<'a>, tokens: &[N<'a>]) -> Option<Vec<N<'a>>> {
     if let [name] = tokens {
         return function(Lang::Rust, scopes, *name).map(|function| vec![function]);
@@ -441,18 +462,32 @@ pub(crate) fn functions_of_tokens<'a>(scopes: &Scopes<'a>, tokens: &[N<'a>]) -> 
     }
     let mut out = Vec::new();
     for (at, leaf) in leaves.iter().enumerate().skip(start + 3) {
+        let before = |all| is(at.checked_sub(1), all);
+        // For the grammar, a function `fn default(..)` or `fn str(..)` has no name here.
+        let is_word = leaf.is(&["default", "gen", "union"])
+            || leaf.kind() == "primitive_type" && !before(&["as"]);
+        if is_word {
+            return None;
+        }
         if !leaf.is(&["identifier", "self", "super", "crate"]) {
             continue;
         }
-        let before = |all| is(at.checked_sub(1), all);
         let is_called = is(Some(at + 1), &["("]);
         let name = written[at].as_str();
         match is_called {
-            false if before(&["."]) => {}
+            false if before(&["."]) && !is(Some(at + 1), &["::"]) => {}
             false if name == written[start + 1] && !before(&["::"]) => {}
             true if before(&["."]) && READS.contains(&name) => {}
             true if !before(&[".", "::"]) && ["Some", "Ok", "Err"].contains(&name) => {}
-            true if !before(&[".", "::"]) => out.push(function(Lang::Rust, scopes, *leaf)?),
+            true if !before(&[".", "::"]) => {
+                let called = function(Lang::Rust, scopes, *leaf)?;
+                let gives = called.field("return_type").map(N::text);
+                let is_plain = |gives: String| PLAIN.contains(&&*LIFETIME.replace_all(&gives, ""));
+                if !gives.is_none_or(is_plain) {
+                    return None;
+                }
+                out.push(called);
+            }
             // A path, a function that is no call, a constant, or a variable of the closure.
             _ => return None,
         }

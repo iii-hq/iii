@@ -543,7 +543,8 @@ function: its types, its calls, and its grade.
   predicate is a function there or the name of a function of the same file. JavaScript, Python, and Go:
   it can compare with a value of a function around it (`input.db === only`), and not use the value in
   another way. In a Rust attribute, a closure can only read its input and call functions of the same
-  file.
+  file that give nothing or a plain value: `bool`, `&str`, `String`, an `Option` of these two texts,
+  `i64`, `u64`, `usize`, or `f64`.
 - For the name of this option in another place, the scan does not know which code runs, or for which
   function: options in a name, a spread, a helper, `options.tracePayloads = isPublic`, or a function of
   another file. Then no function of the worker is `confirmed`, and a warning names the first of these

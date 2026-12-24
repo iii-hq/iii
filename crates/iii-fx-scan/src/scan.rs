@@ -1898,6 +1898,7 @@ fn scan_files(
                 Id::Unknown => None,
             };
             let mut all_ids = BTreeSet::new();
+            let mut all_known = true;
             if let Some(id) = function_id.clone().filter(|id| !id.is_empty()) {
                 // A build tool can rename a JavaScript function: the check compares the id with the run.
                 if matches!(id_of, Id::Inferred(_)) && s.langs[file] == Lang::JavaScript {
@@ -1962,17 +1963,17 @@ fn scan_files(
                     unread.push(unread_id(s.name(unknown_file), node));
                 }
                 all_ids.extend(ids.iter().cloned());
+                all_known = unknown.is_empty();
                 // Each id of a private registration is private.
                 if PRIVATE.is_match(&call.text()) {
                     private.extend(ids.iter().filter(|id| !id.is_empty()).cloned());
                 }
-                if unknown.is_empty() && ids.len() == 1 {
+                if all_known && ids.len() == 1 {
                     function_id = ids.pop_first();
                 }
             } else if let Id::Written(expression) = id_of {
                 // A registration helper: the id and the handler come from its callers.
                 let mut ids = BTreeSet::new();
-                let mut all_known = true;
                 let steps = s.helper_steps(file, call, Some(expression));
                 if steps.is_empty() {
                     unread.push(unread_id(s.name(file), call));
@@ -2029,6 +2030,7 @@ fn scan_files(
                 call,
                 handler,
                 ids: all_ids,
+                all_known,
             });
             if truthy(&function_id) && PRIVATE.is_match(&call.text()) {
                 private.insert(function_id.unwrap_or_default());

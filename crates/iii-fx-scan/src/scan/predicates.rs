@@ -30,6 +30,8 @@ pub(super) struct Registered<'a> {
     pub(super) call: N<'a>,
     pub(super) handler: N<'a>,
     pub(super) ids: BTreeSet<String>,
+    /// The scan knows the id of each caller of the helper that the registration is in.
+    pub(super) all_known: bool,
 }
 
 #[derive(Default)]
@@ -50,7 +52,8 @@ impl<'a> Scanner<'a> {
             let (file, lang) = (one.file, self.langs[one.file]);
             for (name, value) in predicates::at_call(lang, one.call, one.handler) {
                 let code = self.code_of_value(file, &value);
-                let Some(code) = code.filter(|_| one.ids.len() == 1) else {
+                let has_one_id = one.all_known && one.ids.len() == 1;
+                let Some(code) = code.filter(|_| has_one_id) else {
                     failed.insert(span_of(file, name));
                     continue;
                 };
