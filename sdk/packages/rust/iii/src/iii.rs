@@ -899,7 +899,7 @@ use crate::{
     },
     reporter::Reporter,
     transport::{self, WsConnectResult, WsStream},
-    types::{RemoteFunctionData, RemoteFunctionHandlerWithMetadata},
+    types::{RemoteFunctionData, RemoteFunctionHandlerWithMetadata, TracePayloads},
 };
 
 use iii_helpers::observability as telemetry;
@@ -2158,6 +2158,9 @@ fn empty_message() -> RegisterFunctionMessage {
 /// - [`private`](Self::private): only this worker calls it.
 /// - [`observable`](Self::observable): `false` refuses every observer.
 /// - [`local_dispatch`](Self::local_dispatch): opt out of in-process calls.
+/// - [`trace_payloads`](Self::trace_payloads) and
+///   [`trace_payloads_when`](Self::trace_payloads_when): keep calls' payloads
+///   off the function's own `execute` span.
 ///
 /// The handler's return value is what observers observe. An event source's
 /// handler returns the event it is called with. What the worker does when
@@ -2170,6 +2173,7 @@ pub struct RegisterFunction {
     derived: DerivedSchemas,
     handler: Option<RemoteFunctionHandlerWithMetadata>,
     local_dispatch: bool,
+    trace_payloads: Option<TracePayloads>,
 }
 
 /// The request and response schemas of a handler's types.
@@ -2184,6 +2188,7 @@ pub(crate) struct RegistrationParts {
     pub message: RegisterFunctionMessage,
     pub handler: Option<RemoteFunctionHandlerWithMetadata>,
     pub local_dispatch: bool,
+    pub trace_payloads: Option<TracePayloads>,
 }
 
 impl RegisterFunction {
@@ -2203,6 +2208,7 @@ impl RegisterFunction {
             },
             handler: Some(f.into_handler()),
             local_dispatch: true,
+            trace_payloads: None,
         }
     }
 
@@ -2222,6 +2228,7 @@ impl RegisterFunction {
             },
             handler: Some(f.into_handler()),
             local_dispatch: true,
+            trace_payloads: None,
         }
     }
 
@@ -2238,6 +2245,7 @@ impl RegisterFunction {
             derived: DerivedSchemas::default(),
             handler: None,
             local_dispatch: true,
+            trace_payloads: None,
         }
     }
 
@@ -2336,6 +2344,49 @@ impl RegisterFunction {
         self
     }
 
+    /// `false`: no call's input or output is recorded on the function's own
+    /// `execute` span (the `iii.invocation.input` and `iii.invocation.output`
+    /// events), for a function whose payloads are a person's own data.
+    /// Default `true`, unless the process sets `III_DISABLE_TRACE_PAYLOADS`,
+    /// which turns them off for every function; `true` does not override it.
+    ///
+    /// Only this function's span: an observer that captures the call, and a
+    /// caller that passes the result on, record what they receive under
+    /// their own settings. The span itself, its status and a failed call's
+    /// `exception` event are still recorded, and an error's message can
+    /// quote the input (a typed handler's deserialization error does). A
+    /// function registered with [`http`](Self::http) runs no handler here,
+    /// so this has no effect on it. The last of `trace_payloads` and
+    /// [`trace_payloads_when`](Self::trace_payloads_when) called wins.
+    pub fn trace_payloads(mut self, enabled: bool) -> Self {
+        self.trace_payloads = (!enabled).then(|| Arc::new(|_: &Value| false) as TracePayloads);
+        self
+    }
+
+    /// Records a call's input and output on the function's own `execute`
+    /// span only when `record` returns `true` for the call's input: a
+    /// function that serves many callers can keep some calls out of the
+    /// traces, by what the input names. `record` runs before the handler, on
+    /// the input the handler gets, and only while payloads are recorded at
+    /// all (a recording span, without `III_DISABLE_TRACE_PAYLOADS`); the output
+    /// follows the same decision. A panic in it records nothing (where
+    /// panics unwind), but its message still reaches the process's panic hook,
+    /// which by default prints it to stderr: return `false` rather than panic,
+    /// since a panic's message (an `unwrap`'s error too) can quote the input.
+    /// What is still recorded is as for
+    /// [`trace_payloads`](Self::trace_payloads); admit what is known to be safe
+    /// rather than exclude what is not, so an input that names nothing records
+    /// nothing. It runs on the dispatch path for every recorded call: keep it
+    /// cheap, with no I/O. The last of `trace_payloads` and
+    /// `trace_payloads_when` called wins.
+    pub fn trace_payloads_when<F>(mut self, record: F) -> Self
+    where
+        F: Fn(&Value) -> bool + Send + Sync + 'static,
+    {
+        self.trace_payloads = Some(Arc::new(record));
+        self
+    }
+
     /// The registration, with its schemas: the options first, then the
     /// handler's types. A `null` option counts as no option.
     pub(crate) fn into_parts(self) -> RegistrationParts {
@@ -2344,6 +2395,7 @@ impl RegisterFunction {
             derived,
             handler,
             local_dispatch,
+            trace_payloads,
         } = self;
         let first = |option: Option<Value>, derived: Option<Value>| {
             option
@@ -2356,6 +2408,7 @@ impl RegisterFunction {
             message,
             handler,
             local_dispatch,
+            trace_payloads,
         }
     }
 }
@@ -3017,6 +3070,7 @@ impl IIIClient {
             message,
             handler,
             local_dispatch: true,
+            trace_payloads: None,
         })
     }
 
@@ -3025,6 +3079,7 @@ impl IIIClient {
             mut message,
             handler,
             local_dispatch,
+            trace_payloads,
         } = parts;
         let id = message.id.clone();
         if id.trim().is_empty() {
@@ -3066,7 +3121,8 @@ impl IIIClient {
                     deliver,
                     matching.map(Matcher::new),
                 )
-                .with_function_policy(function_policy),
+                .with_function_policy(function_policy)
+                .with_trace_payloads(trace_payloads.clone()),
             )
         };
         // After the hello of an engine with `fx.publication.v1` the
@@ -8364,5 +8420,24 @@ mod observe_capture_tests {
         let iii = client_with(capture_engine());
         let envelope = iii.prepare_observe(&message).expect("fits");
         assert!(!envelope.payload.contains("\"on\":"));
+    }
+
+    /// The last of `trace_payloads` and `trace_payloads_when` called wins.
+    #[test]
+    fn the_last_trace_payloads_setting_wins() {
+        let echo = || RegisterFunction::new(|input: Value| Ok::<_, Error>(input));
+        let rule = |registration: RegisterFunction| registration.into_parts().trace_payloads;
+        let input = json!({});
+
+        assert!(rule(echo()).is_none());
+        assert!(rule(echo().trace_payloads(true)).is_none());
+        let off = rule(echo().trace_payloads(false)).expect("a rule");
+        assert!(!off(&input));
+        assert!(rule(echo().trace_payloads_when(|_| false).trace_payloads(true)).is_none());
+        let when =
+            rule(echo().trace_payloads(false).trace_payloads_when(|_| true)).expect("a rule");
+        assert!(when(&input));
+        let off = rule(echo().trace_payloads_when(|_| true).trace_payloads(false)).expect("a rule");
+        assert!(!off(&input));
     }
 }

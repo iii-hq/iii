@@ -32,6 +32,7 @@ use crate::{
     observer_set::ObserverSet,
     protocol::{Capture, ErrorBody, InvocationStatus, Message, ObserverView, observe_codes},
     reporter::CaptureMask,
+    types::TracePayloads,
 };
 
 /// How long the added hooks of an observer may run before it is rejected
@@ -917,6 +918,8 @@ pub(crate) struct FunctionEntry {
     sent_epoch: AtomicU64,
     // The wire reply, independent of observer hooks and their confirmation.
     policy_reply: Mutex<Option<PolicyReply>>,
+    /// Which calls' payloads are recorded on their span; `None`: all.
+    trace_payloads: Option<TracePayloads>,
 }
 
 /// [`FunctionEntry::sent_epoch`] of a registration not sent on any
@@ -958,6 +961,7 @@ impl FunctionEntry {
             registered,
             sent_epoch: AtomicU64::new(NOT_SENT),
             policy_reply: Mutex::new(None),
+            trace_payloads: None,
         }
     }
 
@@ -965,6 +969,17 @@ impl FunctionEntry {
         self.function_policy = required;
         self.wants_local &= !required;
         self
+    }
+
+    /// Records the payloads only of the calls `trace_payloads` admits.
+    pub(crate) fn with_trace_payloads(mut self, trace_payloads: Option<TracePayloads>) -> Self {
+        self.trace_payloads = trace_payloads;
+        self
+    }
+
+    /// The function's predicate for which calls' payloads are recorded.
+    pub(crate) fn trace_payloads(&self) -> Option<&TracePayloads> {
+        self.trace_payloads.as_ref()
     }
 
     /// One atomic load.

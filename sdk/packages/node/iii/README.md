@@ -55,6 +55,26 @@ iii.registerFunction('orders::create', async (input) => {
 
 The handler's return value is what the function's observers observe.
 
+A function whose input or output is a person's own data can keep it off its
+own `execute` span. By default the SDK records every call's input and output as
+events on the call's `execute` span (`III_DISABLE_TRACE_PAYLOADS=1` turns that
+off for the whole process). `tracePayloads: false` turns it off for one
+function, and a predicate as `tracePayloads` decides per call from its input,
+before the handler runs:
+
+```javascript
+iii.registerFunction('notes::read', readNote, { tracePayloads: false })
+iii.registerFunction('store::query', query, {
+  tracePayloads: (input) => input?.db === 'public',
+})
+```
+
+This covers the function's own span. Observers that capture its calls and
+callers that pass its result on record what they receive under their own
+settings (`observable: false` refuses observers), and a failed call's error
+message, which can quote the input, is still recorded. The option stays on the
+worker: it is not sent to the engine.
+
 ### Calling Functions
 
 ```javascript

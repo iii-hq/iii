@@ -64,7 +64,26 @@ The handler's return value is what the function's observers observe. Options:
 type hints when omitted), `args_format` (a JSON Schema or Pydantic model of
 the observers' `args`), `private=True` (only this worker may call it; its own
 calls pass the input and result by reference), `observable=False` (nobody may
-observe it) and `local_dispatch`.
+observe it), `local_dispatch` and `trace_payloads`.
+
+A function whose input or output is a person's own data can keep it off its
+own `execute` span. By default the SDK records every call's input and output as
+events on the call's `execute` span (`III_DISABLE_TRACE_PAYLOADS=1` turns that
+off for the whole process). `trace_payloads=False` turns it off for one
+function, and a callable decides per call from its input, before the handler
+runs:
+
+```python
+iii.register_function("notes::read", read_note, trace_payloads=False)
+iii.register_function(
+    "store::query", query, trace_payloads=lambda data: data.get("db") == "public"
+)
+```
+
+This covers the function's own span. Observers that capture its calls and
+callers that pass its result on record what they receive under their own
+settings (`observable=False` refuses observers), and a failed call's error
+message, which can quote the input, is still recorded.
 
 `@fn` defines a function at module level, before the client exists. Its id is
 `<name of iii.worker.yaml>::<function name>` (`orders::create` below), each
