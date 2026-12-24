@@ -732,6 +732,17 @@ pub(crate) fn queues_own_write(function_id: &str, queued: bool) -> bool {
             || function_id == CONFIGURATION_REGISTER)
 }
 
+/// Whether a job would run an engine function that acts on the connection that calls it: that
+/// connection is the one of the queue worker, not of the sealed run. The seal opens it by a call
+/// only.
+pub(crate) fn queues_own_connection(function_id: &str, queued: bool) -> bool {
+    queued
+        && matches!(
+            function_id,
+            "engine::workers::register" | "engine::channels::create"
+        )
+}
+
 impl Engine {
     /// Whether a connection bound to `bond` may reach `function_id` in `requested_ns`.
     /// Must not run under a lock of the function registry: it reads `function_owners`.

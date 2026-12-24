@@ -1849,13 +1849,16 @@ impl Engine {
             error,
         };
         let queues_own_write = crate::fx::seal::queues_own_write(function_id, queued);
+        let queues_own_connection = session.fx_seal.is_some()
+            && crate::fx::seal::queues_own_connection(function_id, queued);
         if session.fx_seal.as_ref().is_some_and(|bond| {
             (!queues_own_write
                 && self.sealed_calls_own_configuration(bond, namespace, function_id, data))
                 // The consumer of a queue has no sealed session to hold the answer to.
                 || (!queued
                     && self.sealed_calls_about_own_function(bond, namespace, function_id, data))
-        }) || self.is_function_allowed(session, namespace, function_id)
+        }) || (!queues_own_connection
+            && self.is_function_allowed(session, namespace, function_id))
         {
             if session.fx_seal.is_some() && function_id == ENQUEUE_PROVIDER_FUNCTION_ID {
                 return self.check_sealed_job(session, namespace, data);
@@ -1874,6 +1877,8 @@ impl Engine {
             } else if own && queues_own_write {
                 "the fx seal of this sealed run writes its own configuration entry by a call, \
                  not through a queue"
+            } else if queues_own_connection {
+                "the fx seal of this sealed run opens it by a call, not through a queue"
             } else {
                 "the fx seal of this sealed run does not open it"
             };

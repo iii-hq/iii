@@ -946,6 +946,7 @@ async fn a_refused_job_is_recorded_with_its_function() {
     let [row] = refusals(&engine).try_into().unwrap();
     assert_eq!(row.action, RefusedAction::Call);
     assert_eq!(row.function_id.as_deref(), Some("engine::calls::set"));
+    assert_eq!(row.id.as_deref(), Some("stock"));
     assert_eq!(row.caller_function_id.as_deref(), Some("orders::create"));
 }
 

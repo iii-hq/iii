@@ -2710,7 +2710,7 @@ fn job(namespace: Value, function_id: &str, data: Value) -> Value {
 }
 
 /// The jobs that a sealed worker cannot queue, and the ones that it can.
-fn jobs_of_a_seal() -> ([(Value, &'static str); 5], [Value; 3]) {
+fn jobs_of_a_seal() -> ([(Value, &'static str); 7], [Value; 3]) {
     let own = json!({"id": "orders-orders", "value": {"port": 2}});
     let refused = [
         (job(json!(null), "billing::pay", json!({})), "billing::pay"),
@@ -2735,6 +2735,19 @@ fn jobs_of_a_seal() -> ([(Value, &'static str); 5], [Value; 3]) {
             "billing::pay",
         ),
         (json!({"queue": "default"}), PROVIDER),
+        // They act on the connection that calls them: the one of the queue worker.
+        (
+            job(
+                json!(null),
+                "engine::workers::register",
+                json!({"name": "q"}),
+            ),
+            "engine::workers::register",
+        ),
+        (
+            job(json!("default"), "engine::channels::create", json!({})),
+            "engine::channels::create",
+        ),
     ];
     let open = [
         job(json!("orders"), "x::foo", json!({})),
@@ -2866,4 +2879,28 @@ async fn an_observer_of_a_sealed_worker_queues_only_what_its_seal_opens() {
         on.engine.router_msg(&on.host, &call).await.unwrap();
         assert_eq!(job_of(&mut on.jobs).await, named, "{input}");
     }
+}
+
+/// Put a new function here only when it uses nothing of the connection that calls it.
+#[test]
+fn a_job_has_only_the_open_engine_functions_that_use_no_connection() {
+    let open = SEALED_ENGINE_FUNCTIONS.iter().copied();
+    let jobs: Vec<_> = open.filter(|id| !queues_own_connection(id, true)).collect();
+    assert_eq!(
+        jobs,
+        [
+            "engine::workers::list",
+            "engine::functions::list",
+            "engine::functions::info",
+            "engine::fx::check",
+            "engine::log::info",
+            "engine::log::warn",
+            "engine::log::error",
+            "engine::log::debug",
+            "engine::log::trace",
+            "engine::baggage::get",
+            "engine::baggage::set",
+            "engine::baggage::get_all",
+        ]
+    );
 }
