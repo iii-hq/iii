@@ -1304,6 +1304,11 @@ fn a_line_that_ran_only_when_nobody_had_a_called_function_can_hide_an_effect() {
     // Another object has a method with the name of the one of the SDK.
     let (grade, why) = of("await store.call('DEL', 'x1')", vec![f(Some(false))]);
     assert_eq!((&*grade, why.len()), ("declared", 1), "{why:?}");
+    // The scan does not know if this is a call of the SDK. The engine saw one call, and it is `iii.trigger`.
+    let (grade, why) = of("await read.call(input)", vec![f(Some(false))]);
+    assert_eq!((&*grade, why.len()), ("declared", 1), "{why:?}");
+    let two = f(Some(false)).with(|step| step.calls.push("feed::scan".into()));
+    assert_eq!(of("await iii.call(input)", vec![two]).0, "confirmed");
     // One of the two is of another object, and the scan does not say which one.
     let in_it = format!("await store.call('DEL', (await iii.trigger({request})).id)");
     assert_eq!(of(&in_it, vec![f(Some(false))]).0, "declared");
@@ -1395,6 +1400,19 @@ fn a_function_that_only_asks_keeps_its_grade_when_nobody_had_the_called_one() {
             "feed::last",
             "const note = await ask<Note>(iii, input.id).catch(() => null)\n  return { note }".into(),
         ),
+        // The scan does not read these ids. The second call has a declaration.
+        (
+            "feed::last",
+            "const note = await iii.trigger({ function_id: input.target, payload: input }).catch(() => null)\n\
+             \x20 return { note }"
+                .into(),
+        ),
+        (
+            "feed::last",
+            "const note = (await iii\n    .trigger({ function_id: input.target, payload: input })\n\
+             \x20   .catch(() => null)) satisfies Fx<Call<Last>>\n  return { note }"
+                .into(),
+        ),
         (
             "feed::last",
             format!(
@@ -1433,7 +1451,8 @@ fn a_function_that_only_asks_keeps_its_grade_when_nobody_had_the_called_one() {
              iii.registerFunction('w::f', async (input) => {{\n\
              \x20 await get(input) satisfies Fx<Connect<Api>>\n\
              \x20 {body}\n\
-             }})\n"
+             }})\n\
+             type Last = Fn<'feed::last'>\n"
         ));
         assert_eq!(of(&source, id), confirmed, "{body}");
     }
@@ -1451,6 +1470,12 @@ fn a_function_that_only_asks_keeps_its_grade_when_nobody_had_the_called_one() {
                 "let note = iii\n        .trigger({})\n        .await;\n    note.is_ok()",
                 request("feed::last", "None")
             ),
+        ),
+        (
+            "engine::queue::enqueue",
+            "let request = iii_sdk::CallRequest::new(\"feed::scan\", input).timeout(WAIT);\n\
+             \x20   iii.call(request.action(CallAction::Enqueue { queue: QUEUE })).await.is_ok()"
+                .into(),
         ),
         (
             "engine::queue::enqueue",

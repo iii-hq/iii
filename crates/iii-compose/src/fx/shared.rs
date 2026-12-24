@@ -104,6 +104,8 @@ pub struct Shown {
     pub silent: Option<String>,
     /// See [`to_nobody`].
     pub to_nobody: BTreeSet<String>,
+    /// Each function that the worker called.
+    pub called: BTreeSet<String>,
     pub answered: Vec<Answered>,
 }
 
@@ -415,6 +417,12 @@ pub fn to_nobody(step: &Step) -> BTreeSet<String> {
     let calls = steps.flat_map(|step| &step.engine);
     let calls = calls.filter(|call| call.nobody && !call.no_error);
     calls.map(|call| call.function_id.clone()).collect()
+}
+
+/// Each function that the worker called in the step, also one that nobody had.
+pub fn called(step: &Step) -> BTreeSet<String> {
+    let engine = step.engine.iter().map(|call| &call.function_id);
+    engine.chain(&step.calls).cloned().collect()
 }
 
 /// The effect types on lines that ran, when the step showed their effect and no server of it was down: the

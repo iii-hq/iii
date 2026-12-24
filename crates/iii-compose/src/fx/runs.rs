@@ -1131,7 +1131,13 @@ impl Runs {
                 let mut acts = self.risks_at(function_id, own, file, line);
                 acts.retain(|risk| !risk.typed.as_ref().is_some_and(is_answered));
                 if !step.no_answer {
-                    acts.retain(|risk| !self.is_sdk_call(file, risk));
+                    // The engine saw a call, and no site with a known id is it. So it can be the one of a
+                    // site whose id the scan did not read: `iii.trigger({ function_id: input.target })`.
+                    let is_its = |site: &&Call| site.functions.iter().any(|id| id == function_id);
+                    let sites = self.plan.sites.iter().filter(is_its);
+                    let known: Vec<_> = sites.filter_map(|site| site.target.as_ref()).collect();
+                    let is_open = step.called.iter().any(|id| !known.contains(&id));
+                    acts.retain(|risk| !self.is_sdk_call(file, risk, is_open));
                 }
                 acts
             }
@@ -1147,7 +1153,8 @@ impl Runs {
     }
 
     /// A call of the SDK or of a binding, which the engine sees, or the `.catch` of its promise.
-    fn is_sdk_call(&self, file: &str, risk: &Risk) -> bool {
+    /// `is_open`: one whose id the scan did not read counts too.
+    fn is_sdk_call(&self, file: &str, risk: &Risk, is_open: bool) -> bool {
         // `trigger` of `const { trigger } = iii` has no dot.
         fn name(risk: &Risk) -> &str {
             risk.what.strip_prefix('.').unwrap_or(&risk.what)
@@ -1168,6 +1175,7 @@ impl Runs {
         let is_call = |site: &&Call| {
             let mut before = of_file.clone().filter(|of| of.line < risk.line);
             site.file == file
+                && (site.target.is_some() || is_open)
                 && (site.line..=last(site)).contains(&(risk.line as usize))
                 && is_its(site, risk)
                 && !before.any(|of| of.line as usize >= site.line && is_its(site, of))

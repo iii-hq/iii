@@ -64,7 +64,7 @@ fn check(file: &str, source: &str, bodies: &[(&str, &[&str])]) {
 const RUST: &str = r#"
 use std::time::Duration;
 use anyhow::{Context, anyhow, bail};
-use iii_sdk::{RegisterFunction, register_worker};
+use iii_sdk::{CallRequest, RegisterFunction, register_worker};
 use tracing::warn;
 use tokio::fs::remove_file;
 use std::fs;
@@ -107,6 +107,8 @@ fn a_rust_line_that_only_makes_a_value_is_known() {
         "std::thread::sleep(std::time::Duration::from_secs(1));",
         "return Err(std::io::Error::other(e));",
         "for n in 0..3 { count += n; }",
+        "let request = CallRequest::new(\"feed::last\", json!({ \"path\": path }));",
+        "let request = iii_sdk::TriggerRequest::new(ID, Value::Null).timeout(WAIT).metadata(Value::Null);",
         // One operation, with its type.
         "remove_file(path).await.fx::<Delete<Notes>>();",
         "let _ = (fs::rename(path, to)).fx::<Write<Notes>>();",
@@ -129,6 +131,15 @@ fn a_rust_line_that_a_fault_can_hide() {
         ),
         ("tracing::warn!(x = job.await, \"no\");", &["`await`"]),
         ("logs::warn!(path);", &["logs::warn!"]),
+        // Of another crate, or with a call in it.
+        (
+            "let request = store::CallRequest::new(path);",
+            &["store::CallRequest::new"],
+        ),
+        (
+            "let request = CallRequest::new(ID, self.client.get(path)).metadata(row.metadata());",
+            &[".get", ".metadata"],
+        ),
         ("(on_error)(path);", &["a function"]),
         // A file with no type, two operations, or another `remove_file`.
         ("fs::remove_file(path);", &["fs::remove_file"]),

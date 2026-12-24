@@ -26,7 +26,7 @@ const MOST_DEEP: usize = 100;
 
 /// The methods of a value in memory, by its type: the ones that only read it, and the ones that
 /// change it or give a `&mut` to it.
-const OF_TYPES: [(&str, &str, &str); 38] = [
+const OF_TYPES: [(&str, &str, &str); 39] = [
     ("()", "clone", ""),
     (
         "Atomic",
@@ -38,6 +38,11 @@ const OF_TYPES: [(&str, &str, &str); 38] = [
         "Cell",
         "borrow get into_inner try_borrow",
         "borrow_mut get_mut try_borrow_mut",
+    ),
+    (
+        "CallRequest",
+        "action dispatch metadata namespace timeout",
+        "",
     ),
     (
         "DateTime",
@@ -254,7 +259,7 @@ const CHANGES_BY_NAME: &str = "as_deref_mut as_mut sort";
 const READ_ITERATORS: &str = "chain extend flat_map flatten zip";
 const NUMBERS: &str = "char f32 f64 i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize";
 /// The functions that make a value in memory, by their full path, with the type of the value.
-const PATHS: [(&str, &str, &str); 52] = [
+const PATHS: [(&str, &str, &str); 54] = [
     ("Box", "new", ""),
     ("Default", "default", ""),
     ("String", "from from_utf8_lossy new with_capacity", "str"),
@@ -270,6 +275,8 @@ const PATHS: [(&str, &str, &str); 52] = [
         "Duration",
     ),
     ("chrono::Utc", "now", "DateTime"),
+    ("iii_sdk::CallRequest", "new", "CallRequest"),
+    ("iii_sdk::TriggerRequest", "new", "CallRequest"),
     (
         "serde_json",
         "from_slice from_str from_value to_string to_string_pretty to_value to_vec",
@@ -1527,6 +1534,9 @@ impl<'a> File<'_, 'a> {
             ("Duration", "as_millis" | "as_secs" | "as_micros" | "as_nanos") => int,
             ("Instant", "elapsed") => Shape::of("Duration"),
             ("Atomic", "load") => int,
+            ("CallRequest", "action" | "dispatch" | "metadata" | "namespace" | "timeout") => {
+                of.clone()
+            }
             (
                 "OpenOptions",
                 "append" | "create" | "create_new" | "custom_flags" | "mode" | "read" | "truncate"

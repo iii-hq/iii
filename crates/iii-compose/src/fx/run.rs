@@ -1835,6 +1835,7 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
         no_answer: silent.is_some(),
         silent,
         to_nobody: shared::to_nobody(&started.step),
+        called: shared::called(&started.step),
         answered: shared::answered(&started.step, &seen, types),
         ..Shown::default()
     }];
@@ -2118,6 +2119,7 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
                     no_answer: !steps.as_written && !step.ok || silent.is_some(),
                     silent,
                     to_nobody: shared::to_nobody(&step),
+                    called: shared::called(&step),
                     answered: shared::answered(&step, &seen, types),
                 });
             }
