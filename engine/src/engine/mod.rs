@@ -906,7 +906,11 @@ impl Engine {
                 if let Some(observers) = listener.upgrade() {
                     observers.on_function_change(change, namespace, function_id);
                     if let Some(workers) = workers {
-                        let own = changed.own.then_some(namespace);
+                        // The graph keeps its answer for a function that is gone: an observer
+                        // that names it waits.
+                        let own = (changed.own
+                            || workers.has_fx_scope() && observers.names(namespace, function_id))
+                        .then_some(namespace);
                         for namespace in own
                             .into_iter()
                             .chain(changed.others.iter().map(String::as_str))

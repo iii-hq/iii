@@ -4,6 +4,8 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
+mod args;
+
 use std::{sync::Arc, time::Duration};
 
 use serde_json::{Value, json};

@@ -29,11 +29,40 @@ use crate::{
         function_policy::ReferencePlan,
         route::{RouteCheck, projected_job},
     },
-    protocol::ErrorBody,
+    protocol::{DEFAULT_NAMESPACE, ErrorBody},
     worker_connections::WorkerConnection,
 };
 
 pub(super) type CheckedObserverRoute = (Arc<HandlerFn>, Option<FxPath>);
+
+/// A function id that the args of an observer give at a marked place of the `args_format`.
+pub(super) struct Named {
+    pub function: FnKey,
+    field: String,
+}
+
+impl Named {
+    /// `error`, with where the id is: the caller of `observe` gave it, not a call.
+    pub(super) fn explain(&self, source: &FnKey, mut error: ErrorBody) -> ErrorBody {
+        error.message = format!(
+            "{} The args for {} give {} in {}.",
+            error.message, source.1, self.function.1, self.field
+        );
+        error
+    }
+
+    /// The host of the source makes the call, on its own connection.
+    pub(super) fn check_host(&self, source: &FnKey, code: &str) -> Result<(), ErrorBody> {
+        if !crate::fx::seal::uses_own_connection(&self.function.1) {
+            return Ok(());
+        }
+        let text = format!(
+            "{} acts on the connection that calls it, so the args of an observer cannot give it.",
+            self.function.1
+        );
+        Err(self.explain(source, ErrorBody::new(code, text)))
+    }
+}
 
 /// Evidence captured from the producing handler or authenticated reporting socket, not from
 /// `Caller` or a lookup during evaluation/delivery. Keep only the facts the read check needs,
@@ -187,6 +216,7 @@ impl ObserverRegistry {
         worker: &WorkerConnection,
         source: &FnKey,
         target: &FnKey,
+        args: &serde_json::Value,
     ) -> Result<(), ErrorBody> {
         // The Observe frame does not carry a continuation. Do not allow a
         // restricted delivery to install unrestricted work for later.
@@ -204,7 +234,95 @@ impl ObserverRegistry {
         if scope.is_none() && !deps.fx.has_policy() {
             return Ok(());
         }
-        Self::check_fx_endpoints(deps, source, target, scope.as_deref()).map(|_| ())
+        Self::check_fx_endpoints(deps, source, target, scope.as_deref())?;
+        if let Some(scope) = scope.as_deref() {
+            self.check_named_fx(deps, scope, source, args)?;
+        }
+        Ok(())
+    }
+
+    /// The functions that `args` give for `source`, in the namespace where its host calls them:
+    /// its own, and `default` for the functions of the engine (the rule of the SDKs).
+    pub(super) fn named_functions(&self, source: &FnKey, args: &serde_json::Value) -> Vec<Named> {
+        let mut named = Vec::new();
+        if let Some(plan) = self.args_plan(source) {
+            plan.named(args, "", &mut |field, id| {
+                let hosted = id.starts_with("engine::") || id.starts_with("configuration::");
+                let namespace = if hosted { DEFAULT_NAMESPACE } else { &source.0 };
+                named.push(Named {
+                    function: (namespace.to_owned(), id.to_owned()),
+                    field: field.to_owned(),
+                });
+            });
+        }
+        named
+    }
+
+    /// Checks the functions that `args` give, as the target is checked. `Ok(Some(reason))`: one
+    /// of them is not there yet, or waits for its evidence.
+    fn check_named_fx(
+        &self,
+        deps: &Deps,
+        scope: &ScopeLimit,
+        source: &FnKey,
+        args: &serde_json::Value,
+    ) -> Result<Option<ErrorBody>, ErrorBody> {
+        let mut waiting = None;
+        for named in self.named_functions(source, args) {
+            named.check_host(source, "FX_DENIED")?;
+            let reason = if deps
+                .functions
+                .get_handler(&named.function.0, &named.function.1)
+                .is_none()
+            {
+                Some(target_not_found(&named.function))
+            } else {
+                Self::check_fx_endpoint(deps, &named.function, false, Some(scope))
+                    .map_err(|denied| named.explain(source, denied))?
+            };
+            if let Some(reason) = reason {
+                waiting.get_or_insert_with(|| named.explain(source, reason));
+            }
+        }
+        Ok(waiting)
+    }
+
+    /// Why the host of the source must not have `observer`: its host calls the functions that the
+    /// args give, with no limits, so each one must be there and allowed.
+    pub(super) fn named_fx_reason(
+        &self,
+        observer: &Observer,
+        connection: Uuid,
+    ) -> Option<ErrorBody> {
+        let deps = self.deps.get()?;
+        if observer.is_engine_owned() || !deps.workers.has_fx_scope() {
+            return None;
+        }
+        if self
+            .named_functions(&observer.function, &observer.args)
+            .is_empty()
+        {
+            return None;
+        }
+        let Some(scope) = deps.workers.fx_scope(&connection) else {
+            return Some(creator_gone());
+        };
+        self.check_named_fx(deps, scope?.as_ref(), &observer.function, &observer.args)
+            .unwrap_or_else(Some)
+    }
+
+    /// The seal of the creator, for the functions that the args give: the check of the target.
+    pub(super) fn check_sealed_names(&self, observer: &Observer) -> Result<(), ErrorBody> {
+        let session = observer.observing().session;
+        if session.is_none_or(|session| session.fx_seal.is_none()) {
+            return Ok(());
+        }
+        for named in self.named_functions(&observer.function, &observer.args) {
+            named.check_host(&observer.function, crate::protocol::FORBIDDEN)?;
+            self.check_session_allows(observer, &named.function)
+                .map_err(|denied| named.explain(&observer.function, denied))?;
+        }
+        Ok(())
     }
 
     // Missing endpoints or an exact handler still awaiting FX publication
@@ -218,52 +336,61 @@ impl ObserverRegistry {
     ) -> Result<Option<ErrorBody>, ErrorBody> {
         let mut publishing = None;
         for (key, reading) in [(source, true), (target, false)] {
-            if reading && scope.is_none() {
-                continue;
-            }
-            let Some(handler) = deps.functions.get_handler(&key.0, &key.1) else {
-                continue;
-            };
-            // Capture the exact endpoint once. A replacement can settle later;
-            // never reread a marker after a denial and turn it into Pending.
-            let evidence = match deps.fx.endpoint_evidence(
-                &deps.functions,
-                &key.0,
-                &key.1,
-                &handler,
-                scope.is_some(),
-            ) {
-                EndpointEvidence::Pending => {
-                    publishing.get_or_insert_with(|| missing_evidence(key));
-                    continue;
-                }
-                EndpointEvidence::Settled(evidence) => evidence,
-            };
-            let result = if let (true, Some(scope)) = (reading, scope) {
-                SourceProvenance::from_evidence(deps, key, evidence).check_read(key, scope)
-            } else {
-                deps.fx
-                    .check_evidence(
-                        &key.0,
-                        &key.1,
-                        evidence,
-                        scope.map(FxPath::root).as_ref(),
-                        RouteInput::Static,
-                    )
-                    .map(|_| ())
-            };
-            if let Err(denied) = result {
-                // Evaluation runs outside the registry guard. Only the exact
-                // endpoint's denial is final; never retry by name here.
-                if deps.functions.with_function(&key.0, &key.1, |current| {
-                    current.is_some_and(|f| Arc::ptr_eq(&f.handler, &handler))
-                }) {
-                    return Err(denied);
-                }
-                publishing.get_or_insert_with(|| missing_evidence(key));
+            if let Some(reason) = Self::check_fx_endpoint(deps, key, reading, scope)? {
+                publishing.get_or_insert(reason);
             }
         }
         Ok(publishing)
+    }
+
+    fn check_fx_endpoint(
+        deps: &Deps,
+        key: &FnKey,
+        reading: bool,
+        scope: Option<&ScopeLimit>,
+    ) -> Result<Option<ErrorBody>, ErrorBody> {
+        if reading && scope.is_none() {
+            return Ok(None);
+        }
+        let Some(handler) = deps.functions.get_handler(&key.0, &key.1) else {
+            return Ok(None);
+        };
+        // Capture the exact endpoint once. A replacement can settle later;
+        // never reread a marker after a denial and turn it into Pending.
+        let evidence = match deps.fx.endpoint_evidence(
+            &deps.functions,
+            &key.0,
+            &key.1,
+            &handler,
+            scope.is_some(),
+        ) {
+            EndpointEvidence::Pending => return Ok(Some(missing_evidence(key))),
+            EndpointEvidence::Settled(evidence) => evidence,
+        };
+        let result = if let (true, Some(scope)) = (reading, scope) {
+            SourceProvenance::from_evidence(deps, key, evidence).check_read(key, scope)
+        } else {
+            deps.fx
+                .check_evidence(
+                    &key.0,
+                    &key.1,
+                    evidence,
+                    scope.map(FxPath::root).as_ref(),
+                    RouteInput::Static,
+                )
+                .map(|_| ())
+        };
+        let Err(denied) = result else {
+            return Ok(None);
+        };
+        // Evaluation runs outside the registry guard. Only the exact
+        // endpoint's denial is final; never retry by name here.
+        if deps.functions.with_function(&key.0, &key.1, |current| {
+            current.is_some_and(|f| Arc::ptr_eq(&f.handler, &handler))
+        }) {
+            return Err(denied);
+        }
+        Ok(Some(missing_evidence(key)))
     }
 
     pub(super) fn pending_fx_reason(

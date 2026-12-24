@@ -5133,6 +5133,8 @@ mod tests {
                     returning: false,
                     announced: None,
                     rejected_by_owner: false,
+                    withheld: false,
+                    was_withheld: false,
                     activated_once: false,
                     failed: None,
                     disposed: None,

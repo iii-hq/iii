@@ -2916,3 +2916,61 @@ fn a_job_has_only_the_open_engine_functions_that_use_no_connection() {
         ]
     );
 }
+
+/// The host of a source calls the functions that the args of an observer give, from a connection
+/// with no seal.
+#[tokio::test]
+async fn an_observer_of_a_sealed_worker_gives_only_functions_that_its_seal_opens() {
+    use crate::observer::events::test_support;
+    let mut on = queued().await;
+    let features = test_support::CAPTURE_ONLY.iter().map(|f| f.to_string());
+    assert!(on.guest.features.set(&features.collect::<Vec<_>>()));
+    let source = json!({"type": "registerfunction", "id": "x::source", "args_format": {
+        "type": "object", "properties": {"before": {"type": "array", "items": {
+            "type": "string", "x-iii-function-ref": true
+        }}}
+    }});
+    let source = serde_json::from_value(source).unwrap();
+    on.engine.router_msg(&on.host, &source).await.unwrap();
+    register(&on.engine, &on.host, "y::foo").await;
+    for (id, open) in [
+        ("x::foo", true),
+        ("y::foo", true),
+        ("engine::workers::list", true),
+        ("billing::pay", false),
+        ("engine::fx::seal::arm", false),
+        ("configuration::set", false),
+        // The host makes the call: these two would act on its connection.
+        ("engine::workers::register", false),
+        ("engine::channels::create", false),
+    ] {
+        let mut request = observe_request(id, "x::source", "x::foo");
+        request.source.args = Some(json!({"before": [id]}));
+        on.engine
+            .observers
+            .observe(&on.engine, &on.guest, request)
+            .await;
+        let error = loop {
+            let answer = tokio::time::timeout(Duration::from_secs(1), on.answers.recv());
+            let message = answer.await.expect("an answer").expect("open");
+            if let Some(Message::ObserveResult { error, .. }) = message.into_message() {
+                break error;
+            }
+        };
+        assert_eq!(error.is_none(), open, "{id}: {error:?}");
+        if let Some(error) = error {
+            assert_eq!(error.code, crate::protocol::FORBIDDEN);
+            let text = format!("give {id} in before");
+            assert!(error.message.contains(&text), "{}", error.message);
+        }
+    }
+
+    // `y` is an adapter now: the seal opens none of its functions.
+    register(&on.engine, &on.host, "y::adapter::info").await;
+    let active = |id| {
+        let observer = on.engine.observers.get(id);
+        observer.is_some_and(|o| o.state() == crate::protocol::ObserverState::Active)
+    };
+    assert!(active("x::foo"));
+    assert!(!active("y::foo"));
+}

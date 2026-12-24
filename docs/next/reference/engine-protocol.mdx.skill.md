@@ -1714,6 +1714,23 @@ cannot be resolved is not permission. An absent optional field contributes nothi
 strings are unaffected. Unambiguous property paths and acyclic local schema definitions are
 supported; marked arrays, ambiguous unions, and external indirection are refused on registration.
 
+An `args_format` declares the function IDs in the args of an observer with the same mark, for example
+the middleware of an HTTP route. There, the items of an array can also have the mark. The host of the
+source calls these functions itself. When the worker that observes has a tier, the tier must allow
+each of them as it must allow the target, with the calls that the function declares:
+
+- The engine checks them when it makes the observer, and refuses the observer with `FX_DENIED`. The
+  message names the function and the field of the args.
+- The engine checks them again when the tier or one of the functions changes. While the tier refuses
+  one, or while one is not registered, the observer is `pending` and its host does not have it.
+- An ID that starts with `engine::` or `configuration::` is in `default`. Each other ID is in the
+  namespace of the source. `null` names no function.
+- `engine::workers::register` and `engine::channels::create` act on the connection that calls them,
+  so they are always refused here.
+
+A worker with no tier observes as before. A mark that has no clear path in the schema refuses the
+registration with `INVALID_ARGS_FORMAT`.
+
 The four server SDKs wait for `fx.function-policy.v1` on the current connection before publishing a
 definition with a bound or a marked schema. They also negotiate `fx.publication.v1`: each wire
 registration attempt gets a fresh `publication_id` (a UUID), even when the function name stays the
