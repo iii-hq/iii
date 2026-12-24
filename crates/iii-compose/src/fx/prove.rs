@@ -839,7 +839,7 @@ mod tests {
     fn a_caller_cannot_name_a_binary_of_its_own() {
         let input = json!({ "path": "workers/state", "binary": "/tmp/another-program" });
         let error = super::super::decode_request::<ProveRequest>(FUNCTION_ID, input);
-        let error = error.err().expect("refused").to_string();
+        let error = error.expect_err("refused").to_string();
         assert!(error.contains("binary"), "{error}");
     }
 
