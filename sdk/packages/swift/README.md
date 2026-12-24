@@ -124,9 +124,9 @@ An app that traces its own work can pass the W3C `traceparent` of the current sp
 let order: Order = try await worker.call("orders::create", cart, traceparent: traceparent)
 ```
 
-`callVoid` takes it too. The generated `call`, `callVoid` and `enqueue` methods take `CallOptions(traceparent:)`. Read the value from the span of each action, so that concurrent actions stay in separate traces. An invalid value leaves the call without a parent.
+`callVoid` takes it too. The generated `call`, `callVoid` and `enqueue` methods take `CallOptions(traceparent:)`. Read the value from the span of each action, so that concurrent actions stay in separate traces. An invalid value fails the call before it is sent.
 
-Without `traceparent`, a call made within an invocation joins the invocation's trace. Any other call has no parent and starts a trace of its own.
+Without `traceparent`, a call made within an invocation joins the invocation's trace, which `invocation.traceparent()` returns. Any other call has no parent and starts a trace of its own.
 
 ## Apps
 

@@ -6,7 +6,10 @@ use std::time::Duration;
 
 use iii_helpers::observability::{
     extract_context,
-    opentelemetry::{Context as OtelContext, trace::FutureExt as _},
+    opentelemetry::{
+        Context as OtelContext,
+        trace::{FutureExt as _, TraceContextExt as _},
+    },
 };
 use iii_sdk::{
     CallAction, CallRequest, IIIClient, InitOptions, InvocationCtx, RegisterFunction,
@@ -79,8 +82,8 @@ pub struct CallOptions {
     #[uniffi(default)]
     pub within: Option<Arc<Invocation>>,
     /// The W3C `traceparent` of the app's span the call belongs to. Absent:
-    /// the trace of `within`, if any. An invalid one leaves the call without
-    /// a parent.
+    /// the trace of `within`, if any. An invalid one fails the call before
+    /// it is sent.
     #[uniffi(default)]
     pub traceparent: Option<String>,
 }
@@ -145,6 +148,14 @@ impl Invocation {
             .as_ref()
             .and_then(|ctx| ctx.caller.as_ref())
             .and_then(|caller| serde_json::to_string(caller).ok())
+    }
+
+    /// The W3C `traceparent` of this invocation, when it has a trace. Calls
+    /// made within the invocation carry it.
+    pub fn traceparent(&self) -> Option<String> {
+        self.context
+            .as_ref()
+            .and_then(|ctx| ctx.traceparent.clone())
     }
 }
 
@@ -467,7 +478,7 @@ impl Worker {
         let context = options
             .within
             .and_then(|invocation| invocation.context.clone());
-        let parent = trace_parent(options.traceparent.as_deref(), context.as_ref());
+        let parent = trace_parent(options.traceparent.as_deref(), context.as_ref())?;
         let call = self.client.call(request).with_context(parent);
         Ok(match context {
             Some(context) => iii_sdk::scope(context, call).await?,
@@ -480,13 +491,43 @@ impl Worker {
 ///
 /// The SDK reads it from the thread's OpenTelemetry context. A call from Swift
 /// or Kotlin is polled on their threads, which do not have the handler's.
-fn trace_parent(traceparent: Option<&str>, invocation: Option<&InvocationCtx>) -> OtelContext {
+fn trace_parent(
+    traceparent: Option<&str>,
+    invocation: Option<&InvocationCtx>,
+) -> Result<OtelContext, IiiError> {
     // Extraction starts from the thread's context: never another call's.
     let _root = OtelContext::new().attach();
-    extract_context(
+    let parent = extract_context(
         traceparent.or_else(|| invocation?.traceparent.as_deref()),
         invocation.and_then(|invocation| invocation.baggage.as_deref()),
-    )
+    );
+    if traceparent.is_some_and(|value| {
+        !has_traceparent_shape(value) || !parent.span().span_context().is_valid()
+    }) {
+        return Err(IiiError::Other {
+            detail: "traceparent is not a valid W3C traceparent \
+                     (00-<32 hex digits>-<16 hex digits>-<2 hex digits>): \
+                     correct it, or leave it unset"
+                .into(),
+        });
+    }
+    Ok(parent)
+}
+
+/// Whether the fields of a `traceparent` have their W3C widths and digits.
+/// OpenTelemetry's parser does not check the widths and accepts a leading
+/// `+`: it reads `42` as a trace id padded with zeros, which is another trace.
+fn has_traceparent_shape(value: &str) -> bool {
+    let fields: Vec<&str> = value.split('-').collect();
+    // Only a later version may add fields.
+    fields.len() >= 4
+        && (fields[0] != "00" || fields.len() == 4)
+        && fields.iter().zip([2, 32, 16, 2]).all(|(field, width)| {
+            field.len() == width
+                && field
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
 }
 
 #[cfg(test)]

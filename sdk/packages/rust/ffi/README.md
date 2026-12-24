@@ -20,7 +20,7 @@ This version keeps the native API focused on app handlers and subscriptions. It 
 - **JSON as text.** Payloads, results, metadata, filters and schemas cross as JSON strings, so each language uses its own JSON types (`Codable` in Swift, `kotlinx.serialization` in Kotlin). The Swift and Kotlin layers add typed helpers on top.
 - **Handlers are foreign async callbacks.** A Swift `async` function or a Kotlin `suspend` function implements `FunctionHandler`; the Rust SDK calls it on its connection thread and awaits it.
 - **Async calls** (`call`, `callVoid`, `pipe`, stream reads and writes) are Swift `async` and Kotlin `suspend` functions, driven by Tokio.
-- **Trace context is explicit.** Swift and Kotlin tasks have no Rust OpenTelemetry context. A call joins the trace of `CallOptions.traceparent`, else that of `CallOptions.within`. With neither it has no parent.
+- **Trace context is explicit.** Swift and Kotlin tasks have no Rust OpenTelemetry context. A call joins the trace of `CallOptions.traceparent`, else that of `CallOptions.within`. With neither it has no parent. An invalid `traceparent` fails the call before it is sent.
 - **Lifetimes, as in the Rust SDK.** A worker stays connected until `shutdown`; releasing the object does not disconnect it (on the JVM a release happens at garbage collection, which must not change behaviour). A state listener stays until its subscription's `unsubscribe`.
 - **No panics cross.** A blank namespace, and registering an id twice, which the Rust SDK refuses with a panic, are `IiiError`s here; `connect` is the one constructor that can fail.
 
@@ -29,7 +29,7 @@ This version keeps the native API focused on app handlers and subscriptions. It 
 | Object | What it does |
 | --- | --- |
 | `Worker` | `connect(url, options)`, `registerFunction`, `call`, `callVoid`, `enqueue`, `observe`, `pipe`, `streamReader`, `streamWriter`, `connectionState`, `waitUntilRegistered`, `shutdown` |
-| `Invocation` | One call of a registered function: `payload`, `metadata`, `functionId`, `invocationId`, `caller` |
+| `Invocation` | One call of a registered function: `payload`, `metadata`, `functionId`, `invocationId`, `caller`, `traceparent` |
 | `Observer` | `id`, `state`, `reason`, `fires`, `ready`, `onStateChange` (returns an `ObserverSubscription`), `dispose` |
 | `StreamPipe`, `StreamReader`, `StreamWriter` | A pipe from the engine and its two ends: `next`, `readAll`, `cancel`; `write`, `writeText`, `finish`, `abort`, `keepOpen`; `toJson` (the ref a payload carries) |
 | `IiiError` | `Remote { code, detail }`, `Stream { code, detail }`, `NotConnected`, `RegistrationRejected`, `Json`, `Other` |

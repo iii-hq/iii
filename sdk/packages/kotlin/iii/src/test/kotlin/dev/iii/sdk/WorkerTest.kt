@@ -292,6 +292,29 @@ class EngineTest {
     }
 
     @Test
+    fun tracesCrossTheEngine() = engine {
+        val host = connect("kotlin-host")
+        val relay = connect("kotlin-relay")
+        val caller = connect("kotlin-caller")
+        val inner = id("inner")
+        val outer = id("outer")
+        host.registerTyped<EmptyPayload, String?>(inner) { _, invocation -> invocation.traceparent() }
+        // On another worker, so its nested call goes through the engine.
+        relay.registerTyped<EmptyPayload, String?>(outer) { _, _ -> relay.call(inner, EmptyPayload()) }
+        waitForFunction(caller, inner)
+        waitForFunction(caller, outer)
+
+        val traces = mapOf(inner to "4bf92f3577b34da6a3ce929d0e0e4736", outer to "0af7651916cd43dd8448eb211c80319c")
+        for ((function, trace) in traces) {
+            val seen = caller.call<EmptyPayload, String?>(function, EmptyPayload(), traceparent = "00-$trace-00f067aa0ba902b7-01")
+            assertEquals(trace, seen?.split("-")?.get(1))
+        }
+        host.shutdown()
+        relay.shutdown()
+        caller.shutdown()
+    }
+
+    @Test
     fun leavingFramesEarlyCancelsTheStream() = engine {
         val worker = connect("kotlin-streams")
         val pipe = worker.pipe()

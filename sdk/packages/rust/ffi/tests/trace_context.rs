@@ -132,22 +132,53 @@ async fn each_app_call_carries_its_own_parent() {
 }
 
 #[tokio::test]
-async fn a_call_takes_no_parent_from_the_polling_thread_or_an_invalid_value() {
+async fn a_call_takes_no_parent_from_the_polling_thread() {
     let mock = MockEngine::start().await;
     let worker = connect(&mock).await;
-    for (id, options) in [
-        ("app::none", CallOptions::default()),
-        ("app::invalid", parent("not a traceparent")),
+    worker
+        .call_void("app::none".into(), "{}".into(), CallOptions::default())
+        .with_context(extract_context(Some(FIRST), Some("tenant=other")))
+        .await
+        .unwrap();
+    let call = sent(&mock, "app::none").await;
+    assert_eq!(call.get("traceparent"), None);
+    assert_eq!(call.get("baggage"), None);
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_invalid_parent_is_refused_before_the_call_is_sent() {
+    let mock = MockEngine::start().await;
+    let worker = connect(&mock).await;
+    for invalid in [
+        "",
+        "not a traceparent",
+        "00-00000000000000000000000000000000-00f067aa0ba902b7-01",
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
+        "00-42-1-1",
+        "00-+bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        "00-4BF92F3577B34DA6A3CE929D0E0E4736-00F067AA0BA902B7-01",
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-",
+        "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
     ] {
-        worker
-            .call_void(id.into(), "{}".into(), options)
-            .with_context(extract_context(Some(FIRST), Some("tenant=other")))
-            .await
-            .unwrap();
-        let call = sent(&mock, id).await;
-        assert_eq!(call.get("traceparent"), None, "{id}");
-        assert_eq!(call.get("baggage"), None, "{id}");
+        // The polling thread's valid trace does not stand in for it.
+        let refused = worker
+            .call_void("app::invalid".into(), "{}".into(), parent(invalid))
+            .with_context(extract_context(Some(FIRST), None))
+            .await;
+        assert!(
+            matches!(&refused, Err(IiiError::Other { detail }) if detail.contains("traceparent")),
+            "{invalid:?}: {refused:?}"
+        );
     }
+    // Frames keep their order: a refused call would be here before this one.
+    worker
+        .call_void("app::valid".into(), "{}".into(), parent(FIRST))
+        .await
+        .unwrap();
+    sent(&mock, "app::valid").await;
+    let frames = mock.received_messages();
+    assert!(frames.iter().all(|m| m["function_id"] != "app::invalid"));
     worker.shutdown().await;
 }
 
@@ -222,6 +253,7 @@ async fn a_call_within_an_invocation_joins_its_trace() {
         let trace = incoming.split('-').nth(1).unwrap();
         for frame in [&sent(&mock, &void).await, &call, &enqueued] {
             assert_eq!(trace_id(frame), trace);
+            assert_eq!(frame["traceparent"], json!(invocation.traceparent()));
             assert_eq!(frame["baggage"], format!("tenant=t{n}"));
             assert_eq!(frame["caller"]["function_id"], "app::handler");
             assert_eq!(frame["observe_depth"], n);

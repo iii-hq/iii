@@ -65,9 +65,9 @@ The bindings also omit the Rust client's per-function variants ending in `_for`.
 
 Inside a registered handler, the typed helpers use `Invocation.current` to preserve caller identity, observation depth and the trace. The generated `call`, `callVoid` and `enqueue` methods take JSON text and require `CallOptions(within: invocation)` to propagate that context.
 
-To join a call to the app's own trace, pass the W3C `traceparent` of the current span to a typed helper or in `CallOptions`. It takes precedence over the invocation's trace. An invalid value leaves the call without a parent.
+To join a call to the app's own trace, pass the W3C `traceparent` of the current span to a typed helper or in `CallOptions`. It takes precedence over the invocation's trace. An invalid value fails the call before it is sent.
 
-An `Invocation` exposes `payload()` as JSON text, optional JSON from `metadata()` and `caller()`, and optional IDs from `functionId()` and `invocationId()`.
+An `Invocation` exposes `payload()` as JSON text, optional JSON from `metadata()` and `caller()`, optional IDs from `functionId()` and `invocationId()`, and the optional W3C `traceparent()` of its trace.
 
 ## Observers
 

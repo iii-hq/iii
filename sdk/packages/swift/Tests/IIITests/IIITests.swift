@@ -259,6 +259,29 @@ struct Engine {
         #expect(caller.function_id == outer)
     }
 
+    @Test func tracesCrossTheEngine() async throws {
+        let host = try await connect("swift-host")
+        let relay = try await connect("swift-relay")
+        let caller = try await connect("swift-caller")
+        defer { Task { await host.shutdown(); await relay.shutdown(); await caller.shutdown() } }
+        let inner = id("inner")
+        let outer = id("outer")
+        try host.register(inner) { (_: EmptyPayload, invocation) in invocation.traceparent() }
+        // On another worker, so its nested call goes through the engine.
+        try relay.register(outer) { (_: EmptyPayload, _) in
+            try await relay.call(inner, EmptyPayload(), as: String?.self)
+        }
+        try await waitForFunction(caller, inner)
+        try await waitForFunction(caller, outer)
+
+        let traces = ["4bf92f3577b34da6a3ce929d0e0e4736", "0af7651916cd43dd8448eb211c80319c"]
+        for (function, trace) in zip([inner, outer], traces) {
+            let seen: String? = try await caller.call(
+                function, EmptyPayload(), traceparent: "00-\(trace)-00f067aa0ba902b7-01")
+            #expect(seen?.split(separator: "-").dropFirst().first.map(String.init) == trace)
+        }
+    }
+
     @Test func leavingFramesEarlyCancelsTheStream() async throws {
         let worker = try await connect("swift-streams")
         defer { Task { await worker.shutdown() } }
