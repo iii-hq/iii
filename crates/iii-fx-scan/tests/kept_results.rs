@@ -491,6 +491,13 @@ fn a_maker_gives_back_what_it_put_into_an_object() {
     );
     programs.push(
         "class Api { get(path: string) { return 'x' } }\n\
+         function sender(kept: any, topic: any): any { kept.set(topic, logged(topic)); \
+         return kept.get(topic)! }\n\
+         const store: any = { put: sender(new Map(), 'a') }"
+            .to_string(),
+    );
+    programs.push(
+        "class Api { get(path: string) { return 'x' } }\n\
          class Kit {\n  kept: any = new Map()\n  sender(topic: any): any {\n    \
          this.kept.set(topic, logged(topic))\n    return this.kept.get(topic)!\n  }\n}\n\
          const kit = new Kit()\nconst store: any = { put: kit.sender('a') }"
@@ -541,6 +548,11 @@ fn a_method_of_another_object_has_the_name_of_one_of_the_worker() {
         .map(|code| (code.as_str(), "store.put(x)"))
         .collect();
     assert_eq!(wrong("a.ts", &programs, true), [""; 0]);
+    // The method of the worker is the one that gives a function.
+    let given = "class Kit { map(run: any) { return run } }\n\
+         function make(kit: any, call: any) { return kit.map(logged(call)) }\n\
+         const store: any = { put: make(new Kit(), save) }";
+    assert_eq!(wrong("a.ts", &[(given, "store.put(x)")], true), [""; 0]);
     // The method of the same object gives data.
     let data = "class Page {\n  put: any\n  constructor() { this.put = this.text() }\n  \
          text() { return this.each((x: any) => { gone(); return x }) }\n  \
