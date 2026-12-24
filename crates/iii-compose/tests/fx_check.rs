@@ -9,16 +9,17 @@
 
 mod fx_fixture;
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use fx_fixture::Fixture;
+use fx_fixture::{Fixture, check_recorded};
 use iii_compose::fx::boundary::{Boundary, Chosen, SandboxChoice};
 use iii_compose::fx::error::FxError;
 use iii_compose::fx::json::{Json, Obj};
 use iii_compose::fx::list::Checked;
-use iii_compose::fx::report::Progress;
+use iii_compose::fx::report::{Progress, report};
 use iii_compose::fx::run::{FileChange, Observed, Replay, RunError, Step, check};
 use iii_compose::fx::sealed_calls::EngineCall;
 use iii_compose::fx::stack::Registered;
@@ -38,8 +39,7 @@ fn replay(folder: &Path) -> impl Future<Output = Result<Checked, FxError>> + Sen
     async move {
         let observed: Observed = fixture.json("observed.json");
         let plan = fixture.plan(&observed);
-        let mut driver = Replay::new(observed);
-        Ok(check(&plan, &mut driver).await?)
+        Ok(check_recorded(&plan, observed).await?)
     }
 }
 
@@ -74,8 +74,7 @@ impl Bench for Changed {
             let mut observed: Observed = fixture.json("observed.json");
             change(&mut observed);
             let plan = fixture.plan(&observed);
-            let mut driver = Replay::new(observed);
-            Ok(check(&plan, &mut driver).await?)
+            Ok(check_recorded(&plan, observed).await?)
         }
     }
 }
@@ -759,6 +758,115 @@ async fn one_refused_call_has_one_result() {
     );
 }
 
+/// A check of `stock`, and the row of each function in its report: the grade and the notes.
+async fn rows(change: fn(&mut Observed)) -> (Checked, BTreeMap<String, (String, String)>) {
+    let root = tempfile::tempdir().expect("root");
+    let folder = copy("stock", root.path());
+    let checked = Changed(change)
+        .check(&folder, None, SandboxChoice::Auto, &Progress::default())
+        .await
+        .expect("a check");
+    let rows = report(&checked)
+        .into_iter()
+        .skip_while(|line| !line.starts_with("== the grade"))
+        .skip(2)
+        .take_while(|line| !line.is_empty())
+        .map(|line| {
+            let mut words = line.trim_start().splitn(2, ' ');
+            let grade = words.next().expect("a grade").to_string();
+            let rest = words.next().expect("a function").trim_start();
+            let (id, notes) = rest.split_once(' ').unwrap_or((rest, ""));
+            (id.to_string(), (grade, notes.trim_start().to_string()))
+        })
+        .collect();
+    (checked, rows)
+}
+
+/// A warning on other code of the worker lowers a function: its row in the report says why, also
+/// when its lines keep it at `declared` already. The reason is only in the row: the list and each
+/// byte of `interface.json` but the grade are as with nothing refused.
+#[tokio::test]
+async fn the_row_of_a_function_says_why_a_warning_lowers_it() {
+    const REFILL: &str = "stock::refill";
+    /// Of no function: `ghost::run`, at the start and in a case.
+    fn background(run: &mut Observed) {
+        let mut call = to_nobody("ghost::run", "");
+        call.caller_function = None;
+        run.runs.last_mut().expect("a case").step.engine = vec![call.clone()];
+        run.start.step.engine.push(call);
+    }
+    fn refused_to(run: &mut Observed, by: Option<&str>) {
+        refused_call(run, "sandbox::exec");
+        let refused = run.refusals.refused.last_mut().expect("a refusal");
+        refused.caller_function_id = by.map(String::from);
+    }
+    fn failed(run: &mut Observed) {
+        for run in &mut run.runs {
+            if run.function == "stock::refill" {
+                (run.step.ok, run.step.error) = (false, Some("no stock".into()));
+            }
+        }
+    }
+    let (quiet, before) = rows(|_| {}).await;
+    let ids = Vec::from_iter(before.keys().map(String::as_str));
+    let others = ["stock::on-reserved", "stock::reserve"];
+    assert_eq!(ids, [others[0], REFILL, others[1]]);
+    assert_eq!(before[REFILL], ("confirmed".into(), String::new()));
+    for id in others {
+        let (grade, notes) = &before[id];
+        assert!(grade == "declared" && !notes.is_empty(), "{id}: {notes}");
+        assert!(!notes.contains("at most declared"), "{notes}");
+    }
+
+    let of_ghost = "`stock` calls ghost::run in no function, and no worker of the run has it";
+    let outside = "the engine refused sandbox::exec (used outside a function)";
+    let itself = "the engine refused sandbox::exec (used by this function)";
+    let by_other = "the engine refused sandbox::exec (used by stock::refill)";
+    let private =
+        "the engine refused each of its cases: a private function runs only in its own worker";
+    // What happens in the run, the reason in the row of `stock::refill`, and the one in the others.
+    type Case = (fn(&mut Observed), &'static str, Option<&'static str>);
+    let cases: [Case; 5] = [
+        (background, of_ghost, Some(of_ghost)),
+        (|run| refused_to(run, None), outside, Some(outside)),
+        (|run| refused_to(run, Some(REFILL)), itself, Some(by_other)),
+        (|run| forbidden(run, true, |_| {}), private, None),
+        (failed, "each of its cases failed: ", None),
+    ];
+    for (change, why, why_others) in cases {
+        let (checked, after) = rows(change).await;
+        let (grade, notes) = &after[REFILL];
+        assert_eq!(grade, "declared", "{why}");
+        let wanted = format!("at most declared: {why}");
+        // The lines of a case that the engine refused are no lines of the function: they come first.
+        assert!(notes.contains(&wanted), "{wanted}\n{notes}");
+        assert!(notes.starts_with(&wanted) || why == private, "{notes}");
+        for id in others {
+            let (grade, notes) = &before[id];
+            let more = why_others.map(|why| format!(" · at most declared: {why}"));
+            let wanted = (grade.clone(), notes.clone() + &more.unwrap_or_default());
+            assert_eq!(after[id], wanted, "{why}");
+        }
+        assert!(!checked.warnings.is_empty());
+
+        // `stock::refill` is the only one that was `confirmed`. A `from` has the grade of a
+        // function of another worker, deeper in the file.
+        let grade = |grade: &str| format!("\n      \"grade\": \"{grade}\"");
+        let file = quiet.interface_text();
+        assert_eq!(file.matches(&grade("confirmed")).count(), 1, "{file}");
+        let file = file.replace(&grade("confirmed"), &grade("declared"));
+        // A private function has other bytes for that alone.
+        if why != private {
+            assert_eq!(checked.interface_text(), file, "{why}");
+        }
+        // The note of the list explains `not_seen` with "at most declared, ..".
+        for text in [checked.interface_text(), checked.list_text()] {
+            assert!(!text.contains("at most declared: "), "{text}");
+            assert!(!text.contains(why), "{text}");
+        }
+    }
+}
+
 /// The items of a function in the written file.
 async fn items_in_file(change: fn(&mut Observed), id: &str) -> Vec<Value> {
     let root = tempfile::tempdir().expect("root");
@@ -972,19 +1080,25 @@ async fn a_call_in_a_step_that_the_engine_refused_changes_no_grade() {
     })
     .await;
     assert_eq!(public, quiet);
-    // One case that a worker got is enough, whatever the others are.
-    let (one, result) = grade_of_refill(|run| {
+    // A worker got the first `steps` of its case. The branch for the error ran in the second one: when
+    // the engine refused that, it did not run for the function.
+    fn got(run: &mut Observed, steps: usize) {
         forbidden(run, true, |_| {});
-        let mut runs = run.runs.iter_mut();
-        let run = runs.find(|run| run.function == "stock::refill");
-        run.expect("a case").step.refused = false;
-    })
-    .await;
-    assert_eq!(one, "confirmed");
-    assert!(
-        texts(&result, "refused each case of").is_empty(),
-        "{result}"
-    );
+        let runs = run.runs.iter_mut();
+        let runs = runs.filter(|run| run.function == "stock::refill");
+        for run in runs.take(steps) {
+            (run.step.refused, run.step.ok) = (false, true);
+        }
+    }
+    let one = grade_of_refill(|run| got(run, 1)).await;
+    let both = grade_of_refill(|run| got(run, 2)).await;
+    assert_eq!([&*one.0, &*both.0], ["declared", "confirmed"]);
+    for (_, result) in [one, both] {
+        assert!(
+            texts(&result, "refused each case of").is_empty(),
+            "{result}"
+        );
+    }
     let change = |run: &mut Observed| forbidden(run, true, call_of_audit);
     let (grade, result) = grade_of_refill(change).await;
     assert_eq!(grade, quiet);

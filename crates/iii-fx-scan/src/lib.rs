@@ -122,7 +122,10 @@
 //! member call; this crate does not (see above).
 
 mod access;
+mod calls;
+mod counts;
 mod deps;
+mod entry;
 mod gomod;
 mod lang;
 mod local;
@@ -139,8 +142,11 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+pub use calls::{CallPlace, Calls, Open, Own, Question, calls, own_names};
+pub use counts::{Place, branching_macros, no_count};
 pub use deps::{MOST_DEPENDENCIES, path_dependency_folders};
 pub use gomod::{GoFolder, go_folders};
+pub use lang::is_setting;
 pub use schema::{Derived, Schemas};
 pub use source::{
     LANGUAGES, LocalFiles, Source, generated, generated_files, language_of, local_dependency_files,
@@ -280,6 +286,27 @@ pub struct Unread {
     pub why: String,
 }
 
+/// Code of the worker whose function the scan does not know: each function has it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Doubt {
+    pub file: String,
+    pub line: usize,
+    /// Why, as one sentence.
+    pub why: String,
+}
+
+/// Code that waits for a message of a function: a task of the worker, or the start.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Task {
+    pub file: String,
+    /// The line that starts it.
+    pub line: usize,
+    /// Its lines, as the ones of a function in [`Scan::functions`].
+    pub lines: Vec<(String, usize, usize)>,
+    /// The registered functions that can send it a message, and do not have all of its code.
+    pub functions: Vec<String>,
+}
+
 /// What the scan of a worker folder finds.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Scan {
@@ -290,6 +317,14 @@ pub struct Scan {
     /// The registered functions: {id: the lines of its handler and of the
     /// local functions it names, as [(file, first, last)]}.
     pub functions: BTreeMap<String, Vec<(String, usize, usize)>>,
+    /// {id: the lines of the functions of `functions` that can run first when somebody calls it, as
+    /// [(file, first, last)]}. The first line of each one only opens it. In doubt an id is not here.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub entries: BTreeMap<String, Vec<(String, usize, usize)>>,
+    /// {file: the first and the last line of each function and closure in it}. In Python they start
+    /// after the `def`, which runs before a call.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bodies: BTreeMap<String, BTreeSet<(usize, usize)>>,
     pub observers: Vec<Observer>,
     /// The ids of the private functions.
     pub private: BTreeSet<String>,
@@ -310,6 +345,12 @@ pub struct Scan {
     /// has a call with no target.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_out: Vec<String>,
+    /// The hooks that the scan gives to each function, in the order of the source.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub doubts: Vec<Doubt>,
+    /// The Rust tasks that do work for a function, in the order of the source.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tasks: Vec<Task>,
 }
 
 /// The engine calls and the effect types in the source of a worker folder.

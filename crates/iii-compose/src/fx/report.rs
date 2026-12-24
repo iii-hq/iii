@@ -12,8 +12,9 @@ use std::sync::Arc;
 use iii_fx_scan::START;
 
 use super::json::{Json, Obj, py_str};
-use super::list::{Fault, errors_of};
+use super::list::{Checked, Fault, errors_of};
 use super::places::given_by;
+use super::refusals::Reasons;
 use crate::operation::Operation;
 
 /// The progress of one check: the events and the lines of its operation. With
@@ -68,13 +69,16 @@ impl Progress {
 
 /// The report of the demo: the list, the grades, and the check. A function
 /// with an ERROR has the grade of its `interface.json`: `unknown`.
-pub fn report(list: &Obj, errors: &[Fault], warnings: &[String]) -> Vec<String> {
-    let mut lines = list_lines(list);
+pub fn report(checked: &Checked) -> Vec<String> {
+    let mut lines = list_lines(&checked.list);
     lines.push(String::new());
-    lines.extend(grade_lines(list, errors));
+    lines.extend(grade_lines(
+        &checked.list,
+        &checked.errors,
+        &checked.reasons,
+    ));
     lines.push(String::new());
-    let texts: Vec<String> = errors.iter().map(|fault| fault.text.clone()).collect();
-    lines.extend(check_lines(&texts, warnings));
+    lines.extend(check_lines(&checked.error_texts(), &checked.warnings));
     lines
 }
 
@@ -235,6 +239,18 @@ pub fn list_lines(list: &Obj) -> Vec<String> {
                 "no type".into()
             };
             out.push(format!("   {evidence:<8} {:<40} {at}", effect_text(effect)));
+            for folder in effect
+                .get("made")
+                .and_then(Json::as_array)
+                .into_iter()
+                .flatten()
+            {
+                out.push(format!(
+                    "   {:<8}   made on the way: {}",
+                    "",
+                    py_str(folder)
+                ));
+            }
             if truthy(effect, "observer") {
                 out.push(format!(
                     "   {:<8}   the observer: {}",
@@ -250,8 +266,9 @@ pub fn list_lines(list: &Obj) -> Vec<String> {
     out
 }
 
-/// `print_grades` of the demo, with the ERRORs of each function.
-pub fn grade_lines(list: &Obj, errors: &[Fault]) -> Vec<String> {
+/// `print_grades` of the demo, with the ERRORs of each function, and with the `reasons` that a
+/// warning on other code of the worker gives.
+pub fn grade_lines(list: &Obj, errors: &[Fault], reasons: &Reasons) -> Vec<String> {
     let worker = list.get("worker").map(py_str).unwrap_or_default();
     let mut out = vec![
         format!("== the grade of each function of `{worker}`"),
@@ -296,11 +313,27 @@ pub fn grade_lines(list: &Obj, errors: &[Fault]) -> Vec<String> {
                 .into_iter()
                 .map(|(file, numbers)| format!("no case ran {file}:{numbers}")),
         );
+        let with_faults = data.get("with_faults").and_then(Json::as_array);
+        for one in with_faults
+            .unwrap_or_default()
+            .iter()
+            .filter_map(Json::as_obj)
+        {
+            notes.push(format!(
+                "only with a fault that the check made (case {}): {}:{}",
+                text(one, "case"),
+                text(one, "file"),
+                text(one, "lines")
+            ));
+        }
         if grade == "declared" && !data.contains_key("cases") {
             notes.push("no case calls it".into());
         }
         let blind = data.get("not_seen").and_then(Json::as_array);
         notes.extend(blind.unwrap_or_default().iter().map(py_str));
+        let reasons = reasons.get(function_id.as_str());
+        let reasons = reasons.into_iter().flatten();
+        notes.extend(reasons.map(|why| format!("at most declared: {why}")));
         let line = format!("   {grade:<10} {function_id:<24} {}", notes.join(" · "));
         out.push(line.trim_end().to_string());
     }
@@ -406,13 +439,22 @@ mod tests {
                 "stock::count": {"grade": "declared", "laws": [], "effects": []},
                 "stock::list": {"grade": "declared", "laws": [], "cases": 1, "effects": [],
                     "not_seen": ["its table t is on pg:5432: x"]},
+                "stock::add": {"grade": "declared", "laws": [], "cases": 1, "effects": []},
                 "stock::other": {"grade": "unknown", "laws": [], "effects": []}
             }}"#);
         let errors = [Fault {
             text: "e1".into(),
             functions: Some(vec!["stock::count".into()]),
         }];
-        let lines = report(&list, &errors, &[]);
+        let why = |id: &str| (id.to_string(), vec!["one".to_string(), "two".into()]);
+        let lines = report(&Checked {
+            list,
+            errors: errors.into(),
+            reasons: ["stock::count", "stock::add", "stock::other"]
+                .map(why)
+                .into(),
+            ..Checked::default()
+        });
         let want = [
             "== the list of `stock`: what each function does",
             "stock::reserve",
@@ -425,6 +467,7 @@ mod tests {
             "   declared   stock::reserve           states idempotent: not tested · no case ran main.go:50,53-54",
             "   unknown    stock::count             an ERROR in the check below: interface.json says unknown",
             "   declared   stock::list              its table t is on pg:5432: x",
+            "   declared   stock::add               at most declared: one · at most declared: two",
             "   unknown    stock::other             no source: the test reads no type",
             "",
             "== check: what the test saw has a type on a line that ran",

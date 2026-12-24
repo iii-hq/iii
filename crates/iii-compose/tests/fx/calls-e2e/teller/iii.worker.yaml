@@ -1,0 +1,8 @@
+iii: v1
+name: teller
+language: typescript
+manifest: package.json
+description: A worker with a loop that calls another worker, for fx::check with mocks of a run.
+
+scripts:
+  start: node src/worker.ts

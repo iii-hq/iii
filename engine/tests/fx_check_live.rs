@@ -13,6 +13,8 @@
 //! - `III_FX_LIVE_PROJECT`: a copy of the demo project. The check writes in it.
 //!   The builds are locked: give `notes` a `Cargo.lock`
 //!   (`cargo generate-lockfile`); `stock` needs Go 1.26 or `GOTOOLCHAIN=auto`.
+//!   `orders` needs `vendor/iii-sdk.tgz`, which is not in git: `pnpm pack` in
+//!   `sdk/packages/node/iii`, after the build of the SDK, makes it.
 //! - `III_FX_LIVE_WORKER`: the worker, default `audit`.
 //! - `III_FX_LIVE_INTERFACE`: the `interface.json` it must write.
 //! - `III_FX_SANDBOX_HOME`: the HOME of the adapter, with its images.

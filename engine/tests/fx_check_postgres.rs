@@ -25,11 +25,12 @@ use std::time::{Duration, Instant};
 use futures_util::{SinkExt, TryStreamExt};
 use iii_compose::fx::boundary::Boundary;
 use iii_compose::fx::error::FxError;
+use iii_compose::fx::fixtures::{self, read_files, run_in};
 use iii_compose::fx::gate::Sql;
 use iii_compose::fx::live::{SANDBOX_HOME_ENV, Settings};
 use iii_compose::fx::mocks::Destination;
+use iii_compose::fx::postgres::Fixture;
 use iii_compose::fx::postgres::server::{Databases, IMAGE, IMAGE_KEY};
-use iii_compose::fx::postgres::{Fixture, read_setups};
 use iii_compose::fx::report::Progress;
 use iii_compose::fx::run::DbSeen;
 use iii_compose::fx::stack::{ADAPTER_ENV, Options, Sandbox, Stack};
@@ -132,7 +133,7 @@ fn fixture(host: &str, database: &str, sql: &str) -> Fixture {
     let setup = "cases/setup.sql";
     std::fs::create_dir(worker.path().join("cases")).expect("a folder");
     std::fs::write(worker.path().join(setup), sql).expect("the setup file");
-    let mut fixture = [Fixture {
+    let mut fixture = [fixtures::Fixture::Postgres(Fixture {
         destination: Destination {
             host: host.into(),
             port: 5432,
@@ -140,10 +141,12 @@ fn fixture(host: &str, database: &str, sql: &str) -> Fixture {
         database: database.into(),
         setup: setup.into(),
         sql: Sql::default(),
-    }];
-    read_setups(worker.path(), &mut fixture).expect("the setup file");
-    let [fixture] = fixture;
-    fixture
+    })];
+    read_files(worker.path(), &mut fixture).expect("the setup file");
+    match fixture {
+        [fixtures::Fixture::Postgres(fixture)] => fixture,
+        [other] => panic!("a `{}` fixture", other.kind()),
+    }
 }
 
 /// Starts a stack with `fixtures` and gives both to `test`.
@@ -172,11 +175,13 @@ fn with_databases<F>(
         options.temp_root = root.path().to_path_buf();
         let mut stack = Stack::start(&options).await.expect("the stack");
         stack.start_sandbox(&sandbox).await.expect("the adapter");
-        // A jail has no user for Postgres.
-        stack.set_boundary(Boundary::Jail);
-        let refused = Databases::start(&stack, fixtures, &Progress::default()).await;
-        let refused = refused.err().expect("no jail").to_string();
-        assert!(refused.contains("need a VM"), "{refused}");
+        // A jail has no user for Postgres: the check stops when it knows its boundary.
+        let list = fixtures.iter().cloned().map(fixtures::Fixture::Postgres);
+        let list: Vec<_> = list.collect();
+        let refused = run_in(Boundary::Jail, &list).expect_err("no jail");
+        assert_eq!(refused.code(), "FX_NO_SANDBOX");
+        assert!(refused.to_string().contains("need a VM"), "{refused}");
+        run_in(Boundary::Vm, &list).expect("a VM");
         stack.set_boundary(Boundary::Vm);
         let began = Instant::now();
         let databases = Databases::start(&stack, fixtures, &Progress::default()).await;

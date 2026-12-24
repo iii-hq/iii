@@ -233,6 +233,8 @@ fn build_state(workers: &Path, to: &Path) -> PathBuf {
     let copy = to.join("workers");
     copy_tree(&workers.join("state"), &copy.join("state"));
     copy_tree(&workers.join("crates"), &copy.join("crates"));
+    // The check gives the build the shared crates only from the repository of the worker.
+    std::fs::create_dir(copy.join(".git")).expect(".git");
     let toolchain = workers.join("rust-toolchain.toml");
     if toolchain.is_file() {
         std::fs::copy(&toolchain, copy.join("rust-toolchain.toml")).expect("rust-toolchain.toml");

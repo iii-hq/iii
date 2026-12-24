@@ -13,15 +13,19 @@
 //! A call to another worker needs no type: the caller gets what the called
 //! function does ([`does`]).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
 
+use iii_fx_coverage::FileTotal;
 use iii_fx_scan::{Call, EFFECT, OTHER_ID, START, Type, Unread, Value};
 use indexmap::IndexMap;
 
 use super::databases::{not_listed_table, same_table};
 use super::json::{Json, Obj, dumps_sorted, py_repr, py_str};
 use super::places::{given_by, public};
+use super::refusals::shown;
 use super::run::{FileChange, Flow, Request, Step};
+use super::vm::{FOLDER_CREATED, WORK};
 use crate::fx_obj;
 
 /// The kinds of place of a thing that holds data.
@@ -120,6 +124,8 @@ pub enum Thing {
     },
     /// A write or a delete on the disk of the VM.
     File { access: String, path: String },
+    /// A folder that was not there before.
+    Folder { path: String },
     /// A call to a function of another worker.
     Call(String),
 }
@@ -154,6 +160,7 @@ impl Thing {
             Thing::File { access, path } => {
                 format!("('file', {}, {})", py_repr(access), py_repr(path))
             }
+            Thing::Folder { path } => format!("('file', 'write', {})", py_repr(path)),
             Thing::Call(function) => format!("('call', {})", py_repr(function)),
         }
     }
@@ -174,7 +181,8 @@ impl Thing {
                 port,
             } => format!("{access} of the table {table} on {host}:{port}"),
             Thing::File { access, path } => format!("{access} of the file {path}"),
-            Thing::Call(function) => format!("call {function}"),
+            Thing::Folder { path } => format!("write of the folder {path}"),
+            Thing::Call(function) => format!("call {}", shown(function)),
         }
     }
 }
@@ -186,6 +194,12 @@ pub fn not_listed(path: &str) -> Option<&'static str> {
         return Some("iii SDK");
     }
     None
+}
+
+/// Whether the effect says the HTTP method of a request to a host.
+pub fn has_method(effect: &Obj) -> bool {
+    let of_host = effect.contains_key("host") && !effect.contains_key("table");
+    of_host && kind_of(effect) != Some("connect")
 }
 
 /// The flows of a step as things. A flow to a destination whose mock got HTTP
@@ -217,11 +231,27 @@ pub fn things(found: &[Flow], requests: &[Request]) -> Vec<Thing> {
     out
 }
 
+/// The protocol of a connection with an operation that the check made fail. Nobody saw its
+/// statement or its method, and the library can refuse the next ones with no syscall. So a type
+/// that says more than the address does not explain it: another table can be missing.
+pub(super) const TRIED: &str = "tried";
+
+/// The operation of `flow` that the check made fail.
+pub(super) fn tried(flow: &Flow) -> Thing {
+    Thing::External {
+        protocol: TRIED.into(),
+        host: flow.host.clone(),
+        port: flow.port,
+    }
+}
+
 /// What the target did in a step: its flows, its tables on the test databases, its writes (not
 /// the SDK's), and its calls to functions that it did not have then: not in `mine`, or in
 /// `not_own`. In the order seen.
 pub fn seen_of(step: &Step, mine: &impl Fn(&str) -> bool) -> Vec<Thing> {
     let mut out = things(&step.found, &step.requests);
+    // What the check made fail on a connection: no other record has it.
+    out.extend(step.happened.tried_at.iter().map(tried));
     for db in &step.databases {
         out.extend(
             db.tables
@@ -236,12 +266,21 @@ pub fn seen_of(step: &Step, mine: &impl Fn(&str) -> bool) -> Vec<Thing> {
         );
     }
     out.extend(
+        // An operation that the check made fail is an effect that the worker tried. A folder that
+        // it did not make is not there: it is as a file.
         step.files
             .iter()
-            .filter(|FileChange { path, .. }| not_listed(path).is_none())
-            .map(|change| Thing::File {
-                access: change.access.clone(),
-                path: change.path.clone(),
+            .map(|change| (change, change.detail == FOLDER_CREATED))
+            .chain(step.happened.tried.iter().map(|change| (change, false)))
+            .filter(|(FileChange { path, .. }, _)| not_listed(path).is_none())
+            .map(|(change, is_folder)| match is_folder {
+                true => Thing::Folder {
+                    path: change.path.clone(),
+                },
+                false => Thing::File {
+                    access: change.access.clone(),
+                    path: change.path.clone(),
+                },
             }),
     );
     out.extend(
@@ -257,6 +296,60 @@ pub fn seen_of(step: &Step, mine: &impl Fn(&str) -> bool) -> Vec<Thing> {
         }
     }
     unique
+}
+
+/// The path of a type as the disk has it: a relative one, such as `sqlite:./data/a.db` in a
+/// configuration, starts in the folder where the worker starts. None for no path.
+fn on_disk(place: &str) -> Option<PathBuf> {
+    let mut out = PathBuf::from("/");
+    for part in Path::new(WORK).join(place).components() {
+        match part {
+            Component::Normal(name) => out.push(name),
+            Component::ParentDir => {
+                out.pop();
+            }
+            _ => {}
+        }
+    }
+    (!place.is_empty()).then_some(out)
+}
+
+/// The files and the folders that the effect names, in the test.
+fn paths_of(effect: &Obj) -> [Vec<PathBuf>; 2] {
+    let entries = effect.get("test_places").and_then(Json::as_array);
+    [("test_file", "file"), ("test_folder", "folder")].map(|(test, key)| {
+        let places: Vec<&Json> = match entries.filter(|_| effect.contains_key(key)) {
+            Some(places) => places.iter().collect(),
+            None => effect
+                .get(test)
+                .or_else(|| effect.get(key))
+                .into_iter()
+                .collect(),
+        };
+        let places = places.into_iter().filter_map(Json::as_str);
+        places.filter_map(on_disk).collect()
+    })
+}
+
+/// Whether the effect names the path, or a folder that has it.
+fn names_path(effect: &Obj, path: &str) -> bool {
+    let [files, folders] = paths_of(effect);
+    files.iter().any(|file| file == Path::new(path))
+        || folders
+            .iter()
+            .any(|folder| Path::new(path).starts_with(folder))
+}
+
+/// Whether the thing is only a new folder on the way to what the effect writes. A worker that makes
+/// its file in `data/` makes `data` too: the type explains it, but the test did not see the effect.
+pub fn is_on_the_way(effect: Option<&Obj>, seen: &Thing) -> bool {
+    let (Some(effect), Thing::Folder { path }) = (effect, seen) else {
+        return false;
+    };
+    let is_below = |place: &PathBuf| place.starts_with(path);
+    kind_of(effect) == Some("write")
+        && !names_path(effect, path)
+        && paths_of(effect).iter().flatten().any(is_below)
 }
 
 /// True when the effect of a type explains what the test saw. A type that names
@@ -297,7 +390,11 @@ pub fn covers(effect: Option<&Obj>, seen: &Thing) -> bool {
         }
         // A table is on the host of its store. Over TCP a read and a write look the same:
         // see `not_seen`.
-        Thing::External { host, port, .. } => at(host, *port),
+        Thing::External {
+            protocol,
+            host,
+            port,
+        } => at(host, *port) && (protocol != TRIED || kind == Some("connect")),
         // `UPDATE ... WHERE` and `DELETE ... WHERE` read their table, and the database does not
         // tell that read from another one: a type that writes or deletes explains it.
         Thing::Table {
@@ -311,20 +408,9 @@ pub fn covers(effect: Option<&Obj>, seen: &Thing) -> bool {
             let stated = effect.get("table").and_then(Json::as_str);
             same && at(host, *port) && stated.is_some_and(|stated| same_table(stated, table))
         }
-        Thing::File { access, path } => {
-            let places = |test: &str, key: &str| -> Vec<&str> {
-                let found = effect.contains_key(key);
-                match entries.filter(|_| found) {
-                    Some(places) => places.iter().filter_map(Json::as_str).collect(),
-                    None => pick(test, key).and_then(Json::as_str).into_iter().collect(),
-                }
-            };
-            let inside = places("test_file", "file").contains(&path.as_str())
-                || places("test_folder", "folder").iter().any(|folder| {
-                    path == folder
-                        || path.starts_with(&format!("{}/", folder.trim_end_matches('/')))
-                });
-            kind == Some(access.as_str()) && inside
+        Thing::File { access, path } => kind == Some(access.as_str()) && names_path(effect, path),
+        Thing::Folder { path } => {
+            kind == Some("write") && names_path(effect, path) || is_on_the_way(Some(effect), seen)
         }
         Thing::Call(function) => {
             kind == Some("call") && effect.get("function").and_then(Json::as_str) == Some(function)
@@ -387,6 +473,56 @@ pub fn ran_in(found: &Found, ran: Option<&Ran>) -> bool {
             .iter()
             .any(|&n| (first..=last).contains(&(n as usize)))
     })
+}
+
+/// The types with a line that has no count, as in the body of an `async fn` with `#[instrument]`,
+/// and none with a count: nobody knows of them if a line ran. `ran` and `total` are of the start: a
+/// line with a count has the same place in each step.
+pub fn with_no_count(
+    types: &[Found],
+    ran: Option<&Ran>,
+    total: &BTreeMap<String, FileTotal>,
+) -> BTreeSet<usize> {
+    let is_one = |found: &Found| {
+        let (first, last) = found.lines;
+        let is_in = |line: &u32| (first..=last).contains(&(*line as usize));
+        total.get(&found.file).is_some_and(|total| {
+            let has_count = |line: &u32| !total.no_count.contains(line);
+            let mut lines = total.partly.iter().chain(&total.not_run);
+            total.no_count.iter().any(is_in)
+                && !ran_in(found, ran)
+                && !lines.any(|(line, _)| is_in(line) && has_count(line))
+        })
+    };
+    (0..types.len()).filter(|&t| is_one(&types[t])).collect()
+}
+
+/// [`judge`], when nobody knows if a line of the types `no_count` ran: one of `own` explains what no
+/// other type of them does. Such a line counts as one that did not run, so its function is at most
+/// `declared`.
+pub fn judge_in_doubt(
+    types: &[Found],
+    own: &[usize],
+    seen: &[Thing],
+    ran: Option<&Ran>,
+    no_count: &BTreeSet<usize>,
+) -> (IndexMap<Thing, Vec<usize>>, Vec<usize>) {
+    let (mut judged, active) = judge(types, own, seen, ran);
+    explain_in_doubt(types, own, &mut judged, no_count);
+    (judged, active)
+}
+
+/// See [`judge_in_doubt`].
+pub fn explain_in_doubt(
+    types: &[Found],
+    own: &[usize],
+    judged: &mut IndexMap<Thing, Vec<usize>>,
+    no_count: &BTreeSet<usize>,
+) {
+    for (thing, by) in judged.iter_mut().filter(|(_, by)| by.is_empty()) {
+        let own = own.iter().filter(|t| no_count.contains(t));
+        by.extend(own.filter(|&&t| covers(types[t].effect.as_ref(), thing)));
+    }
 }
 
 /// What one step did against the types `own` of its function: {each thing seen:
@@ -876,6 +1012,115 @@ mod tests {
         // No coverage: every line counts.
         let (judged, active) = judge(&types, &[0, 1], &seen, None);
         assert_eq!((active.len(), judged[&seen[1]].clone()), (2, vec![1]));
+    }
+
+    fn written(path: &str) -> Thing {
+        Thing::File {
+            access: "write".into(),
+            path: path.into(),
+        }
+    }
+
+    fn made(path: &str) -> Thing {
+        Thing::Folder { path: path.into() }
+    }
+
+    #[test]
+    fn a_relative_path_starts_where_the_worker_starts() {
+        let file = |file: &str| obj(&format!(r#"{{"kind": "write", "file": "{file}"}}"#));
+        for (place, path) in [
+            ("./data/a.db", "/work/data/a.db"),
+            ("data/a.db", "/work/data/a.db"),
+            ("data/../b/./a.db", "/work/b/a.db"),
+            ("../a.db", "/a.db"),
+            ("/srv/../a.db", "/a.db"),
+        ] {
+            let effect = file(place);
+            assert!(covers(Some(&effect), &written(path)), "{place}");
+            assert!(!covers(Some(&effect), &written(&format!("{path}-wal"))));
+            assert!(!covers(Some(&effect), &written(&format!("/other{path}"))));
+        }
+        assert!(!covers(Some(&file("./data/a.db")), &written("/data/a.db")));
+        // A path that starts with `~` is not the home folder: the worker decides that.
+        assert!(!covers(Some(&file("~/a.db")), &written("/root/a.db")));
+
+        let folder = |folder: &str| obj(&format!(r#"{{"kind": "write", "folder": "{folder}"}}"#));
+        assert!(covers(Some(&folder("data")), &written("/work/data/a")));
+        assert!(!covers(Some(&folder("data")), &written("/work/database/a")));
+        assert!(covers(Some(&folder(".")), &written("/work/a")));
+        assert!(!covers(Some(&folder(".")), &written("/tmp/a")));
+        // No path is not each path.
+        assert!(!covers(Some(&folder("")), &written("/work/a")));
+        assert!(!covers(Some(&file("")), &made("/work")));
+
+        // The place of the test, and the place of each entry of a key with `*`.
+        let test = obj(r#"{"kind": "write", "file": "/srv/a", "test_file": "t/a"}"#);
+        assert!(covers(Some(&test), &written("/work/t/a")));
+        assert!(!covers(Some(&test), &written("/srv/a")));
+        let entries = obj(r#"{"kind": "write", "file": "x", "test_places": ["t/a", "/srv/b"]}"#);
+        for (path, is_its) in [("/work/t/a", true), ("/srv/b", true), ("/work/x", false)] {
+            assert_eq!(covers(Some(&entries), &written(path)), is_its, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_type_that_writes_explains_only_the_new_folders_on_its_way() {
+        let effects = [
+            r#"{"kind": "write", "file": "./data/one/a.db"}"#,
+            r#"{"kind": "write", "folder": "/work/data/one/a"}"#,
+            r#"{"kind": "write", "file": "x", "test_places": ["/tmp/b", "data/one/a.db"]}"#,
+        ];
+        for text in effects {
+            let effect = obj(text);
+            for path in ["/work/data", "/work/data/one"] {
+                assert!(covers(Some(&effect), &made(path)), "{text} {path}");
+                assert!(is_on_the_way(Some(&effect), &made(path)), "{text} {path}");
+                // A file in its place, or a delete, is another effect.
+                assert!(!covers(Some(&effect), &written(path)), "{text} {path}");
+                let deleted = Thing::File {
+                    access: "delete".into(),
+                    path: path.into(),
+                };
+                assert!(!covers(Some(&effect), &deleted), "{text} {path}");
+            }
+            for path in ["/work/data/two", "/work/dat", "/data", "/work/data/one/b"] {
+                assert!(!covers(Some(&effect), &made(path)), "{text} {path}");
+            }
+            assert!(!is_on_the_way(Some(&effect), &written("/work/data")));
+            for kind in ["read", "delete"] {
+                let other = obj(&text.replace("write", kind));
+                assert!(!covers(Some(&other), &made("/work/data")), "{kind}");
+            }
+        }
+        // The folder that a type names, and what is in it, shows the effect.
+        let folder = obj(r#"{"kind": "write", "folder": "data/"}"#);
+        for path in ["/work/data", "/work/data/one"] {
+            assert!(covers(Some(&folder), &made(path)));
+            assert!(!is_on_the_way(Some(&folder), &made(path)));
+        }
+        assert!(!covers(None, &made("/work/data")));
+    }
+
+    #[test]
+    fn only_a_folder_that_the_worker_made_is_a_new_folder() {
+        let change = |access: &str, detail: &str| FileChange {
+            access: access.into(),
+            path: "/work/data".into(),
+            detail: detail.into(),
+        };
+        let mut step = Step {
+            files: vec![change("write", FOLDER_CREATED)],
+            ..Step::default()
+        };
+        assert_eq!(seen_of(&step, &|_| false), [made("/work/data")]);
+        for (access, detail) in [("write", "changed"), ("write", "created")] {
+            step.files = vec![change(access, detail)];
+            assert_eq!(seen_of(&step, &|_| false), [written("/work/data")]);
+        }
+        // The check made it fail: there is no folder.
+        step.files.clear();
+        step.happened.tried = vec![change("write", FOLDER_CREATED)];
+        assert_eq!(seen_of(&step, &|_| false), [written("/work/data")]);
     }
 
     #[test]

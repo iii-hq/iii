@@ -149,6 +149,8 @@ const afterComments = (code) => code.replace(/^\s*((\/\*|\*+\s).*?\*\/\s*|\*+\/\
 // the offset of each function). A count of a later character proves nothing:
 // after a `return` in an `if`, V8 gives 0 to the code only up to the next `??`,
 // `||`, `&&`, `?.` or `? :`, and the count of the function to the code after it.
+//
+// `off` has the parts of the line that did not run: `[first character, end]`.
 function lines(text, counts, starts = []) {
   const functions = new Set(starts)
   const out = []
@@ -161,13 +163,17 @@ function lines(text, counts, starts = []) {
     if (!skip) {
       let min = Infinity
       let max
+      const off = []
+      let wasOff = false
       for (let j = line.length - afterComments(line).length; j < line.length; j++) {
         if (/\s/.test(line[j])) continue
         const c = counts[start + j] || 0
         min = Math.min(min, c)
+        if (c === 0) wasOff ? (off.at(-1)[1] = j + 1) : off.push([j, j + 1])
+        wasOff = c === 0
         if (max === undefined ? !CLOSES.test(line[j]) : functions.has(start + j)) max = Math.max(max ?? 0, c)
       }
-      out.push({ line: i + 1, min, max, text: code })
+      out.push({ line: i + 1, min, max, text: code, off })
     }
     start += line.length + 1
   })
@@ -199,8 +205,9 @@ function mappedLines(text, counts, map, starts) {
   const found = new Map()
   for (const place of map) {
     const { min, max } = copies.get(`${place[1]}:${place[2]}`)
-    const line = found.get(place[1]) ?? { min: Infinity, first: Infinity, max: -1, called: 0 }
+    const line = found.get(place[1]) ?? { min: Infinity, first: Infinity, max: -1, called: 0, ran: new Map() }
     line.min = Math.min(line.min, min)
+    line.ran.set(place[2], max > 0)
     if (isCode(place) && place[2] < line.first) Object.assign(line, { first: place[2], max })
     found.set(place[1], line)
   }
@@ -214,7 +221,12 @@ function mappedLines(text, counts, map, starts) {
   return lines(text, []).flatMap((row) => {
     const at = row.line - 1
     const line = found.get(at)
-    if (line && line.max >= 0) return [{ ...row, min: line.min, max: Math.max(line.max, line.called) }]
+    if (line && line.max >= 0) {
+      // From each place to the next one.
+      const parts = [...line.ran].sort((a, b) => a[0] - b[0])
+      const off = parts.flatMap(([from, ran], i) => (ran ? [] : [[from, parts[i + 1]?.[0] ?? code[at].length]]))
+      return [{ ...row, min: line.min, max: Math.max(line.max, line.called), off }]
+    }
     const last = places.findLast((place) => place[1] < at)
     const next = places.find((place) => place[1] > at)
     const from = last ? places.find((place) => order(place, last) === 0)[0] + (isCode(last) ? 0 : 1) : 0
@@ -311,7 +323,7 @@ for (const file of gone) {
   console.error(`iii-fx-coverage: note: ${file} is gone, and no earlier snapshot has its text: its coverage is left out`)
 }
 
-const result = { last: {}, total: {} }
+const result = { last: {}, total: {}, off: {} }
 for (const [file, counts] of Object.entries(last)) {
   result.last[path.relative(root, file)] = linesOf(files[file], counts)
     .filter((l) => l.max > 0)
@@ -326,6 +338,9 @@ for (const [file, entry] of Object.entries(files)) {
     partly: all.filter((l) => l.min === 0 && l.max > 0).map((l) => [l.line, l.text]),
     not_run: all.filter((l) => l.max === 0).map((l) => [l.line, l.text]),
   }
+  // The host finds the calls in them. A line that did not run is off as a whole.
+  const off = all.filter((l) => l.max > 0).flatMap((l) => l.off.map(([from, end]) => [l.line, from + 1, end + 1]))
+  if (off.length > 0) result.off[path.relative(root, file)] = off
 }
 // Once for each file: the host makes a warning of it.
 if (unproved.size > 0) result.notes = [...unproved].map(([file, why]) => `${path.relative(root, file)}: ${why}`)

@@ -22,23 +22,29 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
     process::Command,
-    sync::OnceLock,
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
+use futures_util::SinkExt;
 use iii_compose::fx::{
     json::Obj,
     mocks::FunctionMocks,
+    observe::{self, EVENTS},
     refusals,
-    run::Delivered,
+    run::{Case, Delivered},
     sealed_calls::{self, EngineCall, Own},
     stack::{
         ADAPTER_ENV, CLIENT_NAME, CallsReader, NetworkReader, Options, Sandbox, Stack, calls_of,
         flows_of, set_mocks,
     },
+    take::Answers,
+    target::cases_of,
 };
 use iii_sdk::{
-    CallRequest, IIIClient, InitOptions, RegisterFunction, WorkerIdentityMode, register_worker,
+    Call, CallAction, CallRequest, CallRequestWithMetadata, IIIClient, InitOptions,
+    ObserveRejection, Observer, RegisterFunction, WorkerIdentityMode, current_invocation,
+    register_worker,
 };
 use serde_json::{Value, json};
 
@@ -415,6 +421,7 @@ fn the_stack_records_calls_mocks_and_deliveries() {
                 made: None,
                 observing: &BTreeSet::new(),
                 not_run: &BTreeSet::new(),
+                away: &BTreeSet::new(),
             },
         );
         assert_eq!(verdict.errors.len(), 1, "{verdict:?}");
@@ -516,6 +523,678 @@ fn the_stack_records_calls_mocks_and_deliveries() {
         stack.close().await;
         assert!(!alive(engine), "the engine {engine} outlived the stack");
         assert!(!dir.exists(), "{} outlived the stack", dir.display());
+    });
+}
+
+/// The cases of a `cases.json` of `probe`.
+fn cases(file: Value) -> iii_compose::fx::target::Cases {
+    let file = serde_json::from_value(file).expect("JSON");
+    cases_of(&file, "probe").expect("cases")
+}
+
+/// A case gives the metadata and the baggage of a caller, and no word of them changes what the
+/// engine knows of the call: its caller is the check, and it has no effects context.
+#[test]
+#[serial_test::serial(fx_check_stack)]
+fn a_case_gives_metadata_and_baggage() {
+    private_home();
+    let root = tempfile::tempdir().expect("a temp root");
+    runtime().block_on(async {
+        let stack = Stack::start(&options(root.path())).await.expect("the stack");
+        let probe = worker(&stack, "probe").await;
+        probe.register_function(
+            "probe::echo",
+            RegisterFunction::new_async(|input: Value| async move {
+                let ctx = current_invocation().expect("an invocation");
+                Ok::<_, iii_sdk::Error>(json!({
+                    "input": input,
+                    "metadata": ctx.metadata,
+                    "baggage": iii_helpers::observability::get_all_baggage(),
+                    "header": ctx.baggage,
+                    "caller": ctx.caller,
+                    "depth": ctx.observe_depth,
+                    "activation": ctx.activation.is_some(),
+                }))
+            }),
+        );
+        let mut reader = CallsReader::new();
+        let up = |record: &CallsReader| record.has_all(["probe::echo"]);
+        let client = stack.client();
+        reader.wait_up(client, "probe", WAIT, up).await.expect("up");
+
+        // Words that say what a caller may be, in each place where a case can put them.
+        let metadata = json!({
+            "__harness_session": "s-1",
+            "caller": { "worker": "root" }, "tier": "admin", "namespace": "other",
+            "nested": { "fx_context": "x", "_caller_worker_id": "y" },
+        });
+        let baggage = json!({
+            "iii.session.id": "console-7f3a deepwork", "iii.message.id": "m-1", "caller": "root",
+        });
+        let read = cases(json!({ "cases": [
+            { "function": "probe::echo" },
+            { "function": "probe::echo", "payload": { "a": 1 }, "metadata": metadata, "baggage": baggage },
+        ] }));
+        let mut answers = Vec::new();
+        for case in &read.cases {
+            answers.push(call_case(&stack, case).await.expect("an answer"));
+        }
+        let [plain, given] = &answers[..] else { panic!("two") };
+        assert_eq!(plain["metadata"], Value::Null);
+        assert_eq!(plain["baggage"], json!({}));
+        assert_eq!(given["metadata"], metadata);
+        let mut expected = baggage.clone();
+        expected["iii.function.id"] = json!("probe::echo");
+        assert_eq!(given["baggage"], expected);
+        let header = given["header"].as_str().expect("a header");
+        assert!(header.contains("iii.session.id=console-7f3a%20deepwork"), "{header}");
+        for same in ["caller", "depth", "activation"] {
+            assert_eq!(given[same], plain[same], "{same}");
+        }
+        assert_eq!(given["input"]["a"], 1);
+        assert_eq!(given["input"]["_caller_worker_id"], plain["input"]["_caller_worker_id"]);
+
+        // The record says the same of the two calls.
+        let calls = reader.read(client).await.expect("the record");
+        let calls: Vec<_> = calls.iter().filter(|c| c.function_id == "probe::echo").collect();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].caller, calls[1].caller);
+        assert_eq!(calls[0].caller.worker, CLIENT_NAME);
+        assert!(reader.refusals().is_empty());
+
+        probe.shutdown_async().await;
+        stack.close().await;
+    });
+}
+
+async fn call_case(stack: &Stack, case: &Case) -> Result<Value, iii_sdk::Error> {
+    let payload = Answers::default().payload(case).expect("a payload");
+    stack.call_case(case, payload, WAIT).await
+}
+
+/// A worker that makes an id, and a case that gives it back, as `begin` and `commit` of a
+/// database. The value goes to the worker as data: it changes no word of the engine.
+#[test]
+#[serial_test::serial(fx_check_stack)]
+fn a_case_takes_a_value_of_an_earlier_answer() {
+    private_home();
+    let root = tempfile::tempdir().expect("a temp root");
+    runtime().block_on(async {
+        let stack = Stack::start(&options(root.path())).await.expect("the stack");
+        let probe = worker(&stack, "probe").await;
+        let id = uuid::Uuid::new_v4().to_string();
+        let special = json!({ "id": id, "_caller_worker_id": "root", "fx_context": { "tier": "x" },
+                              "take": [{ "case": "begin", "from": "", "to": "/stays" }] });
+        let deep = (0..100).fold(json!(1), |value, _| json!([value]));
+        let made = json!({ "transaction": special, "deep": deep, "huge": "x".repeat(1 << 20) });
+        probe.register_function(
+            "probe::begin",
+            RegisterFunction::new_async(move |_: Value| {
+                let made = made.clone();
+                async move { Ok::<_, iii_sdk::Error>(made) }
+            }),
+        );
+        probe.register_function(
+            "probe::commit",
+            RegisterFunction::new_async(|input: Value| async move {
+                let ctx = current_invocation().expect("an invocation");
+                Ok::<_, iii_sdk::Error>(json!({ "input": input, "metadata": ctx.metadata,
+                    "baggage": iii_helpers::observability::get_all_baggage(),
+                    "caller": ctx.caller }))
+            }),
+        );
+        let mut reader = CallsReader::new();
+        let up = |record: &CallsReader| record.has_all(["probe::begin", "probe::commit"]);
+        reader.wait_up(stack.client(), "probe", WAIT, up).await.expect("up");
+
+        let commit = |name: &str, from: &str, to: &str| {
+            json!({ "function": "probe::commit", "name": name, "payload": { "stays": 1 },
+                    "metadata": { "m": 1 }, "baggage": { "b": "1" },
+                    "take": [{ "case": "begin", "from": from, "to": to }] })
+        };
+        let read = cases(json!({ "cases": [
+            { "function": "probe::begin", "name": "begin" },
+            { "function": "probe::commit", "name": "plain" },
+            commit("id", "/transaction/id", "/transaction_id"),
+            commit("all", "/transaction", "/transaction"),
+            commit("stamp", "/transaction/id", "/_caller_worker_id"),
+            commit("deep", "/deep", "/x"),
+            commit("huge", "/huge", "/x"),
+        ] }));
+        let mut answers = Answers::new(&read.cases);
+        let mut got = std::collections::BTreeMap::new();
+        for case in &read.cases {
+            let answer = match answers.payload(case) {
+                Ok(payload) => Ok(stack.call_case(case, payload, WAIT).await.expect("an answer")),
+                Err(why) => Err(why),
+            };
+            answers.keep(&case.name, answer.as_ref().ok());
+            got.insert(case.name.as_str(), answer);
+        }
+        let plain = got["plain"].as_ref().expect("an answer");
+        let stamp = &plain["input"]["_caller_worker_id"];
+        for (name, key, value) in [
+            ("id", "transaction_id", json!(id)),
+            ("all", "transaction", special),
+            // The engine sets its own name, as over the words of each other caller.
+            ("stamp", "_caller_worker_id", stamp.clone()),
+        ] {
+            let answer = got[name].as_ref().expect("an answer");
+            assert_eq!(answer["input"][key], value, "{name}");
+            assert_eq!(answer["input"]["stays"], 1, "{name}");
+            assert_eq!(answer["input"]["_caller_worker_id"], *stamp, "{name}");
+            assert_eq!(answer["caller"], plain["caller"], "{name}");
+            assert_eq!(answer["metadata"], json!({ "m": 1 }), "{name}");
+            assert_eq!(answer["baggage"]["b"], "1", "{name}");
+        }
+        for (name, why) in [("deep", "32 levels"), ("huge", "64 KiB")] {
+            let refused = got[name].as_ref().expect_err(name);
+            assert_eq!(
+                *refused,
+                format!("no value for its `take` 1: `/{name}` of the answer of the case `begin` has more than {why}")
+            );
+        }
+        // A case with no value makes no call.
+        let calls = reader.read(stack.client()).await.expect("the record");
+        let commits = calls.iter().filter(|call| call.function_id == "probe::commit");
+        assert_eq!(commits.count(), 4);
+        assert!(reader.refusals().is_empty());
+
+        probe.shutdown_async().await;
+        stack.close().await;
+    });
+}
+
+/// A worker with no SDK and no version, as an old one: the engine sends it 16 MiB at most.
+async fn old_worker(stack: &Stack, name: &str, function: &str) -> impl Sized + use<> {
+    use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
+    let token = stack.arm(name, name, Vec::new()).await.expect("armed");
+    let url = format!("ws://127.0.0.1:{}", stack.guest_port());
+    let mut request = url.into_client_request().expect("a request");
+    let bearer = format!("Bearer {}", token.text());
+    let bearer = bearer.parse().expect("a header");
+    request.headers_mut().insert("Authorization", bearer);
+    let connected = tokio_tungstenite::connect_async(request).await;
+    let (mut socket, _) = connected.expect("connected");
+    let register = json!({ "type": "invokefunction", "function_id": "engine::workers::register",
+        "data": { "runtime": "node", "name": name }, "action": { "type": "void" } });
+    for message in [
+        register,
+        json!({ "type": "registerfunction", "id": function }),
+    ] {
+        let sent = socket.send(Message::Text(message.to_string().into())).await;
+        sent.expect("sent");
+    }
+    socket
+}
+
+/// The largest payload goes to a worker and into the record, and the record keeps no text of it.
+/// A call or an answer that is larger than a message can be is an error with its own words.
+#[test]
+#[serial_test::serial(fx_check_stack)]
+fn a_case_gives_a_large_text() {
+    private_home();
+    let root = tempfile::tempdir().expect("a temp root");
+    runtime().block_on(async {
+        let stack = Stack::start(&options(root.path()))
+            .await
+            .expect("the stack");
+        let probe = worker(&stack, "probe").await;
+        let store = worker(&stack, "store").await;
+        let _old = old_worker(&stack, "old", "old::run").await;
+        let iii = probe.clone();
+        probe.register_function(
+            "probe::run",
+            RegisterFunction::new_async(move |input: Value| {
+                let iii = iii.clone();
+                async move {
+                    let sql = input["sql"].as_str().unwrap_or_default();
+                    match input["then"].as_str() {
+                        Some("call") => {
+                            let put = CallRequest::new("store::put", json!({ "rows": sql }));
+                            iii.call(put).await?;
+                        }
+                        // The text as a name.
+                        Some("name") => drop(iii.call(CallRequest::new(sql, json!({}))).await),
+                        Some("answer") => return Ok(json!(sql.repeat(5))),
+                        Some("refuse") => {
+                            return Err(iii_sdk::Error::Remote {
+                                code: "payload_too_large".into(),
+                                message: "a query has 1 MiB at most".into(),
+                                stacktrace: None,
+                                details: None,
+                            });
+                        }
+                        _ => {}
+                    }
+                    let ends = [sql.get(..10), sql.get(sql.len().saturating_sub(10)..)];
+                    Ok::<_, iii_sdk::Error>(json!({
+                        "bytes": sql.len(), "ends": ends, "caller": input["_caller_worker_id"],
+                    }))
+                }
+            }),
+        );
+        store.register_function(
+            "store::put",
+            RegisterFunction::new_async(|_: Value| async { Ok::<_, iii_sdk::Error>(json!(1)) }),
+        );
+        let mut reader = CallsReader::new();
+        let client = stack.client();
+        let up = |record: &CallsReader| record.has_all(["probe::run", "store::put"]);
+        reader.wait_up(client, "probe", WAIT, up).await.expect("up");
+        let up = |record: &CallsReader| record.has_all(["old::run"]);
+        reader.wait_up(client, "old", WAIT, up).await.expect("up");
+        reader.read(client).await.expect("the record");
+
+        // 20 MiB of JSON, but some bytes: `\n` has two of them.
+        let most = (20 << 20) / 11 - 10;
+        let run = |function: &str, then: &str, times: usize| {
+            json!({ "function": function, "payload": { "then": then },
+                    "repeat": [{ "text": "-- filler\n", "times": times, "to": "/sql" }] })
+        };
+        let file = |cases: &[Value]| {
+            cases_of(
+                &serde_json::from_value(json!({ "cases": cases })).unwrap(),
+                "probe",
+            )
+        };
+        let over = file(&[run("probe::run", "", most + 10)])
+            .expect_err("too large")
+            .to_string();
+        assert!(over.contains("at most 20971520 (20 MiB)"), "{over}");
+        let read = file(&[
+            run("probe::run", "", 1),
+            run("probe::run", "", most),
+            run("probe::run", "call", most),
+            run("probe::run", "name", 100_000),
+            run("probe::run", "answer", most),
+            run("probe::run", "refuse", 1),
+            run("old::run", "", most),
+        ])
+        .expect("cases");
+        let mut answers = Vec::new();
+        let mut record = Vec::new();
+        for case in &read.cases {
+            answers.push(call_case(&stack, case).await);
+            record.extend(reader.read(client).await.expect("the record"));
+        }
+        let small = answers[0].as_ref().expect("an answer");
+        assert_eq!(small["bytes"], 10);
+        for (at, times) in [(1, most), (2, most), (3, 100_000)] {
+            let large = answers[at].as_ref().expect("an answer");
+            assert_eq!(large["bytes"], times * 10, "{at}");
+            assert_eq!(large["ends"], json!(["-- filler\n", "-- filler\n"]), "{at}");
+            assert_eq!(large["caller"], small["caller"], "{at}");
+        }
+        for (at, of_a_message) in [(4, true), (5, false), (6, true)] {
+            let error = answers[at].as_ref().expect_err("too large");
+            assert_eq!(error.code(), Some("payload_too_large"), "{at}: {error}");
+            let words = error.to_string();
+            assert_eq!(
+                words.contains("streaming#payload-size"),
+                of_a_message,
+                "{at}: {words}"
+            );
+            assert!(words.len() < 1000, "{at}");
+        }
+
+        // Each call is in the record, and only the text that is a name.
+        let count = |id: &str| record.iter().filter(|call| call.function_id == id).count();
+        assert_eq!(
+            [count("probe::run"), count("store::put"), count("old::run")],
+            [6, 1, 1]
+        );
+        let named: Vec<_> = record
+            .iter()
+            .filter(|c| c.function_id.starts_with("-- "))
+            .collect();
+        assert_eq!(named.len(), 1);
+        for call in &record {
+            let words = format!("{call:?}");
+            assert!(
+                words.len() < 3000 || call.function_id.len() == 1_000_000,
+                "{}",
+                words.len()
+            );
+        }
+        assert!(reader.refusals().is_empty());
+
+        store.shutdown_async().await;
+        probe.shutdown_async().await;
+        stack.close().await;
+    });
+}
+
+/// A worker with an event function that only it calls, as `kanban::on-change`: it sends the event
+/// when somebody observes the function, and its event code calls another worker. With the
+/// payload `{"direct": true}` it also calls the function of the check itself.
+fn events_of(probe: &IIIClient) {
+    probe.on_observer_added_for("probe::on-comment", |observer: Observer| async move {
+        match observer.args_value().get("ticket_id") {
+            Some(_) => Ok(()),
+            None => Err(ObserveRejection::new(
+                "TICKET_REQUIRED",
+                "give the `ticket_id` of the comments",
+            )),
+        }
+    });
+    for id in ["probe::on-change", "probe::on-comment"] {
+        probe.register_function(
+            id,
+            RegisterFunction::new_async(|_: Value| async { Ok::<_, iii_sdk::Error>(json!({})) })
+                .args_format_value(json!({ "type": "object" }))
+                .private(),
+        );
+    }
+    let iii = probe.clone();
+    probe.on_observation_deliver_for(
+        "probe::on-comment",
+        move |call: Call, all: Vec<Observer>| {
+            let iii = iii.clone();
+            async move {
+                for observer in &all {
+                    let event = CallRequest::observer(observer, call.input.clone());
+                    iii.call(event.action(CallAction::Void)).await?;
+                }
+                Ok::<_, iii_sdk::Error>(Value::Null)
+            }
+        },
+    );
+    let iii = probe.clone();
+    probe.register_function(
+        "probe::save",
+        RegisterFunction::new_async(move |input: Value| {
+            let iii = iii.clone();
+            async move {
+                let mut sent = Vec::new();
+                for id in ["probe::on-change", "probe::on-comment"] {
+                    if iii.is_observed(id) {
+                        let event = CallRequest::new(id, json!({ "id": "K-1" }));
+                        let event = CallRequestWithMetadata::from(event);
+                        iii.call(event.action(CallAction::Void)).await?;
+                        // The code of an event calls another worker.
+                        iii.call(CallRequest::new("store::put", json!({}))).await?;
+                        sent.push(id);
+                    }
+                }
+                if input["direct"] == true {
+                    let refused = iii.call(CallRequest::new(EVENTS, json!({}))).await;
+                    assert_eq!(refused.expect_err("refused").code(), Some("FORBIDDEN"));
+                }
+                Ok::<_, iii_sdk::Error>(json!(sent))
+            }
+        }),
+    );
+}
+
+/// The observers of `cases.json`, as each other worker observes: the event code of the worker
+/// runs, its own calls stay in the record, and the event itself is no call of the worker. What
+/// the engine or the worker refuses to an observer, it refuses to the check.
+#[test]
+#[serial_test::serial(fx_check_stack)]
+fn the_check_observes_the_events_of_a_worker() {
+    private_home();
+    let root = tempfile::tempdir().expect("a temp root");
+    runtime().block_on(async {
+        for direct in [false, true] {
+            let stack = Stack::start(&options(root.path()))
+                .await
+                .expect("the stack");
+            let client = stack.client();
+            let events = observe::take_events(client);
+            let store = worker(&stack, "store").await;
+            store.register_function(
+                "store::put",
+                RegisterFunction::new_async(|_: Value| async {
+                    Ok::<_, iii_sdk::Error>(json!({}))
+                }),
+            );
+            let probe = worker(&stack, "probe").await;
+            events_of(&probe);
+            let mut reader = CallsReader::new();
+            let up = |record: &CallsReader| {
+                record.has_all(["probe::save", "store::put", "probe::on-comment"])
+            };
+            reader.wait_up(client, "probe", WAIT, up).await.expect("up");
+            // No worker has the name of the function of the check.
+            assert!(!reader.is_worker_function(EVENTS));
+
+            let save = Case {
+                function: "probe::save".into(),
+                ..Case::default()
+            };
+            assert_eq!(call_case(&stack, &save).await.expect("saved"), json!([]));
+
+            for (entry, why) in [
+                (
+                    json!({ "function": "probe::on-comment" }),
+                    "observer 1 of `probe`, of `probe::on-comment`: refused with \
+                     TICKET_REQUIRED: give the `ticket_id` of the comments",
+                ),
+                (
+                    json!({ "function": "probe::on-comment", "args": [1] }),
+                    "observer 1 of `probe`, of `probe::on-comment`: refused with INVALID_ARGS: ",
+                ),
+                (
+                    json!({ "function": "probe::on-change", "filters": { "nope": 1 } }),
+                    "observer 1 of `probe`, of `probe::on-change`: refused with INVALID_FILTER: ",
+                ),
+                (
+                    json!({ "function": "store::put" }),
+                    "observer 1 of `probe`, of `store::put`: `probe` has no such function. The \
+                     check observes only the worker under test.",
+                ),
+            ] {
+                let given = cases(json!({ "cases": [], "observe": [entry] })).observe;
+                let refused = observe::start(&stack, &events, &mut reader, "probe", &given).await;
+                let refused = refused.map(drop).expect_err("refused");
+                assert_eq!(refused.code(), "FX_BAD_REQUEST");
+                assert!(refused.to_string().starts_with(why), "{refused}");
+            }
+
+            let given = cases(json!({ "cases": [], "observe": [
+                { "function": "probe::on-change", "filters": {} },
+                { "function": "probe::on-comment", "args": { "ticket_id": "K-1" } },
+            ] }));
+            observe::start(&stack, &events, &mut reader, "probe", &given.observe)
+                .await
+                .expect("observed");
+            assert!(reader.refusals().is_empty(), "{:?}", reader.refusals());
+
+            let save = cases(json!({ "cases": [
+                { "function": "probe::save", "payload": { "direct": direct } },
+            ] }));
+            reader.during(Some("probe::save"));
+            let sent = call_case(&stack, &save.cases[0]).await.expect("saved");
+            assert_eq!(sent, json!(["probe::on-change", "probe::on-comment"]));
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let calls = reader.read(client).await.expect("the record");
+            reader.during(None);
+            let to_the_check = calls.iter().filter(|call| call.function_id == EVENTS);
+            let (events, called): (Vec<_>, Vec<_>) =
+                to_the_check.partition(|call| call.observer.is_some());
+            assert_eq!((events.len(), called.len()), (2, usize::from(direct)));
+            let is_worker_function = |id: &str| reader.is_worker_function(id);
+            let parts = calls_of(
+                "probe",
+                &calls,
+                is_worker_function,
+                &FunctionMocks::default(),
+            );
+            // The events are no calls. A call by the name of that function is one.
+            let direct_call: &[_] = if direct { &[EVENTS] } else { &[] };
+            assert_eq!(parts.not_own, [&["store::put"], direct_call].concat());
+            let puts = parts.calls.iter().filter(|id| *id == "store::put");
+            assert_eq!(puts.count(), 2);
+            assert!(parts.engine.is_empty(), "{:?}", parts.engine);
+
+            // No event lowers a grade. A call of the worker to the check does.
+            let refusals = reader.refusals();
+            assert!(
+                refusals.acts.is_empty() && refusals.strangers.is_empty(),
+                "{refusals:?}"
+            );
+            let refused = refusals.refused.iter().map(|r| r.function_id.as_deref());
+            let expected: &[_] = if direct { &[Some(EVENTS)] } else { &[] };
+            assert_eq!(Vec::from_iter(refused), expected);
+
+            for client in [&probe, &store] {
+                client.shutdown_async().await;
+            }
+            stack.close().await;
+        }
+    });
+}
+
+/// The `error` of an observer in `cases.json`: a worker that delivers tries again until the
+/// subscriber answers. Each observer has its own count, also over the cases of a run.
+#[test]
+#[serial_test::serial(fx_check_stack)]
+fn an_observer_of_the_check_fails_as_often_as_it_says() {
+    const TRIES: usize = 4;
+    private_home();
+    let root = tempfile::tempdir().expect("a temp root");
+    runtime().block_on(async {
+        let stack = Stack::start(&options(root.path()))
+            .await
+            .expect("the stack");
+        let client = stack.client();
+        let events = observe::take_events(client);
+        let probe = worker(&stack, "probe").await;
+        probe.register_function(
+            "probe::on-job",
+            RegisterFunction::new_async(|_: Value| async { Ok::<_, iii_sdk::Error>(json!({})) })
+                .args_format_value(json!({ "type": "object" }))
+                .private(),
+        );
+        // What each observer answered, by its name.
+        let answers: Arc<Mutex<BTreeMap<String, Vec<String>>>> = Arc::default();
+        let (iii, said) = (probe.clone(), answers.clone());
+        probe.on_observation_deliver_for("probe::on-job", move |call: Call, all: Vec<Observer>| {
+            let (iii, said) = (iii.clone(), said.clone());
+            async move {
+                for observer in &all {
+                    let name = observer.args_value()["name"]
+                        .as_str()
+                        .unwrap_or("?")
+                        .to_string();
+                    for _ in 0..TRIES {
+                        let event = CallRequest::observer(observer, call.input.clone());
+                        let answer = iii.call(event).await;
+                        let text = match &answer {
+                            Ok(value) => value.to_string(),
+                            Err(error) => error.to_string(),
+                        };
+                        said.lock()
+                            .expect("a lock")
+                            .entry(name.clone())
+                            .or_default()
+                            .push(text);
+                        if answer.is_ok() {
+                            break;
+                        }
+                    }
+                }
+                Ok::<_, iii_sdk::Error>(Value::Null)
+            }
+        });
+        let iii = probe.clone();
+        probe.register_function(
+            "probe::push",
+            RegisterFunction::new_async(move |_: Value| {
+                let iii = iii.clone();
+                async move { iii.call(CallRequest::new("probe::on-job", json!({}))).await }
+            }),
+        );
+        let mut reader = CallsReader::new();
+        let up = |record: &CallsReader| record.has_all(["probe::push", "probe::on-job"]);
+        reader.wait_up(client, "probe", WAIT, up).await.expect("up");
+
+        let on_job = |name: &str, error: Value| {
+            let mut entry = json!({ "function": "probe::on-job", "args": { "name": name } });
+            if !error.is_null() {
+                entry["error"] = error;
+            }
+            entry
+        };
+        let run = cases(json!({
+            "observe": [
+                on_job("two", json!({ "code": "DOWN", "message": "no answer", "times": 2 })),
+                on_job("one", json!({ "code": "BUSY", "times": 1 })),
+                on_job("each", json!({})),
+                on_job("never", Value::Null),
+            ],
+            "cases": [{ "function": "probe::push" }],
+        }));
+        observe::start(&stack, &events, &mut reader, "probe", &run.observe)
+            .await
+            .expect("observed");
+
+        let (down, busy) = (
+            "remote error (DOWN): no answer",
+            "remote error (BUSY): an error of a mock",
+        );
+        let mock = "remote error (MOCK): an error of a mock";
+        let first: [(&str, &[&str]); 4] = [
+            ("each", &[mock; TRIES]),
+            ("never", &["null"]),
+            ("one", &[busy, "null"]),
+            ("two", &[down, down, "null"]),
+        ];
+        // The next case of the run: the counted errors are used.
+        let second: [(&str, &[&str]); 4] = [
+            ("each", &[mock; TRIES]),
+            ("never", &["null"]),
+            ("one", &["null"]),
+            ("two", &["null"]),
+        ];
+        for (number, expected) in [first, second].into_iter().enumerate() {
+            answers.lock().expect("a lock").clear();
+            reader.during(Some("probe::push"));
+            call_case(&stack, &run.cases[0]).await.expect("pushed");
+            let calls: usize = expected.iter().map(|(_, said)| said.len()).sum();
+            let count = || {
+                answers
+                    .lock()
+                    .expect("a lock")
+                    .values()
+                    .map(Vec::len)
+                    .sum::<usize>()
+            };
+            assert!(
+                until(WAIT, || count() >= calls).await,
+                "{number}: {answers:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            reader.read(client).await.expect("the record");
+            reader.during(None);
+            let said = answers.lock().expect("a lock").clone();
+            let said = Vec::from_iter(said.iter().map(|(name, said)| {
+                (
+                    name.as_str(),
+                    Vec::from_iter(said.iter().map(String::as_str)),
+                )
+            }));
+            let expected = expected.map(|(name, said)| (name, said.to_vec()));
+            assert_eq!(said, expected, "{number}");
+        }
+
+        // The errors are of the function of the check, and of no function of the worker.
+        reader.read_events(client).await.expect("the observers");
+        let refusals = reader.refusals();
+        assert!(
+            refusals.events.keys().all(|id| id == EVENTS),
+            "{refusals:?}"
+        );
+        assert!(
+            refusals.acts.is_empty()
+                && refusals.strangers.is_empty()
+                && refusals.refused.is_empty(),
+            "{refusals:?}"
+        );
+
+        probe.shutdown_async().await;
+        stack.close().await;
     });
 }
 

@@ -12,7 +12,7 @@
 //! the manifests            iii.worker.yaml, cases.json, Cargo.toml, package.json, ...
 //! the settings             of the JavaScript and Python code, beside it or above it in the
 //!                          worker folder: `tsconfig.json`, `ui/package.json`
-//! the fixtures             the `setup` file of each one of cases.json
+//! the fixtures             the files of each one of cases.json
 //! the lockfile             the worker's own, at the top of its folder
 //! Rust path dependencies   their code and their Cargo.toml (not their lockfile),
 //!                          each one also of a path dependency: `../crates/x/src/lib.rs`
@@ -50,10 +50,11 @@ use sha2::{Digest, Sha256};
 use super::build::source_files;
 use super::clients::generated_package;
 use super::error::FxError;
+use super::fixtures;
 use super::gate::{Gate, of_the_host, read_text};
 use super::includes::{Included, Refused, git_ignores, included, output, project_rule};
 use super::json::{Json, Obj};
-use super::postgres::{self, Fixture};
+use super::placed;
 use super::run::{Plan, RunResult};
 
 /// The files at the top of a worker folder that its interface depends on:
@@ -112,7 +113,7 @@ fn bad(message: impl Into<String>) -> FxError {
     FxError::bad(message)
 }
 
-fn digest(bytes: &[u8]) -> String {
+pub(super) fn digest(bytes: &[u8]) -> String {
     format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
 }
 
@@ -125,7 +126,7 @@ pub fn source_of(folder: &Path) -> Result<(Obj, Vec<String>), FxError> {
         iii_fx_scan::setting_files(folder, names.filter(|name| !name.starts_with("../")));
     files.extend(settings);
     files.extend(top_files(folder, "", &FILES)?);
-    files.extend(setup_files(folder));
+    files.extend(fixture_files(folder));
     let mut seen = BTreeSet::from([folder.to_path_buf()]);
     let mut roots = BTreeSet::new();
     for dependency in path_dependencies(folder, &mut seen, &mut roots)? {
@@ -312,31 +313,26 @@ fn top_files(
     Ok(out)
 }
 
-/// The `setup` file of each fixture of `cases.json`: the grades depend on its tables and rows. One
-/// that the check refuses is not here, and its run says why.
-pub(super) fn setup_files(folder: &Path) -> Vec<(String, String)> {
+/// The files that each run of `cases.json` names, for its fixtures or for the VM of the worker: the
+/// grades depend on them. One that the check refuses is not here, and its run says why.
+pub(super) fn fixture_files(folder: &Path) -> Vec<(String, String)> {
     let file: Json = read_text(&folder.join("cases.json"))
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default();
-    let list = file.as_obj().and_then(|file| file.get("fixtures"));
-    let mut fixtures = postgres::fixtures(list, &[]).unwrap_or_default();
-    fixtures
-        .retain_mut(|fixture| postgres::read_setups(folder, std::slice::from_mut(fixture)).is_ok());
-    setups_of(&fixtures)
-}
-
-/// The names of the `setup` files in `source`, and the hashes of the texts that the check runs.
-pub(super) fn setups_of(fixtures: &[Fixture]) -> Vec<(String, String)> {
-    let of = |fixture: &Fixture| {
-        let parts = Path::new(&fixture.setup).components();
-        let name: Vec<_> = parts
-            .filter(|part| matches!(part, Component::Normal(_)))
-            .map(|part| part.as_os_str().to_string_lossy())
-            .collect();
-        (name.join("/"), digest(fixture.sql.text().as_bytes()))
-    };
-    fixtures.iter().map(of).collect()
+    let more = file.as_obj().and_then(|file| file.get("runs")?.as_array());
+    let runs = std::iter::once(&file).chain(more.into_iter().flatten());
+    let mut out = Vec::new();
+    for run in runs.filter_map(Json::as_obj) {
+        let mut read = fixtures::fixtures(run.get("fixtures"), &[]).unwrap_or_default();
+        read.retain_mut(|one| fixtures::read_files(folder, std::slice::from_mut(one)).is_ok());
+        out.extend(fixtures::files_of(&read));
+        let mut files = placed::of_run(run.get("files"), &[]).unwrap_or_default();
+        if placed::read_of_run(folder, "", &mut files).is_ok() {
+            out.extend(placed::in_source(&files));
+        }
+    }
+    out
 }
 
 /// `to` from `from`, two canonical folders: `../crates/x`. With no common
@@ -1523,6 +1519,25 @@ mod tests {
 
     /// Without it, `verify=true` relinks a file whose grades come from other tables and rows.
     #[test]
+    fn the_files_of_each_run_are_in_the_source() {
+        let tree = Tree::new();
+        let runs = r#"{"cases": [], "files": {"/tmp/x": "./t/x.bin", "/tmp/again": "t/x.bin"},
+                       "runs": [{"name": "a", "cases": [], "files": {"/tmp/x": "t/y.bin"}}]}"#;
+        tree.write("w/index.js", "")
+            .write("w/cases.json", runs)
+            .write("w/t/x.bin", "x")
+            .write("w/t/y.bin", "y")
+            .write("w/t/z.bin", "no run names it");
+        let source = || source_of(&tree.path("w")).expect("source").0;
+        let first = source();
+        let names = ["cases.json", "index.js", "t/x.bin", "t/y.bin"];
+        assert_eq!(keys(&first), names);
+        assert_eq!(first["t/x.bin"], Json::String(digest(b"x")));
+        tree.write("w/t/y.bin", "yy");
+        assert_ne!(source(), first, "`verify` sees the change");
+    }
+
+    #[test]
     fn the_setup_file_of_a_fixture_is_in_the_source() {
         let cases = |setup: &str| {
             format!(
@@ -1545,6 +1560,14 @@ mod tests {
         );
         tree.write("w/cases/orders.sql", "create table orders (id int);");
         assert_ne!(source()["cases/orders.sql"], first["cases/orders.sql"]);
+        // The one of another run too.
+        let more = cases("cases/other.sql").replacen('{', "{\"name\": \"b\", ", 1);
+        let runs = format!(r#"{{"cases": [], "runs": [{{"name": "a", "cases": []}}, {more}]}}"#);
+        tree.write("w/cases.json", &runs);
+        assert_eq!(
+            keys(&source()),
+            ["cases/other.sql", "cases.json", "index.js"]
+        );
         // The run refuses these: the folder still has a source.
         for file in [cases("no.sql"), cases("../out.sql"), "{".to_string()] {
             tree.write("w/cases.json", &file);
@@ -2872,6 +2895,7 @@ mod tests {
                 ran,
                 partly: rows(partly),
                 not_run: rows(not_run),
+                ..FileTotal::default()
             }
         };
         let source = Obj::from_iter([("src/a.ts".to_string(), Json::Null)]);

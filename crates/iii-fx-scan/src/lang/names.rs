@@ -96,6 +96,13 @@ fn imports(node: N, names: &mut HashMap<String, Vec<String>>, globs: &mut Vec<Ve
     }
 }
 
+/// The paths of the names that the `use` at `node` gives, and of its `use path::*`.
+pub(crate) fn used(node: N) -> (HashMap<String, Vec<String>>, Vec<Vec<String>>) {
+    let (mut names, mut globs) = (HashMap::new(), Vec::new());
+    imports(node, &mut names, &mut globs);
+    (names, globs)
+}
+
 /// One `use path as name`.
 struct Rename {
     file: usize,

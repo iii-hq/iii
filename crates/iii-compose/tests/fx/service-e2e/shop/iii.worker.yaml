@@ -1,0 +1,8 @@
+iii: v1
+name: shop
+language: typescript
+manifest: package.json
+description: The libraries of MySQL and of RabbitMQ with two services of the cases of fx::check.
+
+scripts:
+  start: node src/worker.ts

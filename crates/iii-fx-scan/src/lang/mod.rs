@@ -7,6 +7,7 @@
 //! The shapes of each language in its tree-sitter grammar.
 
 mod go;
+mod hooks;
 mod javascript;
 mod library;
 mod names;
@@ -15,17 +16,23 @@ mod python;
 mod scopes;
 
 pub(crate) use go::imports as go_imports;
+pub(crate) use hooks::{
+    Hook, Of as HookOf, Use as HookUse, When, hook_name, object_of_hook as hook_object,
+    uses as hook_uses,
+};
 pub(crate) use javascript::string_value;
 pub(crate) use python::imports as python_imports;
 pub(crate) use python::nfkc as python_name;
 pub(crate) use python::{binds_once, imports_name, names_class};
 mod rust;
 pub(crate) use library::Library;
-pub(crate) use names::{Name, Renamed, Renames};
+pub(crate) use names::{Name, Renamed, Renames, used};
+pub use packages::is_setting;
 pub(crate) use packages::{Packages, settings};
 pub(crate) use rust::{
     Piece, field_of_type, format_pieces, impl_of, impl_trait_path, impl_type, in_use,
-    is_value_name, named_type, shorthand, type_name, typed_field, varied_constants,
+    is_of_sdk as is_of_rust_sdk, is_value_name, named_type, shorthand, type_name, typed_field,
+    varied_constants,
 };
 pub(crate) use scopes::{Members, Scopes, Work, module_name, module_path};
 

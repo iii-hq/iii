@@ -113,7 +113,7 @@ pub async fn relinked(
     }
     let owned = folder.to_path_buf();
     let ((now, mut warnings), fixtures) = tokio::task::spawn_blocking(move || {
-        let fixtures = !source::setup_files(&owned).is_empty();
+        let fixtures = !source::fixture_files(&owned).is_empty();
         source::source_of(&owned).map(|source| (source, fixtures))
     })
     .await

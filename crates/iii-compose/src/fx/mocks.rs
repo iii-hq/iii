@@ -38,8 +38,10 @@ use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 
 use super::error::FxError;
+use super::fixtures::TYPES;
 use super::json::{Json, Obj, dumps, py_str};
 use super::run::{Case, Request};
+use super::target::known_keys;
 
 /// The types of mock, and the keys that say where each one is.
 pub const MOCK_TYPES: [(&str, &[&str]); 4] = [
@@ -48,6 +50,25 @@ pub const MOCK_TYPES: [(&str, &[&str]); 4] = [
     ("function", &["function"]),
     ("file", &["path"]),
 ];
+
+/// The keys of a mock of the type `kind`: its own, the ones of its `request` and of its `response`.
+fn keys_of(kind: &str) -> [&'static [&'static str]; 3] {
+    const TCP: &[&str] = &["data", "base64"];
+    match kind {
+        "http" => [
+            &["type", "host", "port", "request", "response"],
+            &["method", "path", "query", "body"],
+            &["status", "headers", "body"],
+        ],
+        "tcp" => [&["type", "host", "port", "request", "response"], TCP, TCP],
+        "function" => [
+            &["type", "function", "host", "port", "request", "response"],
+            &["payload"],
+            &["result", "error"],
+        ],
+        _ => [&["type", "path", "response"], &[], &["content"]],
+    }
+}
 
 /// How long a tcp listener waits for each read of what the worker sends first,
 /// and then for the worker to close.
@@ -87,6 +108,12 @@ pub struct Destination {
     pub port: u16,
 }
 
+impl std::fmt::Display for Destination {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.host, self.port)
+    }
+}
+
 impl Destination {
     pub(super) fn of(mock: &Obj) -> Option<Destination> {
         Some(Destination {
@@ -114,16 +141,40 @@ pub(super) fn port_of(value: &Json) -> Option<u16> {
 /// it is is missing), or that would stop the run (a part that is not an object,
 /// a port, a status, a header or base64 that cannot be read).
 pub fn check_mock(case: &str, mock: &Json) -> Result<(), FxError> {
-    let bad = |what: String| Err(FxError::bad(format!("case `{case}`: {what}")));
+    check(&format!("case `{case}`"), mock)
+}
+
+/// The same for a mock of a run, which is only a `function` mock: another one has its listener or
+/// its file for one case, and a server for all of them is one of `fixtures`.
+pub fn check_run_mock(mock: &Json) -> Result<(), FxError> {
+    let of = "the `mocks` of the run";
+    check(of, mock)?;
+    let kind = mock.as_obj().and_then(|mock| mock.get("type")?.as_str());
+    match kind.filter(|kind| *kind != "function") {
+        // No run without the error can say what it hides: see `Case::has_error_answer`.
+        None if mock.as_obj().is_some_and(is_error) => Err(FxError::bad(format!(
+            "{of}: a mock of a run cannot answer with an `error`. Put this mock in the `mocks` of the cases that need the error."
+        ))),
+        None => Ok(()),
+        Some(kind) => Err(FxError::bad(format!(
+            "{of}: a mock of a run is a `function` mock. Put the `{kind}` mock in the `mocks` of its cases."
+        ))),
+    }
+}
+
+fn check(of: &str, mock: &Json) -> Result<(), FxError> {
+    let bad = |what: String| Err(FxError::bad(format!("{of}: {what}")));
     let Some(mock) = mock.as_obj() else {
         return bad("a mock must be an object.".into());
     };
     let kind = mock.get("type");
-    if kind.and_then(Json::as_str) == Some(super::postgres::TYPE) {
-        return bad(
-            "a `postgres` object is a fixture of the file, not a mock of a case. Put it in the list `fixtures` of cases.json."
-                .into(),
-        );
+    if let Some(fixture) = kind
+        .and_then(Json::as_str)
+        .filter(|kind| TYPES.contains(kind))
+    {
+        return bad(format!(
+            "a `{fixture}` object is a fixture of the file, not a mock of a case. Put it in the list `fixtures` of cases.json."
+        ));
     }
     let Some((name, needs)) = MOCK_TYPES
         .iter()
@@ -139,15 +190,33 @@ pub fn check_mock(case: &str, mock: &Json) -> Result<(), FxError> {
     if let Some(key) = needs.iter().find(|key| !mock.contains_key(**key)) {
         return bad(format!("a `{name}` mock has no `{key}`."));
     }
-    for part in ["request", "response"] {
-        if part_of(mock, part).is_none() {
-            return bad(format!(
-                "the `{part}` of a `{name}` mock must be an object."
-            ));
-        }
+    let [own, asks, answers] = keys_of(name);
+    let unknown = |why: String| FxError::bad(format!("{of}: {why}"));
+    known_keys(mock, &format!("a `{name}` mock"), own).map_err(unknown)?;
+    for (part, keys) in [("request", asks), ("response", answers)] {
+        let what = format!("the `{part}` of a `{name}` mock");
+        let Some(object) = part_of(mock, part) else {
+            return bad(format!("{what} must be an object."));
+        };
+        known_keys(&object, &what, keys).map_err(unknown)?;
     }
     let text = |key: &str| mock.get(key).and_then(Json::as_str).is_some();
+    let of_peer = *name == "function" && (mock.contains_key("host") || mock.contains_key("port"));
+    if let Some(key) = ["host", "port"]
+        .iter()
+        .find(|key| of_peer && !mock.contains_key(**key))
+    {
+        return bad(format!(
+            "a `function` mock on the engine of a peer has no `{key}`."
+        ));
+    }
     match *name {
+        _ if of_peer && Destination::of(mock).is_none() => {
+            return bad(
+                "the `host` of a `function` mock must be a text, and its `port` a port number."
+                    .into(),
+            );
+        }
         "http" | "tcp" => {
             if !text("host") {
                 return bad(format!("the `host` of a `{name}` mock must be a text."));
@@ -175,19 +244,33 @@ pub fn check_mock(case: &str, mock: &Json) -> Result<(), FxError> {
                     "the `query` of the request of an `http` mock must be an object.".into(),
                 );
             }
-            status_of(&response).map_err(|why| FxError::bad(format!("case `{case}`: {why}")))?;
-            headers_of(&response).map_err(|why| FxError::bad(format!("case `{case}`: {why}")))?;
+            status_of(&response).map_err(|why| FxError::bad(format!("{of}: {why}")))?;
+            headers_of(&response).map_err(|why| FxError::bad(format!("{of}: {why}")))?;
         }
         "tcp" => {
             for (part, value) in [("request", &request), ("response", &response)] {
                 data_of(value).map_err(|why| {
-                    FxError::bad(format!("case `{case}`: the {part} of a `tcp` mock: {why}"))
+                    FxError::bad(format!("{of}: the {part} of a `tcp` mock: {why}"))
                 })?;
             }
         }
         _ => {}
     }
     Ok(())
+}
+
+pub fn is_http(mock: &Obj) -> bool {
+    mock.get("type").and_then(Json::as_str) == Some("http")
+}
+
+/// Whether the mock answers with an error: the `error` of a function, or an HTTP status from 400.
+pub fn is_error(mock: &Obj) -> bool {
+    let response = part_of(mock, "response").unwrap_or_default();
+    match mock.get("type").and_then(Json::as_str) {
+        Some("function") => response.contains_key("error"),
+        Some("http") => status_of(&response).is_ok_and(|status| status.as_u16() >= 400),
+        _ => false,
+    }
 }
 
 /// The `request` or the `response` of a mock: `mock.get(part) or {}`. None when
@@ -415,30 +498,51 @@ const LENIENT: base64::engine::GeneralPurpose = base64::engine::GeneralPurpose::
 // Function and file mocks
 // ---------------------------------------------------------------------------
 
+/// Where a function mock is in `cases.json`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// Its place in the `mocks` of the case.
+    Case(usize),
+    /// Its place in the `mocks` of the run.
+    Run(usize),
+}
+
 /// The function mocks of a run, as `engine::calls::set` takes them, and the
-/// place in the case of each one.
+/// place of each one. The first one that matches a call answers it, so the ones of
+/// the case are before the ones of the run.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FunctionMocks {
     /// `{function_id, request?: {payload}, response: {result} | {error: {code, message}}}`.
     pub mocks: Vec<Value>,
-    index: Vec<usize>,
+    index: Vec<Place>,
 }
 
 impl FunctionMocks {
     /// The function mocks of `given`, each with its place in it.
     pub fn of(given: &[Obj]) -> Self {
-        Self::of_placed(given.iter().enumerate())
+        let given = given.iter().enumerate();
+        Self::default().with(given, Place::Case, None)
     }
 
-    fn of_placed<'a>(given: impl Iterator<Item = (usize, &'a Obj)>) -> Self {
-        let mut out = FunctionMocks::default();
+    /// Adds the function mocks `of_run`, after the ones of the case.
+    pub fn and_run(self, of_run: &[Obj]) -> Self {
+        self.with(of_run.iter().enumerate(), Place::Run, None)
+    }
+
+    /// `at`: the ones for the engine of this peer. None: for the engine of the check.
+    fn with<'a>(
+        mut self,
+        given: impl Iterator<Item = (usize, &'a Obj)>,
+        place: fn(usize) -> Place,
+        at: Option<&Destination>,
+    ) -> Self {
         for (index, mock) in given {
-            if mock.get("type").and_then(Json::as_str) == Some("function") {
-                out.mocks.push(engine_mock(mock));
-                out.index.push(index);
+            if is_function(mock) && Destination::of(mock).as_ref() == at {
+                self.mocks.push(engine_mock(mock));
+                self.index.push(place(index));
             }
         }
-        out
+        self
     }
 
     /// The input of `engine::calls::set`.
@@ -446,11 +550,37 @@ impl FunctionMocks {
         json!({ "mocks": self.mocks })
     }
 
-    /// The place in the case of the mock that the engine names `mock` in a
+    /// The place of the mock that the engine names `mock` in a
     /// recorded call (its place in [`FunctionMocks::mocks`]).
-    pub fn case_index(&self, mock: usize) -> Option<usize> {
+    pub fn place(&self, mock: usize) -> Option<Place> {
         self.index.get(mock).copied()
     }
+
+    /// [`FunctionMocks::place`] of a mock of the case.
+    pub fn case_index(&self, mock: usize) -> Option<usize> {
+        match self.place(mock) {
+            Some(Place::Case(index)) => Some(index),
+            _ => None,
+        }
+    }
+
+    /// Makes `mock`, a place in these mocks, the one in `next`: a call that these answered can be
+    /// read with the next ones. A mock of a case is in no other list.
+    pub fn carry(&self, mock: &mut usize, next: &FunctionMocks) {
+        let same =
+            |place: &Place| Some(*place) == self.place(*mock) && matches!(place, Place::Run(_));
+        *mock = next.index.iter().position(same).unwrap_or(usize::MAX);
+    }
+}
+
+fn is_function(mock: &Obj) -> bool {
+    mock.get("type").and_then(Json::as_str) == Some("function")
+}
+
+/// The peer whose engine has this function mock. None: the engine of the check has it, or it is
+/// another mock.
+pub(super) fn peer_of(mock: &Obj) -> Option<Destination> {
+    Destination::of(mock).filter(|_| is_function(mock))
 }
 
 /// A function mock of a case, as the engine reads it. Its answer is the
@@ -469,22 +599,22 @@ fn engine_mock(mock: &Obj) -> Value {
     let response = part_of(mock, "response").unwrap_or_default();
     let answer = match response.get("error") {
         Some(error) => {
-            let text = |key: &str, or: &str| {
-                error
-                    .get(key)
-                    .and_then(Json::as_str)
-                    .unwrap_or(or)
-                    .to_string()
-            };
-            json!({ "error": {
-                "code": text("code", "MOCK"),
-                "message": text("message", "an error of a mock"),
-            } })
+            let (code, message) = error_of(error);
+            json!({ "error": { "code": code, "message": message } })
         }
         None => json!({ "result": response.get("result").map_or(Value::Null, value_of) }),
     };
     out.insert("response".into(), answer);
     Value::Object(out)
+}
+
+/// The code and the message of an `error` of `cases.json`.
+pub(super) fn error_of(error: &Json) -> (String, String) {
+    let text = |key: &str, or: &str| {
+        let given = error.get(key).and_then(Json::as_str);
+        given.unwrap_or(or).to_string()
+    };
+    (text("code", "MOCK"), text("message", "an error of a mock"))
 }
 
 fn value_of(value: &Json) -> Value {
@@ -549,7 +679,7 @@ pub struct Taken {
     /// Each request, in the order it came.
     pub requests: Vec<Request>,
     /// The places in the case of the http and tcp mocks that answered. The
-    /// runner adds the function mocks (see [`FunctionMocks::case_index`]).
+    /// runner adds the function mocks (see [`FunctionMocks::place`]).
     pub used: BTreeSet<usize>,
 }
 
@@ -682,6 +812,8 @@ impl Shared {
 /// and closes their connections.
 pub struct Mocks {
     shared: Arc<Shared>,
+    /// The mocks of the run: they answer in each case, and when no case runs.
+    of_run: Vec<Obj>,
     listeners: Vec<Listener>,
     tasks: Vec<JoinHandle<()>>,
 }
@@ -701,6 +833,7 @@ impl Mocks {
         let shared = Arc::new(Shared::default());
         let mut mocks = Mocks {
             shared: shared.clone(),
+            of_run: Vec::new(),
             listeners: Vec::new(),
             tasks: Vec::new(),
         };
@@ -724,6 +857,12 @@ impl Mocks {
 
     pub fn listeners(&self) -> &[Listener] {
         &self.listeners
+    }
+
+    /// With the `mocks` of the run.
+    pub fn with_run(mut self, of_run: Vec<Obj>) -> Mocks {
+        self.of_run = of_run;
+        self
     }
 
     /// The mocks of the next run, each with its place in the case. The record of
@@ -764,10 +903,19 @@ impl Mocks {
             .collect()
     }
 
-    /// The function mocks of this run.
+    /// The function mocks of this run, on the engine of the check.
     pub fn function_mocks(&self) -> FunctionMocks {
+        self.function_mocks_at(None)
+    }
+
+    /// The function mocks of this run, on the engine of the peer at `at`.
+    pub fn function_mocks_at(&self, at: Option<&Destination>) -> FunctionMocks {
         let state = self.shared.lock();
-        FunctionMocks::of_placed(state.active.iter().map(|(index, mock)| (*index, mock)))
+        let of_case = state.active.iter().map(|(index, mock)| (*index, mock));
+        let of_run = self.of_run.iter().enumerate();
+        FunctionMocks::default()
+            .with(of_case, Place::Case, at)
+            .with(of_run, Place::Run, at)
     }
 
     /// What the listeners saw since [`Mocks::give`]. The run ends here: its
@@ -1125,6 +1273,23 @@ mod tests {
                 r#"{"type": "file", "path": null}"#,
                 "the `path` of a `file` mock must be a text.",
             ),
+            // The check does not read these, so they do nothing.
+            (
+                r#"{"type": "function", "function": "a::b", "repeat": []}"#,
+                "a `function` mock has no key `repeat`: its keys are type, function,",
+            ),
+            (
+                r#"{"type": "http", "host": "a", "port": 80, "response": {"stauts": 500}}"#,
+                "the `response` of a `http` mock has no key `stauts` (the nearest one is `status`)",
+            ),
+            (
+                r#"{"type": "function", "function": "a::b", "request": {"input": 1}}"#,
+                "the `request` of a `function` mock has no key `input`: its keys are payload.",
+            ),
+            (
+                r#"{"type": "file", "path": "/a", "content": "x"}"#,
+                "a `file` mock has no key `content`: its keys are type, path, response.",
+            ),
         ] {
             let message = refused(mock);
             assert!(
@@ -1330,6 +1495,68 @@ mod tests {
         assert_eq!(mocks.case_index(3), Some(5));
         assert_eq!(mocks.case_index(4), None);
         assert_eq!(FunctionMocks::of(&[]).set_request(), json!({ "mocks": [] }));
+    }
+
+    /// The first mock that matches answers: a mock of the case is before each one of the run. A call
+    /// that the ones of a step answered can be read in the next step.
+    #[test]
+    fn the_mocks_of_a_run_are_after_the_ones_of_the_case() {
+        let mock = |id: &str, more: &str| {
+            obj(&format!(
+                r#"{{"type": "function", "function": "{id}"{more}}}"#
+            ))
+        };
+        let of_run = [
+            mock("a::x", ""),
+            mock("a::y", ""),
+            mock("a::z", r#", "host": "p", "port": 1"#),
+        ];
+        let case = [mock("a::y", r#", "response": {"result": 1}"#)];
+        let first = FunctionMocks::of(&case).and_run(&of_run);
+        let ids: Vec<_> = first
+            .mocks
+            .iter()
+            .map(|mock| &mock["function_id"])
+            .collect();
+        assert_eq!(ids, ["a::y", "a::x", "a::y"]);
+        let places: Vec<_> = (0..4).map(|at| first.place(at)).collect();
+        let (of_case, of_run_at) = (Some(Place::Case(0)), |at| Some(Place::Run(at)));
+        assert_eq!(places, [of_case, of_run_at(0), of_run_at(1), None]);
+        assert_eq!((first.case_index(0), first.case_index(1)), (Some(0), None));
+
+        let next = FunctionMocks::default().and_run(&of_run);
+        let carried = |mut at: usize| {
+            first.carry(&mut at, &next);
+            next.place(at)
+        };
+        assert_eq!(
+            [0, 1, 2, 3].map(carried),
+            [None, of_run_at(0), of_run_at(1), None]
+        );
+    }
+
+    #[test]
+    fn a_mock_of_a_run_is_a_function_mock() {
+        let of = |text: &str| check_run_mock(&serde_json::from_str(text).expect("JSON"));
+        of(r#"{"type": "function", "function": "a::b"}"#).expect("a mock");
+        for (mock, why) in [
+            (
+                r#"{"type": "http", "host": "api", "port": 80}"#,
+                "the `mocks` of the run: a mock of a run is a `function` mock. Put the `http` mock \
+                 in the `mocks` of its cases.",
+            ),
+            (
+                r#"{"type": "function"}"#,
+                "the `mocks` of the run: a `function` mock has no `function`.",
+            ),
+            (
+                r#"{"type": "function", "function": "a::b", "response": {"error": {"code": "NO"}}}"#,
+                "the `mocks` of the run: a mock of a run cannot answer with an `error`. Put this \
+                 mock in the `mocks` of the cases that need the error.",
+            ),
+        ] {
+            assert_eq!(of(mock).expect_err(mock).to_string(), why);
+        }
     }
 
     #[test]

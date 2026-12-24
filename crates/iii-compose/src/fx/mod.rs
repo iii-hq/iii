@@ -15,8 +15,19 @@
 //! target  the worker folder, its manifest, its compose entry, its cases
 //! boundary where the workers run: a VM, or a jail on Linux without KVM
 //! clients the library worker-clients: the names that the scan reads, its stale files, its VM files
+//! sidecar what a case gives beside its payload: `metadata` and `baggage`
+//! take    the values that a case takes from the answers of earlier cases
+//! hide    the values that a case took, in what the check writes
+//! repeat  a large text in the payload of a case, for the size limits of a worker
+//! observe the observers of the check: `observe` of cases.json
 //! mocks   the listeners of the http and tcp mocks, the function and file mocks
-//! postgres a real test Postgres for the cases: the `fixtures` of cases.json
+//! fixtures the list `fixtures` of cases.json: the real servers of the cases
+//! postgres a real test Postgres for the cases, one of `fixtures`
+//! service  a real server from an image, one of `fixtures`
+//! caller  who calls the function of a case: the check, or an observer of the check
+//! call_faults  a call of the worker that fails, and a restart of the engine as the worker sees it
+//! peer    the worker under test a second time, on its own engine, one of `fixtures`
+//! faults  an operation of the worker that fails, or that waits while the check does something
 //! build   the host build of a worker for the Linux of the VM
 //! env     what the check passes on of the env of the daemon: named variables only
 //! error   the errors of the check, each with its code
@@ -49,28 +60,46 @@
 pub mod boundary;
 pub mod build;
 pub mod builder;
+pub mod call_faults;
+pub mod caller;
 pub mod clients;
 pub mod databases;
+pub mod dependents;
 pub mod env;
 pub mod error;
+pub mod faults;
+pub mod fixtures;
 pub mod gate;
 pub mod generate;
+pub mod hide;
 mod includes;
 pub mod json;
 pub mod judge;
 pub mod list;
 pub mod live;
+pub mod loopback;
 pub mod mocks;
+pub mod observe;
+mod own;
+pub mod peer;
+pub mod placed;
 pub mod places;
 pub mod postgres;
 pub mod refusals;
+pub mod repeat;
 pub mod report;
 pub mod run;
+pub mod run_mocks;
+pub mod runs;
 pub mod seal;
 pub mod sealed_calls;
+pub mod service;
+pub mod shared;
+pub mod sidecar;
 pub mod source;
 pub mod stack;
 pub mod start;
+pub mod take;
 pub mod target;
 pub mod tiers;
 pub mod trust;
@@ -186,6 +215,10 @@ pub struct FunctionResult {
     pub stopped: bool,
     /// The lines of each file that no case ran.
     pub not_reached: Value,
+    /// The lines that ran only in a case with a fault that the check made: the case, the file and
+    /// the lines.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub with_faults: Vec<Value>,
     /// What the check did not see, one text for each table of a database: the function is at
     /// most `declared`.
     pub not_seen: Vec<String>,
@@ -397,7 +430,7 @@ async fn verify_folder<B: Bench>(
 
 /// The report of a run of the cases, and the line of its boundary.
 fn report_lines(checked: &Checked) -> Vec<String> {
-    let mut lines = report::report(&checked.list, &checked.errors, &checked.warnings);
+    let mut lines = report::report(checked);
     if let Some(chosen) = &checked.boundary {
         lines.extend([String::new(), chosen.line()]);
     }
@@ -461,6 +494,13 @@ fn result_of(
                 cases: number(data.get("cases")),
                 stopped: data.get("stopped").is_some_and(Json::truthy),
                 not_reached: to_value(data.get("not_reached").unwrap_or(&Json::Null)),
+                with_faults: data
+                    .get("with_faults")
+                    .and_then(Json::as_array)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(to_value)
+                    .collect(),
                 not_seen: data
                     .get("not_seen")
                     .and_then(Json::as_array)
@@ -534,6 +574,7 @@ fn interface_functions(checked: &Checked, fixtures: bool) -> Vec<FunctionResult>
                 cases: 0,
                 stopped: false,
                 not_reached: json!({}),
+                with_faults: Vec::new(),
                 not_seen: if fixtures {
                     Vec::new()
                 } else {

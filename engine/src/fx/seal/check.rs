@@ -32,7 +32,8 @@ use super::listener::bearer;
 use super::{COMPOSE_PREFIX, SealBond, SealRegistry};
 use crate::engine::{Engine, InvocationKind};
 use crate::protocol::DEFAULT_NAMESPACE;
-use crate::workers::calls_record::{self, CallEvent, Refused, RefusedAction};
+use crate::worker_connections::WorkerConnection;
+use crate::workers::calls_record::{self, CallEvent, Refused, RefusedAction, Sent, SentMessage};
 
 /// The longest id, in bytes, that the record of a refusal has whole.
 const MAX_ID: usize = 4096;
@@ -199,6 +200,18 @@ impl Engine {
             caller_function_id: refusal.by.map(kept),
             id: refusal.id.map(kept),
         }));
+    }
+
+    /// Records a message that a worker of a check sent.
+    pub(crate) fn record_sent(&self, worker: &WorkerConnection, message: SentMessage) {
+        let bond = worker.fx_seal.as_ref().filter(|bond| bond.check);
+        if let Some(bond) = bond.filter(|_| self.calls.is_on()) {
+            self.calls.record(CallEvent::Sent(Sent {
+                at_ms: calls_record::now_ms(),
+                worker: bond.worker.clone(),
+                message,
+            }));
+        }
     }
 
     /// Records a connection with no token of the check, the first few only.

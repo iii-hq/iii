@@ -690,58 +690,6 @@
     {
       "function": "notes::pull",
       "case": "the feed has the note",
-      "with_mocks": false,
-      "ok": false,
-      "found": [
-        {
-          "protocol": "tcp",
-          "host": "feed.mock",
-          "port": 8080,
-          "action": "refused",
-          "count": 1
-        }
-      ],
-      "dns_only": [],
-      "files": [],
-      "requests": [],
-      "calls": [],
-      "delivered": [],
-      "mocked": [],
-      "used": [],
-      "snapshot": {
-        "last": {
-          "src/main.rs": [129, 157, 158, 159, 160, 162, 180]
-        },
-        "total": {
-          "src/fx.rs": { "lines": 0, "ran": 0, "partly": [], "not_run": [] },
-          "src/main.rs": {
-            "lines": 75,
-            "ran": 61,
-            "partly": [
-              [62, "let kept = state::get(request).await?;"],
-              [90, "audit::record(event).await?;"]
-            ],
-            "not_run": [
-              [163, "if !res.status().is_success() {"],
-              [164, "return Ok(PullOutput {"],
-              [165, "id: input.id,"],
-              [166, "pulled: false,"],
-              [169, "let text = res"],
-              [171, ".await"],
-              [172, ".map_err(|e| Error::Handler(e.to_string()))?;"],
-              [173, "std::fs::write(\"/work/pulled.txt\", text)"],
-              [175, ".map_err(|e| Error::Handler(e.to_string()))?;"],
-              [176, "Ok(PullOutput {"],
-              [177, "id: input.id,"],
-              [178, "pulled: true,"]
-            ]
-          }
-        }
-      }
-    },
-    {
-      "function": "notes::pull",
-      "case": "the feed has the note",
       "with_mocks": true,
       "ok": true,
       "found": [
@@ -785,6 +733,69 @@
           "src/fx.rs": { "lines": 0, "ran": 0, "partly": [], "not_run": [] },
           "src/main.rs": {
             "lines": 75,
+            "ran": 61,
+            "partly": [
+              [62, "let kept = state::get(request).await?;"],
+              [90, "audit::record(event).await?;"]
+            ],
+            "not_run": [
+              [163, "if !res.status().is_success() {"],
+              [164, "return Ok(PullOutput {"],
+              [165, "id: input.id,"],
+              [166, "pulled: false,"],
+              [169, "let text = res"],
+              [171, ".await"],
+              [172, ".map_err(|e| Error::Handler(e.to_string()))?;"],
+              [173, "std::fs::write(\"/work/pulled.txt\", text)"],
+              [175, ".map_err(|e| Error::Handler(e.to_string()))?;"],
+              [176, "Ok(PullOutput {"],
+              [177, "id: input.id,"],
+              [178, "pulled: true,"]
+            ]
+          }
+        }
+      }
+    },
+    {
+      "function": "notes::pull",
+      "case": "the feed does not have the note",
+      "with_mocks": true,
+      "ok": true,
+      "found": [
+        {
+          "protocol": "tcp",
+          "host": "feed.mock",
+          "port": 8080,
+          "action": "forwarded",
+          "count": 1
+        }
+      ],
+      "dns_only": [],
+      "files": [],
+      "requests": [
+        {
+          "type": "http",
+          "host": "feed.mock",
+          "port": 8080,
+          "method": "GET",
+          "path": "/v1/notes/n2",
+          "query": "",
+          "status": 404,
+          "mock": 0
+        }
+      ],
+      "calls": [],
+      "delivered": [],
+      "mocked": [],
+      "used": [0],
+      "snapshot": {
+        "last": {
+          "src/main.rs": [129, 157, 158, 159, 160, 163, 164, 165, 166, 180]
+        },
+        "total": {
+          "src/fx.rs": { "lines": 0, "ran": 0, "partly": [], "not_run": [] },
+          "src/main.rs": {
+            "lines": 75,
             "ran": 68,
             "partly": [
               [62, "let kept = state::get(request).await?;"],
@@ -803,7 +814,7 @@
     },
     {
       "function": "notes::pull",
-      "case": "the feed does not have the note",
+      "case": "the feed has the note",
       "with_mocks": false,
       "ok": false,
       "found": [
@@ -849,38 +860,27 @@
     {
       "function": "notes::pull",
       "case": "the feed does not have the note",
-      "with_mocks": true,
-      "ok": true,
+      "with_mocks": false,
+      "ok": false,
       "found": [
         {
           "protocol": "tcp",
           "host": "feed.mock",
           "port": 8080,
-          "action": "forwarded",
+          "action": "refused",
           "count": 1
         }
       ],
       "dns_only": [],
       "files": [],
-      "requests": [
-        {
-          "type": "http",
-          "host": "feed.mock",
-          "port": 8080,
-          "method": "GET",
-          "path": "/v1/notes/n2",
-          "query": "",
-          "status": 404,
-          "mock": 0
-        }
-      ],
+      "requests": [],
       "calls": [],
       "delivered": [],
       "mocked": [],
-      "used": [0],
+      "used": [],
       "snapshot": {
         "last": {
-          "src/main.rs": [129, 157, 158, 159, 160, 163, 164, 165, 166, 180]
+          "src/main.rs": [129, 157, 158, 159, 160, 162, 180]
         },
         "total": {
           "src/fx.rs": { "lines": 0, "ran": 0, "partly": [], "not_run": [] },

@@ -15,7 +15,7 @@ clap = { workspace = true }
 serde = { workspace = true }
 serde_yaml = { workspace = true }
 # Durable daemon state is JSON: it is machine state, not an operator-edited file.
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 dirs = { workspace = true }
 # Colour is disabled automatically when the output is not a terminal, so piped
 # output stays parseable.
@@ -23,6 +23,8 @@ colored = { workspace = true }
 console = { workspace = true }
 # The daemon is an ordinary worker: it talks to the engine through the SDK.
 iii-sdk = { workspace = true }
+# fx::check: the baggage of the call of a case.
+iii-helpers = { workspace = true }
 # The shared policy types validate Compose tier definitions and assignments.
 iii-fx-policy = { path = "../iii-fx-policy" }
 # The router's default adapter name is the contract's, so both sides agree on it.
@@ -103,6 +105,8 @@ windows-sys = { version = "0.60", features = [
 ] }
 
 [dev-dependencies]
+# The filter of each observer in the examples of the docs.
+iii-filter = { workspace = true }
 iii-registry = { path = "../iii-registry", features = ["test-support"] }
 tempfile = { workspace = true }
 jsonschema = { version = "0.47", default-features = false }

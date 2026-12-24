@@ -32,7 +32,8 @@
 //! scripts, coverage files             vm, builder              Payload::made: a constant
 //! the script of a build               builder                  Payload::build
 //! a `file` mock of `cases.json`       vm                       Payload::mock
-//! the `setup` of a fixture            postgres::read_setups    pass_setup, then Checked::sql
+//! the `setup` of a fixture            postgres::Fixture::read  pass_setup, then Checked::sql
+//! the `files` of a service            service::Fixture::read   pass_setup, then Checked::fixture
 //! the token of a worker               vm                       Payload::token
 //! ```
 //!
@@ -66,7 +67,7 @@ use super::target::MANIFEST_FILE;
 /// The most bytes of a file in a folder of the worker.
 const FILE_BUDGET: u64 = 1 << 30;
 
-/// The most bytes of the `setup` file of a fixture.
+/// The most bytes of a file of a fixture.
 pub(super) const SETUP_BUDGET: u64 = 4 << 20;
 
 /// The files of one worker, or of the library, that may go to a VM.
@@ -94,8 +95,8 @@ enum Passed {
     Config(PathBuf),
     /// Made by the check, or by compose, in this folder.
     Own(PathBuf),
-    /// The `setup` of a fixture.
-    Setup,
+    /// A file that `cases.json` names, and its most bytes.
+    Setup(u64),
 }
 
 impl Gate {
@@ -173,11 +174,12 @@ impl Gate {
         self.add(path, Passed::Own(dir))
     }
 
-    /// The `setup` file `path` of a fixture. An error of its server can quote a line of it, and the
-    /// worker can read its rows, so the rule for a file out of the folder of the worker is also for
-    /// one in it (a `.env`, a file that git ignores), and a link does not leave the folder.
-    pub fn pass_setup(&mut self, path: &Path) -> Result<(), String> {
-        self.add(path, Passed::Setup)
+    /// The file `path` that `cases.json` names, of at most `most` bytes: a `setup`, or one of the
+    /// `files`. An error of its server can quote a line of it, and the worker can read it, so the
+    /// rule for a file out of the folder of the worker is also for one in it (a `.env`, a file that
+    /// git ignores), and a link does not leave the folder.
+    pub fn pass_setup(&mut self, path: &Path, most: u64) -> Result<(), String> {
+        self.add(path, Passed::Setup(most))
     }
 
     fn add(&mut self, path: &Path, passed: Passed) -> Result<(), String> {
@@ -227,12 +229,12 @@ impl Gate {
             }
             Passed::Own(dir) if real == place && real.starts_with(dir) => u64::MAX,
             Passed::Own(_) => return Err("it is not a file that the check made".into()),
-            Passed::Setup => match project_rule(&self.folder, path, &real, true) {
+            Passed::Setup(most) => match project_rule(&self.folder, path, &real, true) {
                 Some(why) => return Err(why),
                 None if !real.starts_with(&self.folder) => {
                     return Err("it is not in the worker folder".into());
                 }
-                None => SETUP_BUDGET,
+                None => *most,
             },
         };
         Ok((real, most))
@@ -337,6 +339,13 @@ impl Checked {
         Ok(Sql(text))
     }
 
+    /// The file as one of the `files` of a service or of a run.
+    pub fn fixture(self) -> io::Result<FixtureFile> {
+        let mut bytes = Vec::new();
+        self.exact().read_to_end(&mut bytes)?;
+        Ok(FixtureFile(bytes))
+    }
+
     /// Copies it to `to`, with its mode.
     pub fn copy_to(self, to: &Path) -> io::Result<()> {
         let mode = self.meta.permissions();
@@ -359,6 +368,16 @@ pub struct Sql(String);
 
 impl Sql {
     pub fn text(&self) -> &str {
+        &self.0
+    }
+}
+
+/// A file of the `files` of a service or of a run. Only [`Checked::fixture`] makes one with bytes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FixtureFile(Vec<u8>);
+
+impl FixtureFile {
+    pub fn bytes(&self) -> &[u8] {
         &self.0
     }
 }
@@ -444,6 +463,11 @@ impl Payload {
         Payload(Body::Text(text.into()))
     }
 
+    /// The program of the check for the faults of a case: what `rustc` made in a VM of the check.
+    pub fn program(bytes: Vec<u8>) -> Payload {
+        Payload(Body::Bytes(bytes))
+    }
+
     /// The file of a secret, with no line end.
     pub fn token(token: &Token) -> Payload {
         Payload(Body::Text(token.0.clone()))
@@ -465,6 +489,11 @@ impl Payload {
     /// The `setup` of a fixture, as [`plain_sql`].
     pub fn setup(sql: &Sql) -> Payload {
         Payload(Body::Bytes(plain_sql(sql.text()).into_bytes()))
+    }
+
+    /// A file of the `files` of a service or of a run.
+    pub fn fixture(file: &FixtureFile) -> Payload {
+        Payload(Body::Bytes(file.0.clone()))
     }
 
     pub(super) fn body(self) -> Body {

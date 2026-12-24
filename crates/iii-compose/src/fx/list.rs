@@ -9,16 +9,20 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use iii_fx_scan::{Derived, START};
+use iii_fx_coverage::FileTotal;
+use iii_fx_scan::{Derived, START, Task};
 use indexmap::{IndexMap, IndexSet};
 
-use super::databases::Databases;
+use super::hide::Hidden;
 use super::json::{Json, Obj, dumps_sorted};
 use super::judge::{
-    Found, OWN_KEYS, Thing, calls_of, does, flat, kind_of, named, not_seen, reads_of, visible,
+    Found, OWN_KEYS, TRIED, Thing, calls_of, covers, does, flat, has_method, kind_of, named,
+    not_seen, reads_of, visible,
 };
 use super::places::{no_place_key, resolved, unset_key};
-use super::run::{Coverage, Plan, RunResult, is_private, spans};
+use super::refusals::{Reasons, SHOWN, shown};
+use super::run::{Coverage, Plan, RunResult, does_call, is_private, spans};
+use super::runs::{Known, Runs, in_run, unique};
 use crate::fx_obj;
 
 /// The note at the top of the list.
@@ -34,12 +38,20 @@ pub const NOTE: &str = "Written by the boundary test. Each effect comes from a t
 /// The text for a private function with no case: with a type on a table, or with no effect.
 pub const NEEDS_CASE: &str =
     "a private function needs a case of its own too, which the engine refuses";
+const NEEDS_ANSWER: &str =
+    "each case of this function has an error answer: give it one case that works";
 /// After [`NOTE`] in a list with a `not_seen`.
 pub const NOT_SEEN_NOTE: &str = " not_seen: what the check did not see; the function is at most declared, \
     also when the cases ran each line of it.";
 
 /// The evidence of an effect, the strongest first.
 pub const EVIDENCE: [&str; 3] = ["seen", "ran", "in code"];
+
+/// After the text of a connection that the check made fail.
+const FAILED_CONNECTION: &str = ". The check made it fail, so nobody saw the statement or the \
+     request that it was for: a type of a table or of an HTTP method does not explain it. On the \
+     line that opens or uses the connection, write a `Connect` type for this address (in Rust, \
+     `.fx::<Connect<..>>()`)";
 
 /// For a file that the start command writes, and not the code of the worker.
 const NOT_THROUGH_NPM: &str =
@@ -99,6 +111,8 @@ pub struct Checked {
     pub list: Obj,
     pub errors: Vec<Fault>,
     pub warnings: Vec<String>,
+    /// Why functions are at most `declared`, when their own lines and effects do not say it.
+    pub reasons: Reasons,
     /// The interface. An ERROR does not stop it: its function is `unknown`.
     pub interface: Obj,
     /// Where the workers ran; none in a replay.
@@ -106,6 +120,17 @@ pub struct Checked {
 }
 
 impl Checked {
+    /// The last step: no text of the result has a value of a case.
+    pub fn hide(&mut self, hidden: &Hidden) {
+        hidden.object(&mut self.list);
+        hidden.object(&mut self.interface);
+        let errors = self.errors.iter_mut().map(|fault| &mut fault.text);
+        let reasons = self.reasons.values_mut().flatten();
+        for text in errors.chain(&mut self.warnings).chain(reasons) {
+            hidden.string(text);
+        }
+    }
+
     /// The text of each ERROR.
     pub fn error_texts(&self) -> Vec<String> {
         self.errors.iter().map(|fault| fault.text.clone()).collect()
@@ -145,6 +170,16 @@ impl Checked {
     }
 }
 
+/// The effect types of the function, without the ones of a call.
+pub(super) fn own_types(types: &[Found], function_id: &str) -> Vec<usize> {
+    let is_own = |found: &Found| {
+        let effect = found.effect.as_ref();
+        found.functions.iter().any(|id| id == function_id)
+            && effect.is_some_and(|effect| kind_of(effect) != Some("call"))
+    };
+    (0..types.len()).filter(|&t| is_own(&types[t])).collect()
+}
+
 /// The lines of a function that no case ran: `{file: "83-85,89"}`. `handler` has
 /// the lines of its handler and of the local functions that it names.
 pub fn not_reached(
@@ -172,6 +207,33 @@ pub fn not_reached(
         .collect()
 }
 
+/// The most lines of a function with a call that did not run that its `not_seen` names: a function
+/// of a bundle can have thousands. `not_reached` has the number of each one.
+const MOST_LINES: usize = 20;
+
+/// The calls of the lines `first..=last` of a file that did not run, each line once and with at
+/// most five names: ``src/a.rs:7: `discard` did not run``.
+fn not_called(total: &FileTotal, file: &str, first: usize, last: usize) -> Vec<(u32, String)> {
+    let mut names: BTreeMap<u32, IndexSet<String>> = BTreeMap::new();
+    let calls = total.not_called.iter();
+    for call in calls.filter(|call| (first..=last).contains(&(call.line as usize))) {
+        let name = call.name.trim_start_matches('.');
+        names
+            .entry(call.line)
+            .or_default()
+            .insert(format!("`{name}`"));
+    }
+    let text = |(line, names): (u32, IndexSet<String>)| {
+        let names: Vec<String> = names.into_iter().collect();
+        let names = match names.len() {
+            ..=5 => names.join(" and "),
+            _ => some_of(&names),
+        };
+        (line, format!("{file}:{line}: {names} did not run"))
+    };
+    names.into_iter().map(text).collect()
+}
+
 /// Why no line of `file` is known to have run, or `None`.
 fn not_measured(file: &str, coverage: &Coverage) -> Option<String> {
     match coverage.files.get(file) {
@@ -179,6 +241,72 @@ fn not_measured(file: &str, coverage: &Coverage) -> Option<String> {
         Some(total) if total.unknown() => Some(format!("the coverage of {file} is not exact")),
         Some(_) => None,
     }
+}
+
+/// What the check did not see of the work that the function gives to the tasks of the worker: an
+/// effect of a task that the function does not have, on a line that no run ran. When a task has no
+/// effect type, each of its lines counts: an author can forget the type.
+///
+/// `has`: the function, or one that it calls, has this.
+fn given_to_tasks(
+    plan: &Plan,
+    function_id: &str,
+    has: impl Fn(&[String]) -> bool,
+    coverage: &Coverage,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mine = |task: &&Task| task.functions.iter().any(|id| id == function_id);
+    for task in plan.tasks.iter().filter(mine) {
+        let in_task = |file: &str, line: usize| {
+            let mut parts = task.lines.iter();
+            parts.any(|(of, first, last)| of == file && (first..=last).contains(&&line))
+        };
+        let did_not_run = |file: &String, (first, last): (usize, usize)| {
+            let part = [(file.clone(), first, last)];
+            not_measured(file, coverage).is_some() || !not_reached(&part, Some(coverage)).is_empty()
+        };
+        let types = plan.types.iter().filter(|t| in_task(&t.file, t.line));
+        let types: Vec<&Found> = types.collect();
+        let of = format!(
+            "the task of {}:{} does work of the function",
+            task.file, task.line
+        );
+        if types.is_empty() {
+            for (file, lines) in not_reached(&task.lines, Some(coverage)) {
+                out.push(format!(
+                    "{of}. It has no effect type, and its line {file}:{lines} did not run"
+                ));
+            }
+            continue;
+        }
+        let same = |a: &Found, b: &Found| named(a, &plan.name) == named(b, &plan.name);
+        for found in types {
+            let mut own = plan.types.iter().filter(|t| has(&t.functions));
+            if did_not_run(&found.file, found.lines) && !own.any(|own| same(own, found)) {
+                out.push(format!(
+                    "{of}. Its `{}` at {} did not run, and the function has no such type",
+                    found.text,
+                    found.place(),
+                ));
+            }
+        }
+        for call in plan.sites.iter().filter(|c| in_task(&c.file, c.line)) {
+            let Some(target) = &call.target else {
+                continue;
+            };
+            let mut own = plan.sites.iter().filter(|c| has(&c.functions));
+            if did_not_run(&call.file, (call.line, call.line))
+                && !own.any(|own| own.target.as_ref() == Some(target))
+            {
+                out.push(format!(
+                    "{of}. Its call of `{target}` at {}:{} did not run, and the function does \
+                     not call it",
+                    call.file, call.line,
+                ));
+            }
+        }
+    }
+    out
 }
 
 /// An effect as `interface.json` has it: its kind, its name for a caller, and its place as a detail.
@@ -203,8 +331,8 @@ pub fn filed(effect: &Obj) -> Obj {
         out.insert("place".into(), Json::Object(place));
     }
     for (key, value) in effect {
-        if !PLACE.contains(&key.as_str()) && !["kind", "name", "type", "at"].contains(&key.as_str())
-        {
+        let is_detail = ["kind", "name", "type", "at", "made"].contains(&key.as_str());
+        if !PLACE.contains(&key.as_str()) && !is_detail {
             out.insert(key.clone(), value.clone());
         }
     }
@@ -804,7 +932,8 @@ fn coverage_json(coverage: Option<&Coverage>) -> Json {
 /// Here a line ran when a case of the function, or the start, ran it: a line
 /// that only a case of another function ran did not run. A file of the function
 /// that the coverage does not have did not run.
-fn unread_faults(plan: &Plan, run: &RunResult, listed: &Obj, errors: &[Fault]) -> Vec<Fault> {
+fn unread_faults(runs: &Runs, listed: &Obj, errors: &[Fault]) -> Vec<Fault> {
+    let (plan, run) = (&runs.plan, &runs.run);
     let Some(handlers) = &plan.handlers else {
         return vec![]; // no source: each function is unknown
     };
@@ -819,25 +948,6 @@ fn unread_faults(plan: &Plan, run: &RunResult, listed: &Obj, errors: &[Fault]) -
     let mut owners: HashMap<&(String, usize, usize), usize> = HashMap::new();
     for span in handlers.values().flatten() {
         *owners.entry(span).or_default() += 1;
-    }
-    // The lines that the cases ran, of each function and of all of them.
-    let ran_by: HashMap<&str, BTreeMap<&str, BTreeSet<u32>>> = run
-        .functions
-        .iter()
-        .map(|(id, function)| {
-            let lines = function
-                .lines
-                .iter()
-                .map(|(file, spans)| (file.as_str(), numbers_of(spans)))
-                .collect();
-            (id.as_str(), lines)
-        })
-        .collect();
-    let mut ran_all: BTreeMap<&str, BTreeSet<u32>> = BTreeMap::new();
-    for lines in ran_by.values() {
-        for (&file, numbers) in lines {
-            ran_all.entry(file).or_default().extend(numbers);
-        }
     }
     let mut out = Vec::new();
     for function_id in run.catalog.keys() {
@@ -915,34 +1025,13 @@ fn unread_faults(plan: &Plan, run: &RunResult, listed: &Obj, errors: &[Fault]) -
             // The case of another function can show the lines of a private one.
             let shown = run.shown.get(function_id);
             // A function can be in the run only for the calls of its handler.
-            let called =
-                shown.is_some() || run.functions.get(function_id).is_some_and(|f| f.cases > 0);
-            // The lines that only the cases of other functions ran.
-            let own = ran_by.get(function_id.as_str());
-            let start = run.start.lines.as_ref();
-            let elsewhere: BTreeMap<&str, BTreeSet<u32>> = ran_all
-                .iter()
-                .map(|(&file, numbers)| {
-                    let mine = own.and_then(|o| o.get(file));
-                    let at_start = start.and_then(|s| s.get(file));
-                    let shown = shown.and_then(|s| s.get(file));
-                    let left = numbers
-                        .iter()
-                        .copied()
-                        .filter(|n| !mine.is_some_and(|o| o.contains(n)))
-                        .filter(|n| !at_start.is_some_and(|s| s.contains(n)))
-                        .filter(|n| !shown.is_some_and(|s| s.contains(n)))
-                        .collect();
-                    (file, left)
-                })
-                .collect();
-            let first = first_unrun(
-                lines,
-                run.coverage.as_ref(),
-                &elsewhere,
-                &plan.no_code,
-                &owners,
-            );
+            let called = shown.is_some()
+                || run
+                    .functions
+                    .get(function_id)
+                    .is_some_and(|f| f.cases + f.left_out > 0);
+            let known = runs.known(function_id, true);
+            let first = first_unrun(lines, known.coverage.as_deref(), &known.not_its, &owners);
             let why = match (called, run.coverage.is_some(), first) {
                 (true, true, None) => continue, // its cases ran each line: the run saw it all
                 (_, false, _) => "the run measured no coverage of it".to_string(),
@@ -965,13 +1054,12 @@ fn unread_faults(plan: &Plan, run: &RunResult, listed: &Obj, errors: &[Fault]) -
 /// Where the function did not run, as `src/a.rs:7 did not run` or `src/lazy.rs
 /// is not in the coverage`: the first such line of the span that the fewest
 /// functions reach (then by file and line). A line did not run when the
-/// coverage says so, or when only the cases of other functions ran it
-/// (`elsewhere`) and it has code. A line that ran in part ran.
+/// coverage says so, or when it ran only for others (see [`super::shared`]). A line that
+/// ran in part ran, but for one with a call that did not run.
 fn first_unrun(
     lines: &[(String, usize, usize)],
     coverage: Option<&Coverage>,
-    elsewhere: &BTreeMap<&str, BTreeSet<u32>>,
-    no_code: &super::run::NoCode,
+    not_its: &super::run::Lines,
     owners: &HashMap<&(String, usize, usize), usize>,
 ) -> Option<String> {
     let coverage = coverage?;
@@ -983,23 +1071,23 @@ fn first_unrun(
         }
         let total = coverage.files.get(file)?;
         let in_span = |n: &u32| (*first..=*last).contains(&(*n as usize));
-        // A line with no code (`})`) is no line of the totals, and a case that
-        // returns early with `?` does not run it.
-        let code = |n: &u32| !no_code.get(file).is_some_and(|lines| lines.contains(n));
-        let other_cases = elsewhere.get(file.as_str()).into_iter().flatten();
+        let other_cases = not_its.get(file).into_iter().flatten();
         total
             .not_run
             .iter()
             .map(|(n, _)| *n)
-            .chain(other_cases.copied().filter(code))
+            .chain(other_cases.copied())
             .filter(in_span)
             .min()
-            .map(|n| format!("{file}:{n} did not run"))
+            .map(|n| {
+                let calls = not_called(total, file, n as usize, n as usize).pop();
+                calls.map_or_else(|| format!("{file}:{n} did not run"), |(_, text)| text)
+            })
     })
 }
 
 /// The numbers of `12-14,20`.
-fn numbers_of(spans: &str) -> BTreeSet<u32> {
+pub(super) fn numbers_of(spans: &str) -> BTreeSet<u32> {
     let mut out = BTreeSet::new();
     for part in spans.split(',').map(str::trim).filter(|p| !p.is_empty()) {
         let (first, last) = part.split_once('-').unwrap_or((part, part));
@@ -1020,7 +1108,7 @@ fn some_of(texts: &[String]) -> String {
 }
 
 /// The list of the worker: what each function does, from its types and from what
-/// the test saw. Returns the list, the errors (each with the functions that it
+/// the test saw in the runs of its cases. Returns the list, the errors (each with the functions that it
 /// makes `unknown` in the interface) and the warnings.
 ///
 /// An effect is `seen` (the test saw it), `ran` (its line ran, and the test
@@ -1036,7 +1124,8 @@ fn some_of(texts: &[String]) -> String {
 /// database told of each step (see [`super::databases`]). Else it is `declared`;
 /// `laws` are stated by the author, and no test proves them. A function whose
 /// code the check could not read has an error (see [`unread_faults`]).
-pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>) {
+pub fn build_list(runs: &Runs) -> (Obj, Vec<Fault>, Vec<String>) {
+    let (plan, run) = (&runs.plan, &runs.run);
     let types = &plan.types;
     let mut errors = Vec::new();
     let mut warnings = run.refused_warnings.clone();
@@ -1057,83 +1146,119 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
             .filter(|f| !run.functions.contains_key(*f) && f.as_str() != START)
             .cloned(),
     );
-    let empty = super::run::Function::default();
-    let mut tested = Databases::default();
-    for databases in run.functions.values().map(|f| &f.databases) {
-        tested.merge(databases);
+    for (functions, text) in &run.faults.errors {
+        errors.push(Fault::of(text.clone(), functions));
     }
-    tested.merge(&run.start.databases);
+    let empty = super::run::Function::default();
     for function_id in &names {
         let is_start = function_id == START;
         let function = run.functions.get(function_id);
-        let (seen, ran, databases) = if is_start {
-            (&run.start.seen, &run.start.ran, &run.start.databases)
+        let (seen, ran, more) = if is_start {
+            (&run.start.seen, &run.start.ran, &run.start.unexplained)
         } else {
             let data = function.unwrap_or(&empty);
-            (&data.seen, &data.ran, &data.databases)
+            (&data.seen, &data.ran, &data.unexplained)
         };
-        let own: Vec<usize> = (0..types.len())
-            .filter(|&t| {
-                types[t].functions.contains(function_id)
-                    && types[t]
-                        .effect
-                        .as_ref()
-                        .is_some_and(|e| kind_of(e) != Some("call"))
-            })
+        let own = own_types(types, function_id);
+        let private = is_private(&run.catalog, function_id);
+        let Known {
+            not_clear,
+            coverage,
+            added,
+            not_its,
+        } = runs.known(function_id, false);
+        let as_written = runs.written.as_ref();
+        let as_written = as_written.map(|written| written.things_of(function_id));
+        let as_written = as_written.unwrap_or_default();
+        let sights: HashMap<usize, _> = own
+            .iter()
+            .map(|&t| (t, runs.sight(function_id, t, private, &added)))
             .collect();
-        let seen_by: HashSet<usize> = seen.values().flatten().copied().collect();
-        // A test database sees the table: there, the connection does not show the effect.
-        let shows = |t: usize| {
-            databases
-                .shows(&tested, types, t)
-                .unwrap_or_else(|| seen_by.contains(&t))
-        };
         let mut effects: Vec<Json> = Vec::new();
         let has_place = |t: usize| types[t].effect.as_ref().is_some_and(resolved);
-        for &t in &own {
-            let found = &types[t];
-            let evidence = if shows(t) {
-                "seen"
-            } else if ran.contains(&t) && has_place(t) {
-                "ran"
-            } else {
-                "in code"
-            };
+        for item in own.iter().flat_map(|t| &sights[t].items) {
+            let (found, evidence) = (item.found, item.evidence);
             let mut effect = named(found, &plan.name);
             effect.insert("type".into(), found.text.as_str().into());
             effect.insert("at".into(), found.place().into());
             effect.insert("evidence".into(), evidence.into());
+            let made = item.made.iter().map(|thing| runs.hidden.thing(thing));
+            let made = made.filter_map(|thing| match thing {
+                Thing::Folder { path } => Some(Json::from(path)),
+                _ => None,
+            });
+            let made: Vec<Json> = made.collect();
+            if !made.is_empty() {
+                effect.insert("made".into(), Json::Array(made));
+            }
             effects.push(Json::Object(effect));
-            if evidence == "ran" && found.effect.as_ref().is_some_and(visible) {
-                warnings.push(format!(
+            let is_seen = || {
+                let mut things = as_written.iter();
+                things.any(|thing| covers(found.effect.as_ref(), thing))
+            };
+            if evidence == "ran" && found.effect.as_ref().is_some_and(visible) && !is_seen() {
+                let text = format!(
                     "{function_id}: {}, {}: its line ran, the test did not see it",
                     found.text,
                     found.place()
-                ));
+                );
+                warnings.push(in_run(text, item.run));
             }
+        }
+
+        let databases = function.map_or(&run.start.databases, |data| &data.databases);
+        for (thing, by) in seen {
+            let Thing::External { host, port, .. } = thing else {
+                continue;
+            };
+            let has_method = |t: &usize| types[*t].effect.as_ref().is_some_and(has_method);
+            if !databases.has_service(host, *port) || !by.iter().all(has_method) {
+                continue;
+            }
+            warnings.extend(by.iter().map(|t| {
+                format!(
+                    "{function_id}: {}, {}: the check saw the connection to {host}:{port}, not \
+                     the method",
+                    types[*t].text,
+                    types[*t].place()
+                )
+            }));
         }
 
         let mut known = calls_of(function_id, types, &plan.sites);
         let seen_calls: Vec<&String> = seen
             .keys()
+            .chain(as_written.iter().copied())
             .filter_map(|thing| match thing {
                 Thing::Call(called) => Some(called),
                 _ => None,
             })
             .collect();
+        // A worker can use a text of a payload as a name. The list has no large one, and none with
+        // a value of a case.
+        let has_value = |called: &str| runs.hidden.id(called) != called;
+        let is_name = |called: &str| called.len() <= SHOWN && !has_value(called);
+        let mut other_name = None;
         for called in &seen_calls {
-            known.entry(Some((*called).clone())).or_insert((None, None)); // the engine saw it, the scan did not
+            // The engine saw it, the scan did not.
+            let id = is_name(called).then(|| (*called).clone());
+            other_name = other_name.or(id.is_none().then_some(*called));
+            known.entry(id).or_insert((None, None));
         }
         // Nobody had these: the scan says of the others where the call is.
+        let written = runs.written.iter().flat_map(|written| &written.run.absent);
         let absent: BTreeSet<&String> = run
             .absent
             .iter()
+            .chain(written)
             .filter(|absent| absent.function == *function_id)
             .map(|absent| &absent.call.function_id)
             .filter(|called| !known.contains_key(&Some((*called).clone())))
             .collect();
         for called in &absent {
-            known.insert(Some((*called).clone()), (None, None));
+            let id = is_name(called).then(|| (*called).clone());
+            other_name = other_name.or(id.is_none().then_some(*called));
+            known.entry(id).or_insert((None, None));
         }
         for (called, (at, typed)) in &known {
             let Some(called) = called else {
@@ -1144,6 +1269,18 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
                 let left_out = |file: &String| at.as_deref() == Some(format!("{file}:1").as_str());
                 if plan.left_out.iter().any(left_out) {
                     continue; // the warning of the plan names the file
+                }
+                if let (None, Some(name)) = (at, other_name) {
+                    let why = match has_value(name) {
+                        true => "a name with a value of a case".to_string(),
+                        false => format!("a name of more than {SHOWN} bytes"),
+                    };
+                    let name = runs.hidden.id(name);
+                    let name = shown(&name);
+                    warnings.push(format!(
+                        "{function_id} calls `{name}`: {why} is an id not known."
+                    ));
+                    continue;
                 }
                 let more = match typed {
                     Some(typed) => format!(
@@ -1202,20 +1339,15 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
             }
         }
 
-        let mut unexplained: Vec<&Thing> = seen
-            .iter()
-            .filter(|(thing, by)| by.is_empty() && !matches!(thing, Thing::Call(_)))
-            .map(|(thing, _)| thing)
-            .collect();
-        if is_start {
-            for thing in &run.start.unexplained {
-                if !matches!(thing, Thing::Call(_)) && !unexplained.contains(&thing) {
-                    unexplained.push(thing);
-                }
-            }
-        }
-        unexplained.sort_by_cached_key(|thing| thing.repr());
-        for thing in unexplained {
+        let unexplained = seen.iter().filter(|(_, by)| by.is_empty());
+        let unexplained = unexplained.map(|(thing, _)| thing).chain(more);
+        let unexplained = unexplained.filter(|thing| !matches!(thing, Thing::Call(_)));
+        // The order is the one of the names that the reader sees.
+        let unexplained = unexplained.map(|thing| (runs.hidden.thing(thing), thing));
+        let mut unexplained: Vec<(Thing, &Thing)> = unexplained.collect();
+        unexplained.sort_by_cached_key(|(shown, _)| shown.repr());
+        unexplained.dedup_by(|(one, _), (other, _)| one == other);
+        for (thing, seen) in &unexplained {
             let mut item = match thing {
                 Thing::External {
                     protocol,
@@ -1240,6 +1372,7 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
                 Thing::File { access, path } => {
                     fx_obj! { "kind" => access.as_str(), "file" => path.as_str() }
                 }
+                Thing::Folder { path } => fx_obj! { "kind" => "write", "file" => path.as_str() },
                 Thing::Call(_) => continue,
             };
             item.insert("type".into(), Json::Null);
@@ -1247,13 +1380,30 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
             item.insert("error".into(), "no type on a line that ran".into());
             effects.push(Json::Object(item));
             let of_command = is_start
-                && matches!(thing, Thing::File { path, .. }
+                && matches!(thing, Thing::File { path, .. } | Thing::Folder { path }
                     if path.contains("/.npm/_logs/") || path.starts_with("/tmp/tsx-"));
-            let hint = if of_command { NOT_THROUGH_NPM } else { "" };
+            let of_fault = matches!(thing, Thing::External { protocol, .. } if protocol == TRIED);
+            let left = match thing {
+                Thing::File { access, path } if access == "delete" => {
+                    run.faults.left.get(path).map(|case| (case, path))
+                }
+                _ => None,
+            };
+            let hint = match left {
+                Some((case, path)) => format!(
+                    ". The case {case} left this file after an operation that the check made fail. \
+                     To delete it, write in the next case: \
+                     \"before\": [{{ \"delete\": {{ \"path\": \"{path}\" }} }}]"
+                ),
+                None if of_command => NOT_THROUGH_NPM.into(),
+                None if of_fault => FAILED_CONNECTION.into(),
+                None => String::new(),
+            };
             let text = format!(
                 "{function_id}: {}: seen, no type on a line that ran{hint}",
                 thing.text()
             );
+            let text = in_run(text, runs.untyped_in(function_id, seen));
             errors.push(Fault::of(text, std::slice::from_ref(function_id)));
         }
 
@@ -1302,37 +1452,66 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
             entry.insert("effects".into(), Json::Array(effects));
         } else if let Some(handlers) = &plan.handlers {
             // `confirmed` needs a case of the function, also of a private one.
-            let mut tables = own.iter().map(|&t| databases.shows(&tested, types, t));
-            let needs_case = tried.is_none()
-                && is_private(&run.catalog, function_id)
-                && tables.any(|shown| shown.is_some());
+            let needs_case =
+                tried.is_none() && private && sights.values().any(|sight| sight.on_database);
+            let needs_answer = tried.is_none() && function.is_some_and(|f| f.left_out > 0);
             let lines = handlers
                 .get(function_id)
                 .map(Vec::as_slice)
                 .unwrap_or_default();
-            let coverage = run.coverage.as_ref().filter(|_| tried.is_some());
+            let coverage = coverage.as_deref();
             let files: BTreeSet<&str> = lines.iter().map(|(file, ..)| file.as_str()).collect();
             let not_measured = coverage
+                .filter(|_| tried.is_some())
                 .into_iter()
                 .flat_map(|coverage| files.iter().filter_map(|file| not_measured(file, coverage)))
                 .map(|why| format!("{why}: the check does not know which of its lines ran"));
+            let shared = tried.map(|_| runs.why_not_its(function_id, &not_its));
+            let shared = shared.unwrap_or_default();
+            // A line that looks as if it ran: the name of what did not.
+            let not_called: BTreeSet<(&String, u32, String)> = coverage
+                .filter(|_| tried.is_some())
+                .into_iter()
+                .flat_map(|coverage| {
+                    lines.iter().flat_map(|(file, first, last)| {
+                        let total = coverage.files.get(file);
+                        let calls = total.map(|total| not_called(total, file, *first, *last));
+                        let calls = calls.into_iter().flatten();
+                        calls.map(move |(line, text)| (file, line, text))
+                    })
+                })
+                .collect();
+            let more = not_called.len().saturating_sub(MOST_LINES);
+            let more =
+                (more > 0).then(|| format!("more lines with a call that did not run: {more}"));
+            // What a function calls is in its chain.
+            let called = does_call(std::slice::from_ref(function_id), &plan.project);
+            let is_its = |f: &String| f == function_id || called.contains(f);
+            let has = |functions: &[String]| functions.iter().any(is_its);
+            let of_tasks = coverage
+                .filter(|_| tried.is_some())
+                .map(|coverage| given_to_tasks(plan, function_id, has, coverage));
             // What the types of the function say, and the check did not see: each text once.
             let blind: IndexSet<String> = own
                 .iter()
-                .filter_map(|&t| {
-                    let effect = types[t].effect.as_ref()?;
-                    match databases.shows(&tested, types, t) {
-                        Some(true) => None,
-                        Some(false) => {
-                            databases.not_shown(types, t, is_private(&run.catalog, function_id))
-                        }
-                        None => not_seen(effect),
-                    }
-                })
+                .flat_map(|t| sights[t].blind.iter().cloned())
                 .chain(needs_case.then(|| NEEDS_CASE.to_string()))
-                .chain(databases.not_told())
-                .chain(run.start.databases.not_told())
+                .chain(needs_answer.then(|| NEEDS_ANSWER.to_string()))
+                .chain(runs.not_told(function_id))
+                .chain(not_clear)
+                .chain(runs.not_shown(function_id))
+                .chain(runs.not_of_loop(function_id))
                 .chain(not_measured)
+                .chain(
+                    not_called
+                        .into_iter()
+                        .map(|(.., text)| text)
+                        .take(MOST_LINES),
+                )
+                .chain(more)
+                .chain(added.why_not.iter().cloned())
+                .chain(of_tasks.into_iter().flatten())
+                .chain(shared)
                 .collect();
             // Confirmed: the test called the function, it knows its lines, each one ran, and
             // it saw what the function does. An effect with no place is not one that the run can
@@ -1340,9 +1519,9 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
             // the grade here.
             let whole = own.iter().all(|&t| has_place(t))
                 && tried.is_some()
-                && run.coverage.is_some()
+                && coverage.is_some()
                 && !lines.is_empty()
-                && not_reached(lines, run.coverage.as_ref()).is_empty()
+                && not_reached(lines, coverage).is_empty()
                 && blind.is_empty();
             entry.insert(
                 "grade".into(),
@@ -1365,8 +1544,8 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
             entry.insert("laws".into(), Json::Null);
             entry.insert("effects".into(), Json::Array(effects));
         }
-        if let Some(data) = tried {
-            entry.insert("cases".into(), data.cases.into());
+        if let Some(data) = function.filter(|f| f.cases + f.left_out > 0) {
+            entry.insert("cases".into(), (data.cases + data.left_out).into());
             entry.insert("stopped".into(), data.stopped.into());
             if !data.lines.is_empty() {
                 let lines: Obj = data
@@ -1376,7 +1555,7 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
                     .collect();
                 entry.insert("lines".into(), lines.into());
             }
-            if let Some(mocks) = &data.mocks {
+            if let Some(mocks) = runs.mocks_of(function_id) {
                 let new_lines: Obj = mocks
                     .new_lines
                     .iter()
@@ -1393,7 +1572,14 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
                 .and_then(|h| h.get(function_id))
                 .map(Vec::as_slice)
                 .unwrap_or_default();
-            let missing = not_reached(handler, run.coverage.as_ref());
+            let missing = not_reached(handler, coverage.as_deref());
+            if !added.lines.is_empty() {
+                let only_with = added.lines.iter().map(|((case, file), lines)| {
+                    fx_obj! { "case" => case.as_str(), "file" => file.as_str(), "lines" => spans(lines) }
+                        .into()
+                });
+                entry.insert("with_faults".into(), Json::Array(only_with.collect()));
+            }
             if !missing.is_empty() {
                 let missing: Obj = missing
                     .into_iter()
@@ -1406,7 +1592,7 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
         out.insert(function_id.clone(), Json::Object(entry));
     }
 
-    for found in types {
+    for (t, found) in types.iter().enumerate() {
         let effect = found.effect.as_ref();
         let unset = effect.and_then(unset_key).map(|key| {
             let why = "no value in the compose file or in the test, and the type has no default";
@@ -1428,11 +1614,12 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
             } else {
                 "configuration key"
             };
-            warnings.push(format!(
+            let text = format!(
                 "{}: {}: the {what} {key} has {why}: the test does not know its place",
                 found.place(),
                 found.text,
-            ));
+            );
+            warnings.push(runs.no_place(t, text));
         }
     }
     // Also for a function that the list does not have.
@@ -1446,14 +1633,17 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
             tables.join(", the ")
         ));
     }
-    for found in types.iter().filter(|t| t.effect.is_none()) {
+    for (t, found) in types.iter().enumerate() {
+        if found.effect.is_some() {
+            continue;
+        }
         let text = format!(
             "{}: {}: the test cannot read it: {}",
             found.place(),
             found.text,
             found.why
         );
-        errors.push(Fault::of(text, &found.functions));
+        errors.push(Fault::of(in_run(text, runs.run_of(t)), &found.functions));
     }
     // A Call type on a call to the engine must say the same function.
     for site in &plan.sites {
@@ -1484,8 +1674,21 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
         }
     }
 
-    let unread = unread_faults(plan, run, &out, &errors);
-    errors.extend(unread);
+    if let Some(written) = &runs.written {
+        // What its cases showed. That a line did not run there says nothing.
+        let (_, more, _) = build_list(written);
+        let more = more.into_iter().filter(|fault| !errors.contains(fault));
+        let more: Vec<Fault> = more.collect();
+        errors.extend(more);
+        let functions = written.run.functions.values();
+        let more = functions.flat_map(|function| &function.warnings);
+        warnings.extend(more.cloned());
+        unique(&mut warnings);
+    }
+    if !runs.is_written() {
+        let unread = unread_faults(runs, &out, &errors);
+        errors.extend(unread);
+    }
 
     let list = fx_obj! {
         "worker" => plan.name.as_str(),
@@ -1498,7 +1701,13 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
 
 #[cfg(test)]
 mod tests {
+    use super::super::shared::{Shown, Use};
     use super::*;
+
+    /// The list of a check with one run.
+    fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>) {
+        super::build_list(&Runs::of_one(plan.clone(), run.clone()))
+    }
 
     #[test]
     fn a_file_with_an_id_twice_is_not_relinked() {
@@ -1588,6 +1797,7 @@ mod tests {
                 (9, "c".into()),
                 (20, "d".into()),
             ],
+            ..FileTotal::default()
         };
         let coverage = Coverage {
             tool: Tool::V8,
@@ -2059,6 +2269,7 @@ mod tests {
             ran: 2,
             partly: vec![],
             not_run: vec![(2, String::new())],
+            ..FileTotal::default()
         };
         let effect = obj(r#"{"kind": "write", "memory": "m"}"#);
         let plan = Plan {
@@ -2227,6 +2438,7 @@ mod tests {
             ran: 3,
             partly: vec![],
             not_run: vec![],
+            ..FileTotal::default()
         };
         let plan = Plan {
             name: "w".into(),
@@ -2253,6 +2465,20 @@ mod tests {
             .expect("an entry");
         assert_eq!(entry.get("grade").and_then(Json::as_str), Some("declared"));
         assert!(entry.get("cases").is_none());
+    }
+
+    /// The step of a case that ran the lines, with one use that these functions list.
+    fn step_of(id: &str, file: &str, lines: &[u32], listed_by: &[&str]) -> Shown {
+        Shown {
+            functions: vec![id.into()],
+            case: Some(format!("`a` of {id}")),
+            lines: [(file.to_string(), lines.iter().copied().collect())].into(),
+            uses: Some(vec![Use {
+                what: "write of the file /work/x".into(),
+                listed_by: listed_by.iter().map(|id| id.to_string()).collect(),
+            }]),
+            ..Shown::default()
+        }
     }
 
     /// The check grades only code that it read. A function that the scan did
@@ -2303,6 +2529,7 @@ mod tests {
             ran: 11,
             partly: vec![],
             not_run,
+            ..FileTotal::default()
         };
         let case = || super::super::run::Function {
             cases: 1,
@@ -2331,8 +2558,8 @@ mod tests {
             .collect(),
             ..RunResult::default()
         };
-        // Lines 1 to 3 ran in the case of `w::ran`, not in the case of `w::shared`.
-        run.functions["w::ran"].lines = [("src/a.rs".to_string(), "1-3".to_string())].into();
+        // Lines 1 to 3 ran in the case of `w::ran`, with a write that `w::shared` does not list.
+        run.steps = vec![step_of("w::ran", "src/a.rs", &[1, 2, 3], &["w::ran"])];
         let mut seen = run.clone();
         seen.functions["w::failed"].seen.insert(
             Thing::File {
@@ -2450,6 +2677,108 @@ mod tests {
         );
     }
 
+    /// The author reads the call that did not run, not only its line.
+    #[test]
+    fn a_line_with_a_call_that_did_not_run_names_the_call() {
+        use iii_fx_coverage::{FileTotal, NotCalled, Tool};
+        let handler = |last| vec![("src/a.rs".to_string(), 1, last)];
+        let plan = Plan {
+            name: "w".into(),
+            handlers: Some(
+                [("w::f", handler(30)), ("w::g", handler(50))]
+                    .map(|(id, lines)| (id.to_string(), lines))
+                    .into(),
+            ),
+            types: vec![Found {
+                file: "src/a.rs".into(),
+                line: 1,
+                lines: (1, 1),
+                text: "Write<M>".into(),
+                effect: Some(obj(r#"{"kind": "write", "memory": "m"}"#)),
+                why: String::new(),
+                functions: vec!["w::f".into()],
+            }],
+            ..Plan::default()
+        };
+        let call = |line, column, name: &str| NotCalled {
+            line,
+            column,
+            name: name.into(),
+            code: "open(p)?.with(|t| discard(t))".into(),
+        };
+        let of = |not_called: Vec<NotCalled>| {
+            let total = FileTotal {
+                lines: 50,
+                ran: 48,
+                partly: vec![(2, "open(p)?.with(|t| discard(t))".into())],
+                not_run: vec![(47, "}".into())],
+                not_called,
+                ..FileTotal::default()
+            };
+            let case = || super::super::run::Function {
+                cases: 1,
+                ..Default::default()
+            };
+            let run = RunResult {
+                functions: ["w::f", "w::g"].map(|id| (id.to_string(), case())).into(),
+                coverage: Some(Coverage {
+                    tool: Tool::Llvm,
+                    files: [("src/a.rs".to_string(), total)].into(),
+                }),
+                catalog: ["w::f", "w::g"]
+                    .map(|id| (id.to_string(), Json::Object(Obj::new())))
+                    .into(),
+                ..RunResult::default()
+            };
+            let (list, errors, _) = build_list(&plan, &run);
+            let entry = list
+                .get("functions")
+                .and_then(Json::as_obj)
+                .and_then(|f| f.get("w::f"));
+            let entry = entry.and_then(Json::as_obj).expect("w::f").clone();
+            let errors: Vec<String> = errors.into_iter().map(|error| error.text).collect();
+            (entry, errors)
+        };
+        let text = |value: &Json| serde_json::to_string(value).expect("json");
+        let (entry, errors) = of(vec![call(2, 11, ".with"), call(2, 21, "discard")]);
+        assert_eq!(entry["grade"], Json::from("declared"));
+        assert_eq!(
+            text(&entry["not_seen"]),
+            r#"["src/a.rs:2: `with` and `discard` did not run"]"#
+        );
+        assert_eq!(text(&entry["not_reached"]), r#"{"src/a.rs":"2"}"#);
+        assert_eq!(
+            errors,
+            [
+                "w::g: src/a.rs:2: `with` and `discard` did not run, and the check found no effect in its code: the check cannot read what its code does"
+            ]
+        );
+        // A bundle has thousands of calls on a line, or on the lines of a function.
+        let (entry, _) = of((1..=25).map(|line| call(line, 1, "save")).collect());
+        let not_seen = entry["not_seen"].as_array().expect("a list");
+        assert_eq!(not_seen.len(), MOST_LINES + 1);
+        assert_eq!(not_seen[0], Json::from("src/a.rs:1: `save` did not run"));
+        let more = "more lines with a call that did not run: 5";
+        assert_eq!(not_seen[MOST_LINES], Json::from(more));
+        assert_eq!(text(&entry["not_reached"]), r#"{"src/a.rs":"1-25"}"#);
+        let calls = (1..=100_000).map(|n| call(2, n, &format!("c{n}")));
+        let (entry, errors) = of(calls.collect());
+        let names = "src/a.rs:2: `c1`, `c2`, `c3`, `c4`, `c5` and 99995 more did not run";
+        assert_eq!(text(&entry["not_seen"]), format!("[\"{names}\"]"));
+        assert!(
+            errors[0].starts_with(&format!("w::g: {names}, and")),
+            "{errors:?}"
+        );
+        // Each one ran: the line ran in part, as before.
+        let (entry, errors) = of(vec![]);
+        assert_eq!(entry["grade"], Json::from("confirmed"));
+        assert!(!entry.contains_key("not_seen") && !entry.contains_key("not_reached"));
+        assert!(
+            errors[0].starts_with("w::g: src/a.rs:47 did not run"),
+            "{errors:?}"
+        );
+    }
+
     /// A Rust helper whose last `?` returns early in the case of `w::err`: its
     /// closing lines `})` and `}` (4 and 5) ran only in the case of `w::ok`. They
     /// are no code, so no line that did not run. Line 3 of `t.rs` has code and
@@ -2474,9 +2803,8 @@ mod tests {
             no_code: [("src/h.rs".to_string(), [4, 5].into())].into(),
             ..Plan::default()
         };
-        let ran = |file: &str, lines: &str| super::super::run::Function {
+        let ran = super::super::run::Function {
             cases: 1,
-            lines: [(file.to_string(), lines.to_string())].into(),
             ..Default::default()
         };
         let total = |lines| FileTotal {
@@ -2484,17 +2812,19 @@ mod tests {
             ran: lines,
             partly: vec![],
             not_run: vec![],
+            ..FileTotal::default()
         };
         let run = RunResult {
-            functions: [
-                ("w::err", ran("src/h.rs", "1-3")),
-                ("w::ok", ran("src/h.rs", "1-5")),
-                ("w::tail", ran("src/t.rs", "1-2")),
-                ("w::all", ran("src/t.rs", "1-3")),
-            ]
-            .into_iter()
-            .map(|(id, function)| (id.to_string(), function))
-            .collect(),
+            functions: ["w::err", "w::ok", "w::tail", "w::all"]
+                .into_iter()
+                .map(|id| (id.to_string(), ran.clone()))
+                .collect(),
+            steps: vec![
+                step_of("w::err", "src/h.rs", &[1, 2, 3], &[]),
+                step_of("w::ok", "src/h.rs", &[1, 2, 3, 4, 5], &[]),
+                step_of("w::tail", "src/t.rs", &[1, 2], &[]),
+                step_of("w::all", "src/t.rs", &[1, 2, 3], &[]),
+            ],
             coverage: Some(Coverage {
                 tool: Tool::Llvm,
                 files: [
@@ -2578,6 +2908,7 @@ mod tests {
                         ran: lines,
                         partly: vec![],
                         not_run: vec![],
+                        ..FileTotal::default()
                     },
                 )]
                 .into(),

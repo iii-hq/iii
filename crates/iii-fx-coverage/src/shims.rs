@@ -45,7 +45,13 @@ pub const RUST_COVERAGE_C: &str = include_str!("../shims/coverage.c");
 /// `-C instrument-coverage` to the crates of the worker's workspace only.
 pub const RUSTC_COVERAGE_WRAPPER: &str = include_str!("../shims/rustc-coverage.sh");
 
-/// The `RUSTC_WRAPPER` of a Rust build whose worker has path dependencies out
-/// of its workspace: it adds `-C instrument-coverage` to a crate whose real
-/// manifest folder is a line of `III_FX_COVERAGE_CRATES`, and to no other.
+/// The `RUSTC_WRAPPER` of a Rust build: it adds `-C instrument-coverage` to a
+/// crate whose real manifest folder is a line of `III_FX_COVERAGE_CRATES` (a path
+/// dependency out of the workspace), and to no other. It builds async-trait 0.1.89 to
+/// 0.1.92 from a copy with one other span; for another source with the same fault it
+/// prints [`NO_COUNTS`].
 pub const RUSTC_COVERAGE_PATHS_WRAPPER: &str = include_str!("../shims/rustc-coverage-paths.sh");
+
+/// The line of a build with an async-trait that it does not know, before the version: rustc
+/// counts no line of the methods of `#[async_trait]`.
+pub const NO_COUNTS: &str = "rustc-coverage-paths: no counts from async-trait ";

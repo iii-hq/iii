@@ -68,14 +68,16 @@ impl GoBuild {
 /// Rust: a C object linked into the binary, and `-C instrument-coverage` on the
 /// crates of the worker's workspace (`RUSTC_WORKSPACE_WRAPPER`), and on its
 /// path dependencies ([`RustBuild::with_path_dependencies`]): the coverage is of
-/// the worker's code, and the data stays small.
+/// the worker's code, and the data stays small. A second wrapper, `RUSTC_WRAPPER`,
+/// builds a copy of async-trait 0.1.89 to 0.1.92 with one other span, so that rustc
+/// counts the methods of `#[async_trait]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RustBuild {
-    /// Go into the build folder: `coverage.c`, and the wrapper `rustc-coverage`.
+    /// Go into the build folder: `coverage.c`, and the two wrappers of rustc.
     pub files: Vec<BuildFile>,
     /// Compiles `coverage.o`, before the build.
     pub compile: Vec<String>,
-    /// The env of the build: its own target folder, and the wrapper.
+    /// The env of the build: its own target folder, and the wrappers.
     pub env: Vec<(String, String)>,
     /// The name of the binary.
     pub bin: String,
@@ -92,10 +94,10 @@ pub const COVERAGE_CRATES: &str = "III_FX_COVERAGE_CRATES";
 impl RustBuild {
     /// The build that also instruments the crates in `folders` (real paths of
     /// the build machine): the path dependencies of the worker that are not
-    /// members of its workspace. A second wrapper, `RUSTC_WRAPPER`, adds
+    /// members of its workspace. `rustc-coverage-paths` adds
     /// `-C instrument-coverage` to those crates only; no registry or git crate.
     /// With no folder, the build is the same.
-    pub fn with_path_dependencies(mut self, build: &Path, folders: &[String]) -> Self {
+    pub fn with_path_dependencies(mut self, folders: &[String]) -> Self {
         // One folder on each line: a folder with a newline in its name is not instrumented.
         let folders: Vec<&str> = folders
             .iter()
@@ -105,15 +107,6 @@ impl RustBuild {
         if folders.is_empty() {
             return self;
         }
-        self.files.push(BuildFile {
-            name: "rustc-coverage-paths",
-            content: shims::RUSTC_COVERAGE_PATHS_WRAPPER,
-            executable: true,
-        });
-        self.env.push((
-            "RUSTC_WRAPPER".to_string(),
-            format!("{}/rustc-coverage-paths", build.display()),
-        ));
         self.env
             .push((COVERAGE_CRATES.to_string(), folders.join("\n")));
         self
@@ -176,6 +169,11 @@ pub fn build_additions(tool: Tool, build: &Path, bin: &str) -> Option<BuildAddit
                         content: shims::RUSTC_COVERAGE_WRAPPER,
                         executable: true,
                     },
+                    BuildFile {
+                        name: "rustc-coverage-paths",
+                        content: shims::RUSTC_COVERAGE_PATHS_WRAPPER,
+                        executable: true,
+                    },
                 ],
                 compile,
                 env: vec![
@@ -184,6 +182,7 @@ pub fn build_additions(tool: Tool, build: &Path, bin: &str) -> Option<BuildAddit
                         "RUSTC_WORKSPACE_WRAPPER".to_string(),
                         path("rustc-coverage"),
                     ),
+                    ("RUSTC_WRAPPER".to_string(), path("rustc-coverage-paths")),
                 ],
                 bin: bin.to_string(),
                 rustc_args: vec!["-C".to_string(), format!("link-arg={}", path("coverage.o"))],
@@ -281,46 +280,109 @@ mod tests {
         else {
             panic!("no Rust additions");
         };
-        assert_eq!(
-            rust.clone().with_path_dependencies(Path::new("/b"), &[]),
-            rust
-        );
+        assert_eq!(rust.clone().with_path_dependencies(&[]), rust);
         // A folder with a newline would be two lines of the list: not instrumented.
         assert_eq!(
             rust.clone()
-                .with_path_dependencies(Path::new("/b"), &["/r/x\n/r/sdk".to_string()]),
+                .with_path_dependencies(&["/r/x\n/r/sdk".to_string()]),
             rust
         );
-        let more = rust.with_path_dependencies(
-            Path::new("/b"),
-            &["/r/crates/a".to_string(), "/r/crates/b".to_string()],
-        );
-        let names: Vec<_> = more.files.iter().map(|f| (f.name, f.executable)).collect();
+        let more = rust
+            .clone()
+            .with_path_dependencies(&["/r/crates/a".to_string(), "/r/crates/b".to_string()]);
+        assert_eq!(more.files, rust.files);
+        let list = "/r/crates/a\n/r/crates/b".to_string();
         assert_eq!(
-            names,
-            [
-                ("coverage.c", false),
-                ("rustc-coverage", true),
-                ("rustc-coverage-paths", true)
-            ]
+            more.env[rust.env.len()..],
+            [(COVERAGE_CRATES.to_string(), list)]
         );
-        assert_eq!(
-            more.env[1..],
-            [
-                (
-                    "RUSTC_WORKSPACE_WRAPPER".to_string(),
-                    "/b/rustc-coverage".to_string()
-                ),
-                (
-                    "RUSTC_WRAPPER".to_string(),
-                    "/b/rustc-coverage-paths".to_string()
-                ),
-                (
-                    COVERAGE_CRATES.to_string(),
-                    "/r/crates/a\n/r/crates/b".to_string()
-                ),
-            ]
-        );
+    }
+
+    /// Only a published async-trait gets the other span, in a copy; another one with the
+    /// same fault is in the output of the build.
+    #[cfg(unix)]
+    #[test]
+    fn the_paths_wrapper_changes_one_span_of_the_known_async_traits() {
+        use crate::test_tools::{Tools, executable};
+        use std::fs;
+        let tools = Tools::new();
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let span = "    let box_pin = quote_spanned!(sig.asyncness.unwrap().span=>\n        next\n";
+        let changed = span.replace("sig.asyncness.unwrap().span", "block.brace_token.span");
+        let source = |name: &str, expand: &str| {
+            let src = root.join(name).join("src");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(src.join("lib.rs"), "mod expand;\n").unwrap();
+            fs::write(src.join("expand.rs"), expand).unwrap();
+            src
+        };
+        let known = source("known", span);
+        let digest = tools
+            .command("/bin/sh", None)
+            .args(["-c", "LC_ALL=C sha256sum -- * | sha256sum"])
+            .current_dir(&known)
+            .output()
+            .unwrap();
+        let digest = String::from_utf8(digest.stdout).unwrap();
+        let digest = digest.split(' ').next().unwrap();
+        let wrapper = root.join("rustc-coverage-paths");
+        // In the folder of the source: `lib` as cargo gives it, and what the wrapper adds.
+        let run = |src: &Path, name: &str, lib: &Path| {
+            let lib = lib.display().to_string();
+            let out = tools
+                .command(&wrapper, None)
+                .args(["echo", "--crate-name", name, &lib, "--out-dir", "a b"])
+                .current_dir(src.parent().unwrap())
+                .env("CARGO_MANIFEST_DIR", src.parent().unwrap())
+                .env("CARGO_PKG_VERSION", "0.1.93")
+                .output()
+                .unwrap();
+            let args = String::from_utf8(out.stdout).unwrap();
+            let args = args
+                .strip_prefix(&format!("--crate-name {name} "))
+                .and_then(|args| args.strip_suffix(" --out-dir a b\n"))
+                .unwrap();
+            let copy = (args != lib).then(|| PathBuf::from(args.strip_suffix("/lib.rs").unwrap()));
+            (copy, String::from_utf8(out.stderr).unwrap())
+        };
+        let none = (None, String::new());
+        let said = (None, format!("{}0.1.93\n", shims::NO_COUNTS));
+        let shim = shims::RUSTC_COVERAGE_PATHS_WRAPPER;
+        for published in [
+            "a30e317bfd731622980eefb811388d92cd6a8d132cec85c3bea78697aacae058",
+            "f4c998686eda5f990e8d364abe951cfec5ae172b999789988e8df0b62de57dc1",
+            "8cad10f357cc93fc285e790856ce787a1893b860905693f28a54dd3d816b6027",
+            "5569cfd785ed812940fb1506940a5c480ce1c9e2de012f375310571b2cf6bfc4",
+        ] {
+            assert_eq!(shim.matches(published).count(), 1);
+            executable(&wrapper, &shim.replace(published, digest));
+            // The path from the root of the workspace is the same file.
+            for lib in [known.join("lib.rs"), PathBuf::from("src/lib.rs")] {
+                let (copy, output) = run(&known, "async_trait", &lib);
+                let copy = copy.unwrap();
+                assert_eq!(output, "");
+                assert!(
+                    (copy.display().to_string()).starts_with(&format!("{}.", wrapper.display())),
+                    "{copy:?}"
+                );
+                let text = |file: &str| fs::read_to_string(copy.join(file)).unwrap();
+                assert_eq!(text("lib.rs"), "mod expand;\n");
+                assert_eq!(text("expand.rs"), changed);
+            }
+        }
+        assert_eq!(fs::read_to_string(known.join("expand.rs")).unwrap(), span);
+        let lib = known.join("lib.rs");
+        assert_eq!(run(&known, "async_trait_x", &lib), none);
+        assert_eq!(run(&known, "async_trait", &known.join("expand.rs")), said);
+        // Another text, one more file: the same build, and the build says it.
+        let other = source("other", &format!("{span}\n"));
+        assert_eq!(run(&other, "async_trait", &other.join("lib.rs")), said);
+        fs::write(known.join("more.rs"), "").unwrap();
+        assert_eq!(run(&known, "async_trait", &lib), said);
+        // A version with no such fault.
+        let good = source("good", &changed);
+        assert_eq!(run(&good, "async_trait", &good.join("lib.rs")), none);
     }
 
     /// The wrapper adds `-C instrument-coverage` to a crate whose real folder
@@ -404,7 +466,14 @@ mod tests {
             panic!("no Rust additions");
         };
         let names: Vec<_> = rust.files.iter().map(|f| (f.name, f.executable)).collect();
-        assert_eq!(names, [("coverage.c", false), ("rustc-coverage", true)]);
+        assert_eq!(
+            names,
+            [
+                ("coverage.c", false),
+                ("rustc-coverage", true),
+                ("rustc-coverage-paths", true)
+            ]
+        );
         assert_eq!(
             rust.compile,
             [
@@ -427,6 +496,10 @@ mod tests {
                 (
                     "RUSTC_WORKSPACE_WRAPPER".to_string(),
                     "/run/build/orders/rustc-coverage".to_string()
+                ),
+                (
+                    "RUSTC_WRAPPER".to_string(),
+                    "/run/build/orders/rustc-coverage-paths".to_string()
                 ),
             ]
         );

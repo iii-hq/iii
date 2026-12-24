@@ -22,7 +22,7 @@ use crate::value::{dict_set, effect_field, value_of};
 /// The crate of the SDK, and its attribute macro of an `fn` definition.
 const SDK: [&str; 2] = ["iii_sdk", "function"];
 
-static GENERICS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<.*").expect("a valid regex"));
+static GENERICS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<.*").expect("a valid regex"));
 
 pub(super) fn engine_calls<'a>(root: N<'a>) -> Vec<(N<'a>, Option<N<'a>>)> {
     let mut out = Vec::new();
@@ -292,8 +292,12 @@ fn written_keys(node: N) -> Vec<Key> {
                 return vec![]; // the start of a longer path
             }
             let path = node.field("path");
-            let path_text = text(path);
-            let last = last_part(&path_text, "::");
+            let mut path_text = text(path);
+            // `Page::<u8>` of `Page::<u8>::load(..)`, and not the type of `<Page as Load>::load(..)`
+            if !path_text.starts_with('<') {
+                path_text = GENERICS.replace_all(&path_text, "").into_owned();
+            }
+            let last = last_part(path_text.trim_end_matches("::"), "::");
             let name = text(node.field("name"));
             let owner = if starts_upper(last) {
                 type_name(path).unwrap_or_default()
@@ -549,6 +553,20 @@ pub(super) fn uses(
     }
 }
 
+/// The attribute macro `function` of the SDK. It keeps the function as it is.
+pub(crate) fn is_of_sdk(attribute: N) -> bool {
+    let mut path = parts(attribute.named().first().copied());
+    // `::iii_sdk::function` names the crate: a `use` does not change it.
+    let rooted = path.first().is_some_and(String::is_empty);
+    path.retain(|part| !part.is_empty());
+    let full = if rooted || path.is_empty() {
+        path
+    } else {
+        resolved(attribute, &path)
+    };
+    full == SDK
+}
+
 /// Each `fn` definition: a function item with the attribute macro `function` of the SDK:
 ///
 /// ```text
@@ -559,7 +577,6 @@ pub(super) fn uses(
 ///
 /// The id is `function_id = ..`, else the name of the function.
 pub(super) fn fn_sites<'a>(root: N<'a>) -> Vec<Site<'a>> {
-    let sdk = SDK.map(str::to_string);
     let mut out = Vec::new();
     for node in root.walk() {
         if node.kind() != "attribute_item" {
@@ -568,16 +585,7 @@ pub(super) fn fn_sites<'a>(root: N<'a>) -> Vec<Site<'a>> {
         let Some(attribute) = node.named().into_iter().find(|n| n.kind() == "attribute") else {
             continue;
         };
-        let mut path = parts(attribute.named().first().copied());
-        // `::iii_sdk::function` names the crate: a `use` does not change it.
-        let rooted = path.first().is_some_and(String::is_empty);
-        path.retain(|part| !part.is_empty());
-        let full = if rooted || path.is_empty() {
-            path
-        } else {
-            resolved(node, &path)
-        };
-        if full != sdk {
+        if !is_of_sdk(attribute) {
             continue;
         }
         // The item of the attribute: the function after it and its other attributes.

@@ -34,19 +34,19 @@ fn read_bindings(file: &Path) -> Bindings {
 /// The scan of `workers/fn/<name>`, with the worker name `name`, as JSON text
 /// equals `expected`. A blessed file is written again with `FX_SCAN_BLESS=1`.
 /// A file of the reference scanner has no `inferred`: the scan is compared
-/// without it. Returns the scan.
+/// without it. No file has `entries` or `bodies`. Returns the scan.
 fn assert_golden(name: &str, bindings: Option<&Bindings>, expected: &str, blessed: bool) -> Scan {
     let root = fixtures();
     let folder = root.join("workers/fn").join(name);
     let found = scan_worker(&folder, bindings, Some(name)).expect("the scan");
-    let compared = if blessed {
-        found.clone()
-    } else {
-        Scan {
-            inferred: Vec::new(),
-            ..found.clone()
-        }
+    let mut compared = Scan {
+        entries: BTreeMap::new(),
+        bodies: BTreeMap::new(),
+        ..found.clone()
     };
+    if !blessed {
+        compared.inferred = Vec::new();
+    }
     let text = serde_json::to_string_pretty(&compared).expect("the scan as JSON") + "\n";
     let file = root.join("expected").join(expected);
     if blessed && std::env::var_os("FX_SCAN_BLESS").is_some() {

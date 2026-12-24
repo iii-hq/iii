@@ -17,7 +17,8 @@
 //!   and whether the engine refused it as a call of a private function or
 //!   through an observer, each call the engine makes for an observer or by
 //!   itself, and each registration the engine refuses. On the engine of an
-//!   `fx::check`, also each call that is closed to its workers.
+//!   `fx::check`, also each call that is closed to its workers, and each
+//!   message of theirs that has no other event ([`SentMessage::of`]).
 
 use std::{
     collections::VecDeque,
@@ -38,7 +39,7 @@ use crate::{
     engine::{Engine, EngineTrait, Handler, InvocationKind, RegisterFunctionRequest},
     function::{FunctionResult, FunctionsRegistry},
     observer::lifecycle::Observing,
-    protocol::ErrorBody,
+    protocol::{ErrorBody, Message},
     worker_connections::{WorkerConnection, WorkerConnectionRegistry},
     workers::traits::Worker,
 };
@@ -86,6 +87,8 @@ pub enum CallEvent {
     Rejected(Rejected),
     /// The engine of an `fx::check` refused something that a worker may not do.
     Refused(Refused),
+    /// A worker of an `fx::check` sent a message that can have no other event.
+    Sent(Sent),
 }
 
 /// How the engine of an `fx::check` knows who a connection is. Without it, the connection only
@@ -402,6 +405,69 @@ pub struct Refused {
     /// The `id` in the payload of a call: the entry of a configuration call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+}
+
+/// Written when the engine reads the message, whatever it does with it then.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Sent {
+    /// Milliseconds since the Unix epoch.
+    pub at_ms: u64,
+    /// The worker, by its token.
+    pub worker: String,
+    pub message: SentMessage,
+}
+
+/// The `type` of the message, or what came in its place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum SentMessage {
+    RegisterFunction,
+    UnregisterFunction,
+    RegisterService,
+    Observe,
+    Unobserve,
+    InvocationsObserved,
+    /// The answer to a call.
+    InvocationResult,
+    /// The answer to an observer of another worker.
+    ObserverAck,
+    /// The end of the connection.
+    Close,
+    /// Too large, or not a message of the protocol.
+    Unreadable,
+}
+
+impl SentMessage {
+    /// What the record of a check says of a message. `None`: it shows no use of the engine by the
+    /// worker, or another event does. It names each message, so a new one needs its place here.
+    pub(crate) fn of(message: &Message) -> Option<Self> {
+        match message {
+            Message::RegisterFunction { .. } => Some(Self::RegisterFunction),
+            Message::UnregisterFunction { .. } => Some(Self::UnregisterFunction),
+            Message::RegisterService { .. } => Some(Self::RegisterService),
+            Message::Observe { .. } => Some(Self::Observe),
+            Message::Unobserve { .. } => Some(Self::Unobserve),
+            Message::InvocationsObserved { .. } => Some(Self::InvocationsObserved),
+            Message::InvocationResult { .. } => Some(Self::InvocationResult),
+            Message::ObserverAck { .. } => Some(Self::ObserverAck),
+            // Always a `call`, an `attempt` or a `refused` event.
+            Message::InvokeFunction { .. } => None,
+            // The SDK sends them with no act of the worker: to keep the connection, its counts on
+            // a timer, and the first message of a new connection.
+            Message::Ping
+            | Message::Pong
+            | Message::LocalInvocationStats { .. }
+            | Message::Reattach { .. } => None,
+            // Only the engine sends them. From a worker, it reads them and does nothing.
+            Message::WorkerRegistered { .. }
+            | Message::RegistrationRejected { .. }
+            | Message::ObserveResult { .. }
+            | Message::ObserverStateChanged { .. }
+            | Message::FunctionRegistered { .. }
+            | Message::ObserverAdded { .. }
+            | Message::ObserverRemoved { .. } => None,
+        }
+    }
 }
 
 /// The payload of a call of it can have the secret of the seal control.

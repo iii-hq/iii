@@ -315,54 +315,6 @@
     {
       "function": "audit::ship",
       "case": "the log service takes the event",
-      "with_mocks": false,
-      "ok": false,
-      "found": [
-        {
-          "protocol": "tcp",
-          "host": "logs.mock",
-          "port": 8080,
-          "action": "refused",
-          "count": 1
-        }
-      ],
-      "dns_only": [],
-      "files": [],
-      "requests": [],
-      "calls": [],
-      "delivered": [],
-      "mocked": [],
-      "used": [],
-      "snapshot": {
-        "last": {
-          "client.py": [],
-          "worker.py": [64, 65, 66]
-        },
-        "total": {
-          "client.py": {
-            "lines": 3,
-            "ran": 3,
-            "partly": [],
-            "not_run": []
-          },
-          "worker.py": {
-            "lines": 36,
-            "ran": 32,
-            "partly": [
-              [29, "if event.get(\"event\") == \"restore\":"]
-            ],
-            "not_run": [
-              [30, "payload: NotesGetInput = {\"tenant\": event.get(\"tenant\"), \"id\": event.get(\"id\")}"],
-              [31, "return notes.get(payload)"],
-              [67, "return {\"status\": response.status}"]
-            ]
-          }
-        }
-      }
-    },
-    {
-      "function": "audit::ship",
-      "case": "the log service takes the event",
       "with_mocks": true,
       "ok": true,
       "found": [
@@ -396,6 +348,54 @@
         "last": {
           "client.py": [],
           "worker.py": [64, 65, 66, 67]
+        },
+        "total": {
+          "client.py": {
+            "lines": 3,
+            "ran": 3,
+            "partly": [],
+            "not_run": []
+          },
+          "worker.py": {
+            "lines": 36,
+            "ran": 32,
+            "partly": [
+              [29, "if event.get(\"event\") == \"restore\":"]
+            ],
+            "not_run": [
+              [30, "payload: NotesGetInput = {\"tenant\": event.get(\"tenant\"), \"id\": event.get(\"id\")}"],
+              [31, "return notes.get(payload)"],
+              [67, "return {\"status\": response.status}"]
+            ]
+          }
+        }
+      }
+    },
+    {
+      "function": "audit::ship",
+      "case": "the log service takes the event",
+      "with_mocks": false,
+      "ok": false,
+      "found": [
+        {
+          "protocol": "tcp",
+          "host": "logs.mock",
+          "port": 8080,
+          "action": "refused",
+          "count": 1
+        }
+      ],
+      "dns_only": [],
+      "files": [],
+      "requests": [],
+      "calls": [],
+      "delivered": [],
+      "mocked": [],
+      "used": [],
+      "snapshot": {
+        "last": {
+          "client.py": [],
+          "worker.py": [64, 65, 66]
         },
         "total": {
           "client.py": {
