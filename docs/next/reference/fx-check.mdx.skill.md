@@ -1142,8 +1142,9 @@ payload names it, and `namespace` is absent, null, or the namespace of the worke
 The check does not read the value or the action of a call: a `configuration::ensure` of the own
 entry whose `initial_value` holds a `${VAR}` reference, a `configuration::set` of the own entry
 whose `value` holds a reference that `config_override` does not hold, and a `configuration::set`
-or `configuration::ensure` of the own entry or an `engine::observers::list` of an own function
-through a queue get no warning, and the engine refuses each of them.
+or `configuration::ensure` of the own entry, an `engine::observers::list` of an own function, an
+`engine::workers::register` or an `engine::channels::create` through a queue get no warning, and the
+engine refuses each of them.
 
 ```text
 orders::create calls configuration::register: a sealed worker cannot call it (FORBIDDEN at run time).

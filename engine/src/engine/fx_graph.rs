@@ -747,6 +747,15 @@ pub(crate) enum RouteInput<'a> {
     Projected(&'a mut dyn FnMut(&crate::fx::function_policy::ReferencePlan) -> Value),
 }
 
+pub(crate) fn unresolved_reference(function_id: &str, namespace: &str) -> ErrorBody {
+    ErrorBody::new(
+        "FX_DENIED",
+        format!(
+            "A required or supplied function reference for {function_id} could not be resolved in namespace {namespace}"
+        ),
+    )
+}
+
 /// An observation can wait for a replaced or publishing endpoint, but not for
 /// a settled publication that supplied no usable evidence.
 pub(crate) enum EndpointEvidence {
@@ -855,14 +864,7 @@ impl FxGraphs {
                 RouteInput::Projected(project) => Some(Cow::Owned(project(plan))),
             };
             if let Some(payload) = payload {
-                let unresolved = || {
-                    ErrorBody::new(
-                        "FX_DENIED",
-                        format!(
-                            "A required or supplied function reference for {function_id} could not be resolved in namespace {namespace}"
-                        ),
-                    )
-                };
+                let unresolved = || unresolved_reference(function_id, namespace);
                 let mut ids = Vec::new();
                 plan.resolve(&payload, &mut ids)
                     .map_err(|()| unresolved())?;

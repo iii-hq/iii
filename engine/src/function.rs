@@ -517,6 +517,28 @@ impl FunctionsRegistry {
         read(entry.as_deref())
     }
 
+    /// The error of a call whose function `namespace` does not have.
+    pub(crate) fn not_found(&self, namespace: &str, function_id: &str) -> ErrorBody {
+        let known = self.namespaces_for(function_id);
+        let message = if known.is_empty() {
+            crate::missing_function_hints::migration_message(function_id).unwrap_or_else(|| {
+                format!("Function {function_id} not found in namespace {namespace}.")
+            })
+        } else {
+            format!(
+                "Function {function_id} not found in namespace {namespace}. It is registered in \
+                 namespace(s): {}.",
+                known.join(", ")
+            )
+        };
+        ErrorBody {
+            code: "function_not_found".into(),
+            message,
+            stacktrace: None,
+            details: None,
+        }
+    }
+
     /// Every namespace that has `function_id` registered, sorted. Used to build
     /// the "did you mean" hint when a lookup misses in the caller's namespace.
     pub fn namespaces_for(&self, function_id: &str) -> Vec<String> {

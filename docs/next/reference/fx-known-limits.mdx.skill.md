@@ -117,7 +117,7 @@ its own entry only (`id` equal to `III_CONFIG_NAME`). The engine refuses any oth
 | Two containers whose default names are equal (`c` in namespace `a-b` and `b-c` in namespace `a` both get `a-b-c`) | The first write of a sealed run claims the entry for its namespace and worker, in the engine entry `iii-fx-sealed-entries`. A worker whose default name it is, and that is not the claim's, gets `FORBIDDEN`. |
 | A worker with that name by an explicit `config_name` | Not seen by the claim. A name that a sealed worker's entry holds is not safe for another worker. |
 | A connection with no worker name (for example `iii call`) | Counts as the operator and keeps access to a claimed entry. |
-| A write through a queue (`Enqueue`) | Refused. |
+| A write through a queue (`Enqueue`, or a call of `engine::queue::enqueue`) | Refused. |
 | The values of `config_override` in the engine | Compose sends the merged configuration, with the values of `config_override`, to the engine as the payload of a `configuration::set` call before it starts the worker. A call record (`iii-calls-record`) or a middleware that the operator turned on in the engine sees them. A sealed worker cannot read the record: a seal does not open `engine::calls::events`. |
 
 ### Sealed workers on macOS

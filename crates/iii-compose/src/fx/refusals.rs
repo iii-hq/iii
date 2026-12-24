@@ -459,6 +459,11 @@ fn not_open(function_id: &str, id: Option<&str>, entry: Option<&str>, elsewhere:
     } else if SEALED_OWN_FUNCTION_CALLS.contains(&function_id) {
         "a check and a seal open it only with a `function_id` that the worker registered"
             .to_string()
+    } else if matches!(
+        function_id,
+        "engine::workers::register" | "engine::channels::create"
+    ) {
+        "a check and a seal open it by a call, not through a queue".to_string()
     } else {
         "neither a check nor a seal opens it".to_string()
     }
@@ -1077,6 +1082,11 @@ mod tests {
             other.clone(),
             other,
             refused(RefusedAction::Call, "sandbox::exec", Some("orders::create")),
+            refused(
+                RefusedAction::Call,
+                "engine::channels::create",
+                Some("orders::create"),
+            ),
         ]);
         assert!(verdict.errors.is_empty());
         assert_eq!(
@@ -1084,6 +1094,9 @@ mod tests {
             [
                 "orders::create calls configuration::get with the id `stock`: a check and a seal \
                  open it only with its own entry `orders`. The engine refused it (FORBIDDEN). At most declared: \
+                 orders::create.",
+                "orders::create calls engine::channels::create: a check and a seal open it by a \
+                 call, not through a queue. The engine refused it (FORBIDDEN). At most declared: \
                  orders::create.",
                 "orders::create calls sandbox::exec: neither a check nor a seal opens it. The \
                  engine refused it (FORBIDDEN). At most declared: orders::create.",

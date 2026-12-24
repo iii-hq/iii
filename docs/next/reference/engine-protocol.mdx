@@ -1676,6 +1676,13 @@ If the worker of the provider registers it again between this check and the job,
 fail with the code `enqueue_error` and a message that starts with `FX_DENIED`. The provider then does
 not get the job, and a new `enqueue` is checked against the new registration.
 
+A direct call of `engine::queue::enqueue` with limits on its path gets the same two checks. The named
+function is the `function_id` of its input, in the `namespace` of its input (`default` with none). An
+input that names no function is refused. When the job calls `engine::queue::enqueue` again, the
+function that its `data` names is checked too. The same applies to an observer whose target is
+`engine::queue::enqueue`: an event with an input that is too large or too deep for the engine to
+read these names is not delivered.
+
 Observer creation checks read access for an available source worker (not merely a resource type) and
 coverage for an available target. An absent or still-publishing endpoint can stay pending; a known
 denial refuses creation. If a pending observer's endpoint becomes available but does not pass FX, it

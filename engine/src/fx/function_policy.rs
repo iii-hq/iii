@@ -90,11 +90,13 @@ fn resolve_bound(
     ScopeLimit::new(Origin::Bound(id), vec![tier]).map_err(|_| invalid)
 }
 
+#[derive(Clone)]
 pub(crate) enum ReferencePlan {
     Reference,
     Object(Vec<Property>),
 }
 
+#[derive(Clone)]
 pub(crate) struct Property {
     name: String,
     required: bool,
@@ -181,6 +183,21 @@ struct Compiler<'a> {
 }
 
 impl ReferencePlan {
+    /// `(name, required, plan)` of each property, in the order of the names.
+    pub(crate) fn object<const N: usize>(properties: [(&str, bool, Self); N]) -> Self {
+        debug_assert!(properties.is_sorted_by(|a, b| a.0 < b.0));
+        Self::Object(
+            properties
+                .into_iter()
+                .map(|(name, required, plan)| Property {
+                    name: name.to_owned(),
+                    required,
+                    plan,
+                })
+                .collect(),
+        )
+    }
+
     pub(crate) fn property(&self, name: &str) -> Option<(&str, &Self)> {
         let Self::Object(properties) = self else {
             return None;

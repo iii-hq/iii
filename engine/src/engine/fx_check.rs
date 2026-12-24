@@ -234,7 +234,7 @@ impl Engine {
         FxCheckOutput { scopes, decisions }
     }
 
-    fn preview_fx_route(
+    pub(crate) fn preview_fx_route(
         &self,
         session: Option<(Uuid, &Session)>,
         caller: Option<Uuid>,
@@ -254,7 +254,8 @@ impl Engine {
                 function_id,
                 &payload,
                 false,
-            )?;
+            )
+            .map_err(|refused| refused.error)?;
             if let Some(middleware) =
                 self.invoke_middleware(session, namespace, function_id, caller)
             {
@@ -286,13 +287,14 @@ impl Engine {
             if let Some(caller) = caller {
                 stamp_invocation_input(&mut payload, caller);
             }
-            self.fx_graphs.check_route(
-                namespace,
-                function_id,
-                &handler,
-                path,
-                RouteInput::Payload(&payload),
-            )?;
+            self.route_check(caller, session.map(|(_, session)| session))
+                .call(
+                    namespace,
+                    function_id,
+                    &handler,
+                    path,
+                    RouteInput::Payload(&payload),
+                )?;
         }
         Ok(())
     }
