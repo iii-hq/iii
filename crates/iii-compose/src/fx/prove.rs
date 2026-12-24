@@ -136,10 +136,11 @@ struct Record {
 pub struct ProveRequest {
     /// The folder of the worker.
     pub path: String,
-    /// Its binary for the machine that will run it, when you built it from this source. Without
-    /// it: `cargo build --release --locked`, for this machine.
+    /// The name of its binary, when the build makes more than one. The build is of `fx::prove`
+    /// itself, `cargo build --release --locked` for this machine: it takes no binary from a
+    /// caller, who could name one that has nothing to do with the proof.
     #[serde(default)]
-    pub binary: Option<String>,
+    pub bin: Option<String>,
     /// The compose file. Without it: the one of the daemon.
     #[serde(default)]
     pub file: Option<String>,
@@ -287,15 +288,12 @@ pub fn wanted(folder: &Path) -> bool {
     folder.join(FOLDER).join(SETTINGS).is_file()
 }
 
-/// Proves the worker in `folder`, and gives it its binary. `state` is the state folder of
-/// Compose, and `binary` the program when the caller built it.
-pub fn prove(folder: &Path, state: &Path, binary: Option<&Path>) -> Result<ProveResult, FxError> {
+/// Proves the worker in `folder`, and builds its binary. `state` is the state folder of
+/// Compose, and `bin` the name of the binary when the build makes more than one.
+fn prove(folder: &Path, state: &Path, bin: Option<&str>) -> Result<ProveResult, FxError> {
     let proved = Proved::new(folder, state)?;
     // The binary holds the proof, so it is built after it.
-    let binary = match binary {
-        Some(binary) => binary.to_owned(),
-        None => cargo_build(folder)?,
-    };
+    let binary = cargo_build(folder, bin)?;
     let bytes = fs::read(&binary).map_err(cannot("read", &binary))?;
     proved.belongs_to(&bytes, state)?;
     Ok(ProveResult {
@@ -442,9 +440,11 @@ fn claimed(export: &[u8]) -> Result<BTreeMap<String, Claimed>, FxError> {
 }
 
 /// Builds the worker for this machine, and gives its binary.
-fn cargo_build(folder: &Path) -> Result<PathBuf, FxError> {
+fn cargo_build(folder: &Path, bin: Option<&str>) -> Result<PathBuf, FxError> {
     let mut cargo = Command::new("cargo");
     cargo.args(["build", "--release", "--locked", "--message-format=json"]);
+    // One word, so no name is read as an option.
+    cargo.args(bin.map(|bin| format!("--bin={bin}")));
     let said = run(cargo.current_dir(folder), "the worker does not build")?;
     let said = String::from_utf8_lossy(&said);
     let messages = said
@@ -456,7 +456,7 @@ fn cargo_build(folder: &Path) -> Result<PathBuf, FxError> {
         (Some(binary), None) => Ok(binary),
         (None, _) => Err(failed("the build made no binary")),
         _ => Err(failed(
-            "the build made more than one binary: say which with `binary`",
+            "the build made more than one binary: say which with `bin`",
         )),
     }
 }
@@ -820,8 +820,7 @@ async fn handle(daemon: Arc<Daemon>, request: ProveRequest) -> Result<Value, iii
         let base = target::base_dir(place.compose.as_deref(), &place.working);
         let folder = target::worker_folder(&request.path, &base)?;
         let state = crate::state::StateStore::root().map_err(|error| failed(error.to_string()))?;
-        let binary = (request.binary.as_deref()).map(|binary| target::resolve_path(binary, &base));
-        prove(&folder, &state, binary.as_deref())
+        prove(&folder, &state, request.bin.as_deref())
     });
     let proved = proved
         .await
@@ -834,6 +833,15 @@ async fn handle(daemon: Arc<Daemon>, request: ProveRequest) -> Result<Value, iii
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whoever may call `fx::prove` could otherwise get `proven` for any program.
+    #[test]
+    fn a_caller_cannot_name_a_binary_of_its_own() {
+        let input = json!({ "path": "workers/state", "binary": "/tmp/another-program" });
+        let error = super::super::decode_request::<ProveRequest>(FUNCTION_ID, input);
+        let error = error.err().expect("refused").to_string();
+        assert!(error.contains("binary"), "{error}");
+    }
 
     #[test]
     fn only_async_goes() {

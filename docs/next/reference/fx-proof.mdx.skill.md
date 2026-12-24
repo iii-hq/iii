@@ -187,7 +187,7 @@ An answer gives no authority. It holds for `graph_version`, and each call is dec
 
 | Function | Use |
 |---|---|
-| `fx::prove` | Compose. Translates and proves a worker, and builds its binary. `binary`: one that you built from the same source. |
+| `fx::prove` | Compose. Translates and proves a worker, and builds its binary. It takes no binary from a caller. `bin`: the name, when the build makes more than one. |
 | `engine::fx::proof::offer` | Any worker. `{"proof": "sha256:…"}`, and the file in base64 when the answer is `needed`: `content`, whole or in pieces. A piece has `at`, where it starts, and `more` when another one follows its answer. The other answers are `checking`, `checked` and `refused`, with a `reason`. |
 | `engine::fx::proof::vouch` | Compose only, with the control secret: the program of each function and each store of a sealed run. |
 | `engine::fx::proof::withdraw` | With the control secret: a proof no longer counts, whoever names it. Seals and registrations stay. |
