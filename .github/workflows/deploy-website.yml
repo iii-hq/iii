@@ -14,7 +14,7 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: 'Git ref to deploy (default: current default branch)'
+        description: 'Commit of main to deploy, for example to roll back (default: the latest)'
         required: false
         type: string
 
@@ -37,9 +37,24 @@ jobs:
       AWS_REGION: us-east-1
 
     steps:
+      # The environment admits only runs from main, but inputs.ref could name any
+      # branch, and its build would run here with the deploy role in reach.
+      - name: Check that the commit is on main
+        id: commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ inputs.ref || github.sha }}
+        run: |
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$REF" --jq .sha)
+          status=$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$sha" --jq .status)
+          case "$status" in
+            identical | behind) echo "sha=$sha" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::$sha is not on main ($status)"; exit 1 ;;
+          esac
+
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref || github.ref }}
+          ref: ${{ steps.commit.outputs.sha }}
 
       - uses: pnpm/action-setup@v4
 
@@ -156,5 +171,5 @@ jobs:
           - Bucket: \`${{ vars.S3_BUCKET }}\`
           - Distribution: \`${{ vars.CF_DISTRIBUTION_ID }}\`
           - Invalidation: \`${{ steps.invalidation.outputs.id }}\`
-          - Commit: \`${{ github.sha }}\`
+          - Commit: \`${{ steps.commit.outputs.sha }}\`
           EOF
