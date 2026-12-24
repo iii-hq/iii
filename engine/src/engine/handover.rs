@@ -55,6 +55,8 @@ pub const HANDOVER_IN_PROGRESS: &str = "HANDOVER_IN_PROGRESS";
 pub const HANDOVER_NOT_FOUND: &str = "HANDOVER_NOT_FOUND";
 /// No replacement was ready to take the name in time.
 pub const HANDOVER_TIMEOUT: &str = "HANDOVER_TIMEOUT";
+/// The replacement left after taking the name and before all it registers applied.
+pub const HANDOVER_REPLACEMENT_LOST: &str = "HANDOVER_REPLACEMENT_LOST";
 
 /// What precedes the replacement's token in its `isolation`.
 pub(crate) const REPLACEMENT_PREFIX: &str = "handover:";
@@ -321,7 +323,7 @@ impl Engine {
         let Some(previous) = self.move_name(&key, id, &replacement)? else {
             // It went away on its own: the name is the replacement's.
             self.worker_names_released.notify_waiters();
-            self.registrations_applied(&replacement).await;
+            self.registrations_applied(&key, &replacement).await?;
             return Ok(HandedOver {
                 previous: replacement.id,
                 current: replacement.id,
@@ -340,7 +342,7 @@ impl Engine {
         self.remember_replaced(previous.id);
         replacement.took_over.store(true, Ordering::SeqCst);
         self.worker_names_released.notify_waiters();
-        self.registrations_applied(&replacement).await;
+        self.registrations_applied(&key, &replacement).await?;
         // What the replacement no longer registers.
         self.observers
             .handed_over(previous.id, previous.reattach_token, replacement.id);
@@ -508,16 +510,32 @@ impl Engine {
         Some(if as_much { SETTLED } else { SETTLED_WITH_LESS })
     }
 
-    /// Waits until what `worker` had queued is registered, or it is gone. With no
+    /// Waits until what `worker` had queued is registered. An error when it left first:
+    /// what it did not register is still the previous worker's to serve. With no
     /// deadline: what has not applied still has only the previous worker to serve it,
     /// and a caller that gives up stops the replacement, which ends the wait.
-    async fn registrations_applied(&self, worker: &WorkerConnection) {
+    async fn registrations_applied(
+        &self,
+        key: &(String, String),
+        worker: &WorkerConnection,
+    ) -> Result<(), ErrorBody> {
         while matches!(
             self.namespace_states.get(&worker.id).as_deref(),
             Some(NamespaceState::Pending(..) | NamespaceState::Draining(..))
         ) {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
+        // Teardown leaves those states too, having applied nothing more.
+        if self.is_live(&worker.id) {
+            return Ok(());
+        }
+        Err(ErrorBody::new(
+            HANDOVER_REPLACEMENT_LOST,
+            format!(
+                "the replacement for worker '{}' in namespace '{}' left while it registered",
+                key.1, key.0
+            ),
+        ))
     }
 
     fn is_live(&self, worker_id: &Uuid) -> bool {

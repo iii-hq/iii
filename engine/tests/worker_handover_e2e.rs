@@ -1047,3 +1047,74 @@ async fn an_observer_the_successor_never_acks_does_not_stay_active() {
         "it was never acked"
     );
 }
+
+/// A replaced worker answers for the functions it had, not for those only its replacement has.
+#[tokio::test]
+async fn a_replaced_worker_has_no_say_on_what_only_its_replacement_serves() {
+    let t = engine().await;
+    let mut supervisor = connect(&t, "supervisor", true).await;
+    let mut watcher = connect(&t, "watcher", true).await;
+    watcher.register_function("watcher::on").await;
+    let mut old = connect(&t, "svc", true).await;
+    old.register_function("svc::run").await;
+    registered(&t.engine, "default", "svc::run").await;
+
+    let id = opened(&mut supervisor, "svc").await;
+    let next = replacement(&t, &["svc::run", "svc::new"]).await;
+    let completing = complete(&mut supervisor, &id, 5_000).await;
+    let done = supervisor.result(completing).await;
+    assert_eq!(done["result"]["status"], "completed", "{done}");
+    watcher
+        .observe_active(json!({ "type": "observe", "id": "new", "source": { "function_id": "svc::new" }, "target": { "function_id": "watcher::on" } }))
+        .await;
+
+    let through = old
+        .call_with(
+            "watcher::on",
+            json!({}),
+            json!({ "activation": { "observer_id": "new" } }),
+        )
+        .await;
+    let refused = old.result(through).await;
+    assert_eq!(refused["error"]["code"], "NOT_FUNCTION_OWNER", "{refused}");
+    assert!(!watcher.has_seen(invoked));
+    next.disconnect().await;
+}
+
+/// A replacement that leaves while what it registers is still applying leaves the worker it was
+/// to replace with its functions, and the handover does not answer that it completed.
+#[tokio::test]
+async fn a_replacement_that_leaves_while_it_registers_takes_no_more_functions() {
+    let (t, trusted, hook) = engine_with_registration_hook(ObserversConfig::default()).await;
+    let mut supervisor = Client::connect(trusted, "supervisor", true).await;
+    let mut old = connect(&t, "svc", true).await;
+    for function in ["svc::held", "svc::run"] {
+        old.register_function(function).await;
+        registered(&t.engine, "default", function).await;
+    }
+
+    let id = opened(&mut supervisor, "svc").await;
+    let next = replacement(&t, &["svc::held", "svc::run"]).await;
+    *hook.holding.lock().unwrap() = Some("svc::held");
+    let completing = complete(&mut supervisor, &id, 0).await;
+    assert!(eventually(|| hook.entered.load(Ordering::SeqCst)).await);
+    next.disconnect().await;
+
+    let done = supervisor.result(completing).await;
+    assert_eq!(done["error"]["code"], "HANDOVER_REPLACEMENT_LOST", "{done}");
+    let call = supervisor.call("svc::run", json!({})).await;
+    let running = old.invoked("svc::run").await;
+    old.reply(&running, json!({ "by": "old" })).await;
+    assert_eq!(supervisor.result(call).await["result"]["by"], "old");
+
+    // The name moved before it left, and a cancel says so.
+    let cancel = supervisor
+        .call(
+            "engine::workers::handover",
+            json!({ "action": "cancel", "handover_id": id }),
+        )
+        .await;
+    let answer = supervisor.result(cancel).await;
+    assert_eq!(answer["result"]["status"], "completed", "{answer}");
+    hook.release.notify_one();
+}

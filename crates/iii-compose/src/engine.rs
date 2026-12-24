@@ -1262,6 +1262,23 @@ pub(crate) struct Handover {
     /// What its replacement says it is: the running worker that drops and comes back meanwhile
     /// is not taken for it.
     pub(crate) token: String,
+    /// What giving it up found, once the engine has said.
+    pub(crate) cancelled: std::sync::OnceLock<Cancelled>,
+}
+
+impl Handover {
+    /// Gives it up. What the engine first says for certain stays the answer: asked again, it no
+    /// longer knows a handover it gave up.
+    pub(crate) async fn cancel(&self, engine: &EngineClient) -> Cancelled {
+        if let Some(found) = self.cancelled.get() {
+            return *found;
+        }
+        let found = engine.cancel_handover(&self.id).await;
+        if matches!(found, Cancelled::NothingMoved | Cancelled::Moved) {
+            let _ = self.cancelled.set(found);
+        }
+        found
+    }
 }
 
 /// What a worker declares as its `isolation` (`III_ISOLATION` in its environment) to be the
@@ -1271,6 +1288,7 @@ pub(crate) fn replacement_isolation(token: &str) -> String {
 }
 
 /// What giving up a handover found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Cancelled {
     NothingMoved,
     /// The engine does not know the handover: it restarted, or the handover ran out. Who holds

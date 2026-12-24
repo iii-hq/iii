@@ -1237,7 +1237,7 @@ impl Observer {
             .failed
             .as_ref()
             .is_some_and(|error| error.code == observe_codes::OWNER_TIMEOUT);
-        (announced, rejected, flags.owner_acked, timed_out)
+        (announced, rejected, !flags.awaits_ack(), timed_out)
     }
 }
 
