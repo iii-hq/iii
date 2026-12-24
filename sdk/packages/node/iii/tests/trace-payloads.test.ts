@@ -3,8 +3,11 @@ import { context, propagation, SpanStatusCode, type TextMapPropagator, type Trac
 import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks'
 import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base'
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { FnOptions } from '../src/fn'
 import type { IIIClient, RegisterFunctionOptions, RemoteFunctionHandler } from '../src/types'
+import { bridgeIII } from './bridge-utils'
 import type { Frame } from './observe-fake-engine'
+import { iii as setupWorker } from './utils'
 
 /**
  * A function's `tracePayloads` keeps its calls' input and output off their
@@ -39,9 +42,13 @@ vi.mock('@iii-dev/helpers/observability', async (importOriginal) => ({
       }
     }),
 }))
+// `tests/setup.ts` makes two clients: a definition of `fn` would register on them too.
+await setupWorker.shutdown()
+await bridgeIII.shutdown()
+
 vi.resetModules()
 const fake = await import('./observe-fake-engine')
-const { registerWorker } = await import('../src/index')
+const { fn, registerWorker } = await import('../src/index')
 const { recordsPayloads } = await import('../src/trace-payloads')
 const { functionRegistered, invokeFunction, observerInfo, reportedItems, resultOf, settle } = fake
 
@@ -324,6 +331,56 @@ describe('tracePayloads', () => {
     expect(payloadEvents('tp::on')).toEqual([NONE, NONE])
     expect(payloadEvents('tp::counted')).toEqual([NONE, NONE])
     expect(admits).not.toHaveBeenCalled()
+  })
+})
+
+describe('tracePayloads of `fn` and of a bound function', () => {
+  it('applies to a function that `fn` defines, a predicate too', async () => {
+    const define = (function_id: string, options: FnOptions) => fn(echo, { ...options, function_id })
+    const before = [
+      define('tp::fn-off', { tracePayloads: false, description: 'off' }),
+      define('tp::fn-when', { tracePayloads: byDb }),
+    ]
+    try {
+      worker()
+      // defined while a client exists
+      before.push(define('tp::fn-live', { tracePayloads: byDb }))
+      for (const id of ['tp::fn-off', 'tp::fn-when', 'tp::fn-live']) {
+        socket.deliver(functionRegistered(id, []))
+        await settle()
+        for (const db of ['public', 'private']) {
+          expect((await routed(id, { db })).result).toEqual({ db })
+          await expect(local(id, { db })).resolves.toEqual({ db })
+        }
+      }
+      expect(payloadEvents('tp::fn-off')).toEqual([NONE, NONE, NONE, NONE])
+      const admitted = { input: '{"db":"public"}', output: true }
+      for (const id of ['tp::fn-when', 'tp::fn-live']) {
+        expect(payloadEvents(id)).toEqual([admitted, admitted, NONE, NONE])
+      }
+      const frames = socket.framesOf('registerfunction')
+      expect(frames.map((f) => f.id)).toEqual(['tp::fn-off', 'tp::fn-when', 'tp::fn-live'])
+      expect(frames.flatMap(Object.keys).filter((key) => /trace/i.test(key))).toEqual([])
+    } finally {
+      for (const ref of before) ref.unregister()
+    }
+  })
+
+  it('applies to a bound function, whose calls always go through the engine', async () => {
+    sdk = registerWorker('ws://trace-payloads.test', { otel: { enabled: false }, enableMetricsReporting: false })
+    socket = fake.lastSocket()
+    socket.open([...fake.ENGINE_FEATURES, 'fx.context.v1', 'fx.function-policy.v1', 'fx.publication.v1'])
+    sdk.registerFunction('tp::bound', echo, { bound: 'read-only', tracePayloads: byDb })
+    socket.accept('tp::bound')
+    await settle()
+    const publication_id = socket.publicationId('tp::bound')
+    for (const db of ['public', 'private']) {
+      const invocation_id = `bound-${db}`
+      socket.deliver({ ...invokeFunction('tp::bound', { db }, { invocation_id }), publication_id, fx_context: 'ref-1' })
+      await settle()
+      expect(resultOf(socket, invocation_id)?.result).toEqual({ db })
+    }
+    expect(payloadEvents('tp::bound')).toEqual([{ input: '{"db":"public"}', output: true }, NONE])
   })
 })
 

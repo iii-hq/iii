@@ -7,6 +7,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/google/uuid"
 )
 
 // These tests check RegisterFunctionOptions.TracePayloads and TracePayloadsWhen: a
@@ -329,5 +331,73 @@ func TestTracePayloadsRule(t *testing.T) {
 	if _, err := RegisterFunctionTyped(c, "tp::typed-both", func(context.Context, struct{}) (struct{}, error) { return struct{}{}, nil },
 		RegisterFunctionOptions{TracePayloads: new(false), TracePayloadsWhen: byDB}); err == nil {
 		t.Error("RegisterFunctionTyped accepted both")
+	}
+}
+
+// Fn and FnWithBound take the same two options: they reach each client of the process,
+// and Fn refuses a definition that sets both. The calls of a bound function all go
+// through the engine.
+func TestFnTakesTheTracePayloadsOptions(t *testing.T) {
+	isolateFns(t, "")
+	echo := func(_ context.Context, req json.RawMessage) (json.RawMessage, error) { return req, nil }
+	schema := json.RawMessage(`{"type":"object"}`)
+	opts := func(id string) RegisterFunctionOptions {
+		return RegisterFunctionOptions{FunctionID: id, RequestFormat: schema, ResponseFormat: schema}
+	}
+	off, when := opts("tp::fn-off"), opts("tp::fn-when")
+	keep := false
+	off.TracePayloads = &keep
+	when.TracePayloadsWhen = byDB
+	Fn(echo, off)
+	keep = true // the definition keeps the value that it was given
+	Fn(echo, when)
+	bound := opts("tp::bound")
+	bound.TracePayloadsWhen = byDB
+	FnWithBound(echo, NamedFnBound("read-only"), bound)
+	both := opts("tp::fn-both")
+	both.TracePayloads, both.TracePayloadsWhen = &keep, byDB
+	if got := fnPanic(func() { Fn(echo, both) }); !strings.Contains(got, "at most one of TracePayloads and TracePayloadsWhen") {
+		t.Fatalf("both set: panic = %q", got)
+	}
+
+	fe := newFakeEngine(t)
+	fe.setFeatures(FeatureObserveV1, FeatureObserveV2, FeatureLocalDispatchV1, featureFXContext, featureFXFunctionPolicy, featureFXPublication)
+	e := newOtelEngine(t, fe.m.handle)
+	c := e.connect(t, WithName("observe-test"), otelOn(OtelConfig{}))
+	for _, id := range []string{"tp::fn-off", "tp::fn-when", "tp::bound"} {
+		waitUntil(t, "mock confirmed "+id, func() bool {
+			f, ok := c.observeByID.Load(id)
+			return ok && f.(*functionObservers).syncedOn(c.currentEpoch())
+		})
+		if _, _, local := c.localTarget(id, "default"); local != (id != "tp::bound") {
+			t.Fatalf("local target for %s = %t", id, local)
+		}
+		for _, data := range []string{`{"db":"public"}`, `{"db":"private"}`} {
+			invocation, reference := uuid.New(), "scoped"
+			fe.sendPublication(&InvokeFunctionMessage{InvocationID: &invocation, FunctionID: id, Data: json.RawMessage(data), FXContext: &reference}, fe.token(id, 1))
+			if res := fe.waitResult(invocation); res.Error != nil || string(res.Result) != data {
+				t.Fatalf("%s answered %s %+v", id, res.Result, res.Error)
+			}
+			if id == "tp::bound" {
+				continue
+			}
+			if out := call(t, c, CallRequest{FunctionID: id, Payload: json.RawMessage(data)}); string(out) != data {
+				t.Fatalf("%s answered %s, want %s", id, out, data)
+			}
+		}
+	}
+	for id, want := range map[string]struct{ calls, recorded int }{"tp::fn-off": {4, 0}, "tp::fn-when": {4, 2}, "tp::bound": {2, 1}} {
+		recorded := 0
+		for _, got := range waitPayloads(t, e.oc, id, want.calls) {
+			if got != (payloadEvents{}) {
+				recorded++
+				if got.input != `{"db":"public"}` || !got.output {
+					t.Errorf("%s: %+v", id, got)
+				}
+			}
+		}
+		if recorded != want.recorded {
+			t.Errorf("%s recorded %d of %d calls, want %d", id, recorded, want.calls, want.recorded)
+		}
 	}
 }

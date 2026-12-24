@@ -66,6 +66,8 @@ In a worker whose `iii.worker.yaml` has `name: orders`, the id of `create` is `o
 | `private`           | no value, or `bool`          | `RegisterFunction::private`                   |
 | `observable`        | `bool`                       | `RegisterFunction::observable`                |
 | `local_dispatch`    | `bool`                       | `RegisterFunction::local_dispatch`            |
+| `trace_payloads`    | `bool`                       | `RegisterFunction::trace_payloads`            |
+| `trace_payloads_when` | `Fn(&Value) -> bool`       | `RegisterFunction::trace_payloads_when`       |
 
 - Each option other than `function_id` takes an expression. The expression runs each time a client
   registers the function.
@@ -138,6 +140,7 @@ The request schema and the response schema each come from the first source that 
 | A `function_id` that is not a string literal                     | `` `function_id` takes a string literal ``                              |
 | An unknown option                                                | `` `<option>` is not an option of `#[iii_sdk::function]` ``             |
 | An option two times                                              | `` `<option>` is set twice ``                                           |
+| `trace_payloads` and `trace_payloads_when` together              | `` set at most one of `trace_payloads` and `trace_payloads_when` ``     |
 | A handler form that is not in [The function](#the-function)      | `` a function of `#[iii_sdk::function]` `` or `` `#[iii_sdk::function]` goes on a module-level `fn` `` |
 
 ## Crates

@@ -14,7 +14,7 @@ use crate::manifest::{self, NameError};
 
 const OPTIONS: &str = "`function_id`, `description`, `metadata`, `request_format`, \
     `response_format`, `args_format`, `args_format_value`, `private`, `observable`, \\
-    `local_dispatch` and `bound`";
+    `local_dispatch`, `trace_payloads`, `trace_payloads_when` and `bound`";
 
 /// The options of the attribute: the options of the registration call, and
 /// `function_id`.
@@ -30,6 +30,8 @@ struct Options {
     private: Option<Expr>,
     observable: Option<Expr>,
     local_dispatch: Option<Expr>,
+    trace_payloads: Option<Expr>,
+    trace_payloads_when: Option<Expr>,
     bound: Option<Expr>,
 }
 
@@ -37,6 +39,13 @@ impl Options {
     fn parse(attr: TokenStream) -> syn::Result<Self> {
         let mut options = Self::default();
         syn::meta::parser(|meta| options.set(&meta)).parse2(attr)?;
+        // With the builder the last call wins; the options here have no order.
+        if let (Some(_), Some(when)) = (&options.trace_payloads, &options.trace_payloads_when) {
+            return Err(syn::Error::new_spanned(
+                when,
+                "set at most one of `trace_payloads` and `trace_payloads_when`",
+            ));
+        }
         Ok(options)
     }
 
@@ -81,6 +90,8 @@ impl Options {
             }
             "observable" => once(&mut self.observable, meta, expr()?),
             "local_dispatch" => once(&mut self.local_dispatch, meta, expr()?),
+            "trace_payloads" => once(&mut self.trace_payloads, meta, expr()?),
+            "trace_payloads_when" => once(&mut self.trace_payloads_when, meta, expr()?),
             "bound" => once(&mut self.bound, meta, expr()?),
             _ => Err(meta.error(format!(
                 "`{}` is not an option of `#[iii_sdk::function]`; the options are {OPTIONS}",
@@ -268,6 +279,14 @@ fn definition(
         quote!(local_dispatch),
         options.local_dispatch.as_ref().map(|e| e as _),
     );
+    call(
+        quote!(trace_payloads),
+        options.trace_payloads.as_ref().map(|e| e as _),
+    );
+    call(
+        quote!(trace_payloads_when),
+        options.trace_payloads_when.as_ref().map(|e| e as _),
+    );
     call(quote!(bound), options.bound.as_ref().map(|e| e as _));
     if let Some(args) = &options.args_format {
         registration = quote!(#registration.args_format::<#args>());
@@ -345,7 +364,7 @@ mod tests {
     fn function_id_wins_and_reads_no_manifest() {
         let out = expand_str(
             "function_id = \"billing::make\", private, observable = false, local_dispatch = false, \
-             args_format = Args, metadata = json!({}), request_format = R, response_format = S, \
+             trace_payloads = false, args_format = Args, metadata = json!({}), request_format = R, response_format = S, \
              args_format_value = A, bound = json!({})",
             "fn create(p: Value, m: Option<Value>) -> Result<Value, Error> { Ok(p) }",
             None,
@@ -355,6 +374,7 @@ mod tests {
         for part in [
             ". observable (false)",
             ". local_dispatch (false)",
+            ". trace_payloads (false)",
             ". args_format :: < Args > ()",
             ". metadata (json ! ({ }))",
             ". request_format (R)",
@@ -365,12 +385,21 @@ mod tests {
         ] {
             assert!(out.contains(part), "{part}: {out}");
         }
+        let out = expand_str(
+            "function_id = \"store::query\", trace_payloads_when = |input| input[\"db\"] == \"public\"",
+            "fn query(p: Value) -> Result<Value, Error> { Ok(p) }",
+            None,
+        );
+        assert!(
+            out.contains(". trace_payloads_when (| input | input [\"db\"] == \"public\")"),
+            "{out}"
+        );
     }
 
     #[test]
     fn the_errors() {
         let dot = temp_worker("orders.v2");
-        let cases: [(&str, &str, Option<&Path>, &str); 12] = [
+        let cases: [(&str, &str, Option<&Path>, &str); 13] = [
             (
                 "",
                 "fn a(p: Value) -> R { p }",
@@ -412,6 +441,12 @@ mod tests {
                 "fn a(p: V) -> R { p }",
                 None,
                 "`description` is set twice",
+            ),
+            (
+                "function_id = \"a::b\", trace_payloads = false, trace_payloads_when = |_| true",
+                "fn a(p: V) -> R { p }",
+                None,
+                "set at most one of `trace_payloads` and `trace_payloads_when`",
             ),
             (
                 "function_id = \"a::b\"",

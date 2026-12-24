@@ -135,7 +135,7 @@ function inferId(handler: RemoteFunctionHandler): string {
 // biome-ignore lint/suspicious/noExplicitAny: the handler's types default to any so untyped handlers type-check
 export function fn<I = any, O = any>(handler: RemoteFunctionHandler<I, O>, options?: FnOptions): FunctionRef<I, O> {
   if (typeof handler !== 'function') throw new TypeError('fn: the handler must be a function')
-  const { function_id, bound: givenBound, ...given } = options ?? {}
+  const { function_id, bound: givenBound, tracePayloads, ...given } = options ?? {}
   if (function_id !== undefined && (typeof function_id !== 'string' || function_id.trim() === '')) {
     throw new Error('fn: function_id must be a non-empty string')
   }
@@ -148,6 +148,8 @@ export function fn<I = any, O = any>(handler: RemoteFunctionHandler<I, O>, optio
   try {
     registration = JSON.parse(JSON.stringify(given)) as RegisterFunctionOptions
     if (bound !== undefined) registration.bound = bound
+    // Apart from the copy: a predicate is not JSON, and the copy would drop it.
+    if (tracePayloads !== undefined) registration.tracePayloads = tracePayloads
   } catch (error) {
     throw new TypeError(`fn: the options of ${id} are not JSON: ${error instanceof Error ? error.message : error}`)
   }

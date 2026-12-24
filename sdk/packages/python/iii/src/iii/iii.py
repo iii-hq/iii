@@ -305,6 +305,19 @@ def _never_record(data: Any) -> bool:
     return False
 
 
+def _trace_payloads_rule(trace_payloads: Any) -> Callable[[Any], bool] | None:
+    """The rule of a function's ``trace_payloads`` option (``None``: every
+    call's payloads). ``TypeError`` when it is neither a bool nor a
+    synchronous callable."""
+    if isinstance(trace_payloads, bool):
+        return None if trace_payloads else _never_record
+    if not callable(trace_payloads):
+        raise TypeError(f"trace_payloads must be bool or callable, got {type(trace_payloads).__name__}")
+    if is_async_callable(trace_payloads):
+        raise TypeError("trace_payloads must be a synchronous callable, got an async one")
+    return cast(Callable[[Any], bool], trace_payloads)
+
+
 def _records_payloads(
     span_recording: bool,
     process_enabled: bool,
@@ -2964,16 +2977,8 @@ class III:
             raise ValueError("id is required")
         if function_id in self._functions:
             raise ValueError(f"function id '{function_id}' already registered")
-        if not isinstance(trace_payloads, bool) and not callable(trace_payloads):
-            raise TypeError(
-                f"trace_payloads must be bool or callable, got {type(trace_payloads).__name__}"
-            )
-        if not isinstance(trace_payloads, bool) and is_async_callable(trace_payloads):
-            raise TypeError("trace_payloads must be a synchronous callable, got an async one")
-        # Kept here, never sent: `None` records every call's payloads.
-        trace_payloads_rule: Callable[[Any], bool] | None = (
-            None if trace_payloads is True else _never_record if trace_payloads is False else trace_payloads
-        )
+        # Kept here, never sent.
+        trace_payloads_rule = _trace_payloads_rule(trace_payloads)
 
         resolved_args_format = (
             snapshot(_resolve_format(args_format), "args_format") if args_format is not None else None

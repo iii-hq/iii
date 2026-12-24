@@ -25,8 +25,12 @@ from opentelemetry import trace
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from pydantic import BaseModel
 
-from iii import InvocationError
+import iii._fn as fn_module
+import iii.invocation_context as invocation_context
+from iii import InvocationError, fn
+from iii._interface import INTERFACE_ENV
 from iii.iii import III, _records_payloads
 
 #: A caller's trace that is not sampled (flags ``00``).
@@ -422,6 +426,89 @@ def test_the_predicate_is_not_run_for_a_trace_that_is_not_sampled(
     assert asked == [{"db": "a"}]
     [events] = payload_events(spans, "tp::counted")
     assert events[0] is not None and events[1]
+
+
+# ── `@fn` and a bound function ───────────────────────────────────────────
+
+
+@pytest.fixture
+def no_definitions(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The definitions and the clients of the process are the test's own."""
+    monkeypatch.setattr(fn_module, "_DEFINITIONS", [])
+    monkeypatch.setattr(invocation_context, "_CLIENTS", [])
+    monkeypatch.setenv(INTERFACE_ENV, "")
+
+
+class Query(BaseModel):
+    db: str
+
+
+def test_a_function_that_fn_defines_follows_its_option(
+    engine: FakeEngine, connect: Any, spans: InMemorySpanExporter, no_definitions: None
+) -> None:
+    @fn(function_id="tp::fn-off", trace_payloads=False)
+    def off(data: Any) -> Any:
+        return data
+
+    # The handler gets the model; the predicate gets the payload as it arrived.
+    @fn(function_id="tp::fn-when", trace_payloads=by_db)
+    async def when(data: Query) -> dict[str, str]:
+        return {"db": data.db}
+
+    client = connect(engine)
+
+    @fn(function_id="tp::fn-live", trace_payloads=by_db)  # defined while a client exists
+    def live(data: Any) -> Any:
+        return data
+
+    for function_id in ("tp::fn-off", "tp::fn-when", "tp::fn-live"):
+        engine.deliver(function_registered(function_id))
+        state = client._functions[function_id].observe
+        wait_until(lambda: state.local_dispatch, what=f"local dispatch of {function_id}")
+        for db in ("public", "private"):
+            assert call_routed(engine, function_id, {"db": db}, f"{function_id}-{db}")["result"] == {"db": db}
+            assert call_local(client, function_id, {"db": db}) == {"db": db}
+    assert payload_events(spans, "tp::fn-off") == [(None, False)] * 4
+    for function_id in ("tp::fn-when", "tp::fn-live"):
+        events = payload_events(spans, function_id)
+        assert [recorded is not None and "public" in recorded and output for recorded, output in events] == (
+            [True] * 2 + [False] * 2
+        ), events
+        assert events[2:] == [(None, False)] * 2
+    assert not [key for frame in engine.frames_of("registerfunction") for key in frame if "trace" in key]
+
+
+def test_fn_refuses_a_bad_option_where_it_is_written(no_definitions: None) -> None:
+    async def admits(data: Any) -> bool:
+        return True
+
+    for bad, message in (("no", "bool or callable"), (admits, "synchronous")):
+        with pytest.raises(TypeError, match=message):
+            fn(echo, function_id="tp::fn-bad", trace_payloads=bad)  # type: ignore[call-overload]
+    assert fn_module._DEFINITIONS == []
+
+
+def test_a_bound_function_follows_its_option(engine_factory: Any, connect: Any, spans: InMemorySpanExporter) -> None:
+    engine = engine_factory(
+        ["observe.v1", "observe.v2", "local-dispatch.v1", "fx.context.v1", "fx.function-policy.v1", "fx.publication.v1"]
+    )
+    client = connect(engine)
+    client.register_function("tp::bound", echo, bound="read-only", trace_payloads=by_db)
+    [frame] = engine.wait_for(
+        lambda: [f for f in engine.frames_of("registerfunction") if f["id"] == "tp::bound"], what="the registration"
+    )
+    evidence = {"publication_id": frame["publication_id"], "fx_context": "ref-1"}
+    engine.deliver({**function_registered("tp::bound"), "publication_id": frame["publication_id"]})
+    settle(client, engine)
+    assert not client._functions["tp::bound"].observe.local_dispatch
+    for db in ("public", "private"):
+        assert call_routed(engine, "tp::bound", {"db": db}, f"bound-{db}", **evidence)["result"] == {"db": db}
+        engine.deliver(invoke("tp::bound", {"db": db}, None, **evidence))  # wants no answer
+    wait_until(lambda: len(payload_events(spans, "tp::bound")) == 4, what="the unanswered calls")
+    events = payload_events(spans, "tp::bound")
+    recorded = [json for json, _ in events if json is not None]
+    assert len(recorded) == 2 and all("public" in json for json in recorded), events
+    assert all((json is not None) == output for json, output in events), events
 
 
 # ── the process switch ───────────────────────────────────────────────────

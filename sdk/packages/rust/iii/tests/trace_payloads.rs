@@ -18,9 +18,24 @@ use serde_json::{Value, json};
 
 use common::mock_engine::MockEngine;
 use common::trace_payloads::{
-    call_routed, call_routed_in, echo, host, host_with, hosted_worker, payload_events,
+    answer_to, call_routed, call_routed_in, confirm_bound, echo, host, host_with, hosted_worker,
+    payload_events,
 };
 use iii_sdk::{CallRequest, Error, RegisterFunction};
+
+/// `#[iii_sdk::function]` takes the same two options.
+#[iii_sdk::function(function_id = "tp::defined-off", trace_payloads = false)]
+fn defined_off(input: Value) -> Result<Value, Error> {
+    Ok(input)
+}
+
+#[iii_sdk::function(
+    function_id = "tp::defined-when",
+    trace_payloads_when = |input| input["db"] == "public"
+)]
+async fn defined_when(input: Value) -> Result<Value, Error> {
+    Ok(input)
+}
 
 #[tokio::test]
 async fn a_function_keeps_its_calls_payloads_out_of_the_traces() {
@@ -167,6 +182,33 @@ async fn a_function_keeps_its_calls_payloads_out_of_the_traces() {
         json!({ "db": "private" }),
     )
     .await;
+    // defined with the attribute
+    for (n, db) in ["public", "private"].into_iter().enumerate() {
+        for (group, id) in ["tp::defined-off", "tp::defined-when"].iter().enumerate() {
+            let invocation = format!("22222222-0000-4000-8000-0000000000{group}{n}");
+            let reply = call_routed(&mock, &invocation, id, json!({ "db": db })).await;
+            assert_eq!(reply["result"], json!({ "db": db }), "{reply}");
+        }
+    }
+    // a bound function: its calls carry the engine's evidence, and are never local
+    let bound = iii.register_function(
+        "tp::bound",
+        echo()
+            .bound("read-only")
+            .trace_payloads_when(|input| input["db"] == "public"),
+    );
+    let publication_id = confirm_bound(&mock, "tp::bound").await;
+    for (n, db) in ["public", "private"].into_iter().enumerate() {
+        let invocation = format!("33333333-0000-4000-8000-00000000000{n}");
+        mock.send_to_client(json!({
+            "type": "invokefunction", "invocation_id": invocation, "function_id": "tp::bound",
+            "data": { "db": db }, "publication_id": publication_id,
+            "fx_context": "44444444-0000-4000-8000-000000000000"
+        }));
+        let reply = answer_to(&mock, &invocation).await;
+        assert_eq!(reply["result"], json!({ "db": db }), "{reply}");
+    }
+    assert!(!bound.local_dispatch_active());
     // a caller's trace that is not sampled: the span does not record, so the
     // predicate is not asked; the call itself runs
     let reply = call_routed_in(
@@ -323,6 +365,23 @@ async fn a_function_keeps_its_calls_payloads_out_of_the_traces() {
     // decided by the input, not by the output
     let events = payload_events(&exporter, "tp::when-input");
     assert_eq!(events, vec![(None, false)]);
+
+    // the attribute's options, and those of a bound function
+    let events = payload_events(&exporter, "tp::defined-off");
+    assert_eq!(events, vec![(None, false), (None, false)]);
+    for function in ["tp::defined-when", "tp::bound"] {
+        let events = payload_events(&exporter, function);
+        assert_eq!(events.len(), 2, "{function}: {events:?}");
+        assert!(
+            events[0]
+                .0
+                .as_deref()
+                .is_some_and(|json| json.contains("public"))
+                && events[0].1,
+            "{function}: {events:?}"
+        );
+        assert_eq!(events[1], (None, false), "{function}");
+    }
 
     iii.shutdown_async().await;
     let _ = provider.shutdown();
