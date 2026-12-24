@@ -12,12 +12,12 @@
 //! the constructor. A type, `x instanceof Store` and `Store.save(..)` make no object. The other
 //! methods run by their names.
 
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 
 use super::names::Visited;
 use super::{At, Scanner, span_of};
-use crate::lang::{Bound, Form, Key, Lang, Makes, Use, runs_for_object};
+use crate::lang::{Bound, Form, Key, Lang, Makes, Span, Use, runs_for_object};
 use crate::tree::{N, called, within};
 
 /// The classes of the worker.
@@ -28,6 +28,8 @@ pub(super) struct Classes<'a> {
     extending: HashMap<(Lang, String), Vec<At<'a>>>,
     /// See [`Scanner::kept_classes`].
     kept: OnceCell<Vec<At<'a>>>,
+    /// The writes in each outermost function (see [`Lang::writes_in`]).
+    writes: RefCell<HashMap<Span, HashMap<String, usize>>>,
 }
 
 type Stop<'s, 'a> = &'s dyn Fn(usize, N<'a>) -> bool;
@@ -492,7 +494,7 @@ impl<'a> Scanner<'a> {
                     let mut others = lang.assigned(maker, &is_it, false).into_iter();
                     is_known &= !others.any(|value| !value.is(lang.function_types()));
                     let is_own = is_inner(&node) || is_param(&node);
-                    let rewriter = lang.rewriter(maker, &node.text(), is_own);
+                    let rewriter = self.rewriter((file, maker), &node.text(), is_own);
                     is_known &= rewriter.is_none();
                     todo.extend(rewriter.map(|of| (file, of)));
                 }
@@ -546,6 +548,25 @@ impl<'a> Scanner<'a> {
         }
     }
 
+    /// The outermost function around `maker`, when its code gives the name more values than the
+    /// scan follows. `is_own`: a parameter of `maker` or a function in it, whose simple values the
+    /// scan follows.
+    fn rewriter(&self, (file, maker): At<'a>, name: &str, is_own: bool) -> Option<N<'a>> {
+        let lang = self.langs[file];
+        let known = match is_own {
+            true => (lang.assigned(maker, &|of| of.text() == name, false)).len(),
+            // The first value of a name in Python has no declaration.
+            false => usize::from(lang == Lang::Python),
+        };
+        let up = |of: &N<'a>| self.function_around(file, *of);
+        let outer = std::iter::successors(Some(maker), up).last()?;
+        let mut writes = self.classes.writes.borrow_mut();
+        let of_outer = writes.entry(span_of(file, outer));
+        let of_outer = of_outer.or_insert_with(|| lang.writes_in(outer));
+        let is_more = of_outer.get(name).is_some_and(|count| *count > known);
+        is_more.then_some(outer)
+    }
+
     /// The scan can tell the code that runs for a value that the decorator `maker` gives: a
     /// function in it or one of its parameters (`is_own`), or what a function or a class of the
     /// worker gives, into `todo`.
@@ -572,7 +593,7 @@ impl<'a> Scanner<'a> {
                 Form::Call(Some(function)) => function,
                 _ => part,
             });
-            if let Some(of) = lang.rewriter(maker, &first.text(), is_own(&first)) {
+            if let Some(of) = self.rewriter((file, maker), &first.text(), is_own(&first)) {
                 todo.push((file, of));
                 return false;
             }
@@ -621,5 +642,98 @@ impl<'a> Scanner<'a> {
         todo.extend(self.functions_named(file, name));
         todo.extend(self.classes_named(file, name));
         todo.len() > known || self.is_of_library(file, name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::lang::READ;
+
+    /// How many times the scan of `code` read a function for the writes in it.
+    fn read(file: &str, code: &str) -> usize {
+        let folder = tempfile::tempdir().expect("a folder");
+        std::fs::write(folder.path().join(file), code).expect("write");
+        READ.set(0);
+        let scan = crate::scan(folder.path(), None).expect("the scan");
+        assert_eq!(scan.functions.len(), 40, "{:?}", scan.functions);
+        READ.get()
+    }
+
+    /// `decorators` decorators and 40 functions of the worker that use them, all in one function.
+    fn python(decorators: usize) -> String {
+        let mut code = "from iii import register_worker\n\n\ndef main(worker):\n".to_string();
+        for at in 0..decorators {
+            code += &format!(
+                "    def logged{at}(call):
+        def run{at}(*given):
+            return call(*given)
+
+        run{at} = first(run{at})
+        return run{at}
+
+"
+            );
+        }
+        for at in 0..40 {
+            let decorator = at % decorators;
+            code += &format!(
+                "    @logged{decorator}
+    def f{at}(x):
+        return 1
+
+    worker.register_function('w::f{at}', f{at})
+
+"
+            );
+        }
+        code + "\nmain(register_worker())\n"
+    }
+
+    /// The same, with a method for each function.
+    fn typescript(decorators: usize) -> String {
+        let mut code = "import { registerWorker } from 'iii-sdk'
+const iii = registerWorker('x')
+function main() {
+"
+        .to_string();
+        for at in 0..decorators {
+            code += &format!(
+                "  function logged{at}(call: any) {{
+    let run{at} = () => call()
+    run{at} = first(run{at})
+    return run{at}
+  }}
+"
+            );
+        }
+        for at in 0..40 {
+            let decorator = at % decorators;
+            code += &format!(
+                "  class Store{at} {{
+    @logged{decorator}
+    save{at}() {{
+      return 1
+    }}
+  }}
+  const store{at} = new Store{at}()
+  iii.registerFunction('w::f{at}', async () => store{at}.save{at}())
+"
+            );
+        }
+        code + "}\nmain()\n"
+    }
+
+    /// The work for a function with many decorators, or with many functions that use a few, does
+    /// not grow with their number.
+    #[test]
+    fn the_writes_of_a_function_are_read_one_time() {
+        for decorators in [40, 3] {
+            assert_eq!(read("a.py", &python(decorators)), 1, "Python, {decorators}");
+            assert_eq!(
+                read("a.ts", &typescript(decorators)),
+                1,
+                "TypeScript, {decorators}"
+            );
+        }
     }
 }

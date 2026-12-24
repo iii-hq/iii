@@ -16,6 +16,8 @@ mod packages;
 mod python;
 mod scopes;
 
+#[cfg(test)]
+pub(crate) use classes::READ;
 pub(crate) use classes::{Form, Makes, runs_for_object};
 pub(crate) use go::{held_by_vars, imports as go_imports};
 pub(crate) use hooks::{

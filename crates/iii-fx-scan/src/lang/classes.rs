@@ -7,6 +7,8 @@
 //! The code of a class that runs with no call by its name, in JavaScript and Python: `new Store()`
 //! runs the constructor. And the decorators of a function.
 
+use std::collections::{HashMap, HashSet};
+
 use super::javascript::{FUNCTIONS, WRAPPERS};
 use super::{Bound, Key, Lang, Part, Scopes, Shapes, javascript, python};
 use crate::tree::{N, called, last_part, text};
@@ -453,10 +455,9 @@ impl Lang {
         out
     }
 
-    /// The outer function that gives the name more values than the scan follows: `run ??= ..`,
-    /// `[run] = ..`, `for (run of ..)`, a second `run = ..`. `is_own`: a parameter of `function` or
-    /// a function in it, whose simple values the scan follows.
-    pub(crate) fn rewriter<'a>(self, function: N<'a>, name: &str, is_own: bool) -> Option<N<'a>> {
+    /// How many times the code in `function` writes each name: `run ??= ..`, `[run] = ..`,
+    /// `for (run of ..)`, `run = ..`.
+    pub(crate) fn writes_in(self, function: N) -> HashMap<String, usize> {
         const WRITES: [&str; 8] = [
             "assignment",
             "assignment_expression",
@@ -467,35 +468,28 @@ impl Lang {
             "for_statement",
             "as_pattern",
         ];
-        let is_it = |left: N| {
+        #[cfg(test)]
+        READ.set(READ.get() + 1);
+        let mut out = HashMap::new();
+        for node in function.walk().filter(|node| node.is(&WRITES)) {
+            let left = node.field("left").or(node.field("name"));
+            let Some(left) = left.or(node.field("alias")) else {
+                continue;
+            };
+            let mut names = HashSet::new();
             let mut walk = left.walk();
             while let Some(node) = walk.next() {
                 if !self.root_of(node).same(node) {
                     walk.pass();
-                } else if node.children().is_empty() && node.text() == name {
-                    return true;
+                } else if node.children().is_empty() {
+                    names.insert(node.text());
                 }
             }
-            false
-        };
-        let known = match is_own {
-            true => (self.assigned(function, &|of| of.text() == name, false)).len(),
-            // The first value of a name in Python has no declaration.
-            false => usize::from(self == Lang::Python),
-        };
-        let (mut outer, mut at) = (function, function);
-        while let Some(parent) = at.parent() {
-            at = parent;
-            if at.is(self.function_types()) {
-                outer = at;
+            for name in names {
+                *out.entry(name).or_default() += 1;
             }
         }
-        let writes = outer.walk().filter(|node| node.is(&WRITES));
-        let left = writes.filter_map(|node| {
-            let left = node.field("left").or(node.field("name"));
-            left.or(node.field("alias"))
-        });
-        left.filter(|left| is_it(*left)).nth(known).map(|_| outer)
+        out
     }
 
     /// The values that the function writes into a name or an object that `is_it` takes: `call` of
@@ -557,6 +551,12 @@ impl Lang {
         }
         out
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many functions [`Lang::writes_in`] read.
+    pub(crate) static READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// What the scan knows of a value from its form.
