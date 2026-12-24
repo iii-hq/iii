@@ -20,6 +20,7 @@ pub mod observe;
 mod observer_set;
 mod payload_function_ref;
 mod process_marker;
+mod proof;
 pub mod protocol;
 mod reporter;
 pub mod stream_provider;
@@ -169,6 +170,7 @@ pub use observe::{
     Source, StateListener, Target,
 };
 pub use payload_function_ref::PayloadFunctionRef;
+pub use proof::Proof;
 #[allow(deprecated)]
 pub use protocol::TriggerAction;
 pub use protocol::{
