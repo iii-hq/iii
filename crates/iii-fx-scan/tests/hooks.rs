@@ -1032,11 +1032,15 @@ fn the_lines_that_only_a_hook_runs() {
     let code = "iii.registerFunction('w::z', async (event) => {\n  return both(event)\n})\n\
                 iii.onObservationDeliver('w::z', async (call) => {\n  one(both(call))\n})\n\
                 function both(x) {\n  return x\n}\n\
-                function one(x) {\n  return x\n}\n";
+                function one(x) {\n  return x\n}\n\
+                iii.onObserverAdded('w::z', async (observer) => {\n  one(both(two(observer)))\n})\n\
+                function two(x) {\n  return x\n}\n";
     let found = scan_of(&[("w.ts", &format!("{TS}{code}"))]);
     let first = TS.lines().count() + 1;
     let span = |from: usize| ("w.ts".to_string(), first + from, first + from + 2);
-    assert_eq!(found.hooks["w::z"], [span(3), span(9)]);
-    assert_eq!(found.functions["w::z"], [0, 3, 6, 9].map(span));
+    let hooks = &found.hooks["w::z"];
+    assert_eq!(hooks.of_calls, [span(3), span(9)]);
+    assert_eq!(hooks.of_observers, [span(12), span(15)]);
+    assert_eq!(found.functions["w::z"], [0, 3, 6, 9, 12, 15].map(span));
     assert_eq!(found.hooks.len(), 1);
 }

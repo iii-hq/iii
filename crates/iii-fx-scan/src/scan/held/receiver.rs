@@ -140,6 +140,8 @@ impl Receiver {
 pub(super) struct Items<'a> {
     /// Each struct, enum, union, trait and `type`.
     pub(super) by_name: HashMap<String, Vec<At<'a>>>,
+    /// Each `impl` of a trait, by the name of its type.
+    pub(super) of_traits: HashMap<String, Vec<At<'a>>>,
     /// The types with a `Deref` of the worker, or with an `impl` that a macro can change.
     derefs: HashSet<String>,
     /// The names that a `use` of a module takes from a crate that the scan does not read,
@@ -149,7 +151,7 @@ pub(super) struct Items<'a> {
     pub(super) modules: HashSet<String>,
     with_modules: HashSet<usize>,
     /// The macros of the worker.
-    macros: HashSet<String>,
+    pub(super) macros: HashSet<String>,
     /// The names in the macros of the worker, in the tokens of each macro that can make an
     /// item, and in the attributes that can change one; and the trait and the type of an `impl`
     /// that has one of these.
@@ -183,6 +185,12 @@ impl<'a> Items<'a> {
             }
             "impl_item" => {
                 let of = [node.field("type"), node.field("trait")].map(type_name);
+                if let [Some(name), Some(_)] = &of
+                    && !in_test_code(node)
+                {
+                    let all = self.of_traits.entry(name.clone()).or_default();
+                    all.push((file, node));
+                }
                 let parts = node.field("body").map(N::named).unwrap_or_default();
                 // Also the one of a `use std::ops::Deref as Points`.
                 let is_deref = |part: &N| text(part.field("name")) == "deref";
@@ -277,7 +285,7 @@ enum Is<'a> {
 }
 
 /// A type of `std`, `tokio`, `parking_lot` or `serde_json`, and its type arguments.
-struct Std<'a> {
+pub(super) struct Std<'a> {
     name: String,
     given: Vec<N<'a>>,
 }
@@ -571,7 +579,7 @@ impl<'a> Search<'_, 'a> {
     /// No code that the scan does not read well can have an item with the name `name`: a
     /// `use .. as`, a macro, generated code, code that the grammar does not know, a module
     /// that is not there.
-    fn is_clear(&self, name: &str) -> bool {
+    pub(super) fn is_clear(&self, name: &str) -> bool {
         let types = self.types;
         !self.scanner.shapes.renames.gives(name)
             && !types.includes
@@ -756,7 +764,7 @@ impl<'a> Search<'_, 'a> {
     }
 
     /// The type `written` of `std`, or of a crate with the same ones.
-    fn of_std(&self, file: usize, written: N<'a>) -> Option<Std<'a>> {
+    pub(super) fn of_std(&self, file: usize, written: N<'a>) -> Option<Std<'a>> {
         let path = self.path(written)?;
         let name = path.last()?.clone();
         let is_known = match &path[..] {
@@ -885,7 +893,7 @@ impl<'a> Search<'_, 'a> {
 
     /// Whether `file` can get the name from a module of the worker that takes it from
     /// another crate. Not by a `use` of `file` itself: [`Self::path`] reads those.
-    fn is_of_other_crate(&self, file: usize, name: &str) -> bool {
+    pub(super) fn is_of_other_crate(&self, file: usize, name: &str) -> bool {
         let items = &self.types.items;
         let all = [name, "*"].into_iter();
         let mut all = all

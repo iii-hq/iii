@@ -15,10 +15,11 @@
 //! A call that did not run, with no effect and with a value only for an error, can change nothing of
 //! what the function does. Only of Rust and JavaScript: the coverage of the others has no calls.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
 use super::Scanner;
+use super::risks::Uses;
 use super::values::{ASSIGNS, MACROS, is_change, is_change_name, method, receiver};
 use crate::counts::range;
 use crate::lang::Lang;
@@ -35,6 +36,7 @@ const FUNCTIONS: &[&str] = &[
     "generator_function_declaration",
     "method_definition",
 ];
+const TYPES: &[&str] = &["enum_item", "struct_item", "type_item", "union_item"];
 /// The types whose `new` or `from` makes a value that nobody else has.
 const OWNED: [&str; 13] = [
     "Array", "BTreeMap", "BTreeSet", "Error", "HashMap", "HashSet", "Map", "PathBuf", "Set",
@@ -46,13 +48,13 @@ impl Scanner<'_> {
         let own = self.other_meanings();
         let of = self.roots.iter().zip(&self.langs).enumerate();
         let of = of.filter(|(_, (_, lang))| matches!(lang, Lang::Rust | Lang::JavaScript));
-        let of = of.map(|(at, (&root, &lang))| (self.name(at).to_string(), flow(root, lang, &own)));
+        let flow = |root, lang| flow(root, Names::new(root, lang, &self.modules), lang, &own);
+        let of = of.map(|(at, (&root, &lang))| (self.name(at).to_string(), flow(root, lang)));
         of.collect()
     }
 }
 
-fn flow(root: N, lang: Lang, own: &BTreeSet<String>) -> ValueFlow {
-    let names = Names::new(root);
+fn flow(root: N, names: Names, lang: Lang, own: &BTreeSet<String>) -> ValueFlow {
     let changes = root.walk().filter(|&node| changes(node, lang, &names));
     let changes: Vec<N> = changes.collect();
     let starts: Vec<usize> = changes.iter().map(|node| node.start()).collect();
@@ -75,6 +77,10 @@ struct Names<'a> {
     given: HashMap<String, Vec<Given<'a>>>,
     /// The bytes of each function, and the place of the one around it.
     functions: Vec<(Range<usize>, Option<usize>)>,
+    /// Rust: the names of the imports and the types of the file, and the modules of the worker.
+    uses: Uses,
+    types: HashSet<String>,
+    modules: HashSet<String>,
 }
 
 struct Given<'a> {
@@ -85,11 +91,19 @@ struct Given<'a> {
 }
 
 impl<'a> Names<'a> {
-    fn new(root: N<'a>) -> Names<'a> {
+    fn new(root: N<'a>, lang: Lang, modules: &HashSet<String>) -> Names<'a> {
         let mut names = Names {
             given: HashMap::new(),
             functions: Vec::new(),
+            uses: Uses::default(),
+            types: HashSet::new(),
+            modules: modules.clone(),
         };
+        if lang == Lang::Rust {
+            names.uses = Uses::of_rust(root);
+            let types = root.walk().filter(|node| node.is(TYPES));
+            names.types = types.map(|node| text(node.field("name"))).collect();
+        }
         for node in root.walk() {
             if node.is(FUNCTIONS) {
                 let around = names.around(node);
@@ -111,6 +125,15 @@ impl<'a> Names<'a> {
             }
         }
         names
+    }
+
+    /// The type with this name is the one of `std::fmt`.
+    fn is_std_formatter(&self, name: &str) -> bool {
+        let path = self.uses.full(name).unwrap_or_default();
+        let (krate, _) = path.split_once("::").unwrap_or_default();
+        ["core::fmt::Formatter", "std::fmt::Formatter"].contains(&path.as_str())
+            && !self.types.contains(name)
+            && !self.modules.contains(krate)
     }
 
     /// The place of the smallest function around the node.
@@ -194,19 +217,39 @@ fn is_caught(node: N) -> bool {
 }
 
 /// `ensure!(is_mine(x), "no {}", name(x))`: the condition says what runs after it. So only the parts
-/// after it. None when a `,` of a type can be the first one (`is_one::<A, B>(x)`), or when a part
-/// changes something.
+/// after it. None when a `,` of a type can be the first one, or when a part changes something.
 fn text_of_ensure(node: N<'_>) -> Vec<N<'_>> {
     let mut parts = node.children().into_iter();
     let parts = parts.find(|part| part.is(&["token_tree"]));
     let parts = parts.map(N::children).unwrap_or_default();
     let end = parts.iter().position(|part| part.kind() == ",");
     let (condition, text) = parts.split_at(end.unwrap_or(parts.len()));
-    let is_type = |pair: &[N]| ["(", "::"].contains(&pair[0].kind()) && pair[1].kind() == "<";
-    match condition.windows(2).any(is_type) || has_change_name(text) {
+    match has_type(condition) || has_change_name(text) {
         true => Vec::new(),
         false => text.to_vec(),
     }
+}
+
+/// In the text of a macro, a `<` starts a type, and it is no `x < y`: `is_one::<A, B>(x)`,
+/// `<Map<A, B> as One>::is_one(x)`, `x as *const Map<A, B>`.
+fn has_type(tokens: &[N]) -> bool {
+    const VALUES: &[&str] = &[
+        "?",
+        "await",
+        "boolean_literal",
+        "char_literal",
+        "float_literal",
+        "identifier",
+        "integer_literal",
+        "raw_string_literal",
+        "self",
+        "string_literal",
+        "token_tree",
+    ];
+    let is_open = |token: &N| ["<", "<<"].contains(&token.kind());
+    let is_first = |pair: &[N]| is_open(&pair[1]) && !pair[0].is(VALUES);
+    let mut after_cast = tokens.iter().skip_while(|token| token.kind() != "as");
+    after_cast.any(is_open) || tokens.windows(2).any(is_first)
 }
 
 /// In the text of a macro, `|` starts a closure. `||` does too, where no value is before it.
@@ -297,7 +340,9 @@ fn changes(node: N, lang: Lang, names: &Names) -> bool {
     let of = match node.kind() {
         "call_expression" => {
             return is_change(node, lang)
-                && !receiver(node).is_some_and(|of| is_new_here(of, node, names));
+                && !receiver(node).is_some_and(|of| {
+                    is_new_here(of, node, names) || is_formatter(of, node, names)
+                });
         }
         "reference_expression" => {
             let parts = node.children();
@@ -318,7 +363,8 @@ fn changes(node: N, lang: Lang, names: &Names) -> bool {
                 .into_iter()
                 .find(|part| part.is(&["token_tree"]));
             let to = tokens.and_then(|tokens| tokens.named().first().copied());
-            return !to.is_some_and(|to| is_new_here(to, node, names));
+            return !to
+                .is_some_and(|to| is_new_here(to, node, names) || is_formatter(to, node, names));
         }
         // The text of a macro has no calls.
         "token_tree" => {
@@ -349,6 +395,62 @@ fn changes(node: N, lang: Lang, names: &Names) -> bool {
 /// A name of the function around it, for a value that nobody else has.
 fn is_new_here(of: N, node: N, names: &Names) -> bool {
     of.is(&["identifier"]) && is_made_here(of, node, names, is_owned)
+}
+
+/// The methods of a `Formatter` that give what takes the next part of its text.
+const BUILDS_TEXT: &[&str] = &[
+    "debug_list",
+    "debug_map",
+    "debug_set",
+    "debug_struct",
+    "debug_tuple",
+    "entries",
+    "entry",
+    "field",
+];
+
+/// `f: &mut Formatter` of a `Display`: its text goes to the caller, as a value that the function gives.
+/// Also what builds the text of a `Debug`: `f.debug_struct("Note").field("id", &self.id)`.
+/// Not when something else in the function has the name too: `if let Ok(mut f) = self.file.lock()`.
+fn is_formatter(mut of: N, node: N, names: &Names) -> bool {
+    while of.is(&["call_expression"]) {
+        let is_text = BUILDS_TEXT.contains(&method(of).as_str());
+        match receiver(of).filter(|_| is_text) {
+            Some(to) => of = to,
+            None => return false,
+        }
+    }
+    let name = of.text();
+    let mut around = node.parent();
+    while let Some(at) = around.filter(|at| !at.is(&["function_item"])) {
+        around = at.parent();
+    }
+    let Some(function) = around.filter(|_| of.is(&["identifier"])) else {
+        return false;
+    };
+    let is_its = |of: Option<N>| of.is_some_and(|of| of.is(&["identifier"]) && of.text() == name);
+    let given = function.field("parameters").map(N::named);
+    let mut given = given.into_iter().flatten();
+    let is_one = given.any(|one| {
+        let of = text(one.field("type"));
+        let of = of.split('<').next().unwrap_or_default();
+        let of = of.rsplit([' ', '&']).next().unwrap_or_default();
+        is_its(one.field("pattern")) && names.is_std_formatter(of)
+    });
+    let is_again = |of: N| {
+        let binds = match of.kind() {
+            "closure_expression" => of.field("parameters"),
+            "for_expression" | "let_condition" | "let_declaration" | "match_arm" => {
+                of.field("pattern")
+            }
+            _ if of.is(ASSIGNS) => of.field("left"),
+            _ => None,
+        };
+        let names = binds.map(|binds| binds.walk().collect::<Vec<_>>());
+        let names = names.unwrap_or_default();
+        (names.iter()).any(|of| of.children().is_empty() && of.text() == name)
+    };
+    is_one && !function.walk().any(is_again)
 }
 
 /// The function or the closure around the node makes the name, with such a value.
@@ -392,7 +494,8 @@ mod tests {
         let tree = parse(Path::new(file), code.as_bytes());
         let tree = tree.expect("the grammar").expect("a tree");
         let own = ["log!".to_string()].into();
-        flow(N::new(tree.root_node(), code.as_bytes()), lang, &own)
+        let root = N::new(tree.root_node(), code.as_bytes());
+        flow(root, Names::new(root, lang, &HashSet::new()), lang, &own)
     }
 
     /// Whether the value of `f` goes only to an error.
@@ -480,6 +583,27 @@ mod tests {
             ("ensure!(is_one(x.a, x.b), Refused(f(x)));", true),
             ("ensure!(is_one::<A, B>(x) && f(x));", false),
             ("ensure!(<Map<A, B> as One>::is_one(x) && f(x));", false),
+            (
+                "ensure!(x.all && <Map<A, B> as One>::is_one(x) && f(x));",
+                false,
+            ),
+            ("ensure!(!<Map<A, B>>::new(x).is_empty() && f(x));", false),
+            ("ensure!(x.n == <Map<A, B>>::len(x) && f(x));", false),
+            (
+                "ensure!(<<Map<A, B> as One>::Of as Two>::is_one(x) && f(x));",
+                false,
+            ),
+            (
+                "ensure!(x.at as *const Map<A, B> == one(x) && f(x));",
+                false,
+            ),
+            ("ensure!(x.n < 3, \"no {}\", f(x));", true),
+            (
+                "ensure!(x.rows[0] < x.n && one(x) < 3, \"no {}\", f(x));",
+                true,
+            ),
+            ("ensure!(1 << x.n < 3, \"no {}\", f(x));", true),
+            ("ensure!((x.n as u8) < 3, \"no {}\", f(x));", true),
             ("ensure!(x.all, \"no {}\", x.paths.push(f(x)));", false),
             ("ensure!(x.all, \"no {}\", read(&mut x.n, f(x)));", false),
             ("log!(\"{}\", f(x));", false),
@@ -544,6 +668,130 @@ mod tests {
                 &format!("fn a(&self, x: X) {{\n{line}\n}}\n"),
             );
             assert_eq!(flow.changes.contains(&2), wanted, "{line}");
+        }
+    }
+
+    /// The text of a `Display` is a value that the function gives.
+    #[test]
+    fn what_a_formatter_takes_is_no_change() {
+        let is_change = |before: &str, of_type: &str, line: &str| {
+            let code = format!(
+                "{before}\nimpl Display for Note {{\nfn fmt(&self, f: {of_type}, to: &mut File) -> Result {{\n\
+                 {line}\n}}\n}}\n"
+            );
+            let flow = of("a.rs", Lang::Rust, &code);
+            flow.changes
+                .contains(&(before.lines().count().max(1) as u32 + 3))
+        };
+        for (line, wanted) in [
+            ("write!(f, \"{}\", self.id)", false),
+            ("f.write_str(\"a\")", false),
+            (
+                "self.all.iter().try_for_each(|one| write!(f, \"{one}\"))",
+                false,
+            ),
+            (
+                "f.debug_struct(\"Note\").field(\"id\", &self.id).finish()",
+                false,
+            ),
+            ("f.debug_list().entries(self.all.iter()).finish()", false),
+            (
+                "f.debug_map().entry(&self.id, &1).entry(&2, &3).finish()",
+                false,
+            ),
+            (
+                "self.file.debug_struct(\"Note\").field(\"id\", &self.id).finish()",
+                true,
+            ),
+            ("f.keep(\"Note\").field(\"id\", &self.id).finish()", true),
+            (
+                "f.debug_struct(\"Note\").field(\"id\", &self.count.fetch_add(1, Relaxed)).finish()",
+                true,
+            ),
+            (
+                "let Ok(mut f) = self.log.lock() else { return }; f.debug_list().entry(&1).finish()",
+                true,
+            ),
+            ("write!(self.file, \"a\")", true),
+            ("write!(LOG.lock()?, \"a\")", true),
+            ("write!(to, \"a\")", true),
+            ("self.count.set(1); write!(f, \"a\")", true),
+            // Something else has the name.
+            ("let f = &mut self.file; write!(f, \"a\")", true),
+            ("let (f, g) = self.files(); write!(f, \"a\")", true),
+            (
+                "let Ok(mut f) = self.log.lock() else { return }; write!(f, \"a\")",
+                true,
+            ),
+            (
+                "if let Ok(mut f) = self.log.lock() { write!(f, \"a\") }",
+                true,
+            ),
+            (
+                "while let Some(f) = files.next() { f.write_str(\"a\") }",
+                true,
+            ),
+            (
+                "match self.log.lock() { Ok(mut f) => write!(f, \"a\"), _ => no() }",
+                true,
+            ),
+            ("match self { Note { f, .. } => write!(f, \"a\") }", true),
+            ("for f in self.files.iter() { write!(f, \"a\") }", true),
+            ("self.all.iter().try_for_each(|f| write!(f, \"a\"))", true),
+            (
+                "self.all.iter().try_for_each(|(n, f)| write!(f, \"a\"))",
+                true,
+            ),
+            ("f = self.file; write!(f, \"a\")", true),
+            ("fn put(f: &mut File) { write!(f, \"a\") }", true),
+        ] {
+            for (before, of_type) in [
+                ("use std::fmt::{Display, Formatter};", "&mut Formatter<'_>"),
+                (
+                    "use std::fmt::{self, Display};",
+                    "&'a mut fmt::Formatter<'a>",
+                ),
+                ("use core::{fmt, cell};", "&mut fmt::Formatter"),
+                ("", "&mut std::fmt::Formatter"),
+                ("", "&mut ::core::fmt::Formatter<'_>"),
+            ] {
+                assert_eq!(is_change(before, of_type, line), wanted, "{line} {of_type}");
+            }
+        }
+        // Another type.
+        for (before, of_type) in [
+            ("", "&mut File"),
+            ("", "&mut impl Write"),
+            ("", "&mut MyFormatter"),
+            ("use std::fmt::Formatter;", "&mut MyFormatter"),
+            ("struct Formatter { out: File }", "&mut Formatter"),
+            (
+                "mod out { struct Formatter(File); }\nuse std::fmt::Formatter;",
+                "&mut Formatter",
+            ),
+            ("use crate::out::Formatter;", "&mut Formatter"),
+            ("use lib::Formatter;", "&mut Formatter<'_>"),
+            ("use lib::*;", "&mut Formatter<'_>"),
+            ("use crate::fmt;", "&mut fmt::Formatter<'_>"),
+            ("mod fmt;", "&mut fmt::Formatter<'_>"),
+            ("use lib::File as Formatter;", "&mut Formatter"),
+        ] {
+            for line in ["write!(f, \"a\")", "f.write_str(\"a\")"] {
+                assert!(
+                    is_change(before, of_type, line),
+                    "{line} {before} {of_type}"
+                );
+            }
+        }
+        // A module of the worker, in another file.
+        let code = "fn fmt(f: &mut core::fmt::Formatter) {\nwrite!(f, \"a\")\n}\n";
+        let tree = parse(Path::new("a.rs"), code.as_bytes());
+        let tree = tree.expect("the grammar").expect("a tree");
+        let root = N::new(tree.root_node(), code.as_bytes());
+        for (module, wanted) in [("core", true), ("fmt", false)] {
+            let names = Names::new(root, Lang::Rust, &HashSet::from([module.to_string()]));
+            let flow = flow(root, names, Lang::Rust, &BTreeSet::new());
+            assert_eq!(flow.changes.contains(&2), wanted, "{module}");
         }
     }
 }

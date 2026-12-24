@@ -45,6 +45,8 @@ pub(super) struct Hooks<'a> {
 #[derive(Default)]
 pub(super) struct Code<'a> {
     pub(super) of: BTreeMap<String, Vec<At<'a>>>,
+    /// The ones of `of` that a call of the function runs.
+    pub(super) of_calls: BTreeMap<String, Vec<At<'a>>>,
     pub(super) at_start: Vec<At<'a>>,
     pub(super) unread: Vec<Unread>,
     pub(super) doubts: Vec<Doubt>,
@@ -328,8 +330,8 @@ impl<'a> Scanner<'a> {
                     .iter()
                     .any(|&(from, node)| self.is_rust_function(from, node));
             code.extend(methods);
-            let reached = self.reach(&code, &|file, node| self.is_handler(file, node));
-            if !is_found && !reached.into_iter().any(|at| self.has_hook_code(at)) {
+            let is_handler = |file, node| self.is_handler(file, node);
+            if !is_found && !self.names_code(&code, &is_handler, |at| self.has_hook_code(at)) {
                 let why = format!(
                     "its hook `{written}` is no function that the scan finds in the worker"
                 );
@@ -343,6 +345,9 @@ impl<'a> Scanner<'a> {
             for id in ids {
                 let all = out.of.entry(id.clone()).or_default();
                 all.extend(&code);
+                if matches!(hook.when, When::Match | When::Deliver) {
+                    out.of_calls.entry(id.clone()).or_default().extend(&code);
+                }
             }
             if hook.when != When::Deliver {
                 out.at_start.extend(code);

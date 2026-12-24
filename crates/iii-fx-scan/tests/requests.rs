@@ -1724,7 +1724,7 @@ fn a_package_that_gets_a_wrapper_can_call_it() {
             "? db::b",
         ),
         ("import { serve } from 'http-kit'", "serve(", "? db::b"),
-        ("import { Store } from 'http-kit'", "new Store(", "?"),
+        ("import { Store } from 'http-kit'", "new Store(", "? db::b"),
         (
             "import kit from 'http-kit'\nconst server = kit.create()",
             "server.serve(",

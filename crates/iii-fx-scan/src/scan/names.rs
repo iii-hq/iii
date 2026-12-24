@@ -24,6 +24,8 @@ struct Unit<'a> {
     named: Vec<Key>,
     /// The functions that its names can hold (see [`Lang::held_keys`]).
     held: Vec<Key>,
+    /// The classes that it can make an object of (see [`super::classes`]).
+    classes: Vec<At<'a>>,
     /// The functions in it, which are units too.
     inner: Vec<N<'a>>,
 }
@@ -35,6 +37,10 @@ pub(super) struct Visited {
     /// The keys, for the code of a crate and a language. `true`: with the functions that
     /// a member of another name holds.
     keys: HashSet<(usize, Lang, Key, bool)>,
+    /// The reach has no code that only a new object runs.
+    pub(super) no_objects: bool,
+    /// The functions of the decorators, each one with the calls that give it.
+    pub(super) given: HashSet<(Span, usize)>,
 }
 
 /// A call by a key of the name that it calls.
@@ -181,6 +187,11 @@ impl<'a> Scanner<'a> {
         out
     }
 
+    /// The functions directly in `node`.
+    pub(super) fn inner(&self, file: usize, node: N<'a>) -> Vec<N<'a>> {
+        self.unit(file, node).inner.clone()
+    }
+
     /// The names in `node`, without the functions in it.
     fn unit(&self, file: usize, node: N<'a>) -> Rc<Unit<'a>> {
         let id = (file, node.node.id());
@@ -189,7 +200,7 @@ impl<'a> Scanner<'a> {
         }
         let lang = self.langs[file];
         let (mut named, mut held) = (Vec::new(), Vec::new());
-        let mut inner = Vec::new();
+        let (mut classes, mut inner) = (Vec::new(), Vec::new());
         let mut seen = HashSet::new();
         let mut walk = node.walk();
         while let Some(current) = walk.next() {
@@ -208,6 +219,14 @@ impl<'a> Scanner<'a> {
                     continue;
                 }
             }
+            if self.is_of_class(file, current) {
+                continue;
+            }
+            classes.extend(self.classes_of(file, current));
+            named.extend(
+                (self.implicit(file, current).into_iter())
+                    .filter(|key| seen.insert((key.clone(), false))),
+            );
             let keys = lang.held_keys(&self.scopes[file], current, Use::Reach);
             held.extend(
                 keys.into_iter()
@@ -219,7 +238,12 @@ impl<'a> Scanner<'a> {
                     .filter(|key| seen.insert((key.clone(), false))),
             );
         }
-        let unit = Rc::new(Unit { named, held, inner });
+        let unit = Rc::new(Unit {
+            named,
+            held,
+            classes,
+            inner,
+        });
         self.names.units.borrow_mut().insert(id, unit.clone());
         unit
     }
@@ -244,6 +268,7 @@ impl<'a> Scanner<'a> {
             for (key, held) in named.chain(unit.held.iter().map(|key| (key, true))) {
                 self.definitions_of(file, key, held, visited, todo);
             }
+            todo.extend(&unit.classes);
             parts.extend(unit.inner.iter().filter(|inner| !stop(file, **inner)));
         }
     }

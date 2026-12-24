@@ -10,13 +10,14 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Result, anyhow};
 
+use super::classes::Makes;
 use super::scopes::{Declared, Origins, Own, Scopes, Uses};
 use super::{
     Asked, Bound, Id, Lang, Param, Part, REQUEST_STEPS, Site, TypeDefinition, bound, is_field,
     walk_down,
 };
 use crate::Bindings;
-use crate::tree::{N, called, last_part, text, unquote, within};
+use crate::tree::{N, called, last_part, starts_upper, text, unquote, within};
 use crate::value::{dict_set, effect_field, effect_kind, value_of};
 
 /// The package of the library of `fx::generate`.
@@ -1013,6 +1014,99 @@ const SCOPE_KINDS: [&str; 3] = ["function_definition", "lambda", "class_definiti
 /// The `def` or `lambda` is in a class body, and in no function of it: a method.
 pub(super) fn in_class_body(node: N) -> bool {
     scope_around(node).is_some_and(|scope| scope.kind() == "class_definition")
+}
+
+/// What the node says about the class that it names (see [`Makes`]).
+pub(super) fn makes<'a>(scopes: &Scopes<'a>, node: N<'a>) -> Option<Makes> {
+    if !node.is(&["identifier", "attribute"]) {
+        return None;
+    }
+    let around = scopes.around(node);
+    let parent = *around.first()?;
+    let is = |field: &str| parent.field(field).is_some_and(|f| f.same(node));
+    let is_called = parent.kind() == "call" && is("function");
+    let written = node.text();
+    if written == "cls" || written == "self.__class__" {
+        let is_given = parent.kind() == "argument_list" && written == "cls";
+        return (is_called || is_given).then_some(Makes::Own);
+    }
+    if written == "type" && is_called {
+        // `type(self)()`
+        let call = around.get(1)?;
+        let is_made =
+            call.kind() == "call" && call.field("function").is_some_and(|f| f.same(parent));
+        return is_made.then_some(Makes::Own);
+    }
+    if is_called {
+        return Some(Makes::Object);
+    }
+    // `fx[Write[Notes]](x)` only gives its value.
+    if parent.kind() == "subscript" && is("value") && written == "fx" {
+        return None;
+    }
+    if parent.kind() == "attribute" && is("object") {
+        let call = around.get(1)?;
+        let is_called =
+            call.kind() == "call" && call.field("function").is_some_and(|f| f.same(parent));
+        return is_called.then_some(Makes::Member);
+    }
+    // `x: Store`, `except Store:`, `isinstance(x, Store)`, `type(x) is Store`.
+    let is_name = |part: &&N| {
+        part.is(&[
+            "case_pattern",
+            "class_pattern",
+            "comparison_operator",
+            "dotted_name",
+            "except_clause",
+            "global_statement",
+            "nonlocal_statement",
+            "parameters",
+            "type",
+        ])
+    };
+    let is_whole = |part: &&N| !part.is(&["as_pattern", "binary_operator", "list", "tuple"]);
+    if around.iter().find(is_whole).as_ref().is_some_and(is_name) {
+        return None;
+    }
+    let only_reads = around
+        .iter()
+        .find(|part| part.kind() == "call")
+        .is_some_and(|call| {
+            let name = text(call.field("function"));
+            around.iter().any(|part| part.kind() == "argument_list")
+                && [
+                    "cast",
+                    "getattr",
+                    "hasattr",
+                    "isinstance",
+                    "issubclass",
+                    "typing.cast",
+                ]
+                .contains(&name.as_str())
+        });
+    let is_new_name = (parent.is(&[
+        "class_definition",
+        "function_definition",
+        "keyword_argument",
+    ]) && is("name"))
+        || parent.is(&["assignment", "augmented_assignment", "for_statement"]) && is("left")
+        || parent.is(&["default_parameter", "typed_default_parameter"]) && is("name");
+    let is_data = node.kind() == "attribute" && !starts_upper(&member(node)?);
+    (!only_reads && !is_new_name && !is_data).then_some(Makes::Object)
+}
+
+/// See [`Lang::decorators`].
+pub(super) fn decorators(function: N) -> Vec<N> {
+    let mut out = Vec::new();
+    let mut up = Some(function);
+    while let Some(node) = up {
+        let of = node.parent().filter(|p| p.kind() == "decorated_definition");
+        out.extend((of.map(N::named).into_iter().flatten()).filter(|n| n.kind() == "decorator"));
+        // The class with the method.
+        let class = scope_around(node).filter(|scope| scope.kind() == "class_definition");
+        up = class.filter(|_| node.kind() != "lambda");
+    }
+    out
 }
 
 /// The `def` has a decorator, which gets the function as a value and can put

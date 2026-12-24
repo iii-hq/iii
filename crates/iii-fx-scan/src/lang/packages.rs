@@ -122,6 +122,12 @@ impl Packages {
         }
     }
 
+    /// A `package.json` takes the JavaScript module from a registry. Another setting can still
+    /// give its name to a file.
+    pub(super) fn registered(&self, module: &str) -> bool {
+        self.registry.contains(&package_of(module))
+    }
+
     /// The module `module` of an import is no code of the worker.
     pub(super) fn has(&self, lang: Lang, module: &str) -> bool {
         let relative = module.is_empty() || module.starts_with(['.', '/', '#', '~', '$']);
@@ -135,12 +141,17 @@ impl Packages {
         if module.starts_with("node:") {
             return true;
         }
-        let parts = if module.starts_with('@') { 2 } else { 1 };
-        let name = module.split('/').take(parts).collect::<Vec<_>>().join("/");
+        let name = package_of(module);
         // With no `package.json` in the worker, one above it can give the name to a file.
         let known = self.registry.contains(&name) || NODE.split(' ').any(|node| node == name);
         !module.starts_with("@/") && !self.own.contains(&last_part(&name)) && known
     }
+}
+
+/// The package of a JavaScript module: `@iii-dev/helpers` of `@iii-dev/helpers/http`.
+fn package_of(module: &str) -> String {
+    let parts = if module.starts_with('@') { 2 } else { 1 };
+    module.split('/').take(parts).collect::<Vec<_>>().join("/")
 }
 
 /// Whether a file of this name can give a module another name.

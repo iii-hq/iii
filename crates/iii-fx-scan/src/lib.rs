@@ -326,15 +326,20 @@ pub struct Scan {
     /// a call can run them. An id that is not here has all its lines.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub called: BTreeMap<String, Vec<(String, usize, usize)>>,
+    /// {id: the lines of the worker that can run around its handler}, for a function of Rust whose
+    /// handler only gives back what it gets. With a form that can run other code (see
+    /// `scan::held::echo`), an id is not here.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub echoes: BTreeMap<String, Echo>,
     /// {id: the lines of which only a part is its code, as [(file, line, first column, column after
     /// it)]}, from 1: the call that registers a closure, on the first line of the closure. Only of
     /// Rust and JavaScript. A line that is not here is all its code.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub parts: Parts,
-    /// {id: the lines of `functions` that only its hooks run, as [(file, first, last)]}: what the worker
-    /// does for its observers, and no handler.
+    /// {id: the lines of `functions` that only its hooks run}: what the worker does for its observers,
+    /// and no handler.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub hooks: BTreeMap<String, Vec<(String, usize, usize)>>,
+    pub hooks: BTreeMap<String, HookLines>,
     /// {file: the first and the last line of each function, closure and loop in it, and of each `async`
     /// block of Rust}. In Python a function starts after the `def`, which runs before a call, and a loop
     /// is here only after a call that its function always runs: a loop alone can be all that a call ran.
@@ -385,6 +390,23 @@ pub struct Scan {
     pub implicit: Risks,
 }
 
+/// See [`Scan::hooks`]: the lines as [(file, first, last)].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HookLines {
+    /// The ones that a call of the function can run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub of_calls: Vec<(String, usize, usize)>,
+    /// The ones that only an observer that is added or removed runs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub of_observers: Vec<(String, usize, usize)>,
+}
+
+impl HookLines {
+    pub fn all(&self) -> impl Iterator<Item = &(String, usize, usize)> {
+        self.of_calls.iter().chain(&self.of_observers)
+    }
+}
+
 /// See [`Scan::parts`].
 pub type Parts = BTreeMap<String, Vec<(String, usize, usize, usize)>>;
 
@@ -400,6 +422,17 @@ pub struct ValueFlow {
     pub errors: Vec<std::ops::Range<Place>>,
     /// The lines that change something that other code can have.
     pub changes: std::collections::BTreeSet<u32>,
+}
+
+/// The lines of the worker that can run around a handler, as [(file, first, last)].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Echo {
+    /// Only at the registration: the functions that it calls for a text or a JSON value, and the
+    /// `JsonSchema` of what the handler gets.
+    pub registered: Vec<(String, usize, usize)>,
+    /// Also at a call: what `serde` runs for the type of what the handler gets, the hooks, and the code
+    /// that takes the logs, because the SDK writes a log line for each call.
+    pub called: Vec<(String, usize, usize)>,
 }
 
 /// {file: its risks, in the order of the source}. A file that is not here is not known.
@@ -422,6 +455,10 @@ pub struct Risk {
     /// can do another thing.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_operation: bool,
+    /// The effect type ([`Type::text`]) on the call, or on a call after it in its chain: `T` for `.get`
+    /// and `.send` of `client.get(url).send().await.fx::<T>()`. A call in their arguments has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typed: Option<String>,
 }
 
 /// The engine calls and the effect types in the source of a worker folder.
