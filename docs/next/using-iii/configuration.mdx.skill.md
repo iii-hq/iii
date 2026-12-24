@@ -75,10 +75,13 @@ edit, the engine skips the older one and validates the newer one on its own.
 
 If the watcher cannot read or parse an existing file, it keeps the cached entry, including
 its writer list, until you fix or remove the file. At startup there is no cached copy.
-The adapter logs a warning and skips the broken file.
+The adapter logs a warning and skips the broken file. If no other file declares the id it is named
+for, writes to that id fail until you fix or remove the file, memory-only ones included. A broken
+file under another name protects nothing after a restart.
 
 Saves go to the file named for the entry's id. If another file declares the same id, the file
-named for the id wins.
+named for the id wins. The other file's settings and `writers` apply if you remove the named file,
+or if it is broken at startup, so keep one file per id.
 
 ### Use the console
 

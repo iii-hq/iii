@@ -351,9 +351,9 @@ async fn a_queued_delete_does_not_let_in_an_invalid_recreated_file() {
         std::fs::remove_file(f.dir.path().join("billing.yaml")).unwrap();
         let deleted = next_scan(&mut rx).await;
         assert!(matches!(deleted, ExternalChange::Deleted { .. }));
-        // Only a migrated file carries its schema.
+        // A migrated file carries a schema, which can be out of date.
         if with_schema {
-            file["schema"] = schema();
+            file["schema"] = json!({});
         }
         file["value"] = json!({"n": "invalid"});
         file["writers"] = json!(["next"]);
@@ -375,44 +375,119 @@ async fn a_queued_delete_does_not_let_in_an_invalid_recreated_file() {
                 .await
                 .expect("the schema is still known");
         }
+        f.call(
+            &mut next,
+            "configuration::migrate",
+            migrate("missing", "billing"),
+        )
+        .await
+        .unwrap();
+        let kept = f.worker.store.schema_view("billing").await.unwrap();
+        assert_eq!(kept.schema, schema());
     }
 }
 
 #[tokio::test]
-async fn a_legacy_file_cannot_bring_back_a_replaced_list() {
-    // One name sorts before the entry's file and one after it.
-    for legacy in ["aaa.yaml", "zzz.yaml"] {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join(legacy),
-            "id: billing\nname: billing\ndescription: test\nvalue: {n: 1}\nwriters: [billing]\n",
-        )
-        .unwrap();
-        let f = fixture_in(dir).await;
-        f.worker.store.prime_from_adapter().await.unwrap();
-        let mut billing = f.connect(None, Some("billing"));
+async fn a_broken_file_keeps_its_list_and_then_its_id() {
+    let dir = tempfile::tempdir().unwrap();
+    write_billing_file(dir.path(), "legacy.yaml", 1, "billing");
+    let f = fixture_in(dir).await;
+    f.worker.store.prime_from_adapter().await.unwrap();
+    let mut billing = f.connect(None, Some("billing"));
+    f.call(
+        &mut billing,
+        "configuration::register",
+        register("billing", 2, Some(json!(["next"]))),
+    )
+    .await
+    .unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    f.worker.store.adapter().watch(tx).await.unwrap();
+    std::fs::write(f.dir.path().join("billing.yaml"), "value: [unclosed\n").unwrap();
+    write_open_file(&f, "open.yaml");
+    assert_eq!(next_scan(&mut rx).await.id(), "open");
+    let cached = f.worker.store.adapter().get("billing").await.unwrap();
+    assert_eq!(cached.unwrap().writers, Some(vec!["next".into()]));
+
+    // At startup there is no cached entry to keep, so the other file applies.
+    let Fixture { dir, .. } = f;
+    let f = fixture_in(dir).await;
+    f.worker.store.prime_from_adapter().await.unwrap();
+    assert_eq!(f.value("billing").await, json!({"n": 1}));
+    assert_eq!(f.writers("billing").await, Some(vec!["billing".into()]));
+
+    let mut billing = f.connect(None, Some("billing"));
+    f.call(&mut billing, "configuration::set", set("billing", 3, false))
+        .await
+        .expect("listed in the other file");
+    refused(
         f.call(
             &mut billing,
             "configuration::register",
-            register("billing", 2, Some(json!(["next"]))),
+            register("billing", 3, None),
         )
-        .await
-        .unwrap();
-        let Fixture { dir, .. } = f;
+        .await,
+        "ADAPTER_ERROR",
+        "billing",
+    );
 
-        let f = fixture_in(dir).await;
-        f.worker.store.prime_from_adapter().await.unwrap();
-        assert_eq!(f.value("billing").await, json!({"n": 2}));
-        assert_eq!(f.writers("billing").await, Some(vec!["next".into()]));
+    // Without another file, nobody can write the id.
+    let Fixture { dir, .. } = f;
+    std::fs::remove_file(dir.path().join("legacy.yaml")).unwrap();
+    let f = fixture_in(dir).await;
+    f.worker.store.prime_from_adapter().await.unwrap();
+    assert!(f.worker.store.get("billing").await.is_none());
+    let mut billing = f.connect(None, Some("billing"));
+    refused(
+        f.call(
+            &mut billing,
+            "configuration::register",
+            register("billing", 3, None),
+        )
+        .await,
+        "ADAPTER_ERROR",
+        "billing",
+    );
+    let mut other = f.connect(None, Some("other"));
+    refused(
+        f.call(&mut other, "configuration::set", set("billing", 4, false))
+            .await,
+        "ADAPTER_ERROR",
+        "billing",
+    );
+    assert!(f.worker.store.get_active("billing").await.is_none());
+}
 
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        f.worker.store.adapter().watch(tx).await.unwrap();
-        std::fs::write(f.dir.path().join("billing.yaml"), "value: [unclosed\n").unwrap();
-        write_open_file(&f, "open.yaml");
-        assert_eq!(next_scan(&mut rx).await.id(), "open");
-        let cached = f.worker.store.adapter().get("billing").await.unwrap();
-        assert_eq!(cached.unwrap().writers, Some(vec!["next".into()]));
+fn write_billing_file(dir: &std::path::Path, filename: &str, n: i64, writer: &str) {
+    std::fs::write(
+        dir.join(filename),
+        format!(
+            "id: billing\nname: billing\ndescription: test\nvalue: {{n: {n}}}\nwriters: [{writer}]\n"
+        ),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn the_file_named_for_the_id_wins_until_it_is_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    // Directory order is unspecified. A unit test covers both orders.
+    for letter in 'a'..='z' {
+        write_billing_file(dir.path(), &format!("{letter}.yaml"), 1, "old");
     }
+    write_billing_file(dir.path(), "billing.yaml", 2, "billing");
+    let f = fixture_in(dir).await;
+    f.worker.store.prime_from_adapter().await.unwrap();
+    assert_eq!(f.value("billing").await, json!({"n": 2}));
+    assert_eq!(f.writers("billing").await, Some(vec!["billing".into()]));
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    f.worker.store.adapter().watch(tx).await.unwrap();
+    std::fs::remove_file(f.dir.path().join("billing.yaml")).unwrap();
+    let change = next_scan(&mut rx).await;
+    f.worker.handle_external_change(change).await;
+    assert_eq!(f.value("billing").await, json!({"n": 1}));
+    assert_eq!(f.writers("billing").await, Some(vec!["old".into()]));
 }
 
 /// The document 0.28.1 reads and writes. It ignores `writers` on load, so a

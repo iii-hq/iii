@@ -637,6 +637,8 @@ impl ConfigurationStore {
                     return Err(StoreError::SchemaInvalid(errs.join("; ")));
                 }
             }
+        } else {
+            self.adapter.check_readable(id).await?;
         }
         let old_value = self.active_entry(id).await.map(|entry| entry.value);
         self.runtime_values
@@ -724,8 +726,8 @@ impl ConfigurationStore {
         // The adapter may already have scanned an edit still awaiting validation.
         // A value-only save cannot accept that edit's writers.
         outcome.entry.writers = entry.writers;
-        // It also has no schema for a recreated file until the worker registers.
-        if outcome.entry.schema.is_null() {
+        // The file adapter also loses the live schema when a file is recreated.
+        if self.adapter.ensure_support() == EnsureSupport::Local {
             outcome.entry.schema = entry.schema;
         }
         // Only a successful explicit save supersedes execution-time injection.
@@ -962,8 +964,8 @@ impl ConfigurationStore {
                         .entry()
                         .is_some_and(|entry| entry.same_document(&current))
                     {
-                        if current.schema.is_null()
-                            && let Some(known) = cache.get(id)
+                        if let Some(known) = cache.get(id)
+                            && !known.schema.is_null()
                         {
                             current.schema = known.schema.clone();
                         }

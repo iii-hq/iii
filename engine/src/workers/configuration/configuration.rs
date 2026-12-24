@@ -21,7 +21,7 @@ use crate::{
     protocol::{DEFAULT_NAMESPACE, ErrorBody},
     workers::{
         configuration::{
-            adapters::{ConfigurationAdapter, ExternalChange, RegisterKind},
+            adapters::{ConfigurationAdapter, EnsureSupport, ExternalChange, RegisterKind},
             config::ConfigurationModuleConfig,
             store::{
                 ConfigurationStore, ExternalApply, Registration, StoreError, expand_value,
@@ -220,10 +220,13 @@ impl ConfigurationWorker {
     /// already emitted its own).
     pub(crate) async fn handle_external_change(&self, mut change: ExternalChange) {
         // A deleted and recreated file loses the schema the adapter had cached.
-        // Validate against the one the store still holds.
-        if let ExternalChange::Registered(entry) | ExternalChange::Updated { entry } = &mut change
-            && entry.schema.is_null()
+        // Validate against the one the store still holds. A delegated adapter
+        // relays the remote engine's entry, checked only against its own schema.
+        if self.store.adapter().ensure_support() == EnsureSupport::Local
+            && let ExternalChange::Registered(entry) | ExternalChange::Updated { entry } =
+                &mut change
             && let Some(known) = self.store.schema_view(&entry.id).await
+            && !known.schema.is_null()
         {
             entry.schema = known.schema;
         }
@@ -611,7 +614,7 @@ crate::register_worker!(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::workers::configuration::adapters::fs::FsAdapter;
+    use crate::workers::configuration::adapters::{RegisterOutcome, SetOutcome, fs::FsAdapter};
     use serde_json::json;
 
     async fn setup() -> (Arc<Engine>, ConfigurationWorker, tempfile::TempDir) {
@@ -1313,6 +1316,51 @@ mod tests {
             json!({ "port": 1 }),
             "an edit referencing an unresolved env var must be dropped"
         );
+    }
+
+    /// Relayed events need no calls back, so only the default methods matter.
+    struct RelayAdapter;
+
+    #[async_trait::async_trait]
+    impl ConfigurationAdapter for RelayAdapter {
+        async fn register(&self, _: ConfigurationEntry) -> anyhow::Result<RegisterOutcome> {
+            unreachable!()
+        }
+        async fn set(&self, _: &str, _: Value) -> anyhow::Result<SetOutcome> {
+            unreachable!()
+        }
+        async fn get(&self, _: &str) -> anyhow::Result<Option<ConfigurationEntry>> {
+            unreachable!()
+        }
+        async fn delete(&self, _: &str) -> anyhow::Result<Option<ConfigurationEntry>> {
+            unreachable!()
+        }
+        async fn list(&self) -> anyhow::Result<Vec<ConfigurationEntry>> {
+            Ok(vec![])
+        }
+        async fn destroy(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn relayed_change_without_a_schema_ignores_the_mirrored_one() {
+        crate::workers::observability::metrics::ensure_default_meter();
+        let worker = ConfigurationWorker::for_test(Arc::new(Engine::new()), Arc::new(RelayAdapter));
+        worker
+            .handle_external_change(updated_change(json!({ "port": 1 })))
+            .await;
+
+        // The remote engine restarted and holds no schema yet.
+        let mut relayed = updated_change(json!({ "address": "newer shape" }));
+        if let ExternalChange::Updated { entry } = &mut relayed {
+            entry.schema = Value::Null;
+        }
+        worker.handle_external_change(relayed).await;
+
+        let entry = worker.store.get("iii-stream").await.expect("entry");
+        assert_eq!(entry.value, json!({ "address": "newer shape" }));
+        assert!(entry.schema.is_null());
     }
 
     #[tokio::test]

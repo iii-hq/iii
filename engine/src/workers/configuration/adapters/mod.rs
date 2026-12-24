@@ -40,7 +40,7 @@ pub struct SetOutcome {
 
 /// A migration that published the destination and then failed to archive the
 /// source. It carries the entries it moved so the store can adopt exactly
-/// those. Any other migration error means nothing was published.
+/// those. After any other error from the file adapter, nothing was published.
 #[derive(Debug, thiserror::Error)]
 #[error("configuration destination published, source cleanup failed: {cause}")]
 pub(crate) struct SourceCleanupError {
@@ -207,6 +207,12 @@ pub trait ConfigurationAdapter: Send + Sync {
         _accepted: Option<&ConfigurationEntry>,
     ) -> anyhow::Result<SetOutcome> {
         self.set(id, value).await
+    }
+
+    /// Refuse an id whose stored entry exists but cannot be read. Its `writers`
+    /// are unknown, so the store must not treat it as an entry without any.
+    async fn check_readable(&self, _id: &str) -> anyhow::Result<()> {
+        Ok(())
     }
 
     /// Return a single entry, or `None` if absent.

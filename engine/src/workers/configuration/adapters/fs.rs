@@ -70,6 +70,16 @@ impl DirectoryCache {
         self.entries.insert(entry.id.clone(), entry);
     }
 
+    /// Record a scanned file. Saves go to `named`, the file named for the id,
+    /// so another file with the same id must not bring back older settings.
+    fn record_scanned(&mut self, named: &Path, path: PathBuf, entry: ConfigurationEntry) {
+        let known = self.sources.get(&entry.id);
+        if path != named && known.is_some_and(|known| known == named) {
+            return;
+        }
+        self.record(path, entry);
+    }
+
     fn remove(&mut self, id: &str) -> Option<ConfigurationEntry> {
         self.sources.remove(id);
         self.entries.remove(id)
@@ -276,13 +286,8 @@ impl FsAdapter {
             }
             match Self::read_entry(&path).await {
                 Ok(entry) => {
-                    // Saves go to the file named for the id. A legacy file that
-                    // declares the same id must not bring back older settings.
                     let named = Self::path_in(dir, &entry.id);
-                    if path != named && snapshot.sources.get(&entry.id) == Some(&named) {
-                        continue;
-                    }
-                    snapshot.record(path, entry);
+                    snapshot.record_scanned(&named, path, entry);
                 }
                 Err(err) => {
                     tracing::warn!(
@@ -462,6 +467,15 @@ impl FsAdapter {
         let mut cache = self.cache.write().await;
         let source = self.entry_path(from_id);
         let target = self.entry_path(to_id);
+        // After a file was recreated, the store's entry has the live schema.
+        let known_schema = |id: &str| {
+            let accepted = accepted.iter().flat_map(|a| [a.source, a.destination]);
+            accepted
+                .flatten()
+                .chain(cache.entries.get(id))
+                .find(|entry| entry.id == id && !entry.schema.is_null())
+                .map(|entry| entry.schema.clone())
+        };
         // No await after taking the lock: cancellation cannot interrupt the
         // short disk/cache commit sequence. The watcher takes the same lock.
         let read = |path: &Path, id: &str| -> anyhow::Result<Option<ConfigurationEntry>> {
@@ -476,9 +490,9 @@ impl FsAdapter {
                 "configuration filename/internal id mismatch for '{id}'"
             );
             if entry.schema.is_null()
-                && let Some(cached) = cache.entries.get(id)
+                && let Some(schema) = known_schema(id)
             {
-                entry.schema = cached.schema.clone();
+                entry.schema = schema;
             }
             Ok(Some(entry))
         };
@@ -529,9 +543,9 @@ impl FsAdapter {
             "configuration filename/internal id mismatch for '{from_id}'"
         );
         if entry.schema.is_null()
-            && let Some(cached) = cache.entries.get(&entry.id)
+            && let Some(schema) = known_schema(&entry.id)
         {
-            entry.schema = cached.schema.clone();
+            entry.schema = schema;
         }
         if let Some(accepted) = &accepted {
             // A legacy source can already name the destination and have no
@@ -764,6 +778,10 @@ impl ConfigurationAdapter for FsAdapter {
         self.write_entry(&entry).await?;
         cache.record(self.entry_path(id), entry.clone());
         Ok(SetOutcome { entry, old_value })
+    }
+
+    async fn check_readable(&self, id: &str) -> anyhow::Result<()> {
+        self.file_writers(id).await.map(|_| ())
     }
 
     async fn get(&self, id: &str) -> anyhow::Result<Option<ConfigurationEntry>> {
@@ -1222,6 +1240,22 @@ mod tests {
                 json!({"port": 3112}),
                 "retry must not persist the runtime value"
             );
+        }
+    }
+
+    #[test]
+    fn the_file_named_for_the_id_wins_in_either_scan_order() {
+        let named = PathBuf::from("demo.yaml");
+        let legacy = PathBuf::from("legacy.yaml");
+        for order in [[&named, &legacy], [&legacy, &named]] {
+            let mut snapshot = DirectoryCache::default();
+            for path in order {
+                let mut entry = sample_entry("demo");
+                entry.name = path.display().to_string();
+                snapshot.record_scanned(&named, path.clone(), entry);
+            }
+            assert_eq!(snapshot.sources["demo"], named);
+            assert_eq!(snapshot.entries["demo"].name, "demo.yaml");
         }
     }
 
