@@ -2,6 +2,7 @@ package workerconnection
 
 import (
 	"encoding/json"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -161,6 +162,50 @@ func mustUnmarshal(t *testing.T, raw string, v any) {
 	t.Helper()
 	if err := json.Unmarshal([]byte(raw), v); err != nil {
 		t.Fatalf("unmarshal %s: %v", raw, err)
+	}
+}
+
+// TestWorkerNamesVectors runs the vectors every SDK that encodes an AuthResult shares.
+func TestWorkerNamesVectors(t *testing.T) {
+	raw, err := os.ReadFile("../../../../../fixtures/protocol/worker-names/vectors.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vectors struct {
+		Cases []struct {
+			Name       string          `json:"name"`
+			AuthResult json.RawMessage `json:"auth_result"`
+			Sent       map[string]any  `json:"sent"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(raw, &vectors); err != nil {
+		t.Fatal(err)
+	}
+	if len(vectors.Cases) == 0 {
+		t.Fatal("no cases")
+	}
+	for _, tc := range vectors.Cases {
+		t.Run(tc.Name, func(t *testing.T) {
+			var result AuthResult
+			if err := json.Unmarshal(tc.AuthResult, &result); err != nil {
+				t.Fatal(err)
+			}
+			out, err := json.Marshal(result)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sent := map[string]any{}
+			if err := json.Unmarshal(out, &sent); err != nil {
+				t.Fatal(err)
+			}
+			got := map[string]any{}
+			if names, ok := sent["worker_names"]; ok {
+				got["worker_names"] = names
+			}
+			if !reflect.DeepEqual(got, tc.Sent) {
+				t.Errorf("sent %v, want %v", got, tc.Sent)
+			}
+		})
 	}
 }
 

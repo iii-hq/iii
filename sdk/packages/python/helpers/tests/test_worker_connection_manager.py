@@ -1,4 +1,18 @@
+import json
+from pathlib import Path
+
+import pytest
+
 from iii_helpers.worker_connection_manager import AuthResult
+
+VECTORS = Path(__file__).parents[4] / "fixtures/protocol/worker-names/vectors.json"
+
+
+@pytest.mark.parametrize("case", json.loads(VECTORS.read_text())["cases"], ids=lambda case: case["name"])
+def test_worker_names_vectors(case):
+    result = AuthResult.model_validate(case["auth_result"])
+    sent = json.loads(result.model_dump_json())
+    assert {key: value for key, value in sent.items() if key == "worker_names"} == case["sent"]
 
 
 def test_auth_result_omits_unrestricted_worker_names():

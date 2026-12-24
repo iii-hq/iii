@@ -1,0 +1,16 @@
+{
+  "cases": [
+    { "name": "an absent list limits nothing", "auth_result": {}, "sent": {} },
+    { "name": "null limits nothing", "auth_result": { "worker_names": null }, "sent": {} },
+    {
+      "name": "an empty list allows no name",
+      "auth_result": { "worker_names": [] },
+      "sent": { "worker_names": [] }
+    },
+    {
+      "name": "a list allows its names",
+      "auth_result": { "worker_names": ["billing", "audit"] },
+      "sent": { "worker_names": ["billing", "audit"] }
+    }
+  ]
+}
