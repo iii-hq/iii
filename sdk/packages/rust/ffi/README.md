@@ -6,11 +6,14 @@ The Rust SDK owns the connection, reconnection, registration replay, observers, 
 
 ## Registration limits
 
-The bindings cover app handlers and subscriptions. They leave policy for functions that act as event sources to hosts with the full registration API.
+This version keeps the native API focused on app handlers and subscriptions. It uses fixed registration defaults and leaves the host's observer lifecycle and per-call rules in Rust.
 
-- `FunctionOptions` omits `private` and `observable`. Registrations use the Rust defaults of `private: false` and `observable: true`. The binding cannot restrict calls to the registering worker or turn off observation.
+- `FunctionOptions` omits `private` and `observable`. Registrations use the Rust defaults of `private: false` and `observable: true`. The binding cannot restrict calls to the registering worker or turn off observation. Keep credentials out of function inputs and results.
+- `local_dispatch` stays at `true`. The engine can allow calls from the same worker to run in process. The bindings have no opt-out.
 - A function registered here has no `args_format` for observer arguments. An observer can still pass `args` to a source that declares a schema.
-- The bindings omit Rust's `on_observation_match` and `on_observation_deliver` hooks. The host uses the standard matching and delivery behavior. A subscriber can still specify filters and capture fields.
+- The bindings omit `on_observer_added` and `on_observer_removed`. Hosts cannot use these hooks to reject a subscription or set up and release resources for it.
+- The bindings omit `on_observation_match` and `on_observation_deliver`. A subscriber can still specify filters and capture fields.
+- The Rust client's per-function variants of all four hooks (names ending in `_for`) are also absent.
 
 ## What crosses the boundary
 

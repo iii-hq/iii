@@ -6,7 +6,7 @@ It is a Swift layer over the [Rust SDK](../rust/iii/README.md), bound with UniFF
 
 ## Registration limits
 
-The native API covers app handlers and subscriptions. Functions use the Rust defaults of `private: false` and `observable: true`. The binding omits `args_format` and the host's observation match and delivery hooks. A subscriber can still send arguments and filters. See the [registration limits](../rust/ffi/README.md#registration-limits) for custom event sources.
+This version keeps the app handler API small by using the Rust defaults of `private: false`, `observable: true` and `local_dispatch: true`. Keep credentials out of function inputs and results. The binding omits `args_format` and the host hooks for adding and removing observers, matching calls and delivering observations. A subscriber can still send arguments and filters. See the [registration limits](../rust/ffi/README.md#registration-limits).
 
 [API reference](../../../docs/next/reference/sdk-swift.mdx)
 
@@ -61,7 +61,7 @@ let reply: Reply = try await worker.call("my-app::greet", Greeting(name: "iii"))
 
 ### Namespaces
 
-A worker connected with `namespace: "mac"` registers its functions there, and its calls resolve there unless they name another namespace:
+A worker connected with `namespace: "mac"` registers its functions there. Calls default to that namespace except for `engine::*` and `configuration::*`, which use `default`. An explicit call namespace takes precedence.
 
 ```swift
 let mac = try Worker.connect(url: url, name: "mac-host", namespace: "mac")

@@ -6,7 +6,7 @@ It is a Kotlin layer over the [Rust SDK](../rust/iii/README.md), bound with UniF
 
 ## Registration limits
 
-The native API covers app handlers and subscriptions. Functions use the Rust defaults of `private: false` and `observable: true`. The binding omits `args_format` and the host's observation match and delivery hooks. A subscriber can still send arguments and filters. See the [registration limits](../rust/ffi/README.md#registration-limits) for custom event sources.
+This version keeps the app handler API small by using the Rust defaults of `private: false`, `observable: true` and `local_dispatch: true`. Keep credentials out of function inputs and results. The binding omits `args_format` and the host hooks for adding and removing observers, matching calls and delivering observations. A subscriber can still send arguments and filters. See the [registration limits](../rust/ffi/README.md#registration-limits).
 
 [API reference](../../../docs/next/reference/sdk-kotlin.mdx)
 
@@ -68,7 +68,7 @@ val reply = worker.call<Greeting, Reply>("my-phone::greet", Greeting("iii"))
 
 ### Namespaces
 
-A worker connected with `namespace = "phone"` registers its functions there, and its calls resolve there unless they name another namespace:
+A worker connected with `namespace = "phone"` registers its functions there. Calls default to that namespace except for `engine::*` and `configuration::*`, which use `default`. An explicit call namespace takes precedence.
 
 ```kotlin
 val phone = III.connect(url, name = "phone-host", namespace = "phone")

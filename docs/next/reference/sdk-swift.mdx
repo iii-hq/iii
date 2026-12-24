@@ -17,12 +17,14 @@ let worker = try Worker.connect(url: "ws://127.0.0.1:49134", name: "swift-app")
 
 `Worker.connect(url:name:namespace:description:headers:)` returns a `Worker`. The URL is required. The optional strings default to `nil` and WebSocket headers default to an empty dictionary.
 
-The worker connects in the background and registers its functions and observers again after a reconnect. A blank namespace fails at construction. Calls use the worker's namespace unless they specify another one.
+The connection starts in the background. Calls made before the connection opens wait for it. After a reconnect the worker registers its functions and observers again.
+
+A blank namespace fails at construction. Calls default to the worker's namespace, except that `engine::*` and `configuration::*` use `default`. An explicit call namespace takes precedence.
 
 | Member | Behavior |
 | --- | --- |
 | `connectionState()` | Reports whether the worker is disconnected, connecting, connected, reconnecting or permanently rejected. |
-| `waitUntilRegistered(timeoutMs:)` | Waits up to the specified milliseconds for worker registration. Individual functions can still be pending. |
+| `waitUntilRegistered(timeoutMs:)` | Waits up to the specified milliseconds for worker registration. Individual functions can still be pending. The wait can fail with `TIMEOUT`, `RegistrationRejected` or `NotConnected`. |
 | `shutdown()` | Stops the connection and reconnection attempts. Releasing the worker object leaves the connection running. |
 
 ## Function registration
@@ -40,14 +42,18 @@ The returned `FunctionRegistration` exposes `id()` and `unregister()`. Registeri
 
 ### Registration limits
 
-The native bindings cover app handlers and subscriptions. The host controls for custom event sources remain in the [Rust SDK](./sdk-rust).
+This version supports app handlers and subscriptions with the [Rust SDK](./sdk-rust) defaults. It leaves host policy in Rust to keep the native registration API small. The bindings do not expose the host's observer lifecycle or per-call matching and delivery rules.
 
 | Rust feature | Swift behavior |
 | --- | --- |
 | `private` | Fixed at `false`. Registration cannot restrict calls to the host worker. |
-| `observable` | Fixed at `true`. Registration cannot disable observation. |
+| `observable` | Fixed at `true`. Registration cannot disable observation. Keep credentials out of inputs and results. |
+| `local_dispatch` | Fixed at `true`. Calls from the same worker can run in process when the engine allows it. |
 | `args_format` | No observer argument schema on a hosted function. An observer can supply `args` to a source that declares a schema. |
-| `on_observation_match`, `on_observation_deliver` | No host callbacks to override matching or delivery. Observers support filters and capture fields. |
+| `on_observer_added`, `on_observer_removed` | No host hooks to accept or reject observers or manage resources as observers join and leave. |
+| `on_observation_match`, `on_observation_deliver` | No host hooks to override matching or delivery. Subscribers can still use filters and capture fields. |
+
+The bindings also omit the Rust client's per-function variants ending in `_for`.
 
 ## Calls
 
@@ -67,7 +73,7 @@ An `Invocation` exposes `payload()` as JSON text, optional JSON from `metadata()
 
 `try worker.observe(id, target: targetID)` returns an `Observer`. The source accepts an optional `namespace`, JSON strings in `filters` and `args`, and a `capture` array of `Capture` values. Capture defaults to input, output and caller. The other choices are `.error` and `.metadata`.
 
-`ObserveOptions` accepts `id` (a new UUID by default), `targetNamespace` (the worker's namespace by default), JSON `metadata`, `maxFires`, `expiresInMs` and `maxInFlight`. Expiry starts when the engine creates the observer. A new observer starts with a fresh count and timer.
+`ObserveOptions` accepts `id` (a new UUID by default), `targetNamespace` (the worker's namespace by default), a JSON string in `metadata`, `maxFires`, `expiresInMs` and `maxInFlight`. Expiry starts when the engine creates the observer. A new observer starts with a fresh count and timer.
 
 | Member | Behavior |
 | --- | --- |
@@ -83,7 +89,7 @@ An `Invocation` exposes `payload()` as JSON text, optional JSON from `metadata()
 
 `reader.frames` is an `AsyncSequence`. Ending iteration early cancels the reader. A writer accepts `write(data:)` and `writeText(text:)`. `finish()` ends the stream and `abort(reason:)` fails the reader with `STREAM_ABORTED`. A handler can retain a received writer after it returns by calling `keepOpen()`.
 
-`next()` returns one binary or text frame at a time. `readAll()` collects binary frames from the start and skips text frames. Calling it after `next()` fails with `STREAM_IN_USE`. A transferred end cannot be used again by the sender.
+`next()` returns a `StreamFrame` with binary `data` or a `text` string, or `nil` at the end. Call `reader.cancel()` to stop reading early. `readAll()` collects binary frames from the start and skips text frames. Calling it after `next()` fails with `STREAM_IN_USE`. A transferred end cannot be used again by the sender.
 
 ## Errors
 

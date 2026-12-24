@@ -16,7 +16,7 @@ The SDKs connect a program to the [iii engine](https://iii.dev) as a worker. A w
 
 The Swift and Kotlin SDKs are bindings of the Rust SDK ([`packages/rust/ffi`](packages/rust/ffi/README.md)), generated with [UniFFI](https://mozilla.github.io/uniffi-rs/). Rust handles the connection, registration replay and wire messages.
 
-The native APIs cover app handlers and subscriptions. They keep the Rust registration defaults (`private: false`, `observable: true`, no `args_format`) and omit host-side observation match and delivery hooks. Functions that need custom access, observer argument schemas or delivery policy require a host with those controls. See the [Swift reference](../docs/next/reference/sdk-swift.mdx) and [Kotlin reference](../docs/next/reference/sdk-kotlin.mdx).
+The native APIs cover app handlers and subscriptions. To keep registration small, this version uses the Rust defaults (`private: false`, `observable: true`, `local_dispatch: true`, no `args_format`). Keep credentials out of inputs and results. Host hooks for adding and removing observers, matching calls and delivering observations remain in Rust. See the [Swift reference](../docs/next/reference/sdk-swift.mdx) and [Kotlin reference](../docs/next/reference/sdk-kotlin.mdx).
 
 Each package README covers setup and examples.
 
