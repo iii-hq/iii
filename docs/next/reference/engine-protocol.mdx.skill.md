@@ -1831,8 +1831,9 @@ host. A mock never answers a function the engine hosts (`engine::*`), or a call 
 middleware intercepts: the middleware sees the call, and the call it forwards can get a mock. One
 exception: on the engine of an `fx::check`, a mock can answer a worker's call of
 `engine::workers::list`, `engine::workers::info`, `engine::functions::list` or
-`engine::functions::info` in `default`. A `void` call gets no answer. A call with an `enqueue`
-action, and a call through an observer, go on without a mock.
+`engine::functions::info` in `default`, and of `engine::observers::list` there with a `function_id`
+that this worker registered, and with no `namespace` or the one of the worker. A `void` call gets no
+answer. A call with an `enqueue` action, and a call through an observer, go on without a mock.
 
 Each event has a `kind` and `at_ms` (milliseconds since the Unix epoch):
 

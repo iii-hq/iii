@@ -2221,6 +2221,7 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
                 if !is_mine(function) {
                     continue;
                 }
+                let second_ok = step.ok;
                 // What the worker does then is of the called function and of the one of the
                 // case: a type of one explains it. With none, it is an ERROR of both.
                 let seen = seen_of(step, &is_mine);
@@ -2231,11 +2232,26 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
                 let both: Vec<usize> = both.into_iter().collect();
                 let (mut judged, active) = judge_own(&both, &seen, ran.as_ref());
                 // Also a type of a private function that the case ran.
+                let mut by_private = Vec::new();
                 let nobody = judged.iter_mut().filter(|(_, by)| by.is_empty());
                 for (thing, by) in nobody.filter(|(thing, _)| !matches!(thing, Thing::Call(_))) {
                     let of_private = of_private(types, &ran_too, thing, ran.as_ref());
                     by.extend(of_private.iter().flat_map(|(_, judged)| &judged[thing]));
+                    by_private.extend(of_private);
                 }
+                // The type of a private function is of each side that calls it: else the
+                // thing that only it explains is in no list.
+                let with_chain = |side: &[usize], calls: &BTreeSet<String>| -> Vec<usize> {
+                    let in_chain = |f: &String| calls.contains(f) && ran_too.contains(&f.as_str());
+                    let chain =
+                        (0..types.len()).filter(|&t| types[t].functions.iter().any(in_chain));
+                    side.iter().copied().chain(chain).collect()
+                };
+                let of_case_types = with_chain(&own, &calls);
+                let of_called = with_chain(
+                    &its,
+                    &does_call(std::slice::from_ref(function), &plan.project),
+                );
                 let of = |its: &[usize]| {
                     let mut judged = judged.clone();
                     judged.retain(|_, by| {
@@ -2246,7 +2262,7 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
                     let ran = active.iter().copied().filter(|t| its.contains(t));
                     (judged, ran.collect::<Vec<_>>())
                 };
-                let (of_case, _) = of(&own);
+                let (of_case, _) = of(&of_case_types);
                 // Also what the database cannot say, and the unclear use of a service.
                 data.databases.add(types, &step.databases, &of_case);
                 for id in &who {
@@ -2257,7 +2273,12 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
                         into.databases.add(types, &step.databases, &of_it);
                     }
                 }
-                let (other, ran_too) = of(&its);
+                if shows && second_ok {
+                    for (id, judged) in by_private {
+                        add_seen(seen_with.entry(id).or_default(), &judged, types);
+                    }
+                }
+                let (other, ran_too) = of(&of_called);
                 let into = functions.entry(function.clone()).or_default();
                 add_seen(&mut into.seen, &other, types);
                 into.databases.add(types, &step.databases, &other);
@@ -4166,6 +4187,39 @@ mod tests {
             );
             assert!(items.contains(&from), "{items}");
         }
+    }
+
+    /// `w::b` writes during the call of it that the case of `w::a` makes, and only the type of
+    /// the private `w::c`, which `w::a` calls, explains the write. It stays in the list of `w::a`.
+    #[test]
+    fn a_private_type_keeps_the_write_of_a_second_call() {
+        let checked = with_private(&[20, 21, 22], |plan, run| {
+            plan.types.push(Found {
+                text: "Write<Notes>".into(),
+                effect: Some(obj(r#"{"kind": "write", "folder": "/work/notes"}"#)),
+                ..plan.types[1].clone()
+            });
+            let mut during = step(&[]);
+            during.files = vec![FileChange {
+                access: "write".into(),
+                path: "/work/notes/x".into(),
+                detail: "created".into(),
+            }];
+            run.runs[0].step.second = vec![Second {
+                function: "w::b".into(),
+                step: during,
+                did_not_end: false,
+            }];
+        });
+        assert_eq!(checked.error_texts(), [""; 0]);
+        let of_notes: Vec<&str> = checked
+            .run
+            .functions
+            .iter()
+            .filter(|(_, of)| of.seen.values().any(|by| by.contains(&2)))
+            .map(|(id, _)| id.as_str())
+            .collect();
+        assert_eq!(of_notes, ["w::a", "w::c"]);
     }
 
     /// The body of an `async fn` with `#[instrument]` has no count: the type on it explains the

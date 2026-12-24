@@ -29,7 +29,7 @@ use std::collections::HashSet;
 use super::names::Visited;
 use super::{At, Scanner, span_of};
 use crate::lang::{Lang, Use};
-use crate::tree::{N, called, text};
+use crate::tree::{N, called};
 
 impl<'a> Scanner<'a> {
     /// The code that a call of the function with the handlers `handlers` can start with. The code that
@@ -67,7 +67,7 @@ impl<'a> Scanner<'a> {
                 let mut modifiers = modifiers.filter(|part| part.kind() == "function_modifiers");
                 modifiers.any(|all| all.text().contains("async"))
             }
-            Lang::Python => text(node.children().first().copied()) == "async",
+            // `split` knows whether the code around waits for it.
             _ => false,
         };
         node.is(lang.function_types())
@@ -99,7 +99,7 @@ impl<'a> Scanner<'a> {
                 && let Some((whole, name)) = called_name(current)
             {
                 let spans = [span_of(file, whole), span_of(file, name)];
-                if (current.parent()).is_some_and(|up| up.kind() == "await_expression") {
+                if (current.parent()).is_some_and(|up| up.is(&["await", "await_expression"])) {
                     awaited.extend(spans);
                 }
                 calls.extend(spans);

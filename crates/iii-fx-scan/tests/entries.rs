@@ -531,6 +531,35 @@ fn what_only_the_registration_of_other_languages_runs() {
                   def make():\n    return {}\n\
                   iii.register_function('w::f', cached(save))\n";
     assert_eq!(only_registered("w.py", python).join(" "), "cached make");
+    // The start waits for `build`. A coroutine that nobody waits for can run later.
+    let python = |code: &str| {
+        let source = format!(
+            "from iii import register_worker\niii = register_worker('x')\n\
+             async def save(input):\n    return 1\n\
+             async def build(run):\n    kept = await make()\n    async def ask(input):\n        \
+             return kept.get(input) or await run(input)\n    return ask\n\
+             async def make():\n    return {{}}\n\
+             async def rows(run):\n    yield make()\n\
+             async def main():\n    {code}\n"
+        );
+        only_registered("w.py", &source).join(" ")
+    };
+    for (code, expected) in [
+        (
+            "iii.register_function('w::f', await build(save))",
+            "build make",
+        ),
+        ("iii.register_function('w::f', kept(build(save)))", ""),
+        ("iii.register_function('w::f', await kept(build(save)))", ""),
+        ("iii.register_function('w::f', await kept(rows(save)))", ""),
+        (
+            "iii.register_function('w::f', await kept(await build(save), build(save)))",
+            "",
+        ),
+        ("iii.register_function('w::f', lambda x: build(save))", ""),
+    ] {
+        assert_eq!(python(code), expected, "{code}");
+    }
     let go = "package main\nfunc save(input In) (Out, error) {\n\treturn step(input)\n}\n\
               func step(input In) (Out, error) {\n\treturn Out{}, nil\n}\n\
               func cached(run Handler) Handler {\n\tkept := open()\n\treturn func(input In) (Out, error) {\n\t\t\

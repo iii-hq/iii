@@ -10,6 +10,7 @@
 //! places where the port is not the same as scan.py, because scan.py is wrong
 //! there: one test for each fix.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -1171,7 +1172,13 @@ pub fn args() -> Value { json!({}) }
     let found = scan_json(&folder);
     assert_eq!(
         found["unread_sources"],
-        json!(["w::no-colons", "w::no-function", "w::no-source", "w::own"])
+        json!([
+            "POST",
+            "w::no-colons",
+            "w::no-function",
+            "w::no-source",
+            "w::own"
+        ])
     );
     let found = found["observers"].as_array().expect("the observers");
     let found = found.iter().map(|o| {
@@ -1199,6 +1206,79 @@ pub fn args() -> Value { json!({}) }
             "a::as -> w::as  start",
             "a::from -> w::from  start",
         ]
+    );
+}
+
+/// An id needs no `::`. In Rust, where another type can have the method, the client of the SDK takes it, and
+/// what the scan does not know is in `unread_sources`.
+#[test]
+fn observers_of_ids_with_no_colons() {
+    let main = r#"
+use std::sync::Arc;
+use iii_sdk::{IIIClient, InitOptions, Source, Target, register_worker};
+type Client = Arc<IIIClient>;
+struct App { iii: Client, metrics: Metrics }
+struct Metrics;
+impl Metrics { fn observe(&self, name: &str, label: &str) {} }
+impl App {
+    fn client(&self) -> &IIIClient { &self.iii }
+    fn start(&self) {
+        self.iii.observe("field", "to-field");
+        self.client().observe("method", "to-method");
+        self.metrics.observe("requests", "to-metrics");
+    }
+}
+fn parameter(iii: &IIIClient, other: &Metrics) {
+    iii.observe("parameter", "to-parameter");
+    let again = move || iii.observe("closure", "to-closure");
+    other.observe("requests", "to-other");
+}
+fn main() {
+    let iii = register_worker("ws://localhost:1", InitOptions::default());
+    iii.observe("paid", "received");
+    let copy = Arc::new(iii.clone());
+    copy.observe("copy", "to-copy");
+    iii.observe(source(), "to-no-source");
+    gone::client().observe("gone", "to-gone");
+    gone::client().observe(Source::function("sdk"), "to-sdk");
+    gone::client().observe("sdk", Target::function("to-target"));
+}
+"#;
+    let folder = worker(
+        "observer-no-colons",
+        &[
+            ("main.rs", main),
+            ("a.py", "iii.observe(\"python\", \"to-python\")\n"),
+            ("a.ts", "iii.observe('script', 'to-script')\n"),
+            (
+                "a.go",
+                "package a\nfunc start() { iii.Observe(\"go\", \"to-go\") }\n",
+            ),
+        ],
+    );
+    let found = scan_json(&folder);
+    let all = found["observers"].as_array().expect("the observers");
+    let of = |o: &Value, key: &str| o[key].as_str().expect("an id").to_string();
+    let pairs: BTreeSet<String> = (all.iter())
+        .map(|o| format!("{} -> {}", of(o, "source"), of(o, "target")))
+        .collect();
+    let expected = [
+        "closure -> to-closure",
+        "copy -> to-copy",
+        "field -> to-field",
+        "go -> to-go",
+        "method -> to-method",
+        "paid -> received",
+        "parameter -> to-parameter",
+        "python -> to-python",
+        "script -> to-script",
+        "sdk -> to-sdk",
+        "sdk -> to-target",
+    ];
+    assert_eq!(pairs, expected.map(str::to_string).into());
+    assert_eq!(
+        found["unread_sources"],
+        json!(["to-gone", "to-metrics", "to-no-source", "to-other"])
     );
 }
 

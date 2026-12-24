@@ -93,6 +93,9 @@ struct State {
     waits: Vec<CallWait>,
     /// The places in `waits` whose call waits now.
     held: BTreeSet<usize>,
+    /// How many calls the connections keep: the ones of `held`, and each one that may go on, until
+    /// it did.
+    kept: usize,
     /// How many calls the step has of each function of an entry, on each engine.
     calls: BTreeMap<Place, u64>,
     taken: Taken,
@@ -203,6 +206,29 @@ impl Relay {
     pub fn is_done(&self) -> bool {
         let state = self.shared.state();
         state.held.is_empty() && state.taken.waited.len() == state.waits.len()
+    }
+
+    /// From now on no call of the step waits. Each one that waits is still of this step: it goes on,
+    /// or an entry makes it fail, before this returns. So [`Relay::close`] leaves none for the next
+    /// step.
+    pub async fn let_all_go(&self) -> Result<(), FxError> {
+        let mut turn = self.shared.turn.subscribe();
+        {
+            let mut state = self.shared.state();
+            state.waits.clear();
+            state.held.clear();
+        }
+        self.shared.turned();
+        let gone = async {
+            while self.shared.state().kept > 0 {
+                // The sender is in `shared`.
+                let _ = turn.changed().await;
+            }
+        };
+        if tokio::time::timeout(DRAIN, gone).await.is_err() {
+            self.shared.cannot_read("a call that waited did not go on");
+        }
+        self.readable()
     }
 
     /// Ends a step: no call fails or waits any more.
@@ -351,9 +377,14 @@ impl Shared {
         if let Some(at) = state.waits.iter().position(waits) {
             state.taken.waited.insert(at);
             state.held.insert(at);
+            state.kept += 1;
             drop(state);
+            let kept = Kept {
+                state: self.state.clone(),
+                turn: self.turn.clone(),
+            };
             self.turned();
-            return Ok(Verdict::Wait { at, number });
+            return Ok(Verdict::Wait { at, number, kept });
         }
         Ok(state.fail(&call, self.peer.as_ref(), number))
     }
@@ -463,6 +494,7 @@ enum Verdict {
     Wait {
         at: usize,
         number: u64,
+        kept: Kept,
     },
 }
 
@@ -471,6 +503,20 @@ struct Held {
     at: usize,
     number: u64,
     message: Message,
+    kept: Kept,
+}
+
+/// One of [`State::kept`], until it is dropped: never with the lock of the state.
+struct Kept {
+    state: Arc<Mutex<State>>,
+    turn: Arc<watch::Sender<u64>>,
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        lock(&self.state).kept -= 1;
+        self.turn.send_modify(|turn| *turn += 1);
+    }
 }
 
 fn now_ms() -> u64 {
@@ -646,6 +692,7 @@ impl Line<'_> {
                 let verdict = self.shared.after_wait(text, one.number);
                 let verdict = verdict.map_err(|why| self.shared.cannot_read(&why))?;
                 self.act(verdict, one.message).await?;
+                drop(one.kept);
             }
         }
     }
@@ -659,10 +706,11 @@ impl Line<'_> {
                 self.to_worker.lock().await.write_all(&frame.raw).await?;
             }
             Verdict::Restart => self.shared.close_all(),
-            Verdict::Wait { at, number } => lock(&self.held).push(Held {
+            Verdict::Wait { at, number, kept } => lock(&self.held).push(Held {
                 at,
                 number,
                 message,
+                kept,
             }),
         }
         Ok(())

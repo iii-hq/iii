@@ -912,13 +912,26 @@ impl<'a> File<'_, 'a> {
             return Shape::Of("tuple", each.map(|all| self.one_type_of(all)).collect());
         }
         let all: Vec<Shape<'a>> = all.into_iter().map(|one| self.shape(one)).collect();
-        let is_known = |one: &&Shape<'a>| !matches!(one, Shape::Unknown);
-        let first = all.iter().find(is_known);
-        let first = first.filter(|of| !of.has_own() || all.iter().all(|one| one.is_same(of)));
         // `Vec::new()` is a `Vec`, also when nothing says of what.
         let mut none_yet = none_yet.into_iter().map(|one| self.shape(one));
-        let first = first.cloned().or_else(|| none_yet.next());
+        let first = agreed(&all).or_else(|| none_yet.next());
         first.unwrap_or(Shape::Unknown)
+    }
+
+    /// The type of what `map_or` and `map_or_else` give back: of the default `given`, and of the
+    /// value of the function, as for the branches of an `if` (see [`Self::one_type_of`]).
+    fn one_or_default(
+        &self,
+        given: Option<N<'a>>,
+        default: Shape<'a>,
+        other: Shape<'a>,
+    ) -> Shape<'a> {
+        let value = given.map(|given| given.field("body").unwrap_or(given));
+        let of = match value.is_some_and(|value| self.is_none_yet(end_of(value))) {
+            true => agreed(&[other]).or(Some(default)),
+            false => agreed(&[default, other]),
+        };
+        of.unwrap_or(Shape::Unknown)
     }
 
     /// `None`, `Vec::new()`: the value has the type that another branch says.
@@ -1384,8 +1397,15 @@ impl<'a> File<'_, 'a> {
             ("Option", "ok_or") => Shape::Of("Result", vec![t, shape(0)]),
             ("Option", "ok_or_else") => Shape::Of("Result", vec![t, result(0)]),
             ("Option", "zip") => one("Option", pair(t, shape(0).given(0))),
-            ("Option" | "Result", "map_or") => shape(0),
-            ("Option" | "Result", "map_or_else") => result(0),
+            ("Option" | "Result", "map_or") => {
+                self.one_or_default(given.first().copied(), shape(0), result(1))
+            }
+            ("Option" | "Result", "map_or_else") => {
+                // `u`: the error, which the first function gets.
+                let first = given.first().copied();
+                let default = first.map(|code| self.result_of(code, u));
+                self.one_or_default(first, default.unwrap_or(Shape::Unknown), result(1))
+            }
             (
                 "Option" | "Result",
                 "expect" | "get_or_insert" | "get_or_insert_with" | "unwrap" | "unwrap_or"
@@ -1550,6 +1570,14 @@ fn end_of(node: N) -> N {
         Some(last) => end_of(last),
         None => node,
     }
+}
+
+/// The type that each of `all` has. The first known one, when it has no type of the worker in it.
+fn agreed<'a>(all: &[Shape<'a>]) -> Option<Shape<'a>> {
+    let is_known = |one: &&Shape<'a>| !matches!(one, Shape::Unknown);
+    let first = all.iter().find(is_known);
+    let first = first.filter(|of| !of.has_own() || all.iter().all(|one| one.is_same(of)));
+    first.cloned()
 }
 
 /// The nodes of a written type that are behind no `&`, and not in the type of a function.

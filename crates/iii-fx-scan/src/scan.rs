@@ -2319,29 +2319,38 @@ fn scan_files(
                 )
             })?;
             // A side is an id, or an object with the id: `{"function_id": "audit::run"}`.
-            let (source_node, route) = lang.side_of_observer(first).unwrap_or((first, None));
+            let from = lang.side_of_observer(first);
+            let (source_node, route) = from.unwrap_or((first, None));
             let (source, _) = s.resolve(file, Some(source_node));
             let target = lang
                 .unwrap(Some(args[1]))
                 .and_then(|t| lang.side_of_observer(t));
             let target_node = target.map_or(args[1], |(id, _)| id);
+            let of_side = from.or(target).is_some();
             let (target, _) = s.resolve(file, Some(target_node));
-            // Another type of Rust can have the method: `metrics.observe("requests", "POST")`.
-            let is_id = |id: &Option<String>| {
-                truthy(id)
-                    && (lang != Lang::Rust || id.as_ref().is_some_and(|id| id.contains("::")))
+            let Some(target) = target.filter(|id| !id.is_empty()) else {
+                continue;
             };
-            if is_id(&source) && is_id(&target) {
-                observers.push(Observer {
+            // Another type of Rust can have the method: `metrics.observe("requests", "POST")`. Only the
+            // client surely takes an id with no `::`.
+            let is_observer = |source: &String| {
+                lang != Lang::Rust
+                    || of_side
+                    || source.contains("::") && target.contains("::")
+                    || s.is_of_client(file, node)
+            };
+            match source.filter(|id| !id.is_empty()) {
+                Some(source) if is_observer(&source) => observers.push(Observer {
                     file: s.name(file).to_string(),
                     line: node.first_line(),
-                    source: source.unwrap_or_default(),
-                    target: target.unwrap_or_default(),
+                    source,
+                    target,
                     args: route.map(|r| squeeze(&r.text())).unwrap_or_default(),
                     functions: s.owners(file, node),
-                });
-            } else if !is_id(&source) && is_id(&target) {
-                unread_sources.extend(target);
+                }),
+                _ => {
+                    unread_sources.insert(target);
+                }
             }
         }
     }

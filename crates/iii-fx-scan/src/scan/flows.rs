@@ -60,7 +60,7 @@ fn flow(root: N, lang: Lang, own: &BTreeSet<String>) -> ValueFlow {
         let first = starts.partition_point(|start| *start < of.start());
         starts.get(first).is_some_and(|start| *start < of.end())
     };
-    let errors = root.walk().filter_map(|node| error_of(node, lang, own));
+    let errors = root.walk().flat_map(|node| error_of(node, lang, own));
     ValueFlow {
         errors: errors.filter(|of| !has_change(of)).map(range).collect(),
         changes: changes
@@ -126,34 +126,86 @@ impl<'a> Names<'a> {
     }
 }
 
-/// The part of the node whose value is only in an error, or in a text of the process.
+/// The parts of the node whose value is only in an error that leaves, or in a text of the process.
 /// `own`: the names that the worker makes.
-fn error_of<'a>(node: N<'a>, lang: Lang, own: &BTreeSet<String>) -> Option<N<'a>> {
+fn error_of<'a>(node: N<'a>, lang: Lang, own: &BTreeSet<String>) -> Vec<N<'a>> {
+    let one = |is_one: bool| is_one.then_some(node).into_iter().collect();
     match (lang, node.kind()) {
-        (Lang::JavaScript, "throw_statement") => Some(node),
+        (Lang::JavaScript, "throw_statement") => one(!is_caught(node)),
         (Lang::JavaScript, "call_expression") => {
             let of = text(node.field("function"));
             let is_log = of.starts_with("console.")
                 && !own.contains("console")
                 && !node.walk().any(|of| of.is(FUNCTIONS));
-            is_log.then_some(node)
+            one(is_log)
         }
         (Lang::Rust, "macro_invocation") => {
             let name = text(node.field("macro"));
             let name = last_part(&name, "::");
             let is_one = MACROS.contains(&name) && !own.contains(&format!("{name}!"));
-            node.walk()
-                .all(|of| is_one && !has_closure(of))
-                .then_some(node)
+            // They have a `return` in them.
+            let stays = ["bail", "ensure"].contains(&name) && !leaves_code(node);
+            if stays || !node.walk().all(|of| is_one && !has_closure(of)) {
+                return Vec::new();
+            }
+            match name {
+                "ensure" => text_of_ensure(node),
+                _ => vec![node],
+            }
         }
-        (Lang::Rust, "call_expression") if text(node.field("function")) == "Err" => Some(node),
+        (Lang::Rust, "call_expression") if text(node.field("function")) == "Err" => {
+            one(leaves(node))
+        }
         (Lang::Rust, "call_expression") => {
             let name = method(node);
             let makes = ["context", "map_err", "ok_or", "ok_or_else", "with_context"];
             let is_one = makes.contains(&name.as_str()) && !own.contains(&name) && leaves(node);
-            node.field("arguments").filter(|_| is_one)
+            let given = node.field("arguments").filter(|_| is_one);
+            given.into_iter().collect()
         }
-        _ => None,
+        _ => Vec::new(),
+    }
+}
+
+/// A `catch` around the `throw` can use its value: `try { throw f(x) } catch (path) { save(path) }`,
+/// `read(x).then(() => { throw f(x) }).catch(save)`.
+fn is_caught(node: N) -> bool {
+    let (mut at, mut around) = (node, node.parent());
+    while let Some(of) = around {
+        let is_of = |field: &str| of.field(field).is_some_and(|part| part.same(at));
+        let takes = match of.kind() {
+            "try_statement" => is_of("body") && of.field("handler").is_some(),
+            "call_expression" if is_of("function") => {
+                let given = of.field("arguments").map(N::named).unwrap_or_default();
+                match method(of).as_str() {
+                    "catch" => true,
+                    "then" => given.len() > 1,
+                    _ => false,
+                }
+            }
+            _ => false,
+        };
+        if takes {
+            return true;
+        }
+        (at, around) = (of, of.parent());
+    }
+    false
+}
+
+/// `ensure!(is_mine(x), "no {}", name(x))`: the condition says what runs after it. So only the parts
+/// after it. None when a `,` of a type can be the first one (`is_one::<A, B>(x)`), or when a part
+/// changes something.
+fn text_of_ensure(node: N<'_>) -> Vec<N<'_>> {
+    let mut parts = node.children().into_iter();
+    let parts = parts.find(|part| part.is(&["token_tree"]));
+    let parts = parts.map(N::children).unwrap_or_default();
+    let end = parts.iter().position(|part| part.kind() == ",");
+    let (condition, text) = parts.split_at(end.unwrap_or(parts.len()));
+    let is_type = |pair: &[N]| ["(", "::"].contains(&pair[0].kind()) && pair[1].kind() == "<";
+    match condition.windows(2).any(is_type) || has_change_name(text) {
+        true => Vec::new(),
+        false => text.to_vec(),
     }
 }
 
@@ -176,7 +228,7 @@ fn leaves(node: N) -> bool {
         return false;
     };
     match of.kind() {
-        "try_expression" | "return_expression" => true,
+        "try_expression" | "return_expression" => leaves_code(of),
         "await_expression"
         | "else_clause"
         | "match_arm"
@@ -209,6 +261,37 @@ fn leaves(node: N) -> bool {
     }
 }
 
+/// What a `return` or a `?` at the node gives goes out of the function. It does not in
+/// `let read = async { open(x)? }.await;`, and not in a closure that the code calls there.
+fn leaves_code(node: N) -> bool {
+    let mut around = node.parent();
+    while let Some(of) = around {
+        let up = of.parent();
+        let used = match of.kind() {
+            "function_item" => return true,
+            "async_block" => up.filter(|up| up.is(&["await_expression"])),
+            "closure_expression" => {
+                let up = up.filter(|up| up.is(&["parenthesized_expression"]));
+                let up = up.and_then(|up| up.parent());
+                up.filter(|up| up.is(&["call_expression"]))
+            }
+            _ => {
+                around = up;
+                continue;
+            }
+        };
+        return used.is_none_or(leaves);
+    }
+    true
+}
+
+/// In the text of a macro: `&mut x`, `x.paths.push(..)`.
+fn has_change_name(tokens: &[N]) -> bool {
+    let is_name = |pair: &[N]| pair[1].is(&["token_tree"]) && is_change_name(&pair[0].text());
+    let is_change = |part: &N| part.is(&["mutable_specifier"]);
+    tokens.iter().any(is_change) || tokens.windows(2).any(is_name)
+}
+
 /// It changes something that other code can have.
 fn changes(node: N, lang: Lang, names: &Names) -> bool {
     let of = match node.kind() {
@@ -239,11 +322,7 @@ fn changes(node: N, lang: Lang, names: &Names) -> bool {
         }
         // The text of a macro has no calls.
         "token_tree" => {
-            let parts = node.children();
-            let mut pairs = parts.windows(2);
-            return parts.iter().any(|part| part.is(&["mutable_specifier"]))
-                || pairs
-                    .any(|pair| pair[1].is(&["token_tree"]) && is_change_name(&pair[0].text()));
+            return has_change_name(&node.children());
         }
         "unary_expression" if text(node.field("operator")) == "delete" => node.field("argument"),
         "update_expression" => node.field("argument"),
@@ -333,6 +412,24 @@ mod tests {
             ("throw new Refused(f(x))", true),
             ("console.warn('no', f(x))", true),
             ("throw paths.push(f(x))", false),
+            ("try { throw f(x) } catch (path) { save(path) }", false),
+            (
+                "try { rows.map((row) => { throw f(x) }) } catch (path) { save(path) }",
+                false,
+            ),
+            (
+                "try { if (x.all) throw x.all ? f(x) : '/one' } catch { } finally { end() }",
+                false,
+            ),
+            ("read(x).then(() => { throw f(x) }).catch(save)", false),
+            ("read(x).then(() => { throw f(x) }).then(end, save)", false),
+            ("read(x).then(() => { throw f(x) }).then(end)", true),
+            ("try { throw f(x) } finally { end() }", true),
+            (
+                "try { read(x) } catch (error) { throw new Refused(f(x)) }",
+                true,
+            ),
+            ("read(x).catch((error) => { throw f(x) })", true),
             ("console.warn(x.all.map((one) => f(one)))", false),
             ("const path = x.all ? f(x) : '/one'", false),
             ("x.all && f(x)", false),
@@ -347,8 +444,44 @@ mod tests {
             ("x.n.ok_or(f(x))", true),
             ("if x.all { x.n.ok_or(f(x)) } else { Ok(1) }", true),
             ("return Err(f(x));", true),
+            ("Err(f(x))", true),
+            ("Err(f(x))?;", true),
+            ("if x.all { Err(f(x)) } else { Ok(1) }", true),
+            ("match x.n { Some(n) => Ok(n), None => Err(f(x)) }", true),
+            ("Err(f(x)).context(\"no\")", true),
+            ("let path: Result<(), String> = Err(f(x));", false),
+            (
+                "let path = Err(if x.all { f(x) } else { one() }).unwrap_err();",
+                false,
+            ),
+            ("if let Err(path) = Err(f(x)) { save(path) }", false),
+            (
+                "x.n.or_else(|_| Err(f(x))).unwrap_or_else(|path| path)",
+                false,
+            ),
+            ("let path = async { Err(f(x))? }.await;", false),
+            (
+                "let path = async move { return Err(f(x)); }.await.unwrap_err();",
+                false,
+            ),
+            ("let path = async { bail!(\"{}\", f(x)) }.await;", false),
+            ("let path = async { x.n.map_err(|e| f(e))? }.await;", false),
+            ("let path = (|| { return Err(f(x)); })();", false),
+            ("async { x.n.map_err(|e| f(e))? }.await?;", true),
+            ("(|| { return Err(f(x)); })()?;", true),
+            ("run(|x| async move { x.n.map_err(|e| f(e))? });", true),
+            ("rows.map(|x| { x.n.map_err(|e| f(e))? });", true),
+            ("bail!(\"{}\", f(x));", true),
             ("tracing::warn!(error = %f(x), \"no\");", true),
-            ("ensure!(x.all || f(x), \"no\");", true),
+            ("ensure!(x.all || f(x), \"no\");", false),
+            ("ensure!(f(x));", false),
+            ("anyhow::ensure!(x.all, \"no {} {}\", x.n, f(x));", true),
+            ("ensure!(x.all, Refused(f(x)));", true),
+            ("ensure!(is_one(x.a, x.b), Refused(f(x)));", true),
+            ("ensure!(is_one::<A, B>(x) && f(x));", false),
+            ("ensure!(<Map<A, B> as One>::is_one(x) && f(x));", false),
+            ("ensure!(x.all, \"no {}\", x.paths.push(f(x)));", false),
+            ("ensure!(x.all, \"no {}\", read(&mut x.n, f(x)));", false),
             ("log!(\"{}\", f(x));", false),
             ("info!(\"{}\", x.n.map(|n| f(n)));", false),
             ("info!(\"{}\", x.n.unwrap_or_else(|| f(x)));", false),

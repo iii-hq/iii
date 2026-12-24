@@ -25,6 +25,7 @@
 //!
 //! `(x.f)(..)` after `let x = self.clone();` is a call `(self.f)(..)`.
 
+mod client;
 mod ended;
 mod hooks;
 mod kept;

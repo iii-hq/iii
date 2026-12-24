@@ -226,7 +226,7 @@ pub(crate) fn rust_names(root: N, own: &mut BTreeSet<String>) {
 /// The names that a JavaScript or TypeScript file gives to anything.
 pub(crate) fn js_names(root: N, own: &mut BTreeSet<String>) {
     for node in root.walk() {
-        let names = ["name", "alias", "key", "pattern"].map(|name| node.field(name));
+        let names = ["name", "alias", "key", "parameter", "pattern"].map(|name| node.field(name));
         own.extend(names.into_iter().flatten().map(N::text));
         if node.is(&["shorthand_property_identifier_pattern"]) {
             own.insert(node.text());
@@ -237,7 +237,20 @@ pub(crate) fn js_names(root: N, own: &mut BTreeSet<String>) {
             let name = left.field("property").unwrap_or(left);
             own.insert(name.text());
         }
-        if node.is(&["import_clause", "namespace_import", "formal_parameters"]) {
+        if node.is(&["assignment_pattern", "for_in_statement", "pair_pattern"]) {
+            let name = node.field("left").or(node.field("value"));
+            own.extend(name.map(N::text));
+        }
+        let all = [
+            "array_pattern",
+            "formal_parameters",
+            "import_alias",
+            "import_clause",
+            "import_require_clause",
+            "namespace_import",
+            "rest_pattern",
+        ];
+        if node.is(&all) {
             own.extend(node.named().into_iter().map(N::text));
         }
     }
@@ -1022,12 +1035,24 @@ mod tests {
             "import { Error } from './e.js'",
             "import Error from './e.js'",
             "const { Error } = x",
+            "const f = Error => {}",
+            "const f = (Error = x) => {}",
+            "const f = (...Error) => {}",
+            "const [Error] = x",
+            "const [y, Error = 1] = x",
+            "const { y: Error } = x",
+            "for (const Error of x) {}",
+            "try {} catch (Error) {}",
         ] {
             assert_eq!(
                 names("a.ts", &format!("{own}; new Error()")),
                 ["Error"],
                 "{own}"
             );
+        }
+        // A default value gives no name to anything.
+        for own in ["const f = (y = Error) => y", "const { y = Error } = x"] {
+            assert_eq!(names("a.ts", &format!("{own}; new Error()")), NONE, "{own}");
         }
         assert_eq!(
             names("a.js", "import { a as String } from './e.js'; String(1)"),

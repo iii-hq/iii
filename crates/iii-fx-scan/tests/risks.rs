@@ -274,6 +274,33 @@ fn a_typescript_line_that_only_makes_a_value_is_known() {
     check("worker.ts", TYPESCRIPT, &bodies.map(|body| (body, &[][..])));
 }
 
+/// `Error` and `String` are the ones of the language only when the file gives the name to nothing.
+#[test]
+fn a_name_of_the_language_that_a_parameter_has_is_not_known() {
+    let body = "throw new Error(String(e))";
+    check("worker.ts", TYPESCRIPT, &[(body, &[])]);
+    for (name, code, expected) in [
+        (
+            "Error",
+            "const fail = Error => { throw Error('x') }",
+            "Error",
+        ),
+        (
+            "Error",
+            "const fail = async Error => { await Error('x') }",
+            "Error",
+        ),
+        ("String", "const text = String => String(1)", "String"),
+        ("String", "for (const String of names) String(1)", "String"),
+        ("String", "const text = ([String]) => String(1)", "String"),
+    ] {
+        let source = format!("{code}\n{TYPESCRIPT}");
+        let found = risks_in("worker.ts", &source, &format!("{name}('y')"));
+        let found: Vec<&str> = found.iter().map(|risk| risk.what.as_str()).collect();
+        assert_eq!(found, [expected], "{code}");
+    }
+}
+
 #[test]
 fn a_typescript_line_that_a_fault_can_hide() {
     let bodies: &[(&str, &[&str])] = &[
@@ -1199,7 +1226,40 @@ fn a_value_behind_a_trait_ends_when_another_one_takes_its_place() {
 /// `run` of [`with_steps`] has an own line only when the scan knows the type of the whole expression.
 #[test]
 fn a_branch_with_another_type_makes_the_type_not_known() {
-    let bodies: [(&str, &[&str]); 17] = [
+    let bodies: [(&str, &[&str]); 25] = [
+        // The default of `map_or`, and the value of its function.
+        (
+            "let step = self.next.as_ref().map_or(Box::new(Idle { n: 1 }), |_| boxed()); step.run();",
+            &["Box::new(Idle { n: 1 })", ".run"],
+        ),
+        (
+            "let step = self.next.as_ref().map_or::<Box<dyn Step>, _>(Box::new(Idle { n: 1 }), |one| other(one)); step.run();",
+            &["Box::new(Idle { n: 1 })", "other", ".run"],
+        ),
+        (
+            "let step = self.next.as_ref().map_or_else(|| Box::new(Idle { n: 1 }), |_| boxed()); step.run();",
+            &[".run"],
+        ),
+        (
+            "let step = self.next.as_ref().map_or_else(boxed, |_| Box::new(Idle { n: 1 })); step.run();",
+            &[".run"],
+        ),
+        (
+            "let step = self.next.as_ref().map_or(Idle { n: 1 }, |_| Idle { n: 2 }); step.run();",
+            &["Idle { n: 1 }"],
+        ),
+        (
+            "let step = self.next.as_ref().map_or_else(|| Idle { n: 1 }, |_| Idle { n: 2 }); step.run();",
+            &[],
+        ),
+        (
+            "let step = self.next.as_ref().map_or(None, |_| Some(Idle { n: 2 })); step.unwrap().run();",
+            &[],
+        ),
+        (
+            "let n = self.next.as_ref().map_or(0, |one| other(one)); n.count_ones(); n.to_string();",
+            &["other"],
+        ),
         (
             "let step = match path { \"a\" => boxed(), _ => Box::new(Idle { n: 1 }) }; step.run();",
             &[".run"],

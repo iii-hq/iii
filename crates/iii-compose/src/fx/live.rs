@@ -1680,6 +1680,7 @@ impl Live {
         let refused = self.calls.unrouted();
         let mut still = Duration::ZERO;
         if let Some(relay) = relay {
+            relay.let_all_go().await?;
             let settled = settle(relay, &mut self.calls, stack.client(), &self.target, LIMITS);
             let settled = match settled.await {
                 Ok(settled) => settled,
@@ -1709,7 +1710,7 @@ impl Live {
             let taken = relay.close();
             self.calls.close_cut(taken.restarts);
             happened.calls = taken.happened;
-            // A call that comes too late waits too, and the check does no step for it.
+            // Not of a call that comes too late: the check does no step for it.
             happened.waits = done;
             for call in &taken.stopped {
                 // Its engine did not see this use of the peer.

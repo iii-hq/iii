@@ -730,10 +730,11 @@ scan reads that from the code. It is so when all three are true:
   [A line behind a fault](#a-line-behind-a-fault) says. The row for one operation on a file does not apply
   here: with another path, it is another effect. A call of a function of the worker can have an effect
   when a line of that function can.
-- Its value goes only to an error that leaves, or to a log: `throw`, `Err(..)`, `console`, a log macro
-  with no closure in it, and the argument of `map_err`, `ok_or`, `ok_or_else`, `context` and
-  `with_context` when a `?` or a `return` comes after it, or when it is the value that the function
-  returns.
+- Its value goes only to an error that leaves, or to a log: `console`, a log macro with no closure in
+  it, the text of an `ensure!` (not its condition), a `throw` with no `catch` around it, and `Err(..)`
+  and the argument of `map_err`, `ok_or`, `ok_or_else`, `context` and `with_context`, when a `?` or a
+  `return` comes after it, or when it is the value that the function returns. A `?` in an `async` block
+  that has its `.await` there does not leave the function.
 - Its code changes nothing that other code has: no field, no index, no variable of the file, and no
   list that it did not make.
 
@@ -1126,7 +1127,7 @@ one of these explanations, or it lowers a grade:
 | A call that the worker sends through an observer, and the engine refuses | None. | A warning, and the same functions as for any other refused call are at most `declared`. |
 | A call that the worker sends through an observer of the check, or the event that the engine sends to it | The check made the observer (see [Observers of the check](#observers-of-the-check)). |                                                                                         |
 | A call that a worker of the run sends through an observer, and the record does not say what it called | None: the observer can be of the worker under test. | The same. |
-| An observer that the worker makes while the cases run | The scan finds it in the code, on a line that ran until then: at the start, or in the cases until that one. It reads an id, a constant with the id, an object with the id, and the Rust `Source::function(ID)` and `Target::function(ID)`; it does not find a source that a function of the worker gives. The report shows it, and `interface.json` does not list it. | A warning, and each function is at most `declared`: the engine does not know which one made it. |
+| An observer that the worker makes while the cases run | The scan finds it in the code, on a line that ran until then: at the start, or in the cases until that one. It reads an id, a constant with the id, an object with the id, and the Rust `Source::function(ID)` and `Target::function(ID)`; it does not find a source that a function of the worker gives. In Rust, two texts with no `::` are ids only when the scan sees that the client of the SDK has the method: from the type `IIIClient` in the code, or from `register_worker`. The report shows it, and `interface.json` does not list it. | A warning, and each function is at most `declared`: the engine does not know which one made it. |
 | A function that the worker has no more, while the cases run | None: another worker can take its id. After a [restart](#a-call-that-fails) it is there again. | The same. |
 | A function that the worker registers while the cases run | None: `interface.json` has only the functions of its start. | A warning, and each function that somebody entered in that run is at most `declared`. Another function keeps its grade, so give the case that registers a [run](#runs) of its own. Not for the functions that it has again after a [restart](#a-call-that-fails). |
 | An event of a kind that this version does not know | None. | An ERROR of each function. |

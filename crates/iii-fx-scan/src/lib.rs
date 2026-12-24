@@ -341,7 +341,8 @@ pub struct Scan {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub bodies: BTreeMap<String, BTreeSet<(usize, usize)>>,
     pub observers: Vec<Observer>,
-    /// The targets of the observers whose source the scan cannot read, as `iii.observe(source(), "w::f")`.
+    /// The targets of the observers whose source the scan cannot read, as `iii.observe(source(), "w::f")`,
+    /// and of a Rust `x.observe("paid", "received")` when it does not know that `x` is the client.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub unread_sources: BTreeSet<String>,
     /// The ids of the private functions.

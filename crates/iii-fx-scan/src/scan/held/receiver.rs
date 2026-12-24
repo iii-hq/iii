@@ -749,6 +749,12 @@ impl<'a> Search<'_, 'a> {
         None
     }
 
+    /// The type `written` is a pointer of `std` with a `*` to its type argument.
+    pub(super) fn is_pointer(&self, file: usize, written: N<'a>) -> bool {
+        let of = self.of_std(file, written);
+        of.is_some_and(|of| ["Arc", "Box", "Rc"].contains(&of.name.as_str()))
+    }
+
     /// The type `written` of `std`, or of a crate with the same ones.
     fn of_std(&self, file: usize, written: N<'a>) -> Option<Std<'a>> {
         let path = self.path(written)?;

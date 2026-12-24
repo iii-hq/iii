@@ -356,6 +356,62 @@ async fn no_call_waits_for_ever_and_none_is_lost_in_silence() {
     assert_eq!(taken.stopped[0].payload["id"], 2);
 }
 
+/// A call that still waits at the end of its case goes on, or fails, before that end. So no entry of
+/// the next case is for it, and that case has no use by it.
+#[tokio::test]
+async fn a_call_that_waits_at_the_end_is_of_its_own_case() {
+    let (relay, _beside, _here, mut there) = with_a_peer().await;
+    let fail = |code: &str| CallFail {
+        peer: Some(peer(1)),
+        ..fails("shop::job", answer(code), 0, Some(1))
+    };
+    let wait = CallWait {
+        peer: Some(peer(1)),
+        ..waits("shop::job", 0)
+    };
+    for (id, fails_there) in [(1, true), (2, false)] {
+        let entries = [fail("FIRST")];
+        relay.open(&entries[..usize::from(fails_there)]);
+        relay.hold(std::slice::from_ref(&wait));
+        there.worker_sends(&call("shop::job", id)).await;
+        waiting(&relay).await;
+        relay.let_all_go().await.expect("no call waits");
+        let first = relay.close();
+        relay.open(&[fail("NEXT")]);
+        if fails_there {
+            assert_eq!(there.worker_gets().await["error"]["code"], "FIRST");
+        } else {
+            assert_eq!(there.engine_gets().await, call("shop::job", id));
+        }
+        let failed = usize::from(fails_there);
+        assert_eq!(
+            (first.happened.len(), first.stopped.len()),
+            (failed, failed)
+        );
+        let next = relay.close();
+        assert!(next.happened.is_empty() && next.stopped.is_empty());
+    }
+}
+
+/// The engine takes no message: the check ends with an error, and not with a grade.
+#[tokio::test]
+async fn a_call_that_cannot_go_on_ends_the_check() {
+    let (engine, relay) = bench().await;
+    let mut line = Line::new(&relay, &engine, "/").await;
+    relay.open(&[]);
+    relay.hold(&[waits("shop::job", 0)]);
+    let mut large = call("shop::job", 1);
+    large["data"]["text"] = "a".repeat(12 << 20).into();
+    line.worker_sends(&large).await;
+    waiting(&relay).await;
+    let error = relay.let_all_go().await.expect_err("it does not go on");
+    let error = error.to_string();
+    assert!(
+        error.contains("a call that waited did not go on"),
+        "{error}"
+    );
+}
+
 /// What the engine calls itself is no call of the worker, and nobody waits for a `void`.
 #[tokio::test]
 async fn which_messages_are_the_call() {

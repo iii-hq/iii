@@ -746,10 +746,11 @@ fn llvm_lines_of_a_function_that_waits_at_the_mark() {
 }
 
 const WAITING_WORKER: &str = r#"use std::io::BufRead;
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, Receiver, Sender};
 
-fn waits(go: Receiver<bool>) {
+fn waits(started: Sender<()>, go: Receiver<bool>) {
     eprintln!("one"); // before
+    started.send(()).unwrap();
     if go.recv().unwrap() {
         eprintln!("two"); // then
     } else {
@@ -765,8 +766,9 @@ fn main() {
         let line = line.unwrap();
         if line == "start" {
             let (send, go) = channel();
-            running = Some((send, std::thread::spawn(move || waits(go))));
-            std::thread::sleep(std::time::Duration::from_millis(200));
+            let (started, has_started) = channel();
+            running = Some((send, std::thread::spawn(move || waits(started, go))));
+            has_started.recv().unwrap();
         } else {
             let (send, thread) = running.take().unwrap();
             send.send(line == "then").unwrap();
