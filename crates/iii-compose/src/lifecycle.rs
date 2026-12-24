@@ -285,15 +285,15 @@ struct TakeOver {
 }
 
 impl TakeOver {
-    async fn read(ctx: &LifecycleCtx<'_>, order: &[String]) -> Self {
+    async fn read(ctx: &LifecycleCtx<'_>, order: &[String]) -> Result<Self> {
         let mut configured = BTreeMap::new();
         for key in order {
-            configured.insert(key.clone(), active_config(ctx, key).await);
+            configured.insert(key.clone(), active_config(ctx, key).await?);
         }
-        Self {
+        Ok(Self {
             held: BTreeMap::new(),
             configured,
-        }
+        })
     }
 
     /// Ends every handover, so nothing of the other copy moves.
@@ -437,10 +437,25 @@ async fn up_scoped(
     // operation. Named so the closing line reports the partial project.
     let mut not_required_failures = Vec::new();
     let max_parallel_workers = crate::parallelism::max_parallel_workers();
-    let mut take_over = if ctx.take_over.is_some() {
+    let take_over = if ctx.take_over.is_some() {
         TakeOver::read(ctx, &order).await
     } else {
-        TakeOver::default()
+        Ok(TakeOver::default())
+    };
+    let mut take_over = match take_over {
+        Ok(take_over) => take_over,
+        // Nothing has started: what could not be read could not be put back.
+        Err(error) => {
+            report::daemon_line(&format!("{}: {error}", error.code()), true);
+            report::summary_failed("up", error.code(), began.elapsed());
+            return Some(OpResult {
+                operation_id,
+                status: OpStatus::Failed,
+                changed: false,
+                containers: results,
+                primary_error: Some(OpError::from(&error)),
+            });
+        }
     };
     // No handover of the daemon's name, and no other has been opened yet: there is no daemon
     // here to take over, so nothing of the project should be running.
@@ -1317,7 +1332,7 @@ async fn open_handover(ctx: &LifecycleCtx<'_>, children: &Children, key: &str) -
     let refused = if crate::sandbox::runs_in_vm(container) {
         "it runs in a VM".to_string()
     } else {
-        match ctx.engine.open_handover(ctx.project_namespace, key).await {
+        match open_with_token(ctx, key).await {
             Ok(handover) => return Some(handover),
             Err(reason) => reason.to_string(),
         }
@@ -1354,15 +1369,20 @@ async fn replace_running(
     )
     .await;
     let started = Instant::now();
-    let configured = active_config(ctx, key).await;
-    let outcome = start_one_attempt(
-        ctx,
-        key,
-        Some(shutdown),
-        Some(operation_id),
-        Beside::Complete(handover),
-    )
-    .await;
+    // What cannot be read cannot be put back: nothing is started beside the running worker.
+    let (configured, outcome) = match active_config(ctx, key).await {
+        Ok(configured) => {
+            let attempt = start_one_attempt(
+                ctx,
+                key,
+                Some(shutdown),
+                Some(operation_id),
+                Beside::Complete(handover),
+            );
+            (configured, attempt.await)
+        }
+        Err(error) => (None, StartAttempt::Failed(error)),
+    };
     match outcome {
         StartAttempt::Ready { record, child, .. } => {
             let took = started.elapsed();
@@ -1411,7 +1431,10 @@ async fn replace_running(
             report::summary_failed("restart", error.code(), began.elapsed());
             // Failed even when the container is not required: that says the project can do without
             // it, and here what was asked for did not happen while it kept running.
-            let error = OpError::from_parts(error.code().to_string(), message);
+            let error = OpError {
+                message,
+                ..OpError::from(&error)
+            };
             Replaced::Done(OpResult {
                 operation_id: operation_id.to_string(),
                 status: OpStatus::Failed,
@@ -2066,12 +2089,10 @@ async fn start_one_until_shutdown(
 
     // What it runs with, not what it is built with: it says which handover it is for.
     let mut run_env = user_env.clone();
-    if let Beside::Ready(handover) | Beside::Complete(handover) = beside
-        && let Some(token) = &handover.token
-    {
+    if let Beside::Ready(handover) | Beside::Complete(handover) = beside {
         run_env.insert(
             "III_ISOLATION".to_string(),
-            crate::engine::replacement_isolation(token),
+            crate::engine::replacement_isolation(&handover.token),
         );
     }
     let plan = spawn_plan(&SpawnCtx {
@@ -2198,7 +2219,7 @@ async fn start_beside(
         let refused = if crate::sandbox::runs_in_vm(container) {
             "it runs in a VM".to_string()
         } else {
-            match open_for_take_over(ctx, key).await {
+            match open_with_token(ctx, key).await {
                 Ok(handover) => return Some(handover),
                 Err(error) if crate::engine::nobody_holds_it(&error) => return None,
                 Err(error) => error.to_string(),
@@ -2226,9 +2247,9 @@ async fn start_beside(
     (outcome, handover)
 }
 
-/// A handover whose replacement says it is one: until it completes, the running copy keeps the
-/// name, gone and back or not.
-async fn open_for_take_over(
+/// A handover whose replacement says it is one: until it completes, the running worker keeps
+/// the name, gone and back or not.
+async fn open_with_token(
     ctx: &LifecycleCtx<'_>,
     key: &str,
 ) -> std::result::Result<Handover, iii_sdk::Error> {
@@ -2237,10 +2258,7 @@ async fn open_for_take_over(
         .engine
         .open_handover_as(ctx.project_namespace, key, &token)
         .await?;
-    Ok(Handover {
-        id,
-        token: Some(token),
-    })
+    Ok(Handover { id, token })
 }
 
 /// How many more times one worker's take-over is tried once others have moved.
@@ -2380,7 +2398,7 @@ async fn complete_take_over(
                 true,
             );
             // Nobody left to take it from: an ordinary start.
-            let handover = match open_for_take_over(ctx, key).await {
+            let handover = match open_with_token(ctx, key).await {
                 Ok(handover) => Some(handover),
                 Err(open) if crate::engine::nobody_holds_it(&open) => None,
                 Err(_) => break,
@@ -2815,13 +2833,16 @@ async fn resolve_config(
 }
 
 /// The configuration a running container has, as its id and value. `None` when it has none.
-async fn active_config(ctx: &LifecycleCtx<'_>, key: &str) -> Option<(String, serde_yaml::Value)> {
-    let container = ctx.file.containers.get(key)?;
-    let name = container
-        .resolved_config_name(ctx.project_namespace, key)
-        .ok()?;
-    let value = ctx.engine.fetch_config(&name).await.ok()??;
-    Some((name, value))
+async fn active_config(
+    ctx: &LifecycleCtx<'_>,
+    key: &str,
+) -> Result<Option<(String, serde_yaml::Value)>> {
+    let Some(container) = ctx.file.containers.get(key) else {
+        return Ok(None);
+    };
+    let name = container.resolved_config_name(ctx.project_namespace, key)?;
+    let value = ctx.engine.fetch_config(&name).await?;
+    Ok(value.map(|value| (name, value)))
 }
 
 /// Puts back the configuration a running container had, which its replacement was started with
@@ -3483,5 +3504,163 @@ mod findings_package_hook_tests {
         );
         assert_eq!(run, expected, "{lines}");
         assert_eq!(value("post_run"), Some(run), "hook output:\n{lines}");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod start_first_tests {
+    use crate::ComposeFile;
+    use crate::sandbox::tests::{answered, fake_engine_url, not_found};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    /// A `start-first` worker `api`, up on a fake engine.
+    struct Running {
+        dir: tempfile::TempDir,
+        project: Arc<crate::project::Project>,
+        /// Set to fail the next read of a configuration.
+        unreadable: Arc<AtomicBool>,
+        _cleanup: crate::daemon::findings_lifecycle_tests::ProcessCleanup,
+    }
+
+    impl Running {
+        /// `scripts` are more lines of its `scripts`.
+        async fn up(scripts: &str) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join("workers/api")).unwrap();
+            std::fs::write(
+                dir.path().join("workers/api/iii.worker.yaml"),
+                "name: api\n",
+            )
+            .unwrap();
+            std::fs::write(dir.path().join("workers/api/buildable"), "").unwrap();
+            let path = dir.path().join("worker-compose.yaml");
+            let starts = dir.path().join("starts");
+            std::fs::write(
+                &path,
+                format!(
+                    "startup_timeout: 3s\nstop_timeout: 500ms\ncontainers:\n  api:\n    worker: path://./workers/api\n    restart:\n      condition: on-failure\n      order: start-first\n    scripts:\n      run: 'echo $$$$ >> {}; exec sleep 60'\n{scripts}",
+                    starts.display()
+                ),
+            )
+            .unwrap();
+            let cleanup =
+                crate::daemon::findings_lifecycle_tests::ProcessCleanup(vec![starts.clone()]);
+            let file = ComposeFile::load(&path).unwrap();
+
+            let unreadable = Arc::new(AtomicBool::new(false));
+            let broken = unreadable.clone();
+            let (url, _called) = fake_engine_url(move |function, _| match function {
+                "engine::workers::list" => {
+                    let alive = std::fs::read_to_string(&starts)
+                        .ok()
+                        .and_then(|pid| pid.lines().next()?.parse::<u32>().ok())
+                        .is_some_and(crate::process::is_running);
+                    let workers: Vec<serde_json::Value> = alive
+                        .then(|| serde_json::json!({ "name": "api", "namespace": "shop" }))
+                        .into_iter()
+                        .collect();
+                    answered(serde_json::json!({ "workers": workers }))
+                }
+                "engine::functions::list" => answered(serde_json::json!({ "functions": [] })),
+                "engine::workers::handover" => {
+                    answered(serde_json::json!({ "handover_id": "one" }))
+                }
+                "configuration::get" if broken.swap(false, Ordering::SeqCst) => {
+                    serde_json::json!({ "error": { "code": "TIMEOUT", "message": "no answer" } })
+                }
+                "configuration::get" => {
+                    serde_json::json!({ "error": { "code": "NOT_FOUND", "message": "none" } })
+                }
+                "configuration::migration-capabilities" => {
+                    answered(serde_json::json!({ "source_priority_archive_revision": 1 }))
+                }
+                "configuration::migrate" => answered(serde_json::json!({ "action": "missing" })),
+                _ => not_found(),
+            })
+            .await;
+            let engine = Arc::new(crate::engine::EngineClient::connect(&url, "t", "shop"));
+            while !engine.is_connected() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            let project = crate::project::Project::open(
+                &format!("start-first-{}", uuid::Uuid::new_v4()),
+                "shop".into(),
+                file,
+                engine,
+                url,
+            )
+            .await
+            .unwrap();
+            let up = project.up(None, "up".into()).await;
+            assert_eq!(up.status, crate::lifecycle::OpStatus::Ok, "{up:?}");
+            Self {
+                dir,
+                project,
+                unreadable,
+                _cleanup: cleanup,
+            }
+        }
+
+        /// Restarts `api`, which fails before a replacement runs, and answers why.
+        async fn failed_restart(self) -> crate::lifecycle::OpError {
+            let restart = self.project.restart_one("api", "restart".into()).await;
+            self.project.shutdown().await;
+            let error = restart
+                .primary_error
+                .clone()
+                .unwrap_or_else(|| panic!("{restart:?}"));
+            assert!(
+                error.message.ends_with("api keeps running as it was"),
+                "{error:?}"
+            );
+            let started = std::fs::read_to_string(self.dir.path().join("starts")).unwrap();
+            assert_eq!(started.lines().count(), 1, "no replacement started");
+            error
+        }
+    }
+
+    /// A configuration that cannot be read is not one that is not there: nothing could be put
+    /// back, so no replacement starts, even if the next read would work.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_replacement_does_not_start_when_the_configuration_cannot_be_read() {
+        let api = Running::up("").await;
+        api.unreadable.store(true, Ordering::SeqCst);
+        assert_eq!(api.failed_restart().await.code, "CONFIG_FETCH_FAILED");
+    }
+
+    /// A take-over that cannot read the running copy's configuration starts nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_take_over_does_not_start_when_a_configuration_cannot_be_read() {
+        let api = Running::up("").await;
+        let down = api.project.down(None, "down".into()).await;
+        assert_eq!(down.status, crate::lifecycle::OpStatus::Ok, "{down:?}");
+        std::fs::remove_file(api.dir.path().join("starts")).unwrap();
+        api.unreadable.store(true, Ordering::SeqCst);
+        let shutdown = crate::shutdown::ShutdownController::default();
+        let up = api
+            .project
+            .take_over_until_shutdown("take".into(), shutdown.signal(), &Default::default())
+            .await
+            .expect("it is not interrupted");
+        let error = up.primary_error.clone().unwrap_or_else(|| panic!("{up:?}"));
+        api.project.shutdown().await;
+        assert_eq!(error.code, "CONFIG_FETCH_FAILED", "{error:?}");
+        assert!(!api.dir.path().join("starts").exists(), "nothing started");
+    }
+
+    /// A replacement whose first build fails says why, as a start that stops first does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_replacement_whose_build_fails_keeps_the_cause() {
+        let api = Running::up("      build: test -f buildable\n").await;
+        // No record of a build: it is its first one again, and this time it fails.
+        let path = api.dir.path().join("worker-compose.yaml");
+        std::fs::remove_dir_all(crate::build_step::build_dir(&path, "api")).unwrap();
+        std::fs::remove_file(api.dir.path().join("workers/api/buildable")).unwrap();
+        let error = api.failed_restart().await;
+        assert_eq!(error.code, "BUILD_FAILED", "{error:?}");
+        assert_eq!(error.cause.expect("the build's own error").code, "EXIT_1");
     }
 }

@@ -931,35 +931,16 @@ impl EngineClient {
             .await
     }
 
-    /// Lets a second worker named `container` start and wait for the name, or why this engine
-    /// cannot do it: it is older, it does not let this daemon, or no worker of that name is
-    /// connected ([`nobody_holds_it`]).
-    pub(crate) async fn open_handover(
-        &self,
-        namespace: &str,
-        container: &str,
-    ) -> std::result::Result<Handover, iii_sdk::Error> {
-        self.open(namespace, container, None)
-            .await
-            .map(|id| Handover { id, token: None })
-    }
-
-    /// As [`Self::open_handover`], for the replacement that says `token`. Opening again with the
-    /// same token keeps the handover open longer. Returns its id.
+    /// Lets a second worker named `container`, the one that says `token`
+    /// ([`replacement_isolation`]), start and wait for the name, or why this engine cannot do it:
+    /// it is older, it does not let this daemon, or no worker of that name is connected
+    /// ([`nobody_holds_it`]). Opening again with the same token keeps the handover open longer.
+    /// Returns its id.
     pub(crate) async fn open_handover_as(
         &self,
         namespace: &str,
         container: &str,
         token: &str,
-    ) -> std::result::Result<String, iii_sdk::Error> {
-        self.open(namespace, container, Some(token)).await
-    }
-
-    async fn open(
-        &self,
-        namespace: &str,
-        container: &str,
-        token: Option<&str>,
     ) -> std::result::Result<String, iii_sdk::Error> {
         let answer = self
             .handover(
@@ -1278,8 +1259,9 @@ const RECONNECT_WITHIN: Duration = Duration::from_secs(30);
 /// An open `engine::workers::handover`.
 pub(crate) struct Handover {
     pub(crate) id: String,
-    /// What its replacement says it is; with none, the first newcomer is it.
-    pub(crate) token: Option<String>,
+    /// What its replacement says it is: the running worker that drops and comes back meanwhile
+    /// is not taken for it.
+    pub(crate) token: String,
 }
 
 /// What a worker declares as its `isolation` (`III_ISOLATION` in its environment) to be the

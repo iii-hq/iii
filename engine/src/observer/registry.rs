@@ -620,12 +620,6 @@ impl ObserverRegistry {
                 self.suspend_if_closing(worker);
                 return Ok(());
             }
-            // Another spec under its id: it leaves as this one is created.
-            if let Some(replaced) = &replacing
-                && replaced.observing_connection() == predecessor
-            {
-                self.update(replaced, |flags| flags.observing_connected = false);
-            }
         }
 
         let config = self.config();
@@ -643,8 +637,13 @@ impl ObserverRegistry {
             ));
         }
         // The observer this one replaces leaves the function as it joins.
+        // Under its id and from the worker this one replaces: it leaves as this one is created.
+        let succeeded = replacing
+            .as_ref()
+            .filter(|replaced| Some(replaced.observing_connection()) == predecessor);
         let replaced_here = usize::from(replacing.as_ref().is_some_and(|replaced| {
-            *replaced.function == function && replaced.with_flags(left_behind)
+            *replaced.function == function
+                && (succeeded.is_some() || replaced.with_flags(left_behind))
         }));
         let on_function = self
             .function_entry(&function)
@@ -685,6 +684,7 @@ impl ObserverRegistry {
                 function_available: formats.is_some(),
                 target_available,
                 owner_acked: self.acked_by_default(&function),
+                ack_kept: false,
                 returning: false,
                 announced: None,
                 rejected_by_owner: false,
@@ -696,6 +696,10 @@ impl ObserverRegistry {
             function: self.function_key(function),
         }));
 
+        // Only now that nothing refuses the new one.
+        if let Some(replaced) = succeeded {
+            self.update(replaced, |flags| flags.observing_connected = false);
+        }
         let inserted = self.publish(&observer, worker.id, warnings, replacing.as_ref());
         if !inserted {
             // The suspended observer's connection came back meanwhile, or
@@ -1018,7 +1022,14 @@ impl ObserverRegistry {
     /// period, the connection's expired record) answers their replays with
     /// the disposal.
     pub fn connection_closed(self: &Arc<Self>, connection: Uuid, reattach_token: Uuid) {
-        self.replaced.remove(&connection);
+        // What it had replaced is now replaced by its own successor.
+        if let Some((_, successor)) = self.replaced.remove(&connection) {
+            for mut link in self.replaced.iter_mut() {
+                if *link == connection {
+                    *link = successor;
+                }
+            }
+        }
         self.observing_ended(connection, reattach_token);
     }
 
@@ -1957,6 +1968,18 @@ mod tests {
                 other => panic!("{id}: answered out of order: {other:?}"),
             }
         }
+    }
+
+    /// A→B→C with A still open: B leaving does not cut A off from C.
+    #[tokio::test]
+    async fn a_replacement_that_leaves_keeps_the_links_of_those_before_it() {
+        let engine = engine_with_functions();
+        let observers = &engine.observers;
+        let [a, b, c] = [(); 3].map(|()| uuid::Uuid::new_v4());
+        observers.hand_over(a, b);
+        observers.hand_over(b, c);
+        observers.connection_closed(b, uuid::Uuid::new_v4());
+        assert!(observers.was_replaced_by(a, c));
     }
 
     /// An `observe` handled while its connection is being torn down joins

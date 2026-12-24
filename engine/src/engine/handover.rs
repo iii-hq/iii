@@ -73,8 +73,6 @@ const SETTLED: Duration = Duration::from_millis(100);
 /// The same for a replacement that queued less than the old worker serves,
 /// which is a version that dropped a function or one still starting.
 const SETTLED_WITH_LESS: Duration = Duration::from_secs(2);
-/// How long applying the replacement's queued registrations may take.
-const APPLY_WITHIN: Duration = Duration::from_secs(10);
 
 /// An open handover, keyed by the `(namespace, worker_name)` it moves.
 pub(super) struct Handover {
@@ -419,21 +417,24 @@ impl Engine {
         let deadline = Instant::now() + wait;
         let mut seen = (Uuid::nil(), 0, Instant::now());
         loop {
-            let Some((key, replaced, replacement, ready)) = self
+            let Some((key, replaced, replacement, ready, untold)) = self
                 .handovers
                 .iter()
                 .find(|entry| entry.id == id)
                 .map(|entry| {
                     let key = entry.key().clone();
-                    (key, entry.holder, entry.replacement, entry.ready)
+                    let (holder, untold) = (entry.holder, entry.token.is_none());
+                    (key, holder, entry.replacement, entry.ready, untold)
                 })
             else {
                 return Err(not_found(id));
             };
             let holder = self.live_name_holder(&key);
-            // A replacement with no token took a name that came free.
+            // With no token, the newcomer that took a name come free is the replacement, whether
+            // it was waiting for it or found it so.
             if let Some(holder) = &holder
-                && replacement == Some(holder.id)
+                && (replacement == Some(holder.id)
+                    || (untold && replacement.is_none() && holder.id != replaced))
             {
                 return Ok((key, holder.clone()));
             }
@@ -507,14 +508,14 @@ impl Engine {
         Some(if as_much { SETTLED } else { SETTLED_WITH_LESS })
     }
 
-    /// Waits until what `worker` had queued is registered, or it is gone.
+    /// Waits until what `worker` had queued is registered, or it is gone. With no
+    /// deadline: what has not applied still has only the previous worker to serve it,
+    /// and a caller that gives up stops the replacement, which ends the wait.
     async fn registrations_applied(&self, worker: &WorkerConnection) {
-        let deadline = Instant::now() + APPLY_WITHIN;
         while matches!(
             self.namespace_states.get(&worker.id).as_deref(),
             Some(NamespaceState::Pending(..) | NamespaceState::Draining(..))
-        ) && Instant::now() < deadline
-        {
+        ) {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     }
@@ -533,7 +534,9 @@ impl Engine {
     }
 
     /// How many calls `worker` was sent and has not answered. The calls it
-    /// made itself are in the same set and do not count.
+    /// made itself are in the same set and do not count, those to its own
+    /// functions included: one of them may be what asked for this handover,
+    /// which would then wait on itself.
     async fn running_on(&self, worker: &WorkerConnection) -> usize {
         let calls = worker.invocations.read().await;
         calls

@@ -4727,6 +4727,7 @@ mod tests {
                     function_available: true,
                     target_available: true,
                     owner_acked: true,
+                    ack_kept: false,
                     returning: false,
                     announced: None,
                     rejected_by_owner: false,

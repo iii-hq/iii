@@ -1840,7 +1840,8 @@ impl ObserverRegistry {
     /// Records that `owner` is being told about `observer` at `revision` (the
     /// caller holds the function's `sync` and sends the message): the
     /// observer waits for the ack of this announcement. With `keeping_ack`,
-    /// one that the owner before acked is active meanwhile.
+    /// one that the owner before acked is active meanwhile, until the ack
+    /// times out as any other does.
     fn announce(
         self: &Arc<Self>,
         observer: &Arc<Observer>,
@@ -1852,6 +1853,7 @@ impl ObserverRegistry {
         // Nothing to dispose here: clearing the ack only gates `active`.
         self.update(observer, |flags| {
             flags.owner_acked &= keeping_ack;
+            flags.ack_kept = flags.owner_acked;
             flags.returning = false;
             flags.rejected_by_owner = false;
             flags.announced = Some(Announcement {
@@ -1897,6 +1899,7 @@ impl ObserverRegistry {
             None => self.update(&observer, |flags| {
                 if answers(flags) && flags.failed.is_none() {
                     flags.owner_acked = true;
+                    flags.ack_kept = false;
                     applied = true;
                 }
             }),
@@ -1907,7 +1910,7 @@ impl ObserverRegistry {
                         // An owner that rejects an observer it never acked did
                         // not add it, so it hears no `observerremoved`; a late
                         // rejection of an acked one does.
-                        flags.rejected_by_owner = !flags.owner_acked;
+                        flags.rejected_by_owner = !flags.owner_acked || flags.ack_kept;
                         flags.failed = Some(Arc::new(error));
                         applied = true;
                     }
@@ -2183,7 +2186,7 @@ impl ObserverRegistry {
             flags
                 .announced
                 .is_some_and(|announced| announced.generation == generation)
-                && !flags.owner_acked
+                && flags.awaits_ack()
                 && flags.failed.is_none()
                 && flags.disposed.is_none()
         };

@@ -3191,7 +3191,10 @@ pub(crate) mod tests {
                         let function = message["function_id"].as_str().unwrap_or_default();
                         if message["type"] != "invokefunction"
                             || (function.starts_with("engine::workers::")
-                                && function != "engine::workers::list")
+                                && !matches!(
+                                    function,
+                                    "engine::workers::list" | "engine::workers::handover"
+                                ))
                         {
                             continue;
                         }
