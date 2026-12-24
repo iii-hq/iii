@@ -1422,7 +1422,7 @@ lifecycle. Defined in
 | Function                     | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `engine::channels::create`   | Create a streaming-channel reader / writer pair.                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| `engine::functions::list`    | List every registered function (filterable by `include_internal`). Each row carries `args_format`, `private`, `observable`, and `observer_count`.                                                                                                                                                                                                                                                                                                                                                                             |
+| `engine::functions::list`    | List every registered function (filterable by `include_internal`). Each row carries `args_format`, `private`, `observable`, and `observer_count`. `fields` narrows the rows, and `known_version` leaves them out while nothing changed (see [Fetch the function list again](#fetch-the-function-list-again)).                                                                                                                                                                                                                 |
 | `engine::functions::info`    | Inspect one or more functions (a single `function_id`, or up to 32 `function_ids`): schemas, host, `args_format`, `private`, `observable`, and `observer_count`. Accepts an optional `namespace`.                                                                                                                                                                                                                                                                                                                             |
 | `engine::workers::list`      | List every connected worker with metrics.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | `engine::workers::info`      | Inspect one connected worker's full surface: the `functions` it hosts and the `observers` it created. Takes `name` plus an optional `namespace`.                                                                                                                                                                                                                                                                                                                                                                              |
@@ -1435,6 +1435,35 @@ Every row returned by `engine::functions::list`, `engine::functions::info`, `eng
 and `engine::workers::info` carries a `namespace` field naming the registry key under which the
 entry is registered. It distinguishes two rows that share a `function_id` or a worker `name`.
 Neither `list` function takes a `namespace` filter; both return every namespace.
+
+### Fetch the function list again
+
+Every `engine::functions::list` answer has a `version`, which names the contents of its rows. Send
+it back as `known_version`, with the rest of the input unchanged. While the rows are still the same,
+the answer leaves them out:
+
+```json
+{ "version": "9f2c4e0b7a5d1836c2e94b7f0a6d3518", "unchanged": true }
+```
+
+Otherwise it has the current `functions` and their new `version`, and no `unchanged`. Call it this
+way after a reconnect, or when `engine::on-functions-changed` runs.
+
+- The version is computed from the answer the caller gets: its filters, its `fields`, and the
+  functions its session may see. It stays the same when a worker or the engine restarts with the
+  same functions, provided the worker keeps its name. A worker without a name of its own gets a new
+  one each time (`hostname:pid`, or a random one in the browser): name it with `III_WORKER_NAME` or
+  the SDK's worker name option, or leave `worker_name` out of `fields`.
+- It leaves out `observer_count`, which changes while no function does. A caller that shows the
+  counts must fetch the list without `known_version`.
+- Compare it for equality only. An engine that does not support it ignores both fields and answers
+  with every row and no `version`.
+
+`fields` lists what each row carries: any of `worker_name`, `description`, `metadata`,
+`args_format`, `private`, `observable`, and `observer_count`. Every row has `function_id` and
+`namespace`, whether they are listed or not, so `{ "fields": [] }` returns the IDs alone. A field
+that is left out is absent from the row, also where absent has a meaning in a full row (`private`,
+`observable`).
 
 ## Engine-hosted sources
 

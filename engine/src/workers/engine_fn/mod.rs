@@ -109,6 +109,31 @@ pub struct FunctionsListInput {
     /// false.
     #[serde(default)]
     pub include_internal: Option<bool>,
+    /// The fields each row carries. It always has `function_id` and
+    /// `namespace`, named here or not: `[]` lists the ids alone. Defaults to
+    /// every field.
+    #[serde(default)]
+    pub fields: Option<Vec<FunctionField>>,
+    /// The `version` of an earlier answer to the same input. While the answer
+    /// is still the same, the engine returns `{ "unchanged": true, "version" }`
+    /// without the rows.
+    #[serde(default)]
+    pub known_version: Option<String>,
+}
+
+/// A field of an `engine::functions::list` row that `fields` can ask for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FunctionField {
+    FunctionId,
+    Namespace,
+    WorkerName,
+    Description,
+    Metadata,
+    ArgsFormat,
+    Private,
+    Observable,
+    ObserverCount,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default, JsonSchema)]
@@ -202,7 +227,7 @@ pub struct FunctionObserveInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub args_format: Option<Value>,
     /// `true`: only the worker that hosts the function calls it.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub private: bool,
     /// `false`: nobody may observe the function.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -368,7 +393,136 @@ pub struct WorkerInfoOutput {
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct FunctionsListResult {
-    pub functions: Vec<FunctionSummary>,
+    /// Absent when `unchanged` is `true`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub functions: Option<Vec<FunctionRow>>,
+    /// Names the contents of this answer, `observer_count` aside. Pass it as
+    /// `known_version` with the same input to learn whether they changed. An
+    /// opaque string: compare it for equality only.
+    pub version: String,
+    /// `true` when the answer still has the `known_version` of the request:
+    /// the rows are left out, and the ones the caller has stay valid.
+    // `default` keeps schemars from calling a field required that is left out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unchanged: bool,
+}
+
+/// An `engine::functions::list` row. Without `fields` in the request it has
+/// every field of the function; with it, `function_id`, `namespace` and the
+/// fields asked for.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct FunctionRow {
+    pub function_id: String,
+    /// Namespace the function is registered in: the same `function_id` may
+    /// appear once per namespace.
+    pub namespace: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Registration metadata. `metadata.internal == true` marks an
+    /// engine-internal handler that the list hides by default (pass
+    /// `include_internal: true` to see it).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
+    /// JSON Schema observers' `args` are validated against; absent when the
+    /// function takes no args.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub args_format: Option<Value>,
+    /// `true`: only the worker that hosts the function calls it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub private: bool,
+    /// `false`: nobody may observe the function.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observable: Option<bool>,
+    /// Live observers of the function, in any state but `disposed`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observer_count: Option<usize>,
+}
+
+impl FunctionRow {
+    fn new(summary: FunctionSummary, fields: Option<&[FunctionField]>) -> Self {
+        let has = |field| fields.is_none_or(|fields| fields.contains(&field));
+        let observe = summary.observe;
+        Self {
+            function_id: summary.function_id,
+            namespace: summary.namespace,
+            worker_name: has(FunctionField::WorkerName).then_some(summary.worker_name),
+            description: summary
+                .description
+                .filter(|_| has(FunctionField::Description)),
+            metadata: summary.metadata.filter(|_| has(FunctionField::Metadata)),
+            args_format: observe
+                .args_format
+                .filter(|_| has(FunctionField::ArgsFormat)),
+            private: observe.private && has(FunctionField::Private),
+            observable: observe
+                .observable
+                .filter(|_| has(FunctionField::Observable)),
+            observer_count: has(FunctionField::ObserverCount).then_some(observe.observer_count),
+        }
+    }
+}
+
+/// The version of a list answer: a digest of its rows in the order given,
+/// without `observer_count`, which changes while no function does.
+///
+/// Taken from the answer itself and not from a counter of registry changes. So
+/// it covers what no registry change announces (a worker that takes its name
+/// after it registered its functions, grants that differ between two sessions),
+/// it is the same after the engine or a worker restarted with the same
+/// functions and names, and it tells a restricted session nothing about
+/// functions it may not see.
+fn rows_version(rows: &[FunctionRow]) -> String {
+    use sha2::{Digest, Sha256};
+
+    /// Feeds what serde writes to the hasher, so that a list of megabytes is
+    /// not built a second time as text.
+    struct Feed(Sha256);
+    impl std::io::Write for Feed {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut feed = std::io::BufWriter::with_capacity(8 * 1024, Feed(Sha256::new()));
+    for row in rows {
+        // Every field but the count, destructured so that a new one cannot be
+        // forgotten here.
+        let FunctionRow {
+            function_id,
+            namespace,
+            worker_name,
+            description,
+            metadata,
+            args_format,
+            private,
+            observable,
+            observer_count: _,
+        } = row;
+        let row = (
+            function_id,
+            namespace,
+            worker_name,
+            description,
+            metadata,
+            args_format,
+            private,
+            observable,
+        );
+        // Neither step can fail: every value is JSON already, and the hasher
+        // takes any bytes.
+        let _ = serde_json::to_writer(&mut feed, &row);
+    }
+    let digest = match feed.into_inner() {
+        Ok(feed) => feed.0.finalize(),
+        Err(_) => unreachable!("the hasher takes any bytes"),
+    };
+    hex::encode(&digest[..16])
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -1219,7 +1373,9 @@ impl EngineFunctionsWorker {
 
     #[function(
         id = "engine::functions::list",
-        description = "List registered functions with their owning worker name."
+        description = "List registered functions with their owning worker name. `fields` limits \
+                       what each row carries ([] for ids only). Send the answer's `version` back \
+                       as `known_version` to get `unchanged: true` instead of the same rows."
     )]
     pub async fn functions_list(
         &self,
@@ -1300,13 +1456,29 @@ impl EngineFunctionsWorker {
                     (
                         Self::search_rank(&f.function_id, &needle),
                         f.function_id.clone(),
+                        f.namespace.clone(),
                     )
                 });
             }
-            None => functions.sort_by(|a, b| a.function_id.cmp(&b.function_id)),
+            // An id registered in several namespaces is ordered by namespace: the
+            // registry hands its entries out in no fixed order, and the version
+            // follows the order of the rows.
+            None => functions.sort_by(|a, b| {
+                (&a.function_id, &a.namespace).cmp(&(&b.function_id, &b.namespace))
+            }),
         }
 
-        FunctionResult::Success(FunctionsListResult { functions })
+        let rows: Vec<FunctionRow> = functions
+            .into_iter()
+            .map(|summary| FunctionRow::new(summary, input.fields.as_deref()))
+            .collect();
+        let version = rows_version(&rows);
+        let unchanged = input.known_version.as_deref() == Some(version.as_str());
+        FunctionResult::Success(FunctionsListResult {
+            functions: (!unchanged).then_some(rows),
+            version,
+            unchanged,
+        })
     }
 
     #[function(
@@ -2635,11 +2807,8 @@ mod tests {
             .await;
         match result {
             FunctionResult::Success(result) => {
-                let ids: Vec<&str> = result
-                    .functions
-                    .iter()
-                    .map(|f| f.function_id.as_str())
-                    .collect();
+                let functions = result.functions.expect("rows");
+                let ids: Vec<&str> = functions.iter().map(|f| f.function_id.as_str()).collect();
                 assert_eq!(ids, vec!["state::get", "restate::apply", "coder::move"]);
             }
             _ => panic!("expected functions_list success"),
@@ -2665,8 +2834,9 @@ mod tests {
             .await;
         match filtered {
             FunctionResult::Success(result) => {
-                assert_eq!(result.functions.len(), 1);
-                assert_eq!(result.functions[0].function_id, "user::visible");
+                let functions = result.functions.expect("rows");
+                assert_eq!(functions.len(), 1);
+                assert_eq!(functions[0].function_id, "user::visible");
             }
             _ => panic!("expected functions_list success"),
         }
@@ -2682,7 +2852,8 @@ mod tests {
             .await;
         match all {
             FunctionResult::Success(result) => {
-                assert_eq!(result.functions.len(), 2);
+                let functions = result.functions.expect("rows");
+                assert_eq!(functions.len(), 2);
             }
             _ => panic!("expected functions_list success"),
         }
@@ -2714,11 +2885,8 @@ mod tests {
             .await;
         match filtered {
             FunctionResult::Success(result) => {
-                let mut ids: Vec<&str> = result
-                    .functions
-                    .iter()
-                    .map(|f| f.function_id.as_str())
-                    .collect();
+                let functions = result.functions.expect("rows");
+                let mut ids: Vec<&str> = functions.iter().map(|f| f.function_id.as_str()).collect();
                 ids.sort_unstable();
                 assert_eq!(
                     ids,
@@ -2765,11 +2933,8 @@ mod tests {
             .await;
         match filtered {
             FunctionResult::Success(result) => {
-                let ids: Vec<&str> = result
-                    .functions
-                    .iter()
-                    .map(|f| f.function_id.as_str())
-                    .collect();
+                let functions = result.functions.expect("rows");
+                let ids: Vec<&str> = functions.iter().map(|f| f.function_id.as_str()).collect();
                 assert!(
                     !ids.contains(&"worker::on-config-change"),
                     "internal-tagged handler must be hidden by default: {ids:?}"
@@ -2790,11 +2955,8 @@ mod tests {
             .await;
         match all {
             FunctionResult::Success(result) => {
-                let ids: Vec<&str> = result
-                    .functions
-                    .iter()
-                    .map(|f| f.function_id.as_str())
-                    .collect();
+                let functions = result.functions.expect("rows");
+                let ids: Vec<&str> = functions.iter().map(|f| f.function_id.as_str()).collect();
                 assert!(
                     ids.contains(&"worker::on-config-change"),
                     "include_internal must surface the internal handler: {ids:?}"
@@ -2822,10 +2984,10 @@ mod tests {
             .await;
         match by_prefix {
             FunctionResult::Success(result) => {
-                assert_eq!(result.functions.len(), 2);
+                let functions = result.functions.expect("rows");
+                assert_eq!(functions.len(), 2);
                 assert!(
-                    result
-                        .functions
+                    functions
                         .iter()
                         .all(|f| f.function_id.starts_with("alpha::"))
                 );
@@ -2844,8 +3006,9 @@ mod tests {
             .await;
         match by_search {
             FunctionResult::Success(result) => {
-                assert_eq!(result.functions.len(), 1);
-                assert_eq!(result.functions[0].function_id, "alpha::two");
+                let functions = result.functions.expect("rows");
+                assert_eq!(functions.len(), 1);
+                assert_eq!(functions[0].function_id, "alpha::two");
             }
             _ => panic!("expected success"),
         }
@@ -2877,9 +3040,10 @@ mod tests {
             .await;
         match filtered {
             FunctionResult::Success(result) => {
-                assert_eq!(result.functions.len(), 1);
-                assert_eq!(result.functions[0].function_id, "state::get");
-                assert_eq!(result.functions[0].worker_name, "iii-state");
+                let functions = result.functions.expect("rows");
+                assert_eq!(functions.len(), 1);
+                assert_eq!(functions[0].function_id, "state::get");
+                assert_eq!(functions[0].worker_name.as_deref(), Some("iii-state"));
             }
             _ => panic!("expected success"),
         }
@@ -2916,15 +3080,231 @@ mod tests {
             .await;
         match filtered {
             FunctionResult::Success(result) => {
-                let ids: Vec<&str> = result
-                    .functions
-                    .iter()
-                    .map(|f| f.function_id.as_str())
-                    .collect();
+                let functions = result.functions.expect("rows");
+                let ids: Vec<&str> = functions.iter().map(|f| f.function_id.as_str()).collect();
                 assert_eq!(ids, vec!["http::fetch", "state::get"]);
             }
             _ => panic!("expected success"),
         }
+    }
+
+    async fn list(module: &EngineFunctionsWorker, input: Value) -> Value {
+        let input = serde_json::from_value(input).expect("a valid input");
+        match module.functions_list(input, None).await {
+            FunctionResult::Success(result) => serde_json::to_value(result).unwrap(),
+            _ => panic!("expected functions_list success"),
+        }
+    }
+
+    #[tokio::test]
+    async fn functions_list_leaves_the_rows_out_while_nothing_changed() {
+        let (engine, module) = setup_engine_and_module();
+        register_simple_function(&engine, "alpha::one", Some("first"));
+        register_simple_function(&engine, "beta::one", None);
+
+        let first = list(&module, serde_json::json!({})).await;
+        assert_eq!(first["functions"].as_array().unwrap().len(), 2);
+        assert!(first.get("unchanged").is_none(), "{first}");
+        let known = serde_json::json!({ "known_version": first["version"] });
+
+        let same = list(&module, known.clone()).await;
+        assert_eq!(
+            same,
+            serde_json::json!({ "version": first["version"], "unchanged": true })
+        );
+
+        // The same functions again, as after a worker restarted.
+        engine.functions.remove("default", "beta::one");
+        assert!(list(&module, known.clone()).await["functions"].is_array());
+        register_simple_function(&engine, "beta::one", None);
+        assert_eq!(list(&module, known.clone()).await["unchanged"], true);
+
+        // A new description is a change, and so is a version nobody handed out.
+        register_simple_function(&engine, "alpha::one", Some("changed"));
+        let changed = list(&module, known).await;
+        assert_eq!(changed["functions"][0]["description"], "changed");
+        assert_ne!(changed["version"], first["version"]);
+        let unknown = list(&module, serde_json::json!({ "known_version": "" })).await;
+        assert_eq!(unknown["functions"].as_array().unwrap().len(), 2);
+    }
+
+    /// A worker's name reaches the rows without a registry change, so a count
+    /// of those would call this list unchanged.
+    #[tokio::test]
+    async fn functions_list_version_follows_the_workers_name() {
+        let (engine, module) = setup_engine_and_module();
+        register_simple_function(&engine, "state::get", None);
+        let before = list(&module, serde_json::json!({})).await;
+        engine.upsert_runtime_worker(crate::worker_connections::RuntimeWorkerInfo {
+            id: "iii-state".to_string(),
+            name: "iii-state".to_string(),
+            description: None,
+            worker_type: "iii-state".to_string(),
+            connected_at: jiff::Timestamp::now(),
+            function_ids: vec!["state::get".to_string()],
+            internal: false,
+        });
+
+        let after = list(
+            &module,
+            serde_json::json!({ "known_version": before["version"] }),
+        )
+        .await;
+        assert_eq!(after["functions"][0]["worker_name"], "iii-state");
+
+        // Ids only, the name is not part of the answer.
+        let ids = serde_json::json!({ "fields": [] });
+        let version = list(&module, ids).await["version"].clone();
+        engine.upsert_runtime_worker(crate::worker_connections::RuntimeWorkerInfo {
+            id: "iii-state".to_string(),
+            name: "renamed".to_string(),
+            description: None,
+            worker_type: "iii-state".to_string(),
+            connected_at: jiff::Timestamp::now(),
+            function_ids: vec!["state::get".to_string()],
+            internal: false,
+        });
+        let ids = serde_json::json!({ "fields": [], "known_version": version });
+        assert_eq!(list(&module, ids).await["unchanged"], true);
+    }
+
+    #[tokio::test]
+    async fn functions_list_rows_carry_the_fields_asked_for() {
+        let (engine, module) = setup_engine_and_module();
+        register_simple_function(&engine, "alpha::one", Some("first"));
+
+        let row = |answer: Value| answer["functions"][0].clone();
+        let ids = row(list(&module, serde_json::json!({ "fields": [] })).await);
+        assert_eq!(
+            ids,
+            serde_json::json!({ "function_id": "alpha::one", "namespace": "default" })
+        );
+        let described = serde_json::json!({ "fields": ["function_id", "description"] });
+        assert_eq!(
+            row(list(&module, described).await),
+            serde_json::json!({
+                "function_id": "alpha::one", "namespace": "default", "description": "first"
+            })
+        );
+        // Without `fields`, the row is what it was before the option existed.
+        let all = row(list(&module, serde_json::json!({})).await);
+        let summary = module.list_function_summaries().await.remove(0);
+        assert_eq!(all, summary.into_notification_value());
+
+        let unknown = serde_json::json!({ "fields": ["schema"] });
+        assert!(serde_json::from_value::<FunctionsListInput>(unknown).is_err());
+    }
+
+    /// A worker without a name of its own is called `hostname:pid`, so its
+    /// restart changes the rows, unless they leave the name out.
+    #[tokio::test]
+    async fn functions_list_version_holds_across_a_restart_that_keeps_the_name() {
+        let (engine, module) = setup_engine_and_module();
+        register_simple_function(&engine, "state::get", None);
+        let run = |id: &str, name: &str| {
+            engine.upsert_runtime_worker(crate::worker_connections::RuntimeWorkerInfo {
+                id: id.to_string(),
+                name: name.to_string(),
+                description: None,
+                worker_type: "state".to_string(),
+                connected_at: jiff::Timestamp::now(),
+                function_ids: vec!["state::get".to_string()],
+                internal: false,
+            });
+        };
+        run("w", "state");
+        let named = list(&module, serde_json::json!({})).await["version"].clone();
+        run("w", "state");
+        assert_eq!(list(&module, serde_json::json!({})).await["version"], named);
+
+        run("w", "host:1");
+        let first = list(&module, serde_json::json!({})).await["version"].clone();
+        let unnamed = serde_json::json!({ "fields": ["description", "metadata"] });
+        let without = list(&module, unnamed.clone()).await["version"].clone();
+        run("w", "host:2");
+        assert_ne!(list(&module, serde_json::json!({})).await["version"], first);
+        assert_eq!(list(&module, unnamed).await["version"], without);
+    }
+
+    /// Every answer fits the schema the function publishes, short ones too.
+    #[tokio::test]
+    async fn functions_list_answers_match_their_schema() {
+        let (engine, module) = setup_engine_and_module();
+        register_simple_function(&engine, "alpha::one", None);
+        let schema = serde_json::to_value(schemars::schema_for!(FunctionsListResult)).unwrap();
+        let validator = jsonschema::validator_for(&schema).expect("a valid schema");
+        let full = list(&module, serde_json::json!({})).await;
+        let known = serde_json::json!({ "known_version": full["version"] });
+        for answer in [
+            full,
+            list(&module, known).await,
+            list(&module, serde_json::json!({ "fields": [] })).await,
+        ] {
+            let errors: Vec<String> = validator
+                .iter_errors(&answer)
+                .map(|error| error.to_string())
+                .collect();
+            assert!(errors.is_empty(), "{answer}: {errors:?}");
+        }
+    }
+
+    /// The order of an object's keys says nothing, so it is not in the version.
+    #[test]
+    fn rows_version_does_not_follow_the_order_of_keys() {
+        let row = |metadata: &str| FunctionRow {
+            function_id: "a::b".into(),
+            namespace: "default".into(),
+            worker_name: None,
+            description: None,
+            metadata: Some(serde_json::from_str(metadata).unwrap()),
+            args_format: None,
+            private: false,
+            observable: None,
+            observer_count: None,
+        };
+        let (one, two) = (row(r#"{"a":1,"b":2}"#), row(r#"{"b":2,"a":1}"#));
+        assert_eq!(rows_version(&[one]), rows_version(&[two]));
+    }
+
+    #[test]
+    fn rows_version_ignores_the_observer_count_alone() {
+        let row = FunctionRow {
+            function_id: "a::b".into(),
+            namespace: "default".into(),
+            worker_name: Some("w".into()),
+            description: Some("d".into()),
+            metadata: Some(serde_json::json!({ "k": 1 })),
+            args_format: Some(serde_json::json!({ "type": "object" })),
+            private: false,
+            observable: None,
+            observer_count: Some(1),
+        };
+        let version = |row: &FunctionRow| rows_version(std::slice::from_ref(row));
+        let counted = FunctionRow {
+            observer_count: Some(2),
+            ..row.clone()
+        };
+        assert_eq!(version(&row), version(&counted));
+
+        #[rustfmt::skip]
+        let changed = [
+            FunctionRow { function_id: "a::c".into(), ..row.clone() },
+            FunctionRow { namespace: "other".into(), ..row.clone() },
+            FunctionRow { worker_name: None, ..row.clone() },
+            FunctionRow { description: None, ..row.clone() },
+            FunctionRow { metadata: None, ..row.clone() },
+            FunctionRow { args_format: None, ..row.clone() },
+            FunctionRow { private: true, ..row.clone() },
+            FunctionRow { observable: Some(false), ..row.clone() },
+        ];
+        for other in &changed {
+            assert_ne!(version(&row), version(other), "{other:?}");
+        }
+        // Text cannot move from one field to the next unnoticed.
+        let (mut left, mut right) = (row.clone(), row.clone());
+        (left.worker_name, left.description) = (Some("ab".into()), Some("c".into()));
+        (right.worker_name, right.description) = (Some("a".into()), Some("bc".into()));
+        assert_ne!(version(&left), version(&right));
     }
 
     // ── functions_info service tests ────────────────────────────────────

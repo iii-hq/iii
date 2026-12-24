@@ -253,6 +253,42 @@ async fn functions_list_reports_the_namespace_each_function_is_registered_in() {
     );
 }
 
+/// The registry hands its entries out in no fixed order, and the version of a
+/// list follows the order of its rows: an id registered in several namespaces
+/// is listed by namespace.
+#[tokio::test]
+async fn functions_list_orders_an_id_by_its_namespaces() {
+    let (port, engine) = spawn_engine().await;
+    let namespaces = [
+        "golf", "alfa", "echo", "bravo", "hotel", "delta", "foxtrot", "charlie",
+    ];
+    let mut workers = Vec::new();
+    for (n, namespace) in namespaces.into_iter().enumerate() {
+        let name = format!("{namespace}-worker");
+        let pid = 4300 + n as u32;
+        workers.push(connect_worker(port, &name, Some(namespace), "state::get", pid).await);
+    }
+    let landed = eventually(|| {
+        namespaces
+            .iter()
+            .all(|namespace| engine.functions.get(namespace, "state::get").is_some())
+    })
+    .await;
+    assert!(landed, "every worker's function must register");
+
+    let result = call_engine_fn(&engine, "engine::functions::list", json!({})).await;
+    let listed: Vec<&str> = result["functions"]
+        .as_array()
+        .expect("functions array")
+        .iter()
+        .filter(|f| f["function_id"] == "state::get")
+        .map(|f| f["namespace"].as_str().expect("a namespace"))
+        .collect();
+    let mut sorted = namespaces.to_vec();
+    sorted.sort_unstable();
+    assert_eq!(listed, sorted);
+}
+
 /// Wire compatibility: a function registered by a worker that declared no
 /// namespace is reported as `default`, not omitted or blank.
 #[tokio::test]
@@ -471,6 +507,26 @@ async fn functions_list_rbac_allows_a_namespaced_function_matched_by_metadata_fi
         "a namespaced function whose metadata matches the session's `expose_functions` \
          filter must be visible; got: {result}"
     );
+
+    // A function hidden from the session changes nothing it can see, the
+    // version included.
+    let _secret = connect_worker_with_metadata(
+        port,
+        "secret-worker",
+        Some("orders"),
+        "secret::create",
+        4204,
+        Some(json!({ "scope": "secret" })),
+    )
+    .await;
+    let landed = eventually(|| engine.functions.get("orders", "secret::create").is_some()).await;
+    assert!(landed, "the hidden function must register");
+    let session = session_exposing_metadata(engine.clone(), "orders", "scope", "public");
+    let input = json!({ "known_version": result["version"] });
+    match call_engine_fn_raw(&engine, "engine::functions::list", input, Some(session)).await {
+        FunctionResult::Success(Some(answer)) => assert_eq!(answer["unchanged"], true, "{answer}"),
+        _ => panic!("functions::list should return a result"),
+    }
 }
 
 /// RBAC re-fetch, detail path (`engine::functions::info`). Same bug as the

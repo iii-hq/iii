@@ -270,7 +270,7 @@ adapter's surface, and only Compose calls it. Use
 
 | Call | Returns |
 |---|---|
-| `engine::functions::list` | Every function across all workers. Filter `prefix` / `search`. |
+| `engine::functions::list` | Every function across all workers. Filter `prefix` / `search`. `fields: []` for ids only; `known_version` to skip rows you already have. |
 | `engine::functions::info { function_id }` | One function's schemas, description, owning worker. |
 | `engine::workers::list` | Every WS-connected worker. |
 | `engine::observers::list` | Every observer: function, args, filters, target, state, fires. |
