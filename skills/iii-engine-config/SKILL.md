@@ -135,7 +135,8 @@ private function is observable by any session whose grants cover it. The engine'
 `target_function_id`, `args`, `filters`, and `metadata`; any other answer denies with `FORBIDDEN`.
 The `on_function_registration_function_id` hook receives `args_format`, `private`, and `observable`
 with the rest of the registration, and its answer may rewrite them. Sessions with a
-`middleware_function_id` get no local dispatch, so the middleware always runs. Check the
+`middleware_function_id` get no local dispatch, so the middleware always runs; neither do sessions
+whose auth result has a `caller_context`, which called functions read as `caller.context`. Check the
 rbac-proxy worker's docs for the version that forwards the observe messages.
 
 ## Directly supervised engine

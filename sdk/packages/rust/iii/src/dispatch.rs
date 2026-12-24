@@ -591,12 +591,13 @@ fn item(
 }
 
 /// The `caller` a report item carries: the call's context, without the
-/// `worker_id` and `worker_name` the engine stamps itself; `None` for a call
-/// made outside any handler.
+/// `worker_id`, `worker_name` and `context` the engine stamps itself; `None`
+/// for a call made outside any handler.
 fn report_caller(caller: &Caller) -> Option<Caller> {
     let caller = Caller {
         worker_id: None,
         worker_name: None,
+        context: None,
         ..caller.clone()
     };
     (caller != Caller::default()).then_some(caller)

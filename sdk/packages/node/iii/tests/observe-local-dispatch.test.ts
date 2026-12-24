@@ -459,11 +459,13 @@ describe("iii's delivery: local calls are evaluated and reported (v2 §4.4)", ()
     expect(items[1]).not.toHaveProperty('output')
   })
 
-  it('the caller of a call made inside a handler: that invocation, never worker_id / worker_name', async () => {
+  it('the caller of a call made inside a handler: that invocation, never worker_id / worker_name / context', async () => {
     const { sdk, socket } = await observed([observerInfo('all', 'audit::all', { capture: ['input', 'caller'] })])
-    sdk.registerFunction('checkout::confirm', async () =>
-      sdk.call({ function_id: 'payments::charge', payload: { amount: 5 } }),
-    )
+    let caller: unknown
+    sdk.registerFunction('checkout::confirm', async () => {
+      caller = sdk.currentInvocation()?.caller
+      return sdk.call({ function_id: 'payments::charge', payload: { amount: 5 } })
+    })
     socket.deliver(functionRegistered('checkout::confirm'))
     await settle()
     socket.deliver({
@@ -471,9 +473,16 @@ describe("iii's delivery: local calls are evaluated and reported (v2 §4.4)", ()
       invocation_id: 'inv-confirm',
       function_id: 'checkout::confirm',
       data: {},
-      caller: { worker_id: 'w-web', worker_name: 'web', function_id: 'web::submit', invocation_id: 'inv-web' },
+      caller: {
+        worker_id: 'w-web',
+        worker_name: 'web',
+        context: { session_id: 's-1' },
+        function_id: 'web::submit',
+        invocation_id: 'inv-web',
+      },
     })
     await settle()
+    expect(caller).toMatchObject({ worker_name: 'web', context: { session_id: 's-1' } })
     await fake.elapse(10)
     expect(reportedItems(socket).map((i) => i.caller)).toEqual([
       {

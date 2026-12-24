@@ -830,8 +830,9 @@ impl ObserverRegistry {
     ///
     /// A worker name is whatever a connection declares, so the two
     /// connections must also be the same principal: both on ports without
-    /// `rbac`, or both on RBAC ports with the same auth context, one that
-    /// names someone (an empty context names no one).
+    /// `rbac`, or both on RBAC ports with the same `context` and the same
+    /// `caller_context`, one of which names someone (an empty one names no
+    /// one).
     fn left_behind_by(&self, existing: &Arc<Observer>, worker: &WorkerConnection) -> bool {
         if existing.is_engine_owned() {
             return false;
@@ -845,7 +846,11 @@ impl ObserverRegistry {
             (Some(before), Some(now)) => match (&before.config.rbac, &now.config.rbac) {
                 (None, None) => true,
                 (Some(_), Some(_)) => {
-                    names_someone(&before.context) && before.context == now.context
+                    let named = names_someone(&before.context)
+                        || before.caller_context.as_deref().is_some_and(names_someone);
+                    named
+                        && before.context == now.context
+                        && before.caller_context == now.caller_context
                 }
                 _ => false,
             },

@@ -1339,8 +1339,8 @@ minimal overhead, so it can be used to skip events that are not being observed.
 </Tabs>
 
 Because the worker calls its own function, the call runs in-process
-([local dispatch](../using-iii/observers#local-dispatch)) and reaches the engine only when an
-observer's filters match.
+([local dispatch](../using-iii/observers#local-dispatch), where it is on) and reaches the engine
+only when an observer's filters match.
 
 ### Send an observer its initial state
 

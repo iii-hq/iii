@@ -200,19 +200,21 @@ class CallerParent(_WireModel):
     @classmethod
     def _strings_only(cls, data: Any) -> Any:
         if isinstance(data, dict):
-            keys = ("worker_id", "worker_name", "function_id", "invocation_id", "parent")
-            return {k: v for k, v in data.items() if k in keys and (k == "parent" or isinstance(v, str))}
+            keys = ("worker_id", "worker_name", "function_id", "invocation_id")
+            kept = {k: v for k, v in data.items() if k in keys and isinstance(v, str)}
+            return kept | {k: v for k in ("context", "parent") if isinstance(v := data.get(k), dict)}
         return data
 
 
 class CallerWire(CallerParent):
     """Who started an invocation (protocol.md §2.4).
 
-    ``worker_id`` / ``worker_name`` are stamped by the engine from the calling
-    connection; ``function_id`` / ``invocation_id`` / ``parent`` are asserted
-    by the calling SDK.
+    ``worker_id`` / ``worker_name`` / ``context`` are stamped by the engine from
+    the calling connection; ``function_id`` / ``invocation_id`` / ``parent`` are
+    asserted by the calling SDK.
     """
 
+    context: dict[str, Any] | None = None
     parent: CallerParent | None = None
 
     @field_validator("parent", mode="before")

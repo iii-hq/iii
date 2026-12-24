@@ -126,6 +126,7 @@ fn ensure_functions_registered() {
                             forbidden_functions: vec![],
                             allow_function_registration: true,
                             context: json!({ "role": "anonymous", "user_id": "anonymous" }),
+                            caller_context: None,
                             function_registration_prefix: None,
                         }),
                         Some("valid-token") => Ok(AuthResult {
@@ -134,6 +135,7 @@ fn ensure_functions_registered() {
                             forbidden_functions: vec![],
                             allow_function_registration: true,
                             context: json!({ "role": "admin", "user_id": "user-1" }),
+                            caller_context: None,
                             function_registration_prefix: None,
                         }),
                         Some("restricted-token") => Ok(AuthResult {
@@ -142,6 +144,7 @@ fn ensure_functions_registered() {
                             forbidden_functions: vec!["test::ew::echo".to_string()],
                             allow_function_registration: true,
                             context: json!({ "role": "restricted", "user_id": "user-2" }),
+                            caller_context: None,
                             function_registration_prefix: None,
                         }),
                         Some("prefix-token") => Ok(AuthResult {
@@ -150,6 +153,7 @@ fn ensure_functions_registered() {
                             forbidden_functions: vec![],
                             allow_function_registration: true,
                             context: json!({ "role": "prefixed", "user_id": "user-prefix" }),
+                            caller_context: None,
                             function_registration_prefix: Some("test-prefix".to_string()),
                         }),
                         _ => Err(iii_sdk::Error::Handler("invalid token".to_string())),

@@ -181,7 +181,7 @@ func reportCaller(c *Caller) *Caller {
 		return nil
 	}
 	out := &Caller{FunctionID: c.FunctionID, InvocationID: c.InvocationID, Parent: stripCaller(c.Parent)}
-	if *out == (Caller{}) {
+	if out.isZero() {
 		return nil
 	}
 	return out

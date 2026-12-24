@@ -1827,6 +1827,9 @@ async fn the_current_invocation_and_caller_propagation() {
         move |input: Value| {
             let iii = iii.clone();
             async move {
+                // what the engine said about the calling connection
+                let caller = current_invocation().unwrap().caller.unwrap();
+                assert_eq!(caller.context, Some(json!({ "session_id": "s-1" })));
                 // local nested call: its caller is this handler
                 iii.call(CallRequest::new("c::inner", input.clone()))
                     .await?;
@@ -1861,6 +1864,7 @@ async fn the_current_invocation_and_caller_propagation() {
         "type": "invokefunction", "invocation_id": "11111111-2222-4333-8444-555555555555",
         "function_id": "c::outer", "data": { "x": 1 },
         "caller": { "worker_id": "w-billing", "worker_name": "billing",
+                    "context": { "session_id": "s-1" },
                     "function_id": "billing::close", "invocation_id": "inv-b" },
         "observe_depth": 2,
         "activation": { "observer_id": "obs-1", "activation_id": "act-1" }
@@ -1881,6 +1885,7 @@ async fn the_current_invocation_and_caller_propagation() {
     assert_eq!(caller.worker_id.as_deref(), Some("w-1"));
     assert_eq!(caller.worker_name.as_deref(), Some("owner"));
     assert_eq!(caller.function_id.as_deref(), Some("c::outer"));
+    assert_eq!(caller.context, None, "only the engine states one");
     assert_eq!(
         caller.invocation_id.as_deref(),
         Some("11111111-2222-4333-8444-555555555555")

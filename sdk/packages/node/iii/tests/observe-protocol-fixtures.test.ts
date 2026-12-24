@@ -688,6 +688,16 @@ describe('engine → worker: the SDK decodes without loss', () => {
       activation: null,
     })
     expect(invoke).toEqual({ function_id: 'f', data: 1, caller: { worker_id: 'w', parent: { worker_id: 'p' } } })
+    // `context` is an object on the caller alone
+    const context = { session_id: 's-1' }
+    expect(wire.decodeCaller({ worker_id: 'w', context, parent: { worker_id: 'p', context } })).toEqual({
+      worker_id: 'w',
+      context,
+      parent: { worker_id: 'p' },
+    })
+    for (const malformed of ['s-1', ['s-1'], 1, null]) {
+      expect(wire.decodeCaller({ worker_id: 'w', context: malformed })).toEqual({ worker_id: 'w' })
+    }
   })
 })
 

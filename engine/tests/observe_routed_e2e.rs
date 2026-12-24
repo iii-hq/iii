@@ -2578,14 +2578,17 @@ async fn only_the_same_principal_takes_over_a_suspended_observer() {
     });
     let t = spawn_engine_with(ObserversConfig::default(), Some(rbac)).await;
     let trusted = unrestricted_listener(&t).await;
-    in_process(
-        &t.engine,
-        "test::auth",
-        |input| match input["query_params"]["user"].as_array() {
-            Some(user) => json!({ "context": { "user": user } }),
-            None => json!({}),
-        },
-    );
+    in_process(&t.engine, "test::auth", |input| {
+        let query = &input["query_params"];
+        let mut answer = json!({});
+        if query["user"].is_array() {
+            answer["context"] = json!({ "user": query["user"] });
+        }
+        if query["chat"].is_array() {
+            answer["caller_context"] = json!({ "chat": query["chat"] });
+        }
+        answer
+    });
     let _host = host(&t, "host", true, &["api::orders", "api::sink"]).await;
     let spec = |id: &str| observer(id, json!({ "function_id": "api::orders" }), "api::sink");
     async fn leave(t: &TestEngine, client: Client) {
@@ -2622,6 +2625,20 @@ async fn only_the_same_principal_takes_over_a_suspended_observer() {
 
     let mut alice = connect_query(&t, "watcher", true, "user=alice").await;
     alice.observe_active(spec("users")).await;
+
+    // Two chats of one user are two principals, and a chat alone is one.
+    let chats = [("user=eve&chat=1", "user=eve&chat=2"), ("chat=3", "chat=4")];
+    for (n, (own, other)) in chats.into_iter().enumerate() {
+        let id = format!("chat-{n}");
+        let mut chat = connect_query(&t, "agent", true, own).await;
+        chat.observe_active(spec(&id)).await;
+        leave(&t, chat).await;
+        let other = connect_query(&t, "agent", true, other).await;
+        refused(&t, other, &id, spec(&id)).await;
+        let mut back = connect_query(&t, "agent", true, own).await;
+        back.observe_active(spec(&id)).await;
+        leave(&t, back).await;
+    }
 }
 
 /// A reattach runs `rbac.on_observer_registration_function_id` again for each

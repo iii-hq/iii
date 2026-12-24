@@ -979,8 +979,8 @@ impl ObserverView {
     }
 }
 
-/// Who made an invocation. `worker_id` / `worker_name` are stamped by the
-/// engine from the calling connection; `function_id`, `invocation_id` and
+/// Who made an invocation. `worker_id` / `worker_name` / `context` are stamped
+/// by the engine from the calling connection; `function_id`, `invocation_id` and
 /// `parent` are asserted by the calling SDK.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Caller {
@@ -988,6 +988,13 @@ pub struct Caller {
     pub worker_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_name: Option<String>,
+    /// What the auth function of the calling worker's listener said about its
+    /// connection (`AuthResult.caller_context`): a caller cannot set it.
+    /// Absent when the auth function said nothing, on a listener without one,
+    /// on a call through an observer, and from an engine that does not support
+    /// it. Absent means unknown, never allowed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<Value>,
     /// The handler the call was made from; absent for a top-level call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub function_id: Option<String>,
@@ -1012,8 +1019,9 @@ pub struct ParentCaller {
 }
 
 impl Caller {
-    /// This caller without its own `parent`, as the `parent` of a call made
-    /// from the handler it invoked.
+    /// This caller without its own `parent` and `context` (only the engine
+    /// may state one), as the `parent` of a call made from the handler it
+    /// invoked.
     pub fn strip(&self) -> ParentCaller {
         ParentCaller {
             worker_id: self.worker_id.clone(),

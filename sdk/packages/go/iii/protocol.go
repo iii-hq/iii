@@ -256,11 +256,24 @@ func (m *InvokeFunctionMessage) UnmarshalJSON(data []byte) error {
 // from. Parent is the caller of that handler, one level only. Every field may be
 // empty: a top-level call has no function.
 type Caller struct {
-	WorkerID     string  `json:"worker_id,omitempty"`
-	WorkerName   string  `json:"worker_name,omitempty"`
-	FunctionID   string  `json:"function_id,omitempty"`
-	InvocationID string  `json:"invocation_id,omitempty"`
-	Parent       *Caller `json:"parent,omitempty"`
+	WorkerID   string `json:"worker_id,omitempty"`
+	WorkerName string `json:"worker_name,omitempty"`
+	// Context is what the auth function of the calling worker's listener said about its
+	// connection (AuthResult.CallerContext in package helpers/workerconnection), a JSON
+	// object stamped by the engine: a caller cannot set it, and a Parent has none. nil
+	// when the auth function said nothing, on a listener without one, on a call
+	// through an observer, and from an engine that does not support it. nil means
+	// unknown, never allowed.
+	Context      json.RawMessage `json:"context,omitempty"`
+	FunctionID   string          `json:"function_id,omitempty"`
+	InvocationID string          `json:"invocation_id,omitempty"`
+	Parent       *Caller         `json:"parent,omitempty"`
+}
+
+// isZero reports whether c names nothing.
+func (c *Caller) isZero() bool {
+	return c.WorkerID == "" && c.WorkerName == "" && c.Context == nil && c.FunctionID == "" &&
+		c.InvocationID == "" && c.Parent == nil
 }
 
 // Activation marks the invocation of an observer's target.
@@ -285,6 +298,9 @@ func decodeCaller(raw json.RawMessage, depth int) *Caller {
 	c.FunctionID, _ = jsonString(fields["function_id"])
 	c.InvocationID, _ = jsonString(fields["invocation_id"])
 	if depth == 0 {
+		if context := bytes.TrimSpace(fields["context"]); len(context) > 0 && context[0] == '{' {
+			c.Context = bytes.Clone(context)
+		}
 		c.Parent = decodeCaller(fields["parent"], 1)
 	}
 	return c

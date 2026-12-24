@@ -46,7 +46,7 @@ from iii.iii_types import (
     UnobserveMessage,
     WorkerRegisteredMessage,
 )
-from iii.observe_wire import decode_activation, decode_caller, decode_observe_depth
+from iii.observe_wire import decode_activation, decode_caller, decode_observe_depth, report_caller, strip_caller
 from iii.reporter import ReportInit, build_local_invocation_stats, encode_report_item, function_stats
 
 DIR = Path(__file__).resolve().parents[4] / "fixtures" / "protocol" / "observe"
@@ -727,6 +727,14 @@ def test_accepts_null_for_optional_fields_and_keeps_unknown_enum_values() -> Non
         {"worker_id": "w", "worker_name": 7, "parent": {"worker_id": "p", "parent": {"worker_id": "gp"}}}
     )
     assert caller == {"worker_id": "w", "parent": {"worker_id": "p"}}
+    # ``context`` is an object on the caller alone, and never sent on
+    context = {"session_id": "s-1"}
+    caller = decode_caller({"worker_id": "w", "context": context, "parent": {"worker_id": "p", "context": context}})
+    assert caller == {"worker_id": "w", "context": context, "parent": {"worker_id": "p"}}
+    assert strip_caller(caller) == {"worker_id": "w"}
+    assert report_caller(caller) == {"parent": {"worker_id": "p"}}
+    for malformed in ("s-1", ["s-1"], 1, None):
+        assert decode_caller({"worker_id": "w", "context": malformed}) == {"worker_id": "w"}
     assert decode_observe_depth(None) == 0 and decode_observe_depth("2") == 0 and decode_observe_depth(True) == 0
     assert decode_activation(None) is None and decode_activation({"activation_id": "x"}) is None
 

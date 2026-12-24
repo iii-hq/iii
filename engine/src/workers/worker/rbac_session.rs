@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use axum::http::{HeaderMap, Uri};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::engine::{Engine, EngineTrait};
@@ -52,7 +52,11 @@ pub struct Session {
     /// side to fail on.
     pub forbidden_functions: Vec<String>,
     pub allow_function_registration: bool,
+    /// For the middleware and the registration hooks only.
     pub context: Value,
+    /// For the functions this connection calls, as `caller.context`, and for
+    /// the observers of those calls.
+    pub caller_context: Option<Arc<Value>>,
     pub function_registration_prefix: Option<String>,
 }
 
@@ -69,7 +73,36 @@ pub(crate) struct AuthResult {
     #[serde(default = "default_context")]
     context: Value,
     #[serde(default)]
+    caller_context: Option<Map<String, Value>>,
+    #[serde(default)]
     function_registration_prefix: Option<String>,
+}
+
+/// The most `caller_context` may take as JSON text: every call of the session
+/// carries it.
+const MAX_CALLER_CONTEXT_BYTES: usize = 4096;
+
+impl AuthResult {
+    /// Decodes what the auth function returned. A `caller_context` that is not
+    /// an object, or is too large, refuses the session: dropping it would let
+    /// the connection in as one nobody vouched for.
+    fn decode(value: Value) -> Result<Self, ErrorBody> {
+        let auth: Self = serde_json::from_value(value)
+            .map_err(|e| ErrorBody::new("AUTH_ERROR", e.to_string()))?;
+        if let Some(context) = &auth.caller_context {
+            let bytes = serde_json::to_vec(context).map_or(usize::MAX, |text| text.len());
+            if bytes > MAX_CALLER_CONTEXT_BYTES {
+                return Err(ErrorBody::new(
+                    "AUTH_ERROR",
+                    format!(
+                        "caller_context takes {bytes} bytes; at most {MAX_CALLER_CONTEXT_BYTES} \
+                         are allowed"
+                    ),
+                ));
+            }
+        }
+        Ok(auth)
+    }
 }
 
 /// Auth result fields this engine ignores, with one warning per process.
@@ -115,6 +148,7 @@ impl Session {
                 forbidden_functions: vec![],
                 allow_function_registration: true,
                 context: json!({}),
+                caller_context: None,
                 function_registration_prefix: None,
             });
         };
@@ -138,7 +172,7 @@ impl Session {
         };
 
         warn_removed_fields(&value, &REMOVED_FIELDS_WARNED);
-        serde_json::from_value(value).map_err(|e| ErrorBody::new("AUTH_ERROR", e.to_string()))
+        AuthResult::decode(value)
     }
 }
 
@@ -173,6 +207,9 @@ pub async fn handle_session(
         forbidden_functions: auth.forbidden_functions,
         allow_function_registration: auth.allow_function_registration,
         context: auth.context,
+        caller_context: auth
+            .caller_context
+            .map(|context| Arc::new(Value::Object(context))),
         function_registration_prefix: auth.function_registration_prefix,
     })
 }
@@ -227,6 +264,35 @@ mod tests {
         .expect("authenticates");
         assert_eq!(auth.allowed_functions, vec!["orders::create".to_string()]);
         assert!(!auth.allow_function_registration);
+    }
+
+    #[test]
+    fn a_caller_context_is_an_object_of_bounded_size() {
+        let decode = |context: Value| AuthResult::decode(json!({ "caller_context": context }));
+
+        let auth = decode(json!({ "session_id": "s-1" })).expect("an object");
+        assert_eq!(auth.caller_context.unwrap()["session_id"], "s-1");
+        // Left out or `null`: nothing is known about the caller.
+        assert!(decode(Value::Null).unwrap().caller_context.is_none());
+        assert!(
+            AuthResult::decode(json!({}))
+                .unwrap()
+                .caller_context
+                .is_none()
+        );
+
+        // `{"k":"..."}` is 8 bytes around the text.
+        let sized = |bytes: usize| json!({ "k": "x".repeat(bytes - 8) });
+        assert!(decode(sized(MAX_CALLER_CONTEXT_BYTES)).is_ok());
+        for refused in [
+            json!("s-1"),
+            json!(["s-1"]),
+            json!(1),
+            sized(MAX_CALLER_CONTEXT_BYTES + 1),
+        ] {
+            let error = decode(refused).expect_err("refused");
+            assert_eq!(error.code, "AUTH_ERROR");
+        }
     }
 
     /// The removed fields log one warning, naming them and what gates event
