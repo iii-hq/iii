@@ -1540,6 +1540,146 @@ async function f() {
     );
 }
 
+/// The class `Store` with `save` under `@audit` or `@route(routes)`, and that decorator.
+fn audited(audit: &str) -> String {
+    let used = match audit.contains("function route(") {
+        true => "route(routes)",
+        false => "audit",
+    };
+    format!(
+        "
+function logged(save) {{
+  return function (...given) {{
+    gone()
+    return save.apply(this, given)
+  }}
+}}
+{audit}
+class Store {{
+  @{used}
+  save() {{
+    return 1
+  }}
+}}
+const store = new Store()
+async function f() {{
+  return store.save()
+}}
+"
+    )
+}
+
+/// A decorator writes the descriptor by another name than the one of its parameter.
+#[test]
+fn a_decorator_of_typescript_that_writes_by_another_name() {
+    let mut wrong = Vec::new();
+    for audit in [
+        "function audit(target, key, descriptor) {\n  let other = descriptor\n  other = descriptor\n  other.value = logged(other.value)\n}",
+        "function audit(...args) {\n  const [target, key, descriptor] = args\n  descriptor.value = logged(descriptor.value)\n}",
+        "function audit(...args) {\n  args[2].value = logged(args[2].value)\n}",
+        "function audit() {\n  arguments[2].value = logged(arguments[2].value)\n}",
+        "function audit(target, key, { descriptor }) {\n  descriptor.get = logged(descriptor.get)\n}",
+        "function audit(...args) {\n  args[0][args[1]] = logged(args[0][args[1]])\n}",
+        "let last\nfunction audit(target, key, descriptor) {\n  last = descriptor\n  last.value = logged(last.value)\n}",
+        "function audit(target, key, descriptor) {\n  let other\n  other = descriptor\n  other.value = logged(other.value)\n}",
+        "function audit(context) {\n  const { descriptor } = context\n  descriptor.value = logged(descriptor.value)\n}",
+        "function audit(target, key, descriptor) {\n  descriptor.value! = logged(descriptor.value)\n}",
+        "function audit(target, key) {\n  (target[key] as any) = logged(target[key])\n}",
+        "function audit(target, key, descriptor?: any) {\n  descriptor!.value = logged(descriptor!.value)\n}",
+        "function audit(target, key, descriptor) {\n  (descriptor as any).value = logged(descriptor.value)\n}",
+    ] {
+        let code = format!("{JAVASCRIPT}{}", audited(audit));
+        if found(&[("a.ts", code)], &["gone()"]).is_empty() {
+            wrong.push(audit);
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Another write of a decorator gives no code to the function under it.
+#[test]
+fn a_decorator_of_typescript_that_writes_something_else() {
+    let mut wrong = Vec::new();
+    for audit in [
+        "function audit(...args) {\n  const text = 'body'\n  args[2].enumerable = true\n}",
+        "function audit(target, key, descriptor) {\n  const text = 'body'\n  let other = descriptor\n  other = descriptor\n  other.enumerable = false\n}",
+        "const names = {}\nfunction audit(target, key, descriptor) {\n  const text = 'body'\n  names[key] = logged(kept)\n}",
+        "const routes = {}\nfunction route(routes) {\n  return (target, key, descriptor) => {\n    const text = 'body'\n    routes[key] = logged(target)\n  }\n}",
+        "class Registry { static items = {} }\nfunction audit(target, key, descriptor) {\n  const text = 'body'\n  Registry.items[key] = logged(target)\n}",
+        "const { routes } = kept\nfunction audit(target, key, descriptor) {\n  const text = 'body'\n  routes[key] = logged(target)\n}",
+        "let routes = {}\nif (kept) routes = kept\nfunction audit(target, key, descriptor) {\n  const text = 'body'\n  routes[key] = logged(target)\n}",
+        "const cache = { value: null }\nfunction audit(...args) {\n  const text = 'body'\n  const [, key] = args\n  cache.value = key\n}",
+    ] {
+        let code = format!("{JAVASCRIPT}{}", audited(audit));
+        let found = found(&[("a.ts", code)], &["gone()", "'body'"]);
+        if !found.is_empty() {
+            wrong.push((audit, found));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A decorator of Python that writes the function into a registry, and one that gives what it wrote.
+#[test]
+fn a_decorator_of_python_that_keeps_the_function() {
+    let mut wrong = Vec::new();
+    for (runs, audit, used) in [
+        (
+            false,
+            "def tool(registry):\n    def deco(call):\n        registry[call.__name__] = logged(call)\n        return call\n    return deco",
+            "tool({})",
+        ),
+        (
+            false,
+            "def audit(call):\n    audit.registry[call.__name__] = logged(call)\n    return call\n\n\naudit.registry = {}",
+            "audit",
+        ),
+        (
+            false,
+            "class Registry:\n    items = {}\n\n\ndef audit(call):\n    Registry.items[call.__name__] = logged(call)\n    return call",
+            "audit",
+        ),
+        (
+            false,
+            "class Registry:\n    def tool(self, call):\n        self.tools[call.__name__] = logged(call)\n        return call\n\n\nregistry = Registry()",
+            "registry.tool",
+        ),
+        (
+            false,
+            "class Registry:\n    @classmethod\n    def tool(cls, call):\n        cls.last = logged(call)\n        return call",
+            "Registry.tool",
+        ),
+        (
+            true,
+            "class Registry:\n    def tool(self, call):\n        self.last = logged(call)\n        return self.last\n\n\nregistry = Registry()",
+            "registry.tool",
+        ),
+    ] {
+        let code = format!(
+            "{PYTHON}
+def logged(save):
+    gone()
+    return save
+
+
+{audit}
+
+
+@{used}
+async def f():
+    return 1
+
+
+worker.register_function('w::f', f)
+"
+        );
+        if found(&[("a.py", code)], &["  gone()"]).is_empty() == runs {
+            wrong.push(audit);
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 #[test]
 fn a_new_object_of_python_runs_its_methods() {
     let methods = |name: &str, code: &str, of: &str| {

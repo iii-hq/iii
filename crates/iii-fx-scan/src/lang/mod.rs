@@ -328,6 +328,21 @@ impl Lang {
         }
     }
 
+    /// The scope of the nearest declaration of a name, or the file. JavaScript and Python only.
+    pub(crate) fn scope_of<'a>(self, scopes: &Scopes<'a>, name: N<'a>) -> Option<N<'a>> {
+        match self {
+            _ if name.kind() != "identifier" => None,
+            Lang::JavaScript => Some(javascript::declaring(scopes, name, &name.text())),
+            Lang::Python => Some(python::bound_in(scopes, name, &name.text()).1),
+            _ => None,
+        }
+    }
+
+    /// The parameter of a Python method that has its object or its class (see [`python::receiver`]).
+    pub(crate) fn receiver(self, function: N) -> Option<String> {
+        (self == Lang::Python).then(|| python::receiver(function))?
+    }
+
     /// What the top of a file declares `name` as. JavaScript and Python only.
     pub(crate) fn at_top<'a>(self, scopes: &Scopes<'a>, name: &str) -> Bound<'a> {
         match self {

@@ -59,7 +59,7 @@ pub(super) fn engine_calls<'a>(scopes: &Scopes<'a>) -> Vec<(N<'a>, Vec<Asked<'a>
             });
             continue;
         }
-        if !is_client_call(scopes, function) || method == "call" && is_this(function, first) {
+        if !is_client_call(scopes, function) {
             continue;
         }
         // The code of `bump.call` is in the file: a request that `bump.call(r)` names is one
@@ -88,14 +88,6 @@ pub(super) fn engine_calls<'a>(scopes: &Scopes<'a>) -> Vec<(N<'a>, Vec<Asked<'a>
         out.push((node, asked));
     }
     out
-}
-
-/// The first argument of a call is the object of the method that it calls, and no request:
-/// `store.quiet.call(store)`.
-fn is_this(function: N, first: N) -> bool {
-    let method = function.field("object").map(inside);
-    let object = method.and_then(|method| method.field("object")).map(inside);
-    object.is_some_and(|object| object.text() == inside(first).text())
 }
 
 /// The function of a call is `call` or `trigger` of an object: `iii.call`,
