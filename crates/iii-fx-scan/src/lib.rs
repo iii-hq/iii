@@ -293,6 +293,9 @@ pub struct Doubt {
     pub line: usize,
     /// Why, as one sentence.
     pub why: String,
+    /// No function has the code: each one is at most `declared`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub limits: bool,
 }
 
 /// Code that waits for a message of a function: a task of the worker, or the start.

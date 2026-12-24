@@ -1567,6 +1567,7 @@ pub fn build_list(runs: &Runs) -> (Obj, Vec<Fault>, Vec<String>) {
                 .flat_map(|t| sights[t].blind.iter().cloned())
                 .chain(needs_case.then(|| NEEDS_CASE.to_string()))
                 .chain(needs_answer.then(|| NEEDS_ANSWER.to_string()))
+                .chain(plan.limits.iter().cloned())
                 .chain(runs.not_told(function_id))
                 .chain(not_clear)
                 .chain(runs.not_shown(function_id))
@@ -2505,6 +2506,49 @@ mod tests {
             let seen = format!("{:?}", part["not_seen"]);
             assert!(seen.contains(why), "{seen}");
         }
+    }
+
+    /// The scan does not know which function has some code of the worker: no function is `confirmed`,
+    /// and the list of each one says why.
+    #[test]
+    fn code_of_no_known_function_holds_each_function() {
+        use iii_fx_coverage::{FileTotal, Tool};
+        let why = "src/a.ts:9: the scan does not know which code this option runs";
+        let entry = |limits: &[&str]| {
+            let spans = vec![("src/a.ts".to_string(), 1, 3)];
+            let plan = Plan {
+                name: "w".into(),
+                handlers: Some([("w::b".to_string(), spans)].into()),
+                limits: limits.iter().map(|why| why.to_string()).collect(),
+                ..Plan::default()
+            };
+            let function = super::super::run::Function {
+                cases: 1,
+                ..Default::default()
+            };
+            let total = FileTotal {
+                lines: 3,
+                ran: 3,
+                ..Default::default()
+            };
+            let run = RunResult {
+                functions: [("w::b".to_string(), function)].into_iter().collect(),
+                coverage: Some(Coverage {
+                    tool: Tool::V8,
+                    files: [("src/a.ts".to_string(), total)].into(),
+                }),
+                ..RunResult::default()
+            };
+            let (list, _, _) = build_list(&plan, &run);
+            let entry = list["functions"].as_obj().expect("functions")["w::b"].clone();
+            let entry = entry.as_obj().expect("an entry").clone();
+            let not_seen = entry.get("not_seen").map(|texts| format!("{texts:?}"));
+            (entry["grade"].as_str().map(str::to_string), not_seen)
+        };
+        assert_eq!(entry(&[]), (Some("confirmed".to_string()), None));
+        let (grade, not_seen) = entry(&[why]);
+        assert_eq!(grade.as_deref(), Some("declared"));
+        assert!(not_seen.expect("a reason").contains(why));
     }
 
     /// A function with no case is not `confirmed`, also when the run holds calls of

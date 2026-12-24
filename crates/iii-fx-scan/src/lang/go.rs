@@ -407,10 +407,15 @@ fn head(call: N) -> Option<N> {
     None
 }
 
-/// A scope around `node` declares `name` before it: a parameter, a
+/// A scope around `node` declares `name` before it (see [`declaring`]).
+pub(super) fn shadowed(node: N, name: &str) -> bool {
+    declaring(node, name).is_some()
+}
+
+/// The nearest scope around `node` that declares `name` before it: a parameter, a
 /// receiver, a named result, `:=`, `var`, `const`, `type`, a variable of
 /// `for`, `range`, `select` or a type switch.
-fn shadowed(node: N, name: &str) -> bool {
+pub(super) fn declaring<'a>(node: N<'a>, name: &str) -> Option<N<'a>> {
     let at = node.start();
     let mut part = node.parent();
     while let Some(scope) = part {
@@ -432,11 +437,11 @@ fn shadowed(node: N, name: &str) -> bool {
             }
         }
         if local.iter().any(|declared| declared == name) {
-            return true;
+            return Some(scope);
         }
         part = scope.parent();
     }
-    false
+    None
 }
 
 /// The names that a statement declares in its block.

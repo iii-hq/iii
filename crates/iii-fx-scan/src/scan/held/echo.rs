@@ -32,9 +32,11 @@ use crate::lang::is_of_rust_sdk;
 use crate::source::rust_string;
 
 const COMMENTS: &[&str] = &["comment"];
-/// The methods of `RegisterFunction` that only describe the function.
+/// The methods of `RegisterFunction` that only describe the function. Not `trace_payloads_when`: a
+/// call runs its code.
 const BUILDER: &str = "
-    args_format args_format_value description metadata private request_format response_format";
+    args_format args_format_value description local_dispatch metadata private request_format
+    response_format trace_payloads";
 const DERIVED: &str = "Clone Copy Debug Default Eq Hash Ord PartialEq PartialOrd";
 /// The traits of `std` that `serde` can run: `#[serde(default)]`, or a key of a map.
 const RUN: &str = "Clone Default Eq Hash Ord PartialEq PartialOrd";

@@ -1,0 +1,348 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+//! A member that keeps the result of a call: `self.put = logged(save)`, and then `self.put(x)`.
+
+use iii_fx_scan::scan;
+
+const PYTHON: &str = "
+import functools
+from iii import register_worker
+worker = register_worker('x')
+
+
+def logged(call):
+    'the wrapper'
+    def inner(x):
+        gone()
+        return call(x)
+    return inner
+
+
+def retry(times):
+    def around(call):
+        def inner(x):
+            gone()
+            return call(x)
+        return inner
+    return around
+
+
+def through(call=None):
+    return lambda other: call(other)
+
+
+def connect(url):
+    gone()
+    return {'url': url}
+
+
+def save(x):
+    return x
+";
+
+const TYPESCRIPT: &str = "
+import { registerWorker } from 'iii-sdk'
+import library from 'library'
+const iii = registerWorker('x')
+function logged(call: any) {
+  return (x: any) => {
+    gone()
+    return call(x)
+  }
+}
+function retry(times: number) {
+  return (call: any) => (x: any) => {
+    gone()
+    return call(x)
+  }
+}
+function through(...calls: any[]) {
+  return (call: any) => calls.reduce((last, next) => next(last), call)
+}
+function connect(url: any) {
+  gone()
+  const names = [url].map((one) => one.name)
+  return { names, on(x: any) { return x } }
+}
+function save(x: any) {
+  return x
+}
+";
+
+/// The code of `w::f` has a line with `gone()`. The folder has `files`: (name, code).
+fn has_gone(files: &[(&str, &str)]) -> bool {
+    let folder = tempfile::tempdir().expect("a folder");
+    let package = r#"{ "name": "w", "dependencies": { "iii-sdk": "1" } }"#;
+    std::fs::write(folder.path().join("package.json"), package).expect("write");
+    for (name, code) in files {
+        std::fs::write(folder.path().join(name), code).expect("write");
+    }
+    let scan = scan(folder.path(), None).expect("the scan");
+    scan.functions["w::f"].iter().any(|(file, first, last)| {
+        let (_, code) = files.iter().find(|(name, _)| name == file).expect("a file");
+        let mut lines = code.lines().skip(first - 1).take(last + 1 - first);
+        lines.any(|line| line.contains("gone()"))
+    })
+}
+
+/// The programs where [`has_gone`] is not `wanted`. `call`: what `w::f` does.
+fn wrong<'t>(name: &str, programs: &[(&'t str, &str)], wanted: bool) -> Vec<&'t str> {
+    let is_wrong = |(code, call): &&(&str, &str)| {
+        let whole = match name {
+            "a.py" => format!(
+                "{PYTHON}{code}\n\ndef f(x):\n    return {call}\nworker.register_function('w::f', f)\n"
+            ),
+            _ => format!(
+                "{TYPESCRIPT}{code}\niii.registerFunction('w::f', async (x: any) => {{\n  return {call}\n}})\n"
+            ),
+        };
+        has_gone(&[(name, &whole)]) != wanted
+    };
+    (programs.iter().filter(is_wrong))
+        .map(|(code, _)| *code)
+        .collect()
+}
+
+/// A class with `init` in its constructor, and `run`.
+fn python(init: &str, run: &str) -> String {
+    format!(
+        "class Store:\n    def __init__(self, call=None):\n        {init}\n    def run(self, x):\n        return {run}\nstore = Store(save)"
+    )
+}
+
+fn typescript(init: &str, run: &str) -> String {
+    format!(
+        "class Store {{\n  constructor(call?: any) {{\n    {init}\n  }}\n  run(x: any) {{\n    return {run}\n  }}\n}}\nconst store = new Store(save)"
+    )
+}
+
+#[test]
+fn a_member_of_python_that_keeps_a_wrapper() {
+    let of = |init, run| python(init, run);
+    let classes = [
+        of("self.put = logged(save)", "self.put(x)"),
+        of("self.put = logged(call)", "self.put(x)"),
+        of("self.put = retry(3)(save)", "self.put(x)"),
+        of("self.put = through(logged)(save)", "self.put(x)"),
+        of("self.put = through(call=logged)(save)", "self.put(x)"),
+        of("self.put = functools.partial(logged)(save)", "self.put(x)"),
+        of("self.put = call or logged(save)", "self.put(x)"),
+        of("self.put: object = logged(save)", "self.put(x)"),
+        of("setattr(self, 'put', logged(save))", "self.put(x)"),
+        of("put = logged(save)\n        self.put = put", "self.put(x)"),
+        of(
+            "self.one = logged(save)\n        self.put = self.one",
+            "self.put(x)",
+        ),
+        // The method gives the member to other code.
+        of("self.put = logged(save)", "list(map(self.put, [x]))"),
+        of("self.put = logged(save)", "[put(x) for put in [self.put]]"),
+    ];
+    let mut programs: Vec<(&str, &str)> =
+        (classes.iter().map(|code| (code.as_str(), "store.run(x)"))).collect();
+    programs.extend([
+        (classes[0].as_str(), "store.put(x)"),
+        ("class Store:\n    put = staticmethod(logged(save))\nstore = Store()", "store.put(x)"),
+        ("class Store:\n    put = logged(save)\nstore = Store()", "store.put(x)"),
+        (
+            "class Store:\n    def open(self):\n        self.put = logged(save)\nstore = Store()\nstore.open()",
+            "store.put(x)",
+        ),
+        ("table = {'put': logged(save)}", "table['put'](x)"),
+        ("from types import SimpleNamespace\nstore = SimpleNamespace(put=logged(save))", "store.put(x)"),
+        (
+            "class Store:\n    def around(self, call):\n        def inner(x):\n            gone()\n            return call(x)\n        return inner\n    def __init__(self):\n        self.put = self.around(save)\nstore = Store()",
+            "store.put(x)",
+        ),
+        (
+            "def twice(call):\n    return logged(call)\nclass Store:\n    put = twice(save)\nstore = Store()",
+            "store.put(x)",
+        ),
+    ]);
+    assert_eq!(wrong("a.py", &programs, true), [""; 0]);
+}
+
+#[test]
+fn a_member_of_typescript_that_keeps_a_wrapper() {
+    let of = |init, run| typescript(init, run);
+    let classes = [
+        of("this.put = logged(save)", "this.put(x)"),
+        of("this.put = logged(call)", "this.put(x)"),
+        of("this.put = retry(3)(save)", "this.put(x)"),
+        of("this.put = through(logged)(save)", "this.put(x)"),
+        of(
+            "this.put = through(save, logged)(save)(save)",
+            "this.put(x)",
+        ),
+        of(
+            "const wrap = through(logged); this.put = wrap(save)",
+            "this.put(x)",
+        ),
+        of("this.put = library(logged)(save)", "this.put(x)"),
+        of("this.put = call ?? logged(save)", "this.put(x)"),
+        of(
+            "this.one = logged(save); this.put = this.one",
+            "this.put(x)",
+        ),
+        of("this.put = logged(save)", "this.put.call(this, x)"),
+        of("this.put = logged(save)", "[x].map(this.put)"),
+        of("this.put = logged(save)", "[this.put].map((put) => put(x))"),
+    ];
+    let mut programs: Vec<(&str, &str)> =
+        (classes.iter().map(|code| (code.as_str(), "store.run(x)"))).collect();
+    programs.extend([
+        ("class Store {\n  put = logged(save)\n}\nconst store = new Store()", "store.put(x)"),
+        (
+            "class Store {\n  #put = logged(save)\n  run(x: any) {\n    return this.#put(x)\n  }\n}\nconst store = new Store()",
+            "store.run(x)",
+        ),
+        ("class Store {\n  static put = logged(save)\n}", "Store.put(x)"),
+        ("const store = { put: logged(save) }", "store.put(x)"),
+        ("const put = logged(save)\nconst store = { put }", "store.put(x)"),
+        ("const store: any = {}\nstore.put = logged(save)", "store.put(x)"),
+        (
+            "class Store {\n  put: any\n  constructor() {\n    this.put = this.around(save)\n  }\n  around(call: any) {\n    return (x: any) => {\n      gone()\n      return call(x)\n    }\n  }\n}\nconst store = new Store()",
+            "store.put(x)",
+        ),
+        (
+            "const all = (...steps: any[]) => steps.reduce((first, next) => (x: any) => {\n  gone()\n  return next(first(x))\n})\nconst store = { put: all(save, save) }",
+            "store.put(x)",
+        ),
+    ]);
+    assert_eq!(wrong("a.ts", &programs, true), [""; 0]);
+}
+
+/// The other forms of a function that gives a function: (its code, the value of the member).
+#[test]
+fn the_functions_that_give_the_value_of_a_member() {
+    let python: Vec<String> = [
+        ("def make(call):\n    return retry(3)(call)", "make(save)"),
+        ("def make(call):\n    wrap = retry(3)\n    return wrap(call)", "make(save)"),
+        ("def make(call, all=True):\n    if not all:\n        return call\n    return logged(call)", "make(save)"),
+        ("def make(call):\n    out = call\n    out = logged(out)\n    return out", "make(save)"),
+        ("def make(call):\n    return lambda x: gone() or call(x)", "make(save)"),
+        ("def other(x):\n    gone()\ndef make(call):\n    return other if call else call", "make(save)"),
+        ("known = {}\ndef make(name):\n    if name not in known:\n        known[name] = logged(save)\n    return known[name]", "make('a')"),
+        ("known = {}\ndef make(name):\n    known.setdefault(name, logged(save))\n    return known.get(name)", "make('a')"),
+        ("from functools import partial\ndef run(call, x):\n    gone()\n    return call(x)\ndef make(call):\n    return partial(run, call)", "make(save)"),
+        ("class Job:\n    def go(self, x):\n        gone()\ndef make():\n    return Job().go", "make()"),
+        ("wrap = retry(3)", "wrap(save)"),
+        ("ready = logged(save)\ndef make():\n    return ready", "make()"),
+        ("class Kit:\n    def __init__(self):\n        self.wrap = retry(3)\nkit = Kit()", "kit.wrap(save)"),
+        ("class Kit:\n    def __init__(self):\n        self.ready = logged(save)\n    def make(self):\n        return self.ready\nkit = Kit()", "kit.make()"),
+    ]
+    .iter()
+    .map(|(maker, value)| format!("{maker}\n{}", python(&format!("self.put = {value}"), "self.put(x)")))
+    .collect();
+    let programs: Vec<_> = python
+        .iter()
+        .map(|code| (code.as_str(), "store.run(x)"))
+        .collect();
+    assert_eq!(wrong("a.py", &programs, true), [""; 0]);
+
+    let typescript: Vec<String> = [
+        ("const make = (call: any) => retry(3)(call)", "make(save)"),
+        ("function make(call: any) {\n  const wrap = retry(3)\n  return wrap(call)\n}", "make(save)"),
+        ("function make(call: any, all = true) {\n  if (!all) return call\n  return logged(call)\n}", "make(save)"),
+        ("function make(call: any) {\n  return inner\n  function inner(x: any) {\n    gone()\n    return call(x)\n  }\n}", "make(save)"),
+        ("const known: any = {}\nfunction make(name: string) {\n  known[name] ??= logged(save)\n  return known[name]\n}", "make('a')"),
+        ("const known = new Map()\nfunction make(name: string) {\n  if (!known.has(name)) known.set(name, logged(save))\n  return known.get(name)\n}", "make('a')"),
+        ("class Job {\n  go(x: any) {\n    gone()\n  }\n}\nfunction make() {\n  const job = new Job()\n  return job.go.bind(job)\n}", "make()"),
+        ("function make(call: any) {\n  const put = logged(call)\n  return { put }\n}", "make(save).put"),
+        ("function make(call: any) {\n  return new Promise<any>((resolve) => {\n    call(() => resolve((x: any) => {\n      gone()\n    }))\n  })\n}", "make(save)"),
+        ("async function make(call: any) {\n  const opened = new Promise<any>((resolve) => resolve(logged(call)))\n  return await opened\n}", "make(save)"),
+        ("let ready: any\nfunction make() {\n  return (ready ??= logged(save))\n}", "make()"),
+        ("const make = (call: any) => new Proxy(call, { apply() { gone() } })", "make(save)"),
+        ("", "(0, logged)(save)"),
+        ("", "logged(save).bind(null)"),
+        ("const wrap = retry(3)", "wrap(save)"),
+        ("let ready: any = null\nfunction make() {\n  return ready\n}\nready = logged(save)", "make()"),
+        ("function make(call: any) {\n  const out = (() => {\n    return (x: any) => {\n      gone()\n      return call(x)\n    }\n  })()\n  return out\n}", "make(save)"),
+        ("interface Send {\n  (x: any): any\n}\nfunction make(call: any): Send {\n  return logged(call)\n}", "make(save)"),
+        ("interface Row {\n  id: string\n}\nfunction make(call: any): Row {\n  return logged(call) as any\n}", "make(save)"),
+        ("let last: Promise<any> = Promise.resolve()\nfunction lock(work: () => Promise<any>) {\n  const now = last.catch(() => {}).then(work)\n  last = now\n  return now\n}\nconst make = (call: any) => lock(async () => logged(call))", "make(save)"),
+    ]
+    .iter()
+    .map(|(maker, value)| format!("{maker}\n{}", typescript(&format!("this.put = {value}"), "this.put(x)")))
+    .collect();
+    let programs: Vec<_> = typescript
+        .iter()
+        .map(|code| (code.as_str(), "store.run(x)"))
+        .collect();
+    assert_eq!(wrong("a.ts", &programs, true), [""; 0]);
+}
+
+/// The wrapper is in another file.
+#[test]
+fn a_member_that_keeps_a_wrapper_of_another_file() {
+    let python = "from iii import register_worker\nfrom wraps import logged\nworker = register_worker('x')\n\nclass Store:\n    def __init__(self):\n        self.put = logged(abs)\nstore = Store()\n\ndef f(x):\n    return store.put(x)\nworker.register_function('w::f', f)\n";
+    assert!(has_gone(&[("a.py", python), ("wraps.py", PYTHON)]));
+    let typescript = "import { registerWorker } from 'iii-sdk'\nimport { logged } from './wraps'\nconst iii = registerWorker('x')\nconst store = { put: logged(String) }\niii.registerFunction('w::f', async (x: any) => store.put(x))\n";
+    let wraps = TYPESCRIPT.replace("function logged", "export function logged");
+    assert!(has_gone(&[("a.ts", typescript), ("wraps.ts", &wraps)]));
+}
+
+/// The member keeps no function of the worker, or the function only reads it.
+#[test]
+fn a_member_that_keeps_another_result() {
+    let registry = |write| {
+        format!(
+            "class Store:\n    def __init__(self):\n        self.tools = {{}}\n    def tool(self, call):\n        {write} = logged(call)\n        return call\nstore = Store()\n@store.tool\ndef put(x):\n    return x"
+        )
+    };
+    let (one, last) = (registry("self.tools[call.__name__]"), registry("self.last"));
+    let (data, given) = (
+        python("self.db = connect('x')", "self.db.get(x)"),
+        python("self.db = connect('x')", "print(self.db)"),
+    );
+    let rows = format!(
+        "def load(x):\n    gone()\n    return sorted(x, key=lambda row: row.id)\n{}",
+        python("self.rows = load([])", "print(self.rows)")
+    );
+    let client = format!(
+        "import kit\ndef load(x):\n    gone()\n    return kit.Client(x)\n{}",
+        python("self.kit = load('x')", "print(self.kit)")
+    );
+    let programs = [
+        (one.as_str(), "put(x)"),
+        (last.as_str(), "put(x)"),
+        (data.as_str(), "store.run(x)"),
+        (given.as_str(), "store.run(x)"),
+        (
+            "def other():\n    last = logged(save)\n    return last",
+            "x.last(x)",
+        ),
+        (rows.as_str(), "store.run(x)"),
+        (client.as_str(), "store.run(x)"),
+    ];
+    assert_eq!(wrong("a.py", &programs, false), [""; 0]);
+
+    let (data, given) = (
+        typescript("this.db = through(logged)(connect('x'))", "this.db.on(x)"),
+        typescript("this.db = connect('x')", "String(this.db)"),
+    );
+    let makers = [
+        "interface Row {\n  id: string\n  find: any\n}\nconst rows = { find: save, load: save }\nasync function load(x: any): Promise<Row[] | undefined> {\n  gone()\n  return x.find\n}",
+        "const load = (x: any) => fetch(x).then((r) => {\n  gone()\n  return r.json()\n})",
+        "let last: Promise<any> = Promise.resolve()\nfunction lock(work: any) {\n  last = last.catch(() => {}).then(work)\n  return last\n}\nconst load = (x: any) => lock(async () => {\n  gone()\n  return { x }\n})",
+        "function load(x: any): Promise<string> {\n  gone()\n  return new Promise((resolve) => resolve(x.name))\n}",
+        "function load(x: any) {\n  gone()\n  return String(x.message ?? JSON.stringify(x))\n}",
+    ];
+    let held = typescript("this.rows = load('x')", "String(this.rows)");
+    let makers = makers.map(|maker| format!("{maker}\n{held}"));
+    let programs: Vec<(&str, &str)> = makers
+        .iter()
+        .map(|code| (code.as_str(), "store.run(x)"))
+        .collect();
+    assert_eq!(wrong("a.ts", &programs, false), [""; 0]);
+    let programs = [
+        (data.as_str(), "store.run(x)"),
+        (given.as_str(), "store.run(x)"),
+        ("const store: any = { put: logged(save) }", "store.put.name"),
+    ];
+    assert_eq!(wrong("a.ts", &programs, false), [""; 0]);
+}

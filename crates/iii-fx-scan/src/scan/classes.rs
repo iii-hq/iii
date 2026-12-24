@@ -14,8 +14,9 @@
 
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
+use std::rc::Rc;
 
-use super::names::Visited;
+use super::names::{By, Named, Visited};
 use super::{At, Scanner, span_of};
 use crate::lang::{Bound, Form, Key, Lang, Makes, Span, Use, runs_for_object};
 use crate::tree::{N, called, within};
@@ -143,7 +144,7 @@ impl<'a> Scanner<'a> {
     }
 
     /// The classes of the name or the member `node`.
-    fn classes_named(&self, file: usize, node: N<'a>) -> Vec<At<'a>> {
+    pub(super) fn classes_named(&self, file: usize, node: N<'a>) -> Vec<At<'a>> {
         if self.is_of_library(file, node) {
             return vec![];
         }
@@ -180,7 +181,7 @@ impl<'a> Scanner<'a> {
     }
 
     /// The name, or the object with the member, is one of a library or of the language.
-    fn is_of_library(&self, file: usize, node: N<'a>) -> bool {
+    pub(super) fn is_of_library(&self, file: usize, node: N<'a>) -> bool {
         let (lang, scopes) = (self.langs[file], &self.scopes[file]);
         self.is_of(file, node, &|module| !scopes.own_module(lang, module))
     }
@@ -363,7 +364,7 @@ impl<'a> Scanner<'a> {
         self.decorated((file, class), stop, visited, todo);
     }
 
-    fn add_functions(&self, file: usize, value: N<'a>, todo: &mut Vec<At<'a>>) {
+    pub(super) fn add_functions(&self, file: usize, value: N<'a>, todo: &mut Vec<At<'a>>) {
         let mut walk = value.walk();
         while let Some(node) = walk.next() {
             if node.is(self.langs[file].function_types()) {
@@ -397,7 +398,7 @@ impl<'a> Scanner<'a> {
                 self.add_functions(file, argument, todo);
                 self.follow(file, argument, stop, visited, todo);
             }
-            let mut makers = self.functions_named(file, function);
+            let mut makers = self.functions_named(file, function).functions.clone();
             makers.extend(self.classes_named(file, function));
             if makers.is_empty() && !self.is_of_library(file, function) {
                 // `audit = Audit()`, and then `@audit`: the object of a class with `__call__`.
@@ -415,25 +416,39 @@ impl<'a> Scanner<'a> {
     }
 
     /// The functions of the worker that the name or the member `name` can be.
-    fn functions_named(&self, file: usize, name: N<'a>) -> Vec<At<'a>> {
+    pub(super) fn functions_named(&self, file: usize, name: N<'a>) -> Rc<Named<'a>> {
         if self.is_of_library(file, name) {
-            return vec![];
+            return Rc::default();
         }
         let lang = self.langs[file];
         let last = name.field("attribute").or(name.field("property"));
         let keys = lang.reference_keys(last.unwrap_or(name), file, &self.shapes);
         let held = lang.held_keys(&self.scopes[file], name, Use::Call);
-        let (mut out, mut visited) = (Vec::new(), Visited::default());
-        let keys = keys.iter().map(|key| (key, false));
-        for (key, is_held) in keys.chain(held.iter().map(|key| (key, true))) {
-            self.definitions_of(file, key, is_held, &mut visited, &mut out);
+        let keys = keys.into_iter().map(|key| (key, By::Name));
+        let keys: Vec<_> = keys
+            .chain(held.into_iter().map(|key| (key, By::Held)))
+            .collect();
+        let of = (file, keys);
+        if let Some(known) = self.names.named.borrow().get(&of) {
+            return known.clone();
         }
-        out
+        let (mut functions, mut visited) = (Vec::new(), Visited::default());
+        for (key, by) in &of.1 {
+            self.definitions_of(file, key, *by, &mut visited, &mut functions);
+        }
+        let mut known = self.names.named.borrow_mut();
+        let named = Rc::new(Named {
+            id: known.len() + 1,
+            functions,
+            ..Named::default()
+        });
+        known.insert(of, named.clone());
+        named
     }
 
     /// The code that a call of the result of `maker` runs, into `todo`. The code around called
     /// the result `calls` more times: one time for `@audit('x')`.
-    fn of_maker(
+    pub(super) fn of_maker(
         &self,
         (file, maker): At<'a>,
         calls: usize,
@@ -486,7 +501,7 @@ impl<'a> Scanner<'a> {
         let mut is_sure = true;
         for &value in &values {
             let is_own = |name: &N<'a>| is_inner(name) || is_param(name);
-            is_sure &= calls > 0 || self.is_told((file, maker), value, &is_own, todo);
+            is_sure &= calls > 0 || self.is_told((file, maker), value, &is_own, visited, todo);
         }
         let mut at = 0;
         while let Some(&value) = values.get(at) {
@@ -529,11 +544,11 @@ impl<'a> Scanner<'a> {
                     }
                     // `return Audited(f)`, `return logged(run)`
                     if !is_param(&node) {
-                        self.names_any(file, node, todo);
+                        self.names_any(file, node, visited, todo);
                     }
                 } else if lang.member(node).is_some() {
                     // `return kit.logged(f)`, `return self.wrap(f)`
-                    self.names_any(file, node, todo);
+                    self.names_any(file, node, visited, todo);
                 }
             }
             is_known &= found || at > returned;
@@ -585,6 +600,7 @@ impl<'a> Scanner<'a> {
         (file, maker): At<'a>,
         value: N<'a>,
         is_own: &dyn Fn(&N<'a>) -> bool,
+        visited: &mut Visited,
         todo: &mut Vec<At<'a>>,
     ) -> bool {
         let (lang, scopes) = (self.langs[file], &self.scopes[file]);
@@ -625,7 +641,7 @@ impl<'a> Scanner<'a> {
                     parts.extend(values);
                     if matches!(lang.form(function), Form::Call(_)) {
                         parts.push(function);
-                    } else if !self.names_any(file, function, todo) {
+                    } else if !self.names_any(file, function, visited, todo) {
                         return false;
                     }
                     continue;
@@ -636,7 +652,7 @@ impl<'a> Scanner<'a> {
                 // `descriptor.value` is the function under the decorator.
                 continue;
             }
-            let is_named = self.names_any(file, part, todo);
+            let is_named = self.names_any(file, part, visited, todo);
             match lang.bound(scopes, part) {
                 Some(Bound::Value(value, scope)) if within(scope, maker) => parts.push(value),
                 Some(_) if is_named => {}
@@ -647,11 +663,23 @@ impl<'a> Scanner<'a> {
     }
 
     /// The name is one of a function or a class of the worker, into `todo`, or of a library.
-    fn names_any(&self, file: usize, name: N<'a>, todo: &mut Vec<At<'a>>) -> bool {
-        let known = todo.len();
-        todo.extend(self.functions_named(file, name));
-        todo.extend(self.classes_named(file, name));
-        todo.len() > known || self.is_of_library(file, name)
+    fn names_any(
+        &self,
+        file: usize,
+        name: N<'a>,
+        visited: &mut Visited,
+        todo: &mut Vec<At<'a>>,
+    ) -> bool {
+        let (named, classes) = (
+            self.functions_named(file, name),
+            self.classes_named(file, name),
+        );
+        if visited.named.insert(named.id) {
+            todo.extend(&named.functions);
+        }
+        let is_any = !named.functions.is_empty() || !classes.is_empty();
+        todo.extend(classes);
+        is_any || self.is_of_library(file, name)
     }
 }
 

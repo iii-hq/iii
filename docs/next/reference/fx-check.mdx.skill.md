@@ -438,6 +438,11 @@ function: its types, its calls, and its grade.
   (`@audit`, `@audit('save')`) reaches the function that the decorator gives in its place: `run` of
   `def audit(f): def run(x): ..; return run`. The code of `audit` itself runs at the start. When the
   scan cannot tell what the decorator gives, all of its code counts.
+- JavaScript, TypeScript, and Python: a field that keeps the result of a call,
+  `self.put = logged(save)`, reaches `save` and the function that `logged` gives, when the code calls
+  the field or gives it to other code. The code of a function that gives data, as `connect` of
+  `self.db = connect()`, does not count. When the scan cannot tell what the function gives, all of its
+  code counts.
 - JavaScript, TypeScript, and Python: when the files need more than 100 million steps, the scan
   does not read the ones that need the most, and a warning names each file. Each function with a
   handler in the language of such a file is `unknown`, and the start has an `unknown` item.
@@ -525,6 +530,20 @@ function: its types, its calls, and its grade.
   a warning names the file and the line. When the scan cannot find the code of the hook, its function
   is `unknown`. When the code uses the name of a hook in another form
   (`const { onObserverAdded } = iii`), each function is `unknown`.
+- A function can have a predicate that says for each call if its input and output go on the span:
+  `tracePayloads` (JavaScript), `trace_payloads` (Python), `TracePayloadsWhen` (Go), and
+  `trace_payloads_when` (Rust, the method and the attribute). A call runs it before the handler, so it
+  is code of that function: its effects and its lines are the ones of the function, and not of the
+  start. The scan reads it when the options are in the call that registers one function, and the
+  predicate is a function there or the name of a function of the same file. JavaScript, Python, and Go:
+  it can compare with a value of a function around it (`input.db === only`), and not use the value in
+  another way. In a Rust attribute, a closure can only read its input and call functions of the same
+  file.
+- For the name of this option in another place, the scan does not know which code runs, or for which
+  function: options in a name, a spread, a helper, `options.tracePayloads = isPublic`, or a function of
+  another file. Then no function of the worker is `confirmed`, and a warning names the first of these
+  places. A value that is surely no function has no such effect: `true`, `false`, or
+  `config.trace === true`.
 - A call to another function, and an effect type, that is in no function and that the start does not
   reach gives a warning with its file and line: `interface.json` does not have it. See
   [Limits of the detection](./fx-known-limits#limits-of-the-detection).
@@ -634,7 +653,7 @@ It needs a run as each other function. The scan takes only this form:
 | Part | Form |
 | ---- | ---- |
 | The client | A parameter `iii: &IIIClient`, or `let iii = register_worker(..)` or `register_worker_from_env()`. |
-| The registration | `iii.register_function(ID, RegisterFunction::new(handler))`, with no other call around the handler. After `new`, only `description`, `metadata`, `private`, `args_format`, `args_format_value`, `request_format`, and `response_format`. |
+| The registration | `iii.register_function(ID, RegisterFunction::new(handler))`, with no other call around the handler. After `new`, only `description`, `metadata`, `private`, `args_format`, `args_format_value`, `request_format`, `response_format`, `local_dispatch`, and `trace_payloads`. |
 | What these get | Literals, names, `json!` with only literals and names, and calls of functions of the worker that can have no effect. Such a function can have `schema_for!(Type)`, with a type as in the row "The type". |
 | The handler | A closure, or a `fn` of the worker, not `async` and with no type parameter, with one parameter and its type. Its only code is `Ok(..)` of that parameter. |
 | The type | A type of `std` or `serde_json`, or a struct or enum of the worker with such types in it, with `Serialize` and `Deserialize` and with no `Drop`. Its derives and attributes are of `std`, `serde`, `schemars`, or `thiserror`. A function that an attribute of `serde` names, and an own `impl` of `Serialize`, `Deserialize`, `JsonSchema`, `Default`, or of a trait that compares, hashes or copies, can have no effect. |

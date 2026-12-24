@@ -1650,6 +1650,26 @@ fn a_decorator_of_python_that_keeps_the_function() {
             "Registry.tool",
         ),
         (
+            false,
+            "class Registry:\n    if True:\n        def tool(self, call):\n            self.tools[call.__name__] = logged(call)\n            return call\n\n\nregistry = Registry()",
+            "registry.tool",
+        ),
+        (
+            false,
+            "TOOLS = {}\n\n\ndef audit(call):\n    global TOOLS\n    TOOLS[call.__name__] = logged(call)\n    return call",
+            "audit",
+        ),
+        (
+            false,
+            "def tool(registry):\n    def deco(call):\n        nonlocal registry\n        registry[call.__name__] = logged(call)\n        return call\n    return deco",
+            "tool({})",
+        ),
+        (
+            true,
+            "LAST = None\n\n\ndef audit(call):\n    global LAST\n    LAST = logged(call)\n    return LAST",
+            "audit",
+        ),
+        (
             true,
             "class Registry:\n    def tool(self, call):\n        self.last = logged(call)\n        return self.last\n\n\nregistry = Registry()",
             "registry.tool",

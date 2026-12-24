@@ -302,6 +302,35 @@ const PYTHON_VALUE_METHODS: [&str; 9] = [
     "copy", "format", "get", "index", "items", "join", "keys", "replace", "values",
 ];
 
+/// A call of `function` gives a text, a number, a list or a thing of a list, also when it gets a
+/// function: `rows.map((row) => row.id)`, `sorted(rows, key=lambda row: row.id)`. Not `reduce`.
+pub(in crate::scan) fn gives_data(function: N, lang: Lang) -> bool {
+    const JS_DATA: [&str; 6] = ["BigInt", "Date", "JSON", "Math", "Number", "String"];
+    let name = function.text();
+    let method = function.field("property").or(function.field("attribute"));
+    let Some(method) = method.map(N::text) else {
+        return match lang {
+            Lang::JavaScript => name == "String" || JS_PLAIN.contains(&name.as_str()),
+            Lang::Python => name == "map" || PYTHON_PLAIN.contains(&name.as_str()),
+            Lang::Go | Lang::Rust => false,
+        };
+    };
+    let method = method.as_str();
+    match lang {
+        Lang::JavaScript => {
+            let object = text(function.field("object"));
+            method != "reduce" && JS_EACH_METHODS.contains(&method)
+                || JS_ARRAY_METHODS.contains(&method)
+                || JS_TEXT_METHODS.contains(&method)
+                || JS_DATA.contains(&object.as_str())
+        }
+        Lang::Python => {
+            PYTHON_TEXT_METHODS.contains(&method) || PYTHON_VALUE_METHODS.contains(&method)
+        }
+        Lang::Go | Lang::Rust => false,
+    }
+}
+
 /// The function that the node is in, or the file.
 fn around<'a>(node: N<'a>, root: N<'a>) -> N<'a> {
     let mut up = node.parent();

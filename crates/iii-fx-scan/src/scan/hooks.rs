@@ -340,7 +340,12 @@ impl<'a> Scanner<'a> {
             if let Some(why) = why {
                 let (file, line) = place(file, hook.call);
                 let why = format!("each function has the code of the hook `{written}`: {why}");
-                out.doubts.push(Doubt { file, line, why });
+                out.doubts.push(Doubt {
+                    file,
+                    line,
+                    why,
+                    limits: false,
+                });
             }
             for id in ids {
                 let all = out.of.entry(id.clone()).or_default();
