@@ -66,7 +66,7 @@ export const SPAWN_STATES: SpawnTreeState[] = [
     joins: [false, true, false],
   },
   {
-    title: "all results in — the parent wakes",
+    title: "all results in — the parent resumes",
     desc: "the last resolve re-enqueues the parent turn exactly where it parked. the model now sees three function_results in its transcript and reasons over all of them at once.",
     parent: "resumed",
     children: ["done", "done", "done"],

@@ -51,7 +51,7 @@ export function DurableSection() {
               the dispatch reports pending, the step ends cleanly, and the turn waits as a record in state — steering
               messages still fold in while it sleeps.
             </SpecRow>
-            <SpecRow name="what wakes it" type="harness::function::resolve">
+            <SpecRow name="what resumes it" type="harness::function::resolve">
               a human decision, a child completing, or the timeout sweep — whichever lands first; duplicates are no-ops
               by construction.
             </SpecRow>

@@ -96,7 +96,7 @@ export const DURABILITY_STAGES: TimelineStage[] = [
     label: "function::resolve",
     sub: "decision lands",
     tone: "accent",
-    title: "one call wakes the turn",
+    title: "one call resumes the turn",
     desc: "whoever owns the decision — a human, a finished child, a timeout sweep — resolves the pending call. the harness appends the result under its deterministic id and re-enqueues the turn exactly where it parked.",
     record: {
       status: "running",
