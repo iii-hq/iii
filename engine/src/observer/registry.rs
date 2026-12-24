@@ -376,7 +376,13 @@ impl ObserverRegistry {
         // admin's dispose, a new connection of its worker replacing it) stays
         // disposed, whichever observer holds the id. A connection that heard
         // the disposal replays nothing more of it: the id is free for it.
-        if let Some(reason) = self.tombstones.answer(worker.id, &request.id) {
+        // One still buffered when its connection's grace period ended finds
+        // the disposal in that connection's expired record.
+        if let Some(reason) = self
+            .tombstones
+            .answer(worker.id, &request.id)
+            .or_else(|| self.expired_answer(worker.id, &request.id))
+        {
             self.notify(
                 worker.id,
                 Message::ObserveResult {
@@ -932,9 +938,16 @@ impl ObserverRegistry {
             .collect();
         // After the index read: an observer `forget` took out of it filed
         // its tombstone first.
-        let disposed = self.tombstones_in_effect(connection);
+        let mut disposed = self.tombstones_in_effect(connection);
         if observers.is_empty() && disposed.is_empty() {
             return;
+        }
+        // An `observe` handled after an earlier grace period ended closes the
+        // connection again: what that period recorded waits with the rest.
+        if let Some((_, expired)) = self.expired.remove(&connection)
+            && expired.until > Instant::now()
+        {
+            disposed.extend(expired.disposed);
         }
         // Suspended one by one, and taken out of their functions' active
         // sets together: one change of each function's set. The connection
@@ -1014,6 +1027,16 @@ impl ObserverRegistry {
         {
             departed.timer = Some(timer.abort_handle());
         }
+    }
+
+    /// Why `id` is gone, if `connection`'s grace period ended with it disposed.
+    fn expired_answer(&self, connection: Uuid, id: &str) -> Option<ErrorBody> {
+        let expired = self.expired.get(&connection)?;
+        if expired.until <= Instant::now() {
+            return None;
+        }
+        let (_, reason) = expired.disposed.iter().find(|(gone, _)| &**gone == id)?;
+        Some((**reason).clone())
     }
 
     /// A disposal may have been lost on disconnect. Keep its reason for
@@ -1862,6 +1885,97 @@ mod tests {
                 && registry.tombstones.get(first.id, "obs").is_none(),
             "only the live connection given a tombstone is marked"
         );
+    }
+
+    /// The end of the grace period does not cut an answer short: an `observe`
+    /// of the old connection handled only then is answered with the disposal
+    /// instead of creating the observer again, and a late `Reattach` still
+    /// finds the disposal too.
+    #[tokio::test]
+    async fn the_end_of_the_grace_period_keeps_answering_the_old_connection() {
+        use crate::protocol::Message;
+
+        let engine = engine_with_functions();
+        let registry = engine.observers.clone();
+        let (first, mut first_socket) = test_support::worker(&engine);
+        let request = test_support::request("obs", "test::src", "test::dst", None);
+        test_support::observe_request(&engine, &first, request.clone()).await;
+        registry.connection_closed(first.id, first.reattach_token);
+        registry.grace_elapsed(first.id);
+        assert!(registry.get("obs").is_none());
+
+        let (second, mut second_socket) = test_support::worker(&engine);
+        let token = first.reattach_token.to_string();
+        for (worker, socket) in [(&first, &mut first_socket), (&second, &mut second_socket)] {
+            // Refused after the grace period, but it brings the disposals.
+            if worker.id == second.id {
+                assert!(
+                    !registry
+                        .reattach(&engine, first.id, Some(&token), worker)
+                        .await
+                );
+            }
+            received(socket);
+            registry.observe(&engine, worker, request.clone()).await;
+            match received(socket).as_slice() {
+                [
+                    Message::ObserveResult {
+                        state: ObserverState::Disposed,
+                        error: Some(error),
+                        ..
+                    },
+                ] => assert_eq!(error.code, observe_codes::OBSERVER_DISCONNECTED),
+                other => panic!("the disposal answers the replay, got {other:?}"),
+            }
+            assert!(registry.get("obs").is_none(), "the replay created nothing");
+        }
+    }
+
+    /// An `observe` that finishes after its connection's grace period ended
+    /// closes the connection again. What the first period recorded is still
+    /// answered after a `Reattach`, within the second period or after it.
+    #[tokio::test]
+    async fn a_second_close_keeps_what_an_ended_grace_period_recorded() {
+        use crate::protocol::Message;
+
+        for late in [false, true] {
+            let engine = engine_with_functions();
+            let registry = engine.observers.clone();
+            let (first, _first_socket) = test_support::worker(&engine);
+            let request = test_support::request("obs", "test::src", "test::dst", None);
+            test_support::observe_request(&engine, &first, request.clone()).await;
+            registry.connection_closed(first.id, first.reattach_token);
+            registry.grace_elapsed(first.id);
+
+            let slow = test_support::request("slow", "test::src", "test::dst", None);
+            test_support::observe_request(&engine, &first, slow).await;
+            registry.connection_closed(first.id, first.reattach_token);
+            if late {
+                registry.grace_elapsed(first.id);
+            }
+
+            let (second, mut socket) = test_support::worker(&engine);
+            let token = first.reattach_token.to_string();
+            assert_eq!(
+                registry
+                    .reattach(&engine, first.id, Some(&token), &second)
+                    .await,
+                !late
+            );
+            received(&mut socket);
+            registry.observe(&engine, &second, request).await;
+            assert!(
+                matches!(
+                    received(&mut socket).as_slice(),
+                    [Message::ObserveResult {
+                        state: ObserverState::Disposed,
+                        ..
+                    }]
+                ),
+                "late {late}: the disposal answers the replay"
+            );
+            assert!(registry.get("obs").is_none(), "the replay created nothing");
+        }
     }
 
     /// An observer the engine disposed shortly before its connection closed

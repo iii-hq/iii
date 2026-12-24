@@ -677,6 +677,9 @@ severity:
 | `NAMESPACE_FORBIDDEN`         | `worker_name`  | closed by the engine | Fatal. The session's auth scope does not permit the namespace the worker declared. `owner_worker_id` is empty.                                                                |
 | `WORKER_NAME_FORBIDDEN`       | `worker_name`  | closed by the engine | Fatal. The session's `worker_names` list does not include the sanitized worker name. `owner_worker_id` is empty.                                                              |
 
+A fatal rejection ends the session: the engine sends a Close and releases the connection's
+registrations without waiting for the worker's own Close. It drops the socket if none comes.
+
 On a listener with `worker_name_conflict: wait`, the engine sends no `WORKER_NAMESPACE_CONFLICT`. It
 holds the worker's `engine::workers::register` until the owner's connection closes, then registers
 the worker and processes its held messages. A name the session's `worker_names` does not list is

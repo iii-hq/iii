@@ -16,7 +16,13 @@
 
 mod observe_support;
 
-use std::time::Duration;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use iii::protocol::ObserverState;
 use observe_support::{
@@ -351,6 +357,101 @@ async fn refusing_a_queued_register_keeps_the_connection_open() {
     assert_eq!(answer["result"]["success"], true, "{answer}");
     assert_eq!(name_of(&t, &caller).as_deref(), Some("billing"));
     assert!(!caller.has_seen(rejected));
+}
+
+/// A refused worker that never answers the Close is torn down all the same:
+/// its functions and its old name are released, and the refusal still reaches
+/// it once it reads. So with a name outside the list as with one a live worker
+/// holds. After a name outside the list, no later frame is handled either.
+#[tokio::test]
+async fn a_refused_worker_that_ignores_the_close_is_torn_down() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    for (name, code) in [
+        ("ops", "WORKER_NAME_FORBIDDEN"),
+        ("audit", "WORKER_NAMESPACE_CONFLICT"),
+    ] {
+        let t = spawn(Setup {
+            rbac: Some(json!({
+                "auth_function_id": "test::auth",
+                "expose_functions": ["match(\"api::*\")"],
+            })),
+            ..Setup::default()
+        })
+        .await;
+        in_process(&t.engine, "test::auth", grants);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        in_process(&t.engine, "api::count", move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Value::Null
+        });
+        let _holder = connect_query(&t, "audit", true, "name=audit").await;
+
+        // Not a `Client`, whose reader answers a Close as soon as it comes.
+        let url = format!("ws://127.0.0.1:{}/?name=billing&name=audit", t.port);
+        let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        let first = socket.next().await.unwrap().unwrap().into_text().unwrap();
+        let first: Value = serde_json::from_str(&first).unwrap();
+        let id = first["worker_id"].as_str().unwrap().parse().unwrap();
+        let call = |function: &str, data: Value| {
+            let frame = json!({
+                "type": "invokefunction",
+                "function_id": function,
+                "data": data,
+                "action": { "type": "void" },
+            });
+            Message::text(frame.to_string())
+        };
+        let register = |name: &str| {
+            call(
+                "engine::workers::register",
+                json!({ "runtime": "test", "name": name }),
+            )
+        };
+        socket.send(register("billing")).await.unwrap();
+        let function = json!({ "type": "registerfunction", "id": "api::held" });
+        socket
+            .send(Message::text(function.to_string()))
+            .await
+            .unwrap();
+        registered(&t.engine, "default", "api::held").await;
+        socket.send(call("api::count", json!({}))).await.unwrap();
+        assert!(eventually(|| calls.load(Ordering::SeqCst) == 1).await);
+
+        socket.send(register(name)).await.unwrap();
+        if code == "WORKER_NAME_FORBIDDEN" {
+            // Refused while its frame is handled, so none after it is.
+            for _ in 0..50 {
+                socket.send(call("api::count", json!({}))).await.unwrap();
+            }
+        }
+        assert!(
+            eventually(|| t.engine.worker_registry.get_worker(&id).is_none()).await,
+            "{code}: the engine does not wait for the peer's Close"
+        );
+        assert!(t.engine.functions.get("default", "api::held").is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "{code}");
+        connect_query(&t, "billing", true, "name=billing").await;
+
+        let refusal = tokio::time::timeout(observe_support::WAIT, async {
+            while let Some(Ok(message)) = socket.next().await {
+                if let Message::Text(text) = message {
+                    let frame: Value = serde_json::from_str(&text).unwrap();
+                    if rejected(&frame) {
+                        return Some(frame);
+                    }
+                }
+            }
+            None
+        })
+        .await
+        .expect("the socket ends")
+        .expect("the refusal arrives before the socket ends");
+        assert_eq!(refusal["code"], code);
+        assert_eq!(refusal["worker_name"], name);
+    }
 }
 
 /// An auth result without `worker_names`, or with `null`, constrains no
