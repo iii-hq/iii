@@ -50,6 +50,8 @@ const MEMBERS: [&str; 4] = [
     "subscript",
     "subscript_expression",
 ];
+/// The methods that give one thing of a list.
+const TAKES: [&str; 4] = ["at", "find", "pop", "shift"];
 const CALLS: [&str; 2] = ["call", "call_expression"];
 const ASSIGNS: [&str; 3] = [
     "assignment_expression",
@@ -75,6 +77,12 @@ impl<'a> Scanner<'a> {
                 todo.extend(keeps.then_some(at));
             }
         }
+        for &(at, calls) in &made.written {
+            if self.gives(at, &mut Look::default()) == Gives::Function {
+                self.of_maker(at, calls, visited, todo);
+                todo.extend(self.keeps(at).then_some(at));
+            }
+        }
         let not_in = |to: usize, node: N<'a>| node.is(self.langs[to].function_types());
         for &(file, given) in &made.given {
             self.add_functions(file, given, todo);
@@ -96,6 +104,9 @@ impl<'a> Scanner<'a> {
             let (first, more) = first_of(function);
             let is_first = calls == 0;
             let calls = calls + more;
+            if first.is(self.langs[file].function_types()) {
+                out.written.push(((file, first), calls));
+            }
             let named = self.functions_named(file, first);
             // `logged` of `compose(logged)(save)`, and of `wrap = compose(logged)`, `wrap(save)`
             if !self.givers(&named).is_data {
@@ -224,7 +235,11 @@ impl<'a> Scanner<'a> {
                 Form::Call(Some(function)) => match self.given_by(file, function, look) {
                     _ if is_data => continue,
                     Gives::Function => return Gives::Function,
-                    Gives::Argument => self.passed_on(file, value, function),
+                    Gives::Argument => {
+                        let mut more = self.passed_on(file, value, function);
+                        more.extend(self.taken_from(file, maker, function));
+                        more
+                    }
                     Gives::Result => {
                         let mut more = Vec::new();
                         for given in lang.call_args(value) {
@@ -244,7 +259,11 @@ impl<'a> Scanner<'a> {
                         }
                         more
                     }
-                    Gives::Data => self.put_into(file, maker, function),
+                    Gives::Data => {
+                        let mut more = self.put_into(file, maker, function);
+                        more.extend(self.taken_from(file, maker, function));
+                        more
+                    }
                 },
                 Form::Other if value.kind() == "identifier" => {
                     let written = value.text();
@@ -450,6 +469,27 @@ impl<'a> Scanner<'a> {
         out
     }
 
+    /// The things of the list that `function` takes one from: `[logged(run)].pop`, and `all.pop` for
+    /// an `all = [logged(run)]` in `maker`.
+    fn taken_from(&self, file: usize, maker: N<'a>, function: N<'a>) -> Vec<N<'a>> {
+        let lang = self.langs[file];
+        let method = function.field("property").or(function.field("attribute"));
+        let list = function.field("object");
+        let Some(list) = list.filter(|_| TAKES.contains(&text(method).as_str())) else {
+            return vec![];
+        };
+        let mut lists = lang.assigned(maker, &|name| name.text() == list.text(), false);
+        if let Some(Bound::Value(first, scope)) = lang.bound(&self.scopes[file], list)
+            && within(scope, maker)
+        {
+            lists.push(first);
+        }
+        lists.push(list);
+        lists.retain(|of| of.is(&["array", "list", "tuple"]));
+        let things = lists.iter().flat_map(|of| of.named_without(&["comment"]));
+        things.collect()
+    }
+
     /// The arguments of the call `call` of `function` that its result can be.
     fn passed_on(&self, file: usize, call: N<'a>, function: N<'a>) -> Vec<N<'a>> {
         match method_of(function).as_deref() {
@@ -495,6 +535,8 @@ pub(super) struct Made<'a> {
     /// The functions of a name, and how many times the code calls the result: 1 for `retry` of
     /// `retry(3)(save)`.
     makers: Vec<(Rc<Named<'a>>, usize)>,
+    /// The same for a function that the code calls where it writes it: `(() => logged(save))()`.
+    written: Vec<(At<'a>, usize)>,
     /// The arguments of the calls that gave the maker: `logged` of `compose(logged)(save)`.
     given: Vec<At<'a>>,
 }

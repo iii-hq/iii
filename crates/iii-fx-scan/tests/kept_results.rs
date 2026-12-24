@@ -346,3 +346,38 @@ fn a_member_that_keeps_another_result() {
     ];
     assert_eq!(wrong("a.ts", &programs, false), [""; 0]);
 }
+
+/// The function comes out of a function that the call writes, or out of a list.
+#[test]
+fn a_member_keeps_a_function_that_the_maker_takes() {
+    let typescript = [
+        "const store: any = { put: (() => (x: any) => { gone(); return x })() }",
+        "const store: any = { put: (() => { const inner = (x: any) => { gone() }; return inner })() }",
+        "const store: any = { put: ((n: any) => (call: any) => logged(call))(3)(save) }",
+        "function make(call: any) { return [logged(call)].pop() }\nconst store: any = { put: make(save) }",
+        "function make(call: any) { return [save, logged(call)].at(-1) }\nconst store: any = { put: make(save) }",
+        "function make(call: any) { return [logged(call)].find((one) => one) }\nconst store: any = { put: make(save) }",
+        "function make(call: any) { const all = [logged(call)]; return all.shift() }\nconst store: any = { put: make(save) }",
+    ];
+    let typescript: Vec<_> = typescript.map(|code| (code, "store.put(x)")).into();
+    assert_eq!(wrong("a.ts", &typescript, true), Vec::<&str>::new());
+    let python = [
+        "class Store:\n    def __init__(self):\n        self.put = (lambda: (lambda x: gone()))()\nstore = Store()",
+        "def make(call):\n    return [logged(call)].pop()\nclass Store:\n    def __init__(self):\n        self.put = make(save)\nstore = Store()",
+        "def make(call):\n    both = [save, logged(call)]\n    return both.pop()\nclass Store:\n    def __init__(self):\n        self.put = make(save)\nstore = Store()",
+    ];
+    let python: Vec<_> = python.map(|code| (code, "store.put(x)")).into();
+    assert_eq!(wrong("a.py", &python, true), Vec::<&str>::new());
+}
+
+/// A member with data: what made it is not in the function.
+#[test]
+fn a_member_keeps_data_that_the_maker_takes() {
+    let typescript = [
+        "const store: any = { put: (() => { gone(); return { url: 'x' } })() }",
+        "function first(url: any) { gone(); return [url, 'x'].pop() }\nconst store: any = { put: first('y') }",
+        "function first(url: any) { gone(); const rows = [{ url }]; return rows.find((row) => row.url) }\nconst store: any = { put: first('y') }",
+    ];
+    let typescript: Vec<_> = typescript.map(|code| (code, "store.put(x)")).into();
+    assert_eq!(wrong("a.ts", &typescript, false), Vec::<&str>::new());
+}
