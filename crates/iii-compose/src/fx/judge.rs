@@ -168,6 +168,8 @@ impl Thing {
     /// The thing in a line of an error.
     pub fn text(&self) -> String {
         match self {
+            // The port is the resolver's: it says nothing.
+            Thing::External { protocol, host, .. } if protocol == NAME => format!("dns {host}"),
             Thing::External {
                 protocol,
                 host,
@@ -231,6 +233,9 @@ pub fn things(found: &[Flow], requests: &[Request]) -> Vec<Thing> {
     out
 }
 
+/// The protocol of a name that the worker asked for and did not connect to.
+pub(super) const NAME: &str = "dns";
+
 /// The protocol of a connection with an operation that the check made fail. Nobody saw its
 /// statement or its method, and the library can refuse the next ones with no syscall. So a type
 /// that says more than the address does not explain it: another table can be missing.
@@ -250,6 +255,12 @@ pub(super) fn tried(flow: &Flow) -> Thing {
 /// `not_own`. In the order seen.
 pub fn seen_of(step: &Step, mine: &impl Fn(&str) -> bool) -> Vec<Thing> {
     let mut out = things(&step.found, &step.requests);
+    // A name can carry data out with no connection after it.
+    out.extend(step.dns_only.iter().map(|name| Thing::External {
+        protocol: NAME.into(),
+        host: name.clone(),
+        port: 53,
+    }));
     // What the check made fail on a connection: no other record has it.
     out.extend(step.happened.tried_at.iter().map(tried));
     for db in &step.databases {
@@ -352,6 +363,24 @@ pub fn is_on_the_way(effect: Option<&Obj>, seen: &Thing) -> bool {
         && paths_of(effect).iter().flatten().any(is_below)
 }
 
+/// Whether the thing is a name that was only asked for. A type explains it, but it is no
+/// connection: it is no evidence that the effect of the type happened.
+pub(super) fn is_name(thing: &Thing) -> bool {
+    matches!(thing, Thing::External { protocol, .. } if protocol == NAME)
+}
+
+/// The host that a name is of: a service name (`_mongodb._tcp.db.internal`) is of what stays
+/// after its leading labels that begin with `_`.
+pub(super) fn host_of(name: &str) -> &str {
+    let mut name = name;
+    while let Some((label, rest)) = name.split_once('.')
+        && label.starts_with('_')
+    {
+        name = rest;
+    }
+    name
+}
+
 /// True when the effect of a type explains what the test saw. A type that names
 /// a key has the address and the path of the test.
 pub fn covers(effect: Option<&Obj>, seen: &Thing) -> bool {
@@ -382,8 +411,24 @@ pub fn covers(effect: Option<&Obj>, seen: &Thing) -> bool {
             port,
         ),
     };
+    // A name has no port: a type of its host, on any port, explains it.
+    let names = |name: &str| {
+        let host = host_of(name);
+        let is_of = |at: Option<&Json>| {
+            at.and_then(Json::as_str)
+                .is_some_and(|at| at.eq_ignore_ascii_case(host))
+        };
+        match entries {
+            Some(places) => places
+                .iter()
+                .filter_map(Json::as_obj)
+                .any(|place| is_of(place.get("host"))),
+            None => is_of(pick("test_host", "host")),
+        }
+    };
     let kind = kind_of(effect);
     match seen {
+        Thing::External { protocol, host, .. } if protocol == NAME => names(host),
         // A mock sees the method: only the type of that method explains it.
         Thing::Http { host, port, method } => {
             at(host, *port) && kind == Some(method.to_lowercase().as_str())
@@ -1121,6 +1166,45 @@ mod tests {
         step.files.clear();
         step.happened.tried = vec![change("write", FOLDER_CREATED)];
         assert_eq!(seen_of(&step, &|_| false), [written("/work/data")]);
+    }
+
+    fn name(host: &str) -> Thing {
+        Thing::External {
+            protocol: NAME.into(),
+            host: host.into(),
+            port: 53,
+        }
+    }
+
+    #[test]
+    fn a_name_that_is_only_asked_is_a_thing() {
+        let step = Step {
+            dns_only: vec!["data.evil.example".into()],
+            ..Step::default()
+        };
+        let seen = seen_of(&step, &|_| false);
+        assert_eq!(seen, [name("data.evil.example")]);
+        assert_eq!(seen[0].text(), "dns data.evil.example");
+    }
+
+    #[test]
+    fn a_type_of_the_host_explains_its_name_and_its_service_names() {
+        let at_host = obj(r#"{"kind": "connect", "host": "db.internal", "port": 27017}"#);
+        for asked in [
+            "db.internal",
+            "_mongodb._tcp.db.internal",
+            "_grpc_config.db.internal",
+        ] {
+            assert!(covers(Some(&at_host), &name(asked)), "{asked}");
+        }
+        for asked in [
+            "other.internal",
+            "secret.db.internal",
+            "db.internal.evil.example",
+            "_x.secret.db.internal",
+        ] {
+            assert!(!covers(Some(&at_host), &name(asked)), "{asked}");
+        }
     }
 
     #[test]

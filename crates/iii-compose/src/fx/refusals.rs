@@ -482,6 +482,8 @@ pub struct Cases<'a> {
     pub not_run: &'a BTreeSet<String>,
     /// The ones that the run shows nobody entered ([`super::runs::did_not_run`]).
     pub away: &'a BTreeSet<String>,
+    /// The ones that do nothing, whoever calls them ([`super::run::idle_of`]).
+    pub idle: &'a BTreeSet<String>,
 }
 
 impl Cases<'_> {
@@ -692,7 +694,8 @@ pub fn judge(refusals: &Refusals, target: &str, own: Own<'_>, cases: Cases<'_>) 
             errors.insert(text);
         } else {
             let by = refused.caller_function_id.as_ref();
-            let names = cases.behind(refused.during.as_ref(), by, mine);
+            let mut names = cases.behind(refused.during.as_ref(), by, mine);
+            names.retain(|name| !cases.idle.contains(name) || by == Some(name));
             for name in &names {
                 let by = By::of(by, name);
                 let ids = behind.entry(name.clone()).or_default();
@@ -724,12 +727,14 @@ pub fn judge(refusals: &Refusals, target: &str, own: Own<'_>, cases: Cases<'_>) 
     }
     for (text, names) in lowers {
         let which = if names == *mine && mine.len() != 1 {
-            "Each function is at most declared.".to_string()
+            " Each function is at most declared.".to_string()
+        } else if names.is_empty() {
+            String::new()
         } else {
             let names: Vec<&str> = names.iter().map(String::as_str).collect();
-            format!("At most declared: {}.", names.join(", "))
+            format!(" At most declared: {}.", names.join(", "))
         };
-        warnings.insert(format!("{text} {which}"));
+        warnings.insert(format!("{text}{which}"));
         verdict.lowered.extend(names);
     }
     verdict.errors = errors.into_iter().map(Fault::all).collect();
@@ -805,7 +810,17 @@ fn acts_of(
         };
         let (ids, names) = kinds.entry(text).or_default();
         ids.insert(what);
-        let behind = cases.behind(during, act.did.is_call().then_some(function), mine);
+        let mut behind = cases.behind(during, act.did.is_call().then_some(function), mine);
+        match &act.did {
+            // It is of the function if some code of it did it.
+            Did::NotQuiet => {}
+            did => {
+                let is_of_act = |name: &String| {
+                    name == function || matches!(did, Did::Observed { target } if target == name)
+                };
+                behind.retain(|name| !cases.idle.contains(name) || is_of_act(name));
+            }
+        }
         names.extend(match act.did {
             // In a run with no registration the id is not there: a call to it is an item. So it is
             // only of a function that ran here. A release takes an id away that the others can
@@ -859,6 +874,7 @@ mod tests {
         observing: &NONE,
         not_run: &NONE,
         away: &NONE,
+        idle: &NONE,
     };
 
     fn mine() -> BTreeSet<String> {
@@ -1467,6 +1483,72 @@ mod tests {
         };
         assert_eq!(made("orders"), [create, list]);
         assert_eq!(made(""), [create, list]);
+    }
+
+    /// `orders::list` does nothing, so what the engine saw is not of it, unless it names the function.
+    /// With a peer that was not quiet, the check cannot tell which step an effect is of.
+    #[test]
+    fn an_act_does_not_lower_a_function_that_does_nothing() {
+        let (create, list) = ("orders::create", "orders::list");
+        let idle = BTreeSet::from([list.to_string()]);
+        let cases = Cases {
+            idle: &idle,
+            ..NO_CASES
+        };
+        let lowered = |refusals: Refusals| {
+            let verdict = judge(&refusals, "orders", own(&mine()), cases);
+            assert!(verdict.lowered.contains(create) || refusals.acts[0].function_id == list);
+            let names: BTreeSet<&String> = verdict.reasons.keys().collect();
+            assert_eq!(names, verdict.lowered.iter().collect());
+            verdict.lowered.contains(list)
+        };
+        let act = |did: Did, function: &str| Refusals {
+            acts: vec![Act {
+                did,
+                worker: "orders".into(),
+                function_id: function.into(),
+                during: None,
+                after: None,
+            }],
+            ..Refusals::default()
+        };
+        let code = || "NO".to_string();
+        let observed = |target: &str| Did::Observed {
+            target: target.into(),
+        };
+        for did in [
+            Did::Registered,
+            Did::Released,
+            observed("stock::sink"),
+            Did::Denied { code: code() },
+            Did::NotQueued { code: code() },
+            Did::Undecided,
+            Did::Made { why: code() },
+        ] {
+            assert!(!lowered(act(did.clone(), create)), "{did:?}");
+            assert!(lowered(act(did.clone(), list)), "{did:?}, of it");
+        }
+        assert!(lowered(act(observed(list), create)));
+        assert!(lowered(act(Did::NotQuiet, "peer.mock:80")));
+
+        let call = |by: Option<&str>| {
+            let refusals = Refusals {
+                refused: vec![refused(RefusedAction::Call, "sandbox::exec", by)],
+                ..Refusals::default()
+            };
+            judge(&refusals, "orders", own(&mine()), cases).lowered
+        };
+        assert!(!call(None).contains(list) && call(None).contains(create));
+        // With no other function, the warning names none.
+        let refusals = act(Did::Registered, "orders::new");
+        let only: BTreeSet<String> = idle.clone();
+        let verdict = judge(&refusals, "orders", own(&only), cases);
+        assert!(verdict.lowered.is_empty());
+        let [text] = &verdict.warnings[..] else {
+            panic!("{:?}", verdict.warnings);
+        };
+        assert!(text.ends_with("at its start: orders::new."), "{text}");
+        assert!(call(Some(list)).contains(list));
     }
 
     /// The same observer on a line that did not run until then explains nothing.

@@ -33,7 +33,7 @@ use uuid::Uuid;
 use super::error::FxError;
 use super::json::Json;
 use super::own;
-use super::run::{CallFrom, Case, OwnConnection};
+use super::run::{CallFrom, Case, NO_ANSWER, OwnConnection};
 use super::stack::{CallsReader, Stack};
 
 /// The function of the check that its observers observe. No worker may call or register it.
@@ -149,7 +149,7 @@ pub struct Connection {
     own: OwnConnection,
     /// What the engine calls it.
     pub id: String,
-    /// It ended before the answer of its call.
+    /// It ended before each of its calls had an answer.
     pub left: Option<Left>,
     /// The answers of its calls after the first one: a case takes nothing from them, but a worker can
     /// make a new id in each one.
@@ -214,7 +214,7 @@ impl Connection {
         opened.unwrap_or(Err("the engine did not answer".into()))
     }
 
-    /// Calls the function of the case, and waits for its answer, or until it closes: see
+    /// Calls the function of the case, and waits for its answer, until it closes or for `timeout`: see
     /// [`Self::left`].
     pub async fn call(
         &mut self,
@@ -268,10 +268,8 @@ impl Connection {
         match (timeout_at(end, self.answers(calls)).await, closes) {
             (Ok(ended), _) => ended,
             (Err(_), Some(_)) => Err(format!("the error `{CLOSED}`")),
-            (Err(_), None) => {
-                calls.answer = Err(Error::Timeout);
-                Ok(())
-            }
+            // The ones with no answer still run.
+            (Err(_), None) => Err(NO_ANSWER.into()),
         }
     }
 

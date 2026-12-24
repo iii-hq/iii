@@ -196,6 +196,13 @@ impl Bench {
             .collect()
     }
 
+    async fn has_worker(&self, name: &str) -> bool {
+        let listed = self.stack.call("engine::workers::list", json!({}), WAIT);
+        let listed = listed.await.expect("the workers");
+        let rows = listed["workers"].as_array().expect("a list");
+        rows.iter().any(|row| row["name"] == name)
+    }
+
     /// When the engine started, as `client` sees it, and the row of `orders` with no id and no
     /// time.
     async fn workers(&self, client: &IIIClient) -> (u64, Value) {
@@ -257,6 +264,13 @@ fn the_engine_sees_the_same_worker_behind_the_relay() {
 
         // The same worker with no relay: the same row, and the same line of the record.
         bench.orders.shutdown_async().await;
+        // The engine refuses a new connection while it has the old one.
+        let gone = async {
+            while bench.has_worker(TARGET).await {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(WAIT, gone).await.expect("gone");
         let port = bench.stack.guest_port();
         bench.orders = connect(port, TARGET, Some(&bench.token));
         answers(&bench.orders, "orders::get");
@@ -268,7 +282,8 @@ fn the_engine_sees_the_same_worker_behind_the_relay() {
             });
         back.await.expect("back");
         let observer = bench.orders.observe("stock::take", "orders::event");
-        observer.ready().await.expect("the observer");
+        let ready = tokio::time::timeout(WAIT, observer.ready()).await;
+        ready.expect("in time").expect("the observer");
         let taken = call(&bench.orders, "stock::take", json!({ "n": 1 })).await;
         taken.expect("stock");
         assert_eq!(bench.workers(&bench.stock).await, (start, behind));
@@ -278,7 +293,9 @@ fn the_engine_sees_the_same_worker_behind_the_relay() {
             .into_iter()
             .find(|call| call.function_id == "stock::take" && call.caller.worker == TARGET);
         let mut direct = direct.expect("the call");
+        assert!(direct.invocation_id.is_some() && direct.invocation_id != of_relay.invocation_id);
         direct.at_ms = of_relay.at_ms;
+        direct.invocation_id = of_relay.invocation_id.clone();
         assert_eq!(direct, of_relay);
     });
 }
@@ -373,10 +390,12 @@ fn an_error_in_place_of_an_answer_reaches_the_worker() {
         let taken = bench.relay.close();
         assert_eq!(taken.stopped.len(), 1);
         let line = bench.calls.stopped(TARGET, &taken.stopped[0], true);
-        // As the line of the call that went well, but for who says it.
+        // As the line of the call that went well, but for who says it, and each call has an id of its own.
         let well = seen.iter().find(|call| call.function_id == info);
         let mut well = well.expect("the call").clone();
+        assert!(line.invocation_id.is_some() && line.invocation_id != well.invocation_id);
         (well.at_ms, well.stopped) = (line.at_ms, true);
+        well.invocation_id = line.invocation_id.clone();
         assert_eq!(line, well);
         bench.calls.close_cut(taken.restarts);
         assert!(bench.calls.refusals().is_empty());
@@ -436,6 +455,9 @@ fn a_case_can_come_from_an_observer_of_the_check() {
                 if asked["fail"] == true {
                     return Err(iii_sdk::Error::Handler("no".into()));
                 }
+                if asked["slow"] == true {
+                    tokio::time::sleep(Duration::from_millis(700)).await;
+                }
                 let baggage = iii_helpers::observability::get_all_baggage();
                 Ok::<_, iii_sdk::Error>(json!({
                     "asked": asked,
@@ -468,6 +490,11 @@ fn a_case_can_come_from_an_observer_of_the_check() {
         let answer = answer.expect("the answer");
         assert_eq!(answer["observer"], false);
         let of_check = answer["worker"].as_str().expect("the check");
+        let short = Duration::from_millis(100);
+        let answer = bench
+            .stack
+            .call("orders::who", json!({ "slow": true }), short);
+        ends_later(answer.await, &bench.stack, &mut bench.calls).await;
         for metadata in [Value::Null, json!({ "tenant": "a" })] {
             let case = case("orders::who", metadata.clone());
             let through = observers.open(&bench.stack, &bench.calls, TARGET, &case);
@@ -481,6 +508,8 @@ fn a_case_can_come_from_an_observer_of_the_check() {
             let answer = through.call(&bench.stack, &case, json!({ "fail": true }), WAIT);
             let error = answer.await.expect_err("no").to_string();
             assert!(error.contains("no"), "{error}");
+            let answer = through.call(&bench.stack, &case, json!({ "slow": true }), short);
+            ends_later(answer.await, &bench.stack, &mut bench.calls).await;
             through.close().await;
         }
         // An observer of another worker cannot call a private function.
@@ -502,6 +531,17 @@ fn a_case_can_come_from_an_observer_of_the_check() {
         let refused = call(&bench.orders, SOURCE, json!({})).await;
         assert!(refused.expect_err("refused").contains("FORBIDDEN"));
     });
+}
+
+/// The call of `orders::who` had no answer in its time. The check knows it, and reads when it ends.
+async fn ends_later(answer: Result<Value, iii_sdk::Error>, stack: &Stack, calls: &mut CallsReader) {
+    assert!(matches!(answer, Err(iii_sdk::Error::Timeout)), "{answer:?}");
+    calls.read(stack.client()).await.expect("the record");
+    let open = calls.not_answered("orders::who");
+    assert_eq!(open.len(), 1, "{open:?}");
+    let read = calls.read_to_answer(stack.client(), ("orders::who", &open), WAIT);
+    assert!(read.await.expect("the record").1);
+    assert!(calls.not_answered("orders::who").is_empty());
 }
 
 /// The client of the check may call each function of its engine. So it makes no observer for one

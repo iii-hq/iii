@@ -42,11 +42,13 @@ const WORKERS: &str = "engine::workers::list";
 /// The connections that carry no call: telemetry, and the data of a channel.
 const NO_CALLS: [&str; 2] = ["/otel", "/ws/channels/"];
 /// What the engine calls too for a worker that enqueues a call.
-const ENQUEUE: &str = "engine::queue::enqueue";
+pub const ENQUEUE: &str = "engine::queue::enqueue";
 /// The most bytes of the head of a request.
 const HEAD_MAX: u64 = 64 << 10;
 /// The time that the engine has to read what the worker sent before the end of its connection.
 const DRAIN: Duration = Duration::from_secs(5);
+/// The time that a call has to go on after its wait. A loaded host can need long for a large one.
+pub const GO_ON: Duration = Duration::from_secs(30);
 /// The time that the worker has to see the end of its connection.
 const LAST: Duration = Duration::from_secs(1);
 
@@ -62,6 +64,8 @@ pub struct Stopped {
     pub payload: Value,
     /// The function whose handler made the call, as the SDK says.
     pub caller_function: Option<String>,
+    /// None: the worker waits for no answer.
+    pub invocation_id: Option<String>,
 }
 
 /// What the entries of a step did.
@@ -93,9 +97,9 @@ struct State {
     waits: Vec<CallWait>,
     /// The places in `waits` whose call waits now.
     held: BTreeSet<usize>,
-    /// How many calls the connections keep: the ones of `held`, and each one that may go on, until
+    /// The calls that the connections keep: the ones of `held`, and each one that may go on, until
     /// it did.
-    kept: usize,
+    kept: Vec<Place>,
     /// How many calls the step has of each function of an entry, on each engine.
     calls: BTreeMap<Place, u64>,
     taken: Taken,
@@ -210,8 +214,8 @@ impl Relay {
 
     /// From now on no call of the step waits. Each one that waits is still of this step: it goes on,
     /// or an entry makes it fail, before this returns. So [`Relay::close`] leaves none for the next
-    /// step.
-    pub async fn let_all_go(&self) -> Result<(), FxError> {
+    /// step. An error when one did not go on in `limit`.
+    pub async fn let_all_go(&self, limit: Duration) -> Result<(), FxError> {
         let mut turn = self.shared.turn.subscribe();
         {
             let mut state = self.shared.state();
@@ -220,15 +224,26 @@ impl Relay {
         }
         self.shared.turned();
         let gone = async {
-            while self.shared.state().kept > 0 {
+            while !self.shared.state().kept.is_empty() {
                 // The sender is in `shared`.
                 let _ = turn.changed().await;
             }
         };
-        if tokio::time::timeout(DRAIN, gone).await.is_err() {
-            self.shared.cannot_read("a call that waited did not go on");
-        }
-        self.readable()
+        let _ = tokio::time::timeout(limit, gone).await;
+        let still = self.shared.state().kept.first().cloned();
+        let Some((peer, function)) = still else {
+            return Ok(());
+        };
+        Err(FxError::EngineFailed {
+            message: format!(
+                "a call of `{function}` to {} waited, and did not go on in {} s after its wait. So \
+                 the check does not know what the worker did. Run it again on a host with less load, \
+                 or give the call a smaller payload.",
+                engine_of(peer.as_ref()),
+                limit.as_secs()
+            ),
+            log: None,
+        })
     }
 
     /// Ends a step: no call fails or waits any more.
@@ -309,10 +324,7 @@ impl Shared {
     }
 
     fn cannot_read(&self, why: &str) -> io::Error {
-        let engine = match &self.peer {
-            None => "its engine".into(),
-            Some(at) => format!("the engine of the `peer` {at}"),
-        };
+        let engine = engine_of(self.peer.as_ref());
         let mut state = self.state();
         state
             .unreadable
@@ -370,16 +382,17 @@ impl Shared {
             return Ok(passes);
         }
         let place = (self.peer.clone(), call.function_id.to_string());
-        let count = state.calls.entry(place).or_default();
+        let count = state.calls.entry(place.clone()).or_default();
         let number = *count;
         *count += 1;
         let waits = |wait: &CallWait| is_here(&wait.peer, &wait.function) && wait.after == number;
         if let Some(at) = state.waits.iter().position(waits) {
             state.taken.waited.insert(at);
             state.held.insert(at);
-            state.kept += 1;
+            state.kept.push(place.clone());
             drop(state);
             let kept = Kept {
+                place,
                 state: self.state.clone(),
                 turn: self.turn.clone(),
             };
@@ -423,8 +436,8 @@ impl State {
             self.taken.stopped.push(stopped);
             return Verdict::Restart;
         };
-        let waits = !call.action_is("void");
-        let answer = call.invocation_id.as_ref().filter(|_| waits).map(|id| {
+        let id = call.invocation_id.as_ref().filter(|_| call.waits());
+        let answer = id.map(|id| {
             json!({
                 "type": "invocationresult",
                 "invocation_id": id,
@@ -466,6 +479,7 @@ struct CalledBy {
 impl Call<'_> {
     /// `peer`: the one of the engine that it was for.
     fn stopped(&self, peer: Option<&Destination>) -> Stopped {
+        let id = self.invocation_id.as_ref().filter(|_| self.waits());
         Stopped {
             peer: peer.cloned(),
             at_ms: now_ms(),
@@ -476,7 +490,12 @@ impl Call<'_> {
                 .caller
                 .as_ref()
                 .and_then(|caller| caller.function_id.clone()),
+            invocation_id: id.map(|id| id.as_str().map_or_else(|| id.to_string(), str::to_string)),
         }
+    }
+
+    fn waits(&self) -> bool {
+        !self.action_is("void")
     }
 
     fn action_is(&self, name: &str) -> bool {
@@ -508,14 +527,27 @@ struct Held {
 
 /// One of [`State::kept`], until it is dropped: never with the lock of the state.
 struct Kept {
+    place: Place,
     state: Arc<Mutex<State>>,
     turn: Arc<watch::Sender<u64>>,
 }
 
 impl Drop for Kept {
     fn drop(&mut self) {
-        lock(&self.state).kept -= 1;
+        let mut state = lock(&self.state);
+        if let Some(at) = state.kept.iter().position(|place| *place == self.place) {
+            state.kept.remove(at);
+        }
+        drop(state);
         self.turn.send_modify(|turn| *turn += 1);
+    }
+}
+
+/// The engine of a peer, or of the check, for a text.
+fn engine_of(peer: Option<&Destination>) -> String {
+    match peer {
+        None => "its engine".into(),
+        Some(at) => format!("the engine of the `peer` {at}"),
     }
 }
 

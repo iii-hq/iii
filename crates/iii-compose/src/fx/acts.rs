@@ -78,12 +78,19 @@ impl Acts {
         of.entry(risk.line).or_default().insert(column);
     }
 
-    fn is_in(&self, (file, first, last): &(String, usize, usize)) -> bool {
+    /// Whether a line of the code can have an effect, or changes what other code has. True for a file
+    /// that the scan did not read.
+    pub fn is_in(&self, (file, first, last): &(String, usize, usize)) -> bool {
         let lines = || *first as u32..=*last as u32;
         let (Some(acts), Some(flow)) = (self.files.get(file), self.flows.get(file)) else {
             return true;
         };
         acts.range(lines()).next().is_some() || flow.changes.range(lines()).next().is_some()
+    }
+
+    /// The scan read the file, and no code that runs with no call can have an effect.
+    pub fn knows(&self, file: &str) -> bool {
+        self.files.contains_key(file)
     }
 
     /// Whether the call holds a function. The place of something else on the line is not the one of a
@@ -118,6 +125,7 @@ mod tests {
             is_call: true,
             own: own.collect(),
             is_operation: false,
+            typed: None,
         }
     }
 
@@ -195,6 +203,13 @@ mod tests {
         assert!(of.holds(FILE, 1, 5));
     }
 
+    #[test]
+    fn a_file_is_not_known_when_code_with_no_call_can_act() {
+        let of = |acts: Acts| (acts.knows(FILE), acts.knows("src/b.rs"));
+        assert_eq!(of(acts(vec![risk(1, 5, &[])], vec![])), (true, false));
+        assert_eq!(of(acts(vec![], vec![risk(9, 1, &[])])), (false, false));
+    }
+
     /// `Display` in 10-12, which can delete on 11.
     #[test]
     fn code_that_runs_with_no_call_can_act_behind_each_line() {
@@ -212,5 +227,71 @@ mod tests {
             ..risk(1, 30, &[])
         };
         assert_eq!(lines(&acts(vec![other], vec![])), [1]);
+    }
+
+    /// A `Display` runs with no call on the line that prints. One that only writes its text can have no
+    /// effect.
+    #[test]
+    fn a_display_that_only_writes_its_text_can_have_no_effect() {
+        let is_quiet = |of_note: &str, of_part: &str| {
+            let folder = tempfile::tempdir().expect("a folder");
+            let code = format!(
+                "use std::fmt::{{Display, Formatter, Result, Write}};
+static COUNT: AtomicU32 = AtomicU32::new(0);
+struct Note {{ id: String, part: Part, log: String }}
+struct Part;
+impl Display for Note {{
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {{
+        {of_note}
+    }}
+}}
+impl Display for Part {{
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {{
+        {of_part}
+    }}
+}}
+fn gone(note: &Note) -> String {{
+    std::fs::remove_file(\"/data/a\").ok();
+    String::new()
+}}
+fn short(note: &Note) -> &str {{
+    note.id.trim()
+}}
+fn main() {{
+    iii.register_function(\"w::f\", RegisterFunction::new_async(f));
+}}
+async fn f(note: Note) {{
+    read(note);
+}}
+"
+            );
+            std::fs::write(folder.path().join("main.rs"), code).expect("a file");
+            let scan = iii_fx_scan::scan(folder.path(), None).expect("the scan");
+            Acts::of(&scan.risks, &scan.implicit, &scan.flows).knows("main.rs")
+        };
+        let text = "f.write_str(\"a\")";
+        for (of_note, of_part, wanted) in [
+            ("write!(f, \"{}\", self.id)", text, true),
+            ("f.write_str(&self.id)", text, true),
+            ("f.pad(&self.id)", text, true),
+            (
+                "f.debug_struct(\"Note\").field(\"id\", &self.id).finish()",
+                text,
+                true,
+            ),
+            ("write!(f, \"{}\", short(self))", text, true),
+            ("write!(f, \"{}\", self.part)", text, true),
+            (
+                "write!(f, \"{}\", self.part)",
+                "COUNT.fetch_add(1, Relaxed); Ok(())",
+                false,
+            ),
+            ("write!(f, \"{}\", gone(self))", text, false),
+            ("write!(self.log, \"a\")", text, false),
+            ("write!(LOG.lock()?, \"a\")", text, false),
+            ("let f = &mut self.log; write!(f, \"a\")", text, false),
+        ] {
+            assert_eq!(is_quiet(of_note, of_part), wanted, "{of_note} | {of_part}");
+        }
     }
 }
