@@ -38,7 +38,7 @@ The instant the handshake completes, `demo::add` is callable from any worker (an
 Three consequences worth internalising:
 
 1. **No worker-to-worker traffic.** Every call is `worker → engine → worker`. Workers never address each other directly. Location and language are invisible.
-2. **No restart coordination.** Restarting a worker is invisible to callers as long as it re-registers the same function ids. Two workers registering the same function id = automatic load-balance.
+2. **No restart coordination.** Restarting a worker is invisible to callers as long as it re-registers the same function ids. A function id has one live owner per namespace: while the owner is connected, a second worker that registers the same id is refused (`FUNCTION_NAMESPACE_CONFLICT`), and so is a second worker with the same name (`WORKER_NAMESPACE_CONFLICT`). The engine does not load-balance a function across workers; once the owner disconnects, another worker can register the id.
 3. **No polling unless you opt in.** Observers are the engine's push channel. When a function runs, the engine invokes the targets of its matching observers.
 
 The function id is the only contract between any two workers.
