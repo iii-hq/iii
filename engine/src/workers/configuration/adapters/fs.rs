@@ -176,7 +176,11 @@ impl FsAdapter {
     }
 
     fn entry_path(&self, id: &str) -> PathBuf {
-        self.directory.join(format!("{}.{}", id, FILE_EXTENSION))
+        Self::path_in(&self.directory, id)
+    }
+
+    fn path_in(directory: &Path, id: &str) -> PathBuf {
+        directory.join(format!("{}.{}", id, FILE_EXTENSION))
     }
 
     /// One-time soft migration of `*.yaml` entries from the legacy default
@@ -271,7 +275,15 @@ impl FsAdapter {
                 }
             }
             match Self::read_entry(&path).await {
-                Ok(entry) => snapshot.record(path, entry),
+                Ok(entry) => {
+                    // Saves go to the file named for the id. A legacy file that
+                    // declares the same id must not bring back older settings.
+                    let named = Self::path_in(dir, &entry.id);
+                    if path != named && snapshot.sources.get(&entry.id) == Some(&named) {
+                        continue;
+                    }
+                    snapshot.record(path, entry);
+                }
                 Err(err) => {
                     tracing::warn!(
                         path = %path.display(),
@@ -282,14 +294,14 @@ impl FsAdapter {
                 }
             }
         }
-        // Keep the last entry for a broken edit. A valid replacement
-        // for the same id wins regardless of directory order.
+        // Keep the last entry for a broken edit. A valid replacement for the
+        // same id wins, unless the broken file is the one named for the id.
         if !unreadable.is_empty()
             && let Some(previous) = previous
         {
             for (id, path) in &previous.sources {
                 if unreadable.contains(path)
-                    && !snapshot.entries.contains_key(id)
+                    && (!snapshot.entries.contains_key(id) || *path == Self::path_in(dir, id))
                     && let Some(entry) = previous.entries.get(id)
                 {
                     snapshot.record(path.clone(), entry.clone());

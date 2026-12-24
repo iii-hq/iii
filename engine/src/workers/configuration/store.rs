@@ -235,9 +235,9 @@ pub enum ExternalApply {
     /// and the worker must fan out the corresponding `configuration:*` event.
     Fanout,
     /// The change was superseded by a newer local mutation or a later edit, or the
-    /// authoritative adapter read failed. The cache was left reflecting the current
-    /// authoritative state and NO event must be fanned out: the local mutation
-    /// already emitted its own, or the queued value never became live.
+    /// authoritative adapter read failed. The cache holds no unvalidated edit and
+    /// NO event must be fanned out: a local mutation already emitted its own, and
+    /// a later edit is still to be validated under its own event.
     Suppressed,
 }
 
@@ -724,6 +724,10 @@ impl ConfigurationStore {
         // The adapter may already have scanned an edit still awaiting validation.
         // A value-only save cannot accept that edit's writers.
         outcome.entry.writers = entry.writers;
+        // It also has no schema for a recreated file until the worker registers.
+        if outcome.entry.schema.is_null() {
+            outcome.entry.schema = entry.schema;
+        }
         // Only a successful explicit save supersedes execution-time injection.
         if let Some(active) = self.runtime_values.write().await.remove(id) {
             outcome.old_value = Some(active);
@@ -953,11 +957,16 @@ impl ConfigurationStore {
                 // Adopt only the document the caller validated. A different one
                 // is a newer local write, which the cache already holds, or a
                 // newer edit, whose own event is still to be validated.
-                Some(current) => {
+                Some(mut current) => {
                     if change
                         .entry()
                         .is_some_and(|entry| entry.same_document(&current))
                     {
+                        if current.schema.is_null()
+                            && let Some(known) = cache.get(id)
+                        {
+                            current.schema = known.schema.clone();
+                        }
                         cache.insert(id.to_string(), current);
                         ExternalApply::Fanout
                     } else {

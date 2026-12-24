@@ -70,12 +70,15 @@ the file; the worker re-registers it on every boot.
 
 Edit the fields under `value:` and save. The `fs` adapter watches the directory. When the
 worker has registered a schema, the engine validates the queued edit against it. If validation
-fails, the engine logs a warning and skips that edit. If the file changes again before the
-first edit is applied, the engine skips the first and validates the second on its own.
+fails, the engine logs a warning and skips that edit. If the watcher has already scanned a newer
+edit, the engine skips the older one and validates the newer one on its own.
 
 If the watcher cannot read or parse an existing file, it keeps the cached entry, including
 its writer list, until you fix or remove the file. At startup there is no cached copy.
 The adapter logs a warning and skips the broken file.
+
+Saves go to the file named for the entry's id. If another file declares the same id, the file
+named for the id wins.
 
 ### Use the console
 

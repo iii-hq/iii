@@ -218,7 +218,15 @@ impl ConfigurationWorker {
     /// queued snapshot was superseded; we then skip the fan-out so no stale
     /// `configuration:*` event is emitted (the superseding local mutation
     /// already emitted its own).
-    pub(crate) async fn handle_external_change(&self, change: ExternalChange) {
+    pub(crate) async fn handle_external_change(&self, mut change: ExternalChange) {
+        // A deleted and recreated file loses the schema the adapter had cached.
+        // Validate against the one the store still holds.
+        if let ExternalChange::Registered(entry) | ExternalChange::Updated { entry } = &mut change
+            && entry.schema.is_null()
+            && let Some(known) = self.store.schema_view(&entry.id).await
+        {
+            entry.schema = known.schema;
+        }
         let edited = match &change {
             ExternalChange::Registered(entry) | ExternalChange::Updated { entry, .. } => {
                 Some(entry)

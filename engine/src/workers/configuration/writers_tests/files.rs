@@ -340,25 +340,78 @@ async fn an_accepted_edit_does_not_let_in_a_later_invalid_one() {
 
 #[tokio::test]
 async fn a_queued_delete_does_not_let_in_an_invalid_recreated_file() {
-    let f = fixture().await;
-    let mut billing = f.connect(None, Some("billing"));
-    owned_entry(&f, &mut billing).await;
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    f.worker.store.adapter().watch(tx).await.unwrap();
+    for with_schema in [false, true] {
+        let f = fixture().await;
+        let mut billing = f.connect(None, Some("billing"));
+        owned_entry(&f, &mut billing).await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        f.worker.store.adapter().watch(tx).await.unwrap();
 
-    let mut file = f.file("billing");
-    std::fs::remove_file(f.dir.path().join("billing.yaml")).unwrap();
-    let deleted = next_scan(&mut rx).await;
-    assert!(matches!(deleted, ExternalChange::Deleted { .. }));
-    // A migrated file can carry its schema.
-    file["schema"] = schema();
-    file["value"] = json!({"n": "invalid"});
-    file["writers"] = json!(["next"]);
-    let recreated = write_and_scan(&f, &file, &mut rx).await;
-    for change in [deleted, recreated] {
-        f.worker.handle_external_change(change).await;
-        assert_eq!(f.value("billing").await, json!({"n": 1}));
-        assert_eq!(f.writers("billing").await, Some(vec!["billing".into()]));
+        let mut file = f.file("billing");
+        std::fs::remove_file(f.dir.path().join("billing.yaml")).unwrap();
+        let deleted = next_scan(&mut rx).await;
+        assert!(matches!(deleted, ExternalChange::Deleted { .. }));
+        // Only a migrated file carries its schema.
+        if with_schema {
+            file["schema"] = schema();
+        }
+        file["value"] = json!({"n": "invalid"});
+        file["writers"] = json!(["next"]);
+        let recreated = write_and_scan(&f, &file, &mut rx).await;
+        for change in [deleted, recreated] {
+            f.worker.handle_external_change(change).await;
+            assert_eq!(f.value("billing").await, json!({"n": 1}));
+            assert_eq!(f.writers("billing").await, Some(vec!["billing".into()]));
+        }
+
+        file["value"] = json!({"n": 3});
+        let repaired = write_and_scan(&f, &file, &mut rx).await;
+        f.worker.handle_external_change(repaired).await;
+        assert_eq!(f.value("billing").await, json!({"n": 3}));
+        assert_eq!(f.writers("billing").await, Some(vec!["next".into()]));
+        let mut next = f.connect(None, Some("next"));
+        for _ in 0..2 {
+            f.call(&mut next, "configuration::set", set("billing", 4, true))
+                .await
+                .expect("the schema is still known");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_legacy_file_cannot_bring_back_a_replaced_list() {
+    // One name sorts before the entry's file and one after it.
+    for legacy in ["aaa.yaml", "zzz.yaml"] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(legacy),
+            "id: billing\nname: billing\ndescription: test\nvalue: {n: 1}\nwriters: [billing]\n",
+        )
+        .unwrap();
+        let f = fixture_in(dir).await;
+        f.worker.store.prime_from_adapter().await.unwrap();
+        let mut billing = f.connect(None, Some("billing"));
+        f.call(
+            &mut billing,
+            "configuration::register",
+            register("billing", 2, Some(json!(["next"]))),
+        )
+        .await
+        .unwrap();
+        let Fixture { dir, .. } = f;
+
+        let f = fixture_in(dir).await;
+        f.worker.store.prime_from_adapter().await.unwrap();
+        assert_eq!(f.value("billing").await, json!({"n": 2}));
+        assert_eq!(f.writers("billing").await, Some(vec!["next".into()]));
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        f.worker.store.adapter().watch(tx).await.unwrap();
+        std::fs::write(f.dir.path().join("billing.yaml"), "value: [unclosed\n").unwrap();
+        write_open_file(&f, "open.yaml");
+        assert_eq!(next_scan(&mut rx).await.id(), "open");
+        let cached = f.worker.store.adapter().get("billing").await.unwrap();
+        assert_eq!(cached.unwrap().writers, Some(vec!["next".into()]));
     }
 }
 
