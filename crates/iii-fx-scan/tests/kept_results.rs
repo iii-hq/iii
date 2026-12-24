@@ -448,6 +448,82 @@ fn a_method_of_the_worker_has_the_name_of_the_one_of_a_list() {
     assert_eq!(wrong("a.py", &python, true), [""; 0]);
 }
 
+/// The maker gives back what it put into an object, in each form of `return`.
+#[test]
+fn a_maker_gives_back_what_it_put_into_an_object() {
+    let typescript = [
+        "return kept.get(topic)",
+        "return kept.get(topic)!",
+        "return kept.get(topic) as any",
+        "return kept.get(topic) ?? null",
+        "return (kept.get(topic))",
+        "const found = kept.get(topic); return found",
+        "const found = kept.get(topic); if (found) return found; return null",
+    ];
+    let makers = [
+        (
+            "const kept = new Map<string, any>()",
+            "kept.set(topic, logged(topic))",
+        ),
+        (
+            "const kept = new library.Cache()",
+            "kept.set(topic, logged(topic))",
+        ),
+        (
+            "class Api { get(path: string) { return 'x' } }\nconst kept: any = {}",
+            "kept.set(topic, logged(topic))",
+        ),
+    ];
+    let mut programs = Vec::new();
+    for (kept, put) in makers {
+        for back in typescript {
+            programs.push(format!(
+                "{kept}\nfunction sender(topic: any): any {{ {put}; {back} }}\n\
+                 const store: any = {{ put: sender('a') }}"
+            ));
+        }
+    }
+    programs.push(
+        "const kept = library.cache\n\
+         function sender(topic: any): any { kept[topic] = logged(topic); return kept[topic]! }\n\
+         const store: any = { put: sender('a') }"
+            .to_string(),
+    );
+    programs.push(
+        "class Api { get(path: string) { return 'x' } }\n\
+         class Kit {\n  kept: any = new Map()\n  sender(topic: any): any {\n    \
+         this.kept.set(topic, logged(topic))\n    return this.kept.get(topic)!\n  }\n}\n\
+         const kit = new Kit()\nconst store: any = { put: kit.sender('a') }"
+            .to_string(),
+    );
+    let programs: Vec<_> = (programs.iter())
+        .map(|code| (code.as_str(), "store.put(x)"))
+        .collect();
+    assert_eq!(wrong("a.ts", &programs, true), [""; 0]);
+    let python = [
+        "return kept.get(topic)",
+        "found = kept.get(topic)\n    return found",
+        "return kept.get(topic) or None",
+        "return (kept.get(topic))",
+    ];
+    let mut programs = Vec::new();
+    for class in [
+        "",
+        "class Api:\n    def get(self, path):\n        return 'x'\n",
+    ] {
+        for back in python {
+            programs.push(format!(
+                "{class}kept = {{}}\ndef sender(topic):\n    kept[topic] = logged(topic)\n    {back}\n\
+                 class Store:\n    def __init__(self):\n        self.put = sender('a')\nstore = Store()"
+            ));
+        }
+    }
+    let programs: Vec<_> = (programs.iter())
+        .map(|code| (code.as_str(), "store.put(x)"))
+        .collect();
+    assert_eq!(wrong("a.py", &programs, true), [""; 0]);
+}
+
 /// A list with more things than the scan reads: all the code of the maker counts.
 #[test]
 fn a_maker_that_takes_from_a_long_list() {

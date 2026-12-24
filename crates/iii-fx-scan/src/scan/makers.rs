@@ -467,7 +467,7 @@ impl<'a> Scanner<'a> {
 
     /// The values that the code of `maker` puts into the object of `member`, for `cache[key]` and
     /// `cache.get`: `cache[key] = logged(run)`, `cache.set(key, logged(run))`.
-    fn put_into(&self, file: usize, maker: N<'a>, member: N<'a>) -> Vec<N<'a>> {
+    pub(super) fn put_into(&self, file: usize, maker: N<'a>, member: N<'a>) -> Vec<N<'a>> {
         const PUTS: [&str; 6] = ["add", "append", "push", "set", "setdefault", "unshift"];
         let lang = self.langs[file];
         let root = lang.root_of(member);
