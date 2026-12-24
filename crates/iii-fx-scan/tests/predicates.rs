@@ -1278,3 +1278,37 @@ fn rust() {
         ],
     );
 }
+
+/// The forms in the README of each SDK: the predicate only reads, so there is nothing to say.
+#[test]
+fn the_documented_forms() {
+    let ts = "iii.registerFunction('w::b', b, { tracePayloads: false })\n\
+        iii.registerFunction('w::a', a, {\n  tracePayloads: (input) => input?.db === 'public',\n})";
+    check("a.js", TS, &[("Node", ts, &[], NONE)]);
+    let python = "iii.register_function(\"w::b\", b, trace_payloads=False)\n\
+        iii.register_function(\n    \"w::a\", a, trace_payloads=lambda data: data.get(\"db\") == \"public\"\n)";
+    check("w.py", PY, &[("Python", python, &[], NONE)]);
+    let predicate = "TracePayloadsWhen: func(input json.RawMessage) bool {\n\
+        \t\tvar in struct {\n\t\t\tDB string `json:\"db\"`\n\t\t}\n\
+        \t\treturn json.Unmarshal(input, &in) == nil && in.DB == \"public\"\n\t},";
+    let go = format!(
+        "\toff := false\n\
+         \tc.RegisterFunction(\"w::b\", b, iii.RegisterFunctionOptions{{TracePayloads: &off}})\n\
+         \tc.RegisterFunction(\"w::a\", a, iii.RegisterFunctionOptions{{\n\t{predicate}\n\t}})"
+    );
+    let module = format!(
+        "var _ = iii.Fn(a, iii.RegisterFunctionOptions{{FunctionID: \"w::a\", {predicate}\n}})"
+    );
+    check(
+        "main.go",
+        GO,
+        &[("Go", &go, &[], NONE), ("Go `Fn`", &module, &[], NONE)],
+    );
+    let rust = "fn register(iii: &IIIClient) {\n\
+        \x20   iii.register_function(\"w::b\", RegisterFunction::new_async(b).trace_payloads(false));\n\
+        \x20   iii.register_function(\n        \"w::a\",\n        RegisterFunction::new_async(a)\n\
+        \x20           .trace_payloads_when(|input| input[\"db\"] == \"public\"),\n    );\n}\n\
+        async fn a(e: Value) -> Result<Value, Error> { Ok(e) }\n\
+        async fn b(e: Value) -> Result<Value, Error> { Ok(e) }";
+    check("src/main.rs", RUST, &[("Rust", rust, &[], NONE)]);
+}
