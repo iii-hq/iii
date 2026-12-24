@@ -2323,6 +2323,10 @@ impl Driver for Live {
             gone: self.calls.is_gone(&self.target),
             ..self.calls.refusals().clone()
         };
+        let unobserved = std::mem::take(&mut refusals.unobserved).into_iter();
+        refusals.unobserved = unobserved
+            .map(|(function, why)| (function, self.stack.hide(why)))
+            .collect();
         for act in self.fixtures.peers.acts() {
             refusals.add_act(act);
         }

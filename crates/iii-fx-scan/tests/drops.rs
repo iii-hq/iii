@@ -196,6 +196,44 @@ fn a_value_that_the_function_makes() {
                 ),
             ),
             (
+                "the trait by another name",
+                run(
+                    &NAMED.replace("impl Drop", "use std::ops::Drop as Cleanup;\nimpl Cleanup"),
+                    "let _t = Ticket { id: 1 };",
+                ),
+            ),
+            (
+                "the trait by another name, and an own trait with that name in another module",
+                run(
+                    &NAMED.replace(
+                        "impl Drop",
+                        "mod other { pub trait Cleanup { fn drop(&mut self); } }\n\
+                         use std::ops::Drop as Cleanup;\nimpl Cleanup",
+                    ),
+                    "let _t = Ticket { id: 1 };",
+                ),
+            ),
+            (
+                "the trait by another name, or an own one in another build",
+                run(
+                    &NAMED.replace(
+                        "impl Drop",
+                        "#[cfg(unix)]\nuse std::ops::Drop as Cleanup;\n\
+                         #[cfg(not(unix))]\ntrait Cleanup { fn drop(&mut self); }\nimpl Cleanup",
+                    ),
+                    "let _t = Ticket { id: 1 };",
+                ),
+            ),
+            (
+                "the `drop` of `pin_project`",
+                run(
+                    &NAMED
+                        .replace("impl Drop", "#[pinned_drop]\nimpl PinnedDrop")
+                        .replace("&mut self", "self: Pin<&mut Self>"),
+                    "let _t = Ticket { id: 1 };",
+                ),
+            ),
+            (
                 "a value that a `drop` makes",
                 with(
                     NAMED,
@@ -270,6 +308,16 @@ fn a_function_that_makes_no_value() {
                  impl Ticket { fn drop(&mut self) {\n    late(\"LATE\") } }\n\
                  fn run(_: In) { let _t = Ticket { id: 1 }; }"
                     .to_string(),
+            ),
+            (
+                "a `drop` of an own trait",
+                run(
+                    &NAMED.replace(
+                        "impl Drop",
+                        "trait Cleanup<T> { fn drop(&mut self); }\nimpl Cleanup<u8>",
+                    ),
+                    "fn run(_: In) { let _t = Ticket { id: 1 }; }",
+                ),
             ),
             (
                 "another type",

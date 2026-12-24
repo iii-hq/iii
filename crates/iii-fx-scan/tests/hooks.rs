@@ -258,6 +258,27 @@ fn typescript() {
                 X,
             ),
             (
+                "a function that a hook registers",
+                "iii.onObserverAdded('w::on-x', async () => {\n\
+                 \x20 iii.registerFunction('w::g', async () => { await iii.call({ function_id: 'store::log', payload: {} }) })\n})",
+                &[],
+                &["w::g"],
+            ),
+            (
+                "a function that a hook registers and calls",
+                "iii.onObserverAdded('w::on-x', async () => {\n  const save = async () => { await iii.call({ function_id: 'store::log', payload: {} }) }\n\
+                 \x20 iii.registerFunction('w::g', save)\n  await save()\n})",
+                &[],
+                &["start", "w::g", "w::on-x"],
+            ),
+            (
+                "a function that a hook registers, and runs later",
+                "iii.onObserverAdded('w::on-x', async () => {\n  const save = async () => { await iii.call({ function_id: 'store::log', payload: {} }) }\n\
+                 \x20 iii.registerFunction('w::g', save)\n  setTimeout(save, 0)\n})",
+                &[],
+                &["start", "w::g", "w::on-x"],
+            ),
+            (
                 "a hook that a function runs too",
                 "const deliver = async () => { await log() }\niii.onObservationDeliver('w::on-x', deliver)\n\
                  iii.registerFunction('w::g', async () => { await deliver() })",
@@ -479,6 +500,36 @@ fn python() {
                 "def deliver(call, observers):\n    log()\niii.on_observation_deliver(function_id='w::on-x', hook=deliver)",
                 &[],
                 X,
+            ),
+            (
+                "a hook for each function by its name",
+                "def added(obs):\n    log()\niii.on_observer_added(function_id_or_hook=added)",
+                &[],
+                START_EACH,
+            ),
+            (
+                "a hook for each function by its name, when an observer goes",
+                "def removed(obs):\n    log()\niii.on_observer_removed(function_id_or_hook=removed)",
+                &[],
+                START_EACH,
+            ),
+            (
+                "the id and the hook by their names",
+                "def added(obs):\n    log()\niii.on_observer_added(hook=added, function_id_or_hook='w::on-x')",
+                &[],
+                START_X,
+            ),
+            (
+                "a decorator with the id by its name",
+                "@iii.on_observer_added(function_id_or_hook='w::on-x')\ndef added(obs):\n    log()",
+                &[],
+                START_X,
+            ),
+            (
+                "`None` by its name takes the hook away",
+                "iii.on_observer_added(function_id_or_hook=None)",
+                &[],
+                &[],
             ),
             (
                 "the decorator as a call",

@@ -283,6 +283,13 @@ impl HostCoverage {
                 |error| Failure::Rejected(format!("archive {seq}: no summary JSON: {error}"));
             let summary: Snapshot = serde_json::from_slice(bytes).map_err(rejected)?;
             let said: SummaryNotes = serde_json::from_slice(bytes).map_err(rejected)?;
+            // [`HostCoverage::summary`] reads these files.
+            let read = summary.total.keys().filter(|_| self.tool == Tool::V8);
+            for name in read {
+                worker_file(&self.folder, name, &self.outside).map_err(|why| {
+                    Failure::Rejected(format!("archive {seq}: the summary names {name:?}: {why}"))
+                })?;
+            }
             notes.extend(said.notes);
             let all = match self.summaries.take() {
                 None => summary,
@@ -2587,6 +2594,40 @@ mod tests {
             &[("./last.json", &good), ("./total.json", &good)],
         )]);
         assert_eq!(snapshot.unwrap().last["src/main.rs"], [1]);
+    }
+
+    /// The names come from the VM: the host reads no file out of the worker folder for them.
+    #[test]
+    fn v8_summary_naming_a_file_out_of_the_folder_is_rejected() {
+        let work = tempfile::tempdir().unwrap();
+        let folder = work.path().join("a/w");
+        fs::create_dir_all(folder.join("src")).unwrap();
+        let code = "send(\"secret\")\n";
+        fs::write(work.path().join("outside.js"), code).unwrap();
+        fs::write(folder.join("src/main.js"), code).unwrap();
+        let mut host = HostCoverage::new(Tool::V8, &folder, &work.path().join("data")).unwrap();
+        let summary = |name: &str| {
+            let total = r#"{"lines":1,"ran":1,"partly":[],"not_run":[]}"#;
+            let off = "[[1,1,4294967295]]";
+            let name = serde_json::to_string(name).unwrap();
+            let summary =
+                format!(r#"{{"last":{{}},"total":{{{name}:{total}}},"off":{{{name}:{off}}}}}"#);
+            summary.into_bytes()
+        };
+        let absolute = work.path().join("outside.js").display().to_string();
+        let names = ["../../outside.js", "src/../../../outside.js", &absolute];
+        for (seq, name) in (1..).zip(names) {
+            assert_eq!(host.add(&[archive(seq, &summary(name))]), None, "{name}");
+            let note = host.note().unwrap();
+            let start = format!("archive {seq}: the summary names ");
+            assert!(
+                note.starts_with(&start) && !note.contains("secret"),
+                "{note}"
+            );
+            assert_eq!(host.taken(), seq);
+        }
+        let own = host.add(&[archive(4, &summary("src/main.js"))]).unwrap();
+        assert_eq!(own.total["src/main.js"].not_called.len(), 1);
     }
 
     /// V8 summaries: `add` skips the archives it took, stops at one whose bytes

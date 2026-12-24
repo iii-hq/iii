@@ -19,7 +19,23 @@ use std::collections::HashMap;
 
 use super::{At, Scanner};
 use crate::lang::{Key, Lang, impl_of, impl_trait_path};
-use crate::tree::N;
+use crate::tree::{N, text};
+
+/// The impl of `method` is of a trait of its own module: `trait Cleanup { .. }` is beside
+/// `impl Cleanup for ..`. No `use` can give that name to `Drop` there. With an attribute the
+/// trait can be of another build: `#[cfg(..)]`.
+fn is_trait_beside(method: N, path: &str) -> bool {
+    let mut item = method.parent();
+    while let Some(up) = item.filter(|up| up.kind() != "impl_item") {
+        item = up.parent();
+    }
+    let beside = item.and_then(N::parent).map(N::named).unwrap_or_default();
+    beside.iter().any(|one| {
+        one.kind() == "trait_item"
+            && text(one.field("name")) == path
+            && one.surely_has_no_attribute()
+    })
+}
 
 /// The `drop` of each type, by each name of the type.
 pub(super) type Drops<'a> = HashMap<String, Vec<At<'a>>>;
@@ -36,7 +52,8 @@ impl<'a> Scanner<'a> {
             }
             // `PinnedDrop` too. Not the own `fn drop` of a type: a call names it.
             let of_trait = |&&(file, node): &&At<'a>| {
-                self.langs[file] == Lang::Rust && impl_trait_path(node).is_some()
+                self.langs[file] == Lang::Rust
+                    && impl_trait_path(node).is_some_and(|path| !is_trait_beside(node, &path))
             };
             let drops: Vec<At> = definitions.iter().filter(of_trait).copied().collect();
             if drops.is_empty() {

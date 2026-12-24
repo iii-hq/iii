@@ -379,8 +379,12 @@ impl<'s, 'a> Channels<'s, 'a> {
             if !node.same(whole) && (self.stop)(file, node) {
                 continue;
             }
-            let in_task = in_task || !node.same(whole) && is_given_to_spawn(node);
-            todo.extend(built(node).into_iter().map(|part| (part, in_task)));
+            // `parent` looks for the node from the root: ask it one time for each list.
+            let is_list = node.kind() == "arguments" && is_of_spawn(node);
+            todo.extend(built(node).into_iter().map(|part| {
+                let is_given = is_list || part.kind() == "token_tree" && is_text_of_spawn(part);
+                (part, in_task || is_given)
+            }));
             let ends = self.ends_at(file, node);
             out.sends.extend(ends.sends);
             if !in_task {
@@ -539,15 +543,24 @@ impl<'s, 'a> Channels<'s, 'a> {
 
 /// The node is an argument of a `spawn`.
 fn is_given_to_spawn(node: N) -> bool {
-    let Some(list) = node.parent() else {
-        return false;
-    };
-    if node.kind() == "token_tree" {
-        return node
-            .prev_sibling()
-            .is_some_and(|name| spawned(name).is_some());
+    match node.kind() {
+        "token_tree" => is_text_of_spawn(node),
+        _ => node
+            .parent()
+            .is_some_and(|list| list.kind() == "arguments" && is_of_spawn(list)),
     }
-    let call = list.parent().filter(|_| list.kind() == "arguments");
-    let name = call.and_then(|call| Lang::Rust.callee_name(call));
+}
+
+/// The arguments of a `spawn`.
+fn is_of_spawn(arguments: N) -> bool {
+    let name = arguments
+        .parent()
+        .and_then(|call| Lang::Rust.callee_name(call));
     name.is_some_and(|name| name.starts_with("spawn"))
+}
+
+/// The arguments of a `spawn` in the text of a macro.
+fn is_text_of_spawn(tokens: N) -> bool {
+    let name = tokens.prev_sibling();
+    name.is_some_and(|name| spawned(name).is_some())
 }

@@ -966,13 +966,15 @@ pub fn upload_script(staged: &str, dir: &str) -> String {
     )
 }
 
-/// Moves `staged` to `at`, a file that each user can read. A file at `at` with the same bytes stays.
+/// Moves `staged` to `at`, a file that each user can read. A file at `at` with the same bytes stays,
+/// and each user can read it then.
 /// What [`place_outcome`] refuses changes nothing at `at`.
 pub fn place_script(staged: &str, at: &str) -> String {
     let parent = Path::new(at).parent().unwrap_or(Path::new("/"));
     format!(
         "if [ -e {at} ] || [ -L {at} ]; then \
-         if [ -f {at} ] && [ ! -L {at} ] && cmp -s {staged} {at}; then rm {staged}; exit; fi; \
+         if [ -f {at} ] && [ ! -L {at} ] && cmp -s {staged} {at}; then \
+         rm {staged} && case $(ls -ld {at}) in ???????r*) ;; *) chmod a+r {at};; esac; exit; fi; \
          echo '{PLACE_REFUSED} taken'; exit 3; fi; \
          if ! mkdir -p {parent}; then echo '{PLACE_REFUSED} folder'; exit 3; fi; \
          if [ \"$(readlink -f {parent})\" != {parent} ]; then echo '{PLACE_REFUSED} link'; exit 3; fi; \
@@ -1692,6 +1694,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_file_that_the_check_puts_in_the_vm_is_no_change() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().expect("dir");
         let top = dir.path().canonicalize().expect("a real folder");
         let (state, root, command) = scan_in(&top);
@@ -1728,9 +1731,19 @@ mod tests {
         place(&new, &[0, 255]).expect("a new file");
         assert_eq!(std::fs::read(&new).expect("the file"), [0, 255]);
         // The folder of a script worker has it already.
-        std::fs::write(root.join("same"), "1").expect("write");
-        place(&root.join("same"), b"1").expect("the same bytes");
+        let same = root.join("same");
+        let mode = std::fs::Permissions::from_mode;
+        std::fs::write(&same, "1").expect("write");
+        std::fs::set_permissions(&same, mode(0o700)).expect("a mode");
+        place(&same, b"1").expect("the same bytes");
         assert!(!staged.exists());
+        // Each user can read it, and it keeps what it had.
+        let now = std::fs::metadata(&same).expect("the file").permissions();
+        assert_eq!(now.mode() & 0o777, 0o744);
+        // One of another user that each user can read: nothing to change.
+        let system = Path::new("/etc/passwd");
+        let same = std::fs::read(system).expect("a file of the system");
+        place(system, &same).expect("the same bytes");
 
         // The program, or a file of the install: not replaced.
         std::fs::write(root.join("program"), "code").expect("write");

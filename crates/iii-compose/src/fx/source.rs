@@ -313,20 +313,38 @@ fn top_files(
     Ok(out)
 }
 
-/// The files that each run of `cases.json` names, for its fixtures or for the VM of the worker: the
-/// grades depend on them. One that the check refuses is not here, and its run says why.
-pub(super) fn fixture_files(folder: &Path) -> Vec<(String, String)> {
-    let file: Json = read_text(&folder.join("cases.json"))
+/// The runs of `cases.json`, first the one of the file itself.
+fn runs_of(folder: &Path) -> Vec<Obj> {
+    let file: Obj = read_text(&folder.join("cases.json"))
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default();
-    let more = file.as_obj().and_then(|file| file.get("runs")?.as_array());
-    let runs = std::iter::once(&file).chain(more.into_iter().flatten());
+    let more = file.get("runs").and_then(Json::as_array);
+    let more = more.into_iter().flatten().filter_map(Json::as_obj);
+    let more: Vec<Obj> = more.cloned().collect();
+    std::iter::once(file).chain(more).collect()
+}
+
+/// The fixtures of the run that the check can use.
+fn fixtures_of(folder: &Path, run: &Obj) -> Vec<fixtures::Fixture> {
+    let mut read = fixtures::fixtures(run.get("fixtures"), &[]).unwrap_or_default();
+    read.retain_mut(|one| fixtures::read_files(folder, std::slice::from_mut(one)).is_ok());
+    read
+}
+
+/// Whether a run of `cases.json` has a test database, so its cases can show a table.
+pub(super) fn has_database(folder: &Path) -> bool {
+    let is_database = |one: &fixtures::Fixture| matches!(one, fixtures::Fixture::Postgres(_));
+    let mut runs = runs_of(folder).into_iter();
+    runs.any(|run| fixtures_of(folder, &run).iter().any(is_database))
+}
+
+/// The files that each run of `cases.json` names, for its fixtures or for the VM of the worker: the
+/// grades depend on them. One that the check refuses is not here, and its run says why.
+pub(super) fn fixture_files(folder: &Path) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    for run in runs.filter_map(Json::as_obj) {
-        let mut read = fixtures::fixtures(run.get("fixtures"), &[]).unwrap_or_default();
-        read.retain_mut(|one| fixtures::read_files(folder, std::slice::from_mut(one)).is_ok());
-        out.extend(fixtures::files_of(&read));
+    for run in runs_of(folder) {
+        out.extend(fixtures::files_of(&fixtures_of(folder, &run)));
         let mut files = placed::of_run(run.get("files"), &[]).unwrap_or_default();
         if placed::read_of_run(folder, "", &mut files).is_ok() {
             out.extend(placed::in_source(&files));

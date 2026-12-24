@@ -13,7 +13,9 @@
 //! `cargo test -p iii --test fx_check_loopback -- --ignored --nocapture --test-threads 1`
 #![cfg(unix)]
 
+use std::ffi::OsString;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use iii_compose::fx::boundary::SandboxChoice;
 use iii_compose::fx::error::FxError;
@@ -25,7 +27,10 @@ use serde_json::Value;
 /// A check of a copy of the worker: with `cases.json`, or with a file of `cases/`.
 fn check(cases: &str, sandbox: SandboxChoice) -> Result<Value, FxError> {
     let root = tempfile::tempdir().expect("a temp root");
-    let user = std::env::var_os("III_FX_E2E_HOME").or_else(|| std::env::var_os("HOME"));
+    // The HOME of this process moves: only the first check has the one of the user.
+    static USER_HOME: OnceLock<Option<OsString>> = OnceLock::new();
+    let user = USER_HOME.get_or_init(|| std::env::var_os("HOME")).clone();
+    let user = std::env::var_os("III_FX_E2E_HOME").or(user);
     // SAFETY: no thread of this binary runs a test now (one test at a time).
     unsafe {
         std::env::set_var(SANDBOX_HOME_ENV, user.expect("a HOME"));
@@ -126,6 +131,7 @@ fn with_no_key_a_connection_to_itself_is_an_effect() {
 }
 
 /// Before anything is built.
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "needs a Linux host with a jail, and III_FX_SANDBOX_ADAPTER"]
 fn a_jail_is_an_error() {

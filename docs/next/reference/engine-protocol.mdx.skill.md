@@ -1828,9 +1828,11 @@ The engine tries the mocks in order, and the first that matches answers. A mock 
 registered it, or no worker did): one whose namespace is not blank (an omitted namespace is
 `default`), to a function the worker's session may call, and to a private function only from its
 host. A mock never answers a function the engine hosts (`engine::*`), or a call that a listener's
-middleware intercepts: the middleware sees the call, and the call it forwards can get a mock. A
-`void` call gets no answer. A call with an `enqueue` action, and a call through an observer, go on
-without a mock.
+middleware intercepts: the middleware sees the call, and the call it forwards can get a mock. One
+exception: on the engine of an `fx::check`, a mock can answer a worker's call of
+`engine::workers::list`, `engine::workers::info`, `engine::functions::list` or
+`engine::functions::info` in `default`. A `void` call gets no answer. A call with an `enqueue`
+action, and a call through an observer, go on without a mock.
 
 Each event has a `kind` and `at_ms` (milliseconds since the Unix epoch):
 

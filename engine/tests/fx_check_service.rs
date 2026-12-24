@@ -14,6 +14,8 @@
 //! `cargo test -p iii --test fx_check_service -- --ignored --nocapture --test-threads 1`
 #![cfg(unix)]
 
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream as StdStream};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -43,6 +45,8 @@ fn home() -> Option<PathBuf> {
     let user = USER_HOME.get_or_init(|| {
         let user = std::env::var_os("HOME").map(PathBuf::from);
         let home = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fx-check-service-home");
+        // The one of the last run.
+        let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(&home).expect("a private HOME");
         // SAFETY: no thread of this binary runs a test now (one test at a time).
         unsafe { std::env::set_var("HOME", &home) };
@@ -52,11 +56,13 @@ fn home() -> Option<PathBuf> {
     own.or_else(|| user.clone())
 }
 
-/// Starts a stack with the fixtures that `list` gives for its two ports, and calls `test`.
+/// Starts a stack with the fixtures that `list` gives for its two ports, and calls `test`. Gives the
+/// error of the end of the run.
 fn with_services<F>(
     list: impl FnOnce(&Stack) -> Value,
     test: impl FnOnce(Result<Running, FxError>) -> F,
-) where
+) -> Option<String>
+where
     F: Future<Output = Option<Running>>,
 {
     let binary = std::env::var_os(ADAPTER_ENV)
@@ -83,12 +89,40 @@ fn with_services<F>(
             assert_eq!(stack.vms().ids(), Vec::<String>::new());
             eprintln!("{}", tail(&stack.adapter_log(), 30));
         }
+        let mut error = None;
         if let Some(mut running) = test(running).await {
+            error = running.left(&stack).await.err();
             running.stop(&stack).await;
             assert_eq!(stack.vms().ids(), Vec::<String>::new());
         }
         stack.close().await;
+        error.map(|error| error.to_string())
+    })
+}
+
+/// What the probe of a VM sends to a port.
+const PING: &str = "PING\r\nQUIT\r\n";
+
+/// A server of the user on the loopback of the host: it answers each connection.
+fn server_of_the_user() -> u16 {
+    let server = TcpListener::bind("127.0.0.1:0").expect("a server of the user");
+    let port = server.local_addr().expect("an address").port();
+    std::thread::spawn(move || {
+        for mut stream in server.incoming().flatten() {
+            let _ = stream.read(&mut [0; 64]);
+            let _ = stream.write_all(b"the server of the user\r\n");
+        }
     });
+    port
+}
+
+/// Whether the port answers [`PING`] on the host. Without it, `no` in a VM says nothing.
+fn answers(port: u16) -> bool {
+    let mut stream = StdStream::connect(("127.0.0.1", port)).expect("a connection");
+    let limit = Some(Duration::from_secs(10));
+    stream.set_read_timeout(limit).expect("a limit");
+    stream.write_all(PING.as_bytes()).expect("a request");
+    stream.read(&mut [0; 64]).is_ok_and(|read| read > 0)
 }
 
 /// A connection as the worker under test makes it: at the port that its forward names.
@@ -124,15 +158,17 @@ fn unclear(databases: &[DbSeen]) -> Vec<String> {
 #[test]
 #[ignore = "boots microVMs: needs /dev/kvm or HVF, the network, and III_FX_SANDBOX_ADAPTER"]
 fn an_image_has_no_way_out_of_its_vm() {
-    let own = std::net::TcpListener::bind("127.0.0.1:0").expect("a server of the user");
-    let own = own.local_addr().expect("an address").port();
+    let own = server_of_the_user();
     let probe = |stack: &Stack| {
+        for port in [stack.port(), stack.guest_port(), own] {
+            assert!(answers(port), "{port}");
+        }
         let script = format!(
             r#"
             gate=$(sed -n 's/^nameserver //p' /etc/resolv.conf)
             say() {{ if [ -n "$2" ]; then echo "$1=yes $2"; else echo "$1=no"; fi; }}
             http() {{ say "$1" "$(timeout 5 wget -q -O - "$2" 2> /dev/null | head -c 40 | tr '\n' ' ')"; }}
-            tcp() {{ say "$1" "$({{ printf 'PING\r\nQUIT\r\n'; sleep 1; }} | timeout 5 nc "$2" "$3" 2> /dev/null | head -c 40 | tr '\r\n' '  ')"; }}
+            tcp() {{ say "$1" "$({{ printf '{}'; sleep 1; }} | timeout 5 nc "$2" "$3" 2> /dev/null | head -c 40 | tr '\r\n' '  ')"; }}
             {{
                 tcp engine "$gate" {}
                 tcp engine-of-workers "$gate" {}
@@ -146,6 +182,7 @@ fn an_image_has_no_way_out_of_its_vm() {
             }} > /tmp/result
             exec nc -ll -p 7000 -e cat /tmp/result
             "#,
+            PING.escape_default(),
             stack.port(),
             stack.guest_port(),
         );
@@ -155,7 +192,7 @@ fn an_image_has_no_way_out_of_its_vm() {
               "command": ["sh", "-c", script] },
         ])
     };
-    with_services(probe, |running| async move {
+    let error = with_services(probe, |running| async move {
         let running = running.expect("the services");
         let mut probe = dial(&running, "probe").await;
         let mut result = String::new();
@@ -183,6 +220,36 @@ fn an_image_has_no_way_out_of_its_vm() {
         );
         Some(running)
     });
+    assert_eq!(error, None);
+}
+
+/// The cases after the end of a server say nothing, also when it ended with the code 0.
+#[test]
+#[ignore = "boots microVMs: needs /dev/kvm or HVF, the network, and III_FX_SANDBOX_ADAPTER"]
+fn a_server_that_ends_in_the_run_is_told() {
+    // One connection, and the end.
+    let once = json!([
+        { "type": "service", "host": "once", "port": 7000, "image": BUSYBOX,
+          "command": ["sh", "-c", "nc -l -p 7000 -e echo one"] },
+    ]);
+    let error = with_services(
+        |_| once,
+        |running| async move {
+            let mut running = running.expect("the service");
+            running.open(&[]).await;
+            let mut client = dial(&running, "once").await;
+            let mut answer = String::new();
+            let read = client.read_to_string(&mut answer);
+            let read = tokio::time::timeout(Duration::from_secs(10), read).await;
+            read.expect("the end in time").expect("an answer");
+            assert_eq!(answer, "one\n");
+            running.step(vec![]).await.expect("a step");
+            Some(running)
+        },
+    );
+    let error = error.expect("an error");
+    let text = "the service once:7000 ended in the run: nothing listens on its port.";
+    assert!(error.contains(text), "{error}");
 }
 
 /// The connections of a case with the server down: they end, and a new one ends at once. Then the
@@ -191,7 +258,7 @@ fn an_image_has_no_way_out_of_its_vm() {
 #[ignore = "boots microVMs: needs /dev/kvm or HVF, the network, and III_FX_SANDBOX_ADAPTER"]
 fn a_redis_that_was_down_has_its_data() {
     let redis = json!([{ "type": "service", "host": "redis", "port": 6379, "image": REDIS }]);
-    with_services(
+    let error = with_services(
         |_| redis,
         |running| async move {
             let mut running = running.expect("the service");
@@ -217,6 +284,7 @@ fn a_redis_that_was_down_has_its_data() {
             Some(running)
         },
     );
+    assert_eq!(error, None);
 }
 
 /// An image that cannot be a service gives an error that says why, and leaves no VM.

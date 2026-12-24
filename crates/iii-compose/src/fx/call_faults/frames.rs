@@ -30,7 +30,8 @@ pub struct Frame {
 }
 
 impl Frame {
-    /// None: the connection ended between two frames.
+    /// None: the connection ended between two frames. An error of the kind `InvalidData`: a frame
+    /// that nobody can read.
     pub async fn read(from: &mut (impl AsyncRead + Unpin)) -> io::Result<Option<Frame>> {
         let mut raw = vec![0; 2];
         if from.read(&mut raw[..1]).await? == 0 {
@@ -54,7 +55,8 @@ impl Frame {
             _ => usize::try_from(long).unwrap_or(usize::MAX),
         };
         if length > MESSAGE_MAX {
-            return Err(io::Error::other("a frame is too long"));
+            let why = "a frame is too long";
+            return Err(io::Error::new(io::ErrorKind::InvalidData, why));
         }
         let mask = masked.then(|| [0, 1, 2, 3].map(|n| raw[2 + more + n]));
         raw.resize(payload + length, 0);
@@ -203,5 +205,6 @@ mod tests {
         let long = [0x81, 127, 0xff, 0, 0, 0, 0, 0, 0, 0];
         let error = one(&long).await.expect_err("too long");
         assert_eq!(error.to_string(), "a frame is too long");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 }

@@ -29,7 +29,7 @@ use super::super::gate::{Payload, Token};
 use super::super::run::{FileChange, Flow};
 use super::super::stack::Stack;
 use super::super::vm::{EXEC_TIMEOUT, Exec, STATE, Size, Vm, quote};
-use super::{Change, Faults, Happened, from_hex, steps_text};
+use super::{Change, Faults, Happened, Part, from_hex, parts_of};
 
 /// Its files: the first one has the `main`.
 const SOURCES: [(&str, &str); 2] = [
@@ -340,16 +340,21 @@ pub(super) fn happened(told: Told, faults: &Faults) -> Happened {
     }
 }
 
-/// The check changes files. What the worker did to them before, which no listing shows now.
+/// The check changes files, and waits between them. What the worker did to them before, which no
+/// listing shows now.
 pub async fn change(stack: &Stack, vm: &Vm, steps: &[Change]) -> Result<Vec<FileChange>, FxError> {
-    let steps = steps_text(steps);
-    if steps.is_empty() {
-        return Ok(Vec::new());
+    let mut seen = Vec::new();
+    for part in parts_of(steps) {
+        match part {
+            Part::Wait(time) => tokio::time::sleep(time).await,
+            Part::Files(steps) => seen.extend(change_files(stack, vm, &steps).await?),
+        }
     }
-    let script = format!(
-        "printf %s {} | {STATE}/faults change {STATE}",
-        quote(&steps)
-    );
+    Ok(seen)
+}
+
+async fn change_files(stack: &Stack, vm: &Vm, steps: &str) -> Result<Vec<FileChange>, FxError> {
+    let script = format!("printf %s {} | {STATE}/faults change {STATE}", quote(steps));
     let done = vm.exec(stack, &script, EXEC_TIMEOUT).await?;
     let seen = done.stdout.strip_suffix("ok\n").filter(|_| done.ok());
     let seen = seen.ok_or_else(|| failed("a step of the check on a file failed", vm, &done))?;

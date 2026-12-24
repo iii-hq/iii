@@ -383,6 +383,47 @@ async fn which_messages_are_the_call() {
     assert_eq!(relay.close().stopped.len(), 3);
 }
 
+/// The engine reads a call in a binary message as one in a text. Another binary message goes on as
+/// it came: telemetry, and what is no JSON.
+#[tokio::test]
+async fn a_call_in_a_binary_message_is_a_call() {
+    let (engine, relay) = bench().await;
+    let mut line = Line::new(&relay, &engine, "/").await;
+    relay.open(&[
+        fails("shop::job", answer("E"), 0, None),
+        fails("shop::stop", restart(), 0, None),
+    ]);
+    let binary = |text: &str| {
+        let mut raw = Frame::text(text, MASK).raw;
+        raw[0] = 0x82;
+        raw
+    };
+    let other = binary(&format!(" {}", call("shop::other", 1)));
+    let telemetry = binary("OTLP{\"type\":\"invokefunction\"}");
+    for passes in [other, telemetry, binary("no JSON"), binary("")] {
+        line.worker.write_all(&passes).await.expect("a message");
+        assert_eq!(exact(&mut line.engine, passes.len()).await, passes);
+    }
+    let of = |function: &str, id: u32| binary(&call(function, id).to_string());
+    let job = of("shop::job", 2);
+    line.worker.write_all(&job).await.expect("a call");
+    assert_eq!(line.worker_gets().await["error"]["code"], "E");
+
+    // The last one comes on a closed connection: lost, and in the record.
+    let last = [of("shop::stop", 3), of("shop::other", 4)].concat();
+    line.worker.write_all(&last).await.expect("two calls");
+    line.has_ended().await;
+    let taken = relay.close();
+    let ids: Vec<&Value> = taken
+        .stopped
+        .iter()
+        .map(|call| &call.payload["id"])
+        .collect();
+    assert_eq!(ids, [2, 3, 4]);
+    assert_eq!(taken.restarts, 1);
+    relay.readable().expect("each message");
+}
+
 #[tokio::test]
 async fn a_restart_closes_each_connection_and_changes_the_start_time() {
     let (engine, relay) = bench().await;
@@ -481,7 +522,10 @@ async fn a_message_that_it_cannot_read_ends_the_check() {
     let mut no_start = Frame::text("{}", MASK).raw;
     no_start[0] = 0x80;
     let text = |text: &str| Frame::text(text, MASK).raw;
+    // Its header says that it has 2^40 bytes.
+    let long = vec![0x82, 0xff, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     for (bytes, why) in [
+        (long, "a frame is too long"),
         (text("no json"), "a message that is no JSON"),
         (
             text(r#"{"function_id":"a::b"}"#),

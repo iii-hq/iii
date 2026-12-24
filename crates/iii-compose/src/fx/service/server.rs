@@ -44,7 +44,7 @@ use crate::fx::postgres::relay::{self, Relay};
 use crate::fx::report::Progress;
 use crate::fx::run::{DbSeen, Flow};
 use crate::fx::stack::Stack;
-use crate::fx::vm::{MEMORY_MB, STATE, Size, Vm, quote};
+use crate::fx::vm::{Exec, MEMORY_MB, STATE, Size, Vm, quote};
 
 /// The VM of a service. A server uses what it needs of the memory: MySQL 8.4 about 750 MB.
 const SIZE: Size = Size {
@@ -420,14 +420,16 @@ impl Service {
         Ok(bare)
     }
 
+    /// [`READY`] for the port of the fixture.
+    async fn listens(&self, vm: &Vm, stack: &Stack, tries: u64) -> Result<Exec, FxError> {
+        let head = format!("state={STATE}\nport={}\ntries={tries}\n", self.at.port);
+        let limit = START_LIMIT + SHORT;
+        vm.exec(stack, &format!("{head}{READY}"), limit).await
+    }
+
     /// Waits for a socket that listens on the port of the fixture.
     async fn wait_ready(&self, vm: &Vm, stack: &Stack) -> Result<(), FxError> {
-        let head = format!(
-            "state={STATE}\nport={}\ntries={START_TRIES}\n",
-            self.at.port
-        );
-        let limit = START_LIMIT + SHORT;
-        let ready = vm.exec(stack, &format!("{head}{READY}"), limit).await?;
+        let ready = self.listens(vm, stack, START_TRIES).await?;
         if ready.ok() {
             return Ok(());
         }
@@ -439,8 +441,8 @@ impl Service {
             code => format!(" Its command ended with the code {code}."),
         };
         Err(FxError::bad(format!(
-            "the service {} did not listen on its port in {} s. It must listen on an address of \
-             its VM, not only on 127.0.0.1.{ended}{}",
+            "the service {} did not listen on its port in {} s. It must listen on all addresses \
+             of its VM (0.0.0.0), not only on one of them.{ended}{}",
             self.at,
             START_LIMIT.as_secs(),
             log_of(vm, stack).await
@@ -519,11 +521,18 @@ impl Service {
         }
     }
 
+    /// After the last case. The exit code is not enough: a server can also end with 0.
     async fn is_up(&self, stack: &Stack) -> Result<(), FxError> {
-        match &self.vm {
-            Some(vm) => self.is_up_in(vm, stack, "in the run").await,
-            None => Ok(()),
+        let Some(vm) = &self.vm else { return Ok(()) };
+        self.is_up_in(vm, stack, "in the run").await?;
+        if self.listens(vm, stack, 1).await?.ok() {
+            return Ok(());
         }
+        Err(FxError::bad(format!(
+            "the service {} ended in the run: nothing listens on its port.{}",
+            self.at,
+            log_of(vm, stack).await
+        )))
     }
 
     /// The exit code of the command of the server, or nothing when it goes on.
@@ -628,7 +637,7 @@ mod tests {
     /// The scripts of the VM, on this host: the port that is open, and a server that ends.
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_server_is_ready_when_it_listens_out_of_its_loopback() {
+    fn a_server_is_ready_when_it_listens_on_all_addresses() {
         let state = tempfile::tempdir().expect("a folder");
         let ready = |port: u16, tries: u32| {
             let head = format!(
@@ -647,8 +656,17 @@ mod tests {
         assert_eq!(ready(port(&open), 1), 0);
         // The first server of an image, which makes the data.
         assert_eq!(ready(port(&inner), 2), 5);
-        if let Ok(six) = std::net::TcpListener::bind(("::", 0)) {
-            assert_eq!(ready(port(&six), 1), 0);
+        // The relay connects to 127.0.0.1: it does not reach a server on one other address.
+        let other = bind("127.0.0.2");
+        assert_eq!(ready(port(&other), 2), 5);
+        let both = std::net::TcpListener::bind(("127.0.0.1", port(&other)));
+        if both.is_ok() {
+            assert_eq!(ready(port(&other), 1), 0);
+        }
+        for all in ["::", "::ffff:0.0.0.0"] {
+            if let Ok(six) = std::net::TcpListener::bind((all, 0)) {
+                assert_eq!(ready(port(&six), 1), 0, "{all}");
+            }
         }
         let end = |code: &str| std::fs::write(state.path().join("service.exit"), code);
         // A command that ends with 0 can leave its server behind.

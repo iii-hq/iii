@@ -680,6 +680,25 @@ fn change_of(one: &Json) -> Result<Change, String> {
     })
 }
 
+/// A part of the steps that the check does with no call.
+#[derive(Debug, PartialEq)]
+enum Part {
+    Wait(std::time::Duration),
+    /// The [`steps_text`] of steps on files, one after the other.
+    Files(String),
+}
+
+/// The steps in their order.
+fn parts_of(steps: &[Change]) -> Vec<Part> {
+    let is_wait = |step: &Change| matches!(step, Change::Wait { .. });
+    let parts = steps.chunk_by(|one, next| !is_wait(one) && !is_wait(next));
+    let part = |steps: &[Change]| match steps {
+        [Change::Wait { ms }] => Part::Wait(std::time::Duration::from_millis(*ms)),
+        steps => Part::Files(steps_text(steps)),
+    };
+    parts.map(part).collect()
+}
+
 /// The steps on files, as `change` of the program reads them.
 fn steps_text(steps: &[Change]) -> String {
     let hex = |text: &str| to_hex(text.as_bytes());

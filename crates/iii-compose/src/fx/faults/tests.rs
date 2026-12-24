@@ -10,6 +10,29 @@ fn refused(text: &str) -> String {
     case(text).expect_err(text)
 }
 
+/// Each `wait` is between the same steps as in the case.
+#[test]
+fn the_steps_before_a_case_wait() {
+    let faults = case(
+        r#"{"before": [{"wait": {"ms": 20}}, {"make_folder": {"path": "/d"}}, {"delete": {"path": "/e"}},
+                       {"wait": {"ms": 30}}, {"wait": {"ms": 40}}, {"delete": {"path": "/f"}}]}"#,
+    )
+    .expect("faults");
+    let files = |text: &str| Part::Files(text.into());
+    let wait = |ms: u64| Part::Wait(std::time::Duration::from_millis(ms));
+    assert_eq!(
+        parts_of(&faults.before),
+        [
+            wait(20),
+            files("folder\t2f64\ndelete\t2f65\n"),
+            wait(30),
+            wait(40),
+            files("delete\t2f66\n"),
+        ]
+    );
+    assert!(parts_of(&[]).is_empty());
+}
+
 #[test]
 fn a_case_says_what_fails_and_what_the_check_does() {
     let faults = case(
@@ -554,6 +577,29 @@ mod with_the_program {
             assert!(Instant::now() < end, "a process is there");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// The worker waits while the program looks for the path in its plan.
+    #[test]
+    fn a_path_with_many_stars_takes_no_time() {
+        let worker = Worker::start("unlink", &format!("rm {}; {END}", "a".repeat(60)));
+        let stars = "*a".repeat(20);
+        let entry = |name: String| {
+            let path = worker.at(&name);
+            format!(r#"{{"op": "unlink", "path": "{path}", "error": "EACCES"}}"#)
+        };
+        // No match: the end, too many letters, a folder. The last one is the path.
+        let entries = [
+            format!("{stars}*b"),
+            "*a".repeat(61),
+            "*/*".into(),
+            format!("{stars}***"),
+        ];
+        let entries = entries.map(entry).join(", ");
+        let faults = case(&format!(r#"{{"fails": [{entries}]}}"#)).expect("faults");
+        let (done, log) = worker.work(&faults);
+        assert_eq!(done.fails, [3].into(), "{log}");
+        assert!(log.contains("Permission denied"), "{log}");
     }
 
     #[test]

@@ -652,6 +652,7 @@ async fn answers(
     while let Some(mut message) = read_message(from_engine, shared).await? {
         let started = shared.state().started_at_ms;
         if let (Some(started), Some(text)) = (started, &message.text)
+            && message.frames[0].starts_text()
             && let Some(text) = with_start(text, started)
         {
             message.frames = vec![Frame::text(&text, None)];
@@ -665,7 +666,7 @@ async fn answers(
 /// control frame.
 struct Message {
     frames: Vec<Frame>,
-    /// The payload of a text message.
+    /// The payload of a text message, and of a binary one that can be JSON: the engine reads both.
     text: Option<Vec<u8>>,
 }
 
@@ -686,8 +687,14 @@ async fn read_message(
     let mut text: Option<Vec<u8>> = None;
     let mut length = 0;
     loop {
-        let Some(frame) = Frame::read(from).await? else {
-            return Ok(None);
+        let frame = match Frame::read(from).await {
+            Ok(Some(frame)) => frame,
+            Ok(None) => return Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                return Err(shared.cannot_read(&error.to_string()));
+            }
+            // The end of the connection.
+            Err(error) => return Err(error),
         };
         length += frame.raw.len();
         if frame.is_control() {
@@ -701,7 +708,7 @@ async fn read_message(
         if frame.is_extended() || is_first == frame.goes_on() || length > MESSAGE_MAX {
             return Err(shared.cannot_read("a message in frames that it does not know"));
         }
-        if is_first && frame.starts_text() {
+        if is_first {
             text = Some(Vec::new());
         }
         if let Some(text) = &mut text {
@@ -710,9 +717,18 @@ async fn read_message(
         let is_last = frame.is_last();
         frames.push(frame);
         if is_last {
+            let is_text = frames.iter().any(Frame::starts_text);
+            let text = text.filter(|text| is_text || can_be_json(text));
             return Ok(Some(Message { frames, text }));
         }
     }
+}
+
+/// Whether a binary message can be one of the protocol. Telemetry has a prefix of letters, and the
+/// engine records what is no JSON as a message that it cannot read.
+fn can_be_json(message: &[u8]) -> bool {
+    let first = message.iter().find(|byte| !byte.is_ascii_whitespace());
+    matches!(first, Some(b'{' | b'['))
 }
 
 /// The head of a request or of an answer, with its empty line. None: the connection ended.

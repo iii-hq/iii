@@ -1390,15 +1390,30 @@ fn resolved(pid: u32, dir: i32, text: &[u8], follow: bool) -> Result<PathBuf, St
     Ok(out)
 }
 
-/// `*` stands for any text with no `/`.
+/// `*` stands for any text with no `/`. The worker waits for the answer, so this goes back only to
+/// the last `*`: a longer text for one before it gives the last one no other place.
 fn matches(pattern: &[u8], path: &[u8]) -> bool {
-    match pattern.first() {
-        None => path.is_empty(),
-        Some(b'*') => (0..=path.len())
-            .take_while(|&end| !path[..end].contains(&b'/'))
-            .any(|end| matches(&pattern[1..], &path[end..])),
-        Some(byte) => path.first() == Some(byte) && matches(&pattern[1..], &path[1..]),
+    let (mut of, mut at) = (0, 0);
+    // The place after the last `*`, and the end of its text.
+    let mut star: Option<(usize, usize)> = None;
+    while at < path.len() {
+        match (pattern.get(of), star) {
+            (Some(b'*'), _) => {
+                of += 1;
+                star = Some((of, at));
+            }
+            (Some(byte), _) if *byte == path[at] => {
+                of += 1;
+                at += 1;
+            }
+            (_, Some((after, end))) if path[end] != b'/' => {
+                star = Some((after, end + 1));
+                (of, at) = (after, end + 1);
+            }
+            _ => return false,
+        }
     }
+    pattern[of..].iter().all(|byte| *byte == b'*')
 }
 
 // --- the check, on the socket -----------------------------------------------------------------

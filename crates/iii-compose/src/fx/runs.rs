@@ -176,7 +176,8 @@ impl Runs {
                 "a run has a case that breaks something, and does not say it".into(),
             ));
         }
-        let (mut errors, warnings) = other_functions(&all);
+        let (mut errors, mut warnings) = other_functions(&all);
+        let other_owners = other_owners(&all);
         let mut hidden = Hidden::default();
         for one in &all {
             hidden.extend(&one.hidden);
@@ -206,6 +207,16 @@ impl Runs {
                 shared::add(&mut out.in_cases, &step.lines);
             }
             out.written = Some(Box::new(written));
+        }
+        // No owner counts, as when one run does not show it.
+        for (id, text) in other_owners {
+            out.owners.shift_remove(&id);
+            if out.run.mine.contains(&id) {
+                let functions = Some(vec![id]);
+                errors.push(Fault { text, functions });
+            } else {
+                warnings.push(text);
+            }
         }
         out.hidden = hidden;
         out.errors = errors;
@@ -1000,6 +1011,28 @@ fn other_functions(each: &[OneRun]) -> (Vec<Fault>, Vec<String>) {
         }
     }
     (errors, warnings)
+}
+
+/// Each function that one worker registered in a run and another worker in another run, with the text
+/// that says so.
+fn other_owners(each: &[OneRun]) -> IndexMap<String, String> {
+    let mut known: IndexMap<&String, (&OneRun, &String)> = IndexMap::new();
+    let mut out = IndexMap::new();
+    for one in each {
+        for (id, worker) in &one.owners {
+            let (first, was) = *known.entry(id).or_insert((one, worker));
+            if was != worker && !out.contains_key(id) {
+                let text = format!(
+                    "{id}: `{was}` registered it in the run `{}`, and `{worker}` registered it in \
+                     the run `{}`. The check cannot tell what a call of it does.",
+                    name_of(first),
+                    name_of(one)
+                );
+                out.insert(id.clone(), text);
+            }
+        }
+    }
+    out
 }
 
 /// The coverage of each file in the runs.

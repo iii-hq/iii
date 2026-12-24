@@ -247,6 +247,8 @@ fn read<'a>(
             all.filter_map(|key| python::keyword_argument(call, key))
                 .collect()
         };
+        // `iii.on_observer_added(function_id_or_hook=added)`: the first argument by its name.
+        args.extend(named(&["function_id_or_hook"]));
         let id = named(&["function_id"]).pop();
         let code = named(&["hook", "observer", "call"]);
         // `@iii.on_observer_added("a::on-b")`, `iii.on_observer_added("a::on-b")(added)`

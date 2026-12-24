@@ -1258,12 +1258,24 @@ pub struct Traffic {
 #[derive(Clone, Debug, Deserialize)]
 struct ListedObserver {
     id: String,
+    /// The observed function.
+    function_id: String,
     target: ListedTarget,
+    state: String,
+    /// Why it has this state.
+    #[serde(default)]
+    reason: Option<ListedReason>,
     created_at_ms: u64,
     /// Its calls until now.
     fires: u64,
     /// The ones that failed, by reason.
     activation_failures: BTreeMap<String, u64>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct ListedReason {
+    code: String,
+    message: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -1502,6 +1514,17 @@ impl CallsReader {
             }
         }
         self.refusals.events = out;
+        // The hook of the worker can refuse an observer that it took.
+        let refused = listed
+            .iter()
+            .filter(|o| o.state == "error" && self.watching.contains(&o.id));
+        self.refusals.unobserved = refused
+            .map(|observer| {
+                let why = observer.reason.as_ref();
+                let why = why.map(|why| format!("{}: {}", why.code, why.message));
+                (observer.function_id.clone(), why.unwrap_or_default())
+            })
+            .collect();
     }
 
     /// What the engine refuses from now on, and each [`Act`], is of a case of `function`.
@@ -2090,7 +2113,8 @@ pub fn calls_of(
     for call in calls {
         let sent = is_target(&call.caller.worker, call.caller.proof);
         let own = call.host == Some(Host::Worker(target.to_string()));
-        if own && call.mock.is_none() && !parts.reached.contains(&call.function_id) {
+        let got = own && call.mock.is_none() && !call.stopped;
+        if got && !parts.reached.contains(&call.function_id) {
             parts.reached.push(call.function_id.clone());
         }
         if call.observer.is_some() {
@@ -2982,6 +3006,35 @@ mod tests {
         }
     }
 
+    /// A call of its own function that the check stopped did not reach it.
+    #[test]
+    fn a_call_that_the_check_stopped_reaches_no_function() {
+        let mut reader = CallsReader::new();
+        reader.take(page_of(json!([
+            { "kind": "register", "function_id": "w::job", "namespace": "default", "worker": "w",
+              "proof": "run-token" }
+        ])));
+        let call = Stopped {
+            at_ms: 1,
+            function_id: "w::job".into(),
+            namespace: None,
+            payload: Value::Null,
+            caller_function: Some("w::go".into()),
+        };
+        let mut call = reader.stopped("w", &call, false);
+        let of = |call: &RecordedCall| {
+            let calls = std::slice::from_ref(call);
+            calls_of("w", calls, |_| true, &FunctionMocks::default())
+        };
+        let parts = of(&call);
+        assert_eq!(
+            (parts.reached.len(), parts.calls),
+            (0, vec!["w::job".into()])
+        );
+        call.stopped = false;
+        assert_eq!(of(&call).reached, ["w::job"]);
+    }
+
     /// The engine calls the queue provider for a worker that enqueues: a call of that worker, as
     /// a direct one, also when nobody has the provider. With no known worker, or no message of
     /// it, it is an act that lowers each function.
@@ -3216,7 +3269,8 @@ mod tests {
             }
             let observers = listed.as_array().expect("a list").iter().map(|o| {
                 from_value(json!({
-                    "id": o[0], "target": { "function_id": o[1], "namespace": "default" },
+                    "id": o[0], "function_id": "x::saved",
+                    "target": { "function_id": o[1], "namespace": "default" },
                     "created_at_ms": o[2], "fires": o[3], "activation_failures": o[4], "state": "active",
                 }))
                 .expect("an observer")
@@ -3225,6 +3279,32 @@ mod tests {
             let of_it = reader.refusals().events.get("w::f");
             assert_eq!(of_it.map(String::as_str), why, "{listed}");
         }
+    }
+
+    /// Only the observers of the check: the worker refuses its own ones as it likes.
+    #[test]
+    fn an_observer_of_the_check_that_the_worker_refused_later_is_kept() {
+        let listed = |id: &str, state: &str, reason: Value| -> ListedObserver {
+            from_value(json!({
+                "id": id, "function_id": format!("w::{id}"), "target": { "function_id": EVENTS },
+                "created_at_ms": 5, "fires": 0, "activation_failures": {}, "state": state,
+                "reason": reason,
+            }))
+            .expect("an observer")
+        };
+        let gone = || json!({ "code": "GONE", "message": "no such table" });
+        let mut reader = CallsReader::new();
+        for id in ["refused", "active", "away"] {
+            reader.watch(id);
+        }
+        reader.ended_events(&[
+            listed("refused", "error", gone()),
+            listed("active", "active", Value::Null),
+            listed("away", "suspended", gone()),
+            listed("not-of-the-check", "error", gone()),
+        ]);
+        let kept = ("w::refused".to_string(), "GONE: no such table".to_string());
+        assert_eq!(reader.refusals().unobserved, BTreeSet::from([kept]));
     }
 
     /// The start and the cases are the same here. A worker that registers its own id again, also

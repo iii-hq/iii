@@ -1193,6 +1193,19 @@ fn an_observer_of_the_check_fails_as_often_as_it_says() {
             "{refusals:?}"
         );
 
+        // A worker can refuse an observer that it took.
+        let observers = probe.observers("probe::on-job");
+        let never = observers.iter().find(|o| o.args_value()["name"] == "never");
+        never.expect("it is there").reject("NO_JOB", "no such job");
+        let mut said = String::new();
+        let end = tokio::time::Instant::now() + WAIT;
+        while !said.contains("NO_JOB: no such job") && tokio::time::Instant::now() < end {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            reader.read_events(client).await.expect("the observers");
+            said = format!("{:?}", reader.refusals());
+        }
+        assert!(said.contains("NO_JOB: no such job"), "{said}");
+
         probe.shutdown_async().await;
         stack.close().await;
     });

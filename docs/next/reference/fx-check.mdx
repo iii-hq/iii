@@ -917,8 +917,9 @@ The items of a called function come from the first of these:
 
 A function of the worker is one that it registered in the run. A case that runs a function of
 another worker does not make it one. When more than one file has the function, the check uses the
-file of the worker that registered it in the run. When the run does not show that worker, the check
-gives a warning and uses no file: the function gets the `unknown` item.
+file of the worker that registered it in the run. When the run does not show that worker, or another
+worker registered it in another [run](#runs), the check gives a warning and uses no file: the function
+gets the `unknown` item.
 
 The engine is asked only about the functions that the entries reach: their calls, and the calls in
 the file of each called function.
@@ -1800,7 +1801,8 @@ the check with `FX_BAD_REQUEST`, and the message has the number of the entry, th
 of the refusal. A function that the worker does not register in 40 s, or that another worker of the
 run has, is the same error.
 
-The observers stay from before the first case to the end of the run. Code that runs only when nobody
+The observers stay from before the first case to the end of the run. When the worker refuses one in
+that time, a warning says so, and what ran later had no such observer. Code that runs only when nobody
 observes the function does not run then: it shows as lines that did not run. As for each worker that
 sends events to another one, the check waits 0.5 s after the answer of each case, and the event code
 that runs in this time is of the case. What runs later is of the next case (see
@@ -2417,11 +2419,11 @@ Another key is `FX_BAD_REQUEST`.
 
 **When a service is ready**
 
-A service is ready when a socket listens on `port`, on an address other than `127.0.0.1`: some images first start a server
-on `127.0.0.1` that makes the data. After 180 s with no such socket, or when the server ends before, the check stops with
-an error that has the last lines of the server. A command that ends with the code 0 can leave its server behind, so
-the check waits for it. Some servers listen before they can answer: the worker must try again
-then, as it must in production.
+A service is ready when a socket listens on `port`, on all addresses of its VM (`0.0.0.0` or `::`). A server only on
+`127.0.0.1` does not count: some images first start one there that makes the data. After 180 s with no such socket, or
+when the server ends before, the check stops with an error that has the last lines of the server. A command that ends
+with the code 0 can leave its server behind, so the check waits for it. Some servers listen before they can answer: the
+worker must try again then, as it must in production.
 
 **What the check sees**
 
@@ -2462,7 +2464,10 @@ without it.
   function that uses both has a type for each of them: `Connect<Ssh>` and `Connect<Mysql>`.
 - A step ends when no byte went through for 0.1 s, and at the latest after 3 s.
 - At most 100 connections at a time go to a service. One more stops the check with an error.
-- When a server ends before the last case, the check stops with an error, and writes no `interface.json`.
+- When a server ends before the last case, also with the code 0, the check stops with an error, and writes no
+  `interface.json`.
+- The worker reaches the server with IPv4. When the worker closes only its direction of a connection, the server does not
+  see that end: it has 2 s for its last answer, and then the connection closes.
 
 **A service that is down**
 

@@ -734,6 +734,100 @@ fn a_call_of_the_background_in_two_runs_is_of_no_function() {
     );
 }
 
+/// The interface.json of a worker with `stock::take`, which does one thing.
+fn a_stock(worker: &str, kind: &str) -> (String, Obj) {
+    let text = format!(
+        r#"{{"worker": "{worker}", "functions": [{{"id": "stock::take", "grade": "confirmed",
+             "effects": [{{"kind": "{kind}", "name": "{worker}:Rows", "evidence": "seen"}}]}}]}}"#
+    );
+    let file = json(&text).as_obj().expect("an object").clone();
+    (worker.to_string(), file)
+}
+
+/// What the called `stock::take` does, in the entry of `w::f`: the kind and the name of each item.
+fn of_the_call(checked: &Checked) -> Vec<(String, String)> {
+    let text = |item: &Obj, key: &str| {
+        let value = item.get(key).and_then(Json::as_str);
+        value.unwrap_or_default().to_string()
+    };
+    let effects = entry(checked, "w::f").get("effects");
+    let effects = effects.and_then(Json::as_array).expect("effects");
+    let items = effects.iter().filter_map(Json::as_obj);
+    let of_call = items.filter(|item| item.contains_key("from"));
+    of_call
+        .map(|item| (text(item, "kind"), text(item, "name")))
+        .collect()
+}
+
+/// `w::f` calls `stock::take`, and two workers have it, each one in another run. The effects of one of
+/// them are not the ones of the function: the list has none of the two, and says that it does not know.
+#[test]
+fn a_called_function_has_one_worker_in_all_the_runs() {
+    fn has(run: &mut Observed, function: &str, worker: &str) {
+        run.registered.insert(function.into(), worker.into());
+    }
+    let source = Source::new(
+        "iii.registerFunction('w::f', async (input) => {\n\
+         \x20 await iii.call({ function_id: 'stock::take', payload: input })\n\
+         })\n\
+         iii.registerFunction('w::g', async () => {\n\
+         \x20 other()\n\
+         })\n",
+    );
+    let calls = || did("w::f", &[]).with(|step| step.calls.push("stock::take".into()));
+    let of = |name, change| run(name, vec![calls(), did("w::g", &[])]).change(change);
+    let small: fn(&mut Observed) = |run| has(run, "stock::take", "small");
+    let large: fn(&mut Observed) = |run| has(run, "stock::take", "large");
+    let checked = |runs: &[One]| {
+        let with_files = |(mut plan, run): (Plan, Observed)| {
+            plan.files = [a_stock("small", "read"), a_stock("large", "delete")].into();
+            (plan, run)
+        };
+        let runs = runs.iter().map(|one| one.clone().recorded(&source));
+        check_all(runs.map(with_files).collect())
+    };
+    let not_known = [("unknown".to_string(), String::new())];
+    let between = "registered it in the run";
+
+    let same = checked(&[of(FIRST, small), of("other", small)]);
+    let read = [("read".to_string(), "small:Rows".to_string())];
+    assert_eq!(of_the_call(&same), read);
+    assert!(!same.warnings.iter().any(|text| text.contains(between)));
+
+    for (runs, first, second) in [
+        ([of(FIRST, small), of("other", large)], "small", "large"),
+        ([of(FIRST, large), of("other", small)], "large", "small"),
+        // The run with what a case breaks counts too.
+        (
+            [of(FIRST, small), of("other", large).written()],
+            "small",
+            "large",
+        ),
+    ] {
+        let checked = checked(&runs);
+        assert_eq!(of_the_call(&checked), not_known, "{first}, then {second}");
+        let parts = [
+            "stock::take: ",
+            &format!("`{first}` {between} `default`"),
+            &format!("`{second}` {between} `other`"),
+        ];
+        let of_it = |text: &&String| parts.iter().all(|part| text.contains(part));
+        let found = checked.warnings.iter().filter(of_it).count();
+        assert_eq!(found, 1, "{:#?}", checked.warnings);
+        assert_eq!(grade(&checked, "w::g"), "confirmed");
+    }
+
+    // An own function that another worker has in one run: what a call of it does there is not known.
+    let own: fn(&mut Observed) = |run| has(run, "w::g", "w");
+    let not_own: fn(&mut Observed) = |run| has(run, "w::g", "large");
+    let checked = checked(&[of(FIRST, own), of("other", not_own)]);
+    assert_eq!(grade(&checked, "w::g"), "unknown");
+    has_warning(
+        &checked,
+        &["w::g: ", "`large` registered it in the run `other`"],
+    );
+}
+
 /// The first case has a mock. The last case is its step without it, which fails.
 fn then_without(run: &mut Observed) {
     let mock = json(r#"{"type": "http", "host": "a.mock", "port": 80}"#);

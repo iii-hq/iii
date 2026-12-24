@@ -418,6 +418,8 @@ impl Bodies {
         let Some((nest, bodies)) = self.files.get(&file) else {
             return out;
         };
+        // A hook that only registers the handler does not run it.
+        let mut only_registered = false;
         for at in nest.holding(node) {
             let body = &bodies[at];
             if !out.in_handler {
@@ -425,7 +427,8 @@ impl Bodies {
             }
             out.start |= body.start;
             out.in_handler |= body.handler;
-            out.in_hook |= body.hook;
+            out.in_hook |= body.hook && !only_registered;
+            only_registered |= body.handler && !body.start;
         }
         out
     }

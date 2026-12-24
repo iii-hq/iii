@@ -6,6 +6,18 @@ import { connect as dial, type Socket } from 'node:net'
 export type Client = { ask: (...words: string[]) => Promise<string>; next: () => Promise<string> }
 type Waiting = { done: (answer: string) => void; failed: (error: Error) => void }
 
+/** Where the reply at `at` ends, or 0 when a part of it is still on its way. */
+function endOf(bytes: Buffer, at = 0): number {
+  const line = bytes.indexOf('\r\n', at) + 2
+  if (line < 2) return 0
+  const kind = String.fromCharCode(bytes[at])
+  const size = Number(bytes.toString('latin1', at + 1, line - 2))
+  if (kind === '$' && size >= 0) return line + size + 2 <= bytes.length ? line + size + 2 : 0
+  let end = line
+  if (kind === '*') for (let part = 0; part < size && end; part++) end = endOf(bytes, end)
+  return end
+}
+
 /** `hello`: the commands of each new connection. */
 export async function connect(host: string, port: number, ...hello: string[][]): Promise<Client> {
   let socket: Socket | undefined
@@ -26,10 +38,15 @@ export async function connect(host: string, port: number, ...hello: string[][]):
       for (const one of waiting.splice(0)) one.failed(new Error('the connection ended'))
       setTimeout(() => open().catch(() => {}), 100)
     })
-    // Each answer of these commands is short: one packet.
+    let rest: Buffer = Buffer.alloc(0)
     dialed.on('data', (bytes) => {
-      const one = waiting.shift()
-      one ? one.done(String(bytes)) : early.push(String(bytes))
+      rest = Buffer.concat([rest, bytes])
+      for (let end = endOf(rest); end; end = endOf(rest)) {
+        const reply = String(rest.subarray(0, end))
+        rest = rest.subarray(end)
+        const one = waiting.shift()
+        one ? one.done(reply) : early.push(reply)
+      }
     })
     await once(dialed, 'connect')
     socket = dialed

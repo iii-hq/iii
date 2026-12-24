@@ -190,6 +190,10 @@ pub struct Refusals {
     /// ended, each with the reason.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub events: BTreeMap<String, String>,
+    /// The observers of the check that were refused after they were active: the observed function,
+    /// and why.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub unobserved: BTreeSet<(String, String)>,
     /// The workers with more than [`MAX_REFUSALS`].
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub too_many: BTreeSet<String>,
@@ -604,6 +608,13 @@ pub fn judge(refusals: &Refusals, target: &str, own: Own<'_>, cases: Cases<'_>) 
             warnings.insert(text);
         }
     }
+    for (function, why) in &refusals.unobserved {
+        warnings.insert(format!(
+            "the observer of the check for {function} was refused after it was active ({}). What \
+             ran later in the run had no such observer.",
+            shown(why)
+        ));
+    }
     for refused in &refusals.refused {
         let Some(worker) = refused.worker.as_deref() else {
             warnings.insert(no_token_text());
@@ -923,6 +934,23 @@ mod tests {
                 assert!(error.text.contains(name), "{}", error.text);
             }
         }
+    }
+
+    /// Its lines that did not run say what the cases did not show: it lowers no function.
+    #[test]
+    fn an_observer_of_the_check_that_was_refused_later_is_a_warning() {
+        let refused = ("orders::paid".to_string(), "GONE: no table".to_string());
+        let refusals = Refusals {
+            unobserved: BTreeSet::from([refused]),
+            ..Refusals::default()
+        };
+        let verdict = judge(&refusals, "orders", own(&mine()), NO_CASES);
+        assert!(verdict.errors.is_empty() && verdict.lowered.is_empty());
+        let [warning] = &verdict.warnings[..] else {
+            panic!("one warning: {verdict:?}")
+        };
+        assert!(warning.contains("orders::paid"), "{warning}");
+        assert!(warning.contains("(GONE: no table)"), "{warning}");
     }
 
     /// The event of one case can be in the next one: no function is `confirmed`.

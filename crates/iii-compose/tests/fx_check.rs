@@ -2115,6 +2115,33 @@ async fn verify_refuses_an_old_confirmed_of_a_table_with_no_run() {
     );
 }
 
+/// A file that a run puts in the VM shows no table: the result says what the cases did not show.
+#[tokio::test]
+async fn verify_does_not_take_a_placed_file_for_a_database() {
+    let root = tempfile::tempdir().expect("root");
+    let (compose, orders, text) = relink_project(root.path(), "");
+    std::fs::write(orders.join("orders.txt"), "1").expect("a file");
+    std::fs::write(
+        orders.join("cases.json"),
+        r#"{"cases": [], "files": {"/data/orders.txt": "orders.txt"}}"#,
+    )
+    .expect("cases");
+    let (source, _) = iii_compose::fx::source::source_of(&orders).expect("the source");
+    assert!(source.contains_key("orders.txt"));
+    let mut interface: Obj = serde_json::from_str(&text).expect("JSON");
+    interface.insert("source".into(), Json::Object(source));
+    std::fs::write(orders.join("interface.json"), text_of(&interface)).expect("the file");
+
+    let result = run(&NoRun, &verify("./orders"), &project_place(&compose))
+        .await
+        .expect("current");
+    assert_eq!(result["relinked"], true);
+    let functions = result["functions"].as_array().expect("functions");
+    let get = functions.iter().find(|one| one["id"] == "orders::get");
+    let not_seen = get.expect("orders::get")["not_seen"].as_array();
+    assert_eq!(not_seen.expect("a list").len(), 1);
+}
+
 /// The cases of a worker with a test database can show a table: a `confirmed` of the file is right,
 /// and the relink keeps it. The `setup` in its `source` says that no older iii wrote it.
 #[tokio::test]
