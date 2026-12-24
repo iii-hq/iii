@@ -1644,9 +1644,10 @@ named or unnamed connections without granting the separate `io` effect:
 ```
 
 Each tier has `name`, `grade`, and `effects`, with optional `unknown` (function IDs or `"all"`).
-`unknown` names functions whose effects are not known. It admits a call of such a function only while
-its chain has no known effect, and only in a tier with `connects: "all"`. A function with a known
-effect whose chain is `unknown` is refused by each tier, with or without an entry.
+An entry under `unknown` is for a direct call only: a call of a function whose effects are not known,
+in a tier with `connects: "all"`. Each tier refuses a chain that has a known effect and a function
+whose effects are not known, also with `unknown: "all"`. So an entry can close: while the engine
+knows that the function called one with a known effect, each tier refuses it.
 `effects` can grant `read`, `write`, `delete`, `connects`, and `io: true`. A resource grant is `"all"`
 or a list of workers or `worker:Type` selectors; connections are `"all"` or a list of
 `worker:VARIABLE` names. Omitted grants are closed. Within a worker the tiers combine per effect;
