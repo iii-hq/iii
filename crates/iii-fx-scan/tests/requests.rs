@@ -400,10 +400,24 @@ fn javascript_call_of_a_function_is_no_call_of_the_client() {
             "async function run(p) { Object.prototype.toString.call(p); p.done.call(this); return p.own.call(p, 'a') }",
             "",
         ),
-        // The object of the method is its `this`, or the file writes the method.
+        // `this` is no request, and the file writes the method of `store`.
         (
-            "async function run(p) { p.store.quiet.call(p.store); await p?.quiet.call(p); return p.other['quiet'].call((p.other)) }",
+            "class Job { constructor(handler) { this.handler = handler } go() { return this.handler.call(this) } }\nasync function run(p) { return new Job(p.handler).go() }",
             "",
+        ),
+        (
+            "const store = { quiet() {} }\nasync function run() { return store.quiet.call(store) }",
+            "",
+        ),
+        // The object that a caller gives can be a request with the client in it.
+        ("async function run(r) { return r.client.call(r) }", "?"),
+        (
+            "async function run(p) { return p.job?.client.call((p.job)) }",
+            "?",
+        ),
+        (
+            "async function run() { const r = { function_id: 'db::write', client: iii }; return r.client.call(r) }",
+            "db::write",
         ),
         (
             "const store = { quiet() {} }\nasync function run(p) { return store.quiet.call(p) }",
