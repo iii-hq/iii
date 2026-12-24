@@ -43,6 +43,7 @@
 //! vm      one worker in its VM: upload, install, start, the disk, the coverage
 //! live    the live Driver: the build, the stack and a VM for each worker
 //! report  the progress rows and the end report of the demo
+//! prove   `fx::prove`: the Lean of the Rust of a worker, its proofs, and which binary has them
 //! generate `fx::generate`: the typed client library, from the interfaces
 //! tiers   `fx::tiers`: read-only tier and call previews from local Compose interfaces
 //! seal    the seal of a worker: its network and mounts, from its interface (pure)
@@ -86,6 +87,7 @@ pub mod peer;
 pub mod placed;
 pub mod places;
 pub mod postgres;
+pub mod prove;
 pub mod refusals;
 pub mod repeat;
 pub mod report;

@@ -49,6 +49,7 @@ pub mod left_out;
 mod merge;
 pub mod package;
 mod path;
+pub mod proof;
 pub mod protect;
 pub mod run;
 pub mod start;

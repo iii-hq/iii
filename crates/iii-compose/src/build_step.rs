@@ -523,6 +523,12 @@ pub(crate) async fn run(
             ),
         };
     }
+    let proved = match (vm, &before) {
+        (true, BuildSource::Path { .. }) => {
+            proved_source(worker_dir(spawn.compose_file, key, container)).await
+        }
+        _ => None,
+    };
     let start = StartSpec::Shell(command.to_string());
     let plan = spawn_plan(&SpawnCtx {
         start: &start,
@@ -630,7 +636,15 @@ pub(crate) async fn run(
             )
             .await
             {
-                Ok(None) => Outcome::Built { build_id },
+                Ok(None) => {
+                    if let (Some(source), Some(build_id)) = (proved, build_id.clone())
+                        && let Err(error) = image_built(worker, source, build_id).await
+                    {
+                        let line = format!("{key}: no function of it can be proven: {error}");
+                        crate::report::daemon_line(&line, true);
+                    }
+                    Outcome::Built { build_id }
+                }
                 Ok(Some(message)) => Outcome::Failed {
                     code: crate::vm_call::BUILD_INPUT_CHANGED.to_string(),
                     message,
@@ -787,6 +801,25 @@ async fn capture(
             LogStream::Stdout => tail.last_stdout = Some(line),
             LogStream::Stderr => tail.last_stderr = Some(line),
         }
+    }
+}
+
+/// iii fx: [`crate::fx::prove::proved_source`] of a worker's folder.
+async fn proved_source(worker: PathBuf) -> Option<iii_sandbox_contract::ContentDigest> {
+    let source = move || crate::fx::prove::proved_source(&worker);
+    tokio::task::spawn_blocking(source).await.ok().flatten()
+}
+
+/// iii fx: [`crate::fx::prove::image_built`]. A build never fails for it.
+async fn image_built(
+    worker: PathBuf,
+    source: iii_sandbox_contract::ContentDigest,
+    build_id: String,
+) -> std::result::Result<(), String> {
+    let built = move || crate::fx::prove::image_built(&worker, &source, &build_id);
+    match tokio::task::spawn_blocking(built).await {
+        Ok(built) => built.map_err(|error| error.to_string()),
+        Err(error) => Err(error.to_string()),
     }
 }
 
