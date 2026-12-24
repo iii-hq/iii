@@ -28,7 +28,7 @@ pub(super) struct Classes<'a> {
     extending: HashMap<(Lang, String), Vec<At<'a>>>,
     /// See [`Scanner::kept_classes`].
     kept: OnceCell<Vec<At<'a>>>,
-    /// The writes in each outermost function (see [`Lang::writes_in`]).
+    /// The writes in each outermost function and in each decorator (see [`Lang::writes_in`]).
     writes: RefCell<HashMap<Span, HashMap<String, usize>>>,
 }
 
@@ -467,16 +467,18 @@ impl<'a> Scanner<'a> {
         let mut is_known = true;
         let mut values = lang.returned(maker);
         let returned = values.len();
-        // Not a name of the file with one value: `cache.value = ..`.
-        let can_be_param = |name: &N<'a>| match lang.bound(&self.scopes[file], *name) {
-            Some(Bound::Value(_, scope)) => within(scope, maker),
-            Some(Bound::Outside) => name.text() == "arguments",
-            bound => bound.is_some(),
+        // A name that the decorator declares or writes: not `routes` of the code around it.
+        let is_own = |name: &N<'a>| {
+            let text = name.text();
+            let scope = lang.scope_of(&self.scopes[file], *name);
+            scope.is_some_and(|scope| within(scope, maker))
+                || lang == Lang::JavaScript && text == "arguments"
+                || self.writes((file, maker), &text) > 0
         };
         if calls == 0 {
             // `descriptor.value = logged(save)`, `cls.save = logged(cls.save)`, also by another
             // name: `args[2].value = ..`.
-            let is_part = |name: &N<'a>| is_param(name) || !is_inner(name) && can_be_param(name);
+            let is_part = |name: &N<'a>| is_param(name) || !is_inner(name) && is_own(name);
             values.extend(lang.assigned(maker, &is_part, true));
         }
         let mut is_sure = true;
@@ -562,11 +564,15 @@ impl<'a> Scanner<'a> {
         };
         let up = |of: &N<'a>| self.function_around(file, *of);
         let outer = std::iter::successors(Some(maker), up).last()?;
+        (self.writes((file, outer), name) > known).then_some(outer)
+    }
+
+    /// How many times the code in `function` writes `name`.
+    fn writes(&self, (file, function): At<'a>, name: &str) -> usize {
         let mut writes = self.classes.writes.borrow_mut();
-        let of_outer = writes.entry(span_of(file, outer));
-        let of_outer = of_outer.or_insert_with(|| lang.writes_in(outer));
-        let is_more = of_outer.get(name).is_some_and(|count| *count > known);
-        is_more.then_some(outer)
+        let of_it = writes.entry(span_of(file, function));
+        let of_it = of_it.or_insert_with(|| self.langs[file].writes_in(function));
+        of_it.get(name).copied().unwrap_or_default()
     }
 
     /// The scan can tell the code that runs for a value that the decorator `maker` gives: a

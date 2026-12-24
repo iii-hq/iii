@@ -507,6 +507,8 @@ impl Lang {
             "named_expression",
         ];
         let is_it = |left: N<'a>| {
+            // `descriptor.value! = ..`, `(target[key] as any) = ..`
+            let left = inside(left);
             let first = self.root_of(left);
             first.same(left) != parts && is_it(&first)
         };

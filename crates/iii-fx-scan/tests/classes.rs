@@ -1540,8 +1540,12 @@ async function f() {
     );
 }
 
-/// The class `Store` with `save` under `@audit`, and `audit` with this code.
+/// The class `Store` with `save` under `@audit` or `@route(routes)`, and that decorator.
 fn audited(audit: &str) -> String {
+    let used = match audit.contains("function route(") {
+        true => "route(routes)",
+        false => "audit",
+    };
     format!(
         "
 function logged(save) {{
@@ -1552,7 +1556,7 @@ function logged(save) {{
 }}
 {audit}
 class Store {{
-  @audit
+  @{used}
   save() {{
     return 1
   }}
@@ -1577,6 +1581,10 @@ fn a_decorator_of_typescript_that_writes_by_another_name() {
         "function audit(target, key, { descriptor }) {\n  descriptor.get = logged(descriptor.get)\n}",
         "function audit(...args) {\n  args[0][args[1]] = logged(args[0][args[1]])\n}",
         "let last\nfunction audit(target, key, descriptor) {\n  last = descriptor\n  last.value = logged(last.value)\n}",
+        "function audit(target, key, descriptor) {\n  let other\n  other = descriptor\n  other.value = logged(other.value)\n}",
+        "function audit(context) {\n  const { descriptor } = context\n  descriptor.value = logged(descriptor.value)\n}",
+        "function audit(target, key, descriptor) {\n  descriptor.value! = logged(descriptor.value)\n}",
+        "function audit(target, key) {\n  (target[key] as any) = logged(target[key])\n}",
         "function audit(target, key, descriptor?: any) {\n  descriptor!.value = logged(descriptor!.value)\n}",
         "function audit(target, key, descriptor) {\n  (descriptor as any).value = logged(descriptor.value)\n}",
     ] {
@@ -1596,12 +1604,59 @@ fn a_decorator_of_typescript_that_writes_something_else() {
         "function audit(...args) {\n  const text = 'body'\n  args[2].enumerable = true\n}",
         "function audit(target, key, descriptor) {\n  const text = 'body'\n  let other = descriptor\n  other = descriptor\n  other.enumerable = false\n}",
         "const names = {}\nfunction audit(target, key, descriptor) {\n  const text = 'body'\n  names[key] = logged(kept)\n}",
+        "const routes = {}\nfunction route(routes) {\n  return (target, key, descriptor) => {\n    const text = 'body'\n    routes[key] = logged(target)\n  }\n}",
+        "class Registry { static items = {} }\nfunction audit(target, key, descriptor) {\n  const text = 'body'\n  Registry.items[key] = logged(target)\n}",
+        "const { routes } = kept\nfunction audit(target, key, descriptor) {\n  const text = 'body'\n  routes[key] = logged(target)\n}",
+        "let routes = {}\nif (kept) routes = kept\nfunction audit(target, key, descriptor) {\n  const text = 'body'\n  routes[key] = logged(target)\n}",
         "const cache = { value: null }\nfunction audit(...args) {\n  const text = 'body'\n  const [, key] = args\n  cache.value = key\n}",
     ] {
         let code = format!("{JAVASCRIPT}{}", audited(audit));
         let found = found(&[("a.ts", code)], &["gone()", "'body'"]);
         if !found.is_empty() {
             wrong.push((audit, found));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A decorator of Python that writes the function into a registry.
+#[test]
+fn a_decorator_of_python_that_keeps_the_function() {
+    let mut wrong = Vec::new();
+    for (audit, used) in [
+        (
+            "def tool(registry):\n    def deco(call):\n        registry[call.__name__] = logged(call)\n        return call\n    return deco",
+            "tool({})",
+        ),
+        (
+            "def audit(call):\n    audit.registry[call.__name__] = logged(call)\n    return call\n\n\naudit.registry = {}",
+            "audit",
+        ),
+        (
+            "class Registry:\n    items = {}\n\n\ndef audit(call):\n    Registry.items[call.__name__] = logged(call)\n    return call",
+            "audit",
+        ),
+    ] {
+        let code = format!(
+            "{PYTHON}
+def logged(save):
+    gone()
+    return save
+
+
+{audit}
+
+
+@{used}
+async def f():
+    return 1
+
+
+worker.register_function('w::f', f)
+"
+        );
+        if !found(&[("a.py", code)], &["  gone()"]).is_empty() {
+            wrong.push(audit);
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
