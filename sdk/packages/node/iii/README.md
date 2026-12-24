@@ -92,6 +92,32 @@ engine confirmed it (no frames on the wire unless someone observes it). Pass
 `dispatch: 'remote'` to go through the engine anyway, or register the function
 with `localDispatch: false`.
 
+### Continuing an app trace
+
+A Node app can call `iii.call` inside an active OpenTelemetry span. A
+[browser app](../iii-browser/README.md) can pass the action's W3C
+`traceparent` on each call. Capture it per action before awaiting other work.
+
+By default a Node worker starts an `execute` span under the incoming parent.
+With SDK tracing disabled, the Node SDK carries a valid version `00` parent
+into local handlers and includes it in outgoing calls to the engine, even
+after `await`. An active span injected by the app's propagator takes
+precedence. The fallback forwards only `traceparent`, without baggage.
+
+Downstream continuity depends on the route. If `iii-worker-manager`
+intercepts the call with `middleware_function_id`, the engine invokes the
+middleware without the incoming parent. A trace header on the response
+does not show that the target received it.
+
+The engine can still record spans when SDK tracing is off. With
+[parent-based sampling](../../../../engine/src/workers/observability/README.md#advanced-sampling),
+the engine follows the forwarded sampling decision for child spans.
+`max_traces_per_second` limits root sampling decisions, so it does not cap
+the total number of spans recorded downstream.
+
+Keep private data out of baggage. Set `III_DISABLE_TRACE_PAYLOADS=1` on Node
+workers to omit input and output events from their handler spans.
+
 ### Observing Functions
 
 Every function is observable. When `orders::create` runs, its observers run.
