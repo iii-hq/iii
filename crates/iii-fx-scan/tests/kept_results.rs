@@ -358,6 +358,10 @@ fn a_member_keeps_a_function_that_the_maker_takes() {
         "function make(call: any) { return [save, logged(call)].at(-1) }\nconst store: any = { put: make(save) }",
         "function make(call: any) { return [logged(call)].find((one) => one) }\nconst store: any = { put: make(save) }",
         "function make(call: any) { const all = [logged(call)]; return all.shift() }\nconst store: any = { put: make(save) }",
+        "function make(call: any) { return ([logged(call)]).pop() }\nconst store: any = { put: make(save) }",
+        "function make(call: any) { return ([logged(call)] as any[]).at(0) }\nconst store: any = { put: make(save) }",
+        "function make(call: any) { const all = ([logged(call)] as any[]); return (all).shift() }\nconst store: any = { put: make(save) }",
+        "function make(call: any) { return (call ? [logged(call)] : [save]).pop() }\nconst store: any = { put: make(save) }",
     ];
     let typescript: Vec<_> = typescript.map(|code| (code, "store.put(x)")).into();
     assert_eq!(wrong("a.ts", &typescript, true), Vec::<&str>::new());
@@ -380,4 +384,30 @@ fn a_member_keeps_data_that_the_maker_takes() {
     ];
     let typescript: Vec<_> = typescript.map(|code| (code, "store.put(x)")).into();
     assert_eq!(wrong("a.ts", &typescript, false), Vec::<&str>::new());
+}
+
+/// A name of more members than the scan reads: it says so, and no function is `confirmed`.
+#[test]
+fn a_member_with_many_makers() {
+    let limits = |count: usize| {
+        let many: String = (0..count)
+            .map(|n| {
+                format!(
+                    "function plain{n}() {{ return (call: any) => (x: any) => call(x) }}\n\
+                     const kit{n}: any = {{ wrap: plain{n}() }}\n"
+                )
+            })
+            .collect();
+        let code = format!(
+            "{TYPESCRIPT}{many}const kit: any = {{ wrap: retry(3) }}\n\
+             const store: any = {{ put: kit.wrap(save) }}\n\
+             iii.registerFunction('w::f', async (x: any) => {{ return store.put(x) }})\n"
+        );
+        let folder = tempfile::tempdir().expect("a folder");
+        std::fs::write(folder.path().join("a.ts"), &code).expect("write");
+        let doubts = scan(folder.path(), None).expect("the scan").doubts;
+        let limits = doubts.iter().any(|doubt| doubt.limits);
+        limits || has_gone(&[("a.ts", &code)])
+    };
+    assert_eq!([3, 60, 70, 300].map(limits), [true; 4]);
 }

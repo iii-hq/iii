@@ -1100,6 +1100,45 @@ fn rust() {
                 A,
             ),
             (
+                "a type of the worker with the name `String`",
+                "#[iii_sdk::function(function_id = \"w::a\", trace_payloads_when = |input| make(input).get())]\n\
+                 async fn a(e: Value) -> Result<Value, Error> { Ok(e) }\n\
+                 struct String;\n\
+                 impl String { fn get(&self) -> bool { log(); true } }\n\
+                 fn make(input: &Value) -> String { String }\n\
+                 fn register(iii: &IIIClient) {}",
+                &[],
+                LIMITS,
+            ),
+            (
+                "an import with the name `String`",
+                "#[iii_sdk::function(function_id = \"w::a\", trace_payloads_when = |input| make(input).get())]\n\
+                 async fn a(e: Value) -> Result<Value, Error> { Ok(e) }\n\
+                 use kit::{Rule as String, Other};\n\
+                 fn make(input: &Value) -> String { String::new() }\n\
+                 fn register(iii: &IIIClient) {}",
+                &[],
+                LIMITS,
+            ),
+            (
+                "a type parameter with the name `String`",
+                "#[iii_sdk::function(function_id = \"w::a\", trace_payloads_when = |input| is_public(input) && make(input).is_empty())]\n\
+                 async fn a(e: Value) -> Result<Value, Error> { Ok(e) }\n\
+                 fn make<String: Default>(input: &Value) -> String { String::default() }\n\
+                 fn register(iii: &IIIClient) {}",
+                &[],
+                LIMITS,
+            ),
+            (
+                "a function that gives a `String`",
+                "#[iii_sdk::function(function_id = \"w::a\", trace_payloads_when = |input| is_public(input) && name(input).is_empty())]\n\
+                 async fn a(e: Value) -> Result<Value, Error> { Ok(e) }\n\
+                 fn name(input: &Value) -> String { String::new() }\n\
+                 fn register(iii: &IIIClient) {}",
+                &[],
+                A,
+            ),
+            (
                 "functions that give plain values to a closure of the attribute",
                 "#[iii_sdk::function(function_id = \"w::a\", trace_payloads_when = |input| db_of(input).len() > 1 && is_public(input) && kind(input) == \"db\" && input[\"db\"].is_string())]\n\
                  async fn a(e: Value) -> Result<Value, Error> { Ok(e) }\n\

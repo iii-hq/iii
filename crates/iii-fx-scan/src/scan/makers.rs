@@ -17,6 +17,7 @@ use std::rc::Rc;
 use super::names::{Named, Visited};
 use super::risks::gives_data;
 use super::{At, Scanner, span_of};
+use crate::Doubt;
 use crate::lang::{Bound, Form, Lang};
 use crate::tree::{N, called, text, within};
 
@@ -122,14 +123,35 @@ impl<'a> Scanner<'a> {
             // `wrap(save)`, for a `wrap = retry(3)` or a `self.wrap = retry(3)`
             for of in self.makers_named(file, first) {
                 let is_known = |known: &(At<'a>, usize)| known.0.0 == of.0 && known.0.1.same(of.1);
-                if todo.len() < MOST_VALUES && !todo.iter().any(is_known) {
-                    todo.push((of, calls + 1));
+                if todo.iter().any(is_known) {
+                    continue;
                 }
+                if todo.len() == MOST_VALUES {
+                    let line = first.first_line();
+                    self.names.cut.borrow_mut().insert((file, line));
+                    break;
+                }
+                todo.push((of, calls + 1));
             }
         }
         let out = Rc::new(out);
         self.names.made_by.borrow_mut().insert(span, out.clone());
         out
+    }
+
+    /// The first call with more makers than the scan reads: the code of the others is in no function.
+    pub(super) fn cut_makers(&self) -> Option<Doubt> {
+        let &(file, line) = self.names.cut.borrow().first()?;
+        Some(Doubt {
+            file: self.name(file).to_string(),
+            line,
+            why: format!(
+                "more than {MOST_VALUES} calls can give the function that this call uses, and the \
+                 scan does not read all of them, so no function of the worker is `confirmed`. Give \
+                 the member with the function a name that no other member has"
+            ),
+            limits: true,
+        })
     }
 
     /// The functions of `named` that give a function.
@@ -478,16 +500,29 @@ impl<'a> Scanner<'a> {
         let Some(list) = list.filter(|_| TAKES.contains(&text(method).as_str())) else {
             return vec![];
         };
-        let mut lists = lang.assigned(maker, &|name| name.text() == list.text(), false);
-        if let Some(Bound::Value(first, scope)) = lang.bound(&self.scopes[file], list)
-            && within(scope, maker)
-        {
-            lists.push(first);
+        let mut lists = vec![list];
+        let mut out = Vec::new();
+        let mut at = 0;
+        while let Some(&list) = lists.get(at) {
+            at += 1;
+            if list.is(&["array", "list", "tuple"]) {
+                out.extend(list.named_without(&["comment"]));
+            }
+            // `([logged(run)] as any[])`, `all ?? [logged(run)]`
+            let mut more = match lang.form(list) {
+                Form::Parts(parts) => parts,
+                _ => lang.assigned(maker, &|name| name.text() == list.text(), false),
+            };
+            if let Some(Bound::Value(first, scope)) = lang.bound(&self.scopes[file], list)
+                && within(scope, maker)
+            {
+                more.push(first);
+            }
+            more.retain(|of| !lists.iter().any(|known| known.same(*of)));
+            lists.extend(more);
         }
-        lists.push(list);
-        lists.retain(|of| of.is(&["array", "list", "tuple"]));
-        let things = lists.iter().flat_map(|of| of.named_without(&["comment"]));
-        things.take(MOST_VALUES + 1).collect()
+        out.truncate(MOST_VALUES + 1);
+        out
     }
 
     /// The arguments of the call `call` of `function` that its result can be.
