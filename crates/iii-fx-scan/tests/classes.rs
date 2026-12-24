@@ -1619,22 +1619,40 @@ fn a_decorator_of_typescript_that_writes_something_else() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// A decorator of Python that writes the function into a registry.
+/// A decorator of Python that writes the function into a registry, and one that gives what it wrote.
 #[test]
 fn a_decorator_of_python_that_keeps_the_function() {
     let mut wrong = Vec::new();
-    for (audit, used) in [
+    for (runs, audit, used) in [
         (
+            false,
             "def tool(registry):\n    def deco(call):\n        registry[call.__name__] = logged(call)\n        return call\n    return deco",
             "tool({})",
         ),
         (
+            false,
             "def audit(call):\n    audit.registry[call.__name__] = logged(call)\n    return call\n\n\naudit.registry = {}",
             "audit",
         ),
         (
+            false,
             "class Registry:\n    items = {}\n\n\ndef audit(call):\n    Registry.items[call.__name__] = logged(call)\n    return call",
             "audit",
+        ),
+        (
+            false,
+            "class Registry:\n    def tool(self, call):\n        self.tools[call.__name__] = logged(call)\n        return call\n\n\nregistry = Registry()",
+            "registry.tool",
+        ),
+        (
+            false,
+            "class Registry:\n    @classmethod\n    def tool(cls, call):\n        cls.last = logged(call)\n        return call",
+            "Registry.tool",
+        ),
+        (
+            true,
+            "class Registry:\n    def tool(self, call):\n        self.last = logged(call)\n        return self.last\n\n\nregistry = Registry()",
+            "registry.tool",
         ),
     ] {
         let code = format!(
@@ -1655,7 +1673,7 @@ async def f():
 worker.register_function('w::f', f)
 "
         );
-        if !found(&[("a.py", code)], &["  gone()"]).is_empty() {
+        if found(&[("a.py", code)], &["  gone()"]).is_empty() == runs {
             wrong.push(audit);
         }
     }

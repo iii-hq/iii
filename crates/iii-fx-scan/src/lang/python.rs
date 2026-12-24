@@ -1270,6 +1270,15 @@ pub(super) fn params(node: N) -> Vec<Param> {
     out
 }
 
+/// The parameter of a method that has its object or its class: `self` of `def tool(self, run)`.
+pub(super) fn receiver(function: N) -> Option<String> {
+    let decorated = |of: &N| of.kind() == "decorated_definition";
+    let definition = function.parent().filter(decorated).unwrap_or(function);
+    let class = definition.parent()?.parent()?;
+    let first = function.field("parameters")?.named().first().copied()?;
+    (class.kind() == "class_definition").then(|| parameter_name(first))
+}
+
 /// The value of the argument `key=value` of a call, or None.
 pub(super) fn keyword_argument<'a>(call: N<'a>, key: &str) -> Option<N<'a>> {
     call.field("arguments")?

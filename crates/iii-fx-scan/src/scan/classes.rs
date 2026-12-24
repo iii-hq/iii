@@ -467,11 +467,13 @@ impl<'a> Scanner<'a> {
         let mut is_known = true;
         let mut values = lang.returned(maker);
         let returned = values.len();
-        // A name that the decorator declares or writes: not `routes` of the code around it.
+        // A name that the decorator declares or writes: not `routes` of the code around it, and not
+        // `self` of `@registry.tool`.
+        let receiver = lang.receiver(maker);
         let is_own = |name: &N<'a>| {
             let text = name.text();
             let scope = lang.scope_of(&self.scopes[file], *name);
-            scope.is_some_and(|scope| within(scope, maker))
+            scope.is_some_and(|scope| within(scope, maker)) && receiver.as_ref() != Some(&text)
                 || lang == Lang::JavaScript && text == "arguments"
                 || self.writes((file, maker), &text) > 0
         };

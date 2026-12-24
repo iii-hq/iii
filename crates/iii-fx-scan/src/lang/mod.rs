@@ -338,6 +338,11 @@ impl Lang {
         }
     }
 
+    /// The parameter of a Python method that has its object or its class (see [`python::receiver`]).
+    pub(crate) fn receiver(self, function: N) -> Option<String> {
+        (self == Lang::Python).then(|| python::receiver(function))?
+    }
+
     /// What the top of a file declares `name` as. JavaScript and Python only.
     pub(crate) fn at_top<'a>(self, scopes: &Scopes<'a>, name: &str) -> Bound<'a> {
         match self {
