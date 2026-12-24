@@ -1818,6 +1818,7 @@ dependencies = [
  "iii-compose",
  "iii-filter",
  "iii-fx-policy",
+ "iii-fx-proof",
  "iii-helpers",
  "iii-registry",
  "iii-sandbox-contract",
@@ -1904,6 +1905,7 @@ dependencies = [
  "iii-filter",
  "iii-fx-coverage",
  "iii-fx-policy",
+ "iii-fx-proof",
  "iii-fx-scan",
  "iii-helpers",
  "iii-registry",
@@ -1913,6 +1915,7 @@ dependencies = [
  "jiff",
  "jsonschema",
  "nix 0.31.3",
+ "prettyplease",
  "regex",
  "reqwest 0.12.28",
  "schemars",
@@ -1922,6 +1925,7 @@ dependencies = [
  "serde_yaml",
  "sha2 0.10.9",
  "similar",
+ "syn 2.0.117",
  "sysinfo 0.38.4",
  "tar",
  "tempfile",
@@ -1985,6 +1989,19 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "iii-fx-proof"
+version = "0.28.1"
+dependencies = [
+ "flate2",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
  "thiserror 2.0.18",
 ]
 
@@ -2096,6 +2113,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serial_test",
+ "sha2 0.10.9",
  "thiserror 2.0.18",
  "tokio",
  "tokio-tungstenite 0.28.0",
