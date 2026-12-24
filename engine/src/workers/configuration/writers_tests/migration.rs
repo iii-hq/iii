@@ -266,7 +266,7 @@ async fn migration_uses_disk_values_metadata_and_schema_when_writers_match() {
 }
 
 #[tokio::test]
-async fn destination_read_failure_adopts_scanned_source_value_and_writers() {
+async fn failed_migration_leaves_a_scanned_edit_for_the_watcher() {
     let (f, mut caller) = open_entry().await;
     let (tx, mut rx) = mpsc::unbounded_channel();
     f.worker.store.adapter().watch(tx).await.unwrap();
@@ -280,12 +280,10 @@ async fn destination_read_failure_adopts_scanned_source_value_and_writers() {
     .unwrap();
 
     // Hold the event after the adapter has scanned the edit but before the store applies it.
-    let _queued = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+    let queued = tokio::time::timeout(Duration::from_secs(5), rx.recv())
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(f.value("open").await, json!({"n": 1}));
-    assert_eq!(f.writers("open").await, None);
     let target = f.dir.path().join("new.yaml");
     std::fs::create_dir(&target).unwrap();
     let read_error = std::fs::read(&target).unwrap_err();
@@ -299,6 +297,10 @@ async fn destination_read_failure_adopts_scanned_source_value_and_writers() {
         "ADAPTER_ERROR",
         &read_error.to_string(),
     );
+    assert_eq!(f.value("open").await, json!({"n": 1}));
+    assert_eq!(f.writers("open").await, None);
+
+    f.worker.handle_external_change(queued).await;
     assert_eq!(f.value("open").await, doc["value"]);
     assert_eq!(f.writers("open").await, Some(vec!["next".into()]));
     refused(
@@ -314,6 +316,39 @@ async fn destination_read_failure_adopts_scanned_source_value_and_writers() {
         .unwrap();
     assert_eq!(f.file("open")["value"], doc["value"]);
     assert_eq!(f.file("open")["writers"], doc["writers"]);
+}
+
+#[tokio::test]
+async fn failed_migration_cannot_accept_a_rejected_edit() {
+    let f = fixture().await;
+    let mut billing = f.connect(None, Some("billing"));
+    let mut next = f.connect(None, Some("next"));
+    owned_entry(&f, &mut billing).await;
+    files::reject_edit(&f).await;
+    let target = f.dir.path().join("new.yaml");
+    std::fs::create_dir(&target).unwrap();
+    let read_error = std::fs::read(&target).unwrap_err();
+    refused(
+        f.call(
+            &mut billing,
+            "configuration::migrate",
+            migrate("billing", "new"),
+        )
+        .await,
+        "ADAPTER_ERROR",
+        &read_error.to_string(),
+    );
+    assert_eq!(f.value("billing").await, json!({"n": 1}));
+    assert_eq!(f.writers("billing").await, Some(vec!["billing".into()]));
+    refused(
+        f.call(&mut next, "configuration::set", set("billing", 2, false))
+            .await,
+        "NOT_A_WRITER",
+        "billing",
+    );
+    f.call(&mut billing, "configuration::set", set("billing", 3, false))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

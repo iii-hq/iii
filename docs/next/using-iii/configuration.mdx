@@ -74,8 +74,8 @@ the file; the worker re-registers it on every boot.
 
 Edit the fields under `value:` and save. The `fs` adapter watches the directory. When the
 worker has registered a schema, the engine validates the queued edit against it. If validation
-fails, the engine logs a warning and skips that edit. If two edits are queued, applying the
-first can install the adapter's current entry, including the second edit's value and writers.
+fails, the engine logs a warning and skips that edit. If the file changes again before the
+first edit is applied, the engine skips the first and validates the second on its own.
 
 If the watcher cannot read or parse an existing file, it keeps the cached entry, including
 its writer list, until you fix or remove the file. At startup there is no cached copy.
@@ -161,6 +161,14 @@ invocation. A call without a recorded caller counts as an engine call and is alw
 A recorded caller without a leased worker name cannot write a listed entry, even if the list
 includes its CLI name. An entry without `writers` accepts every caller. An empty list allows no worker.
 
+The list is only as strong as the names it relies on. A session can register any free name,
+including a listed one, unless its auth result limits it with
+[`worker_names`](../creating-workers/worker-manager#bind-worker-names-to-a-session). A listener
+without an auth function binds no names. Engine releases and prereleases through 0.28.1 ignore
+`worker_names`, and a standalone `rbac-proxy` that authenticates workers must enforce it itself.
+Before you rely on `writers` to keep other workers out, bind names on every listener and proxy
+they can reach.
+
 The list applies from the moment the store accepts it. If a memory-only override was already
 active, creating the entry with `register` or `ensure` keeps that override. The list governs
 subsequent writes. To cover startup overrides, define the list in the entry's file before startup.
@@ -203,11 +211,9 @@ await worker.call({
   logs a warning naming the entry and loads `writers: []`. This applies at startup and on
   file edits. For example, `writers: billing` allows no worker. Use `writers: [billing]` to
   allow that worker.
-- A file edit's `writers` take effect when the store adopts the entry. This usually happens
-  through the watcher. With a registered schema, the watcher checks the value even when only
-  the list changed and skips an invalid edit. After a file read or publication error during
-  migration, the store refreshes both entries from the file adapter. That can apply a scanned
-  value and its writers before the watcher processes the edit.
+- A file edit's `writers` take effect when the watcher applies the edit. With a registered
+  schema, the engine checks the value even when only the list changed. It skips an invalid edit
+  and keeps the list already in force. A failed migration applies no pending edit to `writers`.
   Check `configuration::schema` to see which list is in force.
 - Saves preserve pending list edits on disk. After a persistent `set` corrects a rejected value,
   the watcher checks the saved list again. A conflicting replacement or a malformed list on
@@ -234,6 +240,17 @@ that stores the entry. To allow forwarded writes, include `iii-configuration-bri
 remote list. The bridge registers in `default`. The remote engine checks this name even when
 Compose requests a migration through the bridge. A refusal returns as `ADAPTER_ERROR`.
 Memory-only writes stay local to the delegated engine, where the remote list does not apply.
+
+### Downgrade and upgrade again
+
+Engine releases and prereleases through 0.28.1 neither enforce `writers` nor keep it. They drop
+the list from the file the next time they save the entry, which includes its worker registering
+at startup. After you upgrade again, that entry accepts every caller, and a worker cannot
+restore the list with `register` or `ensure`.
+
+Before you downgrade, copy the lists somewhere the older engine does not write. After you
+upgrade, put them back in the files before you start the engine, then check each one with
+`configuration::schema`.
 
 ## Environment variables in values
 

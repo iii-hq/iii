@@ -28,8 +28,8 @@ use tokio::sync::{Mutex as TokioMutex, RwLock};
 
 use crate::engine::Engine;
 use crate::workers::configuration::adapters::{
-    ConfigurationAdapter, EnsureSupport, ExternalChange, ExternalChangeSender, PendingWriterChange,
-    RegisterKind, RegisterOutcome, SetOutcome,
+    ConfigurationAdapter, EnsureSupport, ExternalChange, ExternalChangeSender, RegisterKind,
+    RegisterOutcome, SetOutcome, SourceCleanupError,
 };
 use crate::workers::configuration::registry::{
     ConfigurationAdapterFuture, ConfigurationAdapterRegistration,
@@ -420,16 +420,6 @@ impl FsAdapter {
     }
 }
 
-// The fields the watcher can apply. Ordinary saves omit the live schema.
-fn same_document(a: &ConfigurationEntry, b: &ConfigurationEntry) -> bool {
-    a.id == b.id
-        && a.name == b.name
-        && a.description == b.description
-        && a.metadata == b.metadata
-        && a.value == b.value
-        && a.writers == b.writers
-}
-
 struct AcceptedEntries<'a> {
     source: Option<&'a ConfigurationEntry>,
     destination: Option<&'a ConfigurationEntry>,
@@ -445,7 +435,7 @@ fn check_writers(
     }
     anyhow::ensure!(
         disk.and_then(writers) == accepted.and_then(writers),
-        PendingWriterChange::Edited(id.to_owned())
+        "configuration '{id}' has a pending change to writers on disk. Retry after it is accepted"
     );
     Ok(())
 }
@@ -545,10 +535,7 @@ impl FsAdapter {
             if let Some(target) = &prior {
                 anyhow::ensure!(
                     entry.writers.is_some() == target.writers.is_some(),
-                    PendingWriterChange::IncompatibleFiles {
-                        from: from_id.to_owned(),
-                        to: to_id.to_owned(),
-                    }
+                    "moving configuration '{from_id}' to '{to_id}' would add or remove writers on disk"
                 );
             }
         } else if let Some(target) = &prior {
@@ -559,14 +546,22 @@ impl FsAdapter {
             );
         }
         // A legacy source can already carry the destination ID.
-        if entry.id == from_id {
-            cache.record(source.clone(), entry.clone());
-        }
+        let from = (entry.id == from_id).then(|| entry.clone());
+        // Record nothing before publication. If it fails, the watcher still sees
+        // an unscanned source edit as new and queues it for validation.
         let entry = self.publish_destination(to_id, &original, entry)?;
+        if let Some(from) = &from {
+            cache.record(source.clone(), from.clone());
+        }
         cache.record(target, entry.clone());
-        self.archive_source(&source, &original).map_err(|err| {
-            anyhow::anyhow!("configuration destination published, source cleanup failed: {err}")
-        })?;
+        if let Err(cause) = self.archive_source(&source, &original) {
+            return Err(SourceCleanupError {
+                from,
+                to: entry,
+                cause,
+            }
+            .into());
+        }
         cache.remove(from_id);
         Ok(ConfigurationMigrateResult {
             action: MigrateAction::Migrated,
@@ -864,7 +859,7 @@ impl ConfigurationAdapter for FsAdapter {
                         // longer lives on disk, so an external edit can't change
                         // it. Comparing it would flag every write as changed
                         // (cached real schema vs disk's null).
-                        Some(existing) if !same_document(existing, fresh) => {
+                        Some(existing) if !existing.same_document(fresh) => {
                             // Carry the cached schema forward so the event (and
                             // the cache update below) keep the real schema rather
                             // than blanking it to the disk's null.
@@ -1215,6 +1210,42 @@ mod tests {
                 json!({"port": 3112}),
                 "retry must not persist the runtime value"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn unpublished_migration_leaves_an_unscanned_source_edit_for_the_watcher() {
+        use crate::workers::configuration::store::ConfigurationStore;
+        for stage in ["write", "publish"] {
+            let dir = temp_dir();
+            let adapter = Arc::new(
+                FsAdapter::new(Some(json!({ "directory": dir.path() })))
+                    .await
+                    .unwrap(),
+            );
+            adapter.register(sample_entry("old")).await.unwrap();
+            let store = ConfigurationStore::new(adapter.clone());
+            store.prime_from_adapter().await.unwrap();
+            let mut edited = sample_entry("old");
+            edited.value = json!({ "port": 4242 });
+            let edit = serde_yaml::to_string(&edited).unwrap();
+            std::fs::write(adapter.entry_path("old"), &edit).unwrap();
+
+            *adapter.migration_failure.lock().unwrap() = Some(stage);
+            assert!(store.migrate("old", "new").await.is_err(), "{stage}");
+            assert_eq!(
+                store.get("old").await.unwrap().value,
+                json!({ "port": 3112 })
+            );
+
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            adapter.watch(tx).await.unwrap();
+            std::fs::write(adapter.entry_path("old"), &edit).unwrap();
+            let change = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("the watcher still sees the edit")
+                .unwrap();
+            assert_eq!(change.entry().unwrap().value, edited.value);
         }
     }
 

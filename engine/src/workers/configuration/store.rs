@@ -22,7 +22,7 @@ use tokio::sync::{Mutex as TokioMutex, RwLock};
 
 use crate::workers::configuration::adapters::{
     AdapterEnsureOutcome, ConfigurationAdapter, EnsureCandidate, EnsureSupport, ExternalChange,
-    PendingWriterChange, RegisterKind, RegisterOutcome, SetOutcome,
+    RegisterKind, RegisterOutcome, SetOutcome, SourceCleanupError,
 };
 use crate::workers::configuration::structs::{
     ConfigurationEntry, ConfigurationMigrateResult, ConfigurationSchemaView, EnsureAction,
@@ -234,8 +234,8 @@ pub enum ExternalApply {
     /// The change still matches the authoritative store: the cache was updated
     /// and the worker must fan out the corresponding `configuration:*` event.
     Fanout,
-    /// The change was superseded by a newer local mutation, or the authoritative
-    /// adapter read failed. The cache was left reflecting the current
+    /// The change was superseded by a newer local mutation or a later edit, or the
+    /// authoritative adapter read failed. The cache was left reflecting the current
     /// authoritative state and NO event must be fanned out: the local mutation
     /// already emitted its own, or the queued value never became live.
     Suppressed,
@@ -794,26 +794,16 @@ impl ConfigurationStore {
                     cache.remove(to_id);
                 }
             }
-            // A refused writer edit must not become accepted through reconciliation.
-            Err(error) if error.is::<PendingWriterChange>() => {}
-            Err(_) if self.adapter.ensure_support() == EnsureSupport::Local => {
-                // The watcher may have scanned an edit even if publication never began.
-                // Reconcile the bases, but preserve both active values until a
-                // retry confirms success. Never guess absence on a read error.
-                for id in [from_id, to_id] {
-                    if let Ok(entry) = self.adapter.get(id).await {
-                        match entry {
-                            Some(entry) => {
-                                cache.insert(id.to_string(), entry);
-                            }
-                            None => {
-                                cache.remove(id);
-                            }
-                        }
+            Err(error) => {
+                // Adopt only what the migration published. The adapter's cache can
+                // hold an edit that is still queued or that validation rejected.
+                // Preserve both active values until a retry confirms success.
+                if let Some(moved) = error.downcast_ref::<SourceCleanupError>() {
+                    for entry in moved.from.iter().chain([&moved.to]) {
+                        cache.insert(entry.id.clone(), entry.clone());
                     }
                 }
             }
-            Err(_) => {}
         }
         let persisted = result.map_err(StoreError::Adapter)?;
         let active_entry = persisted.entry.as_ref().map(|entry| {
@@ -876,8 +866,9 @@ impl ConfigurationStore {
     ///
     /// For a `Local` adapter (whose in-process store IS the authority the cache
     /// mirrors, e.g. `fs`) this re-reads the adapter's CURRENT state under the
-    /// `write_lock` and reconciles the cache to it, ignoring a snapshot a newer
-    /// local mutation superseded. A failed authoritative read keeps the
+    /// `write_lock` and adopts it only when it is still the document in the
+    /// change. A snapshot that a local mutation or a later edit superseded
+    /// leaves the cache alone. A failed authoritative read keeps the
     /// last-known cache untouched -- never a spurious delete. For a `Delegated`
     /// adapter (whose authority is a remote engine reached over the bridge,
     /// whose `get` is a remote RPC that cannot distinguish NOT_FOUND from a
@@ -935,9 +926,9 @@ impl ConfigurationStore {
     }
 
     /// Reconcile a queued change against the authoritative adapter (the `Local`
-    /// path). Re-reads the adapter's current state and updates the cache to it,
-    /// so a snapshot a newer local mutation superseded neither reverts a value
-    /// nor drops a recreated entry. Assumes the caller holds `write_lock`; the
+    /// path). Re-reads the adapter's current state and applies the change only if
+    /// it still describes that state, so a superseded snapshot neither reverts a
+    /// value, drops a recreated entry nor lets in an edit nobody validated. Assumes the caller holds `write_lock`; the
     /// `entries` lock is taken only after the adapter read completes, never
     /// across it.
     async fn apply_external_reconciled(&self, change: &ExternalChange) -> ExternalApply {
@@ -959,13 +950,15 @@ impl ConfigurationStore {
         let mut cache = self.entries.write().await;
         match change {
             ExternalChange::Registered(_) | ExternalChange::Updated { .. } => match current {
-                // The entry still exists at the authority: adopt its current
-                // value. Fan out only when it still matches the queued snapshot;
-                // otherwise a newer local write already emitted its own event.
+                // Adopt only the document the caller validated. A different one
+                // is a newer local write, which the cache already holds, or a
+                // newer edit, whose own event is still to be validated.
                 Some(current) => {
-                    let still_current = change.value() == Some(&current.value);
-                    cache.insert(id.to_string(), current);
-                    if still_current {
+                    if change
+                        .entry()
+                        .is_some_and(|entry| entry.same_document(&current))
+                    {
+                        cache.insert(id.to_string(), current);
                         ExternalApply::Fanout
                     } else {
                         ExternalApply::Suppressed
@@ -985,12 +978,10 @@ impl ConfigurationStore {
                     cache.remove(id);
                     ExternalApply::Fanout
                 }
-                // A local register/ensure recreated the entry before this delete
-                // landed: keep the live value, drop the stale delete.
-                Some(current) => {
-                    cache.insert(id.to_string(), current);
-                    ExternalApply::Suppressed
-                }
+                // The entry was recreated before this delete landed. The cache
+                // already holds a local register/ensure, and a recreated file
+                // has its own event.
+                Some(_) => ExternalApply::Suppressed,
             },
         }
     }

@@ -39,6 +39,19 @@ pub struct ConfigurationEntry {
     pub writers: Option<Vec<String>>,
 }
 
+impl ConfigurationEntry {
+    /// Whether both entries hold the same document. The schema is left out
+    /// because ordinary saves omit it, so a file edit cannot change it.
+    pub(crate) fn same_document(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.name == other.name
+            && self.description == other.description
+            && self.metadata == other.metadata
+            && self.value == other.value
+            && self.writers == other.writers
+    }
+}
+
 /// Subset of a [`ConfigurationEntry`] returned from `list` / `schema` —
 /// the schema-only view that never leaks the stored value.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

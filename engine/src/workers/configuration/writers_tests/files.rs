@@ -290,3 +290,124 @@ async fn persistent_set_after_rejection_reapplies_the_saved_writers() {
     assert_eq!(f.writers("billing").await, Some(vec!["next".into()]));
     assert_eq!(f.value("billing").await, json!({"n": 3}));
 }
+
+async fn write_and_scan(
+    f: &Fixture,
+    file: &Value,
+    rx: &mut mpsc::UnboundedReceiver<ExternalChange>,
+) -> ExternalChange {
+    std::fs::write(
+        f.dir.path().join("billing.yaml"),
+        serde_yaml::to_string(file).unwrap(),
+    )
+    .unwrap();
+    next_scan(rx).await
+}
+
+async fn next_scan(rx: &mut mpsc::UnboundedReceiver<ExternalChange>) -> ExternalChange {
+    tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("the watcher scanned the edit")
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_accepted_edit_does_not_let_in_a_later_invalid_one() {
+    let f = fixture().await;
+    let mut billing = f.connect(None, Some("billing"));
+    owned_entry(&f, &mut billing).await;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    f.worker.store.adapter().watch(tx).await.unwrap();
+
+    let mut file = f.file("billing");
+    file["value"] = json!({"n": 2});
+    let valid = write_and_scan(&f, &file, &mut rx).await;
+    file["value"] = json!({"n": "invalid"});
+    file["writers"] = json!(["next"]);
+    let invalid = write_and_scan(&f, &file, &mut rx).await;
+    for change in [valid, invalid] {
+        f.worker.handle_external_change(change).await;
+        assert_eq!(f.value("billing").await, json!({"n": 1}));
+        assert_eq!(f.writers("billing").await, Some(vec!["billing".into()]));
+    }
+
+    file["value"] = json!({"n": 3});
+    let repaired = write_and_scan(&f, &file, &mut rx).await;
+    f.worker.handle_external_change(repaired).await;
+    assert_eq!(f.value("billing").await, json!({"n": 3}));
+    assert_eq!(f.writers("billing").await, Some(vec!["next".into()]));
+}
+
+#[tokio::test]
+async fn a_queued_delete_does_not_let_in_an_invalid_recreated_file() {
+    let f = fixture().await;
+    let mut billing = f.connect(None, Some("billing"));
+    owned_entry(&f, &mut billing).await;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    f.worker.store.adapter().watch(tx).await.unwrap();
+
+    let mut file = f.file("billing");
+    std::fs::remove_file(f.dir.path().join("billing.yaml")).unwrap();
+    let deleted = next_scan(&mut rx).await;
+    assert!(matches!(deleted, ExternalChange::Deleted { .. }));
+    // A migrated file can carry its schema.
+    file["schema"] = schema();
+    file["value"] = json!({"n": "invalid"});
+    file["writers"] = json!(["next"]);
+    let recreated = write_and_scan(&f, &file, &mut rx).await;
+    for change in [deleted, recreated] {
+        f.worker.handle_external_change(change).await;
+        assert_eq!(f.value("billing").await, json!({"n": 1}));
+        assert_eq!(f.writers("billing").await, Some(vec!["billing".into()]));
+    }
+}
+
+/// The document 0.28.1 reads and writes. It ignores `writers` on load, so a
+/// save drops the list.
+#[derive(serde::Deserialize, serde::Serialize)]
+struct EntryBeforeWriters {
+    id: String,
+    name: String,
+    description: String,
+    value: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metadata: Option<Value>,
+}
+
+#[tokio::test]
+async fn writers_dropped_by_an_older_engine_stay_off_until_restored_in_the_file() {
+    let f = fixture().await;
+    let mut billing = f.connect(None, Some("billing"));
+    owned_entry(&f, &mut billing).await;
+    let Fixture { dir, .. } = f;
+
+    let path = dir.path().join("billing.yaml");
+    let mut older: EntryBeforeWriters =
+        serde_yaml::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    older.value = json!({"n": 2});
+    std::fs::write(&path, serde_yaml::to_string(&older).unwrap()).unwrap();
+
+    let f = fixture_in(dir).await;
+    f.worker.store.prime_from_adapter().await.unwrap();
+    let mut billing = f.connect(None, Some("billing"));
+    f.call(
+        &mut billing,
+        "configuration::register",
+        register("billing", 3, Some(json!(["self"]))),
+    )
+    .await
+    .unwrap();
+    assert_eq!(f.writers("billing").await, None);
+    edit_writers(&f, "billing", Some(json!(["billing"])));
+    let Fixture { dir, .. } = f;
+
+    let f = fixture_in(dir).await;
+    f.worker.store.prime_from_adapter().await.unwrap();
+    let mut other = f.connect(None, Some("other"));
+    refused(
+        f.call(&mut other, "configuration::set", set("billing", 4, false))
+            .await,
+        "NOT_A_WRITER",
+        "billing",
+    );
+}

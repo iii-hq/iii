@@ -38,15 +38,16 @@ pub struct SetOutcome {
     pub old_value: Option<Value>,
 }
 
-/// Writer checks refused a migration before either entry moved.
+/// A migration that published the destination and then failed to archive the
+/// source. It carries the entries it moved so the store can adopt exactly
+/// those. Any other migration error means nothing was published.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum PendingWriterChange {
-    #[error(
-        "configuration '{0}' has a pending change to writers on disk. Retry after it is accepted"
-    )]
-    Edited(String),
-    #[error("moving configuration '{from}' to '{to}' would add or remove writers on disk")]
-    IncompatibleFiles { from: String, to: String },
+#[error("configuration destination published, source cleanup failed: {cause}")]
+pub(crate) struct SourceCleanupError {
+    /// The source as read, unless its file already carried the destination id.
+    pub from: Option<ConfigurationEntry>,
+    pub to: ConfigurationEntry,
+    pub cause: anyhow::Error,
 }
 
 /// How the configuration store must implement `configuration::ensure` for a
@@ -110,13 +111,12 @@ impl ExternalChange {
         }
     }
 
-    /// The value this change would install, or `None` for a delete. The store
-    /// uses it to decide whether a queued snapshot still matches the
-    /// authoritative adapter state before fanning the change out.
-    pub fn value(&self) -> Option<&Value> {
+    /// The entry this change would install, or `None` for a delete. The store
+    /// adopts it only while the adapter still holds the same document.
+    pub fn entry(&self) -> Option<&ConfigurationEntry> {
         match self {
             ExternalChange::Registered(entry) | ExternalChange::Updated { entry, .. } => {
-                Some(&entry.value)
+                Some(entry)
             }
             ExternalChange::Deleted { .. } => None,
         }

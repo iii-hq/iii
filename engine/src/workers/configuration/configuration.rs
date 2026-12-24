@@ -1222,13 +1222,13 @@ mod tests {
 
     // --- hot-reload: external file-edit validation ---
 
-    /// Build a queued watcher update with matching schema and value for reconciliation tests.
+    /// Build a queued watcher update of the entry `register_input` creates.
     fn updated_change(value: Value) -> ExternalChange {
         ExternalChange::Updated {
             entry: ConfigurationEntry {
                 id: "iii-stream".into(),
-                name: "iii-stream".into(),
-                description: String::new(),
+                name: "iii-stream display".into(),
+                description: "test".into(),
                 schema: schema_object_required_port(),
                 value,
                 metadata: None,
