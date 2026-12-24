@@ -659,24 +659,23 @@ pub struct Read {
 pub type NoCode = BTreeMap<String, BTreeSet<u32>>;
 
 /// The lines of the functions of the scan in `folder` that are no code, as
-/// the coverage reads a line ([`iii_fx_coverage::skip_line`]): blank, a
+/// the coverage reads a line ([`iii_fx_coverage::no_code`]): blank, a
 /// comment, or only closing brackets (`})`). A file that the check cannot
 /// read has none.
 pub fn no_code_lines(folder: &Path, functions: &Handlers) -> NoCode {
-    let mut texts: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    let mut texts: BTreeMap<&str, Vec<bool>> = BTreeMap::new();
     let mut out = NoCode::new();
     for (file, first, last) in functions.values().flatten() {
-        let lines = texts.entry(file.as_str()).or_insert_with(|| {
+        let no_code = texts.entry(file.as_str()).or_insert_with(|| {
             std::fs::read_to_string(folder.join(file))
-                .map(|text| iii_fx_coverage::source_lines(&text))
+                .map(|text| iii_fx_coverage::no_code(&iii_fx_coverage::source_lines(&text)))
                 .unwrap_or_default()
         });
         for n in (*first).max(1)..=*last {
-            let Some(line) = lines.get(n - 1) else {
+            let Some(no_code) = no_code.get(n - 1) else {
                 break;
             };
-            let code = line.trim();
-            if code.is_empty() || iii_fx_coverage::skip_line(code) {
+            if *no_code {
                 out.entry(file.clone()).or_default().insert(n as u32);
             }
         }

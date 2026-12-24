@@ -172,7 +172,7 @@ pub use build::{
 };
 pub use host::{ARCHIVE_BUDGET, GoTotals, HostCoverage, LINES_BUDGET, go_lines, llvm_lines};
 pub use snapshot::{
-    FileTotal, Lines, NotCalled, NotRun, Ran, Snapshot, is_fx_file, result, skip_line,
+    FileTotal, Lines, NotCalled, NotRun, Ran, Snapshot, is_fx_file, no_code, result, skip_line,
     source_lines, without_fx,
 };
 pub use vm::{

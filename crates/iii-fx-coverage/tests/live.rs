@@ -1379,6 +1379,32 @@ fn v8_summary_commits_its_state_before_it_removes_a_report() {
     assert!(!reports.join(v8_name(1)).exists());
 }
 
+/// A line that starts with `* ` is a comment in an open `/*`, and else the rest of a product.
+#[test]
+#[ignore = "needs node on PATH"]
+fn v8_summary_has_the_lines_of_a_product() {
+    let run = Run::empty("v8-product");
+    run.prepare(Tool::V8);
+    let source = run.path("work/x.js");
+    let text = "/**\n * a note\n */\nconst size = width\n  * (all ? save() : 1)\n";
+    fs::write(&source, text).unwrap();
+    let range = |start: usize, end: usize, count: u32| serde_json::json!({ "startOffset": start, "endOffset": end, "count": count });
+    let save = text.find("save()").unwrap();
+    let ranges = [range(0, text.len(), 1), range(save, save + 6, 0)];
+    let report = serde_json::json!({ "result": [{
+        "url": format!("file://{}", source.display()),
+        "text": text,
+        "functions": [{ "ranges": ranges }],
+    }]});
+    v8_put(&run.path("state/coverage"), 1, report);
+    let (ok, output) = v8_summary(&run);
+    assert!(ok, "{output}");
+    let total = &summary_json(&output).total["x.js"];
+    assert_eq!(total.lines, 2);
+    let partly = [(5, "* (all ? save() : 1)".to_string())];
+    assert_eq!(total.partly, partly, "{output}");
+}
+
 /// The V8 summary commits its state, then cannot remove the report: it still
 /// prints the lines, and the next summary does not read the report again.
 #[cfg(unix)]

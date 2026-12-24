@@ -9,7 +9,7 @@
 //! binary yet. The readiness path is therefore exercised through its failure
 //! side (a child that never registers), which is the side that has to roll back.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use iii::engine::Engine;
@@ -19,12 +19,14 @@ use iii::workers::worker::WorkerManager;
 use iii_compose::{
     ComposeFile,
     daemon::{Daemon, EnginePolicy},
+    fx::{Bench, boundary::SandboxChoice, error::FxError, list::Checked, report::Progress},
     remote,
 };
 use iii_sdk::protocol::CallRequest;
 use iii_sdk::{Capture, InitOptions, RegisterFunction, Source, register_worker};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 
 /// Boots an engine with readiness and configuration services.
 async fn spawn_engine() -> u16 {
@@ -39,6 +41,15 @@ async fn spawn_engine_with_configuration(configuration: bool) -> u16 {
 async fn spawn_engine_with_configuration_in(
     configuration: bool,
     directory: Option<&std::path::Path>,
+) -> u16 {
+    spawn_engine_that_waits(configuration, directory, None).await
+}
+
+/// `idle`: how long the engine waits for a client that sends nothing. `None`: its default.
+async fn spawn_engine_that_waits(
+    configuration: bool,
+    directory: Option<&std::path::Path>,
+    idle: Option<Duration>,
 ) -> u16 {
     iii::workers::observability::metrics::ensure_default_meter();
 
@@ -72,12 +83,13 @@ async fn spawn_engine_with_configuration_in(
         worker.register_functions(engine.clone());
     }
 
-    let manager = WorkerManager::create(
-        engine.clone(),
-        Some(json!({ "port": port, "host": "127.0.0.1" })),
-    )
-    .await
-    .expect("create WorkerManager");
+    let mut config = json!({ "port": port, "host": "127.0.0.1" });
+    if let Some(idle) = idle {
+        config["idle_timeout_ms"] = json!(idle.as_millis() as u64);
+    }
+    let manager = WorkerManager::create(engine.clone(), Some(config))
+        .await
+        .expect("create WorkerManager");
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     manager
@@ -136,6 +148,17 @@ async fn call_raw(
     function: &str,
     payload: Value,
 ) -> Result<Value, iii_sdk::Error> {
+    call_for(port, namespace, function, payload, 30_000).await
+}
+
+/// [`call_raw`], with the time that the caller waits.
+async fn call_for(
+    port: u16,
+    namespace: Option<&str>,
+    function: &str,
+    payload: Value,
+    timeout_ms: u64,
+) -> Result<Value, iii_sdk::Error> {
     let client = register_worker(
         &format!("ws://127.0.0.1:{port}"),
         InitOptions {
@@ -151,7 +174,7 @@ async fn call_raw(
         function_id: function.to_string(),
         payload,
         action: None,
-        timeout_ms: Some(30_000),
+        timeout_ms: Some(timeout_ms),
     };
     let result = match namespace {
         Some(namespace) => client.call(request.namespace(namespace)).await,
@@ -575,6 +598,153 @@ async fn functions_take_the_engine_caller_field_and_refuse_bad_requests_without_
     }
 
     daemon.shutdown().await;
+}
+
+/// A bench that does what the name of the folder says.
+#[derive(Clone)]
+struct ByName {
+    entered: Arc<Semaphore>,
+    /// Lets the check of `held` go.
+    go: Arc<Mutex<mpsc::Receiver<()>>>,
+    /// The check of `waits` was dropped.
+    ended: Arc<Semaphore>,
+}
+
+impl ByName {
+    fn new() -> (ByName, mpsc::Sender<()>) {
+        let (sender, go) = mpsc::channel();
+        let bench = ByName {
+            entered: Arc::new(Semaphore::new(0)),
+            go: Arc::new(Mutex::new(go)),
+            ended: Arc::new(Semaphore::new(0)),
+        };
+        (bench, sender)
+    }
+}
+
+impl Bench for ByName {
+    async fn check(
+        &self,
+        folder: &std::path::Path,
+        _: Option<&std::path::Path>,
+        _: SandboxChoice,
+        _: &Progress,
+    ) -> Result<Checked, FxError> {
+        struct Ended(Arc<Semaphore>);
+        impl Drop for Ended {
+            fn drop(&mut self) {
+                self.0.add_permits(1);
+            }
+        }
+        match folder.file_name().and_then(std::ffi::OsStr::to_str) {
+            Some("held") => {
+                self.entered.add_permits(1);
+                let limit = Duration::from_secs(120);
+                let _ = self.go.lock().expect("go").recv_timeout(limit);
+            }
+            Some("waits") => {
+                let _ended = Ended(self.ended.clone());
+                self.entered.add_permits(1);
+                std::future::pending::<()>().await;
+            }
+            Some("panics") => panic!("a test of a panic"),
+            _ => {}
+        }
+        Err(FxError::bad("the end of the check"))
+    }
+}
+
+async fn taken(semaphore: &Semaphore) {
+    let limit = Duration::from_secs(60);
+    let permit = tokio::time::timeout(limit, semaphore.acquire()).await;
+    permit.expect("in time").expect("open").forget();
+}
+
+/// The folder `name` of a worker, in `root`.
+fn worker_named(root: &std::path::Path, name: &str) -> Value {
+    let folder = root.join(name);
+    std::fs::create_dir_all(&folder).expect("folder");
+    std::fs::write(folder.join("iii.worker.yaml"), format!("name: {name}\n")).expect("manifest");
+    json!({ "path": folder, "operation_id": format!("check-{name}") })
+}
+
+/// The engine waits two seconds for a silent client.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_step_of_a_check_does_not_stop_the_daemon() {
+    long_step(Duration::from_secs(2), Duration::from_secs(6)).await;
+}
+
+/// The engine waits without end, and the client of the daemon has its own limit: it leaves a
+/// connection that gave it no frame for 60 seconds, and a held thread reads none.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "it takes more than a minute"]
+async fn a_step_longer_than_the_limit_of_the_client_does_not_stop_the_daemon() {
+    long_step(Duration::ZERO, Duration::from_secs(70)).await;
+}
+
+/// A step of a check that holds its thread for `step`, as the end of the check of a large worker:
+/// the daemon stays connected, answers other calls and makes another check, and the caller gets
+/// the end of its check. `idle`: how long the engine waits for a silent client.
+async fn long_step(idle: Duration, step: Duration) {
+    isolate_state();
+    let port = spawn_engine_that_waits(true, None, Some(idle)).await;
+    let daemon = start_daemon(port).await;
+    let (bench, go) = ByName::new();
+    iii_compose::fx::register_with(&daemon, bench.clone());
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let root = tempfile::tempdir().expect("root");
+    let check = |name: &str| call(port, "fx::check", worker_named(root.path(), name));
+
+    let request = worker_named(root.path(), "held");
+    let held = tokio::spawn(call_for(port, None, "fx::check", request, 180_000));
+    taken(&bench.entered).await;
+    tokio::time::sleep(step).await;
+    call(port, "compose::list", json!({}))
+        .await
+        .expect("the daemon answers in the long step");
+    for (name, end) in [
+        ("other", "the end of the check"),
+        ("panics", "the check stopped on a panic"),
+    ] {
+        let error = check(name).await.expect_err("the bench fails");
+        assert!(error.contains(end), "{name}: {error}");
+    }
+    assert!(!held.is_finished(), "the first check is in its long step");
+    go.send(()).expect("the check waits");
+    let error = held.await.expect("a call").expect_err("the bench fails");
+    let error = error.to_string();
+    assert!(error.contains("the end of the check"), "{error}");
+
+    daemon.shutdown().await;
+}
+
+/// `compose::cancel` and the stop of the daemon drop the check, and with it its VMs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_and_the_stop_of_the_daemon_end_a_check() {
+    isolate_state();
+    let port = spawn_engine().await;
+    let daemon = start_daemon(port).await;
+    let (bench, _go) = ByName::new();
+    iii_compose::fx::register_with(&daemon, bench.clone());
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let root = tempfile::tempdir().expect("root");
+    let request = worker_named(root.path(), "waits");
+
+    let check = tokio::spawn(call(port, "fx::check", request.clone()));
+    taken(&bench.entered).await;
+    let id = json!({ "operation_id": request["operation_id"] });
+    call(port, "compose::cancel", id).await.expect("a cancel");
+    let error = check.await.expect("a call").expect_err("cancelled");
+    assert!(error.contains("operation cancelled"), "{error}");
+    taken(&bench.ended).await;
+
+    let mut request = request;
+    request["operation_id"] = json!("check-again");
+    let check = tokio::spawn(call(port, "fx::check", request));
+    taken(&bench.entered).await;
+    daemon.shutdown().await;
+    taken(&bench.ended).await;
+    check.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]
