@@ -1730,8 +1730,9 @@ each of them as it must allow the target, with the calls that the function decla
 - `engine::workers::register` and `engine::channels::create` act on the connection that calls them,
   so they are always refused here.
 
-A worker with no tier observes as before. A mark that has no clear path in the schema refuses the
-registration with `INVALID_ARGS_FORMAT`.
+A sealed worker gives here only functions that its seal opens, and each other one is refused with
+`FORBIDDEN`. A worker with no tier and no seal observes as before. A mark that has no clear path in
+the schema refuses the registration with `INVALID_ARGS_FORMAT`.
 
 The four server SDKs wait for `fx.function-policy.v1` on the current connection before publishing a
 definition with a bound or a marked schema. They also negotiate `fx.publication.v1`: each wire
