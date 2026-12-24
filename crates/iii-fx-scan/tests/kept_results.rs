@@ -391,6 +391,63 @@ fn a_member_keeps_data_that_the_maker_takes() {
     assert_eq!(wrong("a.ts", &typescript, false), Vec::<&str>::new());
 }
 
+/// The worker has a method of its own with the name `get` or `pop`: a `Map`, a dictionary or a list
+/// keeps the function also then.
+#[test]
+fn a_method_of_the_worker_has_the_name_of_the_one_of_a_list() {
+    let maker = |method: &str, body: &str| {
+        format!(
+            "class Api {{ {method} }}\nconst kept = new Map()\n\
+             function make(call: any): any {{ {body} }}\nconst store: any = {{ put: make(save) }}"
+        )
+    };
+    let get = "kept.set(call, logged(call)); return kept.get(call)";
+    let pop = "return [logged(call)].pop()";
+    let of_call = "const kept = call.kept; kept.set(call, logged(call)); return kept.get(call)";
+    let all_of_call = "const all = call.all; all.push(logged(call)); return all.pop()";
+    let typescript = [
+        maker("get(path: string) { return 'x' }", get),
+        maker("get(path: string) { return fetch(path) }", get),
+        maker("get(run: any) { return run() }", get),
+        maker("pop(path: string) { return 'x' }", pop),
+        maker("pop(path: string) { return fetch(path) }", pop),
+        maker("pop(run: any) { return run() }", pop),
+        maker("get(path: string) { return 'x' }", of_call),
+        maker("get(path: string) { return fetch(path) }", of_call),
+        maker("get(path: string) { return library(path) }", of_call),
+        maker("get(run: any) { return run() }", of_call),
+        maker("pop(path: string) { return library(path) }", all_of_call),
+        maker("pop(run: any) { return run() }", all_of_call),
+    ];
+    let typescript: Vec<_> = (typescript.iter())
+        .map(|code| (code.as_str(), "store.put(x)"))
+        .collect();
+    assert_eq!(wrong("a.ts", &typescript, true), [""; 0]);
+    let python = [
+        "def get(self, name) -> str:\n        return os.getenv(name)",
+        "def get(self, name):\n        return os.getenv(name)",
+        "def get(self, name):\n        return 'x'",
+        "def get(self, run):\n        return run()",
+        "def pop(self, name):\n        return 'x'",
+        "def pop(self, name):\n        return os.getenv(name)",
+        "def pop(self, run):\n        return run()",
+    ]
+    .map(|method| {
+        let body = match method.starts_with("def get") {
+            true => "kept[topic] = logged(topic)\n    return kept.get(topic)",
+            false => "return [logged(topic)].pop()",
+        };
+        format!(
+            "import os\nclass Config:\n    {method}\nkept = {{}}\ndef sender(topic):\n    {body}\n\
+             class Store:\n    def __init__(self):\n        self.put = sender('a')\nstore = Store()"
+        )
+    });
+    let python: Vec<_> = (python.iter())
+        .map(|code| (code.as_str(), "store.put(x)"))
+        .collect();
+    assert_eq!(wrong("a.py", &python, true), [""; 0]);
+}
+
 /// A list with more things than the scan reads: all the code of the maker counts.
 #[test]
 fn a_maker_that_takes_from_a_long_list() {

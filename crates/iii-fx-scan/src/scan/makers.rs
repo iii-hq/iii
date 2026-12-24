@@ -254,39 +254,41 @@ impl<'a> Scanner<'a> {
                     }
                 }
                 Form::Parts(parts) => parts,
-                Form::Call(Some(function)) => match self.given_by(file, function, look) {
-                    _ if is_data => continue,
-                    Gives::Function => return Gives::Function,
-                    Gives::Argument => {
-                        let mut more = self.passed_on(file, value, function);
-                        more.extend(self.taken_from(file, maker, function));
-                        more
+                Form::Call(Some(function)) => {
+                    let given = self.given_by(file, function, look);
+                    if is_data {
+                        continue;
                     }
-                    Gives::Result => {
-                        let mut more = Vec::new();
-                        for given in lang.call_args(value) {
-                            if given.is(lang.function_types()) {
-                                more.extend(lang.returned(given));
-                                continue;
+                    let mut more = match given {
+                        Gives::Function => return Gives::Function,
+                        Gives::Data => vec![],
+                        Gives::Argument => self.passed_on(file, value, function),
+                        Gives::Result => {
+                            let mut more = Vec::new();
+                            for given in lang.call_args(value) {
+                                if given.is(lang.function_types()) {
+                                    more.extend(lang.returned(given));
+                                    continue;
+                                }
+                                match self.given_by(file, given, look) {
+                                    Gives::Function => return Gives::Function,
+                                    Gives::Result => gives = gives.max(Gives::Result),
+                                    Gives::Argument | Gives::Data => {}
+                                }
                             }
-                            match self.given_by(file, given, look) {
-                                Gives::Function => return Gives::Function,
-                                Gives::Result => gives = gives.max(Gives::Result),
-                                Gives::Argument | Gives::Data => {}
+                            let method = method_of(function);
+                            if method.is_some_and(|method| method != "then") {
+                                more.extend(function.field("object"));
                             }
+                            more
                         }
-                        let method = method_of(function);
-                        if method.is_some_and(|method| method != "then") {
-                            more.extend(function.field("object"));
-                        }
-                        more
-                    }
-                    Gives::Data => {
-                        let mut more = self.put_into(file, maker, function);
-                        more.extend(self.taken_from(file, maker, function));
-                        more
-                    }
-                },
+                    };
+                    // `cache.get(key)`, also when the worker has a method `get`: the name does not
+                    // say which one runs.
+                    more.extend(self.put_into(file, maker, function));
+                    more.extend(self.taken_from(file, maker, function));
+                    more
+                }
                 Form::Other if value.kind() == "identifier" => {
                     let written = value.text();
                     let mut names = inner.iter().filter_map(|of| lang.function_name(*of));
@@ -497,6 +499,11 @@ impl<'a> Scanner<'a> {
         let Some(list) = list.filter(|_| TAKES.contains(&text(method).as_str())) else {
             return vec![];
         };
+        // `let all = [logged(run)]`, also when the code writes `all` again.
+        let is_let = |of: &N| of.kind() == "variable_declarator";
+        let lets: Vec<_> = (lang.own_nodes(maker).into_iter().filter(is_let))
+            .filter_map(|of| Some((of.field("name")?.text(), of.field("value")?)))
+            .collect();
         let mut lists = vec![list];
         let mut out = Vec::new();
         let mut at = 0;
@@ -508,17 +515,15 @@ impl<'a> Scanner<'a> {
             // `([logged(run)] as any[])`, `all ?? [logged(run)]`
             let mut more = match lang.form(list) {
                 Form::Parts(parts) => parts,
-                _ => lang.assigned(maker, &|name| name.text() == list.text(), false),
+                Form::Other => {
+                    let name = list.text();
+                    let mut more = lang.assigned(maker, &|of| of.text() == name, false);
+                    let declared = lets.iter().filter(|(of, _)| *of == name);
+                    more.extend(declared.map(|(_, value)| *value));
+                    more
+                }
+                _ => vec![],
             };
-            // `let all = [logged(run)]`, also when the code writes `all` again.
-            let declares = |of: &N| {
-                let name = of
-                    .field("name")
-                    .filter(|_| of.kind() == "variable_declarator");
-                name.is_some_and(|name| name.text() == list.text())
-            };
-            let declared = lang.own_nodes(maker).into_iter().filter(declares);
-            more.extend(declared.filter_map(|of| of.field("value")));
             more.retain(|of| !lists.iter().any(|known| known.same(*of)));
             lists.extend(more);
         }
