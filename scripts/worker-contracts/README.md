@@ -84,8 +84,10 @@ errors so cancellation and transport failures reach the caller.
   must be distinct even across namespaces. Fields use lower camel or snake case.
 - Supply `request_schema` and, for callable functions, `response_schema`. Use
   strings, booleans, numbers, integers, arrays and records with named
-  properties. Mark required fields with `required`. Use integers within the
-  JavaScript safe range. Optional fields may also be nullable via a type array
+  properties. An object with no named properties must explicitly set
+  `additionalProperties: false` to represent an empty record. The generator
+  rejects free-form objects. Mark required fields with `required`. Use integers
+  within the JavaScript safe range. Optional fields may also be nullable via a type array
   or a two-branch `anyOf` with null. TypeScript preserves explicit null. Native
   optionals decode both missing and null and omit nil values when encoding.
   Required nullable fields are unsupported.

@@ -3,7 +3,19 @@ set -euo pipefail
 cd "$(dirname "$0")"
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
-node ../generate.mjs clips.json "$out"
+# Include names that shadow standard library types in the generated modules.
+node - "${1:-}" > "$out/catalog.json" <<'JS'
+const batch = require('./clips.json')
+const extra = {
+  typescript: ['type::error'],
+  swift: ['coding::key', 'decoding::error', 'clips::Key'],
+}
+for (const function_id of extra[process.argv[2]] ?? []) {
+  batch.functions.push({ function_id, namespace: 'Kit', private: true, request_schema: { type: 'string' } })
+}
+console.log(JSON.stringify(batch))
+JS
+node ../generate.mjs "$out/catalog.json" "$out"
 
 case "${1:-}" in
   typescript)
@@ -27,16 +39,6 @@ JS
     "$sdk/iii/node_modules/.bin/tsc" -p "$out"
     ;;
   swift)
-    # Include function names that shadow Swift's observation decoding types.
-    node - > "$out/collisions.json" <<'JS'
-const batch = require('./clips.json')
-for (const function_id of ['coding::key', 'decoding::error']) {
-  batch.functions.push({ function_id, namespace: 'default', private: true, request_schema: { type: 'string' } })
-}
-batch.functions.push({ function_id: 'clips::Key', namespace: 'Kit', private: true, request_schema: { type: 'string' } })
-console.log(JSON.stringify(batch))
-JS
-    node ../generate.mjs "$out/collisions.json" "$out"
     swiftc -swift-version 6 -parse-as-library -emit-module -emit-object -module-name III \
       III.swift -emit-module-path "$out/III.swiftmodule" -o "$out/III.o"
     swiftc -swift-version 6 -I "$out" "$out/III.o" "$out/Workers.swift" main.swift -o "$out/check"

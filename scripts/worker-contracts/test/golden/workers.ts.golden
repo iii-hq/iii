@@ -21,7 +21,7 @@ export const ClipsOnReady = {
         !('namespace' in value) || value.namespace !== 'default' ||
         !('status' in value) || value.status !== 'success' ||
         !('input' in value) || value.input == null) {
-      throw new TypeError('Unexpected observation for clips::on-ready')
+      throw new globalThis.TypeError('Unexpected observation for clips::on-ready')
     }
     return { input: value.input as ClipsOnReadyInput }
   },

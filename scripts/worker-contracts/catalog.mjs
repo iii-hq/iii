@@ -147,8 +147,10 @@ function project(entry, declare) {
           required.every((key) => typeof key === 'string' && Object.hasOwn(properties, key)),
         'Malformed record',
       )
+      const fieldCount = Object.keys(properties).length
+      requireShape(fieldCount > 0 || schema.additionalProperties === false, 'Free-form object schemas are unsupported')
       declare(typeName)
-      requireShape(Object.keys(properties).length <= 100, 'Record too wide for native constructors')
+      requireShape(fieldCount <= 100, 'Record too wide for native constructors')
       const fields = Object.keys(properties)
         .sort()
         .map((key) => {

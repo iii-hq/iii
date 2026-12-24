@@ -118,6 +118,20 @@ test('reject missing contracts, ambiguous names, unrepresentable schemas and sou
   }
 })
 
+test('reject free-form objects but keep explicitly empty records', (t) => {
+  const batch = clips()
+  const request = batch.functions[0].request_schema
+  for (const schema of [{ type: 'object' }, { type: 'object', properties: {} }]) {
+    request.properties.options = schema
+    assert.throws(() => catalog(batch), /Free-form object/)
+  }
+  request.properties.options = { type: 'object', additionalProperties: false }
+  const { dir } = generate(t, batch)
+  assert.match(read(join(dir, 'workers.ts')), /ClipsOpenInputOptions = Record<string, never>/)
+  assert.match(read(join(dir, 'Workers.swift')), /struct ClipsOpenInputOptions: Codable/)
+  assert.match(read(join(dir, 'Workers.kt')), /@Serializable class ClipsOpenInputOptions/)
+})
+
 test('distinguish optional records from streams and reject ambiguous schema wrappers', () => {
   const batch = clips()
   const schema = batch.functions[0].request_schema
@@ -174,7 +188,14 @@ test('keep SDK and engine refusals out of worker classifiers', () => {
 })
 
 test('check the delivered observation before exposing typed input', async (t) => {
-  const { dir } = generate(t)
+  const batch = clips()
+  batch.functions.push({
+    function_id: 'type::error',
+    namespace: 'default',
+    private: true,
+    request_schema: { type: 'string' },
+  })
+  const { dir } = generate(t, batch)
   const input = { clip_id: 'one', labels: ['inbox'] }
   const event = { function_id: 'clips::on-ready', namespace: 'default', status: 'success', input }
   for (const file of ['workers.ts', 'workers.browser.ts']) {

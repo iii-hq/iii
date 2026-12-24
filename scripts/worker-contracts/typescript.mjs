@@ -50,7 +50,7 @@ ${errors.map((code) => `      case '${code}':`).join('\n')}
         !('namespace' in value) || value.namespace !== '${namespace}' ||
         !('status' in value) || value.status !== 'success' ||
         !('input' in value) || value.input == null) {
-      throw new TypeError('Unexpected observation for ${id}')
+      throw new globalThis.TypeError('Unexpected observation for ${id}')
     }
     return { input: value.input as ${type(input)} }
   },`)
