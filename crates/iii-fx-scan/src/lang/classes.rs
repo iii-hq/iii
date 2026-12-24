@@ -453,13 +453,68 @@ impl Lang {
         out
     }
 
-    /// The values that the function writes into a name or an object: `call` of
-    /// `call = logged(call)`, and with `parts` also `descriptor.value = ..` and `target[key] = ..`.
-    pub(crate) fn assigned<'a>(self, function: N<'a>, name: &str, parts: bool) -> Vec<N<'a>> {
-        const WRITES: [&str; 3] = ["assignment", "assignment_expression", "named_expression"];
+    /// The outer function that gives the name more values than the scan follows: `run ??= ..`,
+    /// `[run] = ..`, `for (run of ..)`, a second `run = ..`. `is_own`: a parameter of `function` or
+    /// a function in it, whose simple values the scan follows.
+    pub(crate) fn rewriter<'a>(self, function: N<'a>, name: &str, is_own: bool) -> Option<N<'a>> {
+        const WRITES: [&str; 8] = [
+            "assignment",
+            "assignment_expression",
+            "augmented_assignment",
+            "augmented_assignment_expression",
+            "named_expression",
+            "for_in_statement",
+            "for_statement",
+            "as_pattern",
+        ];
         let is_it = |left: N| {
+            let mut walk = left.walk();
+            while let Some(node) = walk.next() {
+                if !self.root_of(node).same(node) {
+                    walk.pass();
+                } else if node.children().is_empty() && node.text() == name {
+                    return true;
+                }
+            }
+            false
+        };
+        let known = match is_own {
+            true => (self.assigned(function, &|of| of.text() == name, false)).len(),
+            // The first value of a name in Python has no declaration.
+            false => usize::from(self == Lang::Python),
+        };
+        let (mut outer, mut at) = (function, function);
+        while let Some(parent) = at.parent() {
+            at = parent;
+            if at.is(self.function_types()) {
+                outer = at;
+            }
+        }
+        let writes = outer.walk().filter(|node| node.is(&WRITES));
+        let left = writes.filter_map(|node| {
+            let left = node.field("left").or(node.field("name"));
+            left.or(node.field("alias"))
+        });
+        left.filter(|left| is_it(*left)).nth(known).map(|_| outer)
+    }
+
+    /// The values that the function writes into a name or an object that `is_it` takes: `call` of
+    /// `call = logged(call)`, and with `parts` instead `descriptor.value = ..`, `target[key] = ..`.
+    pub(crate) fn assigned<'a>(
+        self,
+        function: N<'a>,
+        is_it: &dyn Fn(&N<'a>) -> bool,
+        parts: bool,
+    ) -> Vec<N<'a>> {
+        const WRITES: [&str; 4] = [
+            "assignment",
+            "assignment_expression",
+            "augmented_assignment_expression",
+            "named_expression",
+        ];
+        let is_it = |left: N<'a>| {
             let first = self.root_of(left);
-            first.text() == name && first.same(left) != parts
+            first.same(left) != parts && is_it(&first)
         };
         let writes = self.own_nodes(function).into_iter();
         let writes = writes.filter(|node| node.is(&WRITES));

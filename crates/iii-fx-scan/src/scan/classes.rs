@@ -465,10 +465,15 @@ impl<'a> Scanner<'a> {
         let mut is_known = true;
         let mut values = lang.returned(maker);
         let returned = values.len();
+        let is_local = |name: &N<'a>| {
+            let bound = lang.bound(&self.scopes[file], *name);
+            matches!(bound, Some(Bound::Value(_, scope)) if within(scope, maker))
+        };
         if calls == 0 {
-            // `descriptor.value = logged(save)`, `cls.save = logged(cls.save)`
-            let parts = params.iter();
-            values.extend(parts.flat_map(|param| lang.assigned(maker, &param.name, true)));
+            // `descriptor.value = logged(save)`, `cls.save = logged(cls.save)`, also by another
+            // name in the decorator.
+            let is_part = |name: &N<'a>| is_param(name) || !is_inner(name) && is_local(name);
+            values.extend(lang.assigned(maker, &is_part, true));
         }
         let mut is_sure = true;
         for &value in &values {
@@ -481,6 +486,16 @@ impl<'a> Scanner<'a> {
             let mut found = false;
             let mut walk = value.walk();
             while let Some(node) = walk.next() {
+                if node.kind() == "identifier" {
+                    // `wrap = logged(wrap)`: the value is not in `more`.
+                    let is_it = |of: &N<'a>| of.text() == node.text() && is_inner(of);
+                    let mut others = lang.assigned(maker, &is_it, false).into_iter();
+                    is_known &= !others.any(|value| !value.is(lang.function_types()));
+                    let is_own = is_inner(&node) || is_param(&node);
+                    let rewriter = lang.rewriter(maker, &node.text(), is_own);
+                    is_known &= rewriter.is_none();
+                    todo.extend(rewriter.map(|of| (file, of)));
+                }
                 if node.is(lang.function_types()) {
                     walk.pass();
                     more.push(node);
@@ -493,7 +508,9 @@ impl<'a> Scanner<'a> {
                 } else if node.kind() == "identifier" {
                     // `wrapped = logged(f)`, and then `return wrapped`; `f = logged(f)`
                     let held = match lang.bound(&self.scopes[file], node) {
-                        _ if is_param(&node) => lang.assigned(maker, &node.text(), false),
+                        _ if is_param(&node) => {
+                            lang.assigned(maker, &|name| name.text() == node.text(), false)
+                        }
                         Some(Bound::Value(value, scope)) if within(scope, maker) => vec![value],
                         _ => vec![],
                     };
@@ -550,6 +567,18 @@ impl<'a> Scanner<'a> {
             if known.len() > 64 {
                 return false;
             }
+            // `call` and `use(call)`: also what `call = logged(call)` gives the name.
+            let first = lang.root_of(match lang.form(part) {
+                Form::Call(Some(function)) => function,
+                _ => part,
+            });
+            if let Some(of) = lang.rewriter(maker, &first.text(), is_own(&first)) {
+                todo.push((file, of));
+                return false;
+            }
+            if is_own(&first) {
+                parts.extend(lang.assigned(maker, &|of| of.text() == first.text(), false));
+            }
             match lang.form(part) {
                 Form::Literal => continue,
                 Form::Parts(more) => {
@@ -572,17 +601,14 @@ impl<'a> Scanner<'a> {
                 }
                 _ => {}
             }
-            let first = lang.root_of(part);
             if is_own(&first) {
-                // `call`, and also what `call = logged(call)` gives it. `descriptor.value` is the
-                // function under the decorator.
-                parts.extend(lang.assigned(maker, &first.text(), false));
+                // `descriptor.value` is the function under the decorator.
                 continue;
             }
             let is_named = self.names_any(file, part, todo);
             match lang.bound(scopes, part) {
-                Some(_) if is_named => {}
                 Some(Bound::Value(value, scope)) if within(scope, maker) => parts.push(value),
+                Some(_) if is_named => {}
                 _ => return false,
             }
         }

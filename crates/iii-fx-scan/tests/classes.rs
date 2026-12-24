@@ -843,6 +843,703 @@ def kept():
 
 ";
 
+/// A name in a decorator that has more than one value: all of the decorator counts.
+#[test]
+fn a_decorator_of_typescript_with_a_second_value() {
+    check(
+        "a.ts",
+        JAVASCRIPT,
+        &[
+            (
+                "in a branch",
+                "
+const DEBUG = true
+function logged(save) {
+  return function (...given) {
+    gone()
+    return save.apply(this, given)
+  }
+}
+function plain(save) {
+  return save
+}
+function audit(save) {
+  let run = save
+  if (DEBUG) run = logged(save)
+  return run
+}
+class Store {
+  @audit
+  save() {
+    return 1
+  }
+}
+const store = new Store()
+async function f() {
+  return store.save()
+}
+",
+            ),
+            (
+                "in one of two branches",
+                "
+const DEBUG = true
+function logged(save) {
+  return function (...given) {
+    gone()
+    return save.apply(this, given)
+  }
+}
+function plain(save) {
+  return save
+}
+function audit(save) {
+  let run
+  if (DEBUG) {
+    run = plain(save)
+  } else {
+    run = logged(save)
+  }
+  return run
+}
+class Store {
+  @audit
+  save() {
+    return 1
+  }
+}
+const store = new Store()
+async function f() {
+  return store.save()
+}
+",
+            ),
+            (
+                "one after the other",
+                "
+const DEBUG = true
+function logged(save) {
+  return function (...given) {
+    gone()
+    return save.apply(this, given)
+  }
+}
+function plain(save) {
+  return save
+}
+function audit(save) {
+  let run = plain(save)
+  run = logged(run)
+  return run
+}
+class Store {
+  @audit
+  save() {
+    return 1
+  }
+}
+const store = new Store()
+async function f() {
+  return store.save()
+}
+",
+            ),
+            (
+                "when it has none",
+                "
+const DEBUG = true
+function logged(save) {
+  return function (...given) {
+    gone()
+    return save.apply(this, given)
+  }
+}
+function plain(save) {
+  return save
+}
+function audit(save) {
+  let run
+  run ??= logged(save)
+  return run
+}
+class Store {
+  @audit
+  save() {
+    return 1
+  }
+}
+const store = new Store()
+async function f() {
+  return store.save()
+}
+",
+            ),
+            (
+                "when the parameter has one",
+                "
+const DEBUG = true
+function logged(save) {
+  return function (...given) {
+    gone()
+    return save.apply(this, given)
+  }
+}
+function plain(save) {
+  return save
+}
+function audit(save) {
+  save &&= logged(save)
+  return save
+}
+class Store {
+  @audit
+  save() {
+    return 1
+  }
+}
+const store = new Store()
+async function f() {
+  return store.save()
+}
+",
+            ),
+            (
+                "of a pattern",
+                "
+const DEBUG = true
+function logged(save) {
+  return function (...given) {
+    gone()
+    return save.apply(this, given)
+  }
+}
+function plain(save) {
+  return save
+}
+function audit(save) {
+  let run = save
+  ;[run] = [logged(save)]
+  return run
+}
+class Store {
+  @audit
+  save() {
+    return 1
+  }
+}
+const store = new Store()
+async function f() {
+  return store.save()
+}
+",
+            ),
+            (
+                "in a function in it",
+                "
+const DEBUG = true
+function logged(save) {
+  return function (...given) {
+    gone()
+    return save.apply(this, given)
+  }
+}
+function plain(save) {
+  return save
+}
+function audit(save) {
+  let run = save
+  const set = () => {
+    run = logged(save)
+  }
+  set()
+  return run
+}
+class Store {
+  @audit
+  save() {
+    return 1
+  }
+}
+const store = new Store()
+async function f() {
+  return store.save()
+}
+",
+            ),
+            (
+                "of the function in it",
+                "
+const DEBUG = true
+function logged(save) {
+  return function (...given) {
+    gone()
+    return save.apply(this, given)
+  }
+}
+function plain(save) {
+  return save
+}
+function audit(save) {
+  let run = function () {
+    return save()
+  }
+  run = logged(run)
+  return run
+}
+class Store {
+  @audit
+  save() {
+    return 1
+  }
+}
+const store = new Store()
+async function f() {
+  return store.save()
+}
+",
+            ),
+            (
+                "of the loop",
+                "
+const DEBUG = true
+function logged(save) {
+  return function (...given) {
+    gone()
+    return save.apply(this, given)
+  }
+}
+function plain(save) {
+  return save
+}
+function audit(save) {
+  let run = save
+  for (run of [logged(save)]) {
+    plain(run)
+  }
+  return run
+}
+class Store {
+  @audit
+  save() {
+    return 1
+  }
+}
+const store = new Store()
+async function f() {
+  return store.save()
+}
+",
+            ),
+            (
+                "of the decorator",
+                "
+const DEBUG = true
+function logged(save) {
+  return function (...given) {
+    gone()
+    return save.apply(this, given)
+  }
+}
+function plain(save) {
+  return save
+}
+function first() {
+  return plain
+}
+function second() {
+  return logged
+}
+function audit(name) {
+  let use = first()
+  if (DEBUG) use = second()
+  return use
+}
+class Store {
+  @audit('x')
+  save() {
+    return 1
+  }
+}
+const store = new Store()
+async function f() {
+  return store.save()
+}
+",
+            ),
+            (
+                "of the decorator in it",
+                "
+const DEBUG = true
+function logged(save) {
+  return function (...given) {
+    gone()
+    return save.apply(this, given)
+  }
+}
+function plain(save) {
+  return save
+}
+function second(of) {
+  return logged
+}
+function audit(name) {
+  let use = (save) => save
+  if (DEBUG) use = second(use)
+  return use
+}
+class Store {
+  @audit('x')
+  save() {
+    return 1
+  }
+}
+const store = new Store()
+async function f() {
+  return store.save()
+}
+",
+            ),
+            (
+                "another name for the descriptor",
+                "
+const DEBUG = true
+function logged(save) {
+  return function (...given) {
+    gone()
+    return save.apply(this, given)
+  }
+}
+function plain(save) {
+  return save
+}
+function audit(target, name, descriptor) {
+  const other = descriptor
+  other.value = logged(descriptor.value)
+  return other
+}
+class Store {
+  @audit
+  save() {
+    return 1
+  }
+}
+const store = new Store()
+async function f() {
+  return store.save()
+}
+",
+            ),
+            (
+                "another name, and no return",
+                "
+const DEBUG = true
+function logged(save) {
+  return function (...given) {
+    gone()
+    return save.apply(this, given)
+  }
+}
+function plain(save) {
+  return save
+}
+function audit(target, name, descriptor) {
+  const other = descriptor
+  other.value = logged(other.value)
+}
+class Store {
+  @audit
+  save() {
+    return 1
+  }
+}
+const store = new Store()
+async function f() {
+  return store.save()
+}
+",
+            ),
+            (
+                "a name of that name",
+                "
+const DEBUG = true
+function logged(save) {
+  return function (...given) {
+    gone()
+    return save.apply(this, given)
+  }
+}
+function plain(save) {
+  return save
+}
+function audit(save) {
+  let run = save
+  if (DEBUG) run = logged(save)
+  const out = run
+  return out
+}
+class Store {
+  @audit
+  save() {
+    return 1
+  }
+}
+const store = new Store()
+async function f() {
+  return store.save()
+}
+",
+            ),
+            (
+                "a member that has one",
+                "
+const DEBUG = true
+function logged(save) {
+  return function (...given) {
+    gone()
+    return save.apply(this, given)
+  }
+}
+function plain(save) {
+  return save
+}
+function audit(target, name, descriptor) {
+  descriptor.value &&= logged(descriptor.value)
+  return descriptor
+}
+class Store {
+  @audit
+  save() {
+    return 1
+  }
+}
+const store = new Store()
+async function f() {
+  return store.save()
+}
+",
+            ),
+            (
+                "with another name than the method",
+                "
+const DEBUG = true
+function logged(save) {
+  return function (...given) {
+    gone()
+    return save.apply(this, given)
+  }
+}
+function plain(save) {
+  return save
+}
+function audit(method) {
+  let run = method
+  if (DEBUG) run = logged(method)
+  return run
+}
+class Store {
+  @audit
+  save() {
+    return 1
+  }
+}
+const store = new Store()
+async function f() {
+  return store.save()
+}
+",
+            ),
+            (
+                "of a function in it that it calls",
+                "
+const DEBUG = true
+function logged(save) {
+  return function (...given) {
+    gone()
+    return save.apply(this, given)
+  }
+}
+function plain(save) {
+  return save
+}
+function second(of) {
+  return logged
+}
+function audit(save) {
+  let use = (save) => save
+  if (DEBUG) use = second(use)
+  return use(save)
+}
+class Store {
+  @audit
+  save() {
+    return 1
+  }
+}
+const store = new Store()
+async function f() {
+  return store.save()
+}
+",
+            ),
+            (
+                "of the function around",
+                "
+const DEBUG = true
+function logged(save) {
+  return function (...given) {
+    gone()
+    return save.apply(this, given)
+  }
+}
+function plain(save) {
+  return save
+}
+function second() {
+  return logged
+}
+function audit(name) {
+  let use = plain
+  if (name) use = second()
+  return (save) => use(save)
+}
+class Store {
+  @audit('x')
+  save() {
+    return 1
+  }
+}
+const store = new Store()
+async function f() {
+  return store.save()
+}
+",
+            ),
+            (
+                "of the function that it calls",
+                "
+const DEBUG = true
+function logged(save) {
+  return function (...given) {
+    gone()
+    return save.apply(this, given)
+  }
+}
+function plain(save) {
+  return save
+}
+function audit(save) {
+  let use = plain
+  if (DEBUG) use = logged
+  return use(save)
+}
+class Store {
+  @audit
+  save() {
+    return 1
+  }
+}
+const store = new Store()
+async function f() {
+  return store.save()
+}
+",
+            ),
+            (
+                "of the function that it calls, from a call",
+                "
+const DEBUG = true
+function logged(save) {
+  return function (...given) {
+    gone()
+    return save.apply(this, given)
+  }
+}
+function plain(save) {
+  return save
+}
+function second() {
+  return logged
+}
+function audit(save) {
+  let use = plain
+  if (DEBUG) use = second()
+  return use(save)
+}
+class Store {
+  @audit
+  save() {
+    return 1
+  }
+}
+const store = new Store()
+async function f() {
+  return store.save()
+}
+",
+            ),
+            (
+                "a name for the function in it",
+                "
+const DEBUG = true
+function logged(save) {
+  return function (...given) {
+    return save.apply(this, given)
+  }
+}
+function plain(save) {
+  return save
+}
+function audit(save) {
+  const text = 'in kept'
+  const run = (...given) => save(...given)
+  run.count = 1
+  return run
+}
+class Store {
+  @audit
+  save() {
+    return 1
+  }
+}
+const store = new Store()
+async function f() {
+  return store.save()
+}
+",
+            ),
+            (
+                "a name with one value",
+                "
+const DEBUG = true
+function logged(save) {
+  return function (...given) {
+    return save.apply(this, given)
+  }
+}
+function plain(save) {
+  return save
+}
+function audit(save) {
+  const text = 'in kept'
+  const run = plain(save)
+  return run
+}
+class Store {
+  @audit
+  save() {
+    return 1
+  }
+}
+const store = new Store()
+async function f() {
+  return store.save()
+}
+",
+            ),
+        ],
+    );
+}
+
 #[test]
 fn a_new_object_of_python_runs_its_methods() {
     let methods = |name: &str, code: &str, of: &str| {
@@ -1647,6 +2344,146 @@ def logged(name):
 
 
 audit = logged('x')
+
+
+@audit
+def rows():
+    return 1
+
+
+async def f(x):
+    return rows()
+
+
+worker.register_function('w::f', f)
+",
+            ),
+            (
+                "a parameter with a value of a pattern",
+                "
+def logged(call):
+    def run(*given):
+        gone()
+        return call(*given)
+
+    return run
+
+
+
+def audit(call):
+    call, name = logged(call), 1
+    return call
+
+
+@audit
+def rows():
+    return 1
+
+
+async def f(x):
+    return rows()
+
+
+worker.register_function('w::f', f)
+",
+            ),
+            (
+                "a call of a name with a second value",
+                "
+def logged(call):
+    def run(*given):
+        gone()
+        return call(*given)
+
+    return run
+
+
+
+def plain(call):
+    return call
+
+
+def audit(call):
+    use = plain
+    if call:
+        use = logged
+    return use(call)
+
+
+@audit
+def rows():
+    return 1
+
+
+async def f(x):
+    return rows()
+
+
+worker.register_function('w::f', f)
+",
+            ),
+            (
+                "a call of a name with the value of a call",
+                "
+def logged(call):
+    def run(*given):
+        gone()
+        return call(*given)
+
+    return run
+
+
+
+def plain(call):
+    return call
+
+
+def second():
+    return logged
+
+
+def audit(call):
+    use = plain
+    if call:
+        use = second()
+    return use(call)
+
+
+@audit
+def rows():
+    return 1
+
+
+async def f(x):
+    return rows()
+
+
+worker.register_function('w::f', f)
+",
+            ),
+            (
+                "a name of a with",
+                "
+def logged(call):
+    def run(*given):
+        gone()
+        return call(*given)
+
+    return run
+
+
+
+class Kit:
+    def __enter__(self):
+        return logged(self)
+
+    def __exit__(self, *given):
+        return None
+
+
+def audit(call):
+    with Kit() as call:
+        return call
 
 
 @audit
