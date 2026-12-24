@@ -51,7 +51,7 @@ This version supports app handlers and subscriptions with the [Rust SDK](./sdk-r
 | `on_observer_added`, `on_observer_removed` | No host hooks to accept or reject observers or manage resources as observers join and leave. |
 | `on_observation_match`, `on_observation_deliver` | No host hooks to override matching or delivery. Subscribers can still use filters and capture fields. |
 
-The bindings also omit the Rust client's per-function variants ending in `_for`.
+The bindings also omit the Rust client's per-function variants ending in `_for`. Hosts cannot query active observers through `observers`, `is_observed` or `is_observed_for`, or check whether the engine enabled local dispatch through `local_dispatch_active`.
 
 ## Calls
 
@@ -69,9 +69,11 @@ An `Invocation` exposes `payload()` as JSON text, optional JSON from `metadata()
 
 ## Observers
 
+The source and target each follow the call namespace rules. Without an explicit namespace, `engine::*` and `configuration::*` use `default`. Other functions use the worker's namespace.
+
 `try worker.observe(id, target: targetID)` returns an `Observer`. The source accepts an optional `namespace`, JSON strings in `filters` and `args`, and a `capture` array of `Capture` values. Capture defaults to input, output and caller. The other choices are `.error` and `.metadata`.
 
-`ObserveOptions` accepts `id` (a new UUID by default), `targetNamespace` (the worker's namespace by default), a JSON string in `metadata`, `maxFires`, `expiresInMs` and `maxInFlight`. Expiry starts when the engine creates the observer. A new observer starts with a fresh count and timer.
+`ObserveOptions` accepts `id` (a new UUID by default), `targetNamespace`, a JSON string in `metadata`, `maxFires`, `expiresInMs` and `maxInFlight`. Expiry starts when the engine creates the observer. A new observer starts with a fresh count and timer.
 
 | Member | Behavior |
 | --- | --- |

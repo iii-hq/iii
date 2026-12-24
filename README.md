@@ -78,7 +78,7 @@ const order = await worker.call({ function_id: 'orders::create', payload: { item
 console.log(order)
 ```
 
-The same API is in every SDK. See [sdk/README.md](sdk/README.md).
+Each SDK can register, call and observe functions. Registration options vary by language. See [sdk/README.md](sdk/README.md).
 
 ## Built for C.O.D.E.R.
 
