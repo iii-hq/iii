@@ -1863,7 +1863,7 @@ async fn the_current_invocation_and_caller_propagation() {
     mock.send_to_client(json!({
         "type": "invokefunction", "invocation_id": "11111111-2222-4333-8444-555555555555",
         "function_id": "c::outer", "data": { "x": 1 },
-        "caller": { "worker_id": "w-billing", "worker_name": "billing",
+        "caller": { "worker_id": "w-billing", "worker_name": "billing", "namespace": "finance",
                     "context": { "session_id": "s-1" },
                     "function_id": "billing::close", "invocation_id": "inv-b" },
         "observe_depth": 2,
@@ -1884,6 +1884,7 @@ async fn the_current_invocation_and_caller_propagation() {
     let caller = inner_ctx.caller.clone().unwrap();
     assert_eq!(caller.worker_id.as_deref(), Some("w-1"));
     assert_eq!(caller.worker_name.as_deref(), Some("owner"));
+    assert_eq!(caller.namespace.as_deref(), Some("default"));
     assert_eq!(caller.function_id.as_deref(), Some("c::outer"));
     assert_eq!(caller.context, None, "only the engine states one");
     assert_eq!(
@@ -1900,7 +1901,7 @@ async fn the_current_invocation_and_caller_propagation() {
         json!({
             "function_id": "c::outer",
             "invocation_id": "11111111-2222-4333-8444-555555555555",
-            "parent": { "worker_id": "w-billing", "worker_name": "billing",
+            "parent": { "worker_id": "w-billing", "worker_name": "billing", "namespace": "finance",
                         "function_id": "billing::close", "invocation_id": "inv-b" }
         })
     );

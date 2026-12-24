@@ -617,6 +617,29 @@ pub async fn connect_v2(t: &TestEngine, name: &str) -> Client {
     connect_with(t, name, OBSERVE_V2).await
 }
 
+/// Connects `name` in `namespace`, declaring `observe.v1`, and waits until
+/// the engine knows it by name.
+pub async fn connect_in(t: &TestEngine, name: &str, namespace: &str) -> Client {
+    let mut client = Client::open(t.port, name).await;
+    client
+        .send(json!({
+            "type": "invokefunction",
+            "function_id": "engine::workers::register",
+            "data": {
+                "runtime": "test", "version": "0.25.0", "name": name,
+                "namespace": namespace, "features": ["observe.v1"]
+            },
+            "action": { "type": "void" },
+        }))
+        .await;
+    let id = client.worker_id;
+    assert!(
+        eventually(|| t.engine.worker_registry.get_worker_name(&id).as_deref() == Some(name)).await,
+        "`{name}` never finished engine::workers::register"
+    );
+    client
+}
+
 /// As [`connect`], with a query string the auth function sees.
 pub async fn connect_query(t: &TestEngine, name: &str, features: bool, query: &str) -> Client {
     let mut client = Client::open_query(t.port, name, query).await;

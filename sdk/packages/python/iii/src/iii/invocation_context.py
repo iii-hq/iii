@@ -27,7 +27,7 @@ class ActiveInvocation:
     function_id: str
     invocation_id: str
     observe_depth: int = 0
-    #: ``{worker_id?, worker_name?, function_id?, invocation_id?, parent?}``
+    #: ``{worker_id?, worker_name?, namespace?, function_id?, invocation_id?, parent?}``
     caller: dict[str, Any] | None = None
     #: ``{observer_id, activation_id?}`` when this invocation is an activation.
     activation: dict[str, Any] | None = None
@@ -48,8 +48,8 @@ class InvocationContext:
         invocation_id: This invocation's id.
         observe_depth: Depth of the causal chain in observe hops (0 outside
             any activation).
-        caller: Who started it: ``{worker_id, worker_name, function_id?,
-            invocation_id?, parent?}``; ``None`` when unknown.
+        caller: Who started it: ``{worker_id, worker_name, namespace?,
+            function_id?, invocation_id?, parent?}``; ``None`` when unknown.
         activation: ``{observer_id, activation_id?}`` when this invocation is
             the activation of an observer's target.
     """

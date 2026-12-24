@@ -1235,24 +1235,31 @@ inside a handler, the function and invocation it was made from.
 {
   "worker_id": "3f1c...",
   "worker_name": "billing",
+  "namespace": "default",
   "function_id": "billing::close-invoice",
   "invocation_id": "c3f...",
-  "parent": { "worker_name": "api", "function_id": "api::checkout", "invocation_id": "77..." }
+  "parent": {
+    "worker_name": "api",
+    "namespace": "default",
+    "function_id": "api::checkout",
+    "invocation_id": "77..."
+  }
 }
 ```
 
-The engine sets `worker_id` and `worker_name` from the calling connection. It replaces any values
-that the SDK sends. When the listener's auth function returned a `caller_context` for that
-connection, the caller of an ordinary call also has a `context`, which only the engine can set (see
-[Tell functions who is calling](../creating-workers/worker-manager#tell-functions-who-is-calling)).
+The engine sets `worker_id`, `worker_name`, and `namespace` from the calling connection. It replaces
+any values that the SDK sends. `namespace` is the one the worker registered in: a worker name is
+unique only within a namespace. When the listener's auth function returned a `caller_context` for
+that connection, the caller of an ordinary call also has a `context`, which only the engine can set
+(see [Tell functions who is calling](../creating-workers/worker-manager#tell-functions-who-is-calling)).
 The calling SDK sends `function_id`, `invocation_id`, and `parent` (the caller of that handler, one
 level only). Use these 3 fields for routing and filters only. A filter such as
 `{ "caller.parent.worker_name": { "$ne": "search-indexer" } }` stops an indexer from reacting to its
 own writes.
 
 When the engine activates a target, the target's caller is the engine (`worker_name: "iii-engine"`,
-no `worker_id`), with the observed function and invocation as `function_id` and `invocation_id`. The
-current invocation's `activation` holds the `observer_id` and `activation_id`.
+no `worker_id` or `namespace`), with the observed function and invocation as `function_id` and
+`invocation_id`. The current invocation's `activation` holds the `observer_id` and `activation_id`.
 
 The SDK propagates the caller automatically from the handler you are in, and exposes the current
 invocation (`function_id`, `invocation_id`, `caller`, `activation`, `observe_depth`) as
@@ -1382,7 +1389,8 @@ To change or deny observers in the RBAC configuration, see
   functions of workers such as `http` and `queue` are such functions.
 - Functions hosted by workers on older SDKs are observable. The engine evaluates the filters of
   every routed call, whichever SDK hosts the function, and the hosting SDK reports its own local
-  calls.
+  calls. An SDK that does not know `caller.namespace` evaluates the filters of its local calls
+  without it, so a filter on that field needs a current SDK on the hosting worker.
 - Workers on SDKs older than 0.25 cannot observe.
 - `on` and `deliver` in an observer's source are deprecated. A 0.26 engine translates them to their
   0.25 behavior and logs a warning, and an observer from a worker on a 0.25 SDK or a 0.26 release

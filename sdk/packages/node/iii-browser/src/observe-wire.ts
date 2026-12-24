@@ -112,7 +112,7 @@ function errorBody(v: unknown): ErrorBody | undefined {
 export function decodeCaller(v: unknown, depth = 0): CallerWire | undefined {
   if (!isRecord(v)) return undefined
   const caller: CallerWire = {}
-  for (const key of ['worker_id', 'worker_name', 'function_id', 'invocation_id'] as const) {
+  for (const key of ['worker_id', 'worker_name', 'namespace', 'function_id', 'invocation_id'] as const) {
     const value = str(v[key])
     if (value !== undefined) caller[key] = value
   }

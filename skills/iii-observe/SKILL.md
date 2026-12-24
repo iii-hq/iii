@@ -577,9 +577,10 @@ iii.DispatchRemote`), per function (`localDispatch: false`, Python `local_dispat
 
 ## Caller and loops
 
-- `caller` is `{ worker_id, worker_name, context?, function_id?, invocation_id?, parent? }`.
-  `worker_*` and `context` (the `caller_context` of the RBAC auth result) are stamped by the
-  engine; `parent` is the caller of the handler the call came from, one level only.
+- `caller` is `{ worker_id, worker_name, namespace, context?, function_id?, invocation_id?, parent? }`.
+  `worker_*`, `namespace` (the one the worker registered in) and `context` (the `caller_context` of
+  the RBAC auth result) are stamped by the engine; `parent` is the caller of the handler the call
+  came from, one level only.
   Filter on it to stop echo loops: `{ "caller.parent.worker_name": { "$ne": "indexer" } }`.
 - Read the current invocation with `iii.currentInvocation()` (Python `iii.current_invocation()`,
   Rust `iii_sdk::current_invocation()`, Go `iii.InvocationFromContext(ctx)`). In Go pass the

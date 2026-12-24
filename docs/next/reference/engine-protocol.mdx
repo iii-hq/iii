@@ -364,17 +364,23 @@ Three optional fields carry causality and activations. Their meaning depends on 
 
 | Field           | Worker -> engine                                                                                                                                                                                    | Engine -> worker                                                                                                                                                                                               |
 | --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `caller`        | `{ function_id?, invocation_id?, parent? }`: the handler the call was made from, asserted by the SDK when the call is made inside a handler. `parent` is that handler's own caller, one level only. | The same, plus `worker_id` and `worker_name`, which the engine stamps from the calling connection (overwriting whatever the SDK sent), and `context`, the `caller_context` its auth function returned, if any. |
+| `caller`        | `{ function_id?, invocation_id?, parent? }`: the handler the call was made from, asserted by the SDK when the call is made inside a handler. `parent` is that handler's own caller, one level only. | The same, plus `worker_id`, `worker_name`, and `namespace`, which the engine stamps from the calling connection (overwriting whatever the SDK sent), and `context`, the `caller_context` its auth function returned, if any. |
 | `observe_depth` | Depth of the causal chain in observe hops, copied from the current handler. Omitted when `0`.                                                                                                       | Copied from the caller; set to the observed depth + 1 on an activation.                                                                                                                                        |
 | `activation`    | `{ observer_id }`: a [call through an observer](#calls-through-an-observer).                                                                                                                        | `{ observer_id, activation_id }`: present on every activation of an observer's target.                                                                                                                         |
 
 The engine adds these fields to a frame it sends only when the receiving connection declared
 `observe.v1`. It reads them leniently: a malformed value counts as absent instead of failing the
 call. `caller.parent` is one level only; a `parent` inside `parent` is not part of the format and
-the engine drops it. `caller.worker_*` and `caller.context` cannot be forged: the engine never reads
-a `context` from a frame, on the caller or on its `parent`. `function_id`, `invocation_id`, and
-`parent` are asserted by the calling SDK and are useful for routing and filtering, not for
-authorization. The engine still injects `_caller_worker_id` into `data` in this release.
+the engine drops it. `caller.worker_*`, `caller.namespace`, and `caller.context` cannot be forged:
+the engine never reads a `context` from a frame, on the caller or on its `parent`. `function_id`,
+`invocation_id`, and `parent` are asserted by the calling SDK and are useful for routing and
+filtering, not for authorization. `caller.namespace` is the namespace the calling worker registered
+in, `default` when it named none; a worker name is unique only within a namespace. The worker names
+both itself: only a listener whose auth function returns
+[`namespaces`](../creating-workers/worker-manager#scope-a-session-to-namespaces) limits which
+namespace it may register in. The engine leaves `worker_name` and `namespace` out for a connection
+that has not registered yet or is already gone, and `namespace` out when it is the caller itself.
+The engine still injects `_caller_worker_id` into `data` in this release.
 
 A routed call, as the engine forwards it. To an `observe.v2` host, every routed call carries an
 `invocation_id`, `void` calls included, so the host answers each one (see
@@ -394,11 +400,13 @@ A routed call, as the engine forwards it. To an `observe.v2` host, every routed 
   "caller": {
     "worker_id": "7c1e0b52-93d4-4f0e-8a3b-6d2f1c9e4a70",
     "worker_name": "billing",
+    "namespace": "finance",
     "function_id": "billing::close-invoice",
     "invocation_id": "77e1c3a5-b7d9-4f1b-9d3f-5b7d9f1b3d5f",
     "parent": {
       "worker_id": "2b8d4f6a-1c3e-4a5b-9d7f-0e2c4a6b8d1f",
       "worker_name": "checkout",
+      "namespace": "default",
       "function_id": "checkout::confirm",
       "invocation_id": "5e7a9c1b-2d4f-4b6a-8c0e-1f3a5c7e9b20"
     }
@@ -435,6 +443,7 @@ default) for an activation never answered. The observed `input` never contains t
     "caller": {
       "worker_id": "2b8d4f6a-1c3e-4a5b-9d7f-0e2c4a6b8d1f",
       "worker_name": "checkout",
+      "namespace": "default",
       "function_id": "checkout::confirm",
       "invocation_id": "5e7a9c1b-2d4f-4b6a-8c0e-1f3a5c7e9b20"
     },
@@ -1261,7 +1270,7 @@ under the 16 MiB frame limit.
 | `status`                                  | `success` or `error`.                                                                                                                                                                                                                                                                                                           |
 | `input`, `output`, `error`, `metadata`    | The union of what the matched observers capture.                                                                                                                                                                                                                                                                                |
 | `output_is_input`                         | `true` when the handler returned its input, as an event source does: the item carries `input` once and the engine fills `output` from it. Sent only to an engine that advertised `observe.v2`.                                                                                                                                  |
-| `caller`                                  | Who caused the call. The SDK sends the `function_id`, `invocation_id`, and `parent` of the call's context, and sends no `caller` for a call made outside any handler. The engine sets `worker_id` and `worker_name` on every item from the reporting connection, overwriting any that were sent. An item never has a `context`. |
+| `caller`                                  | Who caused the call. The SDK sends the `function_id`, `invocation_id`, and `parent` of the call's context, and sends no `caller` for a call made outside any handler. The engine sets `worker_id`, `worker_name` and `namespace` on every item from the reporting connection, overwriting any that were sent. An item never has a `context`. |
 | `started_at_ms`, `duration_ms`            | Timing; `duration_ms` is a float.                                                                                                                                                                                                                                                                                               |
 | `observe_depth`, `traceparent`, `baggage` | `observe_depth` is always sent; the others are optional. All three carry into the activation.                                                                                                                                                                                                                                   |
 

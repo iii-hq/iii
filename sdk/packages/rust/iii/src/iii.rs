@@ -2278,6 +2278,7 @@ impl IIIClient {
                 Some(Box::new(Caller {
                     worker_id: None,
                     worker_name: None,
+                    namespace: None,
                     context: None,
                     function_id: Some(cur.function_id.clone()),
                     invocation_id: Some(cur.invocation_id.clone()),

@@ -351,7 +351,8 @@ pub enum Message {
         namespace: Option<String>,
         /// Who made the call. Worker → engine: the handler the call was made
         /// from, asserted by the SDK. Engine → worker: also `worker_id` /
-        /// `worker_name`, stamped by the engine from the calling connection.
+        /// `worker_name` / `namespace`, stamped by the engine from the calling
+        /// connection.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         caller: Option<Box<Caller>>,
         /// Depth of the causal chain in observe hops. Absent means 0.
@@ -987,15 +988,20 @@ impl ObserverView {
     }
 }
 
-/// Who made an invocation. `worker_id` / `worker_name` / `context` are stamped
-/// by the engine from the calling connection; `function_id`, `invocation_id` and
-/// `parent` are asserted by the calling SDK.
+/// Who made an invocation. `worker_id` / `worker_name` / `namespace` /
+/// `context` are stamped by the engine from the calling connection;
+/// `function_id`, `invocation_id` and `parent` are asserted by the calling SDK.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Caller {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_name: Option<String>,
+    /// The namespace the worker registered in: a worker name is unique only
+    /// within one. `None` on activations, and from an engine that does not
+    /// send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
     /// What the auth function of the calling worker's listener said about its
     /// connection (`AuthResult.caller_context`): a caller cannot set it. Absent
     /// when the auth function said nothing, on a listener without one, on a
@@ -1018,13 +1024,16 @@ pub struct Caller {
     pub parent: Option<ParentCaller>,
 }
 
-/// [`Caller::parent`]: a caller without a parent of its own.
+/// [`Caller::parent`]: a caller without a parent of its own. Sent by the
+/// calling SDK as a whole, not stamped by the engine.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ParentCaller {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub function_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1039,6 +1048,7 @@ impl Caller {
         ParentCaller {
             worker_id: self.worker_id.clone(),
             worker_name: self.worker_name.clone(),
+            namespace: self.namespace.clone(),
             function_id: self.function_id.clone(),
             invocation_id: self.invocation_id.clone(),
         }

@@ -45,9 +45,9 @@ enum CallerOrigin {
     /// caller.
     None,
     /// A call from a worker connection. `worker_id` / `worker_name` /
-    /// `context` are stamped from the connection and cannot be forged; the
-    /// rest is what the calling SDK asserted. Resolved lazily: most
-    /// invocations never need it.
+    /// `namespace` / `context` are stamped from the connection and cannot be
+    /// forged; the rest is what the calling SDK asserted. Resolved lazily:
+    /// most invocations never need it.
     Connection {
         worker_id: Uuid,
         /// Taken when the call arrives, not when it is resolved: by then the
@@ -57,7 +57,7 @@ enum CallerOrigin {
         asserted: Option<Box<Caller>>,
     },
     /// Built by the engine itself (activations), used verbatim.
-    Engine(Caller),
+    Engine(Box<Caller>),
 }
 
 impl InvocationCtx {
@@ -78,10 +78,10 @@ impl InvocationCtx {
     /// (`{ worker_name: "iii-engine" }`), at the depth of what caused it.
     pub fn engine_source(observe_depth: u32) -> Self {
         Self::with_origin(
-            CallerOrigin::Engine(Caller {
+            CallerOrigin::Engine(Box::new(Caller {
                 worker_name: Some(ENGINE_CALLER_NAME.to_string()),
                 ..Caller::default()
-            }),
+            })),
             observe_depth,
             None,
         )
@@ -140,7 +140,7 @@ impl InvocationCtx {
     /// An observer activation: the engine is the caller.
     pub fn activation(caller: Caller, observe_depth: u32, activation: Activation) -> Self {
         Self::with_origin(
-            CallerOrigin::Engine(caller),
+            CallerOrigin::Engine(Box::new(caller)),
             observe_depth,
             Some(activation),
         )
@@ -168,7 +168,8 @@ impl InvocationCtx {
     }
 
     /// The caller as the engine reports it: the connection's `worker_id`,
-    /// `worker_name` and `context` over whatever the SDK asserted for them.
+    /// `worker_name`, `namespace` and `context` over whatever the SDK asserted
+    /// for them.
     pub fn caller(&self) -> Option<&Caller> {
         match &self.origin {
             CallerOrigin::None => None,
@@ -184,7 +185,8 @@ impl InvocationCtx {
                 .get_or_init(|| {
                     let mut caller = asserted.as_deref().cloned().unwrap_or_default();
                     caller.worker_id = Some(worker_id.to_string());
-                    caller.worker_name = workers.get_worker_name(worker_id);
+                    // The context was taken when the call arrived.
+                    (caller.worker_name, caller.namespace) = workers.registered_identity(worker_id);
                     caller.context = context.clone();
                     Some(caller)
                 })
@@ -215,17 +217,20 @@ mod tests {
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
         let mut worker = WorkerConnection::new(tx);
         worker.name = Some("billing".to_string());
+        worker.namespace = Some("finance".to_string());
         let worker_id = worker.id;
         workers.register_worker(worker.clone());
 
         let asserted = Caller {
             worker_id: Some("forged".into()),
             worker_name: Some("forged".into()),
+            namespace: Some("forged".into()),
             context: Some(Arc::new(serde_json::json!({ "session_id": "forged" }))),
             function_id: Some("billing::close-invoice".into()),
             invocation_id: Some("i-1".into()),
             parent: Some(ParentCaller {
                 worker_name: Some("checkout".into()),
+                namespace: Some("shop".into()),
                 ..ParentCaller::default()
             }),
         };
@@ -234,17 +239,48 @@ mod tests {
         let caller = ctx.caller().expect("a caller");
         assert_eq!(caller.worker_id, Some(worker_id.to_string()));
         assert_eq!(caller.worker_name.as_deref(), Some("billing"));
+        assert_eq!(caller.namespace.as_deref(), Some("finance"));
         // The connection never signed in: nothing is known about it.
         assert!(caller.context.is_none());
         assert_eq!(
             caller.function_id.as_deref(),
             Some("billing::close-invoice")
         );
-        assert_eq!(
-            caller.parent.as_ref().unwrap().worker_name.as_deref(),
-            Some("checkout")
-        );
+        // The parent is the SDK's own account, passed on as sent.
+        let parent = caller.parent.as_ref().unwrap();
+        assert_eq!(parent.worker_name.as_deref(), Some("checkout"));
+        assert_eq!(parent.namespace.as_deref(), Some("shop"));
         assert_eq!(ctx.observe_depth, 2);
+    }
+
+    /// Not even as `default`: the engine does not know the namespace yet (or
+    /// any more), and what the SDK asserted does not stand in for it.
+    #[test]
+    fn a_connection_that_is_not_registered_has_no_name_and_no_namespace() {
+        crate::workers::observability::metrics::ensure_default_meter();
+        let workers = Arc::new(WorkerConnectionRegistry::new());
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let connected = WorkerConnection::new(tx.clone());
+        workers.register_worker(connected.clone());
+        let gone = WorkerConnection::new(tx);
+
+        for worker in [connected, gone] {
+            let asserted = Caller {
+                worker_name: Some("forged".into()),
+                namespace: Some("forged".into()),
+                ..Caller::default()
+            };
+            let ctx = InvocationCtx::from_connection(
+                &worker,
+                workers.clone(),
+                Some(Box::new(asserted)),
+                None,
+            );
+            let caller = ctx.caller().expect("a caller");
+            assert_eq!(caller.worker_id, Some(worker.id.to_string()));
+            assert!(caller.worker_name.is_none());
+            assert!(caller.namespace.is_none());
+        }
     }
 
     #[test]
@@ -271,7 +307,7 @@ mod tests {
         assert_eq!(caller.worker_name.as_deref(), Some(ENGINE_CALLER_NAME));
         assert_eq!(caller.function_id.as_deref(), Some("orders::create"));
         assert_eq!(caller.invocation_id.as_deref(), Some("i-1"));
-        assert!(caller.worker_id.is_none());
+        assert!(caller.worker_id.is_none() && caller.namespace.is_none());
         // The same caller each time, never a copy.
         assert!(std::ptr::eq(caller, ctx.caller().expect("a caller")));
         assert!(ctx.resolved.get().is_none());

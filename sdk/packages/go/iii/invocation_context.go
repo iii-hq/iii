@@ -85,7 +85,7 @@ func stripCaller(c *Caller) *Caller {
 	if c == nil {
 		return nil
 	}
-	out := Caller{WorkerID: c.WorkerID, WorkerName: c.WorkerName, FunctionID: c.FunctionID, InvocationID: c.InvocationID}
+	out := Caller{WorkerID: c.WorkerID, WorkerName: c.WorkerName, Namespace: c.Namespace, FunctionID: c.FunctionID, InvocationID: c.InvocationID}
 	if out.isZero() {
 		return nil
 	}
@@ -106,6 +106,9 @@ func callerDoc(c *Caller) map[string]any {
 	}
 	if c.WorkerName != "" {
 		m["worker_name"] = c.WorkerName
+	}
+	if c.Namespace != "" {
+		m["namespace"] = c.Namespace
 	}
 	if len(c.Context) > 0 {
 		if v, err := decodeJSONValue(c.Context); err == nil {
