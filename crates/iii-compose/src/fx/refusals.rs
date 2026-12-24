@@ -803,8 +803,8 @@ fn acts_of(
                 format!("{} ({why})", shown(function)),
             ),
             Did::NotQuiet => (
-                "ran with a `peer` that was not quiet in 5 s after a call, so what it sent can be of \
-                 another case",
+                "ran with a `peer` that was not quiet in 30 s after the start or after a \
+                 call, so what it sent can be of another case",
                 function.clone(),
             ),
         };
@@ -863,6 +863,7 @@ pub fn lower(list: &mut Obj, lowered: &BTreeSet<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fx::peer::server::QUIET_LIMIT;
 
     static NONE: BTreeSet<String> = BTreeSet::new();
     static UNTOUCHED: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -987,6 +988,8 @@ mod tests {
             panic!("one warning: {verdict:?}")
         };
         assert!(warning.contains("main:49134"), "{warning}");
+        let limit = format!("not quiet in {} s", QUIET_LIMIT.as_secs());
+        assert!(warning.contains(&limit), "{warning}");
     }
 
     /// Two long ids are two refusals with a short text, and the call of one is found.

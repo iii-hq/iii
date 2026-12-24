@@ -27,6 +27,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::FutureExt as _;
+use futures::future::BoxFuture;
 use iii_sandbox_contract::{NetworkForward, NetworkMode};
 use serde_json::json;
 use tokio::time::Instant;
@@ -54,8 +56,11 @@ const TOLD: &str = "called the worker in a case where the worker did not use it"
 
 /// A peer is quiet when its engine records nothing for this time.
 const QUIET: Duration = Duration::from_millis(500);
-/// The most time that a step waits for that.
-pub const QUIET_LIMIT: Duration = Duration::from_secs(5);
+/// The most time that a step waits for that. A peer that is not quiet then lowers each function, so
+/// this is long also for a machine under load.
+pub const QUIET_LIMIT: Duration = Duration::from_secs(30);
+/// The same for a peer that was not quiet in an earlier step: the functions are lower already.
+const LOUD_LIMIT: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(50);
 const SHORT: Duration = Duration::from_secs(10);
 
@@ -261,8 +266,10 @@ impl Peers {
     /// Waits until each peer is quiet: the events that it sends for a case come after the answer,
     /// and they are of that case. At most [`QUIET_LIMIT`].
     pub async fn quiet(&mut self) -> Result<(), FxError> {
+        let loud = &self.loud;
         let waits = self.list.iter_mut().map(|peer| async {
-            let quiet = quiet(&mut peer.calls, &peer.engine, &mut peer.seen).await;
+            let limit = limit_of(loud, &peer.at);
+            let quiet = quiet(&mut peer.calls, &peer.engine, &mut peer.seen, limit).await;
             let quiet = quiet.map_err(|error| of_peer(&peer.at, error))?;
             Ok::<_, FxError>((!quiet).then(|| peer.at.clone()))
         });
@@ -424,7 +431,7 @@ impl Peer {
             .await;
         match up {
             // It registers its functions one after the other.
-            Ok(_) => quiet(&mut self.calls, &self.engine, &mut Vec::new())
+            Ok(_) => quiet(&mut self.calls, &self.engine, &mut Vec::new(), QUIET_LIMIT)
                 .await
                 .map(drop),
             Err(FxError::WorkerNotUp {
@@ -439,25 +446,55 @@ impl Peer {
     }
 }
 
-/// Reads the record of `engine` until it has nothing new for [`QUIET`]. False: not in
-/// [`QUIET_LIMIT`]. `seen` gets the calls.
+/// Reads the record of `engine` until it has nothing new for [`QUIET`]. False: not in `limit`.
+/// `seen` gets the calls.
 pub async fn quiet(
     calls: &mut CallsReader,
     engine: &Stack,
     seen: &mut Vec<RecordedCall>,
+    limit: Duration,
+) -> Result<bool, FxError> {
+    let first = calls.position();
+    let mut of = (calls, engine, seen);
+    let read = stays(&mut of, first, limit, |(calls, engine, seen)| {
+        async move {
+            seen.extend(calls.read(engine.client()).await?);
+            Ok(calls.position())
+        }
+        .boxed()
+    });
+    read.await
+}
+
+/// How long a step waits for the peer at `at`. `loud`: the peers that were not quiet before.
+fn limit_of(loud: &[Destination], at: &Destination) -> Duration {
+    match loud.contains(at) {
+        true => LOUD_LIMIT,
+        false => QUIET_LIMIT,
+    }
+}
+
+/// Whether what `read` gives stays the same for [`QUIET`], before `limit` ends. The time of a read
+/// does not count: its answer can be of its begin.
+async fn stays<S: Send, T: PartialEq>(
+    of: &mut S,
+    first: T,
+    limit: Duration,
+    read: impl for<'a> Fn(&'a mut S) -> BoxFuture<'a, Result<T, FxError>>,
 ) -> Result<bool, FxError> {
     let start = Instant::now();
-    let mut last = (calls.position(), start);
+    let mut last = (first, start);
     loop {
-        seen.extend(calls.read(engine.client()).await?);
+        let before = Instant::now();
+        let new = read(of).await?;
         let now = Instant::now();
-        if calls.position() != last.0 {
-            last = (calls.position(), now);
+        if new != last.0 {
+            last = (new, now);
         }
-        if now - last.1 >= QUIET {
+        if before.saturating_duration_since(last.1) >= QUIET {
             return Ok(true);
         }
-        if now - start >= QUIET_LIMIT {
+        if now - start >= limit {
             return Ok(false);
         }
         tokio::time::sleep(POLL).await;
@@ -620,6 +657,47 @@ mod tests {
             (message.as_str(), log),
             ("the `peer` fixture main:49134: it stopped.", None)
         );
+    }
+
+    /// A peer on a machine under load can need more than some seconds for its events.
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_gets_quiet_late_is_quiet() {
+        let ends = async |events_for: u64, limit| {
+            let start = Instant::now();
+            let quiet = stays(&mut (), Duration::ZERO, limit, |()| {
+                let events = start.elapsed().min(Duration::from_secs(events_for));
+                async move { Ok(events) }.boxed()
+            })
+            .await;
+            (quiet.expect("a record"), start.elapsed().as_secs())
+        };
+        assert_eq!(ends(0, QUIET_LIMIT).await, (true, 0));
+        assert_eq!(ends(20, QUIET_LIMIT).await, (true, 20));
+        assert_eq!(ends(1000, QUIET_LIMIT).await, (false, 30));
+        assert_eq!(ends(1000, LOUD_LIMIT).await, (false, 5));
+
+        assert_eq!(limit_of(&[], &at()), QUIET_LIMIT);
+        assert_eq!(limit_of(&[at()], &at()), LOUD_LIMIT);
+        let other = Destination { port: 1, ..at() };
+        assert_eq!(limit_of(&[other], &at()), QUIET_LIMIT);
+    }
+
+    /// The answer of a slow read can be of its begin: an event can come in the time of the read.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_read_is_not_a_quiet_time() {
+        let start = Instant::now();
+        let mut found = false;
+        let quiet = stays(&mut found, false, QUIET_LIMIT, |found| {
+            async move {
+                let event = start.elapsed() >= Duration::from_millis(300);
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                *found |= event;
+                Ok(event)
+            }
+            .boxed()
+        });
+        assert!(quiet.await.expect("a record"));
+        assert!(found, "the step ended before a read gave the event");
     }
 
     /// Peers that were not quiet lower each function: an event can be of another case.

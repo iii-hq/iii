@@ -2660,8 +2660,9 @@ the worker under test ──► the engine of the check: each case, the record, 
 - After the start and after each call of a case, the check waits until the engine of the peer records
   nothing for 500 ms. An event that the peer sends for a case is then of that case. An event that comes
   later is of the case that runs then.
-- A peer that is not quiet in 5 s gives a warning, and each function is at most `declared`: the check cannot
-  tell which case an event is of.
+- A peer that is not quiet in 30 s gives a warning, and each function is at most `declared`: the check
+  cannot tell which case an event is of. In the next steps of that run,
+  the check waits at most 5 s for this peer. The start of the peer waits for it too, at most 30 s.
 - The connection to the peer stays open between two cases, and the peer keeps its data: a case sees what
   the cases before it changed.
 - In a jail the check stops with `FX_NO_SANDBOX` before it builds a worker.
