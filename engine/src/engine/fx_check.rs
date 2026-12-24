@@ -287,13 +287,14 @@ impl Engine {
             if let Some(caller) = caller {
                 stamp_invocation_input(&mut payload, caller);
             }
-            self.route_check(caller).call(
-                namespace,
-                function_id,
-                &handler,
-                path,
-                RouteInput::Payload(&payload),
-            )?;
+            self.route_check(caller, session.map(|(_, session)| session))
+                .call(
+                    namespace,
+                    function_id,
+                    &handler,
+                    path,
+                    RouteInput::Payload(&payload),
+                )?;
         }
         Ok(())
     }

@@ -2881,6 +2881,18 @@ async fn an_observer_of_a_sealed_worker_queues_only_what_its_seal_opens() {
     }
 }
 
+/// The seal opens no function of an adapter, in no namespace.
+#[tokio::test]
+async fn a_refusal_gives_no_hint_for_a_function_of_an_adapter() {
+    let engine = Arc::new(engine());
+    let observed = sealed_observer(&engine).await;
+    let bond = observed.guest.fx_seal.as_ref().unwrap();
+    let hint = || engine.sealed_refusal_hint(bond, None, "x::other");
+    assert!(hint().contains("in namespace 'orders'"));
+    register(&engine, &observed.host, "x::adapter::info").await;
+    assert_eq!(hint(), "");
+}
+
 /// Put a new function here only when it uses nothing of the connection that calls it.
 #[test]
 fn a_job_has_only_the_open_engine_functions_that_use_no_connection() {

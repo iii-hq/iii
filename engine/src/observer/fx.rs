@@ -309,6 +309,7 @@ impl ObserverRegistry {
             graphs: &deps.fx,
             observers: self,
             caller: (!observer.is_engine_owned()).then(|| observer.observing_connection()),
+            session: None,
         }
     }
 

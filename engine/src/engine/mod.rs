@@ -1834,7 +1834,7 @@ impl Engine {
     }
 
     /// `queued`: the call goes through a queue (`Enqueue`), and its consumer runs it later.
-    fn check_invoke_permission<'a>(
+    pub(crate) fn check_invoke_permission<'a>(
         &self,
         session: &Session,
         namespace: Option<&'a str>,
@@ -1969,12 +1969,17 @@ impl Engine {
     }
 
     /// `caller`: the connection that calls, `None` for the engine itself.
-    fn route_check(&self, caller: Option<Uuid>) -> RouteCheck<'_> {
+    fn route_check<'a>(
+        &'a self,
+        caller: Option<Uuid>,
+        session: Option<&'a Session>,
+    ) -> RouteCheck<'a> {
         RouteCheck {
             functions: &self.functions,
             graphs: &self.fx_graphs,
             observers: &self.observers,
             caller,
+            session,
         }
     }
 
@@ -2020,13 +2025,15 @@ impl Engine {
                         );
                         return Ok(Err(error));
                     }
-                    let checked = self.route_check(Some(worker.id)).call(
-                        resolved_namespace,
-                        function_id,
-                        &function,
-                        fx_path.as_ref(),
-                        fx_graph::RouteInput::Payload(&body),
-                    );
+                    let checked = self
+                        .route_check(Some(worker.id), worker.session.as_deref())
+                        .call(
+                            resolved_namespace,
+                            function_id,
+                            &function,
+                            fx_path.as_ref(),
+                            fx_graph::RouteInput::Payload(&body),
+                        );
                     match checked {
                         Ok(path) => path,
                         Err(error) => return Ok(Err(error)),
@@ -3162,7 +3169,7 @@ impl Engine {
                         let mut provider = None;
                         if fx_path.is_some() || self.fx_graphs.policy_bearing(ns, function_id) {
                             let checked = self
-                                .route_check(Some(worker.id))
+                                .route_check(Some(worker.id), worker.session.as_deref())
                                 .job(
                                     ns,
                                     function_id,
@@ -4618,7 +4625,7 @@ impl Engine {
                     Ok(())
                 }
                 .and_then(|_| {
-                    self.route_check(None).call(
+                    self.route_check(None, None).call(
                         namespace,
                         &function_id,
                         &function,

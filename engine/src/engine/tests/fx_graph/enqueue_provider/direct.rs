@@ -428,6 +428,60 @@ async fn a_call_with_no_limits_is_as_before() {
     }
 }
 
+/// The session opens the provider and not the function of the job.
+#[tokio::test]
+async fn a_refusal_says_nothing_of_a_function_that_the_session_does_not_open() {
+    use crate::workers::worker::rbac_config::{FunctionFilter, RbacConfig};
+    ensure_default_meter();
+    let engine = Arc::new(Engine::new());
+    let (_orders, _delivered) = orders(&engine).await;
+    let (other, _other_inbox) = connect(&engine, "other").await;
+    register(&engine, &other, "orders::elsewhere", None).await;
+    let mut queue = queue(&engine, jobs()).await;
+    let mut session = super::super::session_with_hooks(None, None);
+    session.engine = engine.clone();
+    session.config = Arc::new(crate::workers::worker::WorkerManagerConfig {
+        rbac: Some(RbacConfig {
+            auth_function_id: None,
+            expose_functions: vec![FunctionFilter::match_pattern(PROVIDER).in_namespace(NS)],
+            on_function_registration_function_id: None,
+            on_observer_registration_function_id: None,
+        }),
+        ..Default::default()
+    });
+    let session = Arc::new(session);
+    let (tx, mut replies) = mpsc::channel(32);
+    let mut client = WorkerConnection::new(tx);
+    client.session = Some(session.clone());
+    engine.worker_registry.register_worker(client.clone());
+    set_tier(&engine, &client, queues(), json!([]));
+
+    for target in ["orders::create", "orders::missing", "orders::elsewhere"] {
+        let action = enqueue(target, NS);
+        let action = refused(&engine, &client, &mut replies, &mut queue, &action).await;
+        let text = format!("function '{target}' not allowed (add to rbac.expose_functions)");
+        assert_eq!(action["message"], json!(text));
+        let mut nested = job(PROVIDER);
+        nested["data"] = job(target);
+        for input in [job(target), nested] {
+            let call = direct(input.clone());
+            let call = refused(&engine, &client, &mut replies, &mut queue, &call).await;
+            assert_eq!(call, action);
+            let path = engine.worker_registry.fx_scope(&client.id).unwrap();
+            let path = path.as_deref().map(crate::fx::context::FxPath::root);
+            let preview = engine.preview_fx_route(
+                Some((client.id, &session)),
+                Some(client.id),
+                Some(NS),
+                PROVIDER,
+                path.as_ref(),
+                input,
+            );
+            assert_eq!(json!(preview.unwrap_err()), action);
+        }
+    }
+}
+
 #[tokio::test]
 async fn the_preview_says_what_a_direct_call_gets() {
     ensure_default_meter();

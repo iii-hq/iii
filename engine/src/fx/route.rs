@@ -23,6 +23,7 @@ use crate::{
     function::{FunctionsRegistry, HandlerFn},
     observer::ObserverRegistry,
     protocol::{DEFAULT_NAMESPACE, ErrorBody},
+    workers::worker::rbac_session::Session,
 };
 
 pub(crate) struct RouteCheck<'a> {
@@ -31,6 +32,8 @@ pub(crate) struct RouteCheck<'a> {
     pub observers: &'a ObserverRegistry,
     /// The connection that calls. `None`: the engine itself.
     pub caller: Option<Uuid>,
+    /// Its session, when it has one and gets the errors.
+    pub session: Option<&'a Session>,
 }
 
 impl RouteCheck<'_> {
@@ -91,7 +94,8 @@ impl RouteCheck<'_> {
                     function_id,
                     Some(path),
                     RouteInput::Payload(data),
-                )?;
+                )
+                .map_err(|error| self.told(namespace, function_id, error))?;
                 Ok(true)
             }
             RouteInput::Projected(project) => {
@@ -104,10 +108,23 @@ impl RouteCheck<'_> {
                     function_id,
                     Some(path),
                     RouteInput::Projected(&mut |plan| data(project, plan)),
-                )?;
+                )
+                .map_err(|error| self.told(namespace, function_id, error))?;
                 Ok(true)
             }
         }
+    }
+
+    /// The answer for a function that the session does not open is the one of an `enqueue` action:
+    /// it says nothing about the function. (A seal refused the job before.)
+    fn told(&self, namespace: &str, function_id: &str, error: ErrorBody) -> ErrorBody {
+        let Some(session) = self.session.filter(|session| session.fx_seal.is_none()) else {
+            return error;
+        };
+        session
+            .engine
+            .check_invoke_permission(session, Some(namespace), function_id, &Value::Null, true)
+            .map_or_else(|refused| refused.error, |()| error)
     }
 }
 

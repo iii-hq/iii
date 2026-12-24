@@ -764,28 +764,31 @@ impl Engine {
         if bond.check {
             return self.check_allows(bond, namespace, function_id);
         }
-        let owned = |id: &str| {
-            self.function_owners
-                .contains_key(&(namespace.to_owned(), id.to_owned()))
-        };
         // Only a function a worker connection runs: never an HTTP function, which the
         // engine would call from the host.
         let regular = self
             .function_owners
             .get(&(namespace.to_owned(), function_id.to_owned()))
             .is_some_and(|owner| owner.1 == crate::engine::InvocationKind::Regular);
-        let adapter = function_id
-            .split_once("::")
-            .is_some_and(|(prefix, _)| owned(&format!("{prefix}::{ADAPTER_INFO_SUFFIX}")));
         namespace == bond.namespace
             && !function_id.starts_with(COMPOSE_PREFIX)
             && regular
-            && !adapter
+            && !self.is_of_adapter(namespace, function_id)
+    }
+
+    /// Whether `namespace` has an adapter with the prefix of `function_id`.
+    fn is_of_adapter(&self, namespace: &str, function_id: &str) -> bool {
+        function_id.split_once("::").is_some_and(|(prefix, _)| {
+            let info = format!("{prefix}::{ADAPTER_INFO_SUFFIX}");
+            self.function_owners
+                .contains_key(&(namespace.to_owned(), info))
+        })
     }
 
     /// What opens a function that [`Self::sealed_allows`] refuses, for its message: a worker of
-    /// the bound namespace that registers it. Empty when that is no answer: the engine hosts it, or
-    /// calls of it always go to `default`. It does not say whether a worker has the function.
+    /// the bound namespace that registers it. Empty when that is no answer: the engine hosts it,
+    /// calls of it always go to `default`, or it is one of an adapter there. It does not say whether
+    /// a worker has the function.
     pub(crate) fn sealed_refusal_hint(
         &self,
         bond: &SealBond,
@@ -798,6 +801,7 @@ impl Engine {
             || function_id.starts_with("engine::")
             || function_id.starts_with("configuration::")
             || self.hosts_in_default(function_id)
+            || self.is_of_adapter(&bond.namespace, function_id)
         {
             return String::new();
         }
