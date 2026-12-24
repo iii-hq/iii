@@ -150,6 +150,34 @@ pub struct FunctionEffects {
     /// `null` or absent: no laws, as for a function with no source.
     #[serde(default)]
     pub laws: Option<Vec<Law>>,
+    /// `sha256:` of the proof that the worker names for it. Only its word, so a value that is
+    /// no text is no proof, and costs the function nothing.
+    #[serde(
+        default,
+        deserialize_with = "text_or_none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub proof: Option<String>,
+    /// The entities that the worker keeps in the store that the proof is about, such as
+    /// `state:Entry`. Only its word, as `proof`.
+    #[serde(
+        default,
+        deserialize_with = "texts_or_none",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub stores: Vec<String>,
+}
+
+fn texts_or_none<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Vec<String>, D::Error> {
+    let value = Value::deserialize(value)?;
+    let texts = value.as_array().into_iter().flatten();
+    Ok(texts
+        .filter_map(|text| text.as_str().map(str::to_owned))
+        .collect())
+}
+
+fn text_or_none<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<String>, D::Error> {
+    Ok(Value::deserialize(value)?.as_str().map(str::to_owned))
 }
 
 /// The kinds of an item that name a resource or a host in `name`.

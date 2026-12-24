@@ -497,6 +497,32 @@ async fn build(
     Ok(())
 }
 
+/// iii fx: the proof of a Rust worker that has a `proofs/iii.json`, and the state folder of Compose.
+/// A worker without its proof still builds, registers and runs: only the grade `proven` is missing.
+fn prove(
+    key: &str,
+    dir: &Path,
+    lang: &binary::Lang,
+) -> Option<(iii_compose::fx::prove::Proved, std::path::PathBuf)> {
+    use iii_compose::fx::prove::{Proved, wanted};
+    if !matches!(lang, binary::Lang::Rust { .. }) || !wanted(dir) {
+        return None;
+    }
+    println!("{key}  proving");
+    let state = iii_compose::state::StateStore::root().ok()?;
+    match Proved::new(dir, &state) {
+        Ok(proved) => {
+            let functions = proved.functions().collect::<Vec<_>>();
+            println!("{key}  proved {}", functions.join(", "));
+            Some((proved, state))
+        }
+        Err(error) => {
+            eprintln!("{key}  warning: it is built, and no function of it can be proven: {error}");
+            None
+        }
+    }
+}
+
 /// A Rust or Go container: compiled and packed for every target before anything is published.
 /// `None` when it was only written to `.iii/build/`.
 #[allow(clippy::too_many_arguments)]
@@ -517,10 +543,18 @@ async fn build_binary(
             .await
             .map_err(|e| CliError::failed(e.to_string()))?;
     }
+    // Before it compiles: the program holds the proof.
+    let proved = prove(key, dir, lang);
     let mut built = Vec::new();
     for target in targets {
         println!("{key}  compiling for {target}");
-        built.push(binary::pack(key, target, &compile(lang, dir, target)?)?);
+        let program = compile(lang, dir, target)?;
+        if let Some((proved, state)) = &proved
+            && let Err(error) = proved.belongs_to(&program, state)
+        {
+            eprintln!("{key}  warning: no function of the {target} build can be proven: {error}");
+        }
+        built.push(binary::pack(key, target, &program)?);
     }
     let Some((_, registry)) = registry else {
         for b in &built {

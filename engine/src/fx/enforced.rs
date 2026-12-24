@@ -13,7 +13,7 @@
 //! and its package never reach the policy, so the same tier and call get the same
 //! decision on every boundary. A breach sets the ceiling to Unknown.
 
-use iii_fx_policy::{EarnedGrade, run_grade};
+use iii_fx_policy::{EarnedGrade, Evidence, run_grade};
 use schemars::JsonSchema;
 use serde::Serialize;
 use uuid::Uuid;
@@ -52,7 +52,7 @@ pub(crate) fn ceiling_now(
 }
 
 /// The grade the engine shows for a function (`engine::functions::info`).
-/// Output only: no input of the engine parses it, so nobody can send `enforced`.
+/// Output only: no input of the engine parses it, so nobody can send `enforced` or `proven`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum ShownGrade {
@@ -66,6 +66,9 @@ pub enum ShownGrade {
     Confirmed,
     /// Confirmed, from a trusted package, and its worker runs under a live seal now.
     Enforced,
+    /// Under a live seal, and two checkers accepted a proof about the program that runs: no
+    /// execution has an effect that the function does not state (`proof`).
+    Proven,
 }
 
 impl From<EarnedGrade> for ShownGrade {
@@ -76,14 +79,15 @@ impl From<EarnedGrade> for ShownGrade {
             EarnedGrade::Declared => Self::Declared,
             EarnedGrade::Confirmed => Self::Confirmed,
             EarnedGrade::Enforced => Self::Enforced,
+            EarnedGrade::Proven => Self::Proven,
         }
     }
 }
 
 /// The grade that counts for one function: the file grade under the ceiling, and
-/// `enforced` under a live seal. The same rule as the graph (`run_grade`).
-pub(crate) fn shown_grade(entry: Grade, ceiling: EarnedGrade, sealed: bool) -> ShownGrade {
-    run_grade(entry.into(), ceiling, sealed).into()
+/// more under live evidence. The same rule as the graph (`run_grade`).
+pub(crate) fn shown_grade(entry: Grade, ceiling: EarnedGrade, evidence: Evidence) -> ShownGrade {
+    run_grade(entry.into(), ceiling, evidence).into()
 }
 
 impl Engine {
@@ -114,9 +118,9 @@ impl Engine {
         }
         let host = self.current_handler_owner(namespace, function_id, &function.handler)?;
         let ceiling = host.map_or(EarnedGrade::Confirmed, |host| self.effective_ceiling(&host));
-        // No graph node ties this handler to the owner: never `enforced` (the owner may run
+        // No graph node ties this handler to the owner: no live evidence (the owner may run
         // a replacement of it).
-        Some(shown_grade(effects.grade, ceiling, false))
+        Some(shown_grade(effects.grade, ceiling, Evidence::NONE))
     }
 }
 
@@ -128,24 +132,24 @@ mod tests {
     fn shown_grade_follows_the_graph_rule() {
         use EarnedGrade::{Confirmed, SelfDeclared, Unknown};
         assert_eq!(
-            shown_grade(Grade::Confirmed, Confirmed, true),
+            shown_grade(Grade::Confirmed, Confirmed, Evidence::SEALED),
             ShownGrade::Enforced
         );
         assert_eq!(
-            shown_grade(Grade::Confirmed, SelfDeclared, true),
+            shown_grade(Grade::Confirmed, SelfDeclared, Evidence::SEALED),
             ShownGrade::SelfDeclared
         );
         assert_eq!(
-            shown_grade(Grade::Declared, Confirmed, true),
+            shown_grade(Grade::Declared, Confirmed, Evidence::SEALED),
             ShownGrade::Declared
         );
         assert_eq!(
-            shown_grade(Grade::Confirmed, Confirmed, false),
+            shown_grade(Grade::Confirmed, Confirmed, Evidence::NONE),
             ShownGrade::Confirmed
         );
         // A breach: the ceiling is Unknown, sealed or not.
         assert_eq!(
-            shown_grade(Grade::Confirmed, Unknown, true),
+            shown_grade(Grade::Confirmed, Unknown, Evidence::SEALED),
             ShownGrade::Unknown
         );
         assert_eq!(

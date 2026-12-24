@@ -157,6 +157,7 @@ iii-compose = { path = "../crates/iii-compose" }
 iii-registry = { path = "../crates/iii-registry" }
 # R6 effect policy: the call summary and grades the namespace graph reads.
 iii-fx-policy = { path = "../crates/iii-fx-policy" }
+iii-fx-proof = { path = "../crates/iii-fx-proof" }
 # Operation table and adapter-name rules shared with the sandbox adapters.
 iii-sandbox-contract = { path = "../crates/iii-sandbox-contract" }
 regex = "1"
@@ -179,6 +180,8 @@ base64 = "0.22.1"
 indicatif = "0.18"
 semver = { version = "1", features = ["serde"] }
 flate2 = "1"
+# The files that the checkers of a proof read and write.
+tempfile = "3"
 tar = "0.4"
 # `iii cloud deploy`: the .gitignore rules of the folder it sends (ripgrep's matcher), and the
 # archive sent again without a copy.
@@ -200,7 +203,6 @@ mockall = "0.13"
 serial_test = "3"
 temp-env = "0.3"
 criterion = { version = "0.5", features = ["async_tokio", "html_reports"] }
-tempfile = "3"
 wiremock = "0.6"
 libc = "0.2"
 # The HTTPS stub registry of the fx trust e2e. Already in the tree via reqwest.

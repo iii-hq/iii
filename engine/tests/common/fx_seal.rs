@@ -296,6 +296,24 @@ impl Start {
         .await
     }
 
+    /// What Compose sends for a run whose binary `fx::prove` made: the program of each function.
+    #[allow(dead_code, reason = "not every test binary has a proof")]
+    pub async fn vouch(
+        &self,
+        control: &IIIClient,
+        programs: Value,
+    ) -> Result<Value, iii_sdk::Error> {
+        let request = json!({
+            "control_token": Self::secret(),
+            "namespace": self.namespace,
+            "worker": self.worker,
+            "seal_id": self.seal_id,
+            "package": self.package_pre,
+            "programs": programs,
+        });
+        call(control, "engine::fx::proof::vouch", request).await
+    }
+
     /// One page at the cursor with refusals to `refused` and `dropped` lost events.
     pub async fn page(
         &mut self,

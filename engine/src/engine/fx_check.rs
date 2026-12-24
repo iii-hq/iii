@@ -32,8 +32,11 @@ use crate::{
 pub(crate) const FX_CHECK: &str = "engine::fx::check";
 const MAX_FX_CHECK_CALLS: usize = 256;
 
+/// Whether a call is a question about the caller's own scope (`engine::fx::check` or
+/// `engine::fx::find`): it gets the path of the caller as it is, and it is no call edge.
 pub(crate) fn is_fx_check(namespace: &str, function_id: &str) -> bool {
-    namespace == DEFAULT_NAMESPACE && function_id == FX_CHECK
+    namespace == DEFAULT_NAMESPACE
+        && (function_id == FX_CHECK || function_id == super::fx_find::FX_FIND)
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -179,6 +182,31 @@ struct FxCheckDecision {
 }
 
 impl Engine {
+    /// The decision that a direct call of `function_id` from the caller `ctx` would get now,
+    /// with no payload: the one of `engine::fx::check`.
+    pub(crate) fn fx_preview(
+        &self,
+        ctx: Option<&InvocationCtx>,
+        session: Option<&Session>,
+        namespace: &str,
+        function_id: &str,
+    ) -> Result<(), ErrorBody> {
+        let caller = ctx.and_then(|ctx| ctx.connection_id());
+        let delivered = ctx.and_then(|ctx| ctx.fx_delivery()).map(|fx| fx.path());
+        let own = delivered.is_none().then(|| {
+            let scope = caller.and_then(|id| self.worker_registry.fx_scope(&id).flatten());
+            FxPath::with_worker(None, scope.as_deref())
+        });
+        self.preview_fx_route(
+            caller.zip(session),
+            caller,
+            Some(namespace),
+            function_id,
+            delivered.or(own.flatten().as_ref()),
+            json!({}),
+        )
+    }
+
     pub(crate) fn fx_check(&self, input: FxCheckInput, session: Option<&Session>) -> FxCheckOutput {
         let ctx = InvocationCtx::current();
         let caller = ctx.as_ref().and_then(|ctx| ctx.connection_id());

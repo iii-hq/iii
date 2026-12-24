@@ -318,13 +318,16 @@ mod tests {
     fn a_breach_keeps_the_remediation_of_the_required_grade() {
         let scopes = [support_scope(json!({"write": ["orders"]}), "proven")];
         let low = call(&["orders:Orders"], &[], "unknown");
-        let grade = evaluate(&scopes, &low).expect_err("no chain earns proven");
+        let grade = evaluate(&scopes, &low).expect_err("an unknown chain is not proven");
         let plain = denial_error(&grade, low.effective_grade(), &path(), "graph-v1");
         let explained = explain_breach(plain, &grade, None, |id| {
             recorded(id.as_str() == "orders::delete")
         });
         let change = details_of(&explained)["change"].as_str().unwrap();
-        assert!(change.contains("No chain earns proven"), "{change}");
+        assert!(
+            change.contains("a checked proof for the program"),
+            "{change}"
+        );
         assert!(change.contains("engine::fx::clear-breach"), "{change}");
     }
 

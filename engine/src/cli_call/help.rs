@@ -294,6 +294,9 @@ fn effects_md(meta: &Value) -> Option<String> {
     if counts == "enforced" {
         // Above any file grade: the worker runs under a live seal.
         md.push_str(&format!(" (file: `{file}`, sealed)"));
+    } else if counts == "proven" {
+        // Above any file grade too: the engine checked a proof for what runs.
+        md.push_str(&format!(" (file: `{file}`, sealed, proof checked)"));
     } else if counts == "unknown" && counts != file {
         // Not only a ceiling: a breach or an unreadable item also counts as unknown.
         md.push_str(&format!(
@@ -303,13 +306,29 @@ fn effects_md(meta: &Value) -> Option<String> {
         // Lower than the file grade, so it is the ceiling of the worker.
         md.push_str(&format!(" (file: `{file}`, ceiling: `{counts}`)"));
     }
-    let laws: Vec<String> = effects
-        .get("laws")
-        .and_then(Value::as_array)
-        .map(|laws| laws.iter().map(|law| text(Some(law))).collect())
-        .unwrap_or_default();
-    if !laws.is_empty() {
-        md.push_str(&format!(" · {} (stated)", laws.join(", ")));
+    let laws = |of: Option<&Value>| -> Vec<String> {
+        of.and_then(|of| of.get("laws"))
+            .and_then(Value::as_array)
+            .map(|laws| laws.iter().map(|law| text(Some(law))).collect())
+            .unwrap_or_default()
+    };
+    let proof = (meta.get("proof")).filter(|proof| proof["counts"] == true);
+    let proven = laws(proof.and_then(|proof| proof.get("claim")));
+    if !proven.is_empty() {
+        md.push_str(&format!(" · {} (proven)", proven.join(", ")));
+    }
+    // What the author says and no proof shows.
+    let mut stated = laws(Some(effects));
+    stated.retain(|law| !proven.contains(law));
+    if !stated.is_empty() {
+        md.push_str(&format!(" · {} (stated)", stated.join(", ")));
+    }
+    let assumes = proof.and_then(|proof| proof["assumes"].as_array());
+    let assumes: Vec<String> = (assumes.into_iter().flatten())
+        .map(|what| text(Some(what)))
+        .collect();
+    if !assumes.is_empty() {
+        md.push_str(&format!(" · assumes: {}", assumes.join(", ")));
     }
     md.push('\n');
 
@@ -682,6 +701,41 @@ mod tests {
             "{}",
             rendered(&sealed)
         );
+
+        // A proof: its laws are the engine's word, and the others stay the author's.
+        let mut proof = iii_sandbox_contract::FunctionProof {
+            proof: "sha256:0".into(),
+            counts: true,
+            missing: Vec::new(),
+            claim: Some(iii_sandbox_contract::ProvenClaim {
+                program: "sha256:1".into(),
+                effects: ["read state:Entry".into()].into(),
+                laws: ["retry".into()].into(),
+            }),
+            assumes: Vec::new(),
+            checked_by: Vec::new(),
+        };
+        let proved = json!({ "effects": effects, "grade": "proven", "proof": proof });
+        assert!(
+            rendered(&proved).contains(
+                "**Effects:** grade `proven` (file: `confirmed`, sealed, proof checked) \
+                 · retry (proven) · idempotent (stated)\n"
+            ),
+            "{}",
+            rendered(&proved)
+        );
+        // The store is not proven: whoever reads this is told.
+        proof.assumes = vec!["store state:Entry".into()];
+        let assumed = json!({ "effects": effects, "grade": "proven", "proof": proof });
+        assert!(
+            rendered(&assumed).contains(" · idempotent (stated) · assumes: store state:Entry\n"),
+            "{}",
+            rendered(&assumed)
+        );
+        // A proof that does not count now shows nothing.
+        proof.counts = false;
+        let waits = json!({ "effects": effects, "grade": "enforced", "proof": proof });
+        assert!(!rendered(&waits).contains("(proven)"));
 
         // Unknown is not only a ceiling: a recorded breach or an item the check cannot read.
         let unknown = json!({ "effects": effects, "grade": "unknown" });

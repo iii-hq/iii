@@ -28,6 +28,9 @@ use iii_sandbox_contract::{SealBoundary, SealRevokeReason, SealState};
 use std::time::Duration;
 use uuid::Uuid;
 
+#[path = "proven.rs"]
+mod proven;
+
 const NS: &str = "shop";
 
 async fn sealing_engine() -> Arc<Engine> {

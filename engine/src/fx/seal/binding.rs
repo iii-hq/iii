@@ -82,6 +82,9 @@ pub(crate) struct Binding {
     pub replaced: Option<Replaced>,
     /// What refused pages recorded past the cursor.
     pub recorded: Recorded,
+    /// The program of each function of this run, when Compose vouches for them. It ends with the
+    /// run: a new binding has none, whoever armed it.
+    pub programs: std::collections::BTreeMap<String, ContentDigest>,
 }
 
 /// An ended run that a new seal replaced: what its late final page needs.
@@ -297,6 +300,7 @@ impl Binding {
             final_taken: false,
             replaced: None,
             recorded: Recorded::default(),
+            programs: Default::default(),
         }
     }
 

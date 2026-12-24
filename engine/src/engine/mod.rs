@@ -5,10 +5,13 @@
 // See LICENSE and PATENTS files for details.
 
 mod fx_check;
+mod fx_find;
 pub(crate) mod fx_graph;
+mod fx_retry;
 #[cfg(test)]
 mod publication_registration_tests;
 pub(crate) use fx_check::{FX_CHECK, FxCheckInput, FxCheckOutput};
+pub(crate) use fx_find::{FX_FIND, FxFindInput, FxFindOutput};
 use std::{
     borrow::Cow, collections::VecDeque, net::SocketAddr, ops::ControlFlow, sync::Arc,
     time::Duration,
@@ -2110,7 +2113,21 @@ impl Engine {
 
         tokio::spawn(
             async move {
-                let result = engine
+                // iii fx: only a call that waits for its answer, and that a proof shows to
+                // change nothing, keeps what a second attempt needs.
+                let again = (invocation_id.is_some()
+                    && engine.fx_retry_is_safe(effective_namespace(&namespace), &function_id))
+                .then(|| {
+                    (
+                        data.clone(),
+                        downstream_traceparent.clone(),
+                        downstream_baggage.clone(),
+                        metadata.clone(),
+                        caller.clone(),
+                        fx_path.clone(),
+                    )
+                });
+                let mut result = engine
                     .remember_invocation(
                         &worker,
                         invocation_id,
@@ -2125,6 +2142,29 @@ impl Engine {
                         fx_path,
                     )
                     .await;
+                if let Some((data, traceparent, baggage, metadata, caller, fx_path)) = again
+                    && fx_retry::lost_its_worker(&result)
+                    && engine
+                        .fx_retry_target(effective_namespace(&namespace), &function_id)
+                        .await
+                {
+                    // A call like any other: the target is resolved and every scope decides again.
+                    result = engine
+                        .remember_invocation(
+                            &worker,
+                            invocation_id,
+                            &function_id,
+                            namespace.as_deref(),
+                            data,
+                            traceparent,
+                            baggage,
+                            metadata,
+                            caller,
+                            observe_depth,
+                            fx_path,
+                        )
+                        .await;
+                }
 
                 if let Some(invocation_id) = invocation_id {
                     let current_ctx = tracing::Span::current().context();
@@ -2670,7 +2710,11 @@ impl Engine {
                 });
                 // A restricted child is tied to the executor of its parent, not to the
                 // target namespace requested by this frame. Never infer it from tracing.
-                let inherited = if fx_context.is_none() && worker.fx_bindings.unused() {
+                // A proof is about the worker, and not about what it works on: it can come at any
+                // time, and asks for nothing. So it does not have to belong to a parent.
+                let is_free =
+                    worker.fx_bindings.unused() || function_id == iii_sandbox_contract::PROOF_OFFER;
+                let inherited = if fx_context.is_none() && is_free {
                     Ok(None)
                 } else {
                     worker

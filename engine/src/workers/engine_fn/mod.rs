@@ -13,8 +13,8 @@ use serde_json::Value;
 
 use crate::{
     engine::{
-        Engine, EngineTrait, FX_CHECK, FxCheckInput, FxCheckOutput, Handler,
-        RegisterFunctionRequest, SessionHandler,
+        Engine, EngineTrait, FX_CHECK, FX_FIND, FxCheckInput, FxCheckOutput, FxFindInput,
+        FxFindOutput, Handler, RegisterFunctionRequest, SessionHandler,
     },
     function::{Function, FunctionResult},
     observer::FunctionOptions,
@@ -109,8 +109,9 @@ pub struct CreateChannelOutput {
 /// Read-only builtins that stay in the default
 /// `engine::functions::list` alongside `engine::queue::*`. The `*::clear`
 /// siblings and the rest of `engine::` remain `include_internal`-only.
-const DISCOVERABLE_ENGINE_FUNCTIONS: [&str; 6] = [
+const DISCOVERABLE_ENGINE_FUNCTIONS: [&str; 7] = [
     FX_CHECK,
+    FX_FIND,
     "engine::traces::list",
     "engine::traces::spans",
     "engine::traces::tree",
@@ -307,9 +308,14 @@ pub struct FunctionDetail {
     /// The grade that counts (iii fx): the grade of `effects`, at most the
     /// ceiling of the worker that hosts the function (`fx.ceiling` of
     /// `engine::workers::info`), and `enforced` while a `confirmed` function's
-    /// connection has a live seal. Absent when `effects` is absent.
+    /// connection has a live seal, or `proven` while the engine also holds a checked
+    /// proof of it. Absent when `effects` is absent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub grade: Option<crate::fx::enforced::ShownGrade>,
+    /// The proof that the registration names: what it says of this function, whether it
+    /// counts, and what is missing when it does not. Absent when it names none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proof: Option<iii_sandbox_contract::FunctionProof>,
     /// Original validated tier name or inline bound of this public registration.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bound: Option<Value>,
@@ -1010,6 +1016,10 @@ impl EngineFunctionsWorker {
             None => Self::worker_name_for_function_id(index, namespace, function_id),
         };
         let grade = self.engine.fx_info_grade(namespace, function_id, &function);
+        let proven = grade == Some(crate::fx::enforced::ShownGrade::Proven);
+        let proof = self
+            .engine
+            .fx_info_proof(namespace, function_id, &function, proven);
         let effects = function.effects.as_deref().cloned();
         let (bound_owner_id, bound) = match publication {
             Some((owner, bound)) => (Some(owner.to_string()), Some(bound)),
@@ -1026,6 +1036,7 @@ impl EngineFunctionsWorker {
             metadata: function.metadata,
             effects,
             grade,
+            proof,
             bound,
             bound_owner_id,
             observe: self.observe_info(namespace, function_id),
@@ -1283,7 +1294,11 @@ impl Worker for EngineFunctionsWorker {
         // A query's ignored payload and caller-specific scopes must not be
         // copied to observers or engine debug logs.
         // The seal control carries the control secret: never observed.
-        for id in std::iter::once(FX_CHECK).chain(iii_sandbox_contract::SEAL_CONTROL_FUNCTIONS) {
+        // An offer is a whole proof.
+        for id in [FX_CHECK, FX_FIND, iii_sandbox_contract::PROOF_OFFER]
+            .into_iter()
+            .chain(iii_sandbox_contract::SEAL_CONTROL_FUNCTIONS)
+        {
             engine.observers.set_options(
                 crate::protocol::DEFAULT_NAMESPACE,
                 id,
@@ -1403,6 +1418,32 @@ impl EngineFunctionsWorker {
     }
 
     #[function(
+        id = "engine::fx::find",
+        description = "Find functions by what their whole call chain does and never does, their grade and their proven laws, without invoking them. With callable, only what this caller may call now."
+    )]
+    pub(crate) async fn fx_find(
+        &self,
+        input: FxFindInput,
+        session: Option<Arc<Session>>,
+    ) -> FunctionResult<FxFindOutput, ErrorBody> {
+        let visible = |namespace: &str, id: &iii_fx_policy::FunctionId| {
+            session.as_deref().is_none_or(|session| {
+                let function = self.engine.functions.get(namespace, id.as_str());
+                Self::session_allows_function_data(
+                    session,
+                    namespace,
+                    id.as_str(),
+                    function.as_ref(),
+                )
+            })
+        };
+        match self.engine.fx_find(input, session.as_deref(), &visible) {
+            Ok(output) => FunctionResult::Success(output),
+            Err(error) => FunctionResult::Failure(error),
+        }
+    }
+
+    #[function(
         id = "engine::fx::seal::arm",
         description = "Compose only, with the engine control secret: arm the binding of a sealed run."
     )]
@@ -1453,6 +1494,48 @@ impl EngineFunctionsWorker {
         input: Value,
     ) -> FunctionResult<iii_sandbox_contract::SealControlResponse, ErrorBody> {
         match self.engine.fx_seal_revoke(input) {
+            Ok(response) => FunctionResult::Success(response),
+            Err(error) => FunctionResult::Failure(error),
+        }
+    }
+
+    #[function(
+        id = "engine::fx::proof::offer",
+        description = "Give the engine a proof to check in the background: by its digest first, and with its content when the engine does not have it. A registration names the proof by its digest. Neither one ever refuses a registration."
+    )]
+    pub(crate) async fn fx_proof_offer(
+        &self,
+        input: Value,
+    ) -> FunctionResult<iii_sandbox_contract::ProofOfferResponse, ErrorBody> {
+        match self.engine.fx_proof_offer(input).await {
+            Ok(response) => FunctionResult::Success(response),
+            Err(error) => FunctionResult::Failure(error),
+        }
+    }
+
+    #[function(
+        id = "engine::fx::proof::vouch",
+        description = "Compose only, with the engine control secret: the programs of a sealed run, from the build of its package."
+    )]
+    pub(crate) async fn fx_proof_vouch(
+        &self,
+        input: Value,
+    ) -> FunctionResult<iii_sandbox_contract::ProofControlResponse, ErrorBody> {
+        match self.engine.fx_proof_vouch(input) {
+            Ok(response) => FunctionResult::Success(response),
+            Err(error) => FunctionResult::Failure(error),
+        }
+    }
+
+    #[function(
+        id = "engine::fx::proof::withdraw",
+        description = "With the engine control secret: a proof no longer counts, whoever names it. Seals and registrations stay."
+    )]
+    pub(crate) async fn fx_proof_withdraw(
+        &self,
+        input: Value,
+    ) -> FunctionResult<iii_sandbox_contract::ProofControlResponse, ErrorBody> {
+        match self.engine.fx_proof_withdraw(input) {
             Ok(response) => FunctionResult::Success(response),
             Err(error) => FunctionResult::Failure(error),
         }
