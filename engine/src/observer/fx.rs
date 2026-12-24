@@ -21,7 +21,7 @@ use super::{Deps, FnKey, Observer, ObserverRegistry};
 use crate::{
     engine::fx_graph::{EndpointEvidence, RouteEvidence, RouteInput},
     function::HandlerFn,
-    fx::{context::FxPath, function_policy::ReferencePlan},
+    fx::{context::FxPath, function_policy::ReferencePlan, route::RouteCheck},
     protocol::ErrorBody,
     worker_connections::WorkerConnection,
 };
@@ -296,6 +296,15 @@ impl ObserverRegistry {
             .ok_or_else(creator_gone)
     }
 
+    fn route_check<'a>(&'a self, deps: &'a Deps, observer: &Observer) -> RouteCheck<'a> {
+        RouteCheck {
+            functions: &deps.functions,
+            graphs: &deps.fx,
+            observers: self,
+            caller: (!observer.is_engine_owned()).then(|| observer.observing_connection()),
+        }
+    }
+
     /// Check an event before it can consume a fire or enter the activation queue,
     /// and again against the exact handler the activation will dispatch to.
     pub(super) fn check_fx_activation(
@@ -313,7 +322,7 @@ impl ObserverRegistry {
             return Ok(None);
         }
         let target = &*observer.target;
-        deps.fx.check_route(
+        self.route_check(deps, observer).call(
             &target.0,
             &target.1,
             handler,
@@ -355,12 +364,9 @@ impl ObserverRegistry {
         if path.is_none() && !deps.fx.has_policy() {
             return Ok((handler, None));
         }
-        self.route(
-            &target.0,
-            &target.1,
-            (!observer.is_engine_owned()).then(|| observer.observing_connection()),
-        )?;
-        let path = deps.fx.check_route(
+        let check = self.route_check(deps, observer);
+        self.route(&target.0, &target.1, check.caller)?;
+        let path = check.call(
             &target.0,
             &target.1,
             &handler,

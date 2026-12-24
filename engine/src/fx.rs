@@ -24,6 +24,7 @@ pub(crate) mod enforced;
 pub(crate) mod function_policy;
 pub mod graph;
 pub(crate) mod refusal;
+pub(crate) mod route;
 pub mod seal;
 
 /// The grade of a function in `interface.json`, or the ceiling of a worker.

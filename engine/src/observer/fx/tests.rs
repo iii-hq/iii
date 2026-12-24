@@ -958,6 +958,163 @@ async fn a_missing_ordinary_target_remains_unavailable_when_fx_is_enabled_elsewh
     assert_eq!(observer.failure_snapshot().get("FX_DENIED"), None);
 }
 
+/// An observer calls the queue provider with the input of its source, or with the data of the host
+/// of its source.
+#[tokio::test]
+async fn an_observer_of_the_queue_provider_checks_the_function_of_the_job() {
+    use crate::observer::dispatch::ObserverCall;
+    const PROVIDER: &str = crate::engine::ENQUEUE_PROVIDER_FUNCTION_ID;
+
+    let engine = Arc::new(Engine::new());
+    let features = [test_support::CAPTURE_ONLY, test_support::FX_DELIVERY].concat();
+    let (creator, mut replies) = worker(&engine, "viewer", &features);
+    let (source, _reports) = worker(&engine, "producer", &[]);
+    let (orders, mut published) = worker(&engine, "orders", test_support::FX_DELIVERY);
+    let (queue, mut jobs) = worker(&engine, "queue", test_support::FX_DELIVERY);
+    register(&engine, &source, SOURCE, json!([])).await;
+    let effect = |kind: &str, name: &str| json!([{"kind":kind,"name":name}]);
+    let mut each = registration("orders::each", json!([]), None);
+    if let Message::RegisterFunction { request_format, .. } = &mut each {
+        *request_format = Some(json!({"type":"object","properties":{
+            "cb":{"type":"string","x-iii-function-ref":true}
+        }}));
+    }
+    for message in [
+        each,
+        registration("orders::get", effect("read", "orders:Orders"), None),
+        registration("orders::create", effect("write", "orders:Orders"), None),
+    ] {
+        test_support::publish_fx(&engine, &orders, &mut published, message).await;
+    }
+    let private = |id: &str| {
+        let mut message = registration(id, json!([]), None);
+        if let Message::RegisterFunction { private, .. } = &mut message {
+            *private = true;
+        }
+        message
+    };
+    let own = private("viewer::private");
+    test_support::publish_fx(&engine, &creator, &mut replies, own).await;
+    let hidden = private("producer::private");
+    engine.router_msg(&source, &hidden).await.unwrap();
+    let provider = registration(PROVIDER, effect("write", "queue:Jobs"), None);
+    test_support::publish_fx(&engine, &queue, &mut jobs, provider).await;
+    let grants = json!({"read":"all","write":["queue:Jobs"],"connects":"all"});
+    tier_effects(&engine, &creator, grants);
+    let mut req = test_support::request(OBSERVER, SOURCE, PROVIDER, None);
+    req.source.raw_input = true;
+    req.max_in_flight = Some(1);
+    engine.observers.observe(&engine, &creator, req).await;
+    observe_result(&mut replies, ObserverState::Active).await;
+
+    let job = |id: &str, data: Value| json!({"queue":"orders","function_id":id,"data":data});
+    let refused = [
+        (job("orders::create", json!({})), "orders::create"),
+        (
+            job("orders::each", json!({"cb":"orders::create"})),
+            "orders::each",
+        ),
+        (
+            job(PROVIDER, job("orders::create", json!({}))),
+            "orders::create",
+        ),
+        (
+            json!({"queue":"orders","function_id":"orders::get","namespace":""}),
+            PROVIDER,
+        ),
+        (json!({"queue":"orders"}), PROVIDER),
+    ];
+    let host_call = |input: &Value| ObserverCall {
+        invocation_id: Some(Uuid::new_v4()),
+        data: input.clone(),
+        caller: None,
+        observe_depth: None,
+        activation: crate::protocol::Activation {
+            observer_id: OBSERVER.into(),
+            activation_id: None,
+        },
+        traceparent: None,
+        baggage: None,
+        fire_and_forget: false,
+        attempt: None,
+    };
+    let arrives = async |jobs: &mut mpsc::Receiver<Outbound>, input: &Value| {
+        let call = tokio::time::timeout(WAIT, jobs.recv()).await;
+        let Ok(Some(Some(Message::InvokeFunction {
+            invocation_id: Some(id),
+            data,
+            ..
+        }))) = call.map(|outbound| outbound.map(Outbound::into_message))
+        else {
+            panic!("expected a call of the provider for {input}")
+        };
+        assert_eq!(data["function_id"], input["function_id"]);
+        id
+    };
+    let answer = async |id: Uuid| {
+        let result = json!({"type":"invocationresult", "invocation_id":id,
+            "function_id":PROVIDER, "result":true});
+        send(&engine, &queue, result).await;
+    };
+    let observer = engine.observers.get(OBSERVER).unwrap();
+    let mut denials = 0;
+    for (input, named) in &refused {
+        report_input(&engine, &source, input).await;
+        denials += 1;
+        wait_until(|| observer.failure_snapshot().get("FX_DENIED") == Some(&denials)).await;
+        let call = engine.observers.observer_call(&source, host_call(input));
+        let result = call.await;
+        let error = result.unwrap_err();
+        assert_eq!(error.code, "FX_DENIED", "{input}");
+        assert!(error.message.contains(named), "{}", error.message);
+        denials += 1;
+    }
+    // The observer calls for its creator: a private function of the host of the source is closed.
+    let hidden = job("producer::private", json!({}));
+    let call = engine.observers.observer_call(&source, host_call(&hidden));
+    assert_eq!(call.await.unwrap_err().code, "FORBIDDEN");
+    assert!(jobs.try_recv().is_err());
+
+    for input in [
+        job("orders::get", json!({})),
+        job("orders::each", json!({"cb":"orders::get"})),
+        job(PROVIDER, job("orders::get", json!({}))),
+        job("viewer::private", json!({})),
+        json!({"queue":"orders","function_id":"orders::get","namespace":null}),
+    ] {
+        let call = engine.observers.observer_call(&source, host_call(&input));
+        let answered = async { answer(arrives(&mut jobs, &input).await).await };
+        let (result, ()) = tokio::join!(call, answered);
+        assert_eq!(result.unwrap(), Some(json!(true)));
+        report_input(&engine, &source, &input).await;
+        answer(arrives(&mut jobs, &input).await).await;
+        wait_until(|| engine.observers.in_flight(OBSERVER) == Some((0, 0))).await;
+    }
+    assert_eq!(observer.failure_snapshot().get("FX_DENIED"), Some(&denials));
+
+    // The second event waits behind the first. The function has another effect then.
+    let input = job("orders::get", json!({}));
+    report_input(&engine, &source, &input).await;
+    let first = arrives(&mut jobs, &input).await;
+    report_input(&engine, &source, &input).await;
+    let writes = registration("orders::get", effect("write", "orders:Orders"), None);
+    test_support::publish_fx(&engine, &orders, &mut published, writes).await;
+    answer(first).await;
+    denials += 1;
+    wait_until(|| observer.failure_snapshot().get("FX_DENIED") == Some(&denials)).await;
+    assert!(jobs.try_recv().is_err());
+}
+
+async fn report_input(engine: &Engine, source: &WorkerConnection, input: &Value) {
+    let item = json!({
+        "function_id":SOURCE, "invocation_id":Uuid::new_v4(), "matched":[OBSERVER],
+        "status":"success", "started_at_ms":1, "duration_ms":0, "input":input
+    });
+    let frame = json!({"type":"invocationsobserved","items":[item]}).to_string();
+    let message = Message::from_frame(&frame).unwrap();
+    engine.router_msg(source, &message).await.unwrap();
+}
+
 #[tokio::test]
 async fn a_same_owner_policy_replacement_revokes_then_restores_local_dispatch() {
     let engine = Arc::new(Engine::new());

@@ -286,7 +286,7 @@ impl Engine {
             if let Some(caller) = caller {
                 stamp_invocation_input(&mut payload, caller);
             }
-            self.fx_graphs.check_route(
+            self.route_check(caller).call(
                 namespace,
                 function_id,
                 &handler,

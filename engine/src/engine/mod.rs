@@ -32,6 +32,7 @@ use uuid::Uuid;
 pub use crate::workers::calls_record::Cause;
 use crate::{
     function::{Function, FunctionHandler, FunctionResult, FunctionsRegistry},
+    fx::route::RouteCheck,
     invocation::{InvocationHandler, http_function::HttpFunctionConfig},
     protocol::{
         DEFAULT_NAMESPACE, ErrorBody, FUNCTION_NAMESPACE_CONFLICT, Message, NAMESPACE_FORBIDDEN,
@@ -84,7 +85,7 @@ type FxAdmission = futures_util::future::BoxFuture<'static, anyhow::Result<()>>;
 /// Function provided by the standalone `queue` worker in each project
 /// namespace. The engine owns receipt generation and uses this function only
 /// as the durable transport boundary.
-const ENQUEUE_PROVIDER_FUNCTION_ID: &str = "engine::queue::enqueue";
+pub(crate) const ENQUEUE_PROVIDER_FUNCTION_ID: &str = "engine::queue::enqueue";
 
 /// Engine-shaped functions that the standalone queue worker provides inside
 /// each project namespace. These IDs are safe exceptions to the reserved
@@ -1913,28 +1914,18 @@ impl Engine {
         lookup: impl Fn(&FunctionsRegistry, &str, &str) -> Option<T>,
     ) -> Result<T, ErrorBody> {
         let namespace = requested_ns.unwrap_or(DEFAULT_NAMESPACE);
-        if let Some(function) = lookup(&self.functions, namespace, function_id) {
-            return Ok(function);
-        }
+        lookup(&self.functions, namespace, function_id)
+            .ok_or_else(|| self.functions.not_found(namespace, function_id))
+    }
 
-        let known = self.functions.namespaces_for(function_id);
-        let message = if known.is_empty() {
-            crate::missing_function_hints::migration_message(function_id).unwrap_or_else(|| {
-                format!("Function {function_id} not found in namespace {namespace}.")
-            })
-        } else {
-            format!(
-                "Function {function_id} not found in namespace {namespace}. It is registered in \
-                 namespace(s): {}.",
-                known.join(", ")
-            )
-        };
-        Err(ErrorBody {
-            code: "function_not_found".into(),
-            message,
-            stacktrace: None,
-            details: None,
-        })
+    /// `caller`: the connection that calls, `None` for the engine itself.
+    fn route_check(&self, caller: Option<Uuid>) -> RouteCheck<'_> {
+        RouteCheck {
+            functions: &self.functions,
+            graphs: &self.fx_graphs,
+            observers: &self.observers,
+            caller,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1979,7 +1970,7 @@ impl Engine {
                         );
                         return Ok(Err(error));
                     }
-                    let checked = self.fx_graphs.check_route(
+                    let checked = self.route_check(Some(worker.id)).call(
                         resolved_namespace,
                         function_id,
                         &function,
@@ -3120,21 +3111,14 @@ impl Engine {
                         let mut provider = None;
                         if fx_path.is_some() || self.fx_graphs.policy_bearing(ns, function_id) {
                             let checked = self
-                                .observers
-                                .route(ns, function_id, Some(worker.id))
-                                .and_then(|_| {
-                                    self.resolve_function_handler(namespace.as_deref(), function_id)
-                                })
-                                .and_then(|(ns, handler)| {
-                                    self.fx_graphs.check_route(
-                                        ns,
-                                        function_id,
-                                        &handler,
-                                        fx_path.as_ref(),
-                                        fx_graph::RouteInput::Payload(data),
-                                    )
-                                })
-                                .and_then(|_| {
+                                .route_check(Some(worker.id))
+                                .job(
+                                    ns,
+                                    function_id,
+                                    fx_path.as_ref(),
+                                    fx_graph::RouteInput::Payload(data),
+                                )
+                                .and_then(|()| {
                                     // Not the path of the target: its bound limits
                                     // the target, not who queues it.
                                     let Some(path) = &fx_path else {
@@ -4583,7 +4567,7 @@ impl Engine {
                     Ok(())
                 }
                 .and_then(|_| {
-                    self.fx_graphs.check_route(
+                    self.route_check(None).call(
                         namespace,
                         &function_id,
                         &function,
