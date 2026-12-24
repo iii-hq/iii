@@ -73,9 +73,9 @@ impl StreamReader {
     }
 
     /// The JSON ref of this end, to put in a call's payload or a handler's
-    /// result. The worker that receives it reads the stream. It hands the end
-    /// over: call it once, and do not read this end afterwards (a second
-    /// call, or a read, fails with `STREAM_IN_USE`).
+    /// result. Call this once and leave reading to the receiving worker.
+    /// Calling it again can return a local placeholder, but you cannot
+    /// send the same end twice.
     pub fn to_json(&self) -> Result<String, IiiError> {
         Ok(serde_json::to_string(&self.inner)?)
     }
@@ -126,8 +126,9 @@ impl StreamWriter {
     }
 
     /// The JSON ref of this end, to put in a call's payload. The worker that
-    /// receives it writes the stream. It hands the end over: call it once,
-    /// and do not write this end afterwards.
+    /// receives it takes over writing. Call this once and do not write to
+    /// this end afterwards. Calling it again can return a local placeholder,
+    /// but you cannot send the same end twice.
     pub fn to_json(&self) -> Result<String, IiiError> {
         Ok(serde_json::to_string(&self.inner)?)
     }
