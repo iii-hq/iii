@@ -359,10 +359,10 @@ with that handler's trace. Each call stores one record (instrumentation scope `i
 
 ### Logs API
 
-| Function              | Description                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `engine::logs::list`  | Query stored log entries. Filters: `start_time`, `end_time`, `trace_id`, `span_id`, `severity_min`, `severity_text`, `service_name` (case-insensitive substring of the record's service name), `attributes` (`[key, value]` pairs, all must match; a key that names no attribute exactly is a path, as in filters, so `log\.data.order_id` reaches into the `log.data` object), `exclude_attributes` (any match leaves the entry out), `offset`, `limit`. |
-| `engine::logs::clear` | Clear all stored log entries from memory.                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| Function              | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `engine::logs::list`  | Query stored log entries. Filters: `start_time`, `end_time`, `trace_id`, `span_id`, `severity_min`, `severity_text`, `service_name` (case-insensitive substring of the record's service name), `attributes` (`[key, value]` pairs, all must match; a key that names no attribute exactly is a path, as in filters, so `log\.data.order_id` reaches into the `log.data` object), `exclude_attributes` (any match leaves the entry out), `after` (only entries with a higher `sequence`, oldest first), `offset`, `limit`. |
+| `engine::logs::clear` | Clear all stored log entries from memory.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 
 Each `engine::logs::list` answer also reports what the store has dropped since the engine started:
 `evicted` counts the records `logs_max_count` and `logs_retention_seconds` evicted and
@@ -371,6 +371,21 @@ among them (`null` when none had one). An answer with `start_time * 1_000_000 >
 newest_evicted_unix_nano` lost nothing the store received, whatever order records arrived in; one
 that reaches back to it may be missing records. Records the engine never stored (sampled out, or
 below `level`) are not counted. A restart empties the store and starts both again from zero.
+
+To read on from where you left off, pass `after`. Start at `after` 0, pass no `offset`, keep the
+same filters, and next time pass the `sequence` of the last record of the last answer you processed.
+Each record carries a `sequence`, the store's number for it in the order it arrived (1 for the
+store's first, then one more for each), and so does each `observability::on-log` event, but events
+can be missed, so take the cursor from answers, not events. With `after`, the answer holds only
+later records, oldest first, so `limit` pages forward; a `start_time` or `end_time` too large to
+convert is refused (`time_value_overflow`). Keep the answer's `store_id` beside your cursor:
+sequences start at 1 in every store, so a different `store_id` (or one that appears where there was
+none) means a new store; discard that answer and read the new store from `after` 0.
+`newest_evicted_sequence` is the highest `sequence` the store evicted or cleared: when it is above
+the `after` you sent, records you have not read may be gone (with a filter, possibly only records
+you would not have matched). `last_sequence` is the newest number the store has given out: when an
+answer holds every match (`logs` has `total` records), move your cursor there, past the records your
+filter skipped.
 
 ### Traces API
 
@@ -438,9 +453,12 @@ pending until buffer eviction; they are a dev-store artifact, not exported data.
 
 ## Engine-hosted source: `observability::on-log`
 
-The engine calls `observability::on-log` once per ingested log record, with the record as its input
-and output. Observe it to react to log entries as they are produced; filter on the record's fields.
-It is a private function: only the engine calls it.
+Each `observability::on-log` event carries one ingested log record, as its input and output. Observe it to react to log entries as they are produced; filter on the record's fields.
+It is a private function: only the engine calls it. Events are best-effort notifications: an
+observer can miss them (when it falls behind, or for records an `on-log` target logs while it runs)
+or see one twice. To catch up, read `engine::logs::list` with `after` when an event arrives and now
+and then besides; that finds every record still held and says when one may be gone, but cannot
+bring back an evicted record.
 
 ### Sample Code
 
@@ -465,7 +483,7 @@ iii.observe(
 
 Log record fields: `timestamp_unix_nano`, `observed_timestamp_unix_nano`, `severity_number`,
 `severity_text`, `body`, `attributes`, `trace_id`, `span_id`, `resource`, `service_name`,
-`instrumentation_scope_name`, `instrumentation_scope_version`.
+`instrumentation_scope_name`, `instrumentation_scope_version`, `sequence`.
 `trace_id` and `span_id` are each `null` when the record has none, as on records logged outside a trace.
 `instrumentation_scope_name` and `instrumentation_scope_version` are each `null` when the sender
 left them empty; the engine's own `tracing` lines have the scope name `tracing` and no version.
