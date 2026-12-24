@@ -1815,17 +1815,19 @@ Symbol table '.dynsym' contains 8 entries:
              export CARGO_BUILD_BUILD_DIR='/fx/target/state'\n\
              mkdir -p '/fx/build/state' '/fx/build/state/profiles' || exit $?\n\
              chmod 755 '/fx/build/state/rustc-coverage' || exit $?\n\
+             chmod 755 '/fx/build/state/rustc-coverage-paths' || exit $?\n\
              printf '%s\\n' '$ cd /fx/build/state && cc -c -fPIC -O2 -o /fx/build/state/coverage.o /fx/build/state/coverage.c'\n\
              cd '/fx/build/state' || exit $?\n\
              'cc' '-c' '-fPIC' '-O2' '-o' '/fx/build/state/coverage.o' '/fx/build/state/coverage.c' || exit $?\n\
              printf '%s\\n' '$ cd /home/u/workers/state && CARGO_TARGET_DIR=/fx/target/state \
              RUSTC_WORKSPACE_WRAPPER=/fx/build/state/rustc-coverage \
+             RUSTC_WRAPPER=/fx/build/state/rustc-coverage-paths \
              LLVM_PROFILE_FILE=/fx/build/state/profiles/%p.profraw cargo rustc --release --locked \
              --message-format=json-render-diagnostics --features a,b --bin state -- -C \
              link-arg=/fx/build/state/coverage.o > /fx/build/state/cargo-messages.json'\n\
              cd '/home/u/workers/state' || exit $?\n\
              CARGO_TARGET_DIR='/fx/target/state' RUSTC_WORKSPACE_WRAPPER='/fx/build/state/rustc-coverage' \
-             LLVM_PROFILE_FILE='/fx/build/state/profiles/%p.profraw' 'cargo' 'rustc' '--release' '--locked' \
+             RUSTC_WRAPPER='/fx/build/state/rustc-coverage-paths' LLVM_PROFILE_FILE='/fx/build/state/profiles/%p.profraw' 'cargo' 'rustc' '--release' '--locked' \
              '--message-format=json-render-diagnostics' '--features' 'a,b' '--bin' 'state' '--' '-C' \
              'link-arg=/fx/build/state/coverage.o' > '/fx/build/state/cargo-messages.json' || exit $?\n"
         );

@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
-use fx_fixture::{CheckFile, Fixture, Resolved};
+use fx_fixture::{CheckFile, Fixture, Resolved, check_recorded};
 use iii_compose::fx::json::{Json, to_json};
 use iii_compose::fx::list::{Checked, Fault};
 use iii_compose::fx::report::report;
@@ -52,9 +52,8 @@ fn replay_plan(worker: &str, plan: Plan) {
         .collect();
     assert_eq!(resolved, wanted.resolved, "{worker}: the resolved types");
 
-    let mut driver = Replay::new(observed.clone());
-    let checked = futures::executor::block_on(check(&plan, &mut driver)).expect("the replay");
-    assert_eq!(driver.left(), 0, "{worker}: steps that no call asked for");
+    let checked = futures::executor::block_on(check_recorded(&plan, observed.clone()));
+    let checked = checked.expect("the replay");
 
     assert_eq!(checked.error_texts(), wanted.errors, "{worker}: errors");
     assert_eq!(checked.warnings, wanted.warnings, "{worker}: warnings");
@@ -153,6 +152,9 @@ fn the_fn_form_checks_as_the_registration_form() {
         let recorded: Scan = fixture.json("scan.json");
         let without_inferred = Scan {
             inferred: Vec::new(),
+            entries: recorded.entries.clone(),
+            // The lines of the `fn` form are other ones.
+            bodies: recorded.bodies.clone(),
             ..scan.clone()
         };
         assert_eq!(without_inferred, recorded, "{worker}: the scan");
@@ -170,8 +172,7 @@ fn an_inferred_id_that_the_run_did_not_register_is_a_warning() {
     let plan = fixture.plan_with(&observed, Some(fn_form_scan("orders", &fixture)));
     assert!(observed.start.mine.remove("orders::create"));
     observed.start.mine.insert("orders::create2".to_string());
-    let mut driver = Replay::new(observed);
-    let checked = futures::executor::block_on(check(&plan, &mut driver)).expect("the replay");
+    let checked = futures::executor::block_on(check_recorded(&plan, observed)).expect("the replay");
     let warning = "worker.ts:81: the worker did not register orders::create, the id that `fn` \
         infers from the name of the function. It registered orders::create2. A build tool can \
         rename the function: set `function_id`, or keep the names (`keepNames` in esbuild).";
@@ -203,8 +204,7 @@ fn typed_check(schemas: std::collections::BTreeMap<String, iii_fx_scan::Schemas>
     price.insert("request_schema".into(), registered);
     let mut plan = fixture.plan(&observed);
     plan.schemas = schemas;
-    let mut driver = Replay::new(observed);
-    futures::executor::block_on(check(&plan, &mut driver)).expect("the replay")
+    futures::executor::block_on(check_recorded(&plan, observed)).expect("the replay")
 }
 
 /// The `interface.json` of the registration form, `typed/source`.
@@ -338,9 +338,8 @@ fn the_replay_refuses_a_step_of_another_run() {
     let mut observed: Observed = fixture.json("observed.json");
     let plan = fixture.plan(&observed);
     observed.runs.swap(0, 1);
-    let mut driver = Replay::new(observed);
-    let error =
-        futures::executor::block_on(check(&plan, &mut driver)).expect_err("a step of another run");
+    let error = futures::executor::block_on(check_recorded(&plan, observed))
+        .expect_err("a step of another run");
     assert!(
         error.to_string().starts_with("the replay: the step 0 is"),
         "{error}"
@@ -354,8 +353,7 @@ fn stock_with(change: impl FnOnce(&mut Plan)) -> (Vec<Fault>, Vec<String>) {
     let observed: Observed = fixture.json("observed.json");
     let mut plan = fixture.plan(&observed);
     change(&mut plan);
-    let mut driver = Replay::new(observed);
-    let checked = futures::executor::block_on(check(&plan, &mut driver)).expect("the replay");
+    let checked = futures::executor::block_on(check_recorded(&plan, observed)).expect("the replay");
     let wanted: Json =
         serde_json::from_str(&fixture.text("interface.json").expect("interface")).expect("JSON");
     let entries = |interface: &Json| -> Vec<Json> {
@@ -500,8 +498,7 @@ fn a_call_that_the_seal_never_opens_is_a_warning() {
     );
     let plan = fixture.plan_with(&observed, Some(scan));
     assert_eq!(plan.config_name, "state");
-    let mut driver = Replay::new(observed);
-    let checked = futures::executor::block_on(check(&plan, &mut driver)).expect("the replay");
+    let checked = futures::executor::block_on(check_recorded(&plan, observed)).expect("the replay");
     let sealed: Vec<&String> = checked
         .warnings
         .iter()
@@ -566,8 +563,8 @@ fn a_listing_of_the_observers_of_another_function_is_a_warning() {
             .expect("a run of state::get");
         run.step.engine = about;
         let plan = fixture.plan(&observed);
-        let mut driver = Replay::new(observed);
-        let checked = futures::executor::block_on(check(&plan, &mut driver)).expect("the replay");
+        let checked =
+            futures::executor::block_on(check_recorded(&plan, observed)).expect("the replay");
         checked
             .warnings
             .into_iter()
@@ -708,8 +705,7 @@ fn orders_with_get(body: &str, calls: Vec<iii_fx_scan::Call>) -> Checked {
     scan.calls.extend(fixture.json::<Scan>("scan.json").calls);
     scan.calls.extend(calls);
     let plan = fixture.plan_with(&observed, Some(scan));
-    let mut driver = Replay::new(observed);
-    let checked = futures::executor::block_on(check(&plan, &mut driver)).expect("the replay");
+    let checked = futures::executor::block_on(check_recorded(&plan, observed)).expect("the replay");
     assert!(checked.errors.is_empty(), "{:?}", checked.errors);
     checked
 }
@@ -752,7 +748,7 @@ fn told(checked: &Checked, function_id: &str) -> (String, Vec<String>, Vec<Strin
         .iter()
         .map(|reason| text(Some(reason)))
         .collect();
-    let line = report(&checked.list, &checked.errors, &checked.warnings)
+    let line = report(checked)
         .into_iter()
         .skip_while(|line| !line.starts_with("== the grade"))
         .find(|line| line.split_whitespace().nth(1) == Some(function_id))

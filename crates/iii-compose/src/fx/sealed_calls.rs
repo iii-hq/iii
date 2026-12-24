@@ -27,6 +27,7 @@ use iii_sandbox_contract::{
 use serde::{Deserialize, Serialize};
 
 use super::json::{Json, Obj};
+use super::refusals::shown;
 
 /// The namespace of the functions of the engine, and of the worker in a run of the check.
 const DEFAULT_NAMESPACE: &str = "default";
@@ -125,11 +126,11 @@ impl EngineCall {
     /// What the payload names, as a warning shows it. None: no text.
     fn named(&self, open: Open) -> Option<String> {
         if open != Open::OwnFunction {
-            return self.id.as_ref().map(|id| format!("`{id}`"));
+            return self.id.as_ref().map(|id| format!("`{}`", shown(id)));
         }
-        let about = self.about.as_ref()?;
+        let about = shown(self.about.as_ref()?);
         Some(match self.other_namespace() {
-            Some(namespace) => format!("`{about}` of the namespace `{namespace}`"),
+            Some(namespace) => format!("`{about}` of the namespace `{}`", shown(namespace)),
             None => format!("`{about}`"),
         })
     }

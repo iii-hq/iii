@@ -1,0 +1,22 @@
+{
+  "mocks": [
+    { "type": "function", "function": "vault::watch", "response": { "result": { "changed": false } } },
+    { "type": "function", "function": "vault::key", "response": { "result": { "key": 1 } } }
+  ],
+  "cases": [
+    { "function": "teller::name" },
+    { "function": "teller::peek" },
+    { "function": "teller::peek", "name": "a change", "mocks": [
+      { "type": "function", "function": "vault::watch", "response": { "result": { "changed": true } } }
+    ] },
+    { "function": "teller::open" },
+    { "function": "teller::open", "name": "the key is late and does not come",
+      "during": [{ "op": "call", "function": "vault::key", "do": [
+        { "call": { "function": "teller::reset", "wait": false } }, { "wait": { "ms": 500 } }
+      ] }],
+      "fails": [{ "op": "call", "function": "vault::key", "times": 1,
+                  "error": { "code": "DENIED", "message": "no key" } }] },
+    { "function": "teller::reset" },
+    { "function": "teller::stay", "payload": { "ms": 1 } }
+  ]
+}

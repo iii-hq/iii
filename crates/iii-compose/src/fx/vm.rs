@@ -28,7 +28,7 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use iii_fx_coverage::{
@@ -45,8 +45,10 @@ use super::build;
 use super::builder::VM_ENV;
 use super::clients::Alias;
 use super::error::FxError;
+use super::faults::program::Supervisor;
 use super::gate::{Body, Payload, Token};
 use super::mocks::FileMock;
+use super::placed::Placed;
 use super::run::FileChange;
 use super::stack::{Flows, NetworkReader, Stack, flows_of};
 
@@ -111,16 +113,21 @@ if [ -f "$state/old" ]; then
     END { for (path in kind) print "D\t" path }
   ' "$state/old" "$state/new" > "$state/delta" || exit 1
   LC_ALL=C sort -t "$tab" -k2 "$state/delta" || exit 1
+elif [ "$1" != first ]; then
+  # With no base nobody knows what the step changed.
+  echo 'the last listing of the disk is gone: the worker removed it' >&2
+  exit 1
 fi
 # A failed listing keeps the last one: its changes come in the next.
 mv "$state/new" "$state/old"
 "#;
 
 /// The listing of the disk with the script in `state`: its output, only when
-/// it did not fail.
-fn listing(state: &str) -> String {
+/// it did not fail. Only the first one can have no last listing.
+fn listing(state: &str, is_first: bool) -> String {
     format!(
-        "sh {state}/scan.sh > {changes} && cat {changes}",
+        "sh {state}/scan.sh{} > {changes} && cat {changes}",
+        if is_first { " first" } else { "" },
         changes = quote(&format!("{state}/changes"))
     )
 }
@@ -212,9 +219,14 @@ impl Exec {
 pub struct Vm {
     pub name: String,
     pub id: String,
+    /// The port of the host that the worker dials as its engine, when it is not the one of the
+    /// engine: see [`super::call_faults`].
+    pub dials: Option<u16>,
     /// The host, as the guest sees it: its nameserver.
     gateway: String,
     network: NetworkReader,
+    /// In a run with `loopback`: what sees the connections on it.
+    pub loopback: Option<Arc<Supervisor>>,
     /// Python: the `.py` files on its disk before its start.
     python_sources: BTreeSet<String>,
 }
@@ -259,8 +271,10 @@ impl Vm {
                     return Ok(Vm {
                         name: name.to_string(),
                         id: id.to_string(),
+                        dials: None,
                         gateway: String::new(),
                         network: NetworkReader::new(id),
+                        loopback: None,
                         python_sources: BTreeSet::new(),
                     });
                 }
@@ -443,6 +457,11 @@ impl Vm {
         library_outcome(&done, alias, &self.name)
     }
 
+    /// The port of the host that the worker dials as its engine.
+    pub fn engine_port(&self, stack: &Stack) -> u16 {
+        self.dials.unwrap_or(stack.guest_port())
+    }
+
     /// The URL of the engine of the check, as the guest reaches it.
     pub fn engine_url(&self, port: u16) -> String {
         format!("ws://{}:{port}", self.gateway)
@@ -452,7 +471,9 @@ impl Vm {
     pub async fn prepare_disk(&self, stack: &Stack) -> Result<(), FxError> {
         self.write(stack, &format!("{STATE}/scan.sh"), Payload::made(SCAN))
             .await?;
-        self.files(stack).await.map(drop)
+        self.must(stack, &listing(STATE, true), "the listing of the disk")
+            .await
+            .map(drop)
     }
 
     /// From here [`Vm::files`] leaves out the caches that Python makes of the `.py` files of the
@@ -481,7 +502,7 @@ impl Vm {
     async fn changes(&self, stack: &Stack) -> Result<Vec<FileChange>, FxError> {
         let changes = format!("{STATE}/changes");
         let done = self
-            .must(stack, &listing(STATE), "the listing of the disk")
+            .must(stack, &listing(STATE, false), "the listing of the disk")
             .await?;
         if !done.truncated {
             return Ok(changes_of(&done.stdout));
@@ -640,17 +661,37 @@ impl Vm {
         self.write(stack, &mock.path, Payload::mock(mock)).await
     }
 
+    /// The `files` of the run. The VM can have a file at a place, from the upload or from the
+    /// install: the same bytes are fine, and other ones are an error.
+    pub async fn put_files(&self, stack: &Stack, files: &[Placed]) -> Result<(), FxError> {
+        let staged = format!("{STATE}/placed");
+        for file in files {
+            self.write(stack, &staged, Payload::fixture(&file.content))
+                .await?;
+            let done = self
+                .exec(stack, &place_script(&staged, &file.at), EXEC_TIMEOUT)
+                .await?;
+            place_outcome(&done, file, &self.name)?;
+        }
+        Ok(())
+    }
+
     pub async fn remove_file(&self, stack: &Stack, path: &str) -> Result<(), FxError> {
         self.exec(stack, &format!("rm -f {}", quote(path)), SHORT)
             .await
             .map(drop)
     }
 
-    /// The flows since the last read, without the traffic to the engine.
-    pub async fn flows(&mut self, stack: &Stack) -> Result<Flows, FxError> {
-        tokio::time::sleep(FLOW_DELAY).await;
+    /// The flows since the last read, without the traffic to the engine. `still`: for how long
+    /// the check saw nothing new, which is part of the wait.
+    pub async fn flows(&mut self, stack: &Stack, still: Duration) -> Result<Flows, FxError> {
+        tokio::time::sleep(FLOW_DELAY.saturating_sub(still)).await;
         let events = self.network.read(stack.client()).await?;
-        Ok(flows_of(&events, stack.guest_port()))
+        let mut flows = flows_of(&events, self.engine_port(stack));
+        if let Some(loopback) = &self.loopback {
+            flows.found.extend(loopback.uses(stack, self).await?);
+        }
+        Ok(flows)
     }
 
     /// The last lines of the worker's output.
@@ -658,7 +699,7 @@ impl Vm {
         self.tail(stack, &format!("{STATE}/worker.log")).await
     }
 
-    async fn tail(&self, stack: &Stack, file: &str) -> String {
+    pub(super) async fn tail(&self, stack: &Stack, file: &str) -> String {
         match self
             .exec(
                 stack,
@@ -880,7 +921,11 @@ pub fn rust_env() -> String {
         .collect()
 }
 
-const FOLDER_CREATED: &str = "folder created";
+/// The line of [`place_script`] for a place where the file does not go.
+const PLACE_REFUSED: &str = "iii-fx-place:";
+
+/// What a listing says of a folder that was not there.
+pub const FOLDER_CREATED: &str = "folder created";
 
 /// The disk changes of a listing: `C\t/path` and the like.
 pub fn changes_of(output: &str) -> Vec<FileChange> {
@@ -919,6 +964,44 @@ pub fn upload_script(staged: &str, dir: &str) -> String {
         dir = quote(dir),
         staged = quote(staged)
     )
+}
+
+/// Moves `staged` to `at`, a file that each user can read. A file at `at` with the same bytes stays,
+/// and each user can read it then.
+/// What [`place_outcome`] refuses changes nothing at `at`.
+pub fn place_script(staged: &str, at: &str) -> String {
+    let parent = Path::new(at).parent().unwrap_or(Path::new("/"));
+    format!(
+        "if [ -e {at} ] || [ -L {at} ]; then \
+         if [ -f {at} ] && [ ! -L {at} ] && cmp -s {staged} {at}; then \
+         rm {staged} && case $(ls -ld {at}) in ???????r*) ;; *) chmod a+r {at};; esac; exit; fi; \
+         echo '{PLACE_REFUSED} taken'; exit 3; fi; \
+         if ! mkdir -p {parent}; then echo '{PLACE_REFUSED} folder'; exit 3; fi; \
+         if [ \"$(readlink -f {parent})\" != {parent} ]; then echo '{PLACE_REFUSED} link'; exit 3; fi; \
+         mv {staged} {at} && chmod 644 {at}",
+        at = quote(at),
+        staged = quote(staged),
+        parent = quote(&parent.to_string_lossy()),
+    )
+}
+
+/// What [`place_script`] did for `file` in the VM of `worker`.
+pub fn place_outcome(done: &Exec, file: &Placed, worker: &str) -> Result<(), FxError> {
+    if done.ok() {
+        return Ok(());
+    }
+    let Placed { at, from, .. } = file;
+    let mut lines = done.stdout.lines();
+    let refused = lines.find_map(|line| line.strip_prefix(PLACE_REFUSED).map(str::trim));
+    let why = match refused {
+        Some("taken") => format!("the VM of `{worker}` has another file there"),
+        Some("folder") => format!("the VM of `{worker}` cannot have its folder"),
+        Some(_) => format!("the path goes through a link in the VM of `{worker}`"),
+        None => return Err(failure(&format!("the file {at}"), worker, done)),
+    };
+    Err(FxError::bad(format!(
+        "the `files` of the run put {from} at {at}: {why}. Use another path."
+    )))
 }
 
 /// Unpacks the library archive `staged` at `place` and makes it read-only:
@@ -1563,21 +1646,21 @@ mod tests {
                 "find / /tmp /run /dev/shm -xdev",
                 &format!("find {}", root.display()),
             );
-        let run = || {
+        let run = |which: &str| {
             let out = std::process::Command::new("sh")
-                .args(["-c", &script])
+                .args(["-c", &script, "sh", which])
                 .output()
                 .expect("sh");
             assert!(out.status.success(), "{out:?}");
             changes_of(&String::from_utf8_lossy(&out.stdout))
         };
-        assert!(run().is_empty(), "the first listing prints nothing");
+        assert!(run("first").is_empty(), "the first listing prints nothing");
         std::thread::sleep(Duration::from_millis(20));
         std::fs::write(root.join("keep"), "22").expect("write");
         std::fs::write(root.join("new"), "1").expect("write");
         std::fs::remove_file(root.join("gone")).expect("rm");
         let changes: Vec<(String, String)> =
-            run().into_iter().map(|c| (c.detail, c.path)).collect();
+            run("").into_iter().map(|c| (c.detail, c.path)).collect();
         let path = |name: &str| root.join(name).display().to_string();
         assert_eq!(
             changes,
@@ -1603,8 +1686,119 @@ mod tests {
                 &format!("find {}", root.display()),
             );
         std::fs::write(state.join("scan.sh"), script).expect("scan.sh");
-        let command = listing(&state.display().to_string());
+        let command = listing(&state.display().to_string(), false);
         (state, root, command)
+    }
+
+    /// The file of a run is no effect, and what the worker does to it is one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_that_the_check_puts_in_the_vm_is_no_change() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("dir");
+        let top = dir.path().canonicalize().expect("a real folder");
+        let (state, root, command) = scan_in(&top);
+        let run = |command: &str| {
+            let out = std::process::Command::new("sh")
+                .args(["-c", command])
+                .output();
+            let out = out.expect("sh");
+            Exec {
+                code: out.status.code(),
+                stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+                truncated: false,
+            }
+        };
+        let staged = state.join("placed");
+        let place = |at: &Path, bytes: &[u8]| {
+            std::fs::write(&staged, bytes).expect("staged");
+            let at = at.display().to_string();
+            let done = run(&place_script(&staged.display().to_string(), &at));
+            let file = Placed {
+                at,
+                from: "x".into(),
+                content: Default::default(),
+            };
+            place_outcome(&done, &file, "w").map_err(|error| match error {
+                FxError::BadRequest(why) => why,
+                other => panic!("{other:?}"),
+            })
+        };
+        assert!(run(&first_of(&command)).ok());
+
+        let new = root.join("a b/it's.db");
+        place(&new, &[0, 255]).expect("a new file");
+        assert_eq!(std::fs::read(&new).expect("the file"), [0, 255]);
+        // The folder of a script worker has it already.
+        let same = root.join("same");
+        let mode = std::fs::Permissions::from_mode;
+        std::fs::write(&same, "1").expect("write");
+        std::fs::set_permissions(&same, mode(0o700)).expect("a mode");
+        place(&same, b"1").expect("the same bytes");
+        assert!(!staged.exists());
+        // Each user can read it, and it keeps what it had.
+        let now = std::fs::metadata(&same).expect("the file").permissions();
+        assert_eq!(now.mode() & 0o777, 0o744);
+        // One of another user that each user can read: nothing to change.
+        let system = Path::new("/etc/passwd");
+        let same = std::fs::read(system).expect("a file of the system");
+        place(system, &same).expect("the same bytes");
+
+        // The program, or a file of the install: not replaced.
+        std::fs::write(root.join("program"), "code").expect("write");
+        std::os::unix::fs::symlink(&root, top.join("way")).expect("a link");
+        std::os::unix::fs::symlink(root.join("same"), root.join("link")).expect("a link");
+        for (at, why) in [
+            (root.join("program"), "has another file there"),
+            (root.join("a b"), "has another file there"),
+            (root.join("link"), "has another file there"),
+            (root.join("program/x"), "cannot have its folder"),
+            (top.join("way/x"), "goes through a link"),
+        ] {
+            let refused = place(&at, b"1").expect_err(why);
+            assert!(refused.contains(why), "{refused}");
+        }
+        assert_eq!(std::fs::read(root.join("program")).expect("it"), b"code");
+        assert!(!root.join("x").exists());
+
+        // As the check does: a listing after the files, and the next one has the work of the worker.
+        assert!(run(&command).ok());
+        assert_eq!(run(&command).stdout, "");
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&new, [0, 254]).expect("the worker");
+        let changes = changes_of(&run(&command).stdout);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].access, "write");
+        assert_eq!(changes[0].path, new.display().to_string());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn first_of(command: &str) -> String {
+        command.replace("scan.sh", "scan.sh first")
+    }
+
+    /// A worker that removes the last listing would hide what it did in the step.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_listing_with_no_last_one_fails() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (state, root, command) = scan_in(dir.path());
+        let run = |command: &str| {
+            std::process::Command::new("sh")
+                .args(["-c", command])
+                .output()
+                .expect("sh")
+        };
+        assert!(run(&first_of(&command)).status.success());
+        std::fs::write(root.join("new"), "1").expect("write");
+        std::fs::remove_file(state.join("old")).expect("rm");
+        for _ in 0..2 {
+            let out = run(&command);
+            assert!(!out.status.success(), "{out:?}");
+            let error = String::from_utf8_lossy(&out.stderr);
+            assert!(error.contains("listing of the disk is gone"), "{error}");
+        }
     }
 
     /// Only the caches of the `.py` files that were on the disk before the start are Python's.
@@ -1630,7 +1824,7 @@ mod tests {
             write(name);
         }
         std::os::unix::fs::symlink("worker.py", root.join("alias.py")).expect("link");
-        sh(&command);
+        sh(&first_of(&command));
         sh(&python_sources(&state.display().to_string()));
         let listed = std::fs::read_to_string(state.join("sources")).expect("sources");
         let sources: BTreeSet<String> = listed.lines().map(str::to_string).collect();
@@ -1697,13 +1891,14 @@ mod tests {
     fn a_failed_listing_fails_the_step_and_keeps_its_base() {
         let dir = tempfile::tempdir().expect("dir");
         let (state, root, command) = scan_in(dir.path());
-        let run = || {
+        let run_it = |command: &str| {
             std::process::Command::new("sh")
-                .args(["-c", &command])
+                .args(["-c", command])
                 .output()
                 .expect("sh")
         };
-        assert!(run().status.success());
+        let run = || run_it(&command);
+        assert!(run_it(&first_of(&command)).status.success());
         std::fs::write(root.join("new"), "1").expect("write");
         // No room for the delta: the step fails with no output, and the base stays.
         std::fs::create_dir(state.join("delta")).expect("a folder in its place");
@@ -1750,9 +1945,11 @@ mod tests {
             bin.display(),
             std::env::var("PATH").unwrap_or_default()
         );
+        let first = first_of(&command);
         let run = |path: Option<&str>| {
             let mut sh = std::process::Command::new("sh");
-            sh.args(["-c", &command]);
+            let is_first = !state.join("old").exists();
+            sh.args(["-c", if is_first { &first } else { &command }]);
             if let Some(path) = path {
                 sh.env("PATH", path);
             }

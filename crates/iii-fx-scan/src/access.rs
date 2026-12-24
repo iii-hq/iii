@@ -84,6 +84,11 @@ pub(crate) fn is_inert(attribute: N) -> bool {
 /// The attributes of `item`, and of each item around it, are all in [`INERT`],
 /// also the ones in a file or in a module (`#![..]`).
 pub(crate) fn inert(item: N) -> bool {
+    inert_but(item, |_| false)
+}
+
+/// As [`inert`], also with an attribute that `known` accepts.
+pub(crate) fn inert_but(item: N, known: impl Fn(N) -> bool) -> bool {
     let mut up = Some(item);
     while let Some(node) = up {
         let mut all = attributes(node);
@@ -96,7 +101,7 @@ pub(crate) fn inert(item: N) -> bool {
                 !INNER.contains(&path.as_str())
             }));
         }
-        if !all.into_iter().all(is_inert) {
+        if !all.into_iter().all(|a| is_inert(a) || known(a)) {
             return false;
         }
         up = node.parent();
@@ -291,6 +296,11 @@ impl Places {
     /// for a file that the scan finds no `mod` for.
     pub(crate) fn parents(&self, file: usize) -> &HashSet<usize> {
         &self.parents[file]
+    }
+
+    /// Whether the file `file` is in the module of the file `module`, or can be.
+    pub(crate) fn holds(&self, module: usize, file: usize) -> bool {
+        (self.around[file].as_ref()).is_none_or(|files| files.contains(&module))
     }
 
     /// Whether a module that the scan does not read can have the name `name`.

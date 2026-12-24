@@ -1,0 +1,8 @@
+iii: v1
+name: lo
+language: typescript
+manifest: package.json
+description: Connections on the loopback interface of the VM, with a run of fx::check where it is up.
+
+scripts:
+  start: node src/worker.ts

@@ -1828,9 +1828,11 @@ The engine tries the mocks in order, and the first that matches answers. A mock 
 registered it, or no worker did): one whose namespace is not blank (an omitted namespace is
 `default`), to a function the worker's session may call, and to a private function only from its
 host. A mock never answers a function the engine hosts (`engine::*`), or a call that a listener's
-middleware intercepts: the middleware sees the call, and the call it forwards can get a mock. A
-`void` call gets no answer. A call with an `enqueue` action, and a call through an observer, go on
-without a mock.
+middleware intercepts: the middleware sees the call, and the call it forwards can get a mock. One
+exception: on the engine of an `fx::check`, a mock can answer a worker's call of
+`engine::workers::list`, `engine::workers::info`, `engine::functions::list` or
+`engine::functions::info` in `default`. A `void` call gets no answer. A call with an `enqueue`
+action, and a call through an observer, go on without a mock.
 
 Each event has a `kind` and `at_ms` (milliseconds since the Unix epoch):
 
@@ -1846,6 +1848,7 @@ Each event has a `kind` and `at_ms` (milliseconds since the Unix epoch):
 | `unrouted` | `namespace`, `function_id`, `invocation_id?`, `worker`, `proof?` | The engine refused a `call` that a worker sent, because the function is private and the caller does not host it: `FORBIDDEN`, and no function got the call. `worker` and `proof` are the ones of `caller` in the `call`. It comes after the `call` and before the answer. A `FORBIDDEN` that a function or a mock answers, and a delivery of an observer that the engine refuses, have no such event. |
 | `deliver` | `namespace`, `function_id`, `host?`, `observer`, `observing: { worker, proof? }`, `source_function_id` | The engine called `function_id`, the target of an observer that a worker made. A target that is gone or private by then gets nothing, and has no event. A call that the host of the observed function sends is a `call`. |
 | `refused` | `namespace`, `action`, `worker?`, `function_id?`, `caller_function_id?`, `id?` | Only on the engine of an `fx::check`: the engine refused something that a worker of a check may not do. `action` is `call`, `observe`, `register` (an id of the engine, its sandbox, an adapter or Compose), `register-http` (an HTTP function), `name` (the name of another worker, in `function_id`), `namespace` (another namespace, in `namespace`), or `connect` (a connection with no token: no `worker`, and at most 8 of them). `id` is the `id` of the payload of a call; the rest of the payload is not kept. An id of more than 4096 bytes is its first 256 bytes, its length and its hash. |
+| `sent` | `worker`, `message` | Only on the engine of an `fx::check`: a worker of the check sent a message that can have no other event. `message` is its `type`: `registerfunction`, `unregisterfunction`, `registerservice`, `observe`, `unobserve`, `invocationsobserved`, `invocationresult` or `observerack`; `close` for the end of the connection, or `unreadable` for a message that is too large or is not one of the protocol. The engine writes it when it reads the message, also when it then refuses it. `invokefunction` always has another event. `ping`, `pong`, `localinvocationstats`, `reattach` and telemetry have none. |
 | `rejected` | `namespace`, `worker`, `function_id?`, `code`                                                                                     | The engine sent `RegistrationRejected` to a worker, also at the WebSocket handshake. `worker` is the worker name the refusal is about, or else the name of the connection's worker. At the handshake, before the connection has an id, it is the peer address.                                                                                                                                     |
 
 `worker` is a worker's name, or its connection id before it has one. The calls of its own functions are

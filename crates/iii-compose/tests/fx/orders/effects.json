@@ -119,6 +119,10 @@
     },
     "orders::notify": {
       "grade": "declared",
+      "not_seen": [
+        "worker.ts:29-31,35 ran only at the start, with a use that this function does not list (tcp pg.orders.internal:5432): add a case of this function that runs it",
+        "worker.ts:32-33 ran only in the case `the database accepts` of orders::get, with a use that this function does not list (tcp pg.orders.internal:5432): add a case of this function that runs it"
+      ],
       "laws": [],
       "effects": [
         {
@@ -152,7 +156,8 @@
     "orders::create": {
       "grade": "declared",
       "not_seen": [
-        "its table orders is on pg.orders.internal:5432: the check cannot see if the function reads or writes there. For Postgres, add a `postgres` entry to `fixtures` in cases.json"
+        "its table orders is on pg.orders.internal:5432: the check cannot see if the function reads or writes there. For Postgres, add a `postgres` entry to `fixtures` in cases.json",
+        "worker.ts:32-33 ran only in the case `the database accepts` of orders::get, with a use that this function does not list (tcp pg.orders.internal:5432): add a case of this function that runs it"
       ],
       "laws": [],
       "effects": [
@@ -252,6 +257,9 @@
     },
     "orders::export": {
       "grade": "declared",
+      "not_seen": [
+        "worker.ts:32-33 ran only in the case `the database accepts` of orders::get, with a use that this function does not list (tcp pg.orders.internal:5432): add a case of this function that runs it"
+      ],
       "laws": [],
       "effects": [
         {
@@ -522,15 +530,22 @@
       "cases": 2,
       "stopped": true,
       "lines": {
-        "worker.ts": "151-154,156-158"
+        "worker.ts": "151-153,156-158"
       },
       "mocks": {
         "given": 2,
         "used": 2,
         "new_lines": {
-          "worker.ts": "153-154,156-158"
+          "worker.ts": "153,156-158"
         }
       },
+      "with_faults": [
+        {
+          "case": "`the carrier is down`",
+          "file": "worker.ts",
+          "lines": "154"
+        }
+      ],
       "not_reached": {
         "worker.ts": "159"
       }
@@ -671,7 +686,7 @@
     "files": {
       "worker.ts": {
         "lines": 116,
-        "ran": 97,
+        "ran": 96,
         "partly": [
           {
             "line": 43,
@@ -746,6 +761,10 @@
           {
             "line": 108,
             "code": "return { id }"
+          },
+          {
+            "line": 154,
+            "code": "return { id, shipped: false }"
           },
           {
             "line": 159,

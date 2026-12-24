@@ -13,15 +13,20 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufReader, Read};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
 
 use anyhow::{Context, Result, bail};
+use iii_fx_scan::{Own, Place, branching_macros, no_count, own_names};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::snapshot::{FileTotal, Lines, Snapshot, py_splitlines, py_strip, result, source_lines};
+use crate::calls::{Asked, Off, Segment, place};
+use crate::snapshot::{
+    FileTotal, Lines, NotCalled, Snapshot, py_splitlines, py_strip, result, source_lines,
+};
 use crate::{Archive, Tool};
 
 /// The Go counters since the start: `(file, span)` to the sum of its counts.
@@ -45,6 +50,19 @@ pub const LINES_BUDGET: usize = 1_000_000;
 struct SummaryNotes {
     #[serde(default)]
     notes: Vec<String>,
+    /// Of each file since the start.
+    #[serde(default)]
+    off: BTreeMap<String, Vec<Off>>,
+}
+
+/// The calls of a file by their place, and whether each one ran.
+type RanCalls = BTreeMap<(u32, u32), (NotCalled, bool)>;
+
+/// What an LLVM total says of each file, but for the counts of its lines.
+#[derive(Debug, Default)]
+struct Rest {
+    not_called: BTreeMap<String, Vec<NotCalled>>,
+    no_count: BTreeMap<String, BTreeSet<u32>>,
 }
 
 /// Takes the archives of the snapshots of one worker, in order, and gives one
@@ -69,7 +87,7 @@ pub struct HostCoverage {
     pending: Vec<PathBuf>,
     /// LLVM: the exports since the last good snapshot, as one: the counts of
     /// each line of their `last`, and the newest total.
-    exports: Option<(Lines, Lines)>,
+    exports: Option<(Lines, Lines, Rest)>,
     /// LLVM, Go: the decoded bytes of one archive, at most.
     budget: u64,
     /// LLVM: the lines of one export, at most.
@@ -77,9 +95,13 @@ pub struct HostCoverage {
     /// LLVM: the files of the build out of the worker folder, which an export
     /// may name.
     outside: BTreeSet<PathBuf>,
+    /// LLVM: the macros of the worker with a branch, after the first archive.
+    macros: Option<BTreeSet<String>>,
     /// V8, coverage.py: the summaries since the last good snapshot, as one:
-    /// each line of their `last`, and the newest total.
-    summaries: Option<Snapshot>,
+    /// each line of their `last`, and the newest total with what did not run of its lines.
+    summaries: Option<(Snapshot, BTreeMap<String, Vec<Off>>)>,
+    /// LLVM, V8: the calls of the files of the worker.
+    asked: Asked,
     note: Option<String>,
     lost: Option<String>,
 }
@@ -144,7 +166,9 @@ impl HostCoverage {
             budget: ARCHIVE_BUDGET,
             lines_budget: LINES_BUDGET,
             outside: BTreeSet::new(),
+            macros: None,
             summaries: None,
+            asked: Asked::default(),
             note: None,
             lost: None,
         })
@@ -205,7 +229,7 @@ impl HostCoverage {
             let done = match self.tool {
                 Tool::GoCover => self.go(&mut notes),
                 Tool::Llvm => Ok(self.llvm(&mut notes)),
-                Tool::V8 | Tool::CoveragePy => Ok(self.summaries.take().unwrap_or_default()),
+                Tool::V8 | Tool::CoveragePy => Ok(self.summary(&mut notes)),
             };
             done.map_err(|failure| match failure {
                 Failure::Rejected(note) => notes.push(note),
@@ -259,10 +283,17 @@ impl HostCoverage {
                 |error| Failure::Rejected(format!("archive {seq}: no summary JSON: {error}"));
             let summary: Snapshot = serde_json::from_slice(bytes).map_err(rejected)?;
             let said: SummaryNotes = serde_json::from_slice(bytes).map_err(rejected)?;
+            // [`HostCoverage::summary`] reads these files.
+            let read = summary.total.keys().filter(|_| self.tool == Tool::V8);
+            for name in read {
+                worker_file(&self.folder, name, &self.outside).map_err(|why| {
+                    Failure::Rejected(format!("archive {seq}: the summary names {name:?}: {why}"))
+                })?;
+            }
             notes.extend(said.notes);
-            self.summaries = Some(match self.summaries.take() {
+            let all = match self.summaries.take() {
                 None => summary,
-                Some(mut all) => {
+                Some((mut all, _)) => {
                     for (file, lines) in summary.last {
                         let known = all.last.entry(file).or_default();
                         known.extend(lines);
@@ -275,7 +306,8 @@ impl HostCoverage {
                         .retain(|file, _| !all.total.get(file).is_some_and(FileTotal::unknown));
                     all
                 }
-            });
+            };
+            self.summaries = Some((all, said.off));
             return Ok(());
         }
         if self.tool == Tool::Llvm {
@@ -316,12 +348,25 @@ impl HostCoverage {
         bytes: &[u8],
         notes: &mut Vec<String>,
     ) -> Result<(), Failure> {
+        let macros = match self.macros.take() {
+            Some(macros) => macros,
+            None => {
+                let (macros, own) = names_of(&self.folder, &self.outside).map_err(|error| {
+                    Failure::Rejected(format!(
+                        "archive {seq}: the macros of the worker: {error:#}"
+                    ))
+                })?;
+                self.asked.own = Some(own);
+                macros
+            }
+        };
         let bounds = Bounds {
             folder: &self.folder,
             outside: &self.outside,
+            macros: self.macros.insert(macros),
             lines: self.lines_budget,
         };
-        let read = read_exports(bytes, self.budget, &bounds)
+        let read = read_exports(bytes, self.budget, &bounds, &mut self.asked)
             .map_err(|error| Failure::Rejected(format!("archive {seq}: {error}")))?;
         let before = notes.len();
         for line in read
@@ -349,7 +394,7 @@ impl HostCoverage {
                 notes.push(note);
             }
         }
-        let (pending, newest) = self.exports.get_or_insert_with(Default::default);
+        let (pending, newest, rest) = self.exports.get_or_insert_with(Default::default);
         for (file, counts) in last {
             let known = pending.entry(file).or_default();
             for (line, mut more) in counts {
@@ -357,6 +402,7 @@ impl HostCoverage {
             }
         }
         *newest = total;
+        *rest = read.rest;
         Ok(())
     }
 
@@ -381,6 +427,7 @@ impl HostCoverage {
         let bounds = Bounds {
             folder: &self.folder,
             outside: &self.outside,
+            macros: &BTreeSet::new(),
             lines: self.lines_budget,
         };
         // The totals add the counters of the pending folders once, here. Bad
@@ -426,8 +473,40 @@ impl HostCoverage {
     /// export are the ones of the binary, so this is the `last` of the merge
     /// of their raw profiles.
     fn llvm(&mut self, notes: &mut Vec<String>) -> Snapshot {
-        let (last, total) = self.exports.take().unwrap_or_default();
-        self.render(&last, &total, notes)
+        let (last, total, mut rest) = self.exports.take().unwrap_or_default();
+        let mut snapshot = self.render(&last, &total, notes);
+        for (file, total) in &mut snapshot.total {
+            total.not_called = rest.not_called.remove(file).unwrap_or_default();
+            let no_count = rest.no_count.remove(file).unwrap_or_default();
+            total.no_count = no_count.into_iter().collect();
+        }
+        snapshot
+    }
+
+    /// The V8 or coverage.py snapshot of the summaries, with the calls that did not run (V8).
+    fn summary(&mut self, notes: &mut Vec<String>) -> Snapshot {
+        let (mut snapshot, off) = self.summaries.take().unwrap_or_default();
+        for (file, total) in &mut snapshot.total {
+            total.not_called = Vec::new();
+            // They come from the VM.
+            total.partly.sort_by_key(|(line, _)| *line);
+            total.not_run.sort_by_key(|(line, _)| *line);
+            if self.tool != Tool::V8 || total.unknown() {
+                continue;
+            }
+            let off = off.get(file).map_or(&[][..], Vec::as_slice);
+            let code = || source_bytes(&self.folder, file).ok().flatten();
+            let own = &mut self.asked.own;
+            let named = match own {
+                Some(_) => Ok(()),
+                None => js_names(&self.folder).map(|names| *own = Some(names)),
+            };
+            match named.and_then(|()| self.asked.js(file, total, off, code)) {
+                Ok(calls) => total.not_called = calls,
+                Err(error) => notes.push(format!("the calls of {file}: {error:#}")),
+            }
+        }
+        snapshot
     }
 }
 
@@ -480,6 +559,14 @@ fn check(archive: &Archive, bytes: &[u8]) -> Result<(), String> {
 /// (a FIFO, a device) is not opened, as a read of it can wait for ever. That,
 /// and another error of the host, is an error with a note.
 fn source_file(folder: &Path, file: &str) -> Result<Vec<String>, String> {
+    let bytes = source_bytes(folder, file)?;
+    Ok(bytes.map_or_else(Vec::new, |bytes| {
+        source_lines(&String::from_utf8_lossy(&bytes))
+    }))
+}
+
+/// The bytes of a file of the worker; none when it is not there.
+fn source_bytes(folder: &Path, file: &str) -> Result<Option<Vec<u8>>, String> {
     let path = folder.join(file);
     let gone = |error: &std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
     let cannot = |error: std::io::Error| format!("the host cannot read {file}: {error}");
@@ -490,12 +577,12 @@ fn source_file(folder: &Path, file: &str) -> Result<Vec<String>, String> {
                 "{file} is not a regular file: the host does not read it"
             ));
         }
-        Err(error) if gone(&error) => return Ok(Vec::new()),
+        Err(error) if gone(&error) => return Ok(None),
         Err(error) => return Err(cannot(error)),
     }
     match fs::read(&path) {
-        Ok(bytes) => Ok(source_lines(&String::from_utf8_lossy(&bytes))),
-        Err(error) if gone(&error) => Ok(Vec::new()),
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if gone(&error) => Ok(None),
         Err(error) => Err(cannot(error)),
     }
 }
@@ -619,6 +706,7 @@ struct Exports {
     notes: String,
     last: Option<Lines>,
     total: Option<Lines>,
+    rest: Rest,
     /// The files of the worker that the host does not read.
     sources: Vec<String>,
 }
@@ -627,12 +715,17 @@ struct Exports {
 /// and the lines of `last.json` and `total.json`, each parsed as it streams.
 /// The other entries are skipped and not kept. The archive must read to its
 /// end, as in [`unpack`].
-fn read_exports(bytes: &[u8], budget: u64, bounds: &Bounds) -> Result<Exports, String> {
+fn read_exports(
+    bytes: &[u8],
+    budget: u64,
+    bounds: &Bounds,
+    asked: &mut Asked,
+) -> Result<Exports, String> {
     let (tar, over) = budget_tar(bytes, budget);
     let mut read = Exports::default();
     // One cache for each export of the archive: a file is read once.
     let mut ends = Ends::new(&bounds.folder.components().collect::<PathBuf>());
-    let done = read_entries(tar, bounds, &mut ends, &mut read);
+    let done = read_entries(tar, bounds, asked, &mut ends, &mut read);
     if over.get() {
         return Err(over_archive_budget(budget));
     }
@@ -643,6 +736,7 @@ fn read_exports(bytes: &[u8], budget: u64, bounds: &Bounds) -> Result<Exports, S
 fn read_entries(
     mut tar: tar::Archive<Budget<Decoded<'_>>>,
     bounds: &Bounds,
+    asked: &mut Asked,
     ends: &mut Ends,
     read: &mut Exports,
 ) -> Result<(), String> {
@@ -652,9 +746,9 @@ fn read_entries(
             continue;
         }
         let name = entry.path().map_err(unread)?.to_string_lossy().into_owned();
-        let slot = match name.trim_start_matches("./") {
-            "last.json" => &mut read.last,
-            "total.json" => &mut read.total,
+        let is_last = match name.trim_start_matches("./") {
+            "last.json" => true,
+            "total.json" => false,
             "notes" => {
                 let mut data = Vec::new();
                 entry.read_to_end(&mut data).map_err(unread)?;
@@ -667,7 +761,18 @@ fn read_entries(
         };
         let json: Value = serde_json::from_reader(BufReader::new(&mut entry))
             .map_err(|error| format!("the llvm-cov export is not JSON: {error}"))?;
-        *slot = Some(export_lines(&json, bounds, ends).map_err(|error| format!("{error:#}"))?);
+        let failed = |error: anyhow::Error| format!("{error:#}");
+        if is_last {
+            // A use of a macro with a branch has its count: an effect on its line can have run.
+            let bounds = Bounds {
+                macros: &BTreeSet::new(),
+                ..*bounds
+            };
+            read.last = Some(export_lines(&json, &bounds, ends, None).map_err(failed)?);
+        } else {
+            let rest = Some((&mut *asked, &mut read.rest));
+            read.total = Some(export_lines(&json, bounds, ends, rest).map_err(failed)?);
+        }
     }
     read_rest(tar)
 }
@@ -731,6 +836,7 @@ pub fn go_lines(
     let bounds = Bounds {
         folder,
         outside: &BTreeSet::new(),
+        macros: &BTreeSet::new(),
         lines: LINES_BUDGET,
     };
     go_lines_in(profile, module, &bounds, totals, &mut Vec::new())
@@ -813,6 +919,9 @@ fn go_lines_in(
 struct Ends {
     folder: PathBuf,
     lines: BTreeMap<String, u32>,
+    /// Rust: the lines of each file with code that the build does not count.
+    /// With `true`, also the ones with a use of a macro with a branch.
+    no_count: BTreeMap<(String, bool), BTreeSet<u32>>,
     notes: Vec<String>,
 }
 
@@ -821,8 +930,29 @@ impl Ends {
         Ends {
             folder: folder.to_path_buf(),
             lines: BTreeMap::new(),
+            no_count: BTreeMap::new(),
             notes: Vec::new(),
         }
+    }
+
+    /// The lines of a Rust file with code that has no count in `sorted`, its segments in each
+    /// export of its binary, and with a use of one of `macros`.
+    fn no_count(
+        &mut self,
+        file: &str,
+        sorted: &[Segment],
+        macros: &BTreeSet<String>,
+    ) -> Result<&BTreeSet<u32>> {
+        let key = (file.to_string(), !macros.is_empty());
+        if !self.no_count.contains_key(&key) {
+            let code = source_bytes(&self.folder, file).ok().flatten();
+            let lines = match code {
+                Some(code) => no_count(Path::new(file), &code, &counted_parts(sorted), macros)?,
+                None => BTreeSet::new(),
+            };
+            self.no_count.insert(key.clone(), lines);
+        }
+        Ok(&self.no_count[&key])
     }
 
     fn of(&mut self, file: &str) -> u32 {
@@ -1008,12 +1138,14 @@ pub fn llvm_lines(export: &str, folder: &Path) -> Result<Lines> {
     let bounds = Bounds {
         folder,
         outside: &BTreeSet::new(),
+        macros: &names_of(folder, &BTreeSet::new())?.0,
         lines: LINES_BUDGET,
     };
     export_lines(
         &json,
         &bounds,
         &mut Ends::new(&folder.components().collect::<PathBuf>()),
+        None,
     )
 }
 
@@ -1021,11 +1153,45 @@ pub fn llvm_lines(export: &str, folder: &Path) -> Result<Lines> {
 struct Bounds<'a> {
     folder: &'a Path,
     outside: &'a BTreeSet<PathBuf>,
+    /// See [`branching_macros`].
+    macros: &'a BTreeSet<String>,
     lines: usize,
 }
 
-/// [`llvm_lines`] of a parsed export.
-fn export_lines(json: &Value, bounds: &Bounds, ends: &mut Ends) -> Result<Lines> {
+/// The [`branching_macros`] and the [`own_names`] of the worker in `folder` and of its files out of
+/// it.
+fn names_of(folder: &Path, outside: &BTreeSet<PathBuf>) -> Result<(BTreeSet<String>, Own)> {
+    let is_rust = |path: &Path| path.extension().is_some_and(|suffix| suffix == "rs");
+    let own = iii_fx_scan::sources(folder)?.into_iter();
+    let own = own.filter(|file| is_rust(&file.path));
+    let mut files: Vec<(PathBuf, Vec<u8>)> = own.map(|file| (file.path, file.code)).collect();
+    for path in outside.iter().filter(|path| is_rust(path)) {
+        let code = fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
+        files.push((path.clone(), code));
+    }
+    let files = || (files.iter()).map(|(path, code)| (path.as_path(), code.as_slice()));
+    Ok((branching_macros(files())?, own_names(files())?))
+}
+
+/// The [`own_names`] of a Node worker.
+fn js_names(folder: &Path) -> Result<Own> {
+    let own = iii_fx_scan::sources(folder)?;
+    let own = own
+        .iter()
+        .filter(|file| ["javascript", "typescript"].contains(&file.language));
+    own_names(own.map(|file| (file.path.as_path(), file.code.as_slice())))
+}
+
+/// [`llvm_lines`] of a parsed export. With `rest`, a total: also the calls that did not run and
+/// the lines with no count, and the lines with only a `?` have the count of its call.
+fn export_lines(
+    json: &Value,
+    bounds: &Bounds,
+    ends: &mut Ends,
+    mut rest: Option<(&mut Asked, &mut Rest)>,
+) -> Result<Lines> {
+    // An export can name a file two times.
+    let mut ran: BTreeMap<String, RanCalls> = BTreeMap::new();
     let mut out = Lines::new();
     let files = json
         .get("data")
@@ -1083,6 +1249,36 @@ fn export_lines(json: &Value, bounds: &Bounds, ends: &mut Ends) -> Result<Lines>
                 }
             }
         }
+        if counted {
+            if let Some((asked, rest)) = &mut rest {
+                let code = || source_bytes(&folder, file).ok().flatten();
+                let said = asked.rust(file, &sorted, code)?;
+                for (line, count) in said.lines {
+                    kept = count_lines(kept, 1, bounds.lines, LLVM)?;
+                    lines.entry(line).or_default().push(count);
+                }
+                let known = ran.entry(file.to_string()).or_default();
+                for (call, ran) in said.calls {
+                    let at = (call.line, call.column);
+                    known.entry(at).or_insert((call, false)).1 |= ran;
+                }
+                let no_count = ends.no_count(file, &sorted, &BTreeSet::new())?;
+                let known = rest.no_count.entry(file.to_string()).or_default();
+                known.extend(no_count);
+            }
+            // The coverage does not know if this code ran: it counts as code that did not run.
+            for &line in ends.no_count(file, &sorted, bounds.macros)? {
+                kept = count_lines(kept, 1, bounds.lines, LLVM)?;
+                lines.insert(line, vec![0]);
+            }
+        }
+    }
+    if let Some((_, rest)) = rest {
+        let calls = ran.into_iter().map(|(file, calls)| {
+            let calls = calls.into_values().filter(|(_, ran)| !ran);
+            (file, calls.map(|(call, _)| call).collect())
+        });
+        rest.not_called = calls.collect();
     }
     Ok(out)
 }
@@ -1141,8 +1337,13 @@ fn worker_file(folder: &Path, file: &str, outside: &BTreeSet<PathBuf>) -> Result
     }
 }
 
-/// `(line, column, count, has count, region entry, gap)`.
-type Segment = (u32, u64, u64, bool, bool, bool);
+/// The parts of a file with a count, from its segments in their order.
+fn counted_parts(sorted: &[Segment]) -> Vec<Range<Place>> {
+    (sorted.windows(2))
+        .filter(|two| two[0].3 && !two[0].5)
+        .map(|two| place(&two[0])..place(&two[1]))
+        .collect()
+}
 
 fn segment(value: &Value) -> Option<Segment> {
     let list = value.as_array()?;
@@ -1521,6 +1722,7 @@ mod tests {
         let bounds = Bounds {
             folder: work.path(),
             outside: &BTreeSet::new(),
+            macros: &BTreeSet::new(),
             lines: 5,
         };
         let mut totals = GoTotals::new();
@@ -1578,7 +1780,7 @@ mod tests {
         let work = tempfile::tempdir().unwrap();
         let w = work.path().join("w");
         fs::create_dir_all(w.join("src")).unwrap();
-        fs::write(w.join("src/main.rs"), "x\n".repeat(9)).unwrap();
+        fs::write(w.join("src/main.rs"), "//\n".repeat(9)).unwrap();
         fs::write(w.join("src/empty.rs"), "").unwrap();
         let main = named(&w, "src/main.rs");
         let empty = named(&w, "src/empty.rs");
@@ -1616,7 +1818,7 @@ mod tests {
     fn llvm_lines_stop_at_the_end_of_each_file() {
         let work = tempfile::tempdir().unwrap();
         fs::create_dir_all(work.path().join("src")).unwrap();
-        fs::write(work.path().join("src/main.rs"), "a\nb\nc\nd\n").unwrap();
+        fs::write(work.path().join("src/main.rs"), "//\n".repeat(4)).unwrap();
         let json = export(&[(
             &named(work.path(), "src/main.rs"),
             "[[1,1,1,true,true,false],[4294967295,1,0,false,false,false]]",
@@ -1643,6 +1845,41 @@ mod tests {
         let lines = llvm_lines(&json, work.path()).unwrap();
         assert!(lines["src/main.rs"].is_empty());
         assert!(lines["src/gone.rs"].is_empty());
+    }
+
+    /// The macros are in another file of the worker, and in a file of its build out of its folder.
+    #[test]
+    fn llvm_use_of_a_macro_with_a_branch_did_not_run() {
+        let work = tempfile::tempdir().unwrap();
+        let (host, lines) = rust_worker(work.path());
+        let write = |file: &str, code: &str| {
+            let path = work.path().join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, code).unwrap();
+            path
+        };
+        write(
+            "worker/src/main.rs",
+            "fn main() {\n    a!(1);\n    b!(1);\n    c!(1);\n}\n",
+        );
+        write(
+            "worker/src/a.rs",
+            "macro_rules! a { ($n:expr) => { if $n > 0 { b() } } }\n",
+        );
+        let out = write(
+            "lib/src/lib.rs",
+            "macro_rules! b { ($n:expr) => { $n > 0 && c() } }\n",
+        );
+        let mut host = host.with_build_files([out]);
+        let ran = lines(&[(1, 1), (2, 1), (3, 1), (4, 1)]);
+        let archive = exports(1, &[("./last.json", &ran), ("./total.json", &ran)]);
+        let snapshot = host.add(&[archive]).unwrap();
+        let total = &snapshot.total["src/main.rs"];
+        let not_run: Vec<u32> = total.not_run.iter().map(|(n, _)| *n).collect();
+        assert_eq!((total.ran, not_run), (2, vec![2, 3]));
+        // Their count is in the last step: a type on the line can be the one of an effect that ran.
+        assert_eq!(snapshot.last["src/main.rs"], [1, 2, 3, 4]);
+        assert!(total.no_count.is_empty());
     }
 
     /// The lines of all the files of an export count toward its budget, a
@@ -1979,17 +2216,27 @@ mod tests {
         let bounds = Bounds {
             folder: &host.folder,
             outside: &host.outside,
+            macros: &BTreeSet::new(),
             lines: LINES_BUDGET,
         };
-        let read = read_exports(&targz(files), ARCHIVE_BUDGET, &bounds).unwrap();
+        let read = read_exports(
+            &targz(files),
+            ARCHIVE_BUDGET,
+            &bounds,
+            &mut Asked::default(),
+        )
+        .unwrap();
         assert_eq!(
             read.sources,
             ["the host cannot read src/locked.rs: Permission denied (os error 13)"]
         );
-        assert!(host.add(&[archive(1, &targz(files))]).is_some());
-        assert_eq!(
-            host.note(),
-            Some("the host cannot read src/locked.rs: Permission denied (os error 13)")
+        // The macros of the worker are not known: its coverage is no proof.
+        assert_eq!(host.add(&[archive(1, &targz(files))]), None);
+        let note = host.note().unwrap();
+        assert!(
+            note.starts_with("archive 1: the macros of the worker: ")
+                && note.contains("locked.rs: Permission denied"),
+            "{note}"
         );
     }
 
@@ -2048,9 +2295,10 @@ mod tests {
         let bounds = Bounds {
             folder: work.path(),
             outside: &BTreeSet::new(),
+            macros: &BTreeSet::new(),
             lines: 3,
         };
-        let error = export_lines(&json, &bounds, &mut Ends::new(work.path())).unwrap_err();
+        let error = export_lines(&json, &bounds, &mut Ends::new(work.path()), None).unwrap_err();
         assert_eq!(
             error.to_string(),
             "the llvm-cov export has more than LINES_BUDGET (3) lines"
@@ -2313,12 +2561,13 @@ mod tests {
         let bounds = Bounds {
             folder: &host.folder,
             outside: &host.outside,
+            macros: &BTreeSet::new(),
             lines: LINES_BUDGET,
         };
-        let read = read_exports(&bytes, 5 << 20, &bounds).unwrap();
+        let read = read_exports(&bytes, 5 << 20, &bounds, &mut Asked::default()).unwrap();
         assert_eq!(read.last.unwrap()["src/main.rs"][&1], [1]);
         assert_eq!(read.total.unwrap()["src/main.rs"][&1], [1]);
-        let over = read_exports(&bytes, 1 << 20, &bounds).unwrap_err();
+        let over = read_exports(&bytes, 1 << 20, &bounds, &mut Asked::default()).unwrap_err();
         assert!(over.contains("ARCHIVE_BUDGET"), "{over}");
     }
 
@@ -2345,6 +2594,40 @@ mod tests {
             &[("./last.json", &good), ("./total.json", &good)],
         )]);
         assert_eq!(snapshot.unwrap().last["src/main.rs"], [1]);
+    }
+
+    /// The names come from the VM: the host reads no file out of the worker folder for them.
+    #[test]
+    fn v8_summary_naming_a_file_out_of_the_folder_is_rejected() {
+        let work = tempfile::tempdir().unwrap();
+        let folder = work.path().join("a/w");
+        fs::create_dir_all(folder.join("src")).unwrap();
+        let code = "send(\"secret\")\n";
+        fs::write(work.path().join("outside.js"), code).unwrap();
+        fs::write(folder.join("src/main.js"), code).unwrap();
+        let mut host = HostCoverage::new(Tool::V8, &folder, &work.path().join("data")).unwrap();
+        let summary = |name: &str| {
+            let total = r#"{"lines":1,"ran":1,"partly":[],"not_run":[]}"#;
+            let off = "[[1,1,4294967295]]";
+            let name = serde_json::to_string(name).unwrap();
+            let summary =
+                format!(r#"{{"last":{{}},"total":{{{name}:{total}}},"off":{{{name}:{off}}}}}"#);
+            summary.into_bytes()
+        };
+        let absolute = work.path().join("outside.js").display().to_string();
+        let names = ["../../outside.js", "src/../../../outside.js", &absolute];
+        for (seq, name) in (1..).zip(names) {
+            assert_eq!(host.add(&[archive(seq, &summary(name))]), None, "{name}");
+            let note = host.note().unwrap();
+            let start = format!("archive {seq}: the summary names ");
+            assert!(
+                note.starts_with(&start) && !note.contains("secret"),
+                "{note}"
+            );
+            assert_eq!(host.taken(), seq);
+        }
+        let own = host.add(&[archive(4, &summary("src/main.js"))]).unwrap();
+        assert_eq!(own.total["src/main.js"].not_called.len(), 1);
     }
 
     /// V8 summaries: `add` skips the archives it took, stops at one whose bytes

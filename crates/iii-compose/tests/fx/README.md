@@ -59,6 +59,8 @@ runs as they were:
   `source` and `build` are new.
 - `observed.json` of `audit`: without the caches that Python made at the start
   (57 files and folders): the driver leaves them out now.
+- `observed.json`: the steps of the cases without their mocks came after all the others, as the check
+  now runs them. The `total` of each place in the list stayed there: the last one is of the whole run.
 - `project.json`: the interface of each other fixture, as above.
 - `effects.json`, `check.json`, `scan.json`: no change.
 
@@ -158,6 +160,67 @@ one time with postgres.js (`src/js.ts`): each of these functions is `confirmed`.
   worker. With no container tool it skips each test and says so. `PG_ADDRESS=<host:port>` and
   `PGPASSWORD` give it an empty server in place of the container. The ignored test of
   `fx_databases.rs` runs it too.
+
+## `peer-e2e`: a worker with a second one of itself
+
+`peer-e2e/mirror/` uses the store of a second `mirror`, on another engine: its `cases.json` has a `peer`
+fixture.
+
+| Function | What it shows | Grade |
+|----------|---------------|-------|
+| `get` | The peer runs the last line of the function, and no case does. | `declared`; with a case that runs the line, `confirmed` |
+| `ask` | The case passes only when the peer answers, with its own configuration. | `confirmed` |
+| `word` | A mock on the engine of the peer answers bad data in the first run of the case, and the peer answers in the second one. | `confirmed`: only the mock runs one of its lines |
+| `silent` | It asks the store on the connection of the start, with no type. | `unknown`, with an ERROR |
+| `later` | The peer sends an event 200 ms after the answer, and the event writes a file: it is of this case. | `unknown`, with an ERROR |
+| `after` | The event does not reach the case after it. | `declared` for the use of `silent`, which can be late work of it; with no case of `silent`, `confirmed` |
+
+At its start the peer also writes a file, calls a function that the engine refuses, calls a function that
+nobody has, and registers three functions more: the check of `mirror` says none of it.
+
+`cargo test -p iii --test fx_check_peer -- --ignored --nocapture --test-threads 1` runs `fx::check` on it
+in microVMs. It needs KVM or HVF, the network and `III_FX_SANDBOX_ADAPTER`.
+
+## `service-e2e`: servers from an image
+
+Four workers whose `cases.json` has `service` fixtures. The check counts connections and bytes, so no grade
+depends on the protocol.
+
+`service-e2e/notes-redis/` has one function per answer, on two connections to Redis that the start opens:
+
+| Function | Its type | What its case does | Grade |
+|----------|----------|--------------------|-------|
+| `put`, `get`, `expire` | `Connect` | A command. `get` runs also with Redis `down`. | `confirmed` |
+| `read-table` | `Read` of a table | A command. | `declared`: a service shows no table |
+| `length` | None | Nothing of Redis. | `confirmed`, when no use is unclear |
+| `remove-untyped` | None | A command (`cases/untyped.json`). | `unknown`, with an ERROR; `length` is `declared` |
+| `remove-later` | None | A command 0.7 s after its answer, in the case of `length` (`cases/late.json`). | not `confirmed`; `length` is `unknown` |
+| `remove-silently` | None | A command on a connection that ended with a `down` (`cases/down.json`), or that comes after it (`cases/after-down.json`). The client refuses it by itself, and the function hides the error. | `unknown`, with an ERROR: the run with Redis up shows the use |
+| `remove-unread` | None | The same with a client that does not look at the end (`cases/untyped.json`). | `unknown`, with an ERROR |
+| `wait-expired` | None | Waits for a message of the server (`cases/message.json`). | `declared` |
+
+`service-e2e/shop/` uses `mysql2` over TLS and `amqplib`: each function is `confirmed`. With the heartbeat of
+RabbitMQ (`cases/heartbeat.json`), the function with no type is not. `service-e2e/tunnel/` has a Redis behind an SSH server.
+`service-e2e/api/` sends a GET and a POST, each with the type `Get`, to an HTTP server: both are `confirmed`, with a warning.
+
+- `tests/fx_databases.rs` checks the rule on recorded runs.
+- `cargo test -p iii --test fx_check_service -- --ignored --nocapture --test-threads 1` runs each check in microVMs. It
+  also has an image that looks for a way out of its VM, and images that cannot serve. It needs KVM or HVF, the network
+  and `III_FX_SANDBOX_ADAPTER`.
+
+## `faults-e2e`: operations that the check makes fail
+
+A worker whose `cases.json` has `fails` and `before`. The check runs the cases two times, first without them:
+
+| Function | What the check does | Grade |
+|----------|---------------------|-------|
+| `notes-py::put` | `rename` fails with `ENOSPC` | `confirmed`: it has a type of the file |
+| `notes-py::get` | `read` fails with `EIO`; the check writes the file before a call | `confirmed` |
+| `notes-py::size` | `start_thread` fails with `EAGAIN` | `declared`: no type is of a thread, so its line for the error does not count |
+
+`cargo test -p iii --test fx_check_faults -- --ignored --nocapture --test-threads 1` checks it in a microVM and in
+a jail. Each check writes the `interface.json` of the folder byte for byte, on x86_64 and on aarch64.
+`FX_FAULTS_BLESS=1` writes it again. `in_a_vm` or `in_a_jail` at the end runs one of the two.
 
 ## `fx::generate`
 

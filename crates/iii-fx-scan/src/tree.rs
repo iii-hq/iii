@@ -127,6 +127,13 @@ impl<'a> N<'a> {
         self.node.end_byte()
     }
 
+    /// Only white space is before the node on its line.
+    pub(crate) fn starts_its_line(self) -> bool {
+        let before = self.code[..self.start()].iter().rev();
+        let mut before = before.skip_while(|b| b.is_ascii_whitespace() && **b != b'\n');
+        before.next().is_none_or(|b| *b == b'\n')
+    }
+
     pub(crate) fn first_line(self) -> usize {
         self.node.start_position().row + 1
     }

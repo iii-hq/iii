@@ -40,6 +40,7 @@ use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
+use iii_fx_coverage::shims::NO_COUNTS;
 use iii_fx_coverage::{
     Archive, BuildAdditions, HostCoverage, READ_CHUNK, RustBuild, Snapshot, Tool, build_additions,
     confirm_command, decode_read, install_command, prepare_command, read_commands, read_manifest,
@@ -188,14 +189,18 @@ impl Run {
         (out.status.success(), text)
     }
 
-    fn exec(&self, command: &[String], dir: &Path, env: &[(String, String)]) {
-        let status = (self.tools.command(&command[0], None))
+    /// Runs `command`, and gives its error output.
+    fn exec(&self, command: &[String], dir: &Path, env: &[(String, String)]) -> String {
+        let out = (self.tools.command(&command[0], None))
             .args(&command[1..])
             .current_dir(dir)
             .envs(env.iter().cloned())
-            .status()
+            .stdout(Stdio::inherit())
+            .output()
             .unwrap_or_else(|error| panic!("cannot run {}: {error}", command[0]));
-        assert!(status.success(), "{command:?} failed");
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{command:?} failed:\n{said}");
+        said
     }
 
     /// Adds the `node` of this machine. A version manager can put a script on
@@ -299,7 +304,7 @@ impl Run {
             } else {
                 String::from_utf8(bytes).unwrap()
             });
-            snapshots.push(without_fx(snapshot));
+            snapshots.push(without_fx_and_calls(snapshot));
             reads = reads.max(n);
         }
         (outputs, snapshots, reads)
@@ -470,6 +475,11 @@ fn build_go(run: &Run) -> PathBuf {
 /// The Rust worker of the run, built with its coverage additions, and with
 /// `link` (more objects for the linker).
 fn build_rust(run: &Run, bin: &str, link: &[String]) -> RustBuild {
+    build_rust_log(run, bin, link).0
+}
+
+/// The build, and its output.
+fn build_rust_log(run: &Run, bin: &str, link: &[String]) -> (RustBuild, String) {
     let build = run.path("build");
     let Some(BuildAdditions::Rust(rust)) = build_additions(Tool::Llvm, &build, bin) else {
         panic!("no Rust additions");
@@ -485,9 +495,9 @@ fn build_rust(run: &Run, bin: &str, link: &[String]) -> RustBuild {
     for object in link {
         command.extend(["-C".to_string(), format!("link-arg={object}")]);
     }
-    run.exec(&command, &run.path("work"), &env);
+    let log = run.exec(&command, &run.path("work"), &env);
     let _ = run.program.set(rust.binary.display().to_string());
-    rust
+    (rust, log)
 }
 
 /// The numbers of the lines of `file` that contain `text`.
@@ -657,6 +667,160 @@ fn llvm_write_failure_keeps_the_counters() {
         lines_with(&main, "fx::record")[0],
     ];
     write_failure_keeps_the_counters(&run, Tool::Llvm, &rust.binary, &a_lines, &mut host);
+}
+
+/// The published versions of async-trait whose build changes, with the sum of the crate.
+const ASYNC_TRAITS: [(&str, &str); 4] = [
+    (
+        "0.1.89",
+        "9035ad2d096bed7955a320ee7e2230574d28fd3c3a0f186cbea1ff3c7eed5dbb",
+    ),
+    (
+        "0.1.90",
+        "62a5e99d6b2764d521fa86b22ca32ad96f19ae2427febfd80a131a2e3e9d6ad9",
+    ),
+    (
+        "0.1.91",
+        "ae36dc4177970ef04fde5178d3e2429882def40e57a451f919c098f72baa6cec",
+    ),
+    (
+        "0.1.92",
+        "82f6aeea286b8eb4dd3431a1be1b59d290ace00f5bfd8e2a159bc2a05e2c1667",
+    ),
+];
+
+/// `cargo <args>` in the folder of the worker.
+fn cargo(run: &Run, args: &[&str]) {
+    let command: Vec<String> = ["cargo"]
+        .iter()
+        .chain(args)
+        .map(|a| a.to_string())
+        .collect();
+    run.exec(&command, &run.path("work"), &[]);
+}
+
+/// A worker with a method of `#[async_trait]`, and async-trait `version` in its Cargo.lock.
+/// A lock can also have a yanked version.
+fn async_trait_worker(version: &str, sum: &str) -> Run {
+    let run = Run::empty("llvm-async-trait");
+    let work = run.path("work");
+    fs::create_dir_all(work.join("src")).unwrap();
+    fs::write(
+        work.join("Cargo.toml"),
+        "[package]\nname = \"fxtrait\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\n\n\
+         [dependencies]\nasync-trait = \"0.1.89\"\n\n[workspace]\n",
+    )
+    .unwrap();
+    fs::write(work.join("src/main.rs"), ASYNC_TRAIT_WORKER).unwrap();
+    cargo(
+        &run,
+        &["update", "-p", "async-trait", "--precise", "0.1.92"],
+    );
+    let lock = fs::read_to_string(work.join("Cargo.lock")).unwrap();
+    let newest = ASYNC_TRAITS[3];
+    let pin = |(version, sum): (&str, &str)| {
+        let source = "registry+https://github.com/rust-lang/crates.io-index";
+        format!(
+            "name = \"async-trait\"\nversion = \"{version}\"\nsource = \"{source}\"\nchecksum = \"{sum}\"\n"
+        )
+    };
+    assert_eq!(lock.matches(&pin(newest)).count(), 1, "{lock}");
+    let lock = lock.replace(&pin(newest), &pin((version, sum)));
+    fs::write(work.join("Cargo.lock"), lock).unwrap();
+    run
+}
+
+const ASYNC_TRAIT_WORKER: &str = r#"use std::io::BufRead;
+use std::task::{Context, Waker};
+
+#[async_trait::async_trait]
+trait Keep {
+    async fn keep(&self, urgent: bool);
+}
+
+#[async_trait::async_trait]
+impl Keep for () {
+    async fn keep(&self, urgent: bool) {
+        eprintln!("keep");
+        if urgent {
+            eprintln!("now");
+        }
+    }
+}
+
+fn main() {
+    println!("ready");
+    let keep: &dyn Keep = &();
+    for line in std::io::stdin().lock().lines() {
+        let line = line.unwrap();
+        let mut call = keep.keep(line == "urgent");
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(call.as_mut().poll(&mut context).is_ready());
+        println!("done {line}");
+    }
+}
+"#;
+
+/// Runs the worker two times, and gives the lines of `src/main.rs` that did not run after
+/// each call, with what the build says of async-trait.
+fn lines_of_async_trait(run: &Run) -> ([Vec<u32>; 2], Option<String>) {
+    let (rust, log) = build_rust_log(run, "fxtrait", &[]);
+    let said = log.lines().find_map(|line| line.strip_prefix(NO_COUNTS));
+    run.prepare(Tool::Llvm);
+    let mut host = HostCoverage::new(Tool::Llvm, &run.path("work"), &run.path("host")).unwrap();
+    let mut worker = run.start(Tool::Llvm, Command::new(&rust.binary), &[]);
+    let lines = ["a", "urgent"].map(|call| {
+        worker.call(call);
+        let (ok, output) = run.snapshot(Tool::Llvm, &[]);
+        assert!(ok, "{output}");
+        let snapshot = run.take(&mut host, &output, None).0.unwrap();
+        let total = &snapshot.total["src/main.rs"];
+        total.not_run.iter().map(|(n, _)| *n).collect()
+    });
+    (lines, said.map(str::to_string))
+}
+
+/// The build counts the methods of `#[async_trait]`: a branch that did not run is known.
+#[test]
+#[ignore = "needs cargo, cc, the llvm-tools of rustup, and crates.io"]
+fn llvm_counts_the_methods_of_each_known_async_trait() {
+    for (version, sum) in ASYNC_TRAITS {
+        let run = async_trait_worker(version, sum);
+        let (lines, said) = lines_of_async_trait(&run);
+        assert_eq!(lines, [vec![14], vec![]], "{version}");
+        assert_eq!(said, None, "{version}");
+    }
+}
+
+/// The published source in the workspace: cargo gives rustc a path from the workspace. With
+/// another text, the build does not change it and says so, and no line of the method ran.
+#[test]
+#[ignore = "needs cargo, cc, the llvm-tools of rustup, and crates.io"]
+fn llvm_counts_the_methods_of_an_async_trait_in_the_workspace() {
+    let (version, sum) = ASYNC_TRAITS[3];
+    let run = async_trait_worker(version, sum);
+    let work = run.path("work");
+    cargo(&run, &["vendor", "--locked", "-q", "vendor"]);
+    let mut manifest = fs::read_to_string(work.join("Cargo.toml")).unwrap();
+    manifest.push_str("\n[patch.crates-io]\nasync-trait = { path = \"vendor/async-trait\" }\n");
+    fs::write(work.join("Cargo.toml"), manifest).unwrap();
+    let (lines, said) = lines_of_async_trait(&run);
+    assert_eq!(lines, [vec![14], vec![]]);
+    assert_eq!(said, None);
+
+    let other = async_trait_worker(version, sum);
+    for name in ["Cargo.toml", "Cargo.lock"] {
+        fs::copy(work.join(name), other.path("work").join(name)).unwrap();
+    }
+    fs::rename(work.join("vendor"), other.path("work/vendor")).unwrap();
+    let lib = other.path("work/vendor/async-trait/src/lib.rs");
+    let text = fs::read_to_string(&lib).unwrap();
+    fs::write(&lib, text + "// a later version\n").unwrap();
+    let (lines, said) = lines_of_async_trait(&other);
+    assert_eq!(said.as_deref(), Some(version));
+    for lines in lines {
+        assert!([12, 13, 14].iter().all(|n| lines.contains(n)), "{lines:?}");
+    }
 }
 
 /// The main thread blocks SIGUSR2, so only the snapshot thread of coverage.c
@@ -1721,7 +1885,7 @@ fn v8_archive_cut_in_transfer_is_in_the_next_snapshot() {
     both.extend(&expected(3).last["main.js"]);
     both.sort_unstable();
     both.dedup();
-    let snapshot = without_fx(Some(snapshot)).unwrap();
+    let snapshot = without_fx_and_calls(Some(snapshot)).unwrap();
     assert_eq!(snapshot.last["main.js"], both);
     assert_eq!(snapshot.total, expected(3).total);
     assert!(!Path::new(&archive.path).exists());
@@ -1832,6 +1996,15 @@ fn no_proof(snapshot: &Snapshot) -> bool {
     snapshot.last.is_empty() && total.unknown() && total.ran == 0 && total.partly.is_empty()
 }
 
+/// The fixtures of validate.py have no calls.
+fn without_fx_and_calls(snapshot: Option<Snapshot>) -> Option<Snapshot> {
+    let mut snapshot = without_fx(snapshot);
+    for total in snapshot.iter_mut().flat_map(|one| one.total.values_mut()) {
+        total.not_called.clear();
+    }
+    snapshot
+}
+
 fn numbers(rows: &[(u32, String)]) -> Vec<u32> {
     rows.iter().map(|(n, _)| *n).collect()
 }
@@ -1864,6 +2037,23 @@ fn v8_summary_reads_the_text_of_a_loader_by_its_map() {
         // `quiet(note),` in an arrow, a function on one line, one in a list,
         // and the cases of a `switch`.
         assert_eq!(not_run, [10, 31, 34, 36, 46, 47, 48, 49, 50], "{loader}");
+        // The host finds the calls in what did not run of a line.
+        let mut host = HostCoverage::new(Tool::V8, &run.path("work"), &run.path("host")).unwrap();
+        v8_write(&run, &loader_report(loader, &file, &text));
+        let (ok, output) = run.snapshot(Tool::V8, &[]);
+        assert!(ok, "{output}");
+        let snapshot = run.take(&mut host, &output, None).0.unwrap();
+        let calls = snapshot.total["store.ts"].not_called.iter();
+        let calls: Vec<_> = calls.map(|call| (call.line, &call.name[..])).collect();
+        let quiet = |line| (line, "quiet");
+        let expected = [
+            (10, "appendFileSync"),
+            (27, "appendFileSync"),
+            quiet(31),
+            quiet(34),
+            quiet(36),
+        ];
+        assert_eq!(calls, expected, "{loader}");
     }
 }
 
@@ -1976,6 +2166,33 @@ fn v8_has_the_line_after_a_return_that_did_not_run() {
     let (snapshot, lost) = v8_with("v8-return", "", save, false);
     assert_eq!(lost, "");
     assert_eq!(numbers(&snapshot.total["save.js"].not_run), [6, 10]);
+}
+
+/// A line can run with a call on it that did not.
+#[test]
+#[ignore = "needs node on PATH"]
+fn v8_has_the_calls_that_did_not_run() {
+    let save = "const keep = (x) => x\nmodule.exports = (a) => {\n  a || keep(1)\n  a && keep(2)\n  \
+                keep(a ?? keep(3))\n  keep(a ? keep(4) : keep(5))\n  a.b?.keep(6)\n  \
+                a && String(7); keep(8)\n  void [].map((x) => keep(9))\n  if (a) keep(10)\n  \
+                return keep(a && x)\n}\n";
+    let (snapshot, lost) = v8_with("v8-calls", "", save, false);
+    assert_eq!(lost, "");
+    let total = &snapshot.total["save.js"];
+    let calls = total
+        .not_called
+        .iter()
+        .map(|call| (call.line, &call.name[..]));
+    let calls: Vec<_> = calls.collect();
+    let keep = |line| (line, "keep");
+    let method = (7, ".keep");
+    assert_eq!(
+        calls,
+        [keep(4), keep(5), keep(6), method, keep(9), keep(10)]
+    );
+    // The lines are as before.
+    assert_eq!(numbers(&total.partly), [4, 5, 6, 7, 8, 9, 10, 11]);
+    assert_eq!(numbers(&total.not_run), [0; 0]);
 }
 
 /// The same with the text of a loader: the count after the `??` is no proof. A

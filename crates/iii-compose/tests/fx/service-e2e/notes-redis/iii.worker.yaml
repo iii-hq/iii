@@ -1,0 +1,8 @@
+iii: v1
+name: notes-redis
+language: typescript
+manifest: package.json
+description: One function per answer of fx::check about a Redis that is a service of its cases.
+
+scripts:
+  start: node src/worker.ts

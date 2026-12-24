@@ -29,6 +29,13 @@
 //! raw profiles since the start (`s<n>.total.json`), and the export of the
 //! merge of the raw profiles of snapshots 3 and 4 (`s34.last.json`).
 //!
+//! `llvm-no-count/` has a Rust worker with code that rustc 1.97.1 does not
+//! count, and the `llvm-cov export` of its run with no argument (`total.json`).
+//!
+//! `llvm-calls/one_line.rs` has a program for the calls of a Rust file, and `one_line.json` the
+//! segments of its functions from `llvm-cov export`, with rustc 1.97.1 and 1.100.1: `off` is the
+//! run with no argument, `on` the run with one.
+//!
 //! The JSON is compact, with the files sorted, as the crate writes it.
 
 use std::fs;
@@ -65,8 +72,17 @@ fn source_of(worker: &str) -> impl Fn(&str) -> Vec<String> {
     }
 }
 
+/// The snapshot without its calls: validate.py does not have them.
+fn without_calls(mut snapshot: Option<Snapshot>) -> Option<Snapshot> {
+    for total in snapshot.iter_mut().flat_map(|one| one.total.values_mut()) {
+        total.not_called.clear();
+    }
+    snapshot
+}
+
 /// The snapshot equals the expected one, as a value and as text.
 fn assert_same(snapshot: &Option<Snapshot>, expected_file: &str) {
+    let snapshot = &without_calls(snapshot.clone());
     let expected = read(expected_file);
     let expected = expected.trim_end();
     assert_eq!(
@@ -219,11 +235,11 @@ fn llvm_last_of_two_archives_is_the_last_of_the_merge_of_their_raws() {
     for n in 1..=2 {
         let snapshot = host.add(&[archive(n)]);
         assert_eq!(
-            snapshot,
+            without_calls(snapshot),
             expected(&format!("s{n}.last"), &format!("s{n}.total"))
         );
     }
-    let both = host.add(&[archive(3), archive(4)]);
+    let both = without_calls(host.add(&[archive(3), archive(4)]));
     let merged = expected("s34.last", "s4.total");
     assert_eq!(both, merged);
     // Lines that ran in snapshot 3 (call `bb`) and in 4 (call `a`) only.
@@ -261,6 +277,28 @@ fn llvm_snapshots_are_the_ones_of_validate_py() {
         assert_same(&snapshot, &format!("llvm/s{n}.raw.json"));
         assert_same(&without_fx(snapshot), &format!("llvm/s{n}.json"));
     }
+}
+
+/// Code that the build does not count is code that did not run: the body of a
+/// method of `#[async_trait]`, also on one line, of an `async fn` with
+/// `#[instrument]`, and in `stream!`. A `cfg` that is off has no code.
+#[test]
+fn llvm_code_with_no_count_did_not_run() {
+    let work = tempfile::tempdir().unwrap();
+    let worker = fixture("llvm-no-count/worker");
+    let mut host = HostCoverage::new(Tool::Llvm, &worker, &work.path().join("host")).unwrap();
+    let export = export_at("llvm-no-count/total.json", "llvm-no-count/worker");
+    let files = [("./last.json", export.clone()), ("./total.json", export)];
+    let snapshot = host.add(&[llvm_archive(1, &files)]).unwrap();
+    let total = &snapshot.total["src/main.rs"];
+    let lines = |lines: &[(u32, String)]| lines.iter().map(|(n, _)| *n).collect::<Vec<_>>();
+    assert_eq!(lines(&total.partly), [8]);
+    let not_run = [3, 4, 9, 16, 22, 23, 24, 31, 32, 40];
+    assert_eq!(lines(&total.not_run), not_run);
+    // The other ones have the count 0.
+    assert_eq!(total.no_count, not_run[3..]);
+    let last = &snapshot.last["src/main.rs"];
+    assert!(last.contains(&8) && not_run.iter().all(|n| !last.contains(n)));
 }
 
 /// The parts of the VM side that the fixes of the crate did not change are the

@@ -451,8 +451,9 @@ impl<'a> Search<'_, 'a> {
         }
     }
 
-    /// Adds the functions that `value` surely gives: a closure, or the name of
-    /// a function, also through a local name and the callers of the function.
+    /// Adds the functions that `value` surely gives: a closure (not one that has
+    /// ended, see [`super::ended`]), or the name of a function, also through a
+    /// local name and the callers of the function.
     /// False when it stops before the last value (see [`MOST_VALUES`]).
     pub(super) fn evidence(&mut self, file: usize, value: N<'a>, depth: usize) -> bool {
         if !self.functions.insert(span_of(file, value)) {
@@ -463,7 +464,7 @@ impl<'a> Search<'_, 'a> {
         };
         let mut all = true;
         for node in value.walk() {
-            if node.kind() == "closure_expression" {
+            if node.kind() == "closure_expression" && !self.has_ended(file, node) {
                 self.code.push((file, node));
             }
             if !node.is(&["identifier", "scoped_identifier"])
@@ -529,11 +530,11 @@ fn place_name(field: &str) -> &str {
     if of_tuple { "0" } else { field }
 }
 
-fn in_tokens(node: N) -> bool {
+pub(super) fn in_tokens(node: N) -> bool {
     node.parent().is_some_and(|p| p.kind() == "token_tree")
 }
 
-fn follows_dot(node: N) -> bool {
+pub(super) fn follows_dot(node: N) -> bool {
     node.prev_sibling()
         .is_some_and(|before| before.kind() == ".")
 }

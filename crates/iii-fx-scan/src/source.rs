@@ -657,7 +657,7 @@ pub(crate) fn attributes(item: N) -> Vec<N> {
 }
 
 /// Test code: `#[cfg(test)]`, or a test function (`#[test]`, `#[tokio::test]`).
-fn test_item(attributes: &[N]) -> bool {
+pub(crate) fn test_item(attributes: &[N]) -> bool {
     attributes.iter().any(|a| {
         let path = a.named().first().map(|p| p.text()).unwrap_or_default();
         path == "test" || path.ends_with("::test")
@@ -713,13 +713,17 @@ pub(crate) fn conditional(item: N) -> bool {
 /// Some normal builds have the part `node`, and others do not: `#[cfg(unix)]`,
 /// and not `#[cfg(not(test))]`.
 pub(crate) fn sometimes(node: N) -> bool {
-    let all = attributes(node);
+    sometimes_by(&attributes(node))
+}
+
+/// [`sometimes`], by the attributes of the part.
+pub(crate) fn sometimes_by(all: &[N]) -> bool {
     let by_macro = all.iter().any(|a| {
         let parts = a.named();
         parts.first().is_some_and(|p| p.text() == "cfg_attr")
             && a.walk().any(|token| token.text() == "cfg")
     });
-    by_macro || cfgs(&all).any(|list| !predicates(list).iter().any(|p| always(p)))
+    by_macro || cfgs(all).any(|list| !predicates(list).iter().any(|p| always(p)))
 }
 
 /// The predicate is true in each normal build: `not(test)`, `all()`.
@@ -1081,9 +1085,21 @@ fn in_bodies(item: N, dir: &Path, out: &mut Vec<Next>) {
 }
 
 pub(crate) fn parse_rust(path: &Path, code: &[u8]) -> Result<Tree> {
+    parse_as(&Language::new(tree_sitter_rust::LANGUAGE), path, code)
+}
+
+/// The tree of a file, by its suffix; `None` when the scan does not read it.
+pub(crate) fn parse(path: &Path, code: &[u8]) -> Result<Option<Tree>> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let of = language_of(suffix(&name));
+    of.map(|(_, grammar)| parse_as(&grammar, path, code))
+        .transpose()
+}
+
+fn parse_as(grammar: &Language, path: &Path, code: &[u8]) -> Result<Tree> {
     let mut parser = Parser::new();
     parser
-        .set_language(&Language::new(tree_sitter_rust::LANGUAGE))
+        .set_language(grammar)
         .with_context(|| format!("the grammar of {}", path.display()))?;
     parser
         .parse(code, None)

@@ -151,6 +151,7 @@
 //! differ from it where it lost data or said a failed snapshot was good.
 
 mod build;
+mod calls;
 mod host;
 mod snapshot;
 #[cfg(all(test, unix))]
@@ -167,7 +168,7 @@ pub use build::{
 };
 pub use host::{ARCHIVE_BUDGET, GoTotals, HostCoverage, LINES_BUDGET, go_lines, llvm_lines};
 pub use snapshot::{
-    FileTotal, Lines, Snapshot, is_fx_file, result, skip_line, source_lines, without_fx,
+    FileTotal, Lines, NotCalled, Snapshot, is_fx_file, result, skip_line, source_lines, without_fx,
 };
 pub use vm::{
     Archive, FAILED, Manifest, READ_CHUNK, confirm_command, decode_read, install_command,

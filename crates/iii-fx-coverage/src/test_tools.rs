@@ -22,7 +22,7 @@ use std::process::{Command, Stdio};
 
 /// The tools of the machine that a script finds. None of them installs a
 /// program.
-const COMMON: &str = "base64 cat chmod cp echo grep gzip head ln ls mkdir mkfifo mv rm sed \
+const COMMON: &str = "base64 cat chmod cp echo grep gzip head ln ls mkdir mkfifo mktemp mv rm sed \
                       sha256sum sleep sort tail tar tee touch tr wc";
 
 /// The path on this machine of a tool of [`COMMON`].
@@ -91,11 +91,15 @@ impl Tools {
         self.root.join("bin")
     }
 
-    /// `PATH`, with the programs of `stubs` first, and the home folders.
+    /// `PATH`, with the programs of `stubs` first, and the home folders. The scripts run on Linux in a
+    /// check: the `tar` of a Mac adds a file `._<name>` for the attributes of each file, without this.
     pub fn env(&self, stubs: Option<&Path>) -> Vec<(String, String)> {
         let folders = stubs.map(Path::to_path_buf).into_iter().chain([self.bin()]);
         let path = std::env::join_paths(folders).unwrap();
-        let mut env = vec![("PATH".to_string(), path.into_string().unwrap())];
+        let mut env = vec![
+            ("PATH".to_string(), path.into_string().unwrap()),
+            ("COPYFILE_DISABLE".to_string(), "1".to_string()),
+        ];
         for (key, folder) in [
             ("HOME", "home"),
             ("RUSTUP_HOME", "rustup"),

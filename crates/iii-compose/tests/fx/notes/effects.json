@@ -113,15 +113,22 @@
       "cases": 2,
       "stopped": true,
       "lines": {
-        "src/main.rs": "129,157-160,162-166,168-169,171,173,176-178,180"
+        "src/main.rs": "129,157-160,162-163,168-169,171,173,176-178,180"
       },
       "mocks": {
         "given": 2,
         "used": 2,
         "new_lines": {
-          "src/main.rs": "163-166,168-169,171,173,176-178"
+          "src/main.rs": "163,168-169,171,173,176-178"
         }
       },
+      "with_faults": [
+        {
+          "case": "`the feed does not have the note`",
+          "file": "src/main.rs",
+          "lines": "164-166"
+        }
+      ],
       "not_reached": {
         "src/main.rs": "172,175"
       }
@@ -138,7 +145,7 @@
       },
       "src/main.rs": {
         "lines": 75,
-        "ran": 71,
+        "ran": 68,
         "partly": [
           {
             "line": 62,
@@ -150,6 +157,18 @@
           }
         ],
         "not_run": [
+          {
+            "line": 164,
+            "code": "return Ok(PullOutput {"
+          },
+          {
+            "line": 165,
+            "code": "id: input.id,"
+          },
+          {
+            "line": 166,
+            "code": "pulled: false,"
+          },
           {
             "line": 172,
             "code": ".map_err(|e| Error::Handler(e.to_string()))?;"

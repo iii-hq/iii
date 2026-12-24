@@ -827,27 +827,35 @@
     {
       "function": "orders::get",
       "case": "the database accepts",
-      "with_mocks": false,
-      "ok": false,
+      "with_mocks": true,
+      "ok": true,
       "found": [
         {
           "protocol": "tcp",
           "host": "pg.orders.internal",
           "port": 5432,
-          "action": "refused",
+          "action": "forwarded",
           "count": 1
         }
       ],
       "dns_only": [],
       "files": [],
-      "requests": [],
+      "requests": [
+        {
+          "type": "tcp",
+          "host": "pg.orders.internal",
+          "port": 5432,
+          "mock": 0,
+          "sent": 0
+        }
+      ],
       "calls": [],
       "delivered": [],
       "mocked": [],
-      "used": [],
+      "used": [0],
       "snapshot": {
         "last": {
-          "worker.ts": [29, 30, 31, 35, 38, 58, 59]
+          "worker.ts": [29, 30, 31, 32, 33, 35, 38, 58, 59, 60]
         },
         "total": {
           "worker.ts": {
@@ -976,37 +984,29 @@
       }
     },
     {
-      "function": "orders::get",
-      "case": "the database accepts",
-      "with_mocks": true,
-      "ok": true,
+      "function": "orders::track",
+      "case": "case 3",
+      "with_mocks": false,
+      "ok": false,
       "found": [
         {
           "protocol": "tcp",
-          "host": "pg.orders.internal",
-          "port": 5432,
-          "action": "forwarded",
+          "host": "api.shipfast.example",
+          "port": 443,
+          "action": "refused",
           "count": 1
         }
       ],
       "dns_only": [],
       "files": [],
-      "requests": [
-        {
-          "type": "tcp",
-          "host": "pg.orders.internal",
-          "port": 5432,
-          "mock": 0,
-          "sent": 0
-        }
-      ],
+      "requests": [],
       "calls": [],
       "delivered": [],
       "mocked": [],
-      "used": [0],
+      "used": [],
       "snapshot": {
         "last": {
-          "worker.ts": [29, 30, 31, 32, 33, 35, 38, 58, 59, 60]
+          "worker.ts": [64, 65]
         },
         "total": {
           "worker.ts": {
@@ -1130,14 +1130,14 @@
       }
     },
     {
-      "function": "orders::track",
-      "case": "case 3",
+      "function": "orders::notify",
+      "case": "case 4",
       "with_mocks": false,
       "ok": false,
       "found": [
         {
           "protocol": "tcp",
-          "host": "api.shipfast.example",
+          "host": "sms.gateway.example",
           "port": 443,
           "action": "refused",
           "count": 1
@@ -1152,7 +1152,7 @@
       "used": [],
       "snapshot": {
         "last": {
-          "worker.ts": [64, 65]
+          "worker.ts": [70, 71, 72]
         },
         "total": {
           "worker.ts": {
@@ -1275,15 +1275,15 @@
       }
     },
     {
-      "function": "orders::notify",
-      "case": "case 4",
+      "function": "orders::create",
+      "case": "case 5",
       "with_mocks": false,
       "ok": false,
       "found": [
         {
           "protocol": "tcp",
-          "host": "sms.gateway.example",
-          "port": 443,
+          "host": "pg.orders.internal",
+          "port": 5432,
           "action": "refused",
           "count": 1
         }
@@ -1297,7 +1297,7 @@
       "used": [],
       "snapshot": {
         "last": {
-          "worker.ts": [70, 71, 72]
+          "worker.ts": [29, 30, 31, 35, 38, 81, 82, 87]
         },
         "total": {
           "worker.ts": {
@@ -1418,21 +1418,19 @@
       }
     },
     {
-      "function": "orders::create",
-      "case": "case 5",
+      "function": "orders::save-draft",
+      "case": "case 6",
       "with_mocks": false,
-      "ok": false,
-      "found": [
+      "ok": true,
+      "found": [],
+      "dns_only": [],
+      "files": [
         {
-          "protocol": "tcp",
-          "host": "pg.orders.internal",
-          "port": 5432,
-          "action": "refused",
-          "count": 1
+          "access": "write",
+          "path": "/work/data/drafts/ord_1.json",
+          "detail": "created"
         }
       ],
-      "dns_only": [],
-      "files": [],
       "requests": [],
       "calls": [],
       "delivered": [],
@@ -1440,7 +1438,7 @@
       "used": [],
       "snapshot": {
         "last": {
-          "worker.ts": [29, 30, 31, 35, 38, 81, 82, 87]
+          "worker.ts": [93, 94, 95, 96]
         },
         "total": {
           "worker.ts": {
@@ -1560,19 +1558,13 @@
       }
     },
     {
-      "function": "orders::save-draft",
-      "case": "case 6",
+      "function": "orders::read-draft",
+      "case": "case 7",
       "with_mocks": false,
       "ok": true,
       "found": [],
       "dns_only": [],
-      "files": [
-        {
-          "access": "write",
-          "path": "/work/data/drafts/ord_1.json",
-          "detail": "created"
-        }
-      ],
+      "files": [],
       "requests": [],
       "calls": [],
       "delivered": [],
@@ -1580,7 +1572,7 @@
       "used": [],
       "snapshot": {
         "last": {
-          "worker.ts": [93, 94, 95, 96]
+          "worker.ts": [99, 100, 101]
         },
         "total": {
           "worker.ts": {
@@ -1693,13 +1685,27 @@
       }
     },
     {
-      "function": "orders::read-draft",
-      "case": "case 7",
+      "function": "orders::export",
+      "case": "case 8",
       "with_mocks": false,
-      "ok": true,
-      "found": [],
+      "ok": false,
+      "found": [
+        {
+          "protocol": "tcp",
+          "host": "sftp.partner.example",
+          "port": 22,
+          "action": "refused",
+          "count": 1
+        }
+      ],
       "dns_only": [],
-      "files": [],
+      "files": [
+        {
+          "access": "write",
+          "path": "/work/data/export.csv",
+          "detail": "created"
+        }
+      ],
       "requests": [],
       "calls": [],
       "delivered": [],
@@ -1707,7 +1713,7 @@
       "used": [],
       "snapshot": {
         "last": {
-          "worker.ts": [99, 100, 101]
+          "worker.ts": [29, 30, 31, 35, 105, 106, 107]
         },
         "total": {
           "worker.ts": {
@@ -1817,25 +1823,17 @@
       }
     },
     {
-      "function": "orders::export",
-      "case": "case 8",
+      "function": "orders::clear-drafts",
+      "case": "case 9",
       "with_mocks": false,
-      "ok": false,
-      "found": [
-        {
-          "protocol": "tcp",
-          "host": "sftp.partner.example",
-          "port": 22,
-          "action": "refused",
-          "count": 1
-        }
-      ],
+      "ok": true,
+      "found": [],
       "dns_only": [],
       "files": [
         {
-          "access": "write",
-          "path": "/work/data/export.csv",
-          "detail": "created"
+          "access": "delete",
+          "path": "/work/data/drafts/ord_1.json",
+          "detail": "deleted"
         }
       ],
       "requests": [],
@@ -1845,7 +1843,7 @@
       "used": [],
       "snapshot": {
         "last": {
-          "worker.ts": [29, 30, 31, 35, 105, 106, 107]
+          "worker.ts": [112, 113, 114, 115, 117]
         },
         "total": {
           "worker.ts": {
@@ -1953,27 +1951,21 @@
       }
     },
     {
-      "function": "orders::clear-drafts",
-      "case": "case 9",
+      "function": "orders::add-note",
+      "case": "case 10",
       "with_mocks": false,
       "ok": true,
       "found": [],
       "dns_only": [],
-      "files": [
-        {
-          "access": "delete",
-          "path": "/work/data/drafts/ord_1.json",
-          "detail": "deleted"
-        }
-      ],
+      "files": [],
       "requests": [],
-      "calls": [],
+      "calls": ["notes::save", "audit::log"],
       "delivered": [],
       "mocked": [],
       "used": [],
       "snapshot": {
         "last": {
-          "worker.ts": [112, 113, 114, 115, 117]
+          "worker.ts": [121, 122, 123, 124]
         },
         "total": {
           "worker.ts": {
@@ -2076,21 +2068,21 @@
       }
     },
     {
-      "function": "orders::add-note",
-      "case": "case 10",
+      "function": "orders::summary",
+      "case": "case 11",
       "with_mocks": false,
       "ok": true,
       "found": [],
       "dns_only": [],
       "files": [],
       "requests": [],
-      "calls": ["notes::save", "audit::log"],
+      "calls": ["notes::get"],
       "delivered": [],
       "mocked": [],
       "used": [],
       "snapshot": {
         "last": {
-          "worker.ts": [121, 122, 123, 124]
+          "worker.ts": [128, 129]
         },
         "total": {
           "worker.ts": {
@@ -2189,21 +2181,21 @@
       }
     },
     {
-      "function": "orders::summary",
-      "case": "case 11",
+      "function": "orders::reserve",
+      "case": "case 12",
       "with_mocks": false,
       "ok": true,
       "found": [],
       "dns_only": [],
       "files": [],
       "requests": [],
-      "calls": ["notes::get"],
+      "calls": ["stock::reserve"],
       "delivered": [],
       "mocked": [],
       "used": [],
       "snapshot": {
         "last": {
-          "worker.ts": [128, 129]
+          "worker.ts": [133, 134]
         },
         "total": {
           "worker.ts": {
@@ -2300,21 +2292,21 @@
       }
     },
     {
-      "function": "orders::reserve",
-      "case": "case 12",
+      "function": "orders::remember",
+      "case": "case 13",
       "with_mocks": false,
       "ok": true,
       "found": [],
       "dns_only": [],
       "files": [],
       "requests": [],
-      "calls": ["stock::reserve"],
+      "calls": ["state::set", "state::get"],
       "delivered": [],
       "mocked": [],
       "used": [],
       "snapshot": {
         "last": {
-          "worker.ts": [133, 134]
+          "worker.ts": [138, 141, 142, 143]
         },
         "total": {
           "worker.ts": {
@@ -2409,21 +2401,47 @@
       }
     },
     {
-      "function": "orders::remember",
-      "case": "case 13",
-      "with_mocks": false,
-      "ok": true,
-      "found": [],
+      "function": "orders::ship",
+      "case": "the carrier accepts",
+      "with_mocks": true,
+      "ok": false,
+      "found": [
+        {
+          "protocol": "tcp",
+          "host": "carrier.mock",
+          "port": 8080,
+          "action": "forwarded",
+          "count": 1
+        },
+        {
+          "protocol": "tcp",
+          "host": "sms.gateway.example",
+          "port": 443,
+          "action": "refused",
+          "count": 1
+        }
+      ],
       "dns_only": [],
       "files": [],
-      "requests": [],
-      "calls": ["state::set", "state::get"],
+      "requests": [
+        {
+          "type": "http",
+          "host": "carrier.mock",
+          "port": 8080,
+          "method": "POST",
+          "path": "/v1/shipments",
+          "query": "",
+          "status": 201,
+          "mock": 0
+        }
+      ],
+      "calls": ["notes::save"],
       "delivered": [],
       "mocked": [],
-      "used": [],
+      "used": [0],
       "snapshot": {
         "last": {
-          "worker.ts": [138, 141, 142, 143]
+          "worker.ts": [151, 152, 153, 156, 157, 158]
         },
         "total": {
           "worker.ts": {
@@ -2512,28 +2530,39 @@
     },
     {
       "function": "orders::ship",
-      "case": "the carrier accepts",
-      "with_mocks": false,
-      "ok": false,
+      "case": "the carrier is down",
+      "with_mocks": true,
+      "ok": true,
       "found": [
         {
           "protocol": "tcp",
           "host": "carrier.mock",
           "port": 8080,
-          "action": "refused",
+          "action": "forwarded",
           "count": 1
         }
       ],
       "dns_only": [],
       "files": [],
-      "requests": [],
+      "requests": [
+        {
+          "type": "http",
+          "host": "carrier.mock",
+          "port": 8080,
+          "method": "POST",
+          "path": "/v1/shipments",
+          "query": "",
+          "status": 500,
+          "mock": 0
+        }
+      ],
       "calls": [],
       "delivered": [],
       "mocked": [],
-      "used": [],
+      "used": [0],
       "snapshot": {
         "last": {
-          "worker.ts": [151, 152]
+          "worker.ts": [151, 152, 153, 154]
         },
         "total": {
           "worker.ts": {
@@ -2620,237 +2649,248 @@
       }
     },
     {
-      "function": "orders::ship",
-      "case": "the carrier accepts",
-      "with_mocks": true,
-      "ok": false,
-      "found": [
-        {
-          "protocol": "tcp",
-          "host": "carrier.mock",
-          "port": 8080,
-          "action": "forwarded",
-          "count": 1
-        },
-        {
-          "protocol": "tcp",
-          "host": "sms.gateway.example",
-          "port": 443,
-          "action": "refused",
-          "count": 1
-        }
-      ],
-      "dns_only": [],
-      "files": [],
-      "requests": [
-        {
-          "type": "http",
-          "host": "carrier.mock",
-          "port": 8080,
-          "method": "POST",
-          "path": "/v1/shipments",
-          "query": "",
-          "status": 201,
-          "mock": 0
-        }
-      ],
-      "calls": ["notes::save"],
-      "delivered": [],
-      "mocked": [],
-      "used": [0],
-      "snapshot": {
-        "last": {
-          "worker.ts": [151, 152, 153, 156, 157, 158]
-        },
-        "total": {
-          "worker.ts": {
-            "lines": 116,
-            "ran": 71,
-            "partly": [
-              [43, "await pg() satisfies Fx<Connect<Pg>>"],
-              [44, "} catch (e) {"],
-              [
-                65,
-                "const res = await fetch(`https://api.shipfast.example/v1/track/${id}`) satisfies Fx<Get<ShipFast>>"
-              ],
-              [
-                72,
-                "await fetch('https://sms.gateway.example/send', { method: 'POST', body: id }) satisfies Fx<Post<Sms>>"
-              ],
-              [82, "if (country === 'BR') {"],
-              [87, "await pg() satisfies Fx<Write<Orders>>"],
-              [107, "await connect('sftp.partner.example', 22) satisfies Fx<Connect<Sftp>>"],
-              [153, "if (!res.ok) {"],
-              [
-                158,
-                "await fetch('https://sms.gateway.example/send', { method: 'POST', body: tracking }) satisfies Fx<Post<Sms>>"
-              ],
-              [179, "iii.registerFunction('orders::cache-health', async () => {"],
-              [190, "iii.registerFunction('orders::fulfil', async ({ id }) => {"]
-            ],
-            "not_run": [
-              [66, "return res.json()"],
-              [74, "if (channel === 'email') {"],
-              [75, "await connect('smtp.mail.example', 587) satisfies Fx<Connect<Smtp>>"],
-              [77, "return { sent: channel }"],
-              [
-                83,
-                "await fetch('https://api.fiscal.example/nfe', { method: 'POST', body: id }) satisfies Fx<Post<Fiscal>>"
-              ],
-              [84, "const note = { tenant: 'fiscal', id, text: 'nfe sent' }"],
-              [85, "await iii.call({ function_id: 'notes::save', payload: note })"],
-              [
-                88,
-                "await fetch('https://api.shipfast.example/v1/shipments', { method: 'POST', body: id }) satisfies Fx<Post<ShipFast>>"
-              ],
-              [89, "return { id }"],
-              [108, "return { id }"],
-              [154, "return { id, shipped: false }"],
-              [159, "return { id, tracking }"],
-              [166, "function ask(host: string, port: number, line: string): Promise<string> {"],
-              [167, "return new Promise((resolve, reject) => {"],
-              [168, "const socket = net.connect(port, host, () => socket.write(line))"],
-              [169, "socket.once('data', (data) => {"],
-              [170, "socket.destroy()"],
-              [171, "resolve(data.toString())"],
-              [173, "socket.on('close', () => reject(new Error(`${host} closed the connection`)))"],
-              [174, "socket.on('error', reject)"],
-              [
-                180,
-                "const answer = await ask('cache.orders.internal', 6379, 'PING\\r\\n') satisfies Fx<Connect<Cache>>"
-              ],
-              [181, "if (answer.trim() !== '+PONG') {"],
-              [182, "return { cache: 'down' }"],
-              [184, "await appendFile(`${DATA}/health.log`, 'the cache is up\\n') satisfies Fx<Write<HealthLog>>"],
-              [185, "return { cache: 'up' }"],
-              [191, "const text = await readFile(`${DATA}/drafts/${id}.json`, 'utf8') satisfies Fx<Read<Drafts>>"],
-              [192, "const { sku, qty } = JSON.parse(text)"],
-              [
-                193,
-                "const stock = (await iii.call({ function_id: 'stock::reserve', payload: { sku, qty } })) as { reserved: number }"
-              ],
-              [194, "if (stock.reserved > 100) {"],
-              [195, "return { id, fulfilled: false, why: 'too many are reserved' }"],
-              [197, "await pg() satisfies Fx<Write<Orders>>"],
-              [198, "const url = `${CARRIER}/v1/shipments?service=express`"],
-              [199, "const res = await fetch(url, { method: 'POST', body: id }) satisfies Fx<Post<Carrier>>"],
-              [200, "return { id, fulfilled: res.ok }"]
-            ]
-          }
-        }
-      }
-    },
-    {
-      "function": "orders::ship",
-      "case": "the carrier is down",
-      "with_mocks": false,
-      "ok": false,
-      "found": [
-        {
-          "protocol": "tcp",
-          "host": "carrier.mock",
-          "port": 8080,
-          "action": "refused",
-          "count": 1
-        }
-      ],
-      "dns_only": [],
-      "files": [],
-      "requests": [],
-      "calls": [],
-      "delivered": [],
-      "mocked": [],
-      "used": [],
-      "snapshot": {
-        "last": {
-          "worker.ts": [151, 152]
-        },
-        "total": {
-          "worker.ts": {
-            "lines": 116,
-            "ran": 71,
-            "partly": [
-              [43, "await pg() satisfies Fx<Connect<Pg>>"],
-              [44, "} catch (e) {"],
-              [
-                65,
-                "const res = await fetch(`https://api.shipfast.example/v1/track/${id}`) satisfies Fx<Get<ShipFast>>"
-              ],
-              [
-                72,
-                "await fetch('https://sms.gateway.example/send', { method: 'POST', body: id }) satisfies Fx<Post<Sms>>"
-              ],
-              [82, "if (country === 'BR') {"],
-              [87, "await pg() satisfies Fx<Write<Orders>>"],
-              [107, "await connect('sftp.partner.example', 22) satisfies Fx<Connect<Sftp>>"],
-              [153, "if (!res.ok) {"],
-              [
-                158,
-                "await fetch('https://sms.gateway.example/send', { method: 'POST', body: tracking }) satisfies Fx<Post<Sms>>"
-              ],
-              [179, "iii.registerFunction('orders::cache-health', async () => {"],
-              [190, "iii.registerFunction('orders::fulfil', async ({ id }) => {"]
-            ],
-            "not_run": [
-              [66, "return res.json()"],
-              [74, "if (channel === 'email') {"],
-              [75, "await connect('smtp.mail.example', 587) satisfies Fx<Connect<Smtp>>"],
-              [77, "return { sent: channel }"],
-              [
-                83,
-                "await fetch('https://api.fiscal.example/nfe', { method: 'POST', body: id }) satisfies Fx<Post<Fiscal>>"
-              ],
-              [84, "const note = { tenant: 'fiscal', id, text: 'nfe sent' }"],
-              [85, "await iii.call({ function_id: 'notes::save', payload: note })"],
-              [
-                88,
-                "await fetch('https://api.shipfast.example/v1/shipments', { method: 'POST', body: id }) satisfies Fx<Post<ShipFast>>"
-              ],
-              [89, "return { id }"],
-              [108, "return { id }"],
-              [154, "return { id, shipped: false }"],
-              [159, "return { id, tracking }"],
-              [166, "function ask(host: string, port: number, line: string): Promise<string> {"],
-              [167, "return new Promise((resolve, reject) => {"],
-              [168, "const socket = net.connect(port, host, () => socket.write(line))"],
-              [169, "socket.once('data', (data) => {"],
-              [170, "socket.destroy()"],
-              [171, "resolve(data.toString())"],
-              [173, "socket.on('close', () => reject(new Error(`${host} closed the connection`)))"],
-              [174, "socket.on('error', reject)"],
-              [
-                180,
-                "const answer = await ask('cache.orders.internal', 6379, 'PING\\r\\n') satisfies Fx<Connect<Cache>>"
-              ],
-              [181, "if (answer.trim() !== '+PONG') {"],
-              [182, "return { cache: 'down' }"],
-              [184, "await appendFile(`${DATA}/health.log`, 'the cache is up\\n') satisfies Fx<Write<HealthLog>>"],
-              [185, "return { cache: 'up' }"],
-              [191, "const text = await readFile(`${DATA}/drafts/${id}.json`, 'utf8') satisfies Fx<Read<Drafts>>"],
-              [192, "const { sku, qty } = JSON.parse(text)"],
-              [
-                193,
-                "const stock = (await iii.call({ function_id: 'stock::reserve', payload: { sku, qty } })) as { reserved: number }"
-              ],
-              [194, "if (stock.reserved > 100) {"],
-              [195, "return { id, fulfilled: false, why: 'too many are reserved' }"],
-              [197, "await pg() satisfies Fx<Write<Orders>>"],
-              [198, "const url = `${CARRIER}/v1/shipments?service=express`"],
-              [199, "const res = await fetch(url, { method: 'POST', body: id }) satisfies Fx<Post<Carrier>>"],
-              [200, "return { id, fulfilled: res.ok }"]
-            ]
-          }
-        }
-      }
-    },
-    {
-      "function": "orders::ship",
-      "case": "the carrier is down",
+      "function": "orders::cache-health",
+      "case": "the cache answers",
       "with_mocks": true,
       "ok": true,
       "found": [
         {
           "protocol": "tcp",
+          "host": "cache.orders.internal",
+          "port": 6379,
+          "action": "forwarded",
+          "count": 1
+        }
+      ],
+      "dns_only": [],
+      "files": [
+        {
+          "access": "write",
+          "path": "/work/data/health.log",
+          "detail": "created"
+        }
+      ],
+      "requests": [
+        {
+          "type": "tcp",
+          "host": "cache.orders.internal",
+          "port": 6379,
+          "mock": 0,
+          "sent": 7
+        }
+      ],
+      "calls": [],
+      "delivered": [],
+      "mocked": [],
+      "used": [0],
+      "snapshot": {
+        "last": {
+          "worker.ts": [166, 167, 168, 169, 170, 171, 173, 174, 179, 180, 181, 184, 185]
+        },
+        "total": {
+          "worker.ts": {
+            "lines": 116,
+            "ran": 71,
+            "partly": [
+              [43, "await pg() satisfies Fx<Connect<Pg>>"],
+              [44, "} catch (e) {"],
+              [
+                65,
+                "const res = await fetch(`https://api.shipfast.example/v1/track/${id}`) satisfies Fx<Get<ShipFast>>"
+              ],
+              [
+                72,
+                "await fetch('https://sms.gateway.example/send', { method: 'POST', body: id }) satisfies Fx<Post<Sms>>"
+              ],
+              [82, "if (country === 'BR') {"],
+              [87, "await pg() satisfies Fx<Write<Orders>>"],
+              [107, "await connect('sftp.partner.example', 22) satisfies Fx<Connect<Sftp>>"],
+              [153, "if (!res.ok) {"],
+              [
+                158,
+                "await fetch('https://sms.gateway.example/send', { method: 'POST', body: tracking }) satisfies Fx<Post<Sms>>"
+              ],
+              [179, "iii.registerFunction('orders::cache-health', async () => {"],
+              [190, "iii.registerFunction('orders::fulfil', async ({ id }) => {"]
+            ],
+            "not_run": [
+              [66, "return res.json()"],
+              [74, "if (channel === 'email') {"],
+              [75, "await connect('smtp.mail.example', 587) satisfies Fx<Connect<Smtp>>"],
+              [77, "return { sent: channel }"],
+              [
+                83,
+                "await fetch('https://api.fiscal.example/nfe', { method: 'POST', body: id }) satisfies Fx<Post<Fiscal>>"
+              ],
+              [84, "const note = { tenant: 'fiscal', id, text: 'nfe sent' }"],
+              [85, "await iii.call({ function_id: 'notes::save', payload: note })"],
+              [
+                88,
+                "await fetch('https://api.shipfast.example/v1/shipments', { method: 'POST', body: id }) satisfies Fx<Post<ShipFast>>"
+              ],
+              [89, "return { id }"],
+              [108, "return { id }"],
+              [154, "return { id, shipped: false }"],
+              [159, "return { id, tracking }"],
+              [166, "function ask(host: string, port: number, line: string): Promise<string> {"],
+              [167, "return new Promise((resolve, reject) => {"],
+              [168, "const socket = net.connect(port, host, () => socket.write(line))"],
+              [169, "socket.once('data', (data) => {"],
+              [170, "socket.destroy()"],
+              [171, "resolve(data.toString())"],
+              [173, "socket.on('close', () => reject(new Error(`${host} closed the connection`)))"],
+              [174, "socket.on('error', reject)"],
+              [
+                180,
+                "const answer = await ask('cache.orders.internal', 6379, 'PING\\r\\n') satisfies Fx<Connect<Cache>>"
+              ],
+              [181, "if (answer.trim() !== '+PONG') {"],
+              [182, "return { cache: 'down' }"],
+              [184, "await appendFile(`${DATA}/health.log`, 'the cache is up\\n') satisfies Fx<Write<HealthLog>>"],
+              [185, "return { cache: 'up' }"],
+              [191, "const text = await readFile(`${DATA}/drafts/${id}.json`, 'utf8') satisfies Fx<Read<Drafts>>"],
+              [192, "const { sku, qty } = JSON.parse(text)"],
+              [
+                193,
+                "const stock = (await iii.call({ function_id: 'stock::reserve', payload: { sku, qty } })) as { reserved: number }"
+              ],
+              [194, "if (stock.reserved > 100) {"],
+              [195, "return { id, fulfilled: false, why: 'too many are reserved' }"],
+              [197, "await pg() satisfies Fx<Write<Orders>>"],
+              [198, "const url = `${CARRIER}/v1/shipments?service=express`"],
+              [199, "const res = await fetch(url, { method: 'POST', body: id }) satisfies Fx<Post<Carrier>>"],
+              [200, "return { id, fulfilled: res.ok }"]
+            ]
+          }
+        }
+      }
+    },
+    {
+      "function": "orders::cache-health",
+      "case": "the cache answers an error",
+      "with_mocks": true,
+      "ok": true,
+      "found": [
+        {
+          "protocol": "tcp",
+          "host": "cache.orders.internal",
+          "port": 6379,
+          "action": "forwarded",
+          "count": 1
+        }
+      ],
+      "dns_only": [],
+      "files": [],
+      "requests": [
+        {
+          "type": "tcp",
+          "host": "cache.orders.internal",
+          "port": 6379,
+          "mock": 0,
+          "sent": 6
+        }
+      ],
+      "calls": [],
+      "delivered": [],
+      "mocked": [],
+      "used": [0],
+      "snapshot": {
+        "last": {
+          "worker.ts": [166, 167, 168, 169, 170, 171, 173, 174, 179, 180, 181, 182]
+        },
+        "total": {
+          "worker.ts": {
+            "lines": 116,
+            "ran": 71,
+            "partly": [
+              [43, "await pg() satisfies Fx<Connect<Pg>>"],
+              [44, "} catch (e) {"],
+              [
+                65,
+                "const res = await fetch(`https://api.shipfast.example/v1/track/${id}`) satisfies Fx<Get<ShipFast>>"
+              ],
+              [
+                72,
+                "await fetch('https://sms.gateway.example/send', { method: 'POST', body: id }) satisfies Fx<Post<Sms>>"
+              ],
+              [82, "if (country === 'BR') {"],
+              [87, "await pg() satisfies Fx<Write<Orders>>"],
+              [107, "await connect('sftp.partner.example', 22) satisfies Fx<Connect<Sftp>>"],
+              [153, "if (!res.ok) {"],
+              [
+                158,
+                "await fetch('https://sms.gateway.example/send', { method: 'POST', body: tracking }) satisfies Fx<Post<Sms>>"
+              ],
+              [179, "iii.registerFunction('orders::cache-health', async () => {"],
+              [190, "iii.registerFunction('orders::fulfil', async ({ id }) => {"]
+            ],
+            "not_run": [
+              [66, "return res.json()"],
+              [74, "if (channel === 'email') {"],
+              [75, "await connect('smtp.mail.example', 587) satisfies Fx<Connect<Smtp>>"],
+              [77, "return { sent: channel }"],
+              [
+                83,
+                "await fetch('https://api.fiscal.example/nfe', { method: 'POST', body: id }) satisfies Fx<Post<Fiscal>>"
+              ],
+              [84, "const note = { tenant: 'fiscal', id, text: 'nfe sent' }"],
+              [85, "await iii.call({ function_id: 'notes::save', payload: note })"],
+              [
+                88,
+                "await fetch('https://api.shipfast.example/v1/shipments', { method: 'POST', body: id }) satisfies Fx<Post<ShipFast>>"
+              ],
+              [89, "return { id }"],
+              [108, "return { id }"],
+              [154, "return { id, shipped: false }"],
+              [159, "return { id, tracking }"],
+              [166, "function ask(host: string, port: number, line: string): Promise<string> {"],
+              [167, "return new Promise((resolve, reject) => {"],
+              [168, "const socket = net.connect(port, host, () => socket.write(line))"],
+              [169, "socket.once('data', (data) => {"],
+              [170, "socket.destroy()"],
+              [171, "resolve(data.toString())"],
+              [173, "socket.on('close', () => reject(new Error(`${host} closed the connection`)))"],
+              [174, "socket.on('error', reject)"],
+              [
+                180,
+                "const answer = await ask('cache.orders.internal', 6379, 'PING\\r\\n') satisfies Fx<Connect<Cache>>"
+              ],
+              [181, "if (answer.trim() !== '+PONG') {"],
+              [182, "return { cache: 'down' }"],
+              [184, "await appendFile(`${DATA}/health.log`, 'the cache is up\\n') satisfies Fx<Write<HealthLog>>"],
+              [185, "return { cache: 'up' }"],
+              [191, "const text = await readFile(`${DATA}/drafts/${id}.json`, 'utf8') satisfies Fx<Read<Drafts>>"],
+              [192, "const { sku, qty } = JSON.parse(text)"],
+              [
+                193,
+                "const stock = (await iii.call({ function_id: 'stock::reserve', payload: { sku, qty } })) as { reserved: number }"
+              ],
+              [194, "if (stock.reserved > 100) {"],
+              [195, "return { id, fulfilled: false, why: 'too many are reserved' }"],
+              [197, "await pg() satisfies Fx<Write<Orders>>"],
+              [198, "const url = `${CARRIER}/v1/shipments?service=express`"],
+              [199, "const res = await fetch(url, { method: 'POST', body: id }) satisfies Fx<Post<Carrier>>"],
+              [200, "return { id, fulfilled: res.ok }"]
+            ]
+          }
+        }
+      }
+    },
+    {
+      "function": "orders::fulfil",
+      "case": "each step answers",
+      "with_mocks": true,
+      "ok": true,
+      "found": [
+        {
+          "protocol": "tcp",
+          "host": "pg.orders.internal",
+          "port": 5432,
+          "action": "forwarded",
+          "count": 1
+        },
+        {
+          "protocol": "tcp",
           "host": "carrier.mock",
           "port": 8080,
           "action": "forwarded",
@@ -2861,23 +2901,30 @@
       "files": [],
       "requests": [
         {
+          "type": "tcp",
+          "host": "pg.orders.internal",
+          "port": 5432,
+          "mock": 2,
+          "sent": 0
+        },
+        {
           "type": "http",
           "host": "carrier.mock",
           "port": 8080,
           "method": "POST",
           "path": "/v1/shipments",
-          "query": "",
-          "status": 500,
-          "mock": 0
+          "query": "service=express",
+          "status": 201,
+          "mock": 3
         }
       ],
-      "calls": [],
+      "calls": ["stock::reserve"],
       "delivered": [],
-      "mocked": [],
-      "used": [0],
+      "mocked": ["stock::reserve"],
+      "used": [1, 2, 3],
       "snapshot": {
         "last": {
-          "worker.ts": [151, 152, 153, 154]
+          "worker.ts": [29, 30, 31, 32, 33, 35, 38, 190, 191, 192, 193, 194, 197, 198, 199, 200]
         },
         "total": {
           "worker.ts": {
@@ -2956,29 +3003,21 @@
       }
     },
     {
-      "function": "orders::cache-health",
-      "case": "the cache answers",
-      "with_mocks": false,
-      "ok": false,
-      "found": [
-        {
-          "protocol": "tcp",
-          "host": "cache.orders.internal",
-          "port": 6379,
-          "action": "refused",
-          "count": 1
-        }
-      ],
+      "function": "orders::fulfil",
+      "case": "too many are reserved",
+      "with_mocks": true,
+      "ok": true,
+      "found": [],
       "dns_only": [],
       "files": [],
       "requests": [],
-      "calls": [],
+      "calls": ["stock::reserve"],
       "delivered": [],
-      "mocked": [],
-      "used": [],
+      "mocked": ["stock::reserve"],
+      "used": [1],
       "snapshot": {
         "last": {
-          "worker.ts": [166, 167, 168, 169, 173, 174, 179, 180]
+          "worker.ts": [190, 191, 192, 193, 194, 195]
         },
         "total": {
           "worker.ts": {
@@ -3052,43 +3091,21 @@
       }
     },
     {
-      "function": "orders::cache-health",
-      "case": "the cache answers",
+      "function": "orders::fulfil",
+      "case": "the stock gives an error",
       "with_mocks": true,
-      "ok": true,
-      "found": [
-        {
-          "protocol": "tcp",
-          "host": "cache.orders.internal",
-          "port": 6379,
-          "action": "forwarded",
-          "count": 1
-        }
-      ],
+      "ok": false,
+      "found": [],
       "dns_only": [],
-      "files": [
-        {
-          "access": "write",
-          "path": "/work/data/health.log",
-          "detail": "created"
-        }
-      ],
-      "requests": [
-        {
-          "type": "tcp",
-          "host": "cache.orders.internal",
-          "port": 6379,
-          "mock": 0,
-          "sent": 7
-        }
-      ],
-      "calls": [],
+      "files": [],
+      "requests": [],
+      "calls": ["stock::reserve"],
       "delivered": [],
-      "mocked": [],
-      "used": [0],
+      "mocked": ["stock::reserve"],
+      "used": [1],
       "snapshot": {
         "last": {
-          "worker.ts": [166, 167, 168, 169, 170, 171, 173, 174, 179, 180, 181, 184, 185]
+          "worker.ts": [190, 191, 192, 193]
         },
         "total": {
           "worker.ts": {
@@ -3152,15 +3169,15 @@
       }
     },
     {
-      "function": "orders::cache-health",
-      "case": "the cache answers an error",
+      "function": "orders::get",
+      "case": "the database accepts",
       "with_mocks": false,
       "ok": false,
       "found": [
         {
           "protocol": "tcp",
-          "host": "cache.orders.internal",
-          "port": 6379,
+          "host": "pg.orders.internal",
+          "port": 5432,
           "action": "refused",
           "count": 1
         }
@@ -3174,7 +3191,7 @@
       "used": [],
       "snapshot": {
         "last": {
-          "worker.ts": [166, 167, 168, 169, 173, 174, 179, 180]
+          "worker.ts": [29, 30, 31, 35, 38, 58, 59]
         },
         "total": {
           "worker.ts": {
@@ -3238,37 +3255,29 @@
       }
     },
     {
-      "function": "orders::cache-health",
-      "case": "the cache answers an error",
-      "with_mocks": true,
-      "ok": true,
+      "function": "orders::ship",
+      "case": "the carrier accepts",
+      "with_mocks": false,
+      "ok": false,
       "found": [
         {
           "protocol": "tcp",
-          "host": "cache.orders.internal",
-          "port": 6379,
-          "action": "forwarded",
+          "host": "carrier.mock",
+          "port": 8080,
+          "action": "refused",
           "count": 1
         }
       ],
       "dns_only": [],
       "files": [],
-      "requests": [
-        {
-          "type": "tcp",
-          "host": "cache.orders.internal",
-          "port": 6379,
-          "mock": 0,
-          "sent": 6
-        }
-      ],
+      "requests": [],
       "calls": [],
       "delivered": [],
       "mocked": [],
-      "used": [0],
+      "used": [],
       "snapshot": {
         "last": {
-          "worker.ts": [166, 167, 168, 169, 170, 171, 173, 174, 179, 180, 181, 182]
+          "worker.ts": [151, 152]
         },
         "total": {
           "worker.ts": {
@@ -3330,11 +3339,19 @@
       }
     },
     {
-      "function": "orders::fulfil",
-      "case": "each step answers",
+      "function": "orders::ship",
+      "case": "the carrier is down",
       "with_mocks": false,
       "ok": false,
-      "found": [],
+      "found": [
+        {
+          "protocol": "tcp",
+          "host": "carrier.mock",
+          "port": 8080,
+          "action": "refused",
+          "count": 1
+        }
+      ],
       "dns_only": [],
       "files": [],
       "requests": [],
@@ -3344,7 +3361,7 @@
       "used": [],
       "snapshot": {
         "last": {
-          "worker.ts": [190, 191]
+          "worker.ts": [151, 152]
         },
         "total": {
           "worker.ts": {
@@ -3405,54 +3422,102 @@
       }
     },
     {
-      "function": "orders::fulfil",
-      "case": "each step answers",
-      "with_mocks": true,
-      "ok": true,
+      "function": "orders::cache-health",
+      "case": "the cache answers",
+      "with_mocks": false,
+      "ok": false,
       "found": [
         {
           "protocol": "tcp",
-          "host": "pg.orders.internal",
-          "port": 5432,
-          "action": "forwarded",
+          "host": "cache.orders.internal",
+          "port": 6379,
+          "action": "refused",
           "count": 1
+        }
+      ],
+      "dns_only": [],
+      "files": [],
+      "requests": [],
+      "calls": [],
+      "delivered": [],
+      "mocked": [],
+      "used": [],
+      "snapshot": {
+        "last": {
+          "worker.ts": [166, 167, 168, 169, 173, 174, 179, 180]
         },
+        "total": {
+          "worker.ts": {
+            "lines": 116,
+            "ran": 95,
+            "partly": [
+              [43, "await pg() satisfies Fx<Connect<Pg>>"],
+              [44, "} catch (e) {"],
+              [
+                65,
+                "const res = await fetch(`https://api.shipfast.example/v1/track/${id}`) satisfies Fx<Get<ShipFast>>"
+              ],
+              [
+                72,
+                "await fetch('https://sms.gateway.example/send', { method: 'POST', body: id }) satisfies Fx<Post<Sms>>"
+              ],
+              [82, "if (country === 'BR') {"],
+              [87, "await pg() satisfies Fx<Write<Orders>>"],
+              [107, "await connect('sftp.partner.example', 22) satisfies Fx<Connect<Sftp>>"],
+              [
+                158,
+                "await fetch('https://sms.gateway.example/send', { method: 'POST', body: tracking }) satisfies Fx<Post<Sms>>"
+              ],
+              [194, "if (stock.reserved > 100) {"]
+            ],
+            "not_run": [
+              [66, "return res.json()"],
+              [74, "if (channel === 'email') {"],
+              [75, "await connect('smtp.mail.example', 587) satisfies Fx<Connect<Smtp>>"],
+              [77, "return { sent: channel }"],
+              [
+                83,
+                "await fetch('https://api.fiscal.example/nfe', { method: 'POST', body: id }) satisfies Fx<Post<Fiscal>>"
+              ],
+              [84, "const note = { tenant: 'fiscal', id, text: 'nfe sent' }"],
+              [85, "await iii.call({ function_id: 'notes::save', payload: note })"],
+              [
+                88,
+                "await fetch('https://api.shipfast.example/v1/shipments', { method: 'POST', body: id }) satisfies Fx<Post<ShipFast>>"
+              ],
+              [89, "return { id }"],
+              [108, "return { id }"],
+              [159, "return { id, tracking }"],
+              [195, "return { id, fulfilled: false, why: 'too many are reserved' }"]
+            ]
+          }
+        }
+      }
+    },
+    {
+      "function": "orders::cache-health",
+      "case": "the cache answers an error",
+      "with_mocks": false,
+      "ok": false,
+      "found": [
         {
           "protocol": "tcp",
-          "host": "carrier.mock",
-          "port": 8080,
-          "action": "forwarded",
+          "host": "cache.orders.internal",
+          "port": 6379,
+          "action": "refused",
           "count": 1
         }
       ],
       "dns_only": [],
       "files": [],
-      "requests": [
-        {
-          "type": "tcp",
-          "host": "pg.orders.internal",
-          "port": 5432,
-          "mock": 2,
-          "sent": 0
-        },
-        {
-          "type": "http",
-          "host": "carrier.mock",
-          "port": 8080,
-          "method": "POST",
-          "path": "/v1/shipments",
-          "query": "service=express",
-          "status": 201,
-          "mock": 3
-        }
-      ],
-      "calls": ["stock::reserve"],
+      "requests": [],
+      "calls": [],
       "delivered": [],
-      "mocked": ["stock::reserve"],
-      "used": [1, 2, 3],
+      "mocked": [],
+      "used": [],
       "snapshot": {
         "last": {
-          "worker.ts": [29, 30, 31, 32, 33, 35, 38, 190, 191, 192, 193, 194, 197, 198, 199, 200]
+          "worker.ts": [166, 167, 168, 169, 173, 174, 179, 180]
         },
         "total": {
           "worker.ts": {
@@ -3497,6 +3562,69 @@
               [108, "return { id }"],
               [159, "return { id, tracking }"],
               [195, "return { id, fulfilled: false, why: 'too many are reserved' }"]
+            ]
+          }
+        }
+      }
+    },
+    {
+      "function": "orders::fulfil",
+      "case": "each step answers",
+      "with_mocks": false,
+      "ok": false,
+      "found": [],
+      "dns_only": [],
+      "files": [],
+      "requests": [],
+      "calls": [],
+      "delivered": [],
+      "mocked": [],
+      "used": [],
+      "snapshot": {
+        "last": {
+          "worker.ts": [190, 191]
+        },
+        "total": {
+          "worker.ts": {
+            "lines": 116,
+            "ran": 97,
+            "partly": [
+              [43, "await pg() satisfies Fx<Connect<Pg>>"],
+              [44, "} catch (e) {"],
+              [
+                65,
+                "const res = await fetch(`https://api.shipfast.example/v1/track/${id}`) satisfies Fx<Get<ShipFast>>"
+              ],
+              [
+                72,
+                "await fetch('https://sms.gateway.example/send', { method: 'POST', body: id }) satisfies Fx<Post<Sms>>"
+              ],
+              [82, "if (country === 'BR') {"],
+              [87, "await pg() satisfies Fx<Write<Orders>>"],
+              [107, "await connect('sftp.partner.example', 22) satisfies Fx<Connect<Sftp>>"],
+              [
+                158,
+                "await fetch('https://sms.gateway.example/send', { method: 'POST', body: tracking }) satisfies Fx<Post<Sms>>"
+              ]
+            ],
+            "not_run": [
+              [66, "return res.json()"],
+              [74, "if (channel === 'email') {"],
+              [75, "await connect('smtp.mail.example', 587) satisfies Fx<Connect<Smtp>>"],
+              [77, "return { sent: channel }"],
+              [
+                83,
+                "await fetch('https://api.fiscal.example/nfe', { method: 'POST', body: id }) satisfies Fx<Post<Fiscal>>"
+              ],
+              [84, "const note = { tenant: 'fiscal', id, text: 'nfe sent' }"],
+              [85, "await iii.call({ function_id: 'notes::save', payload: note })"],
+              [
+                88,
+                "await fetch('https://api.shipfast.example/v1/shipments', { method: 'POST', body: id }) satisfies Fx<Post<ShipFast>>"
+              ],
+              [89, "return { id }"],
+              [108, "return { id }"],
+              [159, "return { id, tracking }"]
             ]
           }
         }
@@ -3518,71 +3646,6 @@
       "snapshot": {
         "last": {
           "worker.ts": [190, 191]
-        },
-        "total": {
-          "worker.ts": {
-            "lines": 116,
-            "ran": 95,
-            "partly": [
-              [43, "await pg() satisfies Fx<Connect<Pg>>"],
-              [44, "} catch (e) {"],
-              [
-                65,
-                "const res = await fetch(`https://api.shipfast.example/v1/track/${id}`) satisfies Fx<Get<ShipFast>>"
-              ],
-              [
-                72,
-                "await fetch('https://sms.gateway.example/send', { method: 'POST', body: id }) satisfies Fx<Post<Sms>>"
-              ],
-              [82, "if (country === 'BR') {"],
-              [87, "await pg() satisfies Fx<Write<Orders>>"],
-              [107, "await connect('sftp.partner.example', 22) satisfies Fx<Connect<Sftp>>"],
-              [
-                158,
-                "await fetch('https://sms.gateway.example/send', { method: 'POST', body: tracking }) satisfies Fx<Post<Sms>>"
-              ],
-              [194, "if (stock.reserved > 100) {"]
-            ],
-            "not_run": [
-              [66, "return res.json()"],
-              [74, "if (channel === 'email') {"],
-              [75, "await connect('smtp.mail.example', 587) satisfies Fx<Connect<Smtp>>"],
-              [77, "return { sent: channel }"],
-              [
-                83,
-                "await fetch('https://api.fiscal.example/nfe', { method: 'POST', body: id }) satisfies Fx<Post<Fiscal>>"
-              ],
-              [84, "const note = { tenant: 'fiscal', id, text: 'nfe sent' }"],
-              [85, "await iii.call({ function_id: 'notes::save', payload: note })"],
-              [
-                88,
-                "await fetch('https://api.shipfast.example/v1/shipments', { method: 'POST', body: id }) satisfies Fx<Post<ShipFast>>"
-              ],
-              [89, "return { id }"],
-              [108, "return { id }"],
-              [159, "return { id, tracking }"],
-              [195, "return { id, fulfilled: false, why: 'too many are reserved' }"]
-            ]
-          }
-        }
-      }
-    },
-    {
-      "function": "orders::fulfil",
-      "case": "too many are reserved",
-      "with_mocks": true,
-      "ok": true,
-      "found": [],
-      "dns_only": [],
-      "files": [],
-      "requests": [],
-      "calls": ["stock::reserve"],
-      "delivered": [],
-      "mocked": ["stock::reserve"],
-      "used": [1],
-      "snapshot": {
-        "last": {
-          "worker.ts": [190, 191, 192, 193, 194, 195]
         },
         "total": {
           "worker.ts": {
@@ -3646,69 +3709,6 @@
       "snapshot": {
         "last": {
           "worker.ts": [190, 191]
-        },
-        "total": {
-          "worker.ts": {
-            "lines": 116,
-            "ran": 97,
-            "partly": [
-              [43, "await pg() satisfies Fx<Connect<Pg>>"],
-              [44, "} catch (e) {"],
-              [
-                65,
-                "const res = await fetch(`https://api.shipfast.example/v1/track/${id}`) satisfies Fx<Get<ShipFast>>"
-              ],
-              [
-                72,
-                "await fetch('https://sms.gateway.example/send', { method: 'POST', body: id }) satisfies Fx<Post<Sms>>"
-              ],
-              [82, "if (country === 'BR') {"],
-              [87, "await pg() satisfies Fx<Write<Orders>>"],
-              [107, "await connect('sftp.partner.example', 22) satisfies Fx<Connect<Sftp>>"],
-              [
-                158,
-                "await fetch('https://sms.gateway.example/send', { method: 'POST', body: tracking }) satisfies Fx<Post<Sms>>"
-              ]
-            ],
-            "not_run": [
-              [66, "return res.json()"],
-              [74, "if (channel === 'email') {"],
-              [75, "await connect('smtp.mail.example', 587) satisfies Fx<Connect<Smtp>>"],
-              [77, "return { sent: channel }"],
-              [
-                83,
-                "await fetch('https://api.fiscal.example/nfe', { method: 'POST', body: id }) satisfies Fx<Post<Fiscal>>"
-              ],
-              [84, "const note = { tenant: 'fiscal', id, text: 'nfe sent' }"],
-              [85, "await iii.call({ function_id: 'notes::save', payload: note })"],
-              [
-                88,
-                "await fetch('https://api.shipfast.example/v1/shipments', { method: 'POST', body: id }) satisfies Fx<Post<ShipFast>>"
-              ],
-              [89, "return { id }"],
-              [108, "return { id }"],
-              [159, "return { id, tracking }"]
-            ]
-          }
-        }
-      }
-    },
-    {
-      "function": "orders::fulfil",
-      "case": "the stock gives an error",
-      "with_mocks": true,
-      "ok": false,
-      "found": [],
-      "dns_only": [],
-      "files": [],
-      "requests": [],
-      "calls": ["stock::reserve"],
-      "delivered": [],
-      "mocked": ["stock::reserve"],
-      "used": [1],
-      "snapshot": {
-        "last": {
-          "worker.ts": [190, 191, 192, 193]
         },
         "total": {
           "worker.ts": {

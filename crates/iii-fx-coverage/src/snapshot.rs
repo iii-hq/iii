@@ -5,7 +5,7 @@
 // See LICENSE and PATENTS files for details.
 
 use std::collections::BTreeMap;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -28,10 +28,49 @@ pub struct FileTotal {
     pub lines: u32,
     /// The lines that ran in full.
     pub ran: u32,
-    /// The lines that ran in part, as an `if` whose block did not run: `[line, text]`.
+    /// The lines that ran in part, as an `if` whose block did not run: `[line, text]`, sorted.
     pub partly: Vec<(u32, String)>,
-    /// The lines that did not run: `[line, text]`.
+    /// The lines that did not run: `[line, text]`, sorted.
     pub not_run: Vec<(u32, String)>,
+    /// Rust, JavaScript and TypeScript: the calls that did not run, also on a line that did, sorted.
+    #[serde(skip)]
+    pub not_called: Vec<NotCalled>,
+    /// Rust: the lines with code that has no count, as the body of an `async fn` with
+    /// `#[instrument]`. They are in `not_run`, and nobody knows if one of them ran.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub no_count: Vec<u32>,
+}
+
+/// The most characters of [`NotCalled::text`].
+const LONGEST: usize = 200;
+
+/// A call that did not run (see [`iii_fx_scan::calls`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotCalled {
+    pub line: u32,
+    /// In bytes, from 1.
+    pub column: u32,
+    pub name: String,
+    /// Its line. The calls of a file share it: a bundle can have 100,000 calls on one line.
+    pub code: Arc<str>,
+}
+
+impl NotCalled {
+    /// The text of its line; of a long line, the part around the call.
+    pub fn text(&self) -> &str {
+        let code = py_strip(&self.code);
+        if code.chars().nth(LONGEST).is_none() {
+            return code;
+        }
+        let at = (self.column as usize).saturating_sub(1);
+        let (before, after) = self.code.split_at_checked(at).unwrap_or((&self.code, ""));
+        let half = LONGEST / 2;
+        let from = before.char_indices().rev().nth(half - 1);
+        let to = after.char_indices().nth(half);
+        let from = from.map_or(0, |(at, _)| at);
+        let to = before.len() + to.map_or(after.len(), |(at, _)| at);
+        py_strip(&self.code[from..to])
+    }
 }
 
 impl FileTotal {
@@ -39,6 +78,16 @@ impl FileTotal {
     /// one of the file.
     pub fn unknown(&self) -> bool {
         self.lines as usize > self.ran as usize + self.partly.len() + self.not_run.len()
+    }
+
+    /// Whether no part of the line is known as one that did not run.
+    pub fn ran_in_full(&self, line: u32) -> bool {
+        let none =
+            |lines: &[(u32, String)]| lines.binary_search_by_key(&line, |(n, _)| *n).is_err();
+        let calls = self
+            .not_called
+            .binary_search_by_key(&line, |call| call.line);
+        none(&self.partly) && none(&self.not_run) && calls.is_err()
     }
 }
 
@@ -84,14 +133,11 @@ pub fn without_fx(snapshot: Option<Snapshot>) -> Option<Snapshot> {
     })
 }
 
-/// The lines of a source file as Python reads them: `read_text()` turns `\r\n`
-/// and `\r` into `\n`, then `split("\n")`.
+/// The lines of a source file as rustc and Go count them: a `\r` alone ends no line.
 pub fn source_lines(text: &str) -> Vec<String> {
-    text.replace("\r\n", "\n")
-        .replace('\r', "\n")
-        .split('\n')
-        .map(str::to_string)
-        .collect()
+    let lines = text.split('\n');
+    let lines = lines.map(|line| line.strip_suffix('\r').unwrap_or(line));
+    lines.map(str::to_string).collect()
 }
 
 /// Classifies each line of a Go or LLVM coverage (`HostCoverage.result` of
@@ -318,6 +364,36 @@ mod tests {
         assert_eq!(total.not_run, [(4, "z()".to_string())]);
     }
 
+    /// A bundle has all its code on one line, so its start says nothing of the call.
+    #[test]
+    fn the_text_of_a_call_is_the_part_of_a_long_line_around_it() {
+        let text = |code: &str, at: usize| {
+            let call = NotCalled {
+                line: 1,
+                column: at as u32 + 1,
+                name: "save".into(),
+                code: code.into(),
+            };
+            call.text().to_string()
+        };
+        assert_eq!(text("  x || save(1); ", 7), "x || save(1);");
+        let short = format!("{}save(1)", "x".repeat(193));
+        assert_eq!(text(&short, 193), short);
+        let wide = "\u{1f600}".repeat(1000);
+        let around = |before: usize, after: usize| {
+            let part = |n: usize| "\u{1f600}".repeat(n);
+            format!("{}save(1){}", part(before), part(after))
+        };
+        let line =
+            |before: &str, after: &str| text(&format!("{before}save(1){after}"), before.len());
+        assert_eq!(line(&wide, &wide), around(100, 93));
+        assert_eq!(line("", &wide), around(0, 93));
+        assert_eq!(line(&wide, ""), around(100, 0));
+        // A place that the text does not have.
+        assert_eq!(text(&wide, 4001).chars().count(), 100);
+        assert_eq!(text(&wide, 2).chars().count(), 100);
+    }
+
     #[test]
     fn result_counts_a_line_that_starts_with_a_dereference() {
         let source = [
@@ -367,6 +443,7 @@ mod tests {
                     ran: 1,
                     partly: vec![(2, "if x:".into())],
                     not_run: vec![(4, "y()".into())],
+                    ..FileTotal::default()
                 },
             )]),
         };
@@ -379,8 +456,8 @@ mod tests {
     }
 
     #[test]
-    fn source_lines_reads_as_python() {
-        assert_eq!(source_lines("a\r\nb\rc\n"), ["a", "b", "c", ""]);
+    fn source_lines_end_at_a_line_feed() {
+        assert_eq!(source_lines("a\r\nb\rc\n"), ["a", "b\rc", ""]);
         assert_eq!(source_lines(""), [""]);
     }
 

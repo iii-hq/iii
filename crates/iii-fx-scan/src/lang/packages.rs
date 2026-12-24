@@ -144,7 +144,7 @@ impl Packages {
 }
 
 /// Whether a file of this name can give a module another name.
-fn is_setting(name: &str) -> bool {
+pub fn is_setting(name: &str) -> bool {
     const FILES: [&str; 4] = ["package.json", "pyproject.toml", "setup.cfg", "setup.py"];
     const STARTS: [&str; 5] = ["tsconfig", "jsconfig", "deno", "import", "pnpm-workspace"];
     const CODE: [&str; 8] = [

@@ -6,7 +6,8 @@
 
 //! The grade of a function from what a test Postgres saw: recorded runs of the check that carry
 //! `databases`, over the real scan of a source. The first tests are the functions of `orders-pg`
-//! (`tests/fx/postgres-e2e`); `attacks.test.mjs` runs that code on a real Postgres.
+//! (`tests/fx/postgres-e2e`); `attacks.test.mjs` runs that code on a real Postgres. The last ones
+//! are of a `service`, whose worker is in `tests/fx/service-e2e`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -16,7 +17,8 @@ use iii_compose::fx::list::Checked;
 use iii_compose::fx::places::Given;
 use iii_compose::fx::report::report;
 use iii_compose::fx::run::{
-    Case, DbSeen, DbTable, Flow, Observed, Plan, Read, Recorded, Replay, Started, Step, check,
+    Case, DbSeen, DbTable, Delivered, Flow, Observed, Plan, Read, Recorded, Replay, Started, Step,
+    conclude, one_run,
 };
 use iii_fx_coverage::{FileTotal, Snapshot, Tool};
 use iii_fx_policy::graph::{Namespace, NamespaceGraph, project_registration};
@@ -84,6 +86,7 @@ fn flow(at: (&str, u16), action: &str) -> Flow {
 }
 
 /// A source, what the start did, and the steps of each function.
+#[derive(Clone)]
 struct Run {
     scan: Scan,
     given: Given,
@@ -94,6 +97,12 @@ struct Run {
     left: Vec<DbSeen>,
     /// Each case has a mock, and two steps: without the mock, then with it.
     mocks: bool,
+    /// The function and the place of each case that has `pg:5432` in its `down`. The check runs the
+    /// cases with it up first: `clean`.
+    down: Vec<(&'static str, usize)>,
+    clean: Vec<(&'static str, Vec<Step>)>,
+    /// The functions whose lines ran after the last case.
+    late: Vec<&'static str>,
 }
 
 /// A run of this body of `src/worker.ts`, after types for `orders` and `users` on `pg:5432`
@@ -101,7 +110,7 @@ struct Run {
 fn worker(body: &str, runs: Vec<(&'static str, Vec<Step>)>) -> Run {
     let folder = tempfile::tempdir().expect("a folder");
     let head = "import { registerWorker } from 'iii-sdk'\n\
-        import type { Config, Connect, Delete, Fx, Host, Read, Table, Write } from 'iii-sdk/fx'\n\
+        import type { Config, Connect, Delete, Fx, Get, Host, Read, Table, Write } from 'iii-sdk/fx'\n\
         type Pg = Host<'pg', 5432>\n\
         type Db2 = Host<'db2', 5432>\n\
         type Orders = Table<Pg, 'orders'>\n\
@@ -117,6 +126,9 @@ fn worker(body: &str, runs: Vec<(&'static str, Vec<Step>)>) -> Run {
         runs,
         left: Vec::new(),
         mocks: false,
+        down: Vec::new(),
+        clean: Vec::new(),
+        late: Vec::new(),
     }
 }
 
@@ -139,6 +151,22 @@ const WRITE: &str = "  await db.query(q) satisfies Fx<Write<Orders>>";
 const DELETE: &str = "  await db.query(q) satisfies Fx<Delete<Orders>>";
 
 impl Run {
+    /// The same, for a step that ran the lines of these functions only.
+    fn lines_of(&self, functions: &[&str]) -> Snapshot {
+        let mut all = self.lines();
+        let spans = functions.iter().flat_map(|id| &self.scan.functions[*id]);
+        let spans: Vec<_> = spans.collect();
+        for (file, lines) in &mut all.last {
+            lines.retain(|&n| {
+                let is_in = |(of, first, last): &&(String, usize, usize)| {
+                    of == file && (*first..=*last).contains(&(n as usize))
+                };
+                spans.iter().any(is_in)
+            });
+        }
+        all
+    }
+
     /// The coverage of a step that ran each line.
     fn lines(&self) -> Snapshot {
         let spans = self.scan.functions.values().flatten();
@@ -172,13 +200,46 @@ impl Run {
 
     /// The check of the run. Each step with no coverage ran each line.
     fn check(self) -> Checked {
+        let plan = |mut plan: Plan, written: bool| {
+            plan.written = written;
+            if !written {
+                plan.cases = plan.cases.iter().map(Case::clean).collect();
+            }
+            plan
+        };
+        let clean = Run {
+            runs: self.clean.clone(),
+            ..self.clone()
+        };
+        let runs = match self.down.is_empty() {
+            true => vec![(self, false)],
+            false => vec![(clean, false), (self, true)],
+        };
+        futures::executor::block_on(async {
+            let (mut each, mut last) = (Vec::new(), None);
+            for (run, written) in runs {
+                let (of_run, observed) = run.recorded();
+                let mut driver = Replay::new(observed);
+                let one = one_run(&plan(of_run, written), &mut driver).await;
+                each.push(one.expect("the replay"));
+                assert_eq!(driver.left(), 0);
+                last = Some(driver);
+            }
+            let mut driver = last.expect("a run");
+            conclude(each, &mut driver).await.expect("the result")
+        })
+    }
+
+    fn recorded(self) -> (Plan, Observed) {
         let snapshot = self.lines();
+        let late = self.lines_of(&self.late).last;
         let ran = |step: Step| Step {
             snapshot: step.snapshot.or_else(|| Some(snapshot.clone())),
             ..step
         };
         let mut cases = Vec::new();
         let mut runs = Vec::new();
+        let mut without = Vec::new();
         for (function, steps) in self.runs {
             for (at, step) in steps.into_iter().enumerate() {
                 let (at, with_mocks) = match self.mocks {
@@ -191,6 +252,11 @@ impl Run {
                     cases.push(Case {
                         function: function.into(),
                         name: name.clone(),
+                        down: if self.down.contains(&(function, at)) {
+                            vec!["pg:5432".into()]
+                        } else {
+                            vec![]
+                        },
                         mocks: mock
                             .as_obj()
                             .filter(|_| self.mocks)
@@ -200,7 +266,11 @@ impl Run {
                         ..Case::default()
                     });
                 }
-                runs.push(Recorded {
+                let into = match self.mocks && !with_mocks {
+                    true => &mut without,
+                    false => &mut runs,
+                };
+                into.push(Recorded {
                     function: function.into(),
                     case: name,
                     with_mocks,
@@ -208,6 +278,8 @@ impl Run {
                 });
             }
         }
+        // The check runs them after all the others.
+        runs.extend(without);
         let ids = self.scan.functions.keys();
         let observed = Observed {
             worker: "w".into(),
@@ -221,6 +293,7 @@ impl Run {
             cases,
             runs,
             databases_left: self.left,
+            lines_left: Some(late),
             ..Observed::default()
         };
         let read = Read {
@@ -232,10 +305,7 @@ impl Run {
         };
         let cases = observed.cases.clone();
         let plan = Plan::new("w", observed.tool, cases, &[read], &IndexMap::new());
-        let mut driver = Replay::new(observed);
-        let checked = futures::executor::block_on(check(&plan, &mut driver)).expect("the replay");
-        assert_eq!(driver.left(), 0);
-        checked
+        (plan, observed)
     }
 }
 
@@ -256,7 +326,7 @@ fn grade(checked: &Checked, function_id: &str) -> (String, Vec<String>) {
             .collect()
     };
     let reasons = texts(listed(checked, function_id).get("not_seen"));
-    let lines = report(&checked.list, &checked.errors, &checked.warnings).join("\n");
+    let lines = report(checked).join("\n");
     if grade == "declared" {
         for reason in &reasons {
             assert!(lines.contains(reason), "{reason}\n{lines}");
@@ -345,6 +415,9 @@ fn orders_pg(function: &str, tables: &[&str]) -> Checked {
         runs: runs.into(),
         left: Vec::new(),
         mocks: false,
+        down: Vec::new(),
+        clean: Vec::new(),
+        late: Vec::new(),
     };
     run.check()
 }
@@ -747,6 +820,11 @@ const SAVES: &str =
 /// The grade of the chain of `w::f` in the graph of the engine, from the `interface.json` of the
 /// check, and whether a tier that requires `confirmed` lets a call of it through.
 fn chain(checked: &Checked) -> (EarnedGrade, bool) {
+    chain_in(checked, "all".into())
+}
+
+/// [`chain`] with this limit of the tier for a write and a delete: `all`, or a list of names.
+fn chain_in(checked: &Checked, change: serde_json::Value) -> (EarnedGrade, bool) {
     let file = dumps(&Json::Object(checked.interface.clone()));
     let file: serde_json::Value = serde_json::from_str(&file).expect("JSON");
     let id =
@@ -761,7 +839,7 @@ fn chain(checked: &Checked) -> (EarnedGrade, bool) {
     }
     let tier = serde_json::json!({"origin": {"worker": "agent"}, "tiers": [{
         "name": "tested", "grade": "confirmed",
-        "effects": {"read": "all", "write": "all", "delete": "all", "connects": "all"},
+        "effects": {"read": "all", "write": change, "delete": change, "connects": "all"},
     }]});
     let tier: ScopeLimit = serde_json::from_value(tier).expect("a tier");
     let snapshot = graph.snapshot();
@@ -1147,4 +1225,461 @@ fn the_attacks_on_a_real_postgres() {
         .status()
         .expect("node");
     assert!(status.success());
+}
+
+// A `service`: the check sees that the worker used it, and nothing of what it did there.
+
+const CONNECT: &str = "  await db.query(q) satisfies Fx<Connect<Pg>>";
+const LATE: &str = "was in use while no case ran (a heartbeat, a loop, or work after the answer)";
+const TOLD: &str = "sent bytes in a case where the worker asked for none";
+const UNTYPED: &str = "was in use in a case of a function with no type for it";
+
+/// The service at `at` had bytes that are of no function for sure.
+fn unclear(at: (&str, u16), why: &str) -> DbSeen {
+    DbSeen {
+        engine: "service".into(),
+        host: at.0.into(),
+        port: at.1,
+        unexplained: vec![why.into()],
+        ..DbSeen::default()
+    }
+}
+
+/// The reason in the list.
+fn not_clear(why: &str) -> String {
+    format!(
+        "the service pg:5432 {why}: the check does not know if it is of this function, which has \
+         no type for pg:5432"
+    )
+}
+
+/// A step that used the service at `at`.
+fn used(at: (&str, u16)) -> Step {
+    let service = DbSeen {
+        engine: "service".into(),
+        host: at.0.into(),
+        port: at.1,
+        complete: true,
+        ..DbSeen::default()
+    };
+    step(vec![service])
+}
+
+/// Bytes on a connection that the start opened are a use, as a new connection is.
+#[test]
+fn the_use_of_a_service_needs_a_type() {
+    let typed = function(CONNECT, vec![used(PG)]).check();
+    assert_eq!(grade(&typed, "w::f"), confirmed());
+    assert_eq!(items(&typed, "w::f"), ["Connect<Pg> seen"]);
+    assert_eq!(typed.error_texts(), [""; 0]);
+
+    let untyped = function("  await db.query(q)", vec![used(PG)]).check();
+    assert_eq!(grade(&untyped, "w::f").0, "unknown");
+    let error = no_type("w::f", "tcp pg:5432");
+    assert_eq!(untyped.error_texts(), [error]);
+
+    // The type of another server does not say it.
+    let other = "  await db.query(q) satisfies Fx<Connect<Db2>>";
+    let other = function(other, vec![used(PG)]).check();
+    assert_eq!(grade(&other, "w::f").0, "unknown");
+}
+
+/// A type that says more than a connection is not proven, also when the service was in use.
+#[test]
+fn a_table_on_a_service_is_not_confirmed() {
+    for line in [READ, WRITE, DELETE] {
+        let checked = function(line, vec![used(PG)]).check();
+        let (grade, reasons) = grade(&checked, "w::f");
+        assert_eq!(grade, "declared", "{line}");
+        let reason = "its table orders is on pg:5432: the check cannot see";
+        assert!(reasons[0].starts_with(reason), "{line}: {reasons:?}");
+        // Also when the service sent something, or was in use after the cases.
+        let mut late = function(line, vec![step(vec![unclear(PG, TOLD)])]);
+        late.left = vec![unclear(PG, LATE)];
+        assert_eq!(self::grade(&late.check(), "w::f").0, "declared", "{line}");
+    }
+}
+
+/// A step in which the service at `at` was down, and in use.
+fn down(at: (&str, u16)) -> Step {
+    let mut step = used(at);
+    step.found.clear();
+    step.happened.tried_at = vec![flow(at, "down")];
+    step
+}
+
+/// `w::f` with this line, and a second case with the server down. `up`: its step with the server up.
+fn with_down(line: &str, up: Step, was_down: Step) -> Run {
+    let mut run = function(line, vec![used(PG), was_down]);
+    run.clean = vec![("w::f", vec![used(PG), up])];
+    run.down = vec![("w::f", 1)];
+    run
+}
+
+/// Nobody saw the statement or the request: only a type of the connection says it.
+#[test]
+fn a_service_that_is_down_shows_only_a_connection() {
+    let get = "  await db.query(q) satisfies Fx<Get<Pg>>";
+    let none = "  await db.query(q)";
+    for line in [READ, WRITE, get, none] {
+        let checked = with_down(line, used(PG), down(PG)).check();
+        assert_eq!(grade(&checked, "w::f").0, "unknown", "{line}");
+        let errors = checked.error_texts();
+        let error = "w::f: tried pg:5432: seen, no type on a line that ran";
+        let of_down = errors.iter().filter(|text| text.starts_with(error));
+        assert_eq!(of_down.count(), 1, "{line}: {errors:?}");
+    }
+    let both = with_down(CONNECT, used(PG), down(PG)).check();
+    assert_eq!(grade(&both, "w::f"), confirmed());
+    assert_eq!(both.error_texts(), [""; 0]);
+}
+
+/// The only case has the server down. The grade is the one of the case with the server up, so it
+/// does not matter if the client tried or refused by itself.
+#[test]
+fn the_grade_with_a_service_down_does_not_depend_on_the_client() {
+    let of = |line: &str, up: Step, was_down: Step| {
+        let mut run = function(line, vec![was_down]);
+        run.clean = vec![("w::f", vec![up])];
+        run.down = vec![("w::f", 0)];
+        let checked = run.check();
+        grade(&checked, "w::f")
+    };
+    for was_down in [down(PG), step(vec![])] {
+        assert_eq!(of(CONNECT, used(PG), was_down.clone()), confirmed());
+        // With the server up the function ends with an error too.
+        let no = Step {
+            ok: false,
+            error: Some("`gone`".into()),
+            ..used(PG)
+        };
+        assert_eq!(of(CONNECT, no, was_down).0, "declared");
+    }
+}
+
+/// A client that read the end of its connection refuses the command by itself, and the function
+/// hides the error: nothing left the worker. The run with the server up shows the use.
+#[test]
+fn a_service_that_is_down_can_be_in_use_with_no_record() {
+    let quiet = || step(vec![]);
+    let hidden = "  await db.query(q).catch(() => {})";
+    let checked = with_down(hidden, used(PG), quiet()).check();
+    assert_eq!(grade(&checked, "w::f").0, "unknown");
+    assert_eq!(checked.error_texts(), [no_type("w::f", "tcp pg:5432")]);
+    let checked = with_down(CONNECT, used(PG), quiet()).check();
+    assert_eq!(grade(&checked, "w::f"), confirmed());
+}
+
+/// The branch for a server that is down: it counts for a function with the type of the server, or
+/// that calls one with it. Else a use there can have no record.
+#[test]
+fn a_line_that_ran_only_with_a_service_down_needs_its_type() {
+    let body = |line: &str| format!("{line}\n  if (!q) {{\n    alarm()\n  }}");
+    let check = |line: &str| {
+        let up = Step {
+            found: vec![],
+            ..step(vec![])
+        };
+        let mut run = function(&body(line), vec![up.clone(), up.clone()]);
+        let all = run.lines();
+        let (file, lines) = all.last.first_key_value().expect("a file");
+        let branch = lines.iter().rev().nth(2).expect("the branch");
+        let mut open = all.clone();
+        open.last
+            .get_mut(file)
+            .expect("lines")
+            .retain(|n| n != branch);
+        let total = open.total.get_mut(file).expect("a total");
+        total.not_run = vec![(*branch, String::new())];
+        let with = |snapshot: &Snapshot| Step {
+            snapshot: Some(snapshot.clone()),
+            ..up.clone()
+        };
+        run.start.snapshot = Some(Snapshot {
+            last: BTreeMap::new(),
+            total: open.total.clone(),
+        });
+        run.clean = vec![("w::f", vec![with(&open), with(&open)])];
+        run.runs = vec![("w::f", vec![with(&open), with(&all)])];
+        run.down = vec![("w::f", 1)];
+        let branch = *branch;
+        (run.check(), branch)
+    };
+    let (typed, _) = check(CONNECT);
+    assert_eq!(grade(&typed, "w::f"), confirmed());
+    let (untyped, branch) = check("  await db.query(q).catch(() => {})");
+    let reason = format!(
+        "worker.ts:{branch} ran only with a fault that the check made (case `case 1`): to count, \
+         the function needs its `Connect` type for pg:5432"
+    );
+    // With no type at all, the check cannot read what the line does either.
+    assert_eq!(grade(&untyped, "w::f"), ("unknown".into(), vec![reason]));
+}
+
+/// The line of the type runs only with the server down: no case showed a use that goes well. The
+/// time says if the client tried, or refused by itself.
+#[test]
+fn a_type_that_ran_only_with_a_service_down_shows_nothing() {
+    let body = format!("  const q = 1\n  if (!q) {{\n  {CONNECT}\n  }}");
+    for was_down in [down(PG), step(vec![])] {
+        let mut run = function(&body, vec![was_down.clone()]);
+        let all = run.lines();
+        let (file, lines) = all.last.first_key_value().expect("a file");
+        let text = "await";
+        let branch = *lines.iter().rev().nth(2).expect("the branch");
+        let mut open = all.clone();
+        open.last
+            .get_mut(file)
+            .expect("lines")
+            .retain(|n| *n != branch);
+        open.total.get_mut(file).expect("a total").not_run = vec![(branch, text.into())];
+        let with = |snapshot: &Snapshot, step: Step| Step {
+            snapshot: Some(snapshot.clone()),
+            ..step
+        };
+        run.start.snapshot = Some(Snapshot {
+            last: BTreeMap::new(),
+            total: open.total.clone(),
+        });
+        run.clean = vec![("w::f", vec![with(&open, step(vec![]))])];
+        run.runs = vec![("w::f", vec![with(&all, was_down)])];
+        run.down = vec![("w::f", 0)];
+        let (grade, why) = grade(&run.check(), "w::f");
+        assert_eq!(grade, "declared", "{why:?}");
+        assert!(why[0].contains("fail in each case that ran it"), "{why:?}");
+    }
+}
+
+/// The function can send a POST: the result says what the check did not see.
+#[test]
+fn a_method_on_a_service_gives_a_warning() {
+    let warned = |line: &str, steps| {
+        let checked = function(line, steps).check();
+        assert_eq!(grade(&checked, "w::f"), confirmed(), "{line}");
+        let of_method = checked.warnings.iter().filter(|w| w.contains("method"));
+        of_method.cloned().collect::<Vec<_>>()
+    };
+    let get = "  await db.query(q) satisfies Fx<Get<Pg>>";
+    let [warning] = &warned(get, vec![used(PG), used(PG)])[..] else {
+        panic!("one warning for two cases");
+    };
+    assert!(warning.starts_with("w::f: Get<Pg>, "), "{warning}");
+    let saw = ": the check saw the connection to pg:5432, not the method";
+    assert!(warning.ends_with(saw), "{warning}");
+    // A type of the connection says no method, and a host that is no service has the known limit.
+    assert_eq!(warned(CONNECT, vec![used(PG)]), [""; 0]);
+    let both = format!("{get}\n{CONNECT}");
+    assert_eq!(warned(&both, vec![used(PG)]), [""; 0]);
+    let mut no_service = step(vec![]);
+    no_service.found = vec![flow(PG, "forwarded")];
+    assert_eq!(warned(get, vec![no_service]), [""; 0]);
+}
+
+/// The server sends, and the worker did not ask: a function can read it with no type.
+#[test]
+fn bytes_that_no_function_asked_for_keep_it_declared() {
+    let pushed = || vec![on_the_open_pool(unclear(PG, TOLD))];
+    let untyped = function("  await message()", pushed()).check();
+    assert_eq!(grade(&untyped, "w::f"), declared(&not_clear(TOLD)));
+    assert_eq!(untyped.error_texts(), [""; 0]);
+    let typed = function(CONNECT, pushed()).check();
+    assert_eq!(grade(&typed, "w::f"), confirmed());
+    // A type of another server does not say it.
+    let other = "  await db.query(q) satisfies Fx<Connect<Db2>>";
+    let other = function(other, pushed()).check();
+    assert_eq!(grade(&other, "w::f"), declared(&not_clear(TOLD)));
+}
+
+/// `w::later` answers, and uses the service after it. No case ran then, so it can be of each
+/// function that does not say that it uses the service.
+#[test]
+fn a_use_between_the_cases_is_of_no_function_and_of_each_one() {
+    let body = format!(
+        "iii.registerFunction('w::later', async () => {{\n  setTimeout(remove, 700)\n}})\n\
+         iii.registerFunction('w::typed', async () => {{\n{CONNECT}\n}})\n\
+         iii.registerFunction('w::pure', async () => {{\n  return 1\n}})\n"
+    );
+    let runs = || {
+        vec![
+            ("w::later", vec![step(vec![])]),
+            ("w::typed", vec![used(PG)]),
+            ("w::pure", vec![step(vec![])]),
+        ]
+    };
+    let mut late = worker(&body, runs());
+    late.left = vec![unclear(PG, LATE)];
+    let late = late.check();
+    assert_eq!(grade(&late, "w::later"), declared(&not_clear(LATE)));
+    assert_eq!(grade(&late, "w::pure"), declared(&not_clear(LATE)));
+    assert_eq!(grade(&late, "w::typed"), confirmed());
+    assert_eq!(late.error_texts(), [""; 0]);
+    // With no late use, each one is.
+    let quiet = worker(&body, runs()).check();
+    for id in ["w::later", "w::typed", "w::pure"] {
+        assert_eq!(grade(&quiet, id), confirmed(), "{id}");
+    }
+}
+
+/// `w::later` uses the service in the case of `w::pure`. The run knows only whose case it was: the
+/// ERROR is of `w::pure`, and `w::later` is not `confirmed` as if it used nothing.
+#[test]
+fn a_use_with_no_type_is_of_no_function_for_sure() {
+    let body = format!(
+        "iii.registerFunction('w::later', async () => {{\n  setTimeout(remove, 700)\n}})\n\
+         iii.registerFunction('w::typed', async () => {{\n{CONNECT}\n}})\n\
+         iii.registerFunction('w::pure', async () => {{\n  return 1\n}})\n"
+    );
+    let runs = |pure| {
+        vec![
+            ("w::later", vec![step(vec![])]),
+            ("w::typed", vec![used(PG)]),
+            ("w::pure", vec![pure]),
+        ]
+    };
+    let late = worker(&body, runs(used(PG))).check();
+    let error = no_type("w::pure", "tcp pg:5432");
+    assert_eq!(late.error_texts(), [error]);
+    assert_eq!(grade(&late, "w::pure").0, "unknown");
+    assert_eq!(grade(&late, "w::later"), declared(&not_clear(UNTYPED)));
+    assert_eq!(grade(&late, "w::typed"), confirmed());
+
+    // A connection with no type to another host is of its case, as with no service.
+    let other = Step {
+        found: vec![flow(("else", 80), "forwarded")],
+        ..step(vec![])
+    };
+    let other = worker(&body, runs(other)).check();
+    assert_eq!(grade(&other, "w::later"), confirmed());
+    assert_eq!(grade(&other, "w::pure").0, "unknown");
+}
+
+/// `w::f` calls the event function `w::private`, whose hook has these lines.
+fn with_hook(name: &str, lines: &str, runs: Vec<(&'static str, Vec<Step>)>) -> Run {
+    let body = format!(
+        "iii.registerFunction('w::private', async (event) => {{\n  return event\n}})\n\
+         iii.{name}('w::private', async ({{ input: q }}) => {{\n{lines}\n}})\n\
+         iii.registerFunction('w::f', async ({{ id }}) => {{\n  \
+         await iii.call({{ function_id: 'w::private', payload: {{ id }} }})\n}})\n"
+    );
+    worker(&body, runs)
+}
+
+/// The case of `w::private`, which the engine refuses, and the one of `w::f`.
+fn through_f(seen: &[&str]) -> Vec<(&'static str, Vec<Step>)> {
+    let refused = Step {
+        ok: false,
+        refused: true,
+        snapshot: Some(Snapshot::default()),
+        ..Step::default()
+    };
+    let call = Delivered {
+        function_id: "w::private".into(),
+        caller_function: Some("w::f".into()),
+    };
+    let case = Step {
+        calls: vec!["w::private".into()],
+        called_by: vec![call],
+        ..step(match seen {
+            [] => vec![],
+            _ => vec![saw(PG, seen)],
+        })
+    };
+    vec![("w::private", vec![refused]), ("w::f", vec![case])]
+}
+
+/// The type in a hook says what the case of the caller shows, in the function of the hook.
+#[test]
+fn the_type_in_a_hook_is_of_the_function_of_the_hook() {
+    let run = with_hook("onObservationDeliver", WRITE, through_f(&["write orders"]));
+    let checked = run.check();
+    assert_eq!(checked.error_texts(), [""; 0]);
+    assert_eq!(items(&checked, "w::private"), ["Write<Orders> seen"]);
+    assert_eq!(grade(&checked, "w::private"), confirmed());
+    assert_eq!(chain(&checked), (EarnedGrade::Confirmed, true));
+    // The write is in the chain of the caller.
+    assert!(!chain_in(&checked, serde_json::json!([])).1);
+}
+
+/// A line of a hook that no case ran is a line of its function, and the chain of the caller has
+/// its effect.
+#[test]
+fn a_line_of_a_hook_that_did_not_run() {
+    let lines = format!("  if (q.big) {{\n  {WRITE}\n  }}");
+    let mut run = with_hook("onObservationDeliver", &lines, through_f(&[]));
+    let found = run.scan.types[0].clone();
+    let line = found.line as u32;
+    let mut ran = run.lines();
+    ran.last
+        .get_mut(&found.file)
+        .expect("the file")
+        .retain(|n| *n != line);
+    let total = ran.total.get_mut(&found.file).expect("the file");
+    total.ran -= 1;
+    total.not_run = [(line, "write".to_string())].into();
+    run.runs[1].1[0].snapshot = Some(ran);
+    let checked = run.check();
+    assert_eq!(checked.error_texts(), [""; 0]);
+    assert_eq!(items(&checked, "w::private"), ["Write<Orders> in code"]);
+    let missing = listed(&checked, "w::private").get("not_reached");
+    let missing = missing
+        .and_then(Json::as_obj)
+        .and_then(|files| files.get(&found.file));
+    assert_eq!(
+        missing.and_then(Json::as_str),
+        Some(line.to_string().as_str())
+    );
+    assert_eq!(grade(&checked, "w::private").0, "declared");
+    // The caller has each line of its own.
+    assert_eq!(grade(&checked, "w::f").0, "confirmed");
+    assert_eq!(chain(&checked), (EarnedGrade::Declared, false));
+    assert!(!chain_in(&checked, serde_json::json!([])).1);
+}
+
+/// The hook of an added observer can run at the start: its type says what the start did.
+#[test]
+fn the_type_in_a_hook_of_an_observer_is_of_the_start_too() {
+    for name in ["onObserverAdded", "onObserverRemoved", "onObservationMatch"] {
+        let mut run = with_hook(name, WRITE, through_f(&[]));
+        run.start = step(vec![saw(PG, &["write orders"])]);
+        let checked = run.check();
+        assert_eq!(checked.error_texts(), [""; 0], "{name}");
+        assert_eq!(items(&checked, "start"), ["Write<Orders> seen"], "{name}");
+    }
+    let mut run = with_hook("onObservationDeliver", WRITE, through_f(&[]));
+    run.start = step(vec![saw(PG, &["write orders"])]);
+    let checked = run.check();
+    let start = no_type("start", "write of the table orders on pg:5432");
+    assert!(checked.error_texts().contains(&start));
+    assert_eq!(items(&checked, "start"), ["no type seen", "no type seen"]);
+}
+
+/// The report names the place of a hook that is of each function, and of an effect that is of none.
+#[test]
+fn a_hook_of_each_function_and_an_effect_of_none_are_warnings() {
+    let body = "iii.onObserverAdded(async (observer) => {\n  other()\n})\n\
+        iii.registerFunction('w::f', async () => ({}))\n\
+        function forgotten(q) {\n  db.query(q) satisfies Fx<Write<Orders>>\n  \
+        iii.call({ function_id: 'store::log', payload: {} })\n}\n";
+    let warnings = worker(body, vec![("w::f", vec![step(vec![])])])
+        .check()
+        .warnings;
+    let has = |parts: &[&str]| {
+        let all = |text: &&String| parts.iter().all(|part| text.contains(part));
+        warnings.iter().filter(all).count()
+    };
+    assert_eq!(
+        has(&["worker.ts:9: each function has the code of the hook"]),
+        1,
+        "{warnings:#?}"
+    );
+    assert_eq!(
+        has(&["worker.ts:14: the type `Write<Orders>` is in no function"]),
+        1,
+        "{warnings:#?}"
+    );
+    assert_eq!(
+        has(&["worker.ts:15: the call of `store::log` is in no function"]),
+        1,
+        "{warnings:#?}"
+    );
 }

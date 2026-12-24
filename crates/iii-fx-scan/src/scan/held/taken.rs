@@ -35,7 +35,9 @@ impl<'a> Search<'_, 'a> {
             match node.kind() {
                 // One in the handler, or in another closure, is code already.
                 "closure_expression"
-                    if !self.is_handler(file, value) && !in_closure(node.parent(), value) =>
+                    if !self.is_handler(file, value)
+                        && !in_closure(node.parent(), value)
+                        && !self.has_ended(file, node) =>
                 {
                     self.code.push((file, node));
                 }

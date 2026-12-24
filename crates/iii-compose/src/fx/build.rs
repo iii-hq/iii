@@ -454,7 +454,7 @@ fn rust(plan: &mut Plan, request: &Request, bin: &str) -> Result<(), String> {
         .iter()
         .map(|folder| path_text(&guest_path(folder)))
         .collect();
-    let additions = additions.with_path_dependencies(&build, &folders);
+    let additions = additions.with_path_dependencies(&folders);
     let profiles = guest_join(&build, "profiles");
     plan.dirs.push(profiles.clone());
     plan.files = additions
@@ -1262,7 +1262,8 @@ mod tests {
                 file_names(&plan),
                 [
                     (PathBuf::from("/fx/build/state"), "coverage.c"),
-                    (PathBuf::from("/fx/build/state"), "rustc-coverage")
+                    (PathBuf::from("/fx/build/state"), "rustc-coverage"),
+                    (PathBuf::from("/fx/build/state"), "rustc-coverage-paths")
                 ]
             );
             assert_eq!(
@@ -1299,6 +1300,7 @@ mod tests {
                         env: env(&[
                             ("CARGO_TARGET_DIR", "/fx/target/state"),
                             ("RUSTC_WORKSPACE_WRAPPER", "/fx/build/state/rustc-coverage"),
+                            ("RUSTC_WRAPPER", "/fx/build/state/rustc-coverage-paths"),
                             ("LLVM_PROFILE_FILE", "/fx/build/state/profiles/%p.profraw"),
                         ]),
                         stdout: Some(PathBuf::from("/fx/build/state/cargo-messages.json")),

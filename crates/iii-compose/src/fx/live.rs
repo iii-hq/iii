@@ -14,22 +14,28 @@
 //!           and the host: a VM, or a jail on Linux without KVM (boundary.rs)
 //! build     each path:// worker, the target with its coverage: Rust in the
 //!           builder VM, the others on the host at the same time; the mocks.
-//!           With `fixtures`, the VM of the test databases starts meanwhile
+//!           The servers of `fixtures` start meanwhile
+//! peers     each `peer` of `fixtures`: its engine, its VM, and the worker in it
 //! VMs       create each; upload (and worker-clients/ at /worker-clients), then
 //!           install, all at once (network open)
 //! start     one at a time, in the order of the run (network observed);
 //!           the start step of the target at its turn
-//! cases     run::check, over this Driver
+//! cases     run::one_run, over this Driver
 //! cleanup   stop the VMs, the adapter, the engine (always: the stack's guard)
 //! ```
+//!
+//! Each run of `cases.json` goes through these steps from `stack` on, but for the build, which
+//! the first one does for all. After the last one, `run::conclude` gives the result.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
-use iii_fx_coverage::Tool;
+use iii_fx_coverage::{Tool, shims::NO_COUNTS};
 use iii_sandbox_contract::{
     ConfigReference, NetworkMode, config_references, referenced_names, shown_config_names,
     shown_config_path,
@@ -37,30 +43,44 @@ use iii_sandbox_contract::{
 use indexmap::IndexMap;
 use serde_json::{Value, json};
 
-use super::boundary::{self, Chosen, HostProbe, SandboxChoice};
+use super::boundary::{self, Boundary, Chosen, HostProbe, SandboxChoice};
 use super::build::{self, Built, Host, Kind, ProjectLibrary, Request};
 use super::builder::{self, Job};
+use super::call_faults::relay::{Relay, Stopped};
+use super::call_faults::settle::{LIMITS, settle};
+use super::caller::{Observers, Through};
 use super::clients::{self, Alias, Library};
 use super::env;
 use super::error::FxError;
+use super::faults::program::{self, LATE, Program, Supervisor};
+use super::faults::{self, Change, Faults, Happened, NOT_AT_THE_END, WAIT_MAX_MS};
+use super::fixtures::{self, Fixture, Running};
 use super::gate::{Gate, Payload};
+use super::hide::Hidden;
 use super::json::{Json, Obj, py_str};
+use super::judge::Ran as RanLines;
 use super::list::Checked;
+use super::loopback;
 use super::mocks::{FunctionMocks, Mocks, file_mocks};
+use super::observe::{self, Observe};
+use super::own;
+use super::peer;
+use super::placed::Placed;
 use super::places::{Given, over};
-use super::postgres::server::{self, Databases};
 use super::refusals::Refusals;
 use super::report::Progress;
 use super::run::{
-    self, DbSeen, Driver, NO_ANSWER, Run as CaseRun, RunError, Started, Step, publication_detail,
-    recorded_identity,
+    self, CallFrom, Case, DbSeen, Driver, FileChange, Flow, NO_ANSWER, Run as CaseRun, RunError,
+    Second, Started, Step, TOO_LARGE, publication_detail, recorded_identity,
 };
+use super::runs::add_text;
 use super::source::{links_not_uploaded, not_uploaded, unlisted};
 use super::stack::{
-    self, CallsReader, IMAGES, Options, RecordedCall, Sandbox, Stack, WORKER_UP, calls_of,
-    set_mocks,
+    self, CallParts, CallsReader, IMAGES, Options, RecordedCall, SHORT, Sandbox, Stack, WORKER_UP,
+    calls_of, set_mocks,
 };
-use super::target::{self, BINARY_IMAGE, Member, Run, Target};
+use super::take::Answers;
+use super::target::{self, BINARY_IMAGE, FIRST_RUN, Member, Run, Target};
 use super::vm::{Measure, STATE, Size, Vm};
 use crate::spawn::INTERFACE_ENV;
 use crate::vm_call::WORKER_CLIENTS_GUEST_PATH;
@@ -69,17 +89,18 @@ use crate::vm_call::WORKER_CLIENTS_GUEST_PATH;
 /// Default: the daemon's own.
 pub const SANDBOX_HOME_ENV: &str = "III_FX_SANDBOX_HOME";
 
-/// One case call, as the demo.
-const CALL: Duration = Duration::from_secs(20);
+/// One case call: the time that a caller of the engine waits when it says no other one.
+const CALL: Duration = Duration::from_secs(30);
 /// After the start of a worker, as the demo.
-const SETTLE: Duration = Duration::from_millis(600);
+pub(super) const SETTLE: Duration = Duration::from_millis(600);
 /// The most time that a worker with no connection has to come back, at the end of the run.
 const BACK: Duration = Duration::from_secs(5);
 /// An observer runs after the call, and nobody waits for it.
 const OBSERVER: Duration = Duration::from_millis(500);
+/// After the answer of the case: the time for a `call` of `during` with `"wait": false`.
+const AT_THE_END: Duration = Duration::from_millis(WAIT_MAX_MS);
 /// How long the work of a function after its answer has, when no case comes any more.
 const AFTER: Duration = Duration::from_secs(1);
-const SHORT: Duration = Duration::from_secs(10);
 /// The most time the copy of the logs of a failed check takes.
 const SAVE_LOGS: Duration = Duration::from_secs(60);
 const LOG_LINES: usize = 12;
@@ -164,6 +185,8 @@ async fn check_in(
     let mut target = target::read_target(&folder.to_string_lossy(), folder, compose.as_ref())?;
     target.can_start()?;
     let host = Host::current()?;
+    let cases = target.cases.each_run().flat_map(|run| &run.cases);
+    let has_ops = cases.flat_map(|case| case.faults.ops()).next().is_some();
     let cache = crate::state::StateStore::package_cache()
         .map_err(|error| FxError::NoSandbox(format!("the package cache: {error}")))?;
 
@@ -189,13 +212,13 @@ async fn check_in(
     let interfaces = target.interfaces(&folders)?;
     let (files, unread) = target.files(&folders);
     let adapter = target.adapter_warning(compose.as_ref());
-    let (target, mut plan) = tokio::task::spawn_blocking(move || {
+    let (target, mut plans) = tokio::task::spawn_blocking(move || {
         let reads = target.reads(&interfaces)?;
-        let mut plan = target.plan(&reads, &interfaces)?;
-        plan.files = files;
-        plan.warnings.extend(unread);
-        plan.warnings.extend(adapter);
-        Ok::<_, FxError>((target, plan))
+        let mut plans = target.plans(reads, &interfaces)?;
+        plans[0].files = files;
+        plans[0].warnings.extend(unread);
+        plans[0].warnings.extend(adapter);
+        Ok::<_, FxError>((target, plans))
     })
     .await
     .map_err(|error| FxError::bad(format!("the scan stopped: {error}")))??;
@@ -220,8 +243,8 @@ async fn check_in(
             _ => env::BuildEnv::default(),
         };
         for warning in build_env.warnings {
-            if !plan.warnings.contains(&warning) {
-                plan.warnings.push(warning);
+            if !plans[0].warnings.contains(&warning) {
+                plans[0].warnings.push(warning);
             }
         }
         if kind == Ok(Kind::Rust) {
@@ -234,79 +257,187 @@ async fn check_in(
             on_host.push(request);
         }
     }
-    let mut images: BTreeMap<String, String> = builder::images(&jobs)
+    let builders: BTreeMap<String, String> = builder::images(&jobs)
         .iter()
         .map(|image| (image.key(), image.reference()))
         .collect();
-    let fixtures = &target.cases.fixtures;
-    if !fixtures.is_empty() {
-        images.insert(server::IMAGE_KEY.into(), server::IMAGE.into());
-    }
-
-    progress.phase("starting the engine of the check").await;
     let mut options = match &settings.iii {
         Some(iii) => Options::with_binary(iii),
         None => Options::new()?,
     };
     options.temp_root = scratch.dir().to_path_buf();
     options.engine_references = references(&target.members);
-    let mut stack = Stack::start(&options).await?;
-    progress.phase("starting the sandbox").await;
-    let mut chosen = None;
-    let ready = match start_sandbox(&mut stack, &cache, images, sandbox).await {
-        Ok(boundary) => {
-            progress
-                .phase(format!(
-                    "boundary: {} ({})",
-                    boundary.boundary.as_str(),
-                    boundary.why
-                ))
-                .await;
-            chosen = Some(boundary);
-            let built = build_all(&stack, host, &on_host, &jobs, scratch.dir(), progress);
-            let databases = Databases::start(&stack, fixtures, progress);
-            let started = tokio::try_join!(built, databases).and_then(|(built, databases)| {
-                let source = plan.source.clone().unwrap_or_default();
-                let folder = target.target().folder.clone().unwrap_or_default();
-                plan.faults = build_faults(&target.name, &folder, &jobs, &built, &source)?;
-                plan.warnings.extend(build_warnings(&target, &jobs, &built));
-                Ok((built, databases))
-            });
-            match started {
-                Ok((built, databases)) => ready(&target, &binaries, built, aliases, scratch.dir())
-                    .await
-                    .map(|ready| (ready, databases)),
-                Err(error) => Err(error),
+
+    // The workers are built once. Each run has a new engine, new VMs, new fixtures and new mocks:
+    // no file and no row goes from one run to the next.
+    let (mut chosen, mut bench) = (None::<Chosen>, None::<Bench>);
+    let (mut program, mut archives) = (Program::default(), Archives::default());
+    let (mut runs, mut warnings) = (Vec::new(), Vec::new());
+    let each_run = target.cases.each_run();
+    let of_all: Vec<Fixture> = each_run.flat_map(|run| run.fixtures.clone()).collect();
+    for at in 0..plans.len() {
+        let cases = target.cases.each_run().nth(at).unwrap_or(&target.cases);
+        let all: Vec<&str> = target.members.iter().map(|one| one.name.as_str()).collect();
+        let build = &target;
+        let target = target.of_run(cases)?;
+        let name = plans[at].run.clone();
+        let written = plans[at].written;
+        let is_clean = plans.get(at + 1).is_some_and(|next| next.written);
+        if !name.is_empty() || written || is_clean {
+            let what = match (written, is_clean) {
+                (true, _) => ", with what its cases break",
+                (_, true) => ", without what its cases break",
+                _ => "",
+            };
+            let shown = if name.is_empty() { FIRST_RUN } else { &name };
+            progress.phase(format!("the run `{shown}`{what}")).await;
+        }
+        let of_run = |error: FxError| match name.as_str() {
+            "" => error,
+            name => error.in_run(name),
+        };
+        let fixtures = &target.cases.fixtures;
+        let mut images = builders.clone();
+        images.extend(fixtures::images(fixtures));
+        if target.cases.loopback
+            || target
+                .cases
+                .cases
+                .iter()
+                .any(|case| case.faults.has_program())
+        {
+            let image = program::image();
+            images.insert(image.key(), image.reference());
+        }
+
+        progress.phase("starting the engine of the check").await;
+        let mut stack = Stack::start(&options).await.map_err(of_run)?;
+        progress.phase("starting the sandbox").await;
+        // Each run has the boundary of the first one.
+        let asked = match chosen.as_ref().map(|chosen| chosen.boundary) {
+            None => sandbox,
+            Some(Boundary::Vm) => SandboxChoice::Vm,
+            Some(Boundary::Jail) => SandboxChoice::Jail,
+        };
+        let sandbox = start_sandbox(&mut stack, &cache, images, asked).await;
+        let can_run = |chosen: Chosen| {
+            fixtures::run_in(chosen.boundary, &of_all)?;
+            loopback::run_in(chosen.boundary, cases)?;
+            if has_ops {
+                faults::run_in(chosen.boundary, host.guest)?;
             }
+            Ok(chosen)
+        };
+        let ready = match sandbox.and_then(can_run) {
+            Ok(boundary) => {
+                let boundary = chosen.get_or_insert(boundary);
+                progress
+                    .phase(format!(
+                        "boundary: {} ({})",
+                        boundary.boundary.as_str(),
+                        boundary.why
+                    ))
+                    .await;
+                let servers = Running::start(&stack, fixtures, progress);
+                let started = match bench.take() {
+                    Some(bench) => servers.await.map(|servers| (bench, servers)),
+                    None => {
+                        let built =
+                            build_all(&stack, host, &on_host, &jobs, scratch.dir(), progress);
+                        tokio::try_join!(built, servers).and_then(|(built, servers)| {
+                            let plan = &mut plans[0];
+                            let source = plan.source.clone().unwrap_or_default();
+                            let folder = target.target().folder.clone().unwrap_or_default();
+                            plan.faults =
+                                build_faults(&target.name, &folder, &jobs, &built, &source)?;
+                            plan.warnings.extend(build_warnings(build, &jobs, &built));
+                            let bench = Bench::new(build, &binaries, built, &aliases)?;
+                            Ok((bench, servers))
+                        })
+                    }
+                };
+                match started {
+                    Ok((bench, servers)) => bench
+                        .ready(&target, &scratch.dir().join("coverage"), at)
+                        .await
+                        .map(|(measure, mocks)| (bench, measure, mocks, servers)),
+                    Err(error) => Err(error),
+                }
+            }
+            Err(error) => Err(error),
+        };
+        let (Bench { workers, coverage }, measure, mocks, servers) = match ready {
+            Ok(ready) => ready,
+            Err(error) => {
+                save_logs(&stack, &[], &scratch.logs()).await;
+                let error = noted(error, &scratch.logs());
+                stack.close().await;
+                return Err(of_run(error));
+            }
+        };
+        // The workers that this run does not start wait for a run that does.
+        let is_here = |worker: &Worker| target.members.iter().any(|one| one.name == worker.name);
+        let (workers, away): (Vec<_>, Vec<_>) = workers.into_iter().partition(is_here);
+        let mut live = Live::new(stack, &target, workers, measure, mocks, progress.clone());
+        live.fixtures = servers;
+        live.program = std::mem::take(&mut program);
+        live.archives = std::mem::take(&mut archives);
+        live.one_of_many = plans.len() > 1;
+        let checked = match run::one_run(&plans[at], &mut live).await {
+            Ok(one) => {
+                runs.push(one);
+                // The engine of the last run says what an engine hosts.
+                match at + 1 == plans.len() {
+                    true => run::conclude(std::mem::take(&mut runs), &mut live)
+                        .await
+                        .map(Some),
+                    false => Ok(None),
+                }
+            }
+            Err(error) => Err(error),
+        };
+        let checked = match checked {
+            Ok(checked) => {
+                let left_out = live.measure.take().map(|measure| measure.warnings);
+                let unfilled = std::mem::take(&mut live.unfilled);
+                let fixtures = live.fixtures.warnings();
+                for text in unfilled
+                    .into_iter()
+                    .chain(left_out.unwrap_or_default())
+                    .chain(fixtures)
+                {
+                    let text = live.answers.hidden().text(&text).into_owned();
+                    // The run without what its cases break said it.
+                    if !(written && warnings.contains(&text)) {
+                        add_text(&mut warnings, text, &name);
+                    }
+                }
+                Ok(checked)
+            }
+            Err(error) => {
+                let peers = &live.fixtures.peers;
+                let vms: Vec<&Vm> = live.vms.iter().chain(peers.vms()).collect();
+                save_logs(&live.stack, &vms, &scratch.logs()).await;
+                peers.save_logs(&scratch.logs());
+                let hidden = live.answers.hidden();
+                hide_logs(&scratch.logs(), hidden);
+                let error = FxError::from(error).each_text(|text| hidden.log(text).into_owned());
+                Err(of_run(noted(error, &scratch.logs())))
+            }
+        };
+        live.stop().await;
+        program = std::mem::take(&mut live.program);
+        archives = std::mem::take(&mut live.archives);
+        let mut workers = std::mem::take(&mut live.workers);
+        workers.extend(away);
+        workers.sort_by_key(|worker| all.iter().position(|name| *name == worker.name));
+        bench = Some(Bench { workers, coverage });
+        live.stack.close().await;
+        if let Some(checked) = checked? {
+            return Ok(finished(checked, warnings, chosen));
         }
-        Err(error) => Err(error),
-    };
-    let ((workers, measure, mocks), databases) = match ready {
-        Ok(ready) => ready,
-        Err(error) => {
-            save_logs(&stack, &[], &scratch.logs()).await;
-            let error = noted(error, &scratch.logs());
-            stack.close().await;
-            return Err(error);
-        }
-    };
-    let mut live = Live::new(stack, &target, workers, measure, mocks, progress.clone());
-    live.databases = databases;
-    let result = match run::check(&plan, &mut live).await {
-        Ok(checked) => {
-            let left_out = live.measure.take().map(|measure| measure.warnings);
-            let mut warnings = std::mem::take(&mut live.unfilled);
-            warnings.extend(left_out.unwrap_or_default());
-            Ok(finished(checked, warnings, chosen))
-        }
-        Err(error) => {
-            save_logs(&live.stack, &live.vms, &scratch.logs()).await;
-            Err(noted(error.into(), &scratch.logs()))
-        }
-    };
-    live.stop().await;
-    live.stack.close().await;
-    result
+    }
+    Err(FxError::bad("the check has no run."))
 }
 
 /// `checked` with the warnings of its coverage snapshots and the boundary of its VMs.
@@ -328,7 +459,7 @@ fn references(members: &[Member]) -> BTreeSet<String> {
 
 /// The strings of a configuration that hold a reference. A worker of a check expands only the
 /// ones of its `config_override`.
-fn references_in(config: &Json) -> Vec<ConfigReference> {
+pub(super) fn references_in(config: &Json) -> Vec<ConfigReference> {
     serde_json::to_value(config)
         .map(|config| config_references(&config))
         .unwrap_or_default()
@@ -477,8 +608,39 @@ fn build_faults(
     Ok(faults.into_iter().flatten().collect())
 }
 
-/// The links and the files that the upload of each other worker of the run leaves out.
+/// The versions of async-trait that the build of `job` does not know and whose methods have
+/// no count, for a worker with such methods in its code. `log`: the one of its build.
+fn no_counts(job: &Job, log: &str) -> Option<String> {
+    let versions = log.lines().filter_map(|line| line.strip_prefix(NO_COUNTS));
+    let versions = versions.filter_map(|version| semver::Version::parse(version.trim()).ok());
+    let versions = versions.collect::<BTreeSet<_>>().into_iter();
+    let version = versions.map(|version| version.to_string());
+    let version = version.collect::<Vec<_>>().join(", ");
+    if version.is_empty() {
+        return None;
+    }
+    let uses = |file: &PathBuf| {
+        file.extension().is_some_and(|end| end == "rs")
+            && std::fs::read_to_string(file).is_ok_and(|text| text.contains("async_trait"))
+    };
+    job.closure.iter().any(uses).then(|| {
+        format!(
+            "this version of async-trait ({version}) gives no counts: the check does not know \
+             its source, so each line of a method of `#[async_trait]` counts as a line that no \
+             case ran, and a function that reaches one is at most `declared`. Use the published \
+             0.1.92 (`cargo update -p async-trait --precise 0.1.92`)."
+        )
+    })
+}
+
+/// An async-trait without counts, and the links and the files that the upload of each other
+/// worker of the run leaves out.
 fn build_warnings(target: &Target, jobs: &[Job], built: &BuiltWorkers) -> Vec<String> {
+    let own = jobs.iter().find(|job| job.request.name == target.name);
+    let no_counts = own.and_then(|job| {
+        let log = std::fs::read(&built.get(&target.name)?.log).ok()?;
+        no_counts(job, &String::from_utf8_lossy(&log))
+    });
     let others = target.members.iter().filter(|one| one.name != target.name);
     let texts = others.filter_map(|member| {
         let (name, folder) = (&member.name, member.folder.as_ref()?);
@@ -491,52 +653,70 @@ fn build_warnings(target: &Target, jobs: &[Job], built: &BuiltWorkers) -> Vec<St
         };
         Some(format!("`{name}`, a worker of the run: {}", text?))
     });
-    texts.collect()
+    no_counts.into_iter().chain(texts).collect()
 }
 
-/// The workers of the run in their order, the coverage of the target, and the
-/// listeners of the mocks.
-async fn ready(
-    target: &Target,
-    binaries: &HashMap<String, PathBuf>,
-    mut built: BuiltWorkers,
-    mut aliases: HashMap<String, Alias>,
-    temp: &Path,
-) -> Result<(Vec<Worker>, Option<Measure>, Mocks), FxError> {
-    let mut workers = Vec::new();
-    let mut coverage = None;
-    for member in &target.members {
-        let worker = match binaries.get(&member.name) {
-            Some(binary) => Worker::package(member, binary)?,
-            None => {
-                let built = built
-                    .remove(&member.name)
-                    .ok_or_else(|| FxError::bad(format!("`{}` has no build.", member.name)))?;
-                if member.name == target.name {
-                    coverage = built.coverage.clone();
+/// What each run of the check has from the one before: the workers of the run in their order, as
+/// they were built, and what the read of the coverage of the target needs.
+struct Bench {
+    workers: Vec<Worker>,
+    coverage: Option<build::Coverage>,
+}
+
+impl Bench {
+    fn new(
+        target: &Target,
+        binaries: &HashMap<String, PathBuf>,
+        mut built: BuiltWorkers,
+        aliases: &HashMap<String, Alias>,
+    ) -> Result<Bench, FxError> {
+        let mut workers = Vec::new();
+        let mut coverage = None;
+        for member in &target.members {
+            let worker = match binaries.get(&member.name) {
+                Some(binary) => Worker::package(member, binary)?,
+                None => {
+                    let built = built
+                        .remove(&member.name)
+                        .ok_or_else(|| FxError::bad(format!("`{}` has no build.", member.name)))?;
+                    if member.name == target.name {
+                        coverage = built.coverage.clone();
+                    }
+                    let alias = aliases.get(&member.name).cloned();
+                    Worker::built(member, built, target.library.as_ref(), alias)?
                 }
-                let alias = aliases.remove(&member.name);
-                Worker::built(member, built, target.library.as_ref(), alias)?
-            }
-        };
-        workers.push(worker);
+            };
+            workers.push(worker);
+        }
+        Ok(Bench { workers, coverage })
     }
-    let mocks = Mocks::start(target.cases.destinations.clone())
-        .await
-        .map_err(|error| FxError::EngineFailed {
-            message: format!("the listeners of the mocks: {error}"),
-            log: None,
-        })?;
-    let measure = match &coverage {
-        Some(coverage) => Some(Measure::new(coverage, &temp.join("coverage")).await?),
-        None => None,
-    };
-    Ok((workers, measure, mocks))
+
+    /// The coverage of the target in the run `at`, with a folder of its own in `raw`, and the
+    /// listeners of its mocks.
+    async fn ready(
+        &self,
+        target: &Target,
+        raw: &Path,
+        at: usize,
+    ) -> Result<(Option<Measure>, Mocks), FxError> {
+        let mocks = Mocks::start(target.cases.destinations.clone())
+            .await
+            .map_err(|error| FxError::EngineFailed {
+                message: format!("the listeners of the mocks: {error}"),
+                log: None,
+            })?
+            .with_run(target.cases.mocks.clone());
+        let measure = match &self.coverage {
+            Some(coverage) => Some(Measure::new(coverage, &raw.join(at.to_string())).await?),
+            None => None,
+        };
+        Ok((measure, mocks))
+    }
 }
 
 /// The end of each worker's log, and the logs of the engine and of the
 /// adapter, in `logs`: the stack removes its own folder.
-async fn save_logs(stack: &Stack, vms: &[Vm], logs: &Path) {
+async fn save_logs(stack: &Stack, vms: &[&Vm], logs: &Path) {
     let save = async {
         for vm in vms {
             let tail = vm
@@ -559,6 +739,18 @@ async fn save_logs(stack: &Stack, vms: &[Vm], logs: &Path) {
         if let Ok(bytes) = std::fs::read(from) {
             let text = String::from_utf8_lossy(&bytes).into_owned();
             let _ = std::fs::write(logs.join(name), stack.hide(text));
+        }
+    }
+}
+
+/// A worker can log a value that a case took.
+fn hide_logs(logs: &Path, hidden: &Hidden) {
+    for entry in std::fs::read_dir(logs).into_iter().flatten().flatten() {
+        let Ok(bytes) = std::fs::read(entry.path()) else {
+            continue;
+        };
+        if let Cow::Owned(text) = hidden.log(&String::from_utf8_lossy(&bytes)) {
+            let _ = std::fs::write(entry.path(), text);
         }
     }
 }
@@ -782,14 +974,38 @@ pub struct Live {
     vms: Vec<Vm>,
     measure: Option<Measure>,
     mocks: Mocks,
-    databases: Databases,
+    fixtures: Running,
     calls: CallsReader,
     /// Calls read and not yet given to a step.
     pending: Vec<RecordedCall>,
     function_mocks: FunctionMocks,
+    /// What the cases take from the answers of earlier ones.
+    answers: Answers,
+    /// The observers of the check, from before the start step ends.
+    observe: Vec<Observe>,
+    /// A case comes from an observer.
+    from_observers: bool,
+    /// What makes the observers of these cases, when there is one.
+    observers: Option<Observers>,
+    /// What makes the faults of the cases, built one time.
+    program: Program,
+    /// The operations of the worker that a case names, and [`program::LOOPBACK`].
+    ops: BTreeSet<String>,
+    /// A case has a fault, or changes files, or the loopback is up.
+    has_faults: bool,
+    /// The one that runs, when `ops` has something.
+    supervisor: Option<Arc<Supervisor>>,
+    /// A case makes a call of the worker fail or wait.
+    has_relay: bool,
+    /// What the worker under test dials then, in place of the engine.
+    relay: Option<Relay>,
     /// The function ids of the cases: the target is up when it has them.
     case_ids: Vec<String>,
+    /// The functions that a step of `during` calls.
+    called: BTreeSet<String>,
     test: Given,
+    /// The `files` of the run.
+    files: Vec<Placed>,
     progress: Progress,
     runs: usize,
     /// The library `worker-clients` of the project: each VM gets it.
@@ -798,6 +1014,20 @@ pub struct Live {
     references: BTreeSet<String>,
     /// Why a worker of the run gets no configuration ([`unfilled`]).
     unfilled: Vec<String>,
+    /// See [`Driver::lines_left`].
+    lines_left: Option<RanLines>,
+    /// The check has more runs than this one.
+    one_of_many: bool,
+    archives: Archives,
+}
+
+/// The archives for the VMs. They are of the first run: each run tests the same files, also when
+/// somebody changes one between two runs.
+#[derive(Default)]
+struct Archives {
+    /// By the name of the worker.
+    workers: BTreeMap<String, Payload>,
+    library: Option<Payload>,
 }
 
 impl Live {
@@ -814,11 +1044,16 @@ impl Live {
             .position(|worker| worker.name == target.name)
             .unwrap_or_default();
         let mut case_ids: Vec<String> = Vec::new();
+        let mut called = BTreeSet::new();
         for case in &target.cases.cases {
+            called.extend(case.faults.called().map(str::to_string));
             if !case_ids.contains(&case.function) {
                 case_ids.push(case.function.clone());
             }
         }
+        let faults = || target.cases.cases.iter().map(|case| &case.faults);
+        let loopback = target.cases.loopback;
+        let ops = faults().flat_map(Faults::ops);
         Live {
             stack,
             target: target.name.clone(),
@@ -827,23 +1062,46 @@ impl Live {
             vms: Vec::new(),
             measure,
             mocks,
-            databases: Databases::default(),
+            fixtures: Running::default(),
             calls: CallsReader::new(),
             pending: Vec::new(),
             function_mocks: FunctionMocks::default(),
+            answers: Answers::new(&target.cases.cases),
+            observe: target.cases.observe.clone(),
+            from_observers: (target.cases.cases.iter())
+                .any(|case| case.caller == Some(CallFrom::Observer)),
+            observers: None,
+            program: Program::default(),
+            ops: ops
+                .chain(loopback.then_some(program::LOOPBACK))
+                .map(String::from)
+                .collect(),
+            has_faults: loopback || faults().any(Faults::has_program),
+            supervisor: None,
+            has_relay: faults().any(Faults::has_relay),
+            relay: None,
             case_ids,
+            called,
             test: target.cases.test.clone(),
+            files: target.cases.files.clone(),
             progress,
             runs: 0,
             library: target.library.clone(),
             references: references(&target.members),
             unfilled: Vec::new(),
+            lines_left: None,
+            one_of_many: false,
+            archives: Archives::default(),
         }
     }
 
     async fn start_all(&mut self) -> Result<Started, FxError> {
         let stack = &self.stack;
         let progress = &self.progress;
+        let events = (!self.observe.is_empty()).then(|| observe::take_events(stack.client()));
+        if self.from_observers {
+            self.observers = Some(Observers::new(stack.client()));
+        }
 
         progress.phase("starting the VMs").await;
         for worker in &self.workers {
@@ -856,19 +1114,42 @@ impl Live {
         progress.phase("putting the workers in their VMs").await;
         let mut archives = Vec::new();
         for worker in &self.workers {
+            if let Some(archive) = self.archives.workers.get(&worker.name) {
+                archives.push(archive.clone());
+                continue;
+            }
             let (gate, files) = (worker.gate.clone(), worker.files.clone());
-            let bytes = tokio::task::spawn_blocking(move || gate.pack(&files))
+            let archive = tokio::task::spawn_blocking(move || gate.pack(&files))
                 .await
                 .map_err(|error| FxError::bad(format!("the archive stopped: {error}")))?
                 .map_err(|error| {
                     FxError::bad(format!("the files of `{}`: {error}", worker.name))
                 })?;
-            archives.push(bytes);
+            if self.one_of_many {
+                let name = worker.name.clone();
+                self.archives.workers.insert(name, archive.clone());
+            }
+            archives.push(archive);
         }
-        let library = match &self.library {
-            Some(library) => Some(library_archive(library.clone()).await?),
-            None => None,
+        let library = match (&self.archives.library, &self.library) {
+            (Some(archive), _) => Some(archive.clone()),
+            (None, Some(library)) => Some(library_archive(library.clone()).await?),
+            (None, None) => None,
         };
+        if self.one_of_many {
+            self.archives.library = library.clone();
+        }
+        let worker = &self.workers[self.at];
+        let of_peer = (!self.fixtures.peers.is_empty()).then(|| peer::server::Build {
+            worker: &worker.name,
+            image: &worker.image,
+            files: archives[self.at].clone(),
+            library: library
+                .clone()
+                .map(|files| (files, worker.library.as_str(), worker.alias.as_ref())),
+            install: &worker.install,
+            start: &worker.start,
+        });
         let uploads = self.vms.iter_mut().zip(archives).zip(&self.workers);
         futures::future::try_join_all(uploads.map(|((vm, bytes), worker)| {
             let library = library.clone();
@@ -888,30 +1169,52 @@ impl Live {
             measure.prepare(target, stack).await?;
         }
 
+        let mut processes = Vec::new();
+        if self.has_faults {
+            // Before the install, whose code is of the worker and of its dependencies.
+            processes = Program::processes(stack, &self.vms[self.at]).await?;
+            self.program.build(stack).await?;
+        }
         progress.phase("installing, with the network open").await;
         let measure = self.measure.as_ref();
         let at = self.at;
-        futures::future::try_join_all(self.vms.iter().zip(&self.workers).enumerate().map(
-            |(index, (vm, worker))| async move {
-                vm.policy(stack, NetworkMode::Allow, Vec::new(), Vec::new())
-                    .await?;
-                progress.working(&worker.name, "installing").await;
-                let installed = vm.install(stack, &worker.install).await;
-                installed.map_err(|error| with_links(error, worker.left_out.as_deref()))?;
-                if index == at
-                    && let Some(measure) = measure
-                {
-                    measure.install(vm, stack).await?;
-                }
-                // A done row: the time of "ready" counts from the start.
-                progress.done(&worker.name, "installed").await;
-                Ok::<_, FxError>(())
-            },
-        ))
-        .await?;
-        // What the install did is not the worker's.
+        let vms = self.vms.iter().zip(&self.workers).enumerate();
+        let installs = futures::future::try_join_all(vms.map(|(index, (vm, worker))| async move {
+            vm.policy(stack, NetworkMode::Allow, Vec::new(), Vec::new())
+                .await?;
+            progress.working(&worker.name, "installing").await;
+            let installed = vm.install(stack, &worker.install).await;
+            installed.map_err(|error| with_links(error, worker.left_out.as_deref()))?;
+            if index == at
+                && let Some(measure) = measure
+            {
+                measure.install(vm, stack).await?;
+            }
+            // A done row: the time of "ready" counts from the start.
+            progress.done(&worker.name, "installed").await;
+            Ok::<_, FxError>(())
+        }));
+        // Up before the worker under test, which can dial it at its start.
+        let peers = async {
+            let Some(build) = &of_peer else {
+                return Ok(());
+            };
+            let started = self.fixtures.peers.start(stack, build, progress).await;
+            started.map_err(|error| with_links(error, worker.left_out.as_deref()))
+        };
+        tokio::try_join!(installs, peers)?;
+        if self.has_faults {
+            let supervisor = self
+                .program
+                .put(stack, &self.vms[self.at], &processes)
+                .await?;
+            // With only `before`, the worker starts as in each other check.
+            self.supervisor = (!self.ops.is_empty()).then(|| Arc::new(supervisor));
+        }
+        // What the install and the check did is not the worker's.
         let target = &mut self.vms[self.at];
-        target.flows(stack).await?;
+        target.put_files(stack, &self.files).await?;
+        target.flows(stack, Duration::ZERO).await?;
         target.files(stack).await?;
         if is_python(self.measure.as_ref().map(|measure| measure.tool)) {
             target.leave_out_python_caches(stack).await?;
@@ -920,7 +1223,19 @@ impl Live {
         progress
             .phase("starting the workers: from here each connection is recorded")
             .await;
-        let port = stack.guest_port();
+        // The mocks of the run answer the first call of the first worker.
+        self.function_mocks = self.mocks.function_mocks();
+        set_mocks(stack.client(), &self.function_mocks).await?;
+        self.fixtures.peers.open(&self.mocks).await?;
+        if self.has_relay {
+            let relay = Relay::start(stack.guest_port()).await;
+            let relay = relay.map_err(|error| FxError::EngineFailed {
+                message: format!("the relay to the engine of the check did not start: {error}."),
+                log: None,
+            })?;
+            self.vms[self.at].dials = Some(relay.port);
+            self.relay = Some(relay);
+        }
         // Each worker has its token before the code of any one runs: none can take the name
         // of a later one.
         let mut starts = Vec::new();
@@ -931,7 +1246,8 @@ impl Live {
                 _ => Vec::new(),
             };
             let target = is_target.then_some((&self.test, measure));
-            let env = start_env(self.vms[index].engine_url(port), worker, target);
+            let vm = &self.vms[index];
+            let env = start_env(vm.engine_url(vm.engine_port(stack)), worker, target);
             let mut config = worker.config.clone();
             if is_target {
                 config = over(&config, &self.test.config);
@@ -946,6 +1262,9 @@ impl Live {
                 .then(|| serde_json::to_value(&config).unwrap_or(Value::Null));
             let references = references_in(&worker.config);
             let token = stack.arm(&worker.name, &entry, references).await?;
+            if is_target {
+                self.fixtures.peers.admit(&token).await?;
+            }
             starts.push((env, entry, config, token));
         }
         let mut started = None;
@@ -954,12 +1273,13 @@ impl Live {
             let is_target = index == self.at;
             let vm = &self.vms[index];
             progress.working(&worker.name, "starting").await;
-            // Only the worker under test reaches its test databases.
+            // Only the worker under test reaches the servers of `fixtures`.
             let forwards = if is_target {
-                self.databases.forwards()
+                self.fixtures.forwards()
             } else {
                 Vec::new()
             };
+            let port = vm.engine_port(stack);
             vm.policy(stack, NetworkMode::Observe, vec![port], forwards)
                 .await?;
             if let Some(value) = config {
@@ -979,7 +1299,20 @@ impl Live {
                         log: None,
                     })?;
             }
-            vm.start(stack, &env, &token, &worker.start).await?;
+            if is_target && !self.ops.is_empty() {
+                let ops = self.ops.iter().map(String::as_str);
+                let start = program::under(ops, &worker.start);
+                vm.start(stack, &env, &token, &start).await?;
+                if let Some(supervisor) = &self.supervisor {
+                    supervisor.up(stack, vm).await?;
+                    if self.ops.contains(program::LOOPBACK) {
+                        self.vms[index].loopback = Some(supervisor.clone());
+                    }
+                }
+            } else {
+                vm.start(stack, &env, &token, &worker.start).await?;
+            }
+            let vm = &self.vms[index];
 
             let name = worker.name.clone();
             let later: Vec<&str> = self.workers[index + 1..]
@@ -1029,14 +1362,20 @@ impl Live {
                 Err(error) => return Err(error),
             }
             tokio::time::sleep(SETTLE).await;
+            if let Some(events) = events.as_ref().filter(|_| is_target) {
+                let calls = observe::start(stack, events, &mut self.calls, &name, &self.observe);
+                let calls = calls.await?;
+                self.pending.extend(calls);
+            }
             progress.done(&name, "ready").await;
             if !is_target {
                 continue;
             }
 
             // What the target did at its start.
+            self.fixtures.peers.quiet().await?;
             let vm = &mut self.vms[index];
-            let flows = vm.flows(stack).await?;
+            let flows = vm.flows(stack, Duration::ZERO).await?;
             let files = vm.files(stack).await?;
             self.pending.extend(self.calls.read(stack.client()).await?);
             let calls = std::mem::take(&mut self.pending);
@@ -1044,28 +1383,33 @@ impl Live {
                 &self.target,
                 &calls,
                 |id| self.calls.is_worker_function(id),
-                &FunctionMocks::default(),
+                &self.function_mocks,
             );
+            let used_of_run = used_of_run(&parts, &self.fixtures);
             let snapshot = match &mut self.measure {
                 Some(measure) => Some(measure.snapshot(vm, stack, "the start").await?),
                 None => None,
             };
-            let databases = self.databases.step().await?;
+            let servers = self.fixtures.step(flows.found).await?;
             // The target can go on with its start: the first case has it.
-            self.databases.open();
+            self.fixtures.go_on();
             started = Some(Started {
                 mine: self.calls.functions_of(&self.target),
                 step: Step {
-                    found: flows.found,
+                    found: servers.flows,
                     dns_only: flows.dns_only,
                     files,
                     calls: parts.calls,
                     not_own: parts.not_own,
                     delivered: parts.delivered,
                     called_by: parts.called_by,
+                    reached: parts.reached,
                     engine: parts.engine,
+                    mocked: parts.mocked,
+                    used_of_run,
+                    loose: parts.loose,
                     snapshot,
-                    databases,
+                    databases: servers.databases,
                     ..Step::default()
                 },
             });
@@ -1112,6 +1456,9 @@ impl Live {
         }
         // The target can register more while later workers start.
         started.mine = self.calls.functions_of(&self.target);
+        for function_id in &self.called {
+            own::by_record(&self.calls, &self.target, function_id)?;
+        }
         Ok(started)
     }
 
@@ -1134,20 +1481,18 @@ impl Live {
             .await;
         let given: &[_] = if run.with_mocks { &run.case.mocks } else { &[] };
         self.mocks.give(given);
-        self.databases.open();
-        // A test database is not a mock: it is there in both runs of a case.
+        self.fixtures.open(&run.case.down).await;
+        // A fixture is not a mock: it is there in both runs of a case.
         let mut forwards = self.mocks.forwards();
-        forwards.extend(self.databases.forwards());
+        forwards.extend(self.fixtures.forwards());
         let vm = &mut self.vms[self.at];
-        vm.policy(
-            stack,
-            NetworkMode::Observe,
-            vec![stack.guest_port()],
-            forwards,
-        )
-        .await?;
-        self.function_mocks = self.mocks.function_mocks();
-        set_mocks(stack.client(), &self.function_mocks).await?;
+        let port = vm.engine_port(stack);
+        vm.policy(stack, NetworkMode::Observe, vec![port], forwards)
+            .await?;
+        self.pending.extend(self.calls.read(stack.client()).await?);
+        let next = self.mocks.function_mocks();
+        change_mocks(stack, &mut self.function_mocks, next, &mut self.pending).await?;
+        self.fixtures.peers.open(&self.mocks).await?;
         let files_of_test = file_mocks(&run.case.mocks);
         for mock in &files_of_test {
             if run.with_mocks {
@@ -1161,43 +1506,183 @@ impl Live {
             vm.files(stack).await?;
         }
 
-        let payload = match &run.case.payload {
-            Some(payload) => serde_json::to_value(payload).unwrap_or(Value::Null),
-            None => json!({}),
-        };
+        let faults = &run.case.faults;
+        // What the worker did to a file before the check changed it: the next listing cannot say it.
+        let changed = program::change(stack, vm, &faults.before).await?;
+        if let Some(supervisor) = &self.supervisor {
+            // Also with no fault: the ones of the last case are gone.
+            supervisor.set(stack, vm, faults).await?;
+        }
         // What an earlier function still did is not of this case.
         self.pending.extend(self.calls.read(stack.client()).await?);
+        let through = match &self.observers {
+            Some(observers) => {
+                let target = &self.target;
+                observers.open(stack, &self.calls, target, run.case).await?
+            }
+            None => None,
+        };
         self.calls.during(Some(run.function));
-        let answer = stack.call(run.function, payload, CALL).await;
-        let (ok, error) = (
-            answer.is_ok(),
-            answer.err().map(|e| stack.hide(code_of(&e))),
-        );
+        let relay = self.relay.as_ref().filter(|_| faults.has_relay());
+        if let Some(relay) = relay {
+            self.calls.open_cut(&self.target);
+            relay.open(&faults.calls);
+            relay.hold(&faults.waits);
+        }
+        let mut now = Now {
+            stack,
+            vm,
+            target: &self.target,
+            calls: &mut self.calls,
+            fixtures: &mut self.fixtures,
+            mocks: &self.function_mocks,
+            hidden: self.answers.hidden(),
+            until: Until {
+                files: changed,
+                ..Until::default()
+            },
+            second: Vec::new(),
+            done: BTreeSet::new(),
+        };
+        let mut late = None;
+        let waits = relay.filter(|_| !faults.waits.is_empty());
+        let answer = match (self.answers.payload(run.case), waits) {
+            (Ok(payload), Some(relay)) => {
+                let limit = CALL + Duration::from_millis(WAIT_MAX_MS) * 3;
+                let call = called(stack, run.case, through.as_ref(), payload, limit);
+                let (answer, ended) = now
+                    .call_with(run.function, call, limit, relay, faults)
+                    .await?;
+                late = ended;
+                answer.map_err(|error| stack.hide(code_of(&error, self.answers.hidden())))
+            }
+            (Ok(payload), None) => {
+                let answer = called(stack, run.case, through.as_ref(), payload, CALL).await;
+                answer.map_err(|error| stack.hide(code_of(&error, self.answers.hidden())))
+            }
+            // The worker gets no call: a payload with no value is not the case of the file.
+            (Err(why), _) => Err(why),
+        };
+        let Now {
+            until: earlier,
+            mut second,
+            done,
+            ..
+        } = now;
+        if let Some(through) = through {
+            through.close().await;
+        }
+        // Of two runs, the one with the mocks is the case.
+        let is_case = run.with_mocks != run.case.mocks.is_empty();
+        if let Ok(answer) = &answer {
+            self.answers.hide(&run.case.name, answer, is_case);
+        }
+        if is_case {
+            self.answers.keep(&run.case.name, answer.as_ref().ok());
+        }
+        let (mut ok, mut error) = (answer.is_ok(), answer.err());
+        if late.as_ref().is_some_and(|late| late.did_not_end) {
+            (ok, error) = (false, Some("a second call that did not end".into()));
+        }
+        let mut happened = match &self.supervisor {
+            Some(supervisor) if faults.has_program() => {
+                let end = supervisor.late();
+                while tokio::time::Instant::now() < end
+                    && !supervisor.all_happened(stack, vm, faults).await?
+                {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                supervisor.end(stack, vm, faults).await?
+            }
+            _ => Happened::default(),
+        };
+        self.pending.extend(earlier.calls);
+        let of_the_case = self.pending.len();
         self.pending.extend(self.calls.read(stack.client()).await?);
         // Not from the answer: a worker can answer `FORBIDDEN` too.
         let refused = self.calls.unrouted();
-        if run.observed || self.calls.sends(&self.target) {
+        let mut still = Duration::ZERO;
+        if let Some(relay) = relay {
+            let settled = settle(relay, &mut self.calls, stack.client(), &self.target, LIMITS);
+            let settled = match settled.await {
+                Ok(settled) => settled,
+                Err(error) => {
+                    let step = format!("{}, case `{}`", run.function, run.case.name);
+                    return Err(of_step(error, &step, vm.log_tail(stack).await));
+                }
+            };
+            self.pending.extend(settled);
+        }
+        if run.observed || self.calls.sends(&self.target) || !self.observe.is_empty() {
             tokio::time::sleep(OBSERVER).await;
+            let new = self.calls.read(stack.client()).await?;
+            if new.is_empty() {
+                still = OBSERVER;
+            }
+            self.pending.extend(new);
+        }
+        if !self.fixtures.peers.is_empty() {
+            self.fixtures.peers.quiet().await?;
             self.pending.extend(self.calls.read(stack.client()).await?);
+            still = Duration::ZERO;
+        }
+        if let Some(relay) = relay {
+            let taken = relay.close();
+            self.calls.close_cut(taken.restarts);
+            happened.calls = taken.happened;
+            // A call that comes too late waits too, and the check does no step for it.
+            happened.waits = done;
+            for call in &taken.stopped {
+                let of_engine = !self.calls.is_worker_function(&call.function_id)
+                    && is_of_engine(stack, call).await;
+                happened.stopped.insert(call.function_id.clone());
+                self.pending
+                    .push(self.calls.stopped(&self.target, call, of_engine));
+            }
+        }
+        if let Some(relay) = &self.relay {
+            relay.readable()?;
         }
         self.calls.during(None);
-        let calls = std::mem::take(&mut self.pending);
-        let parts = calls_of(
-            &self.target,
-            &calls,
-            |id| self.calls.is_worker_function(id),
-            &self.function_mocks,
-        );
-        let flows = vm.flows(stack).await?;
+        let mut calls = std::mem::take(&mut self.pending);
+        let calls_of = |calls: &[RecordedCall]| {
+            let is_worker_function = |id: &str| self.calls.is_worker_function(id);
+            calls_of(
+                &self.target,
+                calls,
+                is_worker_function,
+                &self.function_mocks,
+            )
+        };
+        // After the start of such a call, what the worker did is of nobody for sure.
+        let late_calls = match late {
+            Some(_) => calls.split_off(of_the_case),
+            None => Vec::new(),
+        };
+        let parts = calls_of(&calls);
+        let late_parts = calls_of(&late_calls);
+        let flows = vm.flows(stack, still).await?;
         let taken = self.mocks.taken();
-        let databases = self.databases.step().await?;
-        let files = vm.files(stack).await?;
-        let snapshot = match &mut self.measure {
-            Some(measure) => {
-                let step = format!("{}, case `{}`", run.function, run.case.name);
-                Some(measure.snapshot(vm, stack, &step).await?)
+        let servers = self.fixtures.step(flows.found).await?;
+        // The two do not wait for each other: one reads the disk, and one the counters.
+        let measured = async {
+            match &mut self.measure {
+                Some(measure) => {
+                    let step = format!("{}, case `{}`", run.function, run.case.name);
+                    measure.snapshot(vm, stack, &step).await.map(Some)
+                }
+                None => Ok(None),
             }
-            None => None,
+        };
+        let (files, snapshot) = tokio::join!(vm.files(stack), measured);
+        let (files, snapshot) = (files?, snapshot?);
+        let mut rest = Until {
+            found: servers.flows,
+            tried: servers.tried,
+            dns_only: flows.dns_only,
+            databases: servers.databases,
+            files,
+            ..Until::default()
         };
         if run.with_mocks && !files_of_test.is_empty() {
             // The files of the test end with their run: the next case does not read them.
@@ -1206,57 +1691,434 @@ impl Live {
             }
             vm.files(stack).await?;
         }
-        let used: BTreeSet<usize> = taken.used.into_iter().chain(parts.used).collect();
+        if let Some(late) = late {
+            let rest = std::mem::take(&mut rest);
+            let hidden = self.answers.hidden();
+            let of_run = used_of_run(&late_parts, &self.fixtures);
+            second.push(Second {
+                did_not_end: late.did_not_end,
+                ..second_of(late.function, late.error, rest, late_parts, of_run, hidden)
+            });
+        }
+        let of_run = used_of_run(&parts, &self.fixtures);
+        let used = taken.used.into_iter().chain(parts.used);
+        let of_second = second.iter().flat_map(|second| &second.step.used).copied();
+        let used = used
+            .chain(servers.used)
+            .chain(earlier.used)
+            .chain(of_second);
+        let used: BTreeSet<usize> = used.collect();
+        for second in &mut second {
+            second.step.requests.clone_from(&taken.requests);
+        }
+        happened.tried_at.extend(earlier.tried);
+        happened.tried_at.extend(rest.tried);
+        let found = [earlier.found, rest.found].concat();
+        let dns_only = [earlier.dns_only, rest.dns_only].concat();
+        let databases = [earlier.databases, rest.databases].concat();
+        let files = [earlier.files, rest.files].concat();
         Ok(Step {
             ok,
             error,
-            found: flows.found,
-            dns_only: flows.dns_only,
+            found,
+            dns_only,
             files,
             requests: taken.requests,
             calls: parts.calls,
             not_own: parts.not_own,
             delivered: parts.delivered,
             called_by: parts.called_by,
+            reached: parts.reached,
             refused,
             mocked: parts.mocked,
             used: used.into_iter().collect(),
+            used_of_run: of_run,
+            loose: parts.loose,
             snapshot,
             engine: parts.engine,
-            databases,
+            databases: with_no_value(databases, self.answers.hidden()),
+            happened,
+            second,
         })
     }
 
-    /// After the last case: the statements that waited since its end, and what comes soon after.
+    /// After the last case: what waited since its end, and what comes soon after.
     async fn databases_left(&mut self) -> Result<Vec<DbSeen>, FxError> {
-        if self.databases.forwards().is_empty() {
+        if self.fixtures.forwards().is_empty() && !self.one_of_many {
             return Ok(Vec::new());
         }
-        self.databases.open();
+        self.fixtures.open(&[]).await;
         tokio::time::sleep(AFTER).await;
-        self.databases.step().await
+        let left = self.fixtures.left(&self.stack).await?;
+        let counts = self.one_of_many || self.fixtures.has_uses();
+        if let Some(measure) = self.measure.as_mut().filter(|_| counts) {
+            // No line counts as run by it. It shows whose the late uses can be, and where a place
+            // must be known.
+            let snapshot = measure.snapshot(&self.vms[self.at], &self.stack, "after the last case");
+            self.lines_left = snapshot.await.ok().map(|snapshot| snapshot.last);
+        }
+        Ok(with_no_value(left, self.answers.hidden()))
     }
 
     async fn clear(&mut self) -> Result<(), FxError> {
         let stack = &self.stack;
         self.mocks.give(&[]);
-        self.vms[self.at]
-            .policy(
-                stack,
-                NetworkMode::Observe,
-                vec![stack.guest_port()],
-                self.databases.forwards(),
-            )
+        let vm = &self.vms[self.at];
+        let (port, forwards) = (vm.engine_port(stack), self.fixtures.forwards());
+        vm.policy(stack, NetworkMode::Observe, vec![port], forwards)
             .await?;
-        self.function_mocks = FunctionMocks::default();
-        set_mocks(stack.client(), &self.function_mocks).await
+        self.pending.extend(self.calls.read(stack.client()).await?);
+        let next = self.mocks.function_mocks();
+        self.fixtures.peers.open(&self.mocks).await?;
+        change_mocks(stack, &mut self.function_mocks, next, &mut self.pending).await
     }
 
     async fn stop(&mut self) {
         self.progress.phase("stopping the VMs").await;
         let stack = &self.stack;
         let workers = futures::future::join_all(self.vms.iter().map(|vm| vm.stop(stack)));
-        tokio::join!(workers, self.databases.stop(stack));
+        tokio::join!(workers, self.fixtures.stop(stack));
+    }
+}
+
+/// Gives the mocks `next` to the engine, in the place of `mocks`, which answered the calls of
+/// `pending`.
+async fn change_mocks(
+    stack: &Stack,
+    mocks: &mut FunctionMocks,
+    next: FunctionMocks,
+    pending: &mut [RecordedCall],
+) -> Result<(), FxError> {
+    for place in pending.iter_mut().filter_map(|call| call.mock.as_mut()) {
+        mocks.carry(place, &next);
+    }
+    *mocks = next;
+    set_mocks(stack.client(), mocks).await
+}
+
+/// The mocks of the run that answered on the engine of the check, and on the ones of the peers.
+fn used_of_run(here: &CallParts, fixtures: &Running) -> Vec<usize> {
+    let used = &here.used_of_run | &fixtures.peers.used_of_run;
+    used.into_iter().collect()
+}
+
+/// What the worker did until a time in a case.
+#[derive(Default)]
+struct Until {
+    calls: Vec<RecordedCall>,
+    found: Vec<Flow>,
+    /// The connections to a service that is down.
+    tried: Vec<Flow>,
+    dns_only: Vec<String>,
+    databases: Vec<DbSeen>,
+    files: Vec<FileChange>,
+    /// The mocks that a fixture used.
+    used: Vec<usize>,
+}
+
+/// The statements of `databases` with no value of a case.
+fn with_no_value(mut databases: Vec<DbSeen>, hidden: &Hidden) -> Vec<DbSeen> {
+    for text in databases.iter_mut().flat_map(|one| &mut one.unexplained) {
+        if let Cow::Owned(clean) = hidden.name(text) {
+            *text = clean;
+        }
+    }
+    databases
+}
+
+impl Until {
+    fn add(&mut self, more: Until) {
+        self.calls.extend(more.calls);
+        self.found.extend(more.found);
+        self.tried.extend(more.tried);
+        self.dns_only.extend(more.dns_only);
+        self.databases.extend(more.databases);
+        self.files.extend(more.files);
+        self.used.extend(more.used);
+    }
+}
+
+/// The case that runs, while a call of `during` can wait.
+struct Now<'a> {
+    stack: &'a Stack,
+    vm: &'a mut Vm,
+    target: &'a str,
+    calls: &'a mut CallsReader,
+    fixtures: &'a mut Running,
+    mocks: &'a FunctionMocks,
+    hidden: &'a Hidden,
+    /// What the worker did outside of the second calls.
+    until: Until,
+    second: Vec<Second>,
+    /// The places in `waits` of the calls whose steps are done.
+    done: BTreeSet<usize>,
+}
+
+/// A second call that goes on after its step: it did not end while the call waited, or its
+/// step has `"wait": false`.
+struct Late<'a> {
+    function: String,
+    call: BoxFuture<'a, Result<Value, iii_sdk::Error>>,
+    is_stuck: bool,
+}
+
+/// The end of such a call.
+struct Ended {
+    function: String,
+    error: Option<String>,
+    did_not_end: bool,
+}
+
+/// A second call, with what the worker did in it.
+fn second_of(
+    function: String,
+    error: Option<String>,
+    until: Until,
+    parts: CallParts,
+    used_of_run: Vec<usize>,
+    hidden: &Hidden,
+) -> Second {
+    Second {
+        function,
+        step: Step {
+            ok: error.is_none(),
+            error,
+            found: until.found,
+            dns_only: until.dns_only,
+            files: until.files,
+            databases: with_no_value(until.databases, hidden),
+            calls: parts.calls,
+            not_own: parts.not_own,
+            delivered: parts.delivered,
+            called_by: parts.called_by,
+            reached: parts.reached,
+            mocked: parts.mocked,
+            used: parts.used.into_iter().chain(until.used).collect(),
+            used_of_run,
+            loose: parts.loose,
+            engine: parts.engine,
+            happened: Happened {
+                tried_at: until.tried,
+                ..Happened::default()
+            },
+            ..Step::default()
+        },
+        did_not_end: false,
+    }
+}
+
+impl<'a> Now<'a> {
+    /// What the worker did since the last look.
+    async fn look(&mut self) -> Result<Until, FxError> {
+        let flows = self.vm.flows(self.stack, Duration::ZERO).await?;
+        let servers = self.fixtures.look(flows.found).await?;
+        Ok(Until {
+            calls: self.calls.read(self.stack.client()).await?,
+            found: servers.flows,
+            tried: servers.tried,
+            dns_only: flows.dns_only,
+            databases: servers.databases,
+            files: self.vm.files(self.stack).await?,
+            used: servers.used.into_iter().collect(),
+        })
+    }
+
+    /// The call of the case, with what `during` does in it. After a second call that did not end
+    /// there are no more steps.
+    async fn call_with(
+        &mut self,
+        function: &str,
+        call: impl Future<Output = Result<Value, iii_sdk::Error>>,
+        limit: Duration,
+        relay: &Relay,
+        faults: &Faults,
+    ) -> Result<(Result<Value, iii_sdk::Error>, Option<Ended>), FxError> {
+        tokio::pin!(call);
+        let mut answer = None;
+        let mut late: Option<Late<'a>> = None;
+        let mut end = tokio::time::Instant::now() + limit;
+        loop {
+            let waiting = tokio::select! {
+                biased;
+                done = &mut call, if answer.is_none() => {
+                    answer = Some(done);
+                    // A queue or a timer can come to its call after the answer.
+                    end = tokio::time::Instant::now() + LATE;
+                    if relay.is_done() {
+                        break;
+                    }
+                    continue;
+                }
+                waiting = relay.waiting() => waiting,
+                () = tokio::time::sleep_until(end), if answer.is_some() => break,
+            };
+            for step in waiting.iter().flat_map(|at| &faults.waits[*at].steps) {
+                if late.as_ref().is_some_and(|late| late.is_stuck) {
+                    break;
+                }
+                match step {
+                    Change::Wait { ms } => {
+                        tokio::time::sleep(Duration::from_millis(*ms)).await;
+                    }
+                    Change::Call {
+                        function: other,
+                        payload,
+                        wait: true,
+                    } => late = self.second_call(function, other, payload).await?,
+                    Change::Call {
+                        function: other,
+                        payload,
+                        wait: false,
+                    } => late = Some(self.late_call(other, payload, limit).await?),
+                    step => {
+                        let steps = std::slice::from_ref(step);
+                        let before = program::change(self.stack, self.vm, steps).await?;
+                        self.until.files.extend(before);
+                    }
+                }
+            }
+            if !late.as_ref().is_some_and(|late| late.is_stuck) {
+                self.done.extend(&waiting);
+            }
+            relay.go(&waiting);
+            if answer.is_some() && relay.is_done() {
+                break;
+            }
+        }
+        // Its end is in this step, and not in the next case.
+        let late = match late {
+            None => None,
+            Some(mut late) => {
+                let limit = if late.is_stuck { CALL } else { AT_THE_END };
+                let answer = tokio::time::timeout(limit, &mut late.call).await;
+                let (did_not_end, error) = match answer {
+                    _ if late.is_stuck => (true, Some(NO_ANSWER.to_string())),
+                    Ok(answer) => {
+                        let error = answer.err().map(|e| code_of(&e, self.hidden));
+                        (false, error.map(|error| self.stack.hide(error)))
+                    }
+                    Err(_) => (true, Some(NOT_AT_THE_END.to_string())),
+                };
+                Some(Ended {
+                    function: late.function,
+                    error,
+                    did_not_end,
+                })
+            }
+        };
+        let answer = answer.unwrap_or(Err(iii_sdk::Error::Timeout));
+        Ok((answer, late))
+    }
+
+    /// Starts a call of the check that goes on while the call of the case does.
+    async fn late_call(
+        &mut self,
+        other: &str,
+        payload: &Json,
+        limit: Duration,
+    ) -> Result<Late<'a>, FxError> {
+        // What the worker did until now is of the case.
+        let until = self.look().await?;
+        self.until.add(until);
+        // After the look: the record is of now.
+        own::check(self.stack, self.calls, self.target, other).await?;
+        let payload = serde_json::to_value(payload).unwrap_or(Value::Null);
+        let call = self.stack.start_call(other, payload, limit);
+        Ok(Late {
+            function: other.to_string(),
+            call: Box::pin(async move { call.await.unwrap_or(Err(iii_sdk::Error::Timeout)) }),
+            is_stuck: false,
+        })
+    }
+
+    /// A call of the check while a call of the worker waits in the call of `function`, with its own
+    /// evidence.
+    async fn second_call(
+        &mut self,
+        function: &str,
+        other: &str,
+        payload: &Json,
+    ) -> Result<Option<Late<'a>>, FxError> {
+        // What the worker did until now is of the case.
+        let until = self.look().await?;
+        self.until.add(until);
+
+        // After the look: the record is of now.
+        own::check(self.stack, self.calls, self.target, other).await?;
+        self.calls.during(Some(other));
+        let payload = serde_json::to_value(payload).unwrap_or(Value::Null);
+        let stack = self.stack;
+        let mut late = Late {
+            function: other.to_string(),
+            call: Box::pin({
+                let other = other.to_string();
+                let limit = Duration::from_millis(WAIT_MAX_MS) + CALL;
+                async move { stack.call(&other, payload, limit).await }
+            }),
+            is_stuck: true,
+        };
+        let limit = Duration::from_millis(WAIT_MAX_MS);
+        let answer = tokio::time::timeout(limit, &mut late.call).await;
+        let Ok(answer) = answer else {
+            // Its evidence is what the worker does from now on: see `Second::did_not_end`.
+            self.calls.during(Some(function));
+            return Ok(Some(late));
+        };
+        let error = answer.err();
+        let error = error.map(|e| self.stack.hide(code_of(&e, self.hidden)));
+        let until = self.look().await?;
+        self.calls.during(Some(function));
+        let parts = calls_of(
+            self.target,
+            &until.calls,
+            |id| self.calls.is_worker_function(id),
+            self.mocks,
+        );
+        let of_run = used_of_run(&parts, self.fixtures);
+        let second = second_of(late.function, error, until, parts, of_run, self.hidden);
+        self.second.push(second);
+        Ok(None)
+    }
+}
+
+/// The call of a case, from the check or from its observer.
+async fn called(
+    stack: &Stack,
+    case: &Case,
+    through: Option<&Through>,
+    payload: Value,
+    limit: Duration,
+) -> Result<Value, iii_sdk::Error> {
+    match through {
+        Some(through) => through.call(stack, case, payload, limit).await,
+        None => stack.call_case(case, payload, limit).await,
+    }
+}
+
+/// Whether the engine itself has the function of a call that it did not get.
+async fn is_of_engine(stack: &Stack, call: &Stopped) -> bool {
+    let mut asked = json!({ "function_id": call.function_id });
+    if let Some(namespace) = &call.namespace {
+        asked["namespace"] = json!(namespace);
+    }
+    stack
+        .call("engine::functions::info", asked, SHORT)
+        .await
+        .is_ok()
+}
+
+/// An error of the step of a case, with the end of the log of the worker.
+fn of_step(error: FxError, step: &str, log: String) -> FxError {
+    match error {
+        FxError::BadRequest(message) => FxError::bad(format!("{step}: {message}")),
+        FxError::WorkerNotUp {
+            message, refused, ..
+        } => FxError::WorkerNotUp {
+            message: format!("{step}: {message}"),
+            tail: log,
+            refused,
+        },
+        other => other,
     }
 }
 
@@ -1393,6 +2255,10 @@ impl Driver for Live {
         Ok(Live::databases_left(self).await?)
     }
 
+    async fn lines_left(&mut self) -> Option<RanLines> {
+        self.lines_left.take()
+    }
+
     async fn refused(&mut self) -> Result<bool, RunError> {
         wait_back(self, |live| live.reads_gone().boxed()).await?;
         self.calls.read_events(self.stack.client()).await?;
@@ -1407,13 +2273,17 @@ impl Driver for Live {
             &self.target,
             &calls,
             |id| self.calls.is_worker_function(id),
-            &FunctionMocks::default(),
+            &self.function_mocks,
         );
         Step {
+            used_of_run: used_of_run(&parts, &self.fixtures),
             calls: parts.calls,
             not_own: parts.not_own,
             called_by: parts.called_by,
+            reached: parts.reached,
             engine: parts.engine,
+            mocked: parts.mocked,
+            loose: parts.loose,
             ..Step::default()
         }
     }
@@ -1443,17 +2313,29 @@ impl Driver for Live {
         Ok(self.calls.registered())
     }
 
+    fn hidden(&self) -> Hidden {
+        self.answers.hidden().clone()
+    }
+
     fn refusals(&mut self) -> Refusals {
         self.calls.undecided();
-        Refusals {
+        let mut refusals = Refusals {
             gone: self.calls.is_gone(&self.target),
             ..self.calls.refusals().clone()
+        };
+        let unobserved = std::mem::take(&mut refusals.unobserved).into_iter();
+        refusals.unobserved = unobserved
+            .map(|(function, why)| (function, self.stack.hide(why)))
+            .collect();
+        for act in self.fixtures.peers.acts() {
+            refusals.add_act(act);
         }
+        refusals
     }
 }
 
 /// How a case failed: the code of the error only.
-fn code_of(error: &iii_sdk::Error) -> String {
+fn code_of(error: &iii_sdk::Error, hidden: &Hidden) -> String {
     let is_code = |code: &&str| {
         let plain = |c: char| c.is_ascii_alphanumeric() || "_-.:".contains(c);
         (1..=40).contains(&code.len()) && code.chars().all(plain)
@@ -1461,8 +2343,15 @@ fn code_of(error: &iii_sdk::Error) -> String {
     match error {
         // Not by its code: a worker can answer `TIMEOUT` too.
         iii_sdk::Error::Timeout => NO_ANSWER.into(),
+        // The engine and each SDK name this page. A worker has a limit of its own too, with the
+        // same code.
+        _ if error.code() == Some("payload_too_large")
+            && error.to_string().contains("streaming#payload-size") =>
+        {
+            TOO_LARGE.into()
+        }
         _ => match error.code().filter(is_code) {
-            Some(code) => format!("the error `{code}`"),
+            Some(code) => format!("the error `{}`", hidden.name(code)),
             None => "an error".into(),
         },
     }
@@ -1512,6 +2401,27 @@ fn is_hosted(function_id: &str, reply: Result<Value, iii_sdk::Error>) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The files of a failed check stay: a worker logs what it likes.
+    #[test]
+    fn no_log_has_a_value_of_a_case() {
+        let logs = tempfile::tempdir().expect("a folder");
+        let write = |name: &str, bytes: &[u8]| {
+            std::fs::write(logs.path().join(name), bytes).expect("a log");
+        };
+        let read = |name: &str| std::fs::read(logs.path().join(name)).expect("a log");
+        write("w.log", b"commit 7f3a91c2-0b1d-4e5f \xff\n");
+        write("other.log", b"nothing \xff\n");
+        std::fs::create_dir(logs.path().join("folder")).expect("a folder");
+        let mut hidden = Hidden::default();
+        hidden.take("begin", "/id", &json!("7f3a91c2-0b1d-4e5f"));
+        hide_logs(logs.path(), &hidden);
+        assert_eq!(
+            String::from_utf8_lossy(&read("w.log")),
+            "commit <take begin /id> \u{fffd}\n"
+        );
+        assert_eq!(read("other.log"), b"nothing \xff\n");
+    }
 
     #[test]
     fn a_result_keeps_its_warnings_and_gets_those_of_the_coverage() {
@@ -1570,13 +2480,30 @@ mod tests {
             stacktrace: None,
             details: None,
         };
-        assert_eq!(code_of(&remote("NOT_FOUND")), "the error `NOT_FOUND`");
-        for code in ["TOP SECRET", "", &"a".repeat(41)] {
-            assert_eq!(code_of(&remote(code)), "an error");
+        let mut hidden = Hidden::default();
+        hidden.take("begin", "/id", &json!("4821"));
+        let code = |error: &iii_sdk::Error| code_of(error, &hidden);
+        assert_eq!(code(&remote("NO_4821")), "the error `NO_<take begin /id>`");
+        assert_eq!(code(&remote("NOT_FOUND")), "the error `NOT_FOUND`");
+        for text in ["TOP SECRET", "", &"a".repeat(41)] {
+            assert_eq!(code(&remote(text)), "an error");
         }
-        assert_eq!(code_of(&remote("TIMEOUT")), "the error `TIMEOUT`");
-        assert_eq!(code_of(&iii_sdk::Error::Timeout), NO_ANSWER);
+        assert_eq!(code(&remote("TIMEOUT")), "the error `TIMEOUT`");
+        assert_eq!(code(&iii_sdk::Error::Timeout), NO_ANSWER);
         assert_eq!(NO_ANSWER, format!("no answer in {} s", CALL.as_secs()));
+        let at_the_end = format!("no answer in {} s after", AT_THE_END.as_secs());
+        assert!(NOT_AT_THE_END.starts_with(&at_the_end));
+        // A worker can have the same code for a limit of its own.
+        let own = remote("payload_too_large");
+        assert_eq!(code(&own), "the error `payload_too_large`");
+        let message = "Serialized JSON envelope is 9 bytes; target worker accepts up to 8 bytes. Use streams for larger payloads: https://iii.dev/docs/creating-workers/streaming#payload-size";
+        let of_a_message = iii_sdk::Error::Remote {
+            code: "payload_too_large".into(),
+            message: message.into(),
+            stacktrace: None,
+            details: None,
+        };
+        assert_eq!(code(&of_a_message), TOO_LARGE);
     }
 
     #[test]
@@ -2187,6 +3114,26 @@ mod tests {
         );
         // Another worker of the run: its `source` is not of this check.
         assert!(faults("other", &["a.md"]).is_empty());
+        // An async-trait that the build does not know, in a worker that uses it.
+        let log = |version: &str| format!("   Compiling syn\n{NO_COUNTS}{version}\n");
+        assert_eq!(no_counts(&jobs[0], &log("0.1.93")), None);
+        write(
+            "main.rs",
+            "#[async_trait::async_trait]\nimpl Keep for () {}\n",
+        );
+        let found = no_counts(&jobs[0], &log("0.1.93")).expect("a warning");
+        assert!(
+            found.starts_with("this version of async-trait (0.1.93) gives no counts: "),
+            "{found}"
+        );
+        let two = [log("0.1.94"), log("0.1.93"), log("0.1.94")].concat();
+        let found = no_counts(&jobs[0], &two).expect("a warning");
+        assert!(found.contains(" (0.1.93, 0.1.94) "), "{found}");
+        assert_eq!(no_counts(&jobs[0], &log("of a worker")), None);
+        assert_eq!(
+            no_counts(&jobs[0], "   Compiling async-trait v0.1.93\n"),
+            None
+        );
         // JavaScript, Python and Go: a link of the folder.
         let mut web = built(&[]);
         web.get_mut("w").expect("a build").refused = vec![super::super::includes::Refused {

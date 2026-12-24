@@ -124,6 +124,46 @@ impl From<RunError> for FxError {
 }
 
 impl FxError {
+    /// The error of a run of `cases.json` that is not the first one, with its name.
+    pub fn in_run(mut self, run: &str) -> Self {
+        match &mut self {
+            Self::BadRequest(message)
+            | Self::BuildFailed { message, .. }
+            | Self::NoSandbox(message)
+            | Self::EngineFailed { message, .. }
+            | Self::WorkerNotUp { message, .. }
+            | Self::CoverageLost(message) => {
+                message.insert_str(0, &format!("the run `{run}`: "));
+            }
+            Self::RecordLost { record, .. } => {
+                record.insert_str(0, &format!("the run `{run}`: "));
+            }
+            Self::Busy { .. }
+            | Self::Cancelled { .. }
+            | Self::GenerateFailed(_)
+            | Self::Stale(_) => {}
+        }
+        self
+    }
+
+    /// `change` of each text that can have words of a worker.
+    pub fn each_text(mut self, change: impl Fn(&str) -> String) -> Self {
+        match &mut self {
+            Self::BuildFailed { message, tail, .. } | Self::WorkerNotUp { message, tail, .. } => {
+                *message = change(message);
+                *tail = change(tail);
+            }
+            Self::BadRequest(text)
+            | Self::NoSandbox(text)
+            | Self::EngineFailed { message: text, .. }
+            | Self::CoverageLost(text)
+            | Self::GenerateFailed(text)
+            | Self::Stale(text) => *text = change(text),
+            Self::RecordLost { .. } | Self::Busy { .. } | Self::Cancelled { .. } => {}
+        }
+        self
+    }
+
     pub fn code(&self) -> &'static str {
         match self {
             Self::BadRequest(_) => "FX_BAD_REQUEST",

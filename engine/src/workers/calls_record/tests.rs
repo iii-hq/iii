@@ -1160,3 +1160,38 @@ async fn a_call_through_an_observer_to_the_seal_control_is_never_recorded() {
         "the control secret is in the record: {events:?}"
     );
 }
+
+/// Each message that a worker can send is in the record of a check, or has a reason not to be:
+/// see `SentMessage::of`. A new message does not compile without its place there.
+#[test]
+fn each_message_of_a_worker_has_its_place_in_the_record() {
+    let id = Uuid::nil().to_string();
+    let source = json!({ "function_id": "a::b" });
+    let kept = [
+        json!({ "type": "registerfunction", "id": "a::b" }),
+        json!({ "type": "unregisterfunction", "id": "a::b" }),
+        json!({ "type": "registerservice", "id": "a" }),
+        json!({ "type": "observe", "id": "o", "source": source, "target": source }),
+        json!({ "type": "unobserve", "id": "o" }),
+        json!({ "type": "invocationsobserved", "items": [] }),
+        json!({ "type": "invocationresult", "invocation_id": id, "function_id": "a::b" }),
+        json!({ "type": "observerack", "function_id": "a::b", "id": "o", "revision": 1 }),
+    ];
+    for frame in kept {
+        let message: Message = serde_json::from_value(frame.clone()).expect("a message");
+        let sent = SentMessage::of(&message).expect("in the record");
+        assert_eq!(serde_json::to_value(sent).unwrap(), frame["type"]);
+    }
+    let with_no_event = [
+        json!({ "type": "invokefunction", "function_id": "a::b", "data": {} }),
+        json!({ "type": "ping" }),
+        json!({ "type": "pong" }),
+        json!({ "type": "localinvocationstats", "window_ms": 1 }),
+        json!({ "type": "reattach", "previous_worker_id": id }),
+        json!({ "type": "workerregistered", "worker_id": id }),
+    ];
+    for frame in with_no_event {
+        let message: Message = serde_json::from_value(frame.clone()).expect("a message");
+        assert_eq!(SentMessage::of(&message), None, "{frame}");
+    }
+}

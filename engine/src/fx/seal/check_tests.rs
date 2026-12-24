@@ -4,11 +4,12 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use iii_sandbox_contract::{
-    CHECK_ENGINE_EVENTS, CHECK_ENGINE_FUNCTIONS, FX_SEAL_INVALID, SEAL_CONTROL_FUNCTIONS,
-    SEALED_ENGINE_FUNCTIONS, SealBoundary, SealState,
+    CHECK_ENGINE_EVENTS, CHECK_ENGINE_FUNCTIONS, CHECK_MOCKED_FUNCTIONS, FX_SEAL_INVALID,
+    SEAL_CONTROL_FUNCTIONS, SEALED_ENGINE_FUNCTIONS, SealBoundary, SealState,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -20,7 +21,7 @@ use crate::engine::{Cause, EngineTrait, Outbound};
 use crate::protocol::{FORBIDDEN, Message};
 use crate::worker_connections::WorkerConnection;
 use crate::workers::calls_record::{
-    Attempt, Call, CallEvent, Host, Made, Proof, Refused, RefusedAction, Unrouted, Why,
+    Attempt, Call, CallEvent, Host, Made, Proof, Refused, RefusedAction, SentMessage, Unrouted, Why,
 };
 use crate::workers::observability::metrics::ensure_default_meter;
 
@@ -603,6 +604,29 @@ async fn the_record_has_the_owner_of_a_function_at_the_time_of_a_call() {
     );
 }
 
+/// The messages are recorded for a worker of a check only: not for the client of the check, and
+/// not for a worker of another engine.
+#[tokio::test]
+async fn only_the_messages_of_a_worker_of_a_check_are_recorded() {
+    let engine = engine();
+    let seal = testing::arm_check(&engine, "orders");
+    let (orders, _rx) = testing::connect(&engine, &seal).await;
+    let of_check = check_client(&engine).await;
+    let (tx, _rx) = mpsc::channel(8);
+    let plain = WorkerConnection::new(tx);
+    for worker in [&of_check, &plain, &orders] {
+        engine.record_sent(worker, SentMessage::Unobserve);
+    }
+    let sent: Vec<_> = events(&engine)
+        .into_iter()
+        .filter_map(|event| match event {
+            CallEvent::Sent(row) => Some((row.worker, row.message)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent, [("orders".into(), SentMessage::Unobserve)]);
+}
+
 /// The functions of a connection that ends are released too.
 #[tokio::test]
 async fn the_end_of_a_connection_releases_its_functions_in_the_record() {
@@ -717,6 +741,76 @@ async fn a_mock_answers_a_call_that_a_worker_of_a_check_may_not_make() {
     let code = call(&engine, &mut orders, "sandbox::exec", json!({}), None).await;
     assert_eq!(code.as_deref(), Some(FORBIDDEN));
     assert_eq!(refusals(&engine).len(), 2);
+}
+
+/// A mock answers a read of the engine to a worker of a check, and the call is in the record as
+/// one of the engine. It answers no other function of the engine, in no other namespace, and to
+/// nobody else.
+#[tokio::test]
+async fn a_mock_answers_only_the_reads_of_the_engine() {
+    let engine = engine();
+    let every = SEALED_ENGINE_FUNCTIONS
+        .iter()
+        .chain(&CHECK_ENGINE_FUNCTIONS)
+        .chain(&CONTROL)
+        .filter(|id| id.starts_with("engine::"));
+    let every: BTreeSet<&str> = every.copied().collect();
+    let mocks: Vec<Value> = every
+        .iter()
+        .map(
+            |id| json!({"function_id": id, "response": {"error": {"code": "MOCK", "message": ""}}}),
+        )
+        .collect();
+    engine
+        .calls
+        .set_mocks(serde_json::from_value(json!(mocks)).unwrap());
+    let seal = testing::arm_check(&engine, "orders");
+    let mut orders = testing::connect(&engine, &seal).await;
+    let mut mocked = Vec::new();
+    for id in &every {
+        let code = call(&engine, &mut orders, id, json!({}), None).await;
+        if code.as_deref() == Some("MOCK") {
+            mocked.push(*id);
+            let Some(CallEvent::Call(call)) = events(&engine).pop() else {
+                panic!("the call is in the record");
+            };
+            assert_eq!(
+                (call.function_id.as_str(), call.mock.is_some()),
+                (*id, true)
+            );
+        }
+    }
+    let mut reads = CHECK_MOCKED_FUNCTIONS;
+    reads.sort_unstable();
+    assert_eq!(mocked, reads);
+    let elsewhere = json!({"type": "invokefunction", "invocation_id": Uuid::new_v4(),
+        "function_id": "engine::workers::list", "data": {}, "namespace": "orders"});
+    let elsewhere: Message = serde_json::from_value(elsewhere).unwrap();
+    engine.router_msg(&orders.0, &elsewhere).await.unwrap();
+    let is_mocked =
+        |event: &CallEvent| matches!(event, CallEvent::Call(call) if call.mock.is_some());
+    assert_eq!(
+        events(&engine)
+            .iter()
+            .filter(|event| is_mocked(event))
+            .count(),
+        reads.len()
+    );
+
+    // A worker of a sealed run that is no check.
+    let engine = Engine::new();
+    testing::enable(&engine);
+    engine.calls.turn_on();
+    engine
+        .calls
+        .set_mocks(serde_json::from_value(json!(mocks)).unwrap());
+    let engine = Arc::new(engine);
+    let seal = testing::arm(&engine, "default", "stock", None);
+    let mut stock = testing::connect(&engine, &seal).await;
+    for id in reads {
+        let code = call(&engine, &mut stock, id, json!({}), None).await;
+        assert_ne!(code.as_deref(), Some("MOCK"), "{id}");
+    }
 }
 
 /// No Compose daemon is on the engine of a check: the call is refused, or a mock answers it.

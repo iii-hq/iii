@@ -22,8 +22,10 @@
 //!  a call through an observer that the engine refused,
 //!  or that the record does not explain; a call that
 //!  the engine made, with no known worker behind it ──► warning, at most `declared`
-//!  a registration, a release, or an observer that the
-//!  code does not show, while the cases run ──────────► warning, at most `declared`
+//!  a release, or an observer that the code does not
+//!  show, while the cases run ────────────────────────► warning, at most `declared`
+//!  a registration while the cases run ───────────────► the same, for each function that somebody
+//!                                                      entered in that run
 //!  a row of a kind that this check does not know ────► ERROR, each function `unknown`
 //!  a connection with no token ───────────────────────► warning
 //! ```
@@ -137,6 +139,8 @@ pub enum Did {
     /// The engine itself called the function, and the record does not say for which worker, or
     /// not when that one asked for it.
     Made { why: String },
+    /// It ran with a peer (`function_id`: its address) that sent more after the end of a step.
+    NotQuiet,
 }
 
 impl Did {
@@ -186,6 +190,10 @@ pub struct Refusals {
     /// ended, each with the reason.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub events: BTreeMap<String, String>,
+    /// The observers of the check that were refused after they were active: the observed function,
+    /// and why.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub unobserved: BTreeSet<(String, String)>,
     /// The workers with more than [`MAX_REFUSALS`].
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub too_many: BTreeSet<String>,
@@ -309,10 +317,10 @@ impl Refusals {
 }
 
 /// The bytes of an id that a text for people shows.
-const SHOWN: usize = 256;
+pub(super) const SHOWN: usize = 256;
 
 /// `id` in a text for people. The record and the comparisons have it whole.
-fn shown(id: &str) -> Cow<'_, str> {
+pub(super) fn shown(id: &str) -> Cow<'_, str> {
     if id.len() <= SHOWN {
         return id.into();
     }
@@ -341,6 +349,10 @@ fn registration_text(caller: &str, refused: &Refused) -> Option<String> {
     }
 }
 
+/// For a function that something else than its own lines and effects keeps at most `declared`:
+/// why, each reason once. For its row in the report: the list and `interface.json` do not have it.
+pub type Reasons = BTreeMap<String, Vec<String>>;
+
 /// What the refusals of a run say about the target.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Verdict {
@@ -348,6 +360,43 @@ pub struct Verdict {
     pub warnings: Vec<String>,
     /// The functions that are at most `declared`.
     pub lowered: BTreeSet<String>,
+    /// Why, for each one of `lowered`.
+    pub reasons: Reasons,
+}
+
+/// Who made a refused call or observer, for the row of a function. The first one that fits says
+/// the most to the reader of that row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum By<'a> {
+    Itself,
+    /// The worker, in no function.
+    Worker,
+    Other(&'a str),
+}
+
+impl<'a> By<'a> {
+    fn of(caller: Option<&'a String>, function: &str) -> Self {
+        match caller.map(String::as_str).filter(|by| !by.is_empty()) {
+            None => By::Worker,
+            Some(by) if by == function => By::Itself,
+            Some(by) => By::Other(by),
+        }
+    }
+}
+
+/// `the engine refused compose::status (used by this function), sandbox::exec (used by
+/// orders::list)`: one text for all the refused ids, so that a row stays short. The warnings have
+/// each caller and what to do.
+fn refused_reason(refused: &BTreeMap<&str, By<'_>>) -> String {
+    let each = refused.iter().map(|(what, by)| {
+        let by = match by {
+            By::Itself => "used by this function".into(),
+            By::Worker => "used outside a function".into(),
+            By::Other(by) => format!("used by {}", shown(by)),
+        };
+        format!("{} ({by})", shown(what))
+    });
+    format!("the engine refused {}", Vec::from_iter(each).join(", "))
 }
 
 /// The hint of a worker that cannot connect.
@@ -431,6 +480,8 @@ pub struct Cases<'a> {
     pub observing: &'a BTreeSet<String>,
     /// The ones whose cases the engine refused ([`super::run::RunResult::not_run`]).
     pub not_run: &'a BTreeSet<String>,
+    /// The ones that the run shows nobody entered ([`super::runs::did_not_run`]).
+    pub away: &'a BTreeSet<String>,
 }
 
 impl Cases<'_> {
@@ -509,6 +560,8 @@ pub fn judge(refusals: &Refusals, target: &str, own: Own<'_>, cases: Cases<'_>) 
     let mut warnings: BTreeSet<String> = BTreeSet::new();
     // The functions that each warning lowers, once for all its cases.
     let mut lowers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    // For each function that goes down, the refused ids.
+    let mut behind: BTreeMap<String, BTreeMap<&str, By<'_>>> = BTreeMap::new();
     // The ERROR is of that function only.
     let mut one: BTreeMap<String, String> = BTreeMap::new();
     for worker in &refusals.too_many {
@@ -554,6 +607,13 @@ pub fn judge(refusals: &Refusals, target: &str, own: Own<'_>, cases: Cases<'_>) 
         } else {
             warnings.insert(text);
         }
+    }
+    for (function, why) in &refusals.unobserved {
+        warnings.insert(format!(
+            "the observer of the check for {function} was refused after it was active ({}). What \
+             ran later in the run had no such observer.",
+            shown(why)
+        ));
     }
     for refused in &refusals.refused {
         let Some(worker) = refused.worker.as_deref() else {
@@ -633,10 +693,26 @@ pub fn judge(refusals: &Refusals, target: &str, own: Own<'_>, cases: Cases<'_>) 
         } else {
             let by = refused.caller_function_id.as_ref();
             let names = cases.behind(refused.during.as_ref(), by, mine);
+            for name in &names {
+                let by = By::of(by, name);
+                let ids = behind.entry(name.clone()).or_default();
+                ids.entry(what)
+                    .and_modify(|old| *old = by.min(*old))
+                    .or_insert(by);
+            }
             lowers.entry(text).or_default().extend(names);
         }
     }
-    for (text, names) in acts_of(&refusals.acts, target, mine, cases) {
+    for (name, ids) in &behind {
+        let reasons = verdict.reasons.entry(name.clone()).or_default();
+        reasons.push(refused_reason(ids));
+    }
+    for (reason, ids, names) in acts_of(&refusals.acts, target, mine, cases) {
+        for name in &names {
+            let reasons = verdict.reasons.entry(name.clone()).or_default();
+            reasons.push(reason.clone());
+        }
+        let text = format!("{reason}: {ids}.");
         lowers.entry(text).or_default().extend(names);
     }
     if refusals.unread {
@@ -667,14 +743,14 @@ pub fn judge(refusals: &Refusals, target: &str, own: Own<'_>, cases: Cases<'_>) 
     verdict
 }
 
-/// What the acts of the target say: one text for all the ids of a kind, with the functions that
-/// can be behind them.
+/// What the acts of the target say: for each kind, one text, its ids, and the functions that can
+/// be behind them.
 fn acts_of(
     acts: &[Act],
     target: &str,
     mine: &BTreeSet<String>,
     cases: Cases<'_>,
-) -> Vec<(String, BTreeSet<String>)> {
+) -> Vec<(String, String, BTreeSet<String>)> {
     let mut kinds: BTreeMap<&str, (BTreeSet<String>, BTreeSet<String>)> = BTreeMap::new();
     // The observer can be one of the target: who sent the undecided call does not matter.
     let of_target =
@@ -721,16 +797,28 @@ fn acts_of(
                  does not say which one or when",
                 format!("{} ({why})", shown(function)),
             ),
+            Did::NotQuiet => (
+                "ran with a `peer` that was not quiet in 5 s after a call, so what it sent can be of \
+                 another case",
+                function.clone(),
+            ),
         };
         let (ids, names) = kinds.entry(text).or_default();
         ids.insert(what);
-        names.extend(cases.behind(during, act.did.is_call().then_some(function), mine));
+        let behind = cases.behind(during, act.did.is_call().then_some(function), mine);
+        names.extend(match act.did {
+            // In a run with no registration the id is not there: a call to it is an item. So it is
+            // only of a function that ran here. A release takes an id away that the others can
+            // call, and an observer gives its target an event to read: these are of each function.
+            Did::Registered => behind.difference(cases.away).cloned().collect(),
+            _ => behind,
+        });
     }
     kinds
         .into_iter()
         .map(|(text, (ids, names))| {
             let ids: Vec<String> = ids.into_iter().collect();
-            (format!("`{target}` {text}: {}.", ids.join(", ")), names)
+            (format!("`{target}` {text}"), ids.join(", "), names)
         })
         .collect()
 }
@@ -770,6 +858,7 @@ mod tests {
         made: None,
         observing: &NONE,
         not_run: &NONE,
+        away: &NONE,
     };
 
     fn mine() -> BTreeSet<String> {
@@ -845,6 +934,43 @@ mod tests {
                 assert!(error.text.contains(name), "{}", error.text);
             }
         }
+    }
+
+    /// Its lines that did not run say what the cases did not show: it lowers no function.
+    #[test]
+    fn an_observer_of_the_check_that_was_refused_later_is_a_warning() {
+        let refused = ("orders::paid".to_string(), "GONE: no table".to_string());
+        let refusals = Refusals {
+            unobserved: BTreeSet::from([refused]),
+            ..Refusals::default()
+        };
+        let verdict = judge(&refusals, "orders", own(&mine()), NO_CASES);
+        assert!(verdict.errors.is_empty() && verdict.lowered.is_empty());
+        let [warning] = &verdict.warnings[..] else {
+            panic!("one warning: {verdict:?}")
+        };
+        assert!(warning.contains("orders::paid"), "{warning}");
+        assert!(warning.contains("(GONE: no table)"), "{warning}");
+    }
+
+    /// The event of one case can be in the next one: no function is `confirmed`.
+    #[test]
+    fn a_peer_that_is_not_quiet_lowers_each_function() {
+        let mut refusals = Refusals::default();
+        refusals.add_act(Act {
+            did: Did::NotQuiet,
+            worker: "orders".into(),
+            function_id: "main:49134".into(),
+            during: None,
+            after: None,
+        });
+        let verdict = judge(&refusals, "orders", own(&mine()), NO_CASES);
+        assert!(verdict.errors.is_empty());
+        assert_eq!(verdict.lowered, mine());
+        let [warning] = &verdict.warnings[..] else {
+            panic!("one warning: {verdict:?}")
+        };
+        assert!(warning.contains("main:49134"), "{warning}");
     }
 
     /// Two long ids are two refusals with a short text, and the call of one is found.
@@ -971,6 +1097,7 @@ mod tests {
                 },
             );
             assert_eq!(verdict.warnings.len(), 1);
+            assert!(verdict.reasons.keys().eq(&verdict.lowered));
             Vec::from_iter(verdict.lowered)
         };
         let lowered = |by: Option<&str>, during: Option<&str>, observing: &[&str]| {
@@ -995,6 +1122,65 @@ mod tests {
             let lowered = lowered_in(by, Some(create), [&[], &[create]]);
             assert_eq!(lowered, [create, list], "{by:?}");
         }
+    }
+
+    /// Each function that goes down has its reason: what the engine refused, and who called it.
+    /// One text for all the ids, and for an id with many callers the one that says the most.
+    #[test]
+    fn a_function_that_goes_down_has_the_reason() {
+        let (create, list) = ("orders::create", "orders::list");
+        // Outside a case: each function goes down.
+        let by = |function: &str, by: Option<&str>| Refused {
+            during: None,
+            ..refused(RefusedAction::Call, function, by)
+        };
+        let reasons = |refused: Vec<Refused>| {
+            let verdict = judged(refused);
+            assert!(verdict.reasons.keys().eq(&verdict.lowered));
+            let of = |id: &str| verdict.reasons.get(id).cloned().unwrap_or_default();
+            [of(create), of(list)]
+        };
+        let one = |text: &str| vec![format!("the engine refused {text}")];
+
+        assert_eq!(
+            reasons(vec![by("sandbox::exec", Some(create))]),
+            [
+                one("sandbox::exec (used by this function)"),
+                one("sandbox::exec (used by orders::create)"),
+            ]
+        );
+        // No caller, or an empty one: the background of the worker.
+        for caller in [None, Some("")] {
+            let outside = one("sandbox::exec (used outside a function)");
+            assert_eq!(
+                reasons(vec![by("sandbox::exec", caller)]),
+                [outside.clone(), outside],
+                "{caller:?}"
+            );
+        }
+        // In any order of the record.
+        let mut all = vec![
+            by("sandbox::exec", Some(create)),
+            by("compose::status", Some(list)),
+            by("sandbox::exec", None),
+        ];
+        for _ in 0..2 {
+            all.reverse();
+            assert_eq!(
+                reasons(all.clone()),
+                [
+                    one(
+                        "compose::status (used by orders::list), sandbox::exec (used by this function)"
+                    ),
+                    one(
+                        "compose::status (used by this function), sandbox::exec (used outside a function)"
+                    ),
+                ]
+            );
+        }
+        // An ERROR has no reason here: the function is `unknown`.
+        let control = by("engine::calls::events", Some(create));
+        assert_eq!(reasons(vec![control]), [Vec::<String>::new(), vec![]]);
     }
 
     /// The text names what a seal does too: the warning of the seal does not come again.

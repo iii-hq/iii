@@ -1,0 +1,33 @@
+{
+  "loopback": true,
+  "cases": [
+    { "function": "lo::own" },
+    { "function": "lo::own", "name": "IPv6", "payload": { "host": "::1" } },
+    { "function": "lo::own", "name": "a name", "payload": { "host": "localhost" } },
+    { "function": "lo::own-datagram" },
+    { "function": "lo::socket-of-the-check" },
+    { "function": "lo::typed" },
+    { "function": "lo::moment" },
+    { "function": "lo::nobody", "name": "IPv4", "payload": { "port": 7001 } },
+    { "function": "lo::nobody", "name": "IPv6", "payload": { "host": "::1", "port": 7002 } },
+    { "function": "lo::nobody", "name": "IPv4 in IPv6", "payload": { "host": "::ffff:127.0.0.1", "port": 7003 } },
+    { "function": "lo::nobody", "name": "no address", "payload": { "host": "0.0.0.0", "port": 7004 } },
+    { "function": "lo::nobody", "name": "a name", "payload": { "host": "localhost", "port": 7005 } },
+    { "function": "lo::nobody", "name": "the address of the VM", "payload": { "host": "own", "port": 7006 } },
+    { "function": "lo::namespace" },
+    { "function": "lo::namespace-before" },
+    { "function": "lo::quick" },
+    { "function": "lo::send-to", "name": "IPv4" },
+    { "function": "lo::send-to", "name": "IPv6", "payload": { "host": "::1" } }
+  ],
+  "runs": [
+    {
+      "name": "background",
+      "loopback": true,
+      "cases": [
+        { "function": "lo::late" },
+        { "function": "lo::measure", "payload": { "text": "salt", "ms": 4000 } }
+      ]
+    }
+  ]
+}

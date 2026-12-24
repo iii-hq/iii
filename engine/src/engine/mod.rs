@@ -45,7 +45,7 @@ use crate::{
     worker_connections::{RuntimeWorkerInfo, WorkerConnection, WorkerConnectionRegistry},
     workers::worker::rbac_session::Session,
     workers::{
-        calls_record::{self, Why},
+        calls_record::{self, SentMessage, Why},
         http_functions::HttpFunctionsWorker,
         worker::{
             WorkerManagerConfig,
@@ -1389,8 +1389,9 @@ impl Engine {
     /// A mock answers only a call that the engine would let through, of a
     /// function the engine does not host (registered or not): a namespace that is not blank, a function the
     /// caller's session may call, and a private function only for its host.
-    /// It never answers a function the engine hosts, or a call that a
-    /// listener's middleware intercepts. A call to a queue goes on: the queue makes
+    /// It never answers a call that a listener's middleware intercepts, or a function the engine
+    /// hosts, but for a worker of a check and the reads of
+    /// [`iii_sandbox_contract::CHECK_MOCKED_FUNCTIONS`]. A call to a queue goes on: the queue makes
     /// the call later. The calls of [`Self::never_recorded`] are neither recorded nor mocked.
     #[allow(clippy::too_many_arguments)]
     async fn record_or_mock_call(
@@ -1407,15 +1408,22 @@ impl Engine {
         if !self.calls.is_on() || self.never_recorded(effective_namespace(namespace), function_id) {
             return false;
         }
-        // A worker's function only, checked as the call itself is: a blank
-        // namespace, the session, and a private function's host. A function
+        let session = worker.session.as_ref();
+        let in_check =
+            session.is_some_and(|session| session.fx_seal.as_ref().is_some_and(|bond| bond.check));
+        // A worker's function, or a read of the engine in a check, checked as the call itself is:
+        // a blank namespace, the session, and a private function's host. Each other function
         // the engine hosts does its own checks after this.
+        let is_mocked_read = in_check
+            && effective_namespace(namespace) == DEFAULT_NAMESPACE
+            && iii_sandbox_contract::CHECK_MOCKED_FUNCTIONS.contains(&function_id);
         let allowed = !crate::protocol::is_blank_namespace(namespace)
-            && !self.is_engine_owned_builtin(effective_namespace(namespace), function_id)
-            && worker.session.as_ref().is_none_or(|session| {
+            && (is_mocked_read
+                || !self.is_engine_owned_builtin(effective_namespace(namespace), function_id))
+            && session.is_none_or(|session| {
                 // In a check, also an id that is closed to a worker: the mock is the
                 // case's, and nothing runs.
-                (session.fx_seal.as_ref().is_some_and(|bond| bond.check)
+                (in_check
                     || self.is_function_allowed(session, namespace.as_deref(), function_id))
                     // A listener's middleware sees each call first; the
                     // call it forwards can get a mock.
@@ -4911,6 +4919,7 @@ impl Engine {
             }
             let (decoded, bytes) = match inbound {
                 Inbound::Oversized(message) => {
+                    self.record_sent(&worker, SentMessage::Unreadable);
                     self.answer_oversized(&worker, peer, message, &mut oversized_warnings)
                         .await;
                     continue;
@@ -4940,6 +4949,7 @@ impl Engine {
                     (Message::from_frame_bytes(&bytes), bytes)
                 }
                 Inbound::Message(WsMessage::Close(_)) => {
+                    self.record_sent(&worker, SentMessage::Close);
                     tracing::debug!(peer = %peer, "Worker disconnected");
                     break Ok(());
                 }
@@ -4957,6 +4967,9 @@ impl Engine {
             };
             match decoded {
                 Ok(msg) => {
+                    if let Some(sent) = SentMessage::of(&msg) {
+                        self.record_sent(&worker, sent);
+                    }
                     if let Err(error) = self
                         .route_frame(&worker, msg, &mut report_hold, &mut admission)
                         .await
@@ -4964,7 +4977,10 @@ impl Engine {
                         break Err(error);
                     }
                 }
-                Err(error) => self.undecodable_frame(&worker, peer, &bytes, &error).await,
+                Err(error) => {
+                    self.record_sent(&worker, SentMessage::Unreadable);
+                    self.undecodable_frame(&worker, peer, &bytes, &error).await;
+                }
             }
         };
 

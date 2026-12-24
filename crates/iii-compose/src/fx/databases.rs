@@ -14,6 +14,8 @@
 //! a step that is not complete        a statement ran, and the check cannot say what it did: the
 //!                                    function is at most `declared`, also with no table effect
 //! a statement with no table          `SELECT 1` touches no data: nothing to explain
+//! a `service` with bytes that are    a function with no type at its address is at most `declared`
+//! of no function for sure
 //! ```
 //!
 //! Only what the database saw counts. The check does not say what the function can do with
@@ -27,6 +29,7 @@ use super::json::{Json, Obj, py_str};
 use super::judge::{Found, Thing, entries_key, kind_of};
 use super::postgres::identifier;
 use super::run::DbSeen;
+use super::service;
 
 /// The host and the port of a database.
 type Address = (String, u16);
@@ -38,11 +41,17 @@ pub struct Databases {
     at: BTreeSet<Address>,
     /// The ones with a step that is not complete, and the statements that nothing explains.
     unsure: BTreeMap<Address, BTreeSet<String>>,
+    /// Each `service`, which has no tables, and what the check cannot say of it.
+    services: BTreeMap<Address, BTreeSet<String>>,
     /// The types whose access a database saw.
     shown: BTreeSet<usize>,
     /// The ones with a statement that ran and found no row.
     no_row: BTreeSet<usize>,
 }
+
+/// The use of a service in the case of a function with no type for it: that function has an ERROR,
+/// and it can be late work of another one.
+const UNTYPED: &str = "was in use in a case of a function with no type for it";
 
 /// The most statements in one text for the author.
 const SHOWN: usize = 5;
@@ -51,8 +60,17 @@ impl Databases {
     /// Adds a step: what each database saw, and its things with the types that explain them.
     pub fn add(&mut self, types: &[Found], seen: &[DbSeen], judged: &IndexMap<Thing, Vec<usize>>) {
         let address = |db: &DbSeen| (db.host.clone(), db.port);
-        let unsure: BTreeSet<Address> =
-            seen.iter().filter(|db| !db.complete).map(address).collect();
+        let (services, seen): (Vec<&DbSeen>, Vec<&DbSeen>) =
+            seen.iter().partition(|db| db.engine == service::TYPE);
+        for service in services {
+            let unclear = self.services.entry(address(service)).or_default();
+            unclear.extend(service.unexplained.iter().cloned());
+        }
+        let unsure: BTreeSet<Address> = seen
+            .iter()
+            .filter(|db| !db.complete)
+            .map(|db| address(db))
+            .collect();
         for (thing, by) in judged {
             let Thing::Table {
                 access,
@@ -81,7 +99,7 @@ impl Databases {
             };
             into.extend(by.iter().copied().filter(same));
         }
-        self.at.extend(seen.iter().map(address));
+        self.at.extend(seen.iter().map(|db| address(db)));
         for db in seen.iter().filter(|db| !db.complete) {
             let statements = self.unsure.entry(address(db)).or_default();
             statements.extend(db.unexplained.iter().cloned());
@@ -93,6 +111,10 @@ impl Databases {
         for (at, statements) in &other.unsure {
             let into = self.unsure.entry(at.clone()).or_default();
             into.extend(statements.iter().cloned());
+        }
+        for (at, unclear) in &other.services {
+            let into = self.services.entry(at.clone()).or_default();
+            into.extend(unclear.iter().cloned());
         }
         self.shown.extend(&other.shown);
         self.no_row.extend(&other.no_row);
@@ -123,6 +145,41 @@ impl Databases {
                 "the check cannot say what each statement did on the test database {host}:{port}{list}: \
                  a table with no type can be missing"
             )
+        })
+    }
+
+    /// Whether a `service` at this address was in use.
+    pub fn has_service(&self, host: &str, port: u16) -> bool {
+        self.services.contains_key(&(host.to_string(), port))
+    }
+
+    /// Marks each service that a thing of `untyped` is a use of: no type explains it.
+    pub fn mark<'a>(&mut self, untyped: impl Iterator<Item = &'a Thing>) {
+        for thing in untyped {
+            let Thing::External { host, port, .. } = thing else {
+                continue;
+            };
+            if let Some(unclear) = self.services.get_mut(&(host.clone(), *port)) {
+                unclear.insert(UNTYPED.into());
+            }
+        }
+    }
+
+    /// Each service with bytes that are of no function for sure, for the author. It keeps a
+    /// function `declared`, unless `has` finds the address in one of its types: the use of a
+    /// server that a type names is told.
+    pub fn not_clear(&self, has: impl Fn(&str, u16) -> bool) -> impl Iterator<Item = String> {
+        let untold = self
+            .services
+            .iter()
+            .filter(move |((host, port), _)| !has(host, *port));
+        untold.flat_map(|((host, port), unclear)| {
+            unclear.iter().map(move |why| {
+                format!(
+                    "the service {host}:{port} {why}: the check does not know if it is of this \
+                     function, which has no type for {host}:{port}"
+                )
+            })
         })
     }
 

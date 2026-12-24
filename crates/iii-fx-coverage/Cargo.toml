@@ -2,7 +2,8 @@
 name = "iii-fx-coverage"
 version.workspace = true
 edition.workspace = true
-rust-version = "1.85"
+# iii-fx-scan needs Rust 1.90.
+rust-version = "1.90"
 license = "Elastic-2.0"
 publish = false
 authors.workspace = true
@@ -18,6 +19,8 @@ path = "src/lib.rs"
 anyhow = { workspace = true }
 base64 = "0.22.1"
 flate2 = "1"
+# Rust: the code that the build does not count.
+iii-fx-scan = { path = "../iii-fx-scan" }
 regex = "1"
 serde = { workspace = true }
 serde_json = { workspace = true }

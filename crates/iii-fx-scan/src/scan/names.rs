@@ -354,6 +354,8 @@ struct Body {
     start: bool,
     /// It is the handler of a function.
     handler: bool,
+    /// It is a hook that runs with no call of its function (see [`super::hooks`]).
+    hook: bool,
 }
 
 /// What runs a line.
@@ -362,6 +364,7 @@ pub(super) struct Ran {
     pub(super) ids: BTreeSet<String>,
     pub(super) start: bool,
     pub(super) in_handler: bool,
+    pub(super) in_hook: bool,
 }
 
 impl Bodies {
@@ -369,6 +372,7 @@ impl Bodies {
         reach: &BTreeMap<String, Vec<At<'a>>>,
         start: &[At<'a>],
         handlers: &HashSet<Span>,
+        hooks: &HashSet<Span>,
     ) -> Self {
         let bodies = reach.values().flatten().chain(start);
         let mut spans: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
@@ -381,6 +385,7 @@ impl Bodies {
             let nest = Nest::new(spans);
             let handler = |&(start, end): &(usize, usize)| Body {
                 handler: handlers.contains(&(file, start, end)),
+                hook: hooks.contains(&(file, start, end)),
                 ..Body::default()
             };
             let bodies = nest.spans.iter().map(handler).collect();
@@ -413,6 +418,8 @@ impl Bodies {
         let Some((nest, bodies)) = self.files.get(&file) else {
             return out;
         };
+        // A hook that only registers the handler does not run it.
+        let mut only_registered = false;
         for at in nest.holding(node) {
             let body = &bodies[at];
             if !out.in_handler {
@@ -420,6 +427,8 @@ impl Bodies {
             }
             out.start |= body.start;
             out.in_handler |= body.handler;
+            out.in_hook |= body.hook && !only_registered;
+            only_registered |= body.handler && !body.start;
         }
         out
     }

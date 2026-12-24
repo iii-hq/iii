@@ -25,21 +25,26 @@
 //!
 //! `(x.f)(..)` after `let x = self.clone();` is a call `(self.f)(..)`.
 
+mod ended;
+mod hooks;
 mod kept;
+mod receiver;
 mod taken;
+mod tasks;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use super::structs::{Named, change};
 use super::{At, Scanner, enclosing_function, span_of, starts_upper};
 use crate::access::{Access, arguments, field_access, inert, is_inert, of_trait, parameters};
 use crate::lang::{
-    Key, Lang, Name, Renamed, Span, field_of_type, impl_of, in_use, is_value_name, named_type,
-    shorthand, type_name, typed_field,
+    Key, Lang, Name, Renamed, Span, field_of_type, impl_of, impl_type, in_use, is_value_name,
+    named_type, shorthand, type_name, typed_field, used,
 };
 use crate::source::{attributes, built, built_parts, elements, in_test_code, of_tests, sometimes};
-use crate::tree::{N, text, within};
+use crate::tree::{N, last_part, text, within};
 
 /// The derives that make no value of a field that is not a copy of another.
 const DERIVES: [&str; 9] = [
@@ -66,6 +71,7 @@ const DATA: &str = "
     TryInto Unpin Uuid Value Vec VecDeque";
 
 pub(super) use kept::Kept;
+pub(super) use receiver::Known;
 
 /// The code that a field holds, by its type and its name (see [`Scanner::field_code`]).
 pub(super) type Fields<'a> = HashMap<(String, String), Kept<'a>>;
@@ -121,6 +127,9 @@ pub(super) struct Types<'a> {
     broken: HashSet<String>,
     /// The code has an `include!`: a file can be missing here.
     includes: bool,
+    /// The methods that make an error (see [`ended`]) and that the code can define.
+    own_methods: HashSet<&'static str>,
+    items: receiver::Items<'a>,
 }
 
 impl<'a> Types<'a> {
@@ -134,6 +143,7 @@ impl<'a> Types<'a> {
                 for field in fields_named(node) {
                     out.setters.entry(field).or_default().push((file, node));
                 }
+                out.items.read(scanner, file, node);
                 match node.kind() {
                     "type_item" => {
                         out.aliases
@@ -200,6 +210,7 @@ impl<'a> Types<'a> {
                         out.globals.entry(name()).or_default().push((file, node));
                     }
                     "identifier" | "field_identifier" => {
+                        out.own_methods.extend(ended::defined_method(node));
                         out.places
                             .entry(node.text())
                             .or_default()
@@ -504,6 +515,16 @@ impl<'a> Scanner<'a> {
         search.handler = Some((file, handler));
         search.taken(file, handler, true)?;
         Some(search.code)
+    }
+
+    /// The Rust name `name` is a parameter or a local variable where it is.
+    pub(super) fn is_local(&self, name: N<'a>) -> bool {
+        self.search().binding(name).is_some()
+    }
+
+    /// See [`Search::names_of`].
+    pub(super) fn names_of_type(&self, owner: &str) -> HashSet<String> {
+        self.search().names_of(owner)
     }
 
     pub(super) fn rust_files(&self) -> impl Iterator<Item = At<'a>> + '_ {

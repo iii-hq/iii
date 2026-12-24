@@ -610,11 +610,26 @@ const STATEMENTS: [&str; 4] = [
     "short_var_declaration",
 ];
 
-/// The first and the last line of the statement that holds a node.
+/// What holds statements, or the items of a file or of a class.
+const LISTS: [&str; 7] = [
+    "block",
+    "class_body",
+    "declaration_list",
+    "module",
+    "program",
+    "source_file",
+    "statement_block",
+];
+
+/// The first and the last line of the statement that holds a node. The last expression of a Rust
+/// block is one too: it has no `;`, and the rest of the file is no part of it.
 pub(crate) fn statement(node: N) -> (usize, usize) {
     let mut node = node;
     while let Some(parent) = node.parent() {
-        if node.kind().ends_with("statement") || STATEMENTS.contains(&node.kind()) {
+        if node.kind().ends_with("statement")
+            || STATEMENTS.contains(&node.kind())
+            || LISTS.contains(&parent.kind())
+        {
             break;
         }
         node = parent;

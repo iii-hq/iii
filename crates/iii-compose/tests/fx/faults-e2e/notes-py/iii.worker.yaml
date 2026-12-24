@@ -1,0 +1,10 @@
+iii: v1
+name: notes-py
+language: python
+description: One file, and a thread.
+runtime:
+  base_image: docker.io/iiidev/python:latest
+scripts:
+  install: "pip install --no-cache-dir -r requirements.txt"
+  # -B: no .pyc file, which the check sees as a write.
+  start: "python -B main.py"

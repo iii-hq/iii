@@ -34,7 +34,6 @@ use super::proxy::Proxy;
 use super::relay::{self, Relay};
 use super::wire::Counts;
 use super::{Fixture, TYPE, sql};
-use crate::fx::boundary::Boundary;
 use crate::fx::error::FxError;
 use crate::fx::gate::Payload;
 use crate::fx::report::Progress;
@@ -50,7 +49,7 @@ pub const IMAGE: &str = "docker.io/library/postgres:17.12-alpine3.23@sha256:57a8
 /// `postgres` and `initdb` refuse uid 0. A jail has that one uid, no capability to
 /// change it, and (under the signed door) no user namespace of its own. Its loopback
 /// is down too.
-const NO_JAIL: &str = "the `fixtures` of cases.json need a VM: this check runs in a jail, where \
+pub const NO_JAIL: &str = "the `fixtures` of cases.json need a VM: this check runs in a jail, where \
 root is the only user, and Postgres does not run as root. Run the check on a host with KVM or HVF.";
 
 /// The VM: the servers use little, and the setup files are small.
@@ -291,9 +290,6 @@ impl Databases {
     ) -> Result<Databases, FxError> {
         if fixtures.is_empty() {
             return Ok(Databases::default());
-        }
-        if stack.boundary() == Some(Boundary::Jail) {
-            return Err(failed(NO_JAIL.into()));
         }
         progress.working(TYPE, "starting its VM").await;
         let vm = Vm::create(stack, TYPE, IMAGE_KEY, SIZE)

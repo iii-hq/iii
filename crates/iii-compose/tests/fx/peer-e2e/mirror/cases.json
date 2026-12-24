@@ -1,0 +1,16 @@
+{
+  "env": { "MAIN": "ws://main:49134" },
+  "fixtures": [
+    { "type": "peer", "host": "main", "port": 49134, "config": { "word": "hello" }, "env": { "STORE": "yes" } }
+  ],
+  "cases": [
+    { "function": "mirror::get" },
+    { "function": "mirror::ask", "name": "the word of the store" },
+    { "function": "mirror::word", "name": "a number", "mocks": [
+      { "type": "function", "host": "main", "port": 49134, "function": "store::get", "response": { "result": { "word": 5 } } }
+    ] },
+    { "function": "mirror::silent" },
+    { "function": "mirror::later", "name": "an event after the answer", "payload": { "key": "b" } },
+    { "function": "mirror::after", "name": "the case after the event" }
+  ]
+}

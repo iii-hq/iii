@@ -91,6 +91,15 @@ pub const CHECK_ENGINE_FUNCTIONS: [&str; 1] = [
     "engine::workers::info",
 ];
 
+/// The functions of the engine that a mock of a case can answer to a worker of `fx::check`. Each
+/// one only tells what is on the engine: none registers, writes, or decides what is allowed.
+pub const CHECK_MOCKED_FUNCTIONS: [&str; 4] = [
+    "engine::workers::list",
+    "engine::workers::info",
+    "engine::functions::list",
+    "engine::functions::info",
+];
+
 /// The configuration calls of a worker of `fx::check` past [`SEALED_OWN_CONFIGURATION_CALLS`],
 /// of its own entry only too.
 pub const CHECK_OWN_CONFIGURATION_CALLS: [&str; 2] = [

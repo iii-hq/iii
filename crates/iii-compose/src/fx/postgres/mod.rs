@@ -32,25 +32,23 @@ mod admin;
 mod evidence;
 mod ledger;
 mod proxy;
-mod relay;
+pub(super) mod relay;
 pub mod server;
 mod sql;
 mod wire;
 
 pub(super) use admin::identifier;
 
-use std::path::{Component, Path};
+use std::path::Path;
 
 use super::error::FxError;
-use super::gate::{Gate, Sql};
-use super::json::{Json, Obj, py_str};
-use super::mocks::{Destination, Kind, port_of};
+use super::fixtures::{destination_of, is_inside, needs, text_of};
+use super::gate::{Gate, SETUP_BUDGET, Sql};
+use super::json::Obj;
+use super::mocks::Destination;
 
 /// The type of the fixture.
 pub const TYPE: &str = "postgres";
-
-/// The most fixtures of a file: they run in one VM.
-pub const FIXTURES_MAX: usize = 4;
 
 /// The most bytes of the name of a database: Postgres cuts a longer one.
 const NAME_MAX: usize = 63;
@@ -64,120 +62,47 @@ pub struct Fixture {
     pub database: String,
     /// The SQL file, as `cases.json` names it: a path from the worker folder.
     pub setup: String,
-    /// The text of `setup` (see [`read_setups`]).
+    /// The text of `setup` (see [`Fixture::read`]).
     pub sql: Sql,
 }
 
-/// The `fixtures` of a `cases.json`, in the order of the file; `sql` is empty. A
-/// destination has one fixture, and no mock (`mocks`: the destinations of the cases).
-pub fn fixtures(
-    list: Option<&Json>,
-    mocks: &[(Destination, Kind)],
-) -> Result<Vec<Fixture>, FxError> {
-    let list = match list {
-        None => return Ok(Vec::new()),
-        Some(Json::Array(list)) => list,
-        Some(_) => return Err(FxError::bad("`fixtures` must be a list.")),
-    };
-    if list.len() > FIXTURES_MAX {
-        return Err(FxError::bad(format!(
-            "`fixtures` has {} objects, and the most is {FIXTURES_MAX}.",
-            list.len()
-        )));
-    }
-    let mut out: Vec<Fixture> = Vec::new();
-    for (number, fixture) in (1..).zip(list) {
-        let fixture =
-            fixture_of(fixture).map_err(|why| FxError::bad(format!("fixture {number}: {why}")))?;
-        let Destination { host, port } = &fixture.destination;
-        if let Some((_, kind)) = mocks.iter().find(|(at, _)| *at == fixture.destination) {
-            let article = if *kind == Kind::Http { "an" } else { "a" };
-            return Err(FxError::bad(format!(
-                "{host}:{port} has {article} {} mock and a {TYPE} fixture. A destination has one type.",
-                kind.as_str()
-            )));
+impl Fixture {
+    /// The fixture of an object of the type [`TYPE`]; `sql` is empty.
+    pub(super) fn of(fixture: &Obj) -> Result<Fixture, String> {
+        needs(fixture, TYPE, &["host", "port", "database", "setup"])?;
+        let destination = destination_of(fixture, TYPE)?;
+        let database = text_of(fixture, TYPE, "database")?;
+        if database.is_empty() || database.len() > NAME_MAX || database.contains('\0') {
+            return Err(format!(
+                "the `database` of a `{TYPE}` fixture must have 1 to {NAME_MAX} bytes."
+            ));
         }
-        if out
-            .iter()
-            .any(|known| known.destination == fixture.destination)
-        {
-            return Err(FxError::bad(format!(
-                "{host}:{port} has two fixtures. A destination has one."
-            )));
+        if ["postgres", "template0", "template1"].contains(&database.as_str()) {
+            return Err(format!(
+                "each server has a database `{database}` already. Give the `database` another name."
+            ));
         }
-        out.push(fixture);
+        let setup = text_of(fixture, TYPE, "setup")?;
+        if !is_inside(&setup) {
+            return Err(format!(
+                "the `setup` must be the path of a file in the worker folder, and it is `{setup}`."
+            ));
+        }
+        Ok(Fixture {
+            destination,
+            database,
+            setup,
+            sql: Sql::default(),
+        })
     }
-    Ok(out)
-}
 
-fn fixture_of(fixture: &Json) -> Result<Fixture, String> {
-    let Some(fixture) = fixture.as_obj() else {
-        return Err("a fixture must be an object.".into());
-    };
-    let kind = fixture.get("type");
-    if kind.and_then(Json::as_str) != Some(TYPE) {
-        return Err(format!(
-            "a fixture has the type `{}`. The types are: {TYPE}.",
-            kind.map_or_else(|| "None".into(), py_str)
-        ));
+    /// Reads the `setup` file in the worker folder through the [`Gate`]: a regular UTF-8 file of
+    /// the project, of at most 4 MiB.
+    pub(super) fn read(&mut self, folder: &Path) -> Result<(), FxError> {
+        self.sql = read_setup(folder, &self.setup)
+            .map_err(|why| FxError::bad(format!("the setup file {}: {why}.", self.setup)))?;
+        Ok(())
     }
-    if let Some(key) = ["host", "port", "database", "setup"]
-        .iter()
-        .find(|key| !fixture.contains_key(**key))
-    {
-        return Err(format!("a `{TYPE}` fixture has no `{key}`."));
-    }
-    let text = |key: &str| text_of(fixture, key);
-    let host = text("host")?.to_lowercase();
-    let port = fixture
-        .get("port")
-        .and_then(port_of)
-        .ok_or_else(|| format!("the `port` of a `{TYPE}` fixture must be a port number."))?;
-    let database = text("database")?;
-    if database.is_empty() || database.len() > NAME_MAX || database.contains('\0') {
-        return Err(format!(
-            "the `database` of a `{TYPE}` fixture must have 1 to {NAME_MAX} bytes."
-        ));
-    }
-    if ["postgres", "template0", "template1"].contains(&database.as_str()) {
-        return Err(format!(
-            "each server has a database `{database}` already. Give the `database` another name."
-        ));
-    }
-    let setup = text("setup")?;
-    let inside = !setup.is_empty()
-        && Path::new(&setup)
-            .components()
-            .all(|part| matches!(part, Component::Normal(_) | Component::CurDir));
-    if !inside {
-        return Err(format!(
-            "the `setup` must be the path of a file in the worker folder, and it is `{setup}`."
-        ));
-    }
-    Ok(Fixture {
-        destination: Destination { host, port },
-        database,
-        setup,
-        sql: Sql::default(),
-    })
-}
-
-fn text_of(fixture: &Obj, key: &str) -> Result<String, String> {
-    fixture
-        .get(key)
-        .and_then(Json::as_str)
-        .map(str::to_string)
-        .ok_or_else(|| format!("the `{key}` of a `{TYPE}` fixture must be a text."))
-}
-
-/// Reads the `setup` file of each fixture in the worker folder through the [`Gate`]: a regular
-/// UTF-8 file of the project, of at most 4 MiB.
-pub fn read_setups(folder: &Path, fixtures: &mut [Fixture]) -> Result<(), FxError> {
-    for fixture in fixtures {
-        fixture.sql = read_setup(folder, &fixture.setup)
-            .map_err(|why| FxError::bad(format!("the setup file {}: {why}.", fixture.setup)))?;
-    }
-    Ok(())
 }
 
 fn read_setup(folder: &Path, setup: &str) -> Result<Sql, String> {
@@ -186,18 +111,24 @@ fn read_setup(folder: &Path, setup: &str) -> Result<Sql, String> {
     if !path.exists() {
         return Err("the worker folder has no such file".into());
     }
-    gate.pass_setup(&path)?;
+    gate.pass_setup(&path, SETUP_BUDGET)?;
     let file = gate.open(&path).map_err(|error| error.to_string())?;
     file.sql()
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::fixtures::{self, fixtures};
+    use super::super::json::Json;
     use super::*;
 
     fn read(text: &str) -> Result<Vec<Fixture>, FxError> {
         let list: Json = serde_json::from_str(text).expect("JSON");
-        fixtures(Some(&list), &[])
+        let one = |fixture| match fixture {
+            fixtures::Fixture::Postgres(fixture) => fixture,
+            other => panic!("{other:?}"),
+        };
+        Ok(fixtures(Some(&list), &[])?.into_iter().map(one).collect())
     }
 
     fn why<T: std::fmt::Debug>(result: Result<T, FxError>) -> String {
@@ -241,11 +172,11 @@ mod tests {
             ("[1]".into(), "fixture 1: a fixture must be an object."),
             (
                 "[{}]".into(),
-                "fixture 1: a fixture has the type `None`. The types are: postgres.",
+                "fixture 1: a fixture has the type `None`. The types are: postgres, service, peer.",
             ),
             (
                 with("\"postgres\"", "\"mysql\""),
-                "fixture 1: a fixture has the type `mysql`. The types are: postgres.",
+                "fixture 1: a fixture has the type `mysql`. The types are: postgres, service, peer.",
             ),
             (
                 with("\"host\"", "\"h\""),
@@ -320,11 +251,8 @@ mod tests {
         big.set_len(super::super::gate::SETUP_BUDGET + 1)
             .expect("len");
         let read = |setup: &str| {
-            let mut one = [Fixture {
-                setup: setup.into(),
-                ..shop()
-            }];
-            read_setups(&worker, &mut one).map(|()| one[0].sql.text().to_string())
+            let mut one = shop_with(setup);
+            one.read(&worker).map(|()| one.sql.text().to_string())
         };
         assert_eq!(read("cases/orders.sql").expect("read"), "select 1;");
         assert_eq!(read("./cases/orders.sql").expect("read"), "select 1;");
@@ -387,12 +315,9 @@ mod tests {
         link("in.sql", "cases/a.sql");
 
         let read = |setup: &str| {
-            let mut one = [Fixture {
-                setup: setup.into(),
-                ..shop()
-            }];
-            let error = read_setups(&worker, &mut one).map(drop).err();
-            assert_eq!(one[0] == shop_with(setup), error.is_some(), "{setup}");
+            let mut one = shop_with(setup);
+            let error = one.read(&worker).err();
+            assert_eq!(one == shop_with(setup), error.is_some(), "{setup}");
             error.map(|error| error.to_string())
         };
         let absolute = root.join("outside/a.sql").display().to_string();

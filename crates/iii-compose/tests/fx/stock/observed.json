@@ -258,27 +258,38 @@
     {
       "function": "stock::refill",
       "case": "the supplier takes the order",
-      "with_mocks": false,
-      "ok": false,
+      "with_mocks": true,
+      "ok": true,
       "found": [
         {
           "protocol": "tcp",
           "host": "supplier.mock",
           "port": 8080,
-          "action": "refused",
+          "action": "forwarded",
           "count": 1
         }
       ],
       "dns_only": [],
       "files": [],
-      "requests": [],
+      "requests": [
+        {
+          "type": "http",
+          "host": "supplier.mock",
+          "port": 8080,
+          "method": "POST",
+          "path": "/v1/orders",
+          "query": "",
+          "status": 201,
+          "mock": 0
+        }
+      ],
       "calls": [],
       "delivered": [],
       "mocked": [],
-      "used": [],
+      "used": [0],
       "snapshot": {
         "last": {
-          "main.go": [112, 113, 114, 115, 116]
+          "main.go": [112, 113, 114, 117, 118]
         },
         "total": {
           "main.go": {
@@ -317,38 +328,27 @@
     {
       "function": "stock::refill",
       "case": "the supplier takes the order",
-      "with_mocks": true,
-      "ok": true,
+      "with_mocks": false,
+      "ok": false,
       "found": [
         {
           "protocol": "tcp",
           "host": "supplier.mock",
           "port": 8080,
-          "action": "forwarded",
+          "action": "refused",
           "count": 1
         }
       ],
       "dns_only": [],
       "files": [],
-      "requests": [
-        {
-          "type": "http",
-          "host": "supplier.mock",
-          "port": 8080,
-          "method": "POST",
-          "path": "/v1/orders",
-          "query": "",
-          "status": 201,
-          "mock": 0
-        }
-      ],
+      "requests": [],
       "calls": [],
       "delivered": [],
       "mocked": [],
-      "used": [0],
+      "used": [],
       "snapshot": {
         "last": {
-          "main.go": [112, 113, 114, 117, 118]
+          "main.go": [112, 113, 114, 115, 116]
         },
         "total": {
           "main.go": {

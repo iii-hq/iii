@@ -27,16 +27,25 @@ use indexmap::IndexMap;
 use regex::Regex;
 
 use super::clients::{self, Library};
+use super::dependents;
 use super::error::FxError;
+use super::faults::Faults;
+use super::fixtures::{self, Fixture};
 use super::gate::{self, read_text};
 use super::generate::text::{id_of, public_functions};
 use super::json::{Json, Obj, py_str};
 use super::list::repeated_id;
-use super::mocks::{Destination, Kind, check_mock, destinations};
+use super::loopback;
+use super::mocks::{Destination, Kind, check_mock, check_run_mock, destinations};
+use super::observe::{Observe, observers_of};
+use super::placed::{self, Placed};
 use super::places::{Given, yaml_to_json};
-use super::postgres::{self, Fixture};
-use super::run::{Case, Plan, Read};
+use super::repeat::repeats_of;
+use super::run::{Case, Plan, Read, by_function};
+use super::run_mocks::no_own_mock;
+use super::sidecar::{baggage_of, caller_of, metadata_of};
 use super::source::{admitted, unquoted};
+use super::take::{check_payloads, takes_of};
 use super::verify::Stale;
 use crate::config::{ComposeFile, Container, WorkerSource};
 use crate::registry::{Payload, Platform};
@@ -857,17 +866,139 @@ pub fn load_project(compose: &ComposeFile, target: &str) -> Result<Vec<Member>, 
 // cases.json
 // ---------------------------------------------------------------------------
 
-/// The `cases.json` of the target.
+/// The name of the run that the keys at the top of a `cases.json` are.
+pub const FIRST_RUN: &str = "default";
+/// The keys of one of its `runs`. Another key is an error: a run inherits nothing, so a key that
+/// the check does not read is a mistake.
+const RUN_KEYS: [&str; 10] = [
+    "name",
+    "env",
+    "config",
+    "files",
+    "dependents",
+    "loopback",
+    "fixtures",
+    "mocks",
+    "observe",
+    "cases",
+];
+
+/// The keys of a case.
+const CASE_KEYS: [&str; 14] = [
+    "function",
+    "name",
+    "payload",
+    "metadata",
+    "baggage",
+    "caller",
+    "take",
+    "repeat",
+    "mocks",
+    "down",
+    "fails",
+    "during",
+    "before",
+    "vm_command",
+];
+
+/// An error for the first key of `map` that is not in `known`. The check does not read it, so what
+/// it says does not happen.
+pub(super) fn known_keys(map: &Obj, what: &str, known: &[&str]) -> Result<(), String> {
+    let Some(key) = map.keys().find(|key| !known.contains(&key.as_str())) else {
+        return Ok(());
+    };
+    let nearest = known.iter().map(|known| (edits(key, known), known));
+    let nearest = nearest.min().filter(|(edits, _)| edits * 3 <= key.len());
+    let nearest = nearest.map(|(_, known)| format!(" (the nearest one is `{known}`)"));
+    Err(format!(
+        "{what} has no key `{key}`{}: its keys are {}.",
+        nearest.unwrap_or_default(),
+        known.join(", ")
+    ))
+}
+
+/// The letters to put in, take out or change to make `b` of `a`.
+fn edits(a: &str, b: &str) -> usize {
+    let mut row: Vec<usize> = (0..=b.chars().count()).collect();
+    for (i, x) in (1..).zip(a.chars()) {
+        let mut diagonal = std::mem::replace(&mut row[0], i);
+        for (j, y) in (1..).zip(b.chars()) {
+            let same = diagonal + usize::from(x != y);
+            diagonal = std::mem::replace(&mut row[j], 0);
+            row[j] = same.min(diagonal + 1).min(row[j - 1] + 1);
+        }
+    }
+    row.last().copied().unwrap_or_default()
+}
+
+/// One run of the `cases.json` of the target: its first one has the others.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Cases {
+    /// [`FIRST_RUN`], or the `name` of the run.
+    pub run: String,
+    /// The runs after the first one, each with a new VM, engine and fixtures.
+    pub runs: Vec<Cases>,
     /// What the file gives to the target: `{"env", "config"}`.
     pub test: Given,
+    /// Each key of the run but `name` and `cases`: what is the same in two runs that give the
+    /// worker the same.
+    pub gives: Json,
     /// In the order of the file. A case with no `payload` is called with `{}`.
     pub cases: Vec<Case>,
     /// The destination of each http and tcp mock: one listener each.
     pub destinations: Vec<(Destination, Kind)>,
-    /// The test databases, up from the start of the workers to the last case.
+    /// The files that the VM of the target has before the worker starts.
+    pub files: Vec<Placed>,
+    /// The function mocks of the run: they answer from the start of the workers to the last case.
+    pub mocks: Vec<Obj>,
+    /// The real servers, up from the start of the workers to the last case.
     pub fixtures: Vec<Fixture>,
+    /// The observers of the check, from before the first case.
+    pub observe: Vec<Observe>,
+    /// The workers that need the target and that the run starts. None: all.
+    pub dependents: Option<Vec<String>>,
+    /// The loopback interface of its VM is up: see `loopback.rs`.
+    pub loopback: bool,
+    /// The cases have what they break: see [`Cases::checked`].
+    pub written: bool,
+}
+
+impl Cases {
+    /// The runs that the check does for this one. With a case that breaks something there are two,
+    /// each with a new worker: first the same cases without that, then as they are written, until the
+    /// last one that breaks something.
+    fn checked(self) -> Vec<Cases> {
+        let order = by_function(&self.cases).into_values().flatten();
+        let order: Vec<&Case> = order.collect();
+        let Some(last) = order.iter().rposition(|case| case.breaks()) else {
+            return vec![self];
+        };
+        let cases = order[..=last].iter().map(|case| (*case).clone());
+        let written = Cases {
+            cases: cases.collect(),
+            written: true,
+            ..self.clone()
+        };
+        let cases = self.cases.iter().map(Case::clean).collect();
+        vec![Cases { cases, ..self }, written]
+    }
+
+    /// Each run that the check does, in the order of the file.
+    pub fn each_run(&self) -> impl Iterator<Item = &Cases> {
+        std::iter::once(self).chain(&self.runs)
+    }
+
+    /// Reads the files in the worker folder that this run names.
+    fn read_files(&mut self, folder: &Path) -> Result<(), FxError> {
+        fixtures::read_files(folder, &mut self.fixtures)?;
+        placed::read_of_run(folder, &self.run, &mut self.files)
+    }
+
+    /// These files as `source` names them, each with the hash of what the check uses.
+    fn files_in_source(&self) -> impl Iterator<Item = (String, String)> {
+        let of_fixtures = fixtures::files_of(&self.fixtures).into_iter();
+        of_fixtures.chain(placed::in_source(&self.files))
+    }
 }
 
 /// The `cases.json` in the worker folder.
@@ -886,14 +1017,63 @@ pub fn read_cases(folder: &Path, name: &str) -> Result<Cases, FxError> {
     let file: Json = serde_json::from_str(&text)
         .map_err(|error| bad(format!("the {CASES_FILE} of `{name}` is not JSON: {error}")))?;
     let mut cases = cases_of(&file, name)?;
-    postgres::read_setups(folder, &mut cases.fixtures)?;
+    cases.read_files(folder)?;
+    for run in &mut cases.runs {
+        run.read_files(folder)?;
+    }
     Ok(cases)
 }
 
-/// The cases of a `cases.json`: `{"env": {...}, "config": {...}, "fixtures": [...],
-/// "cases": [case]}`, a case `{"function", "name", "payload", "mocks"}`. The `setup`
-/// files of the fixtures are not read yet.
+/// The runs of a `cases.json`: the keys at the top are the first one (see [`one_run`]), and `runs`
+/// has the others, each with a `name`. The files that they name are not read yet.
 pub fn cases_of(file: &Json, name: &str) -> Result<Cases, FxError> {
+    let top = file.as_obj();
+    let runs = match top.and_then(|top| top.get("runs")) {
+        None => &[][..],
+        Some(Json::Array(runs)) => runs.as_slice(),
+        Some(_) => {
+            return Err(bad(format!(
+                "the `runs` of the {CASES_FILE} of `{name}` must be a list."
+            )));
+        }
+    };
+    if let Some(top) = top {
+        let of_a_run = RUN_KEYS.iter().filter(|key| **key != "name");
+        let keys: Vec<&str> = of_a_run.copied().chain(["runs", "$schema"]).collect();
+        known_keys(top, &format!("the {CASES_FILE} of `{name}`"), &keys).map_err(bad)?;
+    }
+    let mut first = one_run(file, name)?;
+    first.run = FIRST_RUN.into();
+    for (number, run) in (1..).zip(runs) {
+        let named = run.as_obj().and_then(|run| run.get("name")?.as_str());
+        let Some(run_name) = named.filter(|text| !text.trim().is_empty()) else {
+            return Err(bad(format!(
+                "run {number} in the `runs` of the {CASES_FILE} of `{name}` must be an object with a `name`."
+            )));
+        };
+        let of_run = |why: String| bad(format!("the run `{run_name}` of `{name}`: {why}"));
+        if first.each_run().any(|other| other.run == run_name) {
+            return Err(of_run("two runs have this name.".into()));
+        }
+        if let Some(run) = run.as_obj() {
+            known_keys(run, "a run", &RUN_KEYS).map_err(of_run)?;
+        }
+        let mut more = one_run(run, name).map_err(|error| of_run(error.to_string()))?;
+        more.run = run_name.to_string();
+        first.runs.push(more);
+    }
+    let more = std::mem::take(&mut first.runs);
+    let mut all = first.checked();
+    all.extend(more.into_iter().flat_map(Cases::checked));
+    let mut first = all.remove(0);
+    first.runs = all;
+    Ok(first)
+}
+
+/// One run: `{"env": {...}, "config": {...}, "files": {...}, "dependents": [...], "loopback": bool,
+/// "fixtures": [...], "mocks": [...], "observe": [...], "cases": [case]}`, a case `{"function", "name",
+/// "payload", "metadata", "baggage", "caller", "take", "repeat", "mocks", "down"}`.
+fn one_run(file: &Json, name: &str) -> Result<Cases, FxError> {
     let shape = || {
         bad(format!(
             "the {CASES_FILE} of `{name}` must be {{\"env\": {{...}}, \"config\": {{...}}, \"cases\": [...]}}."
@@ -926,6 +1106,8 @@ pub fn cases_of(file: &Json, name: &str) -> Result<Cases, FxError> {
                 )));
             }
         };
+        known_keys(case, "a case", &CASE_KEYS)
+            .map_err(|why| bad(format!("case `{case_name}` of `{name}`: {why}")))?;
         if case.contains_key("vm_command") {
             return Err(bad(format!(
                 "case `{case_name}` of `{name}` runs a command in the VM (`vm_command`). \
@@ -940,12 +1122,28 @@ pub fn cases_of(file: &Json, name: &str) -> Result<Cases, FxError> {
         for mock in mocks {
             check_mock(&case_name, mock)?;
         }
+        let metadata = metadata_of(&case_name, case.get("metadata"))?;
+        let baggage = baggage_of(&case_name, function, case.get("baggage"))?;
+        let caller = caller_of(&case_name, function, case.get("caller"))?;
+        let take = takes_of(&case_name, case.get("take"))?;
+        let repeat = repeats_of(&case_name, case.get("repeat"))?;
+        let down = fixtures::down_of(case)
+            .map_err(|why| bad(format!("case `{case_name}` of `{name}`: {why}")))?;
         cases.push(Case {
             function: function.to_string(),
-            name: case_name,
             payload: case.get("payload").cloned(),
+            metadata,
+            baggage,
+            caller,
+            take,
+            repeat,
             mocks: mocks.iter().filter_map(Json::as_obj).cloned().collect(),
+            down,
             vm_command: None,
+            faults: Faults::of(case, &case_name)?,
+            cleaned: false,
+            name: case_name,
+            ..Case::default()
         });
     }
     let config = match map.get("config") {
@@ -969,16 +1167,47 @@ pub fn cases_of(file: &Json, name: &str) -> Result<Cases, FxError> {
         }
         _ => Obj::new(),
     };
+    check_payloads(&cases)?;
     let destinations = destinations(&cases)?;
-    let fixtures = postgres::fixtures(map.get("fixtures"), &destinations)?;
+    let fixtures = fixtures::fixtures(map.get("fixtures"), &destinations)?;
+    let mocks = match map.get("mocks") {
+        None => &[][..],
+        Some(Json::Array(mocks)) => mocks.as_slice(),
+        Some(_) => return Err(bad("the `mocks` of the run must be a list.")),
+    };
+    for mock in mocks {
+        check_run_mock(mock)?;
+    }
+    let mocks: Vec<Obj> = mocks.iter().filter_map(Json::as_obj).cloned().collect();
+    fixtures::peers_of_mocks(&cases, &mocks, &fixtures)?;
+    fixtures::can_be_down(&cases, &fixtures)?;
+    let files = placed::of_run(map.get("files"), &cases)
+        .map_err(|why| bad(format!("the {CASES_FILE} of `{name}`: {why}")))?;
+    let observe = observers_of(map.get("observe"), name)?;
+    let dependents = dependents::dependents_of(map.get("dependents"))
+        .map_err(|why| bad(format!("the {CASES_FILE} of `{name}`: {why}")))?;
+    let hosts = destinations.iter().map(|(at, _)| at);
+    let hosts = hosts.chain(fixtures.iter().map(Fixture::destination));
+    let loopback = loopback::loopback_of(map.get("loopback"), hosts)
+        .map_err(|why| bad(format!("the {CASES_FILE} of `{name}`: {why}")))?;
+    let is_given = |key: &str| RUN_KEYS.contains(&key) && !["name", "cases"].contains(&key);
+    let gives = map.iter().filter(|(key, _)| is_given(key));
+    let gives: Obj = gives.map(|(k, v)| (k.clone(), v.clone())).collect();
     Ok(Cases {
         test: Given {
             env: Json::Object(env),
             config,
         },
+        gives: gives.into(),
         cases,
         destinations,
+        files,
+        mocks,
         fixtures,
+        observe,
+        dependents,
+        loopback,
+        ..Cases::default()
     })
 }
 
@@ -1035,11 +1264,9 @@ pub fn read_target(
             (name, vec![member], None)
         }
     };
-    let at = members
-        .iter()
-        .position(|member| member.name == name)
-        .ok_or_else(|| bad(format!("`{name}` is not in its own run.")))?;
     let cases = read_cases(&folder, &name)?;
+    let members = dependents::of_the_runs(members, &name, &cases)?;
+    let at = place_of(&name, &members)?;
     let (containers, library) = match (&compose, entry) {
         (Some(_), Some((file, _))) => (path_containers(file, &folder), clients::library_of(file)),
         _ => (Vec::new(), None),
@@ -1054,6 +1281,13 @@ pub fn read_target(
         containers,
         library,
     })
+}
+
+/// The place of the target in the members.
+fn place_of(name: &str, members: &[Member]) -> Result<usize, FxError> {
+    let mut names = members.iter().map(|member| member.name.as_str());
+    let at = names.position(|member| member == name);
+    at.ok_or_else(|| bad(format!("`{name}` is not in its own run.")))
 }
 
 /// The `path://` containers of the compose file, but the one of `target`.
@@ -1358,11 +1592,12 @@ impl Target {
             interfaces,
         );
         let (source, warnings) = super::source::source_of(&self.folder)?;
-        // The grades are of the text that `setup` runs: it was read before.
-        for (name, hash) in super::source::setups_of(&self.cases.fixtures) {
+        // The grades are of the files that the fixtures use: they were read before.
+        let runs = self.cases.each_run();
+        for (name, hash) in runs.flat_map(Cases::files_in_source) {
             if source.get(&name).and_then(Json::as_str) != Some(&hash) {
                 return Err(bad(format!(
-                    "the setup file {name} changed while the check read the worker. Run the check again."
+                    "the file {name} of {CASES_FILE} changed while the check read the worker. Run the check again."
                 )));
             }
         }
@@ -1382,7 +1617,7 @@ impl Target {
             let names = files.iter().map(|file| format!("{place}/{file}"));
             plan.generated.extend(names);
         }
-        plan.warnings = warnings;
+        plan.warnings.extend(warnings);
         plan.warnings.extend(self.stale_library(reads));
         plan.warnings.extend(plan.left_out.iter().map(|file| {
             let language = match file.ends_with(".py") {
@@ -1398,8 +1633,65 @@ impl Target {
         }));
         let manifest = read_manifest(&self.folder)?.unwrap_or_default();
         plan.build = Some(manifest.build.written);
-        plan.databases = !self.cases.fixtures.is_empty();
+        plan.gives = self.cases.gives.clone();
+        plan.mocks = self.cases.mocks.clone();
         Ok(plan)
+    }
+
+    /// The plan of each run of `cases.json`. The first one is [`Target::plan`], with the warnings.
+    /// Each other one has its own cases, and the places that its own configuration gives.
+    pub fn plans(
+        &self,
+        mut reads: Vec<Read>,
+        interfaces: &IndexMap<String, Obj>,
+    ) -> Result<Vec<Plan>, FxError> {
+        let mut plans = vec![self.plan(&reads, interfaces)?];
+        for run in &self.cases.runs {
+            for read in reads.iter_mut().filter(|read| read.name == self.name) {
+                read.test = run.test.clone();
+            }
+            let cases = run.cases.clone();
+            let plan = Plan::new(&self.name, self.tool(), cases, &reads, interfaces);
+            plans.push(Plan {
+                run: match run.run.as_str() {
+                    FIRST_RUN => String::new(),
+                    name => name.into(),
+                },
+                written: run.written,
+                gives: run.gives.clone(),
+                mocks: run.mocks.clone(),
+                source: plans[0].source.clone(),
+                build: plans[0].build.clone(),
+                generated: plans[0].generated.clone(),
+                ..plan
+            });
+        }
+        for plan in &plans {
+            let own = |id: &str| {
+                plan.handlers
+                    .as_ref()
+                    .is_some_and(|own| own.contains_key(id))
+            };
+            no_own_mock(plan, own).map_err(|error| match plan.run.as_str() {
+                "" => error,
+                run => error.in_run(run),
+            })?;
+        }
+        Ok(plans)
+    }
+
+    /// The target with the cases of one of its runs, and the workers that the run starts.
+    pub fn of_run(&self, run: &Cases) -> Result<Target, FxError> {
+        let started = dependents::started(&self.members, &self.name, run).map_err(bad)?;
+        let members = self.members.iter();
+        let members = members.filter(|member| started.contains(&member.name));
+        let members: Vec<Member> = members.cloned().collect();
+        Ok(Target {
+            cases: run.clone(),
+            at: place_of(&self.name, &members)?,
+            members,
+            ..self.clone()
+        })
     }
 
     /// The warnings of [`clients::stale`]: the workers whose functions the
@@ -1539,6 +1831,7 @@ pub(crate) fn pascal(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::run::CallFrom;
     use super::*;
 
     struct Tree {
@@ -3002,6 +3295,110 @@ containers:
     }
 
     #[test]
+    fn each_run_has_its_own_files() {
+        let read = cases(
+            r#"{"files": {"/tmp/x.db": "x"}, "cases": [],
+                "runs": [{"name": "a", "cases": []},
+                         {"name": "b", "cases": [], "files": {"/tmp/y.db": "y"}}]}"#,
+        )
+        .expect("runs");
+        let places = |run: &Cases| Vec::from_iter(run.files.iter().map(|file| file.at.clone()));
+        let each = Vec::from_iter(read.each_run().map(places));
+        assert_eq!(each, [vec!["/tmp/x.db"], vec![], vec!["/tmp/y.db"]]);
+
+        // The run without the mocks removes the file of a mock.
+        let refused = cases(
+            r#"{"files": {"/tmp/x": "x"}, "cases": [{"function": "w::f", "name": "a",
+                "mocks": [{"type": "file", "path": "/tmp/x", "response": {"content": ""}}]}]}"#,
+        );
+        let refused = refused.expect_err("two files").to_string();
+        assert!(refused.contains("case `a` has a `file` mock"), "{refused}");
+    }
+
+    #[test]
+    fn a_case_has_metadata_and_baggage_and_the_file_has_observers() {
+        let read = cases(
+            r#"{"observe": [{"function": "w::on-change", "args": {"id": "K-1"}}],
+                "cases": [{"function": "w::f"},
+                          {"function": "w::f", "metadata": {"__harness_session": "s-1"},
+                           "baggage": {"iii.session.id": "s-1", "iii.message.id": "m-1"}}]}"#,
+        )
+        .expect("cases");
+        assert_eq!(read.observe[0].function, "w::on-change");
+        let given = &read.cases[1];
+        assert_eq!(
+            given.metadata,
+            json(r#"{"__harness_session": "s-1"}"#).as_obj().cloned()
+        );
+        assert_eq!(given.baggage["iii.message.id"], "m-1");
+
+        // Each run has its own: it inherits none.
+        let read = cases(
+            r#"{"observe": [{"function": "w::on-change"}], "cases": [],
+                "runs": [{"name": "a", "cases": []},
+                         {"name": "b", "cases": [], "observe": [{"function": "w::on-b"}]}]}"#,
+        )
+        .expect("runs");
+        let observed = |run: &Cases| Vec::from_iter(run.observe.iter().map(|o| o.function.clone()));
+        let each = Vec::from_iter(read.each_run().map(observed));
+        assert_eq!(each, [vec!["w::on-change"], vec![], vec!["w::on-b"]]);
+
+        let taking = r#"{"function": "w::g", "name": "b",
+                          "take": [{"case": "a", "from": "/id", "to": "/id"}]}"#;
+        let begin = r#"{"function": "w::f", "name": "a"}"#;
+        let read = cases(&format!(r#"{{"cases": [{begin}, {taking}]}}"#)).expect("a take");
+        assert_eq!(read.cases[1].take[0].from, "/id");
+        // A case of another run is no earlier case, in each direction.
+        for (first, other) in [(begin, taking), (taking, begin)] {
+            let text =
+                format!(r#"{{"cases": [{first}], "runs": [{{"name": "r", "cases": [{other}]}}]}}"#);
+            let refused = cases(&text).expect_err("refused").to_string();
+            let why = "case `b`: `take` 1 names the case `a`, and this run has no such case.";
+            assert!(refused.ends_with(why), "{refused}");
+        }
+
+        let called = |caller: &str| {
+            cases(&format!(
+                r#"{{"cases": [{{"function": "w::f", "caller": {caller}}}]}}"#
+            ))
+        };
+        let read = called(r#"{"observer": {}}"#).expect("a caller");
+        assert_eq!(read.cases[0].caller, Some(CallFrom::Observer));
+        // No case is another worker or another function.
+        for claim in [
+            r#""fp""#,
+            r#""connection""#,
+            r#""""#,
+            "null",
+            "true",
+            r#"{"worker_name": "fp"}"#,
+            r#"["connection"]"#,
+            r#""observer""#,
+            "{}",
+            r#"{"observer": true}"#,
+            r#"{"observer": {"id": "mine"}}"#,
+            r#"{"observer": {}, "worker": "w"}"#,
+        ] {
+            let refused = called(claim).expect_err(claim).to_string();
+            assert!(refused.contains("for the call of an observer"), "{refused}");
+        }
+        let of_engine = r#"{"cases": [{"function": "sandbox::run", "caller": {"observer": {}}}]}"#;
+        let refused = cases(of_engine).expect_err("of the engine").to_string();
+        assert!(
+            refused.contains("`sandbox::run`") && refused.contains("only functions of this worker"),
+            "{refused}"
+        );
+
+        // A file with none of the keys is as before, and so is its case in a recorded run.
+        let plain = cases(r#"{"cases": [{"function": "w::f"}]}"#).expect("cases");
+        assert!(plain.observe.is_empty());
+        assert_eq!(
+            serde_json::to_string(&plain.cases[0]).expect("JSON"),
+            r#"{"function":"w::f","name":"case 1","mocks":[]}"#
+        );
+    }
+
+    #[test]
     fn each_refusal_of_cases_json() {
         let shape =
             r#"the cases.json of `w` must be {"env": {...}, "config": {...}, "cases": [...]}."#;
@@ -3025,6 +3422,19 @@ containers:
             (
                 r#"{"cases": [{"function": "a", "name": "ping", "vm_command": ["curl", "x"]}]}"#,
                 "case `ping` of `w` runs a command in the VM (`vm_command`). fx::check does not run such cases yet.",
+            ),
+            (
+                r#"{"cases": [{"function": "a", "take": {}}]}"#,
+                "case `case 1`: `take` must be a list.",
+            ),
+            (
+                r#"{"cases": [{"function": "a", "repeat": {}}]}"#,
+                "case `case 1`: `repeat` must be a list.",
+            ),
+            (
+                r#"{"cases": [{"function": "a", "payload": {"b": 1},
+                               "repeat": [{"text": "x", "times": 9, "to": "/b"}]}]}"#,
+                "case `case 1`: `repeat` 1 goes to `/b`, and the payload has a value there.",
             ),
             (
                 r#"{"cases": [{"function": "a", "mocks": {}}]}"#,
@@ -3053,6 +3463,18 @@ containers:
                 "fixture 1: a `postgres` fixture has no `setup`.",
             ),
             (
+                r#"{"cases": [{"function": "a", "metadata": []}]}"#,
+                "case `case 1`: `metadata` must be an object.",
+            ),
+            (
+                r#"{"cases": [{"function": "a", "baggage": {"iii.function.id": "b"}}]}"#,
+                "case `case 1`: `baggage` has the key `iii.function.id`, which only the engine sets.",
+            ),
+            (
+                r#"{"cases": [], "observe": [{"function": "w::e", "type": "x"}]}"#,
+                "observer 1 of `w` has the key `type`. The keys are: function, args, filters, capture, metadata, max_fires, max_in_flight, error.",
+            ),
+            (
                 r#"{"cases": [], "config": "x"}"#,
                 "the `config` of the cases.json of `w` must be an object.",
             ),
@@ -3060,8 +3482,262 @@ containers:
                 r#"{"cases": [], "env": ["A"]}"#,
                 "the `env` of the cases.json of `w` must be an object.",
             ),
+            (
+                r#"{"cases": [], "runs": {}}"#,
+                "the `runs` of the cases.json of `w` must be a list.",
+            ),
+            (
+                r#"{"cases": [], "runs": [{"name": "a", "cases": []}, {"cases": []}]}"#,
+                "run 2 in the `runs` of the cases.json of `w` must be an object with a `name`.",
+            ),
+            (
+                r#"{"cases": [], "runs": [{"name": "a"}]}"#,
+                r#"the run `a` of `w`: the cases.json of `w` must be {"env": {...}, "config": {...}, "cases": [...]}."#,
+            ),
+            (
+                r#"{"cases": [], "runs": [{"name": "a", "cases": []}, {"name": "a", "cases": []}]}"#,
+                "the run `a` of `w`: two runs have this name.",
+            ),
+            (
+                r#"{"cases": [], "runs": [{"name": "default", "cases": []}]}"#,
+                "the run `default` of `w`: two runs have this name.",
+            ),
+            (
+                r#"{"cases": [], "runs": [{"name": "a", "cases": [], "configs": {}}]}"#,
+                "the run `a` of `w`: a run has no key `configs` (the nearest one is `config`): its keys are name, env, config, files, dependents, loopback, fixtures, mocks, observe, cases.",
+            ),
+            (
+                r#"{"cases": [], "observers": []}"#,
+                "the cases.json of `w` has no key `observers` (the nearest one is `observe`): its keys are env, config, files, dependents, loopback, fixtures, mocks, observe, cases, runs, $schema.",
+            ),
+            (
+                r#"{"cases": [], "name": "a"}"#,
+                "the cases.json of `w` has no key `name`: its keys are env, config, files, dependents, loopback, fixtures, mocks, observe, cases, runs, $schema.",
+            ),
+            (
+                r#"{"cases": [{"function": "w::f", "metdata": {}}]}"#,
+                "case `case 1` of `w`: a case has no key `metdata` (the nearest one is `metadata`): its keys are function, name, payload, metadata, baggage, caller, take, repeat, mocks, down, fails, during, before, vm_command.",
+            ),
+            (
+                r#"{"cases": [], "runs": [{"name": "a", "$schema": "x", "cases": []}]}"#,
+                "the run `a` of `w`: a run has no key `$schema`: its keys are name, env, config, files, dependents, loopback, fixtures, mocks, observe, cases.",
+            ),
+            (
+                r#"{"cases": [], "runs": [{"name": "a", "cases": [{"name": "x"}]}]}"#,
+                "the run `a` of `w`: case 1 of `w` has no `function`.",
+            ),
         ] {
             assert_eq!(refused(cases(text)), why, "{text}");
+        }
+    }
+
+    /// ```text
+    /// dep ─► api (under test) ─► cron
+    ///                         └► audit ◄─ store
+    /// ```
+    #[test]
+    fn a_run_says_which_dependents_it_starts() {
+        let tree = Tree::new();
+        for name in ["dep", "api", "cron", "audit", "store"] {
+            tree.write(&format!("{name}/iii.worker.yaml"), NODE);
+        }
+        let compose = tree.compose(
+            "containers:\n  dep: {worker: path://./dep}\n  api: {worker: path://./api, start_after: [dep]}\n  \
+             cron: {worker: path://./cron, start_after: [api]}\n  store: {worker: path://./store}\n  \
+             audit: {worker: path://./audit, start_after: [api, store]}\n",
+        );
+        let read = |cases: &str| {
+            tree.write("api/cases.json", cases);
+            read_target("api", &tree.path(""), Some(&compose))
+        };
+        // The workers of the check, and the ones of each run.
+        let workers = |cases: &str| {
+            let target = read(cases).expect(cases);
+            let names = |target: &Target| {
+                assert_eq!(target.target().name, "api");
+                let names = target.members.iter().map(|member| member.name.as_str());
+                names.collect::<Vec<_>>().join(" ")
+            };
+            let runs = target.cases.each_run();
+            let runs = runs.map(|run| names(&target.of_run(run).expect("a run")));
+            let mut out = vec![names(&target)];
+            out.extend(runs);
+            out
+        };
+        let all = "dep api cron store audit";
+        assert_eq!(workers(r#"{"cases": []}"#), [all, all]);
+        assert_eq!(
+            workers(
+                r#"{"cases": [], "dependents": [], "runs": [
+                    {"name": "a", "cases": []}, {"name": "b", "dependents": ["audit"], "cases": []}]}"#
+            ),
+            [all, "dep api", all, "dep api store audit"]
+        );
+        // The check builds and starts no worker that no run has.
+        assert_eq!(
+            workers(
+                r#"{"cases": [{"function": "dep::f"}], "dependents": [], "runs": [
+                    {"name": "a", "dependents": ["cron"], "cases": [{"function": "cron::f"}]}]}"#
+            ),
+            ["dep api cron", "dep api", "dep api cron"]
+        );
+
+        let list = "`dependents` can have `cron`, `audit`.";
+        for (cases, why) in [
+            (
+                r#"{"cases": [], "dependents": ["dep"]}"#,
+                format!("`api`: `dependents` has `dep`, and it starts in each run: it is `api`, or `api` needs it. {list}"),
+            ),
+            (
+                r#"{"cases": [], "runs": [{"name": "a", "cases": [], "dependents": ["store"]}]}"#,
+                format!("the run `a` of `api`: `dependents` has `store`, and the compose file has no such worker that needs `api`. {list}"),
+            ),
+            (
+                r#"{"cases": [{"function": "cron::f", "name": "x"}], "dependents": ["audit"]}"#,
+                "`api`: case `x` calls `cron::f`, and this run does not start `cron`. Add `cron` to its `dependents`.".into(),
+            ),
+            (
+                r#"{"cases": [], "dependents": "cron"}"#,
+                "the cases.json of `api`: `dependents` must be a list of names of workers, such as [\"cron\"].".into(),
+            ),
+        ] {
+            assert_eq!(refused(read(cases)), why, "{cases}");
+        }
+    }
+
+    #[test]
+    fn a_case_can_have_a_service_that_is_down() {
+        let digest = "0".repeat(64);
+        let read = |down: &str, runs: &str| {
+            let service = |host: &str| {
+                format!(
+                    r#"{{"type": "service", "host": "{host}", "port": 6379, "image": "r@sha256:{digest}"}}"#
+                )
+            };
+            cases(&format!(
+                r#"{{"fixtures": [{}, {{"type": "postgres", "host": "pg", "port": 5432, "database": "d", "setup": "a.sql"}}],
+                    "cases": [{{"function": "w::f", "down": {down}}}, {{"function": "w::f"}}]{runs}}}"#,
+                service("redis")
+            )
+            .replace("{other}", &service("other")))
+        };
+        let good = read(r#"["REDIS:6379"]"#, "").expect("cases");
+        // First with the service up in each case.
+        assert!(good.cases.iter().all(|case| case.down.is_empty()));
+        assert_eq!(good.runs[0].cases[0].down, ["redis:6379"]);
+        // With none, a recorded case has the bytes that it had before.
+        let text = serde_json::to_string(&good.cases[1]).expect("JSON");
+        assert!(!text.contains("down"), "{text}");
+
+        let of_another_run = r#", "runs": [{"name": "a", "fixtures": [{other}],
+            "cases": [{"function": "w::f", "down": ["redis:6379"]}]}]"#;
+        for (down, runs, why) in [
+            (
+                r#""redis:6379""#,
+                "",
+                "case `case 1` of `w`: `down` must be a list of services",
+            ),
+            (
+                "[1]",
+                "",
+                "`down` must be a list of services, each as `redis:6379`",
+            ),
+            (r#"["redis"]"#, "", "no fixture with this host and port"),
+            (r#"["redis:1"]"#, "", "no fixture with this host and port"),
+            (
+                r#"["pg:5432"]"#,
+                "",
+                "it is a `postgres` fixture. Only a `service` can be down.",
+            ),
+            (
+                "[]",
+                of_another_run,
+                "the run `a` of `w`: case `case 1` has `redis:6379` in its `down`",
+            ),
+        ] {
+            let error = read(down, runs).expect_err(why).to_string();
+            assert!(error.contains(why), "{down}: {error}");
+        }
+    }
+
+    /// A run inherits nothing: not the configuration, the env, the mocks or the fixtures.
+    #[test]
+    fn each_run_has_only_its_own_keys() {
+        let read = cases(
+            r#"{"env": {"A": "1"}, "config": {"a": 1},
+                "fixtures": [{"type": "postgres", "host": "pg", "port": 5432, "database": "d", "setup": "a.sql"}],
+                "cases": [{"function": "w::f", "mocks": [{"type": "http", "host": "a.mock", "port": 80}]}],
+                "runs": [{"name": "empty", "cases": []},
+                         {"name": "other", "config": {"b": 2}, "cases": [{"function": "w::g"}]}]}"#,
+        )
+        .expect("cases");
+        let names: Vec<&str> = read.each_run().map(|run| run.run.as_str()).collect();
+        assert_eq!(names, [FIRST_RUN, "empty", "other"]);
+        assert_eq!((read.destinations.len(), read.fixtures.len()), (1, 1));
+        let nothing = Given {
+            env: json("{}"),
+            config: json("{}"),
+        };
+        for run in &read.runs {
+            assert_eq!(run.test.env, nothing.env);
+            assert!(run.destinations.is_empty() && run.fixtures.is_empty());
+            assert!(run.runs.is_empty());
+        }
+        assert_eq!(read.runs[0].test, nothing);
+        assert_eq!(read.runs[1].test.config, json(r#"{"b": 2}"#));
+        assert_eq!(read.runs[1].cases[0].function, "w::g");
+        // The same file without `runs` is the first run.
+        assert!(cases(r#"{"cases": []}"#).expect("cases").runs.is_empty());
+    }
+
+    /// A function mock with the address of a `peer` needs that peer in its own run.
+    #[test]
+    fn a_mock_on_a_peer_needs_the_peer_of_its_run() {
+        let peer = r#""fixtures": [{"type": "peer", "host": "main", "port": 49134}]"#;
+        let with_mock = r#""cases": [{"function": "w::f", "mocks": [
+            {"type": "function", "function": "a::b", "host": "main", "port": 49134}]}]"#;
+        let read = cases(&format!("{{{peer}, {with_mock}}}")).expect("cases");
+        // It is no listener of the check.
+        assert!(read.destinations.is_empty());
+        let other =
+            format!(r#"{{{peer}, "cases": [], "runs": [{{"name": "other", {with_mock}}}]}}"#);
+        let error = cases(&other).expect_err("the run `other` has no peer");
+        assert!(
+            error
+                .to_string()
+                .contains("a `function` mock is on main:49134, and the run has no `peer` fixture"),
+            "{error}"
+        );
+    }
+
+    /// The `mocks` of a run are of this run only, with the peers of this run.
+    #[test]
+    fn a_run_has_its_own_mocks() {
+        let mock =
+            |more: &str| format!(r#""mocks": [{{"type": "function", "function": "a::b"{more}}}]"#);
+        let run = |keys: &str| {
+            format!(r#"{{"cases": [], "runs": [{{"name": "a", "cases": [], {keys}}}]}}"#)
+        };
+        let read = cases(&run(&mock(""))).expect("cases");
+        let counts: Vec<usize> = read.each_run().map(|run| run.mocks.len()).collect();
+        assert_eq!(counts, [0, 1]);
+        for (keys, why) in [
+            (
+                r#""mocks": {}"#.to_string(),
+                "the run `a` of `w`: the `mocks` of the run must be a list.",
+            ),
+            (
+                r#""mocks": [{"type": "file", "path": "/a"}]"#.to_string(),
+                "the run `a` of `w`: the `mocks` of the run: a mock of a run is a `function` mock. \
+                 Put the `file` mock in the `mocks` of its cases.",
+            ),
+            (
+                mock(r#", "host": "main", "port": 1"#),
+                "the run `a` of `w`: the `mocks` of the run: a `function` mock is on main:1, and \
+                 the run has no `peer` fixture with this host and port.",
+            ),
+        ] {
+            assert_eq!(refused(cases(&run(&keys))), why);
         }
     }
 
@@ -3097,7 +3773,10 @@ containers:
         );
         tree.write("w/cases/a.sql", "create table t ();");
         let read = read_cases(&tree.path("w"), "w").expect("cases");
-        assert_eq!(read.fixtures[0].sql.text(), "create table t ();");
+        let Fixture::Postgres(fixture) = &read.fixtures[0] else {
+            panic!("{:?}", read.fixtures);
+        };
+        assert_eq!(fixture.sql.text(), "create table t ();");
         assert!(read.destinations.is_empty());
 
         // The hash in `source` is of the text that the check runs.
@@ -3109,8 +3788,27 @@ containers:
         tree.write("w/cases/a.sql", "create table u ();");
         assert_eq!(
             refused(plan(&target)),
-            "the setup file cases/a.sql changed while the check read the worker. Run the check again."
+            "the file cases/a.sql of cases.json changed while the check read the worker. Run the check again."
         );
+    }
+
+    /// The key `name`, `cases` or `runs` says nothing of what the worker gets.
+    #[test]
+    fn a_plan_has_each_key_that_its_run_gives_to_the_worker() {
+        let tree = Tree::new();
+        let same = r#""config": {"a": 1}, "files": {"/work/a": "a"}"#;
+        let file = format!(
+            r#"{{{same}, "cases": [], "runs": [
+                {{"name": "same", {same}, "cases": [{{"function": "w::f"}}]}},
+                {{"name": "alone", "config": {{"a": 1}}, "dependents": [], "cases": []}}]}}"#
+        );
+        (tree.write("w/cases.json", &file).write("w/a", "a")).write("w/iii.worker.yaml", NODE);
+        let target = read_target("w", &tree.path(""), None).expect("a target");
+        let plans = target.plans(vec![], &IndexMap::new()).expect("the plans");
+        let gives: Vec<Json> = plans.into_iter().map(|plan| plan.gives).collect();
+        let first = json(&format!("{{{same}}}"));
+        let alone = json(r#"{"config": {"a": 1}, "dependents": []}"#);
+        assert_eq!(gives, [first.clone(), first, alone]);
     }
 
     #[test]
@@ -3358,7 +4056,8 @@ containers:
             catalog: [("orders::get".to_string(), Json::Object(Obj::new()))].into(),
             ..Default::default()
         };
-        let (list, errors, mut warnings) = super::super::list::build_list(&plan, &run);
+        let (list, errors, mut warnings) =
+            super::super::list::build_list(&super::super::runs::Runs::of_one(plan.clone(), run));
         let errors: Vec<_> = errors.iter().map(|error| &*error.text).collect();
         assert_eq!(
             errors,

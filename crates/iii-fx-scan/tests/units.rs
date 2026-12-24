@@ -34,8 +34,11 @@ fn worker(name: &str, files: &[(&str, &str)]) -> PathBuf {
     folder
 }
 
+/// `tests/bodies.rs` has the tests of `bodies`.
 fn scan_json(folder: &Path) -> Value {
-    serde_json::to_value(scan(folder, None).expect("the scan")).expect("JSON")
+    let mut found = scan(folder, None).expect("the scan");
+    found.bodies.clear();
+    serde_json::to_value(found).expect("JSON")
 }
 
 const TYPESCRIPT: &str = r#"import { registerWorker } from 'iii-sdk'
@@ -79,11 +82,89 @@ fn typescript_constant_helper_start_and_laws() {
                 "orders::price": [["worker.ts", 16, 18]],
                 "orders::save": [["worker.ts", 5, 7], ["worker.ts", 11, 14]]
             },
+            "entries": {
+                "orders::price": [["worker.ts", 16, 18]],
+                "orders::save": [["worker.ts", 11, 14]]
+            },
             "observers": [],
             "private": [],
             "laws": {"orders::save": ["idempotent"]}
         })
     );
+}
+
+/// Each type here is in a statement of one line, or of the lines that the test says.
+const STATEMENTS: &str = r#"fn main() {
+    iii.register_function("w::run", RegisterFunction::new_async(run));
+}
+
+static STORE: LazyLock<Db> = LazyLock::new(|| open().fx::<Read<InStatic>>());
+
+async fn run(request: In) -> Out {
+    if request.a {
+        one(request).fx::<Read<InArm>>().await
+    } else {
+        tokio::spawn(async move {
+            two(request)
+                .fx::<Read<InTask>>()
+                .await
+        });
+        let out = {
+            log();
+            three(request).fx::<Read<InLet>>().await
+        };
+        let more = four(
+            request.b,
+        ).fx::<Read<WholeLet>>().await;
+        list.map(|x| {
+            log();
+            save(x).fx::<Write<InClosure>>()
+        })
+    }
+}
+
+#[async_trait]
+impl Remote for Client {
+    async fn call(&self, request: In) -> Out {
+        Client::call(self, request).fx::<Connect<InMethod>>().await
+    }
+}
+"#;
+
+const TYPESCRIPT_FIELD: &str = r#"import { registerWorker } from 'iii-sdk'
+const iii = registerWorker()
+class Db {
+  open = 1
+  save = (row: Row) =>
+    this.db.run(row) satisfies Fx<Write<InField>>
+}
+iii.registerFunction('w::run', async (row) => db.save(row))
+"#;
+
+/// The lines of a type are the ones of its statement. An expression at the end of a block is one,
+/// and so is an item: the rest of the file runs without them.
+#[test]
+fn a_type_has_the_lines_of_its_own_statement() {
+    let folder = worker(
+        "statements",
+        &[("src/main.rs", STATEMENTS), ("web/db.ts", TYPESCRIPT_FIELD)],
+    );
+    let found = scan(&folder, None).expect("the scan");
+    // The lines before the one of the type, and after it.
+    for (name, before, after) in [
+        ("InStatic", 0, 0),
+        ("InArm", 0, 0),
+        ("InTask", 1, 1),
+        ("InLet", 0, 0),
+        ("WholeLet", 2, 0),
+        ("InClosure", 0, 0),
+        ("InMethod", 0, 0),
+        ("InField", 1, 0),
+    ] {
+        let of = found.types.iter().find(|t| t.text.contains(name));
+        let of = of.unwrap_or_else(|| panic!("no {name}"));
+        assert_eq!(of.lines, (of.line - before, of.line + after), "{name}");
+    }
 }
 
 const PYTHON: &str = r#"from iii import register_worker
@@ -164,6 +245,7 @@ fn rust_start_helper_law_and_test_module() {
             ],
             "types": [],
             "functions": {"notes::get": [["src/main.rs", 5, 7], ["src/main.rs", 13, 13], ["src/main.rs", 16, 18]]},
+            "entries": {"notes::get": [["src/main.rs", 16, 18]]},
             "observers": [],
             "private": [],
             "laws": {"notes::get": ["idempotent"]}
