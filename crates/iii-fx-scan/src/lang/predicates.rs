@@ -465,7 +465,7 @@ pub(crate) fn functions_of_tokens<'a>(scopes: &Scopes<'a>, tokens: &[N<'a>]) -> 
         let before = |all| is(at.checked_sub(1), all);
         // For the grammar, a function `fn default(..)` or `fn str(..)` has no name here.
         let is_word = leaf.is(&["default", "gen", "union"])
-            || leaf.kind() == "primitive_type" && !before(&["as"]);
+            || leaf.kind() == "primitive_type" && !before(&["as", "->"]);
         if is_word {
             return None;
         }

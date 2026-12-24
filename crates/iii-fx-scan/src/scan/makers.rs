@@ -487,7 +487,7 @@ impl<'a> Scanner<'a> {
         lists.push(list);
         lists.retain(|of| of.is(&["array", "list", "tuple"]));
         let things = lists.iter().flat_map(|of| of.named_without(&["comment"]));
-        things.collect()
+        things.take(MOST_VALUES + 1).collect()
     }
 
     /// The arguments of the call `call` of `function` that its result can be.

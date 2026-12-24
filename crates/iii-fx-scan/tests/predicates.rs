@@ -1036,7 +1036,7 @@ fn rust() {
             ),
             (
                 "the name of a type in a closure of the attribute",
-                "#[iii_sdk::function(function_id = \"w::a\", trace_payloads_when = |input| input[\"db\"].as_f64() > Some(1 as f64) && is_public(input))]\n\
+                "#[iii_sdk::function(function_id = \"w::a\", trace_payloads_when = |input| -> bool { input[\"db\"].as_f64() > Some(1 as f64) && is_public(input) })]\n\
                  async fn a(e: Value) -> Result<Value, Error> { Ok(e) }\n\
                  fn other() {}\n\
                  fn register(iii: &IIIClient) {}",
