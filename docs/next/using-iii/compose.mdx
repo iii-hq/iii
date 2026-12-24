@@ -337,6 +337,23 @@ containers:
 worker that exits successfully after it was ready. See
 [Retry policy](../understanding-iii/compose#retry-policy).
 
+To set the fallback for every worker in the file, use `restart_default`. It takes both forms, and a
+worker's own `restart` replaces it as a whole, limits included:
+
+```yaml
+restart_default: on-failure
+
+containers:
+  state:
+    worker: package://state
+    version: "0.24.4"
+  migrate:
+    worker: path://./workers/migrate
+    restart: no
+```
+
+An `iii` from before `restart_default` refuses a file that has it.
+
 ### Stopping a project
 
 ```bash
@@ -1095,6 +1112,7 @@ containers:
 | `startup_timeout`  | string  | `60s`   | Readiness budget for every worker. A worker may override it.                                  |
 | `stop_timeout`     | string  | `10s`   | Grace between the polite stop and the forced kill.                                            |
 | `required_default` | boolean | `false` | Fallback for workers that omit `required`. An explicit worker value wins.                     |
+| `restart_default`  | string or map | `no` | Fallback for workers that omit `restart`. An explicit worker value replaces it as a whole. |
 | `engine`           | map     | absent  | Present when this Compose invocation owns and configures the engine.                          |
 | `containers`       | map     | empty   | Project workers. May be empty only when `engine:` is present.                                 |
 
@@ -1160,7 +1178,7 @@ key that is empty, holds `/` or `\`, starts with `.`, or holds a NUL fails with
 | `env_file`        | array of paths | empty                | Read at start time, in declaration order. A later file wins on conflicting entries.                        |
 | `startup_timeout` | string         | the file's value     | Readiness budget for this worker.                                                                          |
 | `required`        | boolean        | `false`              | Whether a failed start fails the operation. `false` reports the failure and lets the operation carry on.   |
-| `restart`         | string         | `no`                 | What happens after a failed start or a run-time exit. `no`, `on-failure`, or `always`.                     |
+| `restart`         | string or map  | `restart_default`    | What happens after a failed start or a run-time exit. `no`, `on-failure`, or `always`, or a map with limits. |
 | `scripts`         | mapping        | absent               | See below.                                                                                                 |
 | `runtime`         | mapping        | absent               | `base_image`: the image of the worker's VM. See [Binary packages in a VM](../reference/vm-workers#binary-packages).       |
 
