@@ -53,15 +53,25 @@ cargo run -p iii-sdk-ffi --features bindgen --bin uniffi-bindgen -- \
 
 The bindings are generated from the library's own metadata, so they always match the binary they are built with. `uniffi.toml` names the Swift module (`III`) and the Kotlin package (`dev.iii.sdk.ffi`).
 
-TLS: the Rust SDK verifies certificates against the platform's roots, which `rustls-native-certs` cannot read on iOS or Android. This crate adds the Mozilla roots from `webpki-roots`, so `wss://` works on every platform.
+For `wss://`, the WebSocket client uses native roots. On iOS and Android, `rustls-native-certs` looks for certificate files and can find none. On those targets this crate also enables the Mozilla roots from `webpki-roots`. The client still verifies the certificate chain and server name.
 
 ## Tests
 
 ```bash
-cargo test -p iii-sdk-ffi
+cargo test -p iii-sdk-ffi --locked
 ```
 
-The engine tests are in the Swift and Kotlin packages; they exercise this crate through the generated bindings.
+The host test checks the TLS features Cargo selects on the WebSocket dependency of `iii-sdk` for each iOS and Android target in the build scripts. It also checks that the macOS and Linux builds it samples use native roots alone. The Swift and Kotlin suites exercise the generated bindings against an engine on the host.
+
+### Test a secure connection
+
+Use a dedicated test engine behind a TLS proxy with a publicly trusted certificate. Set `III_TEST_WSS_URL` in the test process to its `wss://` endpoint. Use a URL without credentials. The test registers a worker, waits up to 15 seconds for the engine to accept it, then disconnects.
+
+```bash
+cargo test --locked -p iii-sdk-ffi --test mobile_tls -- --ignored --exact register_over_wss
+```
+
+That command tests the host. For an iOS simulator or Android emulator, use a Cargo runner for the target and pass `--target aarch64-apple-ios-sim` or `--target aarch64-linux-android` before the test arguments. The runner must forward `III_TEST_WSS_URL` to the test process. To exercise the bundled roots alone, set `SSL_CERT_FILE` to an empty file in the test environment and leave `SSL_CERT_DIR` unset. A successful registration then requires a server chain that the bundled roots can verify.
 
 ## License
 
