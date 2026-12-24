@@ -389,6 +389,41 @@ fn a_member_keeps_data_that_the_maker_takes() {
     assert_eq!(wrong("a.ts", &typescript, false), Vec::<&str>::new());
 }
 
+/// Python does not check the type that a function states: what it gives decides.
+#[test]
+fn a_maker_of_python_with_a_stated_type() {
+    let store = |maker: &str| {
+        format!(
+            "{maker}\nclass Store:\n    def __init__(self):\n        self.put = make(save)\nstore = Store()"
+        )
+    };
+    let functions = [
+        "def make(call) -> str:\n    return logged(call)",
+        "def make(call) -> None:\n    return [logged(call)].pop()",
+        "def make(call) -> int:\n    inner = logged(call)\n    return inner",
+        "def make(call) -> bool:\n    def inner(x):\n        gone()\n    return inner",
+        "ready = logged(save)\ndef make(call) -> str:\n    return ready",
+        "def make(call) -> str:\n    return logged(call) if call else ''",
+    ]
+    .map(store);
+    let functions: Vec<_> = (functions.iter())
+        .map(|code| (code.as_str(), "store.put(x)"))
+        .collect();
+    assert_eq!(wrong("a.py", &functions, true), [""; 0]);
+    let data = [
+        "def make(call) -> str:\n    gone()\n    return 'x'",
+        "def make(call) -> str:\n    gone()\n    return f'{call}'.strip()",
+        "def make(call) -> int:\n    gone()\n    return len(str(call)) + 1",
+        "def make(call) -> None:\n    gone()",
+        "def make(call) -> bool:\n    gone()\n    return call is not None and bool(call)",
+    ]
+    .map(store);
+    let data: Vec<_> = (data.iter())
+        .map(|code| (code.as_str(), "store.put(x)"))
+        .collect();
+    assert_eq!(wrong("a.py", &data, false), [""; 0]);
+}
+
 /// A name of more members than the scan reads: it says so, and no function is `confirmed`.
 #[test]
 fn a_member_with_many_makers() {

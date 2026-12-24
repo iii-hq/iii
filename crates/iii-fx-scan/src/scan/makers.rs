@@ -378,10 +378,10 @@ impl<'a> Scanner<'a> {
         }
     }
 
-    /// The function has a type that says that it gives no function: `: string`, `-> str`,
-    /// `: Promise<Row[]>`, `: Config` for an `interface Config { .. }` of the worker.
+    /// The function has a type that says that it gives no function: `: string`, `: Promise<Row[]>`,
+    /// `: Config` for an `interface Config { .. }` of the worker. Not the `-> str` of Python: no
+    /// compiler checks it.
     fn states_data(&self, file: usize, function: N<'a>) -> bool {
-        const PYTHON: [&str; 6] = ["None", "bool", "bytes", "float", "int", "str"];
         const HOLDERS: [&str; 7] = [
             "Array",
             "Date",
@@ -395,9 +395,6 @@ impl<'a> Scanner<'a> {
         let Some(stated) = function.field("return_type") else {
             return false;
         };
-        if lang == Lang::Python {
-            return PYTHON.contains(&stated.text().as_str());
-        }
         // `return logged(run) as any`
         let returned = lang.returned(function);
         if lang != Lang::JavaScript || returned.iter().any(|of| of.kind() == "as_expression") {
