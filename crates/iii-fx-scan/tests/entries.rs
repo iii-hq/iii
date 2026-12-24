@@ -433,3 +433,290 @@ fn a_python_function_is_in_doubt() {
         ],
     );
 }
+
+/// The functions of `source`, by their first lines `fn name(`, that a call of `w::f` cannot run.
+fn only_registered(file: &str, source: &str) -> Vec<String> {
+    let folder = tempfile::tempdir().expect("a folder");
+    let path = folder.path().join(file);
+    std::fs::create_dir_all(path.parent().expect("a parent")).expect("mkdir");
+    std::fs::write(path, source).expect("write");
+    let scan = scan(folder.path(), None).expect("the scan");
+    let own = &scan.functions["w::f"];
+    let called = scan.called.get("w::f").unwrap_or(own);
+    let lines: Vec<&str> = source.lines().collect();
+    let names = own.iter().filter(|span| !called.contains(span));
+    let names = names.filter_map(|span| {
+        let head = lines[span.1 - 1].trim_start_matches("async ");
+        let name = ["fn ", "function ", "def ", "func "].iter();
+        let name = name.filter_map(|word| head.strip_prefix(word)).next()?;
+        Some(name.split('(').next().unwrap_or_default().to_string())
+    });
+    names.collect()
+}
+
+/// `text` calls `words` and `shared`; `save` calls `step` and `shared`; `cached` makes a closure.
+#[test]
+fn what_only_the_registration_of_a_rust_function_runs() {
+    let of = |registration: &str| {
+        let source = format!(
+            "use iii_sdk::{{RegisterFunction, register_worker}};\n\
+             fn save(x: In) -> u8 {{\n    shared() + step(x)\n}}\n\
+             fn step(x: In) -> u8 {{\n    1\n}}\n\
+             fn shared() -> u8 {{\n    1\n}}\n\
+             fn text() -> String {{\n    shared();\n    words()\n}}\n\
+             fn words() -> String {{\n    String::new()\n}}\n\
+             fn cached(f: fn(In) -> u8, name: String) -> impl Fn(In) -> u8 {{\n    \
+             let name = keep(name);\n    move |x| {{\n        used(&name);\n        f(x)\n    }}\n}}\n\
+             fn keep(name: String) -> String {{\n    name\n}}\n\
+             fn used(name: &str) {{\n    drop(name)\n}}\n\
+             fn table() -> Vec<fn(In) -> u8> {{\n    let first = save;\n    vec![first, step]\n}}\n\
+             async fn later() -> String {{\n    words()\n}}\n\
+             fn block() -> impl Future<Output = String> {{\n    async {{\n        words()\n    }}\n}}\n\
+             fn options(f: fn(In) -> u8) -> RegisterFunction {{\n    \
+             let text = text();\n    RegisterFunction::new(move |x| {{\n        f(x)\n    }}).description(text)\n}}\n\
+             fn main() {{\n    let iii = register_worker(\"x\");\n    \
+             iii.register_function(\"w::f\", {registration});\n}}\n"
+        );
+        only_registered("src/main.rs", &source).join(" ")
+    };
+    let new = "RegisterFunction::new";
+    assert_eq!(of(&format!("{new}(save)")), "");
+    // `shared` is also of the call.
+    for handler in ["save", "|x| save(x)", "move |x| {\n    save(x)\n}"] {
+        let registration = format!("{new}({handler}).description(text())");
+        assert_eq!(of(&registration), "text words", "{registration}");
+    }
+    assert_eq!(of("options(save)"), "text words options");
+    let cached = format!("{new}(cached(save, text()))");
+    assert_eq!(of(&cached), "text words cached keep");
+    // A call can run them too.
+    let both = format!("{new}(|x| (save(x), text())).description(text())");
+    assert_eq!(of(&both), "");
+    let calls = format!("{new}(|x| cached(save, text())(x))");
+    assert_eq!(of(&calls), "");
+    // A value can run later: a function in a list, a future.
+    assert_eq!(of(&format!("{new}(pick(table()))")), "");
+    assert_eq!(of(&format!("{new}(kept(later()))")), "");
+    assert_eq!(of(&format!("{new}(kept(block()))")), "block");
+    // In doubt: the names in a macro, a call of a value.
+    assert_eq!(of(&format!("{new}(save).metadata(json!(text()))")), "");
+    assert_eq!(of(&format!("{new}(save).description((text)())")), "");
+}
+
+#[test]
+fn what_only_the_registration_of_other_languages_runs() {
+    let of = |registration: &str| {
+        let source = format!(
+            "import {{ registerWorker }} from 'iii-sdk'\nconst iii = registerWorker()\n\
+             async function save(input) {{\n  return step(input)\n}}\n\
+             function step(input) {{\n  return 1\n}}\n\
+             function cached(run) {{\n  const kept = open()\n  return async (input) => {{\n    \
+             return kept.get(input) ?? run(input)\n  }}\n}}\n\
+             function open() {{\n  return new Map()\n}}\n\
+             iii.registerFunction('w::f', {registration})\n"
+        );
+        only_registered("w.ts", &source).join(" ")
+    };
+    assert_eq!(of("save"), "");
+    assert_eq!(of("cached(save)"), "cached open");
+    assert_eq!(of("(input) => cached(save)(input)"), "");
+    assert_eq!(
+        of("cached(async (input) => {\n  open()\n  return save(input)\n})"),
+        "cached"
+    );
+    let python = "from iii import register_worker\niii = register_worker('x')\n\
+                  async def save(input):\n    return 1\n\
+                  def cached(run):\n    kept = make()\n    async def ask(input):\n        \
+                  return kept.get(input) or await run(input)\n    return ask\n\
+                  def make():\n    return {}\n\
+                  iii.register_function('w::f', cached(save))\n";
+    assert_eq!(only_registered("w.py", python).join(" "), "cached make");
+    let go = "package main\nfunc save(input In) (Out, error) {\n\treturn step(input)\n}\n\
+              func step(input In) (Out, error) {\n\treturn Out{}, nil\n}\n\
+              func cached(run Handler) Handler {\n\tkept := open()\n\treturn func(input In) (Out, error) {\n\t\t\
+              return run(kept(input))\n\t}\n}\n\
+              func open() Kept {\n\treturn Kept{}\n}\n\
+              func main() {\n\tiii.RegisterFunction(\"w::f\", cached(save))\n}\n";
+    assert_eq!(only_registered("main.go", go).join(" "), "cached open");
+}
+
+/// The registration calls `guarded`, which holds `purge`: a call of `w::f` can run it.
+#[test]
+fn what_a_called_name_holds_is_of_the_call() {
+    let of = |code: &str| {
+        let source = format!(
+            "import {{ registerWorker }} from 'iii-sdk'\nconst iii = registerWorker()\n\
+             async function save(input) {{\n  return undefined\n}}\n\
+             function purge() {{\n  return 1\n}}\n\
+             function withFallback(last) {{\n  \
+             return (step) => async (input) => (await step(input)) ?? last()\n}}\n\
+             class Kit {{\n  guard = withFallback(purge)\n}}\n{code}\n"
+        );
+        only_registered("w.ts", &source).join(" ")
+    };
+    let inline = "iii.registerFunction('w::f', withFallback(purge)(save))";
+    assert_eq!(of(inline), "withFallback");
+    for (before, guarded) in [
+        ("const guarded = withFallback(purge)", "guarded(save)"),
+        (
+            "const guarded = input ? withFallback(purge) : noop",
+            "guarded(save)",
+        ),
+        (
+            "let guarded\nguarded = withFallback(purge)",
+            "guarded(save)",
+        ),
+        (
+            "const all = [purge]\nconst guarded = withFallback(...all)",
+            "guarded(save)",
+        ),
+        (
+            "const kit = { guard: withFallback(purge) }",
+            "kit.guard(save)",
+        ),
+        (
+            "const { guard } = { guard: withFallback(purge) }",
+            "guard(save)",
+        ),
+        ("const kit = new Kit()", "kit.guard(save)"),
+        ("const make = withFallback", "make(purge)(save)"),
+        (
+            "const guarded = withFallback(purge)",
+            "guarded.call(null, save)",
+        ),
+        (
+            "const guarded = withFallback.bind(null, purge)()",
+            "guarded(save)",
+        ),
+    ] {
+        let code = format!("{before}\niii.registerFunction('w::f', {guarded})");
+        let lost = of(&code);
+        assert!(!lost.contains("purge"), "{code}: {lost}");
+    }
+    let python = |code: &str| {
+        let source = format!(
+            "from iii import register_worker\niii = register_worker('x')\n\
+             def save(input):\n    return None\n\
+             def purge():\n    return 1\n\
+             def with_fallback(last):\n    return lambda step: lambda input: step(input) or last()\n\
+             {code}\n"
+        );
+        only_registered("w.py", &source).join(" ")
+    };
+    for (before, guarded) in [
+        ("guarded = with_fallback(purge)", "guarded(save)"),
+        (
+            "kit = {'guard': with_fallback(purge)}",
+            "kit['guard'](save)",
+        ),
+        (
+            "class Kit:\n    guard = with_fallback(purge)",
+            "Kit.guard(save)",
+        ),
+        ("make = with_fallback", "make(purge)(save)"),
+    ] {
+        let code = format!("{before}\niii.register_function('w::f', {guarded})");
+        let lost = python(&code);
+        assert!(!lost.contains("purge"), "{code}: {lost}");
+    }
+}
+
+/// What the registration starts and does not wait for goes on after it.
+#[test]
+fn what_goes_on_after_the_registration_is_of_the_call() {
+    let of = |start: &str, handler: &str| {
+        let source = format!(
+            "import {{ registerWorker }} from 'iii-sdk'\nconst iii = registerWorker()\n\
+             async function save(input) {{\n  return 1\n}}\n\
+             function purge() {{\n  return 1\n}}\n\
+             async function serve() {{\n  await tick()\n  purge()\n}}\n\
+             const watch = async () => {{\n  await tick()\n  purge()\n}}\n\
+             {start}\niii.registerFunction('w::f', {handler})\n"
+        );
+        only_registered("w.ts", &source).join(" ")
+    };
+    let sync = |body: &str| format!("function start() {{\n  {body}\n  return save\n}}");
+    for body in [
+        "serve()",
+        "watch()",
+        "void serve()",
+        "serve().catch(noop)",
+        "const done = serve()",
+        "Promise.all([serve()])",
+    ] {
+        assert_eq!(of(&sync(body), "start()"), "start", "{body}");
+    }
+    let ready = "async function start() {\n  await serve()\n  return save\n}";
+    assert_eq!(of(ready, "await start()"), "purge serve start");
+    assert_eq!(of(ready, "start()"), "");
+    let both = "async function start() {\n  await serve()\n  serve()\n  return save\n}";
+    assert_eq!(of(both, "await start()"), "start");
+    let python = "from iii import register_worker\niii = register_worker('x')\n\
+                  def late(x):\n    return x\n\
+                  def first(x):\n    return x\n\
+                  def start(all):\n    rows = (late(x) for x in all)\n    first(1)\n    \
+                  return lambda input: next(rows)\n\
+                  iii.register_function('w::f', start([1]))\n";
+    assert_eq!(only_registered("w.py", python).join(" "), "first start");
+    let go = "package main\nfunc late() {\n}\nfunc serve() {\n\tlate()\n}\nfunc first() {\n}\n\
+              func start() Handler {\n\tgo serve()\n\tfirst()\n\treturn func(input In) (Out, error) {\n\t\t\
+              return Out{}, nil\n\t}\n}\n\
+              func main() {\n\tiii.RegisterFunction(\"w::f\", start())\n}\n";
+    assert_eq!(only_registered("main.go", go).join(" "), "first start");
+}
+
+/// Of each source, the code of `w::f` on each line that has other code too.
+#[test]
+fn the_part_of_a_line_that_is_of_the_function() {
+    let of = |file: &str, code: &str| {
+        let folder = tempfile::tempdir().expect("a folder");
+        let head = match file {
+            "w.ts" => "import { registerWorker } from 'iii-sdk'\nconst iii = registerWorker()\n",
+            _ => "use iii_sdk::{RegisterFunction, register_worker};\n",
+        };
+        std::fs::write(folder.path().join(file), format!("{head}{code}")).expect("write");
+        let text = format!("{head}{code}");
+        let lines: Vec<&str> = text.lines().collect();
+        let scan = scan(folder.path(), None).expect("the scan");
+        let parts = scan.parts.get("w::f").into_iter().flatten();
+        let parts = parts.map(|(_, line, from, to)| lines[line - 1][from - 1..to - 1].to_string());
+        parts.collect::<Vec<_>>()
+    };
+    let rust = |registration: &str| {
+        let main =
+            "fn main() {\n    let iii = register_worker(\"w\", InitOptions::default());\n    ";
+        of("w.rs", &format!("{main}{registration}\n}}\n"))
+    };
+    let whole = [""; 0];
+    let f = "iii.register_function(\"w::f\", RegisterFunction::new_async(";
+    let found = rust(&format!("{f}move |x: In| {{\n        save(x)\n    }}));"));
+    assert_eq!(found, ["move |x: In| {"]);
+    let found = rust(&format!(
+        "{f}|x: In| async {{ save(x) }}).description(text()));"
+    ));
+    assert_eq!(found, ["|x: In| async { save(x) }"]);
+    let found = rust(&format!(
+        "{f}|x: In| {{\n        save(x)\n    }}).description(text()));"
+    ));
+    assert_eq!(found, ["|x: In| {", "    }"]);
+    // The closure has its line alone.
+    let found = rust(&format!(
+        "{f}\n        move |x: In| {{\n            save(x)\n        }}\n    ));"
+    ));
+    assert_eq!(found, whole);
+    assert_eq!(
+        rust(&format!(
+            "{f}save));\n}}\nfn save(x: In) {{ keep(x) }}\nfn g() {{"
+        )),
+        whole
+    );
+    let f = "iii.registerFunction('w::f', ";
+    let found = of(
+        "w.ts",
+        &format!("{f}async (x) => {{\n  await save(x)\n}})\n"),
+    );
+    assert_eq!(found, ["async (x) => {"]);
+    let both = "const run = async (x) => save(x), id = made(), save = async (x) => keep(x)\n";
+    let found = of("w.ts", &format!("{both}{f}run)\n"));
+    assert_eq!(found, ["async (x) => save(x)", "async (x) => keep(x)"]);
+}

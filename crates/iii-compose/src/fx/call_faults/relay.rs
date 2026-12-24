@@ -12,6 +12,9 @@
 //! the same bytes, after what the worker sent since. The relay has no token and gives no
 //! right: the engine reads the ones of the worker, and records each call that it gets. A message
 //! that the relay cannot read goes no further, and ends the check ([`Relay::readable`]).
+//!
+//! The engine of a peer has one more ([`Relay::beside`]), with the state of the same step. Only the
+//! engine of the check starts again.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,6 +33,7 @@ use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 
 use super::super::error::FxError;
+use super::super::mocks::Destination;
 use super::frames::{Frame, MESSAGE_MAX};
 use super::{CallError, CallFail, CallWait};
 
@@ -50,6 +54,8 @@ const LAST: Duration = Duration::from_secs(1);
 /// closed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Stopped {
+    /// The peer whose engine did not get it. None: the engine of the check.
+    pub peer: Option<Destination>,
     pub at_ms: u64,
     pub function_id: String,
     pub namespace: Option<String>,
@@ -78,28 +84,35 @@ pub enum Pending {
     Nothing,
 }
 
+/// A function on the engine of a peer, or on the one of the check.
+type Place = (Option<Destination>, String);
+
 #[derive(Default)]
 struct State {
     entries: Vec<CallFail>,
     waits: Vec<CallWait>,
     /// The places in `waits` whose call waits now.
     held: BTreeSet<usize>,
-    /// How many calls the step has of each function of an entry.
-    calls: BTreeMap<String, u64>,
+    /// How many calls the step has of each function of an entry, on each engine.
+    calls: BTreeMap<Place, u64>,
     taken: Taken,
     /// The start time of the engine after a restart.
     started_at_ms: Option<u64>,
+    /// The engine, and why the relay could not read a message to or from it.
     unreadable: Option<String>,
 }
 
 struct Shared {
     /// The port of the engine on the loopback.
     engine: u16,
-    state: Mutex<State>,
-    /// It goes up when each connection closes.
+    /// The peer of this engine. None: it is the one of the check.
+    peer: Option<Destination>,
+    /// One for all relays of the check.
+    state: Arc<Mutex<State>>,
+    /// It goes up when each connection to this engine closes.
     cut: watch::Sender<u64>,
     /// It goes up after each change of [`State::held`].
-    turn: watch::Sender<u64>,
+    turn: Arc<watch::Sender<u64>>,
 }
 
 /// Dropping it closes each connection.
@@ -119,14 +132,32 @@ impl Drop for Relay {
 impl Relay {
     /// `engine`: the port that the worker dials without a relay.
     pub async fn start(engine: u16) -> io::Result<Relay> {
+        Relay::listen(Shared {
+            engine,
+            peer: None,
+            state: Arc::default(),
+            cut: watch::Sender::new(0),
+            turn: Arc::new(watch::Sender::new(0)),
+        })
+        .await
+    }
+
+    /// One more, to the engine of `peer` on the port `engine`. This one has the step of the two.
+    pub async fn beside(&self, engine: u16, peer: Destination) -> io::Result<Relay> {
+        Relay::listen(Shared {
+            engine,
+            peer: Some(peer),
+            state: self.shared.state.clone(),
+            cut: watch::Sender::new(0),
+            turn: self.shared.turn.clone(),
+        })
+        .await
+    }
+
+    async fn listen(shared: Shared) -> io::Result<Relay> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let port = listener.local_addr()?.port();
-        let shared = Arc::new(Shared {
-            engine,
-            state: Mutex::default(),
-            cut: watch::Sender::new(0),
-            turn: watch::Sender::new(0),
-        });
+        let shared = Arc::new(shared);
         let task = tokio::spawn(accept(listener, shared.clone()));
         Ok(Relay { port, shared, task })
     }
@@ -199,7 +230,10 @@ impl Relay {
 
     pub fn pending(&self) -> Pending {
         let state = self.shared.state();
-        let calls = |entry: &CallFail| state.calls.get(&entry.function).copied().unwrap_or(0);
+        let calls = |entry: &CallFail| {
+            let place = (entry.peer.clone(), entry.function.clone());
+            state.calls.get(&place).copied().unwrap_or(0)
+        };
         let did = |entry: &CallFail| match entry.until() {
             Some(until) => calls(entry) >= until,
             None => calls(entry) > entry.after,
@@ -225,8 +259,8 @@ impl Relay {
             None => Ok(()),
             Some(why) => Err(FxError::EngineFailed {
                 message: format!(
-                    "the check cannot read a message between the worker under test and its \
-                     engine, so it does not know what the worker did: {why}."
+                    "the check cannot read a message between the worker under test and {why}. So it \
+                     does not know what the worker did."
                 ),
                 log: None,
             }),
@@ -249,7 +283,15 @@ impl Shared {
     }
 
     fn cannot_read(&self, why: &str) -> io::Error {
-        self.state().unreadable.get_or_insert_with(|| why.into());
+        let engine = match &self.peer {
+            None => "its engine".into(),
+            Some(at) => format!("the engine of the `peer` {at}"),
+        };
+        let mut state = self.state();
+        state
+            .unreadable
+            .get_or_insert_with(|| format!("{engine}: {why}"));
+        drop(state);
         self.close_all();
         io::Error::other(why.to_string())
     }
@@ -278,7 +320,7 @@ impl Shared {
         }
         let mut state = self.state();
         if is_closed {
-            let stopped = call.stopped();
+            let stopped = call.stopped(self.peer.as_ref());
             if call.action_is("enqueue") {
                 state.taken.stopped.push(Stopped {
                     function_id: ENQUEUE.into(),
@@ -288,19 +330,24 @@ impl Shared {
             state.taken.stopped.push(stopped);
             return Ok(passes);
         }
+        let is_here = |peer: &Option<Destination>, function: &String| {
+            *peer == self.peer && *function == call.function_id
+        };
         let is_named = {
-            let fails = state.entries.iter().map(|entry| &entry.function);
-            let mut names = fails.chain(state.waits.iter().map(|wait| &wait.function));
-            names.any(|name| *name == call.function_id)
+            let mut fails = state.entries.iter();
+            let mut waits = state.waits.iter();
+            fails.any(|entry| is_here(&entry.peer, &entry.function))
+                || waits.any(|wait| is_here(&wait.peer, &wait.function))
         };
         // A queue makes the call of an `enqueue`, later.
         if call.action_is("enqueue") || !is_named {
             return Ok(passes);
         }
-        let count = state.calls.entry(call.function_id.to_string()).or_default();
+        let place = (self.peer.clone(), call.function_id.to_string());
+        let count = state.calls.entry(place).or_default();
         let number = *count;
         *count += 1;
-        let waits = |wait: &CallWait| wait.function == call.function_id && wait.after == number;
+        let waits = |wait: &CallWait| is_here(&wait.peer, &wait.function) && wait.after == number;
         if let Some(at) = state.waits.iter().position(waits) {
             state.taken.waited.insert(at);
             state.held.insert(at);
@@ -308,31 +355,34 @@ impl Shared {
             self.turned();
             return Ok(Verdict::Wait { at, number });
         }
-        Ok(state.fail(&call, number))
+        Ok(state.fail(&call, self.peer.as_ref(), number))
     }
 
     /// What becomes of the call number `number` of its function, after it waited.
     fn after_wait(&self, message: &[u8], number: u64) -> Result<Verdict, String> {
         let call: Call = serde_json::from_slice(message).map_err(|error| error.to_string())?;
-        Ok(self.state().fail(&call, number))
+        Ok(self.state().fail(&call, self.peer.as_ref(), number))
     }
 
     /// A call that waited when its connection closed. It is lost, and in the record.
     fn lose(&self, message: &[u8]) {
         if let Ok(call) = serde_json::from_slice::<Call>(message) {
-            self.state().taken.stopped.push(call.stopped());
+            let stopped = call.stopped(self.peer.as_ref());
+            self.state().taken.stopped.push(stopped);
         }
     }
 }
 
 impl State {
     /// The call number `number` of its function goes on, or an entry makes it fail.
-    fn fail(&mut self, call: &Call, number: u64) -> Verdict {
-        let stops = |entry: &CallFail| entry.function == call.function_id && entry.stops(number);
+    fn fail(&mut self, call: &Call, peer: Option<&Destination>, number: u64) -> Verdict {
+        let stops = |entry: &CallFail| {
+            entry.peer.as_ref() == peer && entry.function == call.function_id && entry.stops(number)
+        };
         let Some(at) = self.entries.iter().position(stops) else {
             return Verdict::Pass;
         };
-        let stopped = call.stopped();
+        let stopped = call.stopped(peer);
         self.taken.happened.insert(at);
         let CallError::Answer { code, message } = &self.entries[at].error else {
             self.taken.restarts += 1;
@@ -383,8 +433,10 @@ struct CalledBy {
 }
 
 impl Call<'_> {
-    fn stopped(&self) -> Stopped {
+    /// `peer`: the one of the engine that it was for.
+    fn stopped(&self, peer: Option<&Destination>) -> Stopped {
         Stopped {
+            peer: peer.cloned(),
             at_ms: now_ms(),
             function_id: self.function_id.to_string(),
             namespace: self.namespace.as_deref().map(String::from),
@@ -651,6 +703,7 @@ async fn answers(
 ) -> io::Result<()> {
     while let Some(mut message) = read_message(from_engine, shared).await? {
         let started = shared.state().started_at_ms;
+        let started = started.filter(|_| shared.peer.is_none());
         if let (Some(started), Some(text)) = (started, &message.text)
             && message.frames[0].starts_text()
             && let Some(text) = with_start(text, started)

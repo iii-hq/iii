@@ -725,7 +725,8 @@ under the adapter does not come back.
 Compose daemons, and workers with the project each belongs to. Compose marks each worker through its
 environment (`III_COMPOSE_FILE`, `III_WORKER_NAME`, `III_URL`), which identifies it whichever SDK
 version it was built with. Engines and SDK workers started outside Compose write a marker file,
-`~/.iii/run/<kind>-<pid>.json`, while they run. `iii ps` deletes markers whose process is gone.
+`~/.iii/run/<kind>-<pid>.json`, while they run; an SDK writes none when it finds no home
+directory, or one that is not an absolute path. `iii ps` deletes markers whose process is gone.
 
 `iii kill` sends Compose daemons `SIGTERM` first, so each one stops its project in reverse
 dependency order. The remaining processes then receive `SIGTERM`, and `SIGKILL` after 15 seconds.

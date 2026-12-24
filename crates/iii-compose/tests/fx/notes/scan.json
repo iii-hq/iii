@@ -106,5 +106,39 @@
   "private": [],
   "laws": {
     "notes::save": ["idempotent"]
+  },
+  "risks": {
+    "src/fx.rs": [],
+    "src/main.rs": [
+      {"line": 43, "column": 10, "what": ".lock", "is_call": true, "own": []},
+      {"line": 45, "column": 10, "what": ".get", "is_call": true, "own": []},
+      {"line": 46, "column": 10, "what": ".cloned", "is_call": true, "own": []},
+      {"line": 60, "column": 28, "what": ".into", "is_call": true, "own": []},
+      {"line": 62, "column": 27, "what": "state::get", "is_call": true, "own": []},
+      {"line": 63, "column": 26, "what": "Saved::kept", "is_call": true, "own": [["src/main.rs", 201, 206]]},
+      {"line": 66, "column": 10, "what": ".lock", "is_call": true, "own": []},
+      {"line": 68, "column": 10, "what": ".insert", "is_call": true, "own": []},
+      {"line": 85, "column": 10, "what": ".lock", "is_call": true, "own": []},
+      {"line": 87, "column": 10, "what": ".remove", "is_call": true, "own": []},
+      {"line": 90, "column": 12, "what": "audit::record", "is_call": true, "own": []},
+      {"line": 106, "column": 27, "what": "RegisterFunction::new_async", "is_call": true, "own": []},
+      {"line": 106, "column": 60, "what": "get", "is_call": true, "own": [["src/main.rs", 41, 53]]},
+      {"line": 107, "column": 14, "what": ".description", "is_call": true, "own": []},
+      {"line": 115, "column": 27, "what": "RegisterFunction::new_async", "is_call": true, "own": []},
+      {"line": 115, "column": 61, "what": "save", "is_call": true, "own": [["src/main.rs", 55, 74]]},
+      {"line": 116, "column": 14, "what": ".description", "is_call": true, "own": []},
+      {"line": 123, "column": 27, "what": "RegisterFunction::new_async", "is_call": true, "own": []},
+      {"line": 123, "column": 63, "what": "delete", "is_call": true, "own": [["src/main.rs", 83, 95]]},
+      {"line": 124, "column": 14, "what": ".description", "is_call": true, "own": []},
+      {"line": 129, "column": 27, "what": "RegisterFunction::new_async", "is_call": true, "own": []},
+      {"line": 129, "column": 56, "what": "pull", "is_call": true, "own": [["src/main.rs", 157, 180]]},
+      {"line": 130, "column": 14, "what": ".description", "is_call": true, "own": []},
+      {"line": 158, "column": 26, "what": "std::env::var", "is_call": true, "own": []},
+      {"line": 158, "column": 42, "what": ".unwrap_or_default", "is_call": true, "own": []},
+      {"line": 159, "column": 24, "what": "reqwest::get", "is_call": true, "own": []},
+      {"line": 163, "column": 13, "what": ".status", "is_call": true, "own": []},
+      {"line": 163, "column": 22, "what": ".is_success", "is_call": true, "own": []},
+      {"line": 170, "column": 10, "what": ".text", "is_call": true, "own": []}
+    ]
   }
 }

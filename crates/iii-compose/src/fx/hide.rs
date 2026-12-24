@@ -109,6 +109,11 @@ impl Hidden {
         }
     }
 
+    /// Hides the id of the connection that calls: the engine gives each one another id.
+    pub fn caller(&mut self, id: &str) {
+        self.add_text("id of the caller", id);
+    }
+
     /// Hides the large text of `case`.
     pub fn repeat(&mut self, case: &str, repeat: &Repeat) {
         let what = format!("repeat {case} {}", repeat.to);

@@ -27,7 +27,10 @@ use std::future::Future;
 use std::path::Path;
 
 use iii_fx_coverage::{FileTotal, Snapshot, Tool};
-use iii_fx_scan::{Call, Doubt, Inferred, Observer, START, Scan, Schemas, Task, Unread};
+use iii_fx_scan::{
+    Call, Doubt, Inferred, Observer, Parts, Risks, START, Scan, Schemas, Task, Unread, ValueFlows,
+    Values,
+};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -198,6 +201,10 @@ pub struct Step {
     pub loose: Vec<String>,
     /// The coverage since the last step, without the effect types and the bindings.
     pub snapshot: Option<Snapshot>,
+    /// Of the lines of `snapshot`, the ones that ran after the last call of `second` ended. None: no such
+    /// call, or nobody knows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after_second: Option<RanLines>,
     /// The calls of the target to a function that no worker registered (R3): for the
     /// warning of the seal, not for the list.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -270,12 +277,34 @@ pub struct Case {
     pub left_out: bool,
 }
 
-/// The `caller` of a case: how its call is made, and no name. Who the caller is, the engine says.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// The `caller` of a case: how its call is made. Who the caller is, the engine says.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CallFrom {
     /// An observer of the check (see [`super::caller`]).
     Observer,
+    /// A connection of the check for this case alone.
+    Own(OwnConnection),
+}
+
+/// The `connection` of a `caller`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnConnection {
+    /// None: it never says a name to the engine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The function that the call says it comes from, as the SDK of a worker does. None: no function.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_function: Option<String>,
+    /// It makes the call this number of times, one directly after the other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calls: Option<usize>,
+    /// It says its name this time after the call, and not before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub names_after_ms: Option<u64>,
+    /// It closes this time after the call, when there is no answer yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closes_after_ms: Option<u64>,
 }
 
 /// [`Step::error`] of a case that ran out of time.
@@ -673,13 +702,21 @@ pub struct Plan {
     pub types: Vec<Found>,
     pub sites: Vec<Call>,
     pub observing: Vec<Observer>,
+    /// The targets of the observers whose source the scan cannot read.
+    pub unread_sources: BTreeSet<String>,
     /// The lines of the handler of each function. None: the target has no source.
     pub handlers: Option<Handlers>,
     /// The functions that can run first when somebody calls each one (see `Scan::entries`).
     pub entries: Handlers,
+    /// The lines of `handlers` that a call can run, when its registration runs more (see `Scan::called`).
+    pub called: Handlers,
+    /// The lines of `handlers` with other code too (see `Scan::parts`).
+    pub parts: Parts,
+    /// The lines of `handlers` that only the hooks of the function run (see `Scan::hooks`).
+    pub hooks: Handlers,
     /// The tasks of the target that do work for its functions.
     pub tasks: Vec<Task>,
-    /// The lines of each function and closure of a file (see `Scan::bodies`).
+    /// The lines of each function, closure and loop of a file (see `Scan::bodies`).
     pub bodies: BTreeMap<String, BTreeSet<(usize, usize)>>,
     pub laws: BTreeMap<String, Vec<String>>,
     /// The private functions of the workers of the project.
@@ -715,6 +752,14 @@ pub struct Plan {
     pub generated: BTreeSet<String>,
     /// The lines of the functions of the target that are no code.
     pub no_code: NoCode,
+    /// What the code of the target can do that a fault can hide (see `Scan::risks`).
+    pub risks: Risks,
+    /// The lines of the target that give a value to the code after them (see `Scan::values`).
+    pub values: Values,
+    /// Where the values of the calls go (see `Scan::flows`).
+    pub flows: ValueFlows,
+    /// The code of the target that runs with no call (see `Scan::implicit`).
+    pub implicit: Risks,
 }
 
 /// The code of which `interface.json` can say too much or nothing: a hook that each function
@@ -811,10 +856,18 @@ impl Plan {
             plan.types = resolved[at].clone();
             plan.sites = scan.calls.clone();
             plan.observing = scan.observers.clone();
+            plan.unread_sources = scan.unread_sources.clone();
             plan.handlers = Some(scan.functions.clone());
             plan.entries = scan.entries.clone();
+            plan.called = scan.called.clone();
+            plan.parts = scan.parts.clone();
+            plan.hooks = scan.hooks.clone();
             plan.tasks = scan.tasks.clone();
             plan.bodies = scan.bodies.clone();
+            plan.risks = scan.risks.clone();
+            plan.values = scan.values.clone();
+            plan.flows = scan.flows.clone();
+            plan.implicit = scan.implicit.clone();
             plan.laws = scan.laws.clone();
             plan.inferred = scan.inferred.clone();
             plan.schemas = scan.schemas.clone();
@@ -1352,6 +1405,13 @@ impl<'a> Private<'a> {
         ran.map(|id| (id.to_string(), lines_of(id))).collect()
     }
 
+    /// The functions with no effect whose lines of the step are in `Private::shown`.
+    fn bare_of(&self, step: &Step, calls: &BTreeSet<String>) -> Vec<String> {
+        let ids = self.parts.keys().filter(|_| !step.refused);
+        let ids = ids.filter(|id| self.bare.contains(*id) && calls.contains(**id));
+        ids.map(|id| id.to_string()).collect()
+    }
+
     /// Why no case proves the function. `None`: it has no doubt, and a line ran in each part. One
     /// of them is the handler.
     fn no_proof(&self, id: &str) -> Option<&'static str> {
@@ -1568,6 +1628,105 @@ fn add_told(
     }
 }
 
+/// What explains the things of a step.
+struct Explained {
+    /// Of each thing, the types on a line that ran: of the functions that the case can run, and of the
+    /// private ones that they call.
+    judged: IndexMap<Thing, Vec<usize>>,
+    /// The types of the functions whose line ran.
+    active: Vec<usize>,
+    /// What only a private function explains.
+    of_private: Vec<(String, IndexMap<Thing, Vec<usize>>)>,
+}
+
+/// `own`: the types of the functions that the case can run. `ran_too`: the private ones that ran for
+/// them. The type of such a one also explains a thing: the function of the case has it in its chain.
+fn explain(
+    types: &[Found],
+    own: &[usize],
+    seen: &[Thing],
+    ran: Option<&RanLines>,
+    ran_too: &[&str],
+    no_count: &BTreeSet<usize>,
+) -> Explained {
+    let (mut judged, active) = judge(types, own, seen, ran);
+    let mut all = Vec::new();
+    for (thing, by) in &mut judged {
+        if !by.is_empty() || matches!(thing, Thing::Call(_)) {
+            continue;
+        }
+        for (id, its) in of_private(types, ran_too, thing, ran) {
+            by.extend(&its[thing]);
+            all.push((id, its));
+        }
+    }
+    // Last: a line that ran, also one of a private function, is no doubt.
+    explain_in_doubt(types, own, &mut judged, no_count);
+    Explained {
+        judged,
+        active,
+        of_private: all,
+    }
+}
+
+/// The functions that a case can run: its own one, or the targets of the observers of a function of
+/// another worker.
+///
+/// ```text
+/// the type of a target, on a line that ran, explains a thing   it is of this target only
+/// no type explains it                                          it is of each target that can have run
+/// ```
+///
+/// A call stays with each one: it needs no type.
+struct Targets<'a> {
+    types: &'a [Found],
+    /// Each one with the private functions that it calls.
+    calls: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl<'a> Targets<'a> {
+    fn new(
+        plan: &'a Plan,
+        ids: &BTreeSet<String>,
+        is_private: impl Fn(&str) -> bool,
+    ) -> Targets<'a> {
+        let of = |id: &String| {
+            let mut calls = does_call(std::slice::from_ref(id), &plan.project);
+            calls.retain(|id| is_private(id));
+            (id.clone(), calls)
+        };
+        Targets {
+            types: &plan.types,
+            calls: ids.iter().map(of).collect(),
+        }
+    }
+
+    fn explains(&self, id: &str, t: usize) -> bool {
+        let calls = self.calls.get(id);
+        let mut of = self.types[t].functions.iter();
+        of.any(|f| f == id || calls.is_some_and(|calls| calls.contains(f)))
+    }
+
+    /// Whether only the type of another one explains the thing.
+    fn is_of_another(&self, id: &str, thing: &Thing, by: &[usize]) -> bool {
+        let is_call = matches!(thing, Thing::Call(_));
+        !is_call && !by.is_empty() && !by.iter().any(|&t| self.explains(id, t))
+    }
+
+    /// What a step did, for one of them.
+    fn of(&self, id: &str, judged: &IndexMap<Thing, Vec<usize>>) -> IndexMap<Thing, Vec<usize>> {
+        let mut its = judged.clone();
+        its.retain(|thing, by| !self.is_of_another(id, thing, by));
+        for (_, by) in its
+            .iter_mut()
+            .filter(|(thing, _)| !matches!(thing, Thing::Call(_)))
+        {
+            by.retain(|&t| self.explains(id, t));
+        }
+        its
+    }
+}
+
 /// Runs the cases of the target. A case with mocks runs two times: without
 /// them, then with them; the difference is what the mocks made run.
 pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResult, RunError> {
@@ -1591,6 +1750,7 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
     let seen = seen_of(&started.step, &is_mine);
     let mut shown = vec![Shown {
         lines: shared::lines_of(&started.step),
+        off: shared::off_of(&started.step),
         uses: uses_of(None, &started.step, &seen, types, &no_count, &plan.sites),
         ..Shown::default()
     }];
@@ -1653,18 +1813,31 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
     // The mocks that answered and the lines, of each case that runs again without its mocks.
     let mut with_mocks_of: BTreeMap<usize, (Vec<usize>, Option<RanLines>)> = BTreeMap::new();
     // A case can call a function of another worker that the target observes: what runs here is the
-    // target of its observer.
-    let keys_of = |function_id: &str| -> Vec<String> {
+    // target of its observer. The second: all the ones that an observer calls. With no observer of
+    // the function, the case is of all of them.
+    let keys_of = |function_id: &str| -> (Vec<String>, Vec<String>) {
         if mine.contains(function_id) || plan.observing.is_empty() {
-            return vec![function_id.to_string()];
+            let itself = vec![function_id.to_string()];
+            return (itself.clone(), itself);
         }
-        let targets = plan.observing.iter().map(|o| o.target.clone());
-        targets.collect::<BTreeSet<_>>().into_iter().collect()
+        let targets = |of: Option<&str>| -> Vec<String> {
+            let observers = plan.observing.iter();
+            let observers = observers.filter(|o| of.is_none_or(|of| o.source == of));
+            let targets: BTreeSet<String> = observers.map(|o| o.target.clone()).collect();
+            targets.into_iter().collect()
+        };
+        let (its, all) = (targets(Some(function_id)), targets(None));
+        (if its.is_empty() { all.clone() } else { its }, all)
     };
     for steps in in_order(plan) {
         let function_id = steps.function;
-        let keys = keys_of(function_id);
+        let (keys, all) = keys_of(function_id);
         let observed = keys.len() != 1 || keys[0] != function_id;
+        let mut can_run: BTreeSet<String> = all.into_iter().collect();
+        if !mine.contains(function_id) {
+            can_run.extend(plan.unread_sources.iter().cloned());
+        }
+        let targets = Targets::new(plan, &can_run, |id| is_private(&catalog, id));
         // The ones that its cases say something of: only the targets of an observer of this
         // function get its event.
         let of_it = plan.observing.iter().filter(|o| o.source == function_id);
@@ -1673,7 +1846,7 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
             about = vec![function_id.to_string()];
         }
         let own: Vec<usize> = (0..types.len())
-            .filter(|&t| keys.iter().any(|key| types[t].functions.contains(key)))
+            .filter(|&t| can_run.iter().any(|id| types[t].functions.contains(id)))
             .collect();
         with_case.extend(keys.iter().cloned());
         let calls = does_call(&about, &plan.project);
@@ -1686,6 +1859,8 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
             ..Function::default()
         };
         let mut ran_all: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
+        // What the steps did, for each one that can have run in them.
+        let mut data_of: IndexMap<String, Function> = IndexMap::new();
         for at in steps.cases {
             let case = &plan.cases[at];
             let shown_case = plan.shown_case(&case.name);
@@ -1725,12 +1900,6 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
                 step.snapshot.as_ref().map(|s| s.last.clone()),
                 step.not_own.clone(),
             ));
-            let (of, in_refused) = if refused {
-                (&the_start[..], Some((function_id, shown_case.as_str())))
-            } else {
-                (&keys[..], None)
-            };
-            absent.extend(absent_of(&step, of, in_refused, &is_mine));
             reached.extend(step.reached.iter().cloned());
             for second in &step.second {
                 reached.insert(second.function.clone());
@@ -1747,6 +1916,23 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
                     .or_default()
                     .extend(made_by(&plan.observing, &snapshot.last));
             }
+            // The other ones that can have run: the target of an observer of a target, or of a function
+            // that one called. With no lines, each one.
+            let has_code = |id: &String| {
+                let of = plan.handlers.as_ref().and_then(|handlers| handlers.get(id));
+                step.snapshot.is_some() && of.is_some_and(|of| !of.is_empty())
+            };
+            let others = can_run.iter().filter(|id| {
+                !keys.contains(id) && is_mine(id) && (in_step.contains(*id) || !has_code(id))
+            });
+            let who: Vec<String> = keys.iter().chain(others).cloned().collect();
+            let others = &who[keys.len()..];
+            let (of, in_refused) = if refused {
+                (&the_start[..], Some((function_id, shown_case.as_str())))
+            } else {
+                (&who[..], None)
+            };
+            absent.extend(absent_of(&step, of, in_refused, &is_mine));
             // Also of a refused step: the answer does not say `false` then.
             let ended = !step.ok
                 && (step.found.iter().any(|f| f.action == "refused")
@@ -1760,6 +1946,21 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
             let seen = seen_of(&step, &is_mine);
             let ran = step.snapshot.as_ref().map(|s| s.last.clone());
             let (whose, active) = judge(types, &all_types, &seen, ran.as_ref());
+            // For a private function, a second call is as the rest of the case.
+            let of_second: Vec<Thing> = step
+                .second
+                .iter()
+                .flat_map(|second| seen_of(&second.step, &is_mine))
+                .collect();
+            let ran_too = private.ran_for(&step, &calls);
+            let explained = explain(types, &own, &seen, ran.as_ref(), &ran_too, &no_count);
+            // With a thing that only another target explains, a line of this one can have done it too.
+            let (in_second, _) = judge_own(&own, &of_second, ran.as_ref());
+            let has_other = |id: &&String| {
+                let mut all = explained.judged.iter().chain(&in_second);
+                all.any(|(thing, by)| targets.is_of_another(id, thing, by))
+            };
+            let not_clear: BTreeSet<String> = keys.iter().filter(has_other).cloned().collect();
             // Without its mocks, a case can break a client, and what it does then is less.
             let uses = steps.as_written.then(|| {
                 let case = Some(case);
@@ -1781,16 +1982,27 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
                     called: of_called.map(|each| each.into_iter().flatten().collect()),
                     step: uses,
                 };
-                faults.add(&about, (case, &shown_case), &step, types, &active, uses);
+                let of = (&about[..], &not_clear);
+                faults.add(of, (case, &shown_case), &step, types, &active, uses);
             } else {
+                let clear = about
+                    .iter()
+                    .filter(|id| !refused && !not_clear.contains(*id));
                 shown.push(Shown {
-                    functions: if refused { vec![] } else { about.clone() },
-                    private: private.own_lines(&step, &calls),
+                    functions: clear.cloned().collect(),
+                    private: shared::of_private(
+                        private.own_lines(&step, &calls),
+                        &step,
+                        &seen,
+                        plan,
+                    ),
+                    bare: private.bare_of(&step, &calls),
                     case: Some(match step.refused {
                         true => format!("{shown_case} of {function_id}, which the engine refused"),
                         false => format!("{shown_case} of {function_id}"),
                     }),
                     lines: shared::lines_of(&step),
+                    off: shared::off_of(&step),
                     uses,
                 });
             }
@@ -1832,12 +2044,6 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
                     sums.new_lines.entry(file).or_default().extend(numbers);
                 }
             }
-            // For a private function, a second call is as the rest of the case.
-            let of_second: Vec<Thing> = step
-                .second
-                .iter()
-                .flat_map(|second| seen_of(&second.step, &is_mine))
-                .collect();
             let (whose_second, _) = judge(types, &all_types, &of_second, ran.as_ref());
             let typed = unexplained_of(&whose)
                 .chain(unexplained_of(&whose_second))
@@ -1942,40 +2148,41 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
                     ..Step::default()
                 };
                 let (judged, active) = judge_own(&own, &seen_of(&itself, &is_mine), ran.as_ref());
-                add_seen(&mut data.seen, &judged, types);
+                let into = data_of.entry(function_id.to_string()).or_default();
+                add_seen(&mut into.seen, &judged, types);
                 data.ran.extend(active);
                 continue;
             }
-            let (mut judged, active) = judge(types, &own, &seen, ran.as_ref());
-            let ran_too = private.ran_for(&step, &calls);
+            let Explained {
+                judged,
+                active,
+                of_private: by_private,
+            } = explained;
             // The database does not say which function of the case used a table. So the case
             // shows it for a private function that it ran too, when its type is on a line that
             // ran. Only a case that passes, with each statement explained.
             let shows = told && step.ok && is_case;
-            // The type of the private function also explains it: the function of the case has
-            // it in its chain.
-            for (thing, by) in &mut judged {
-                if !by.is_empty() || matches!(thing, Thing::Call(_)) {
-                    continue;
-                }
-                for (id, judged) in of_private(types, &ran_too, thing, ran.as_ref()) {
-                    by.extend(&judged[thing]);
-                    if shows {
-                        add_seen(seen_with.entry(id).or_default(), &judged, types);
-                    }
+            for (id, judged) in by_private.into_iter().filter(|_| shows) {
+                add_seen(seen_with.entry(id).or_default(), &judged, types);
+            }
+            data.databases.add(types, &step.databases, &judged);
+            for id in &who {
+                let into = data_of.entry(id.clone()).or_default();
+                let of_it = targets.of(id, &judged);
+                add_seen(&mut into.seen, &of_it, types);
+                if others.contains(id) {
+                    into.databases.add(types, &step.databases, &of_it);
+                    into.ran
+                        .extend(active.iter().filter(|&&t| targets.explains(id, t)));
                 }
             }
-            // Last: a line that ran, also one of a private function, is no doubt.
-            explain_in_doubt(types, &own, &mut judged, &no_count);
-            data.databases.add(types, &step.databases, &judged);
-            add_seen(&mut data.seen, &judged, types);
             data.ran.extend(active);
             // The case calls it, and an observer can call it too.
             if !plan.observing.iter().any(|o| o.target == function_id) {
                 in_step.remove(function_id);
             }
             let hidden = driver.hidden();
-            for id in ran_too {
+            for &id in &ran_too {
                 let with = ran_with.entry(id.to_string()).or_default();
                 with.extend(in_step.iter().cloned());
                 let its: Vec<usize> = (0..types.len())
@@ -2022,7 +2229,13 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
                     .collect();
                 let both: BTreeSet<usize> = own.iter().chain(&its).copied().collect();
                 let both: Vec<usize> = both.into_iter().collect();
-                let (judged, active) = judge_own(&both, &seen, ran.as_ref());
+                let (mut judged, active) = judge_own(&both, &seen, ran.as_ref());
+                // Also a type of a private function that the case ran.
+                let nobody = judged.iter_mut().filter(|(_, by)| by.is_empty());
+                for (thing, by) in nobody.filter(|(thing, _)| !matches!(thing, Thing::Call(_))) {
+                    let of_private = of_private(types, &ran_too, thing, ran.as_ref());
+                    by.extend(of_private.iter().flat_map(|(_, judged)| &judged[thing]));
+                }
                 let of = |its: &[usize]| {
                     let mut judged = judged.clone();
                     judged.retain(|_, by| {
@@ -2034,9 +2247,16 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
                     (judged, ran.collect::<Vec<_>>())
                 };
                 let (of_case, _) = of(&own);
-                add_seen(&mut data.seen, &of_case, types);
                 // Also what the database cannot say, and the unclear use of a service.
                 data.databases.add(types, &step.databases, &of_case);
+                for id in &who {
+                    let into = data_of.entry(id.clone()).or_default();
+                    let of_it = targets.of(id, &of_case);
+                    add_seen(&mut into.seen, &of_it, types);
+                    if others.contains(id) {
+                        into.databases.add(types, &step.databases, &of_it);
+                    }
+                }
                 let (other, ran_too) = of(&its);
                 let into = functions.entry(function.clone()).or_default();
                 add_seen(&mut into.seen, &other, types);
@@ -2063,7 +2283,12 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
             .iter()
             .map(|(file, numbers)| (file.clone(), spans(numbers)))
             .collect();
-        last_keys.clone_from(&keys);
+        // No line says which one did the work after the last case.
+        can_run.extend(data_of.keys().cloned());
+        last_keys = can_run
+            .into_iter()
+            .filter(|id| is_mine(id) || keys.contains(id))
+            .collect();
         for key in keys {
             let into = functions.entry(key.clone()).or_default();
             into.cases += data.cases;
@@ -2087,12 +2312,17 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
                         .extend(numbers);
                 }
             }
-            add_seen(&mut into.seen, &data.seen, types);
+        }
+        for (id, of) in data_of {
+            let into = functions.entry(id).or_default();
+            add_seen(&mut into.seen, &of.seen, types);
+            into.ran.extend(of.ran);
+            into.databases.merge(&of.databases);
         }
     }
     // One with no mocks has no step in this run.
     for case in plan.cases.iter().filter(|case| case.left_out) {
-        for key in keys_of(&case.function) {
+        for key in keys_of(&case.function).0 {
             functions.entry(key).or_default().left_out += 1;
         }
     }
@@ -2134,9 +2364,9 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
             .filter(|&t| types[t].functions.contains(key))
             .collect();
         let (judged, _) = judge(types, &own, &left_seen, None);
-        let seen = match functions.get_mut(key) {
-            Some(function) => &mut function.seen,
-            None => &mut start.seen,
+        let seen = match last_keys.is_empty() {
+            true => &mut start.seen,
+            false => &mut functions.entry(key.clone()).or_default().seen,
         };
         add_seen(seen, &judged, types);
     }
@@ -2744,6 +2974,11 @@ pub async fn conclude<D: Driver>(each: Vec<OneRun>, driver: &mut D) -> Result<Ch
         why_declared.values_mut().for_each(unique);
     }
     warnings.extend(failed_cases(&runs, &errors, &mut list, &mut why_declared));
+    warnings.extend(
+        runs.only_with_others(|id| {
+            refusals::is_confirmed(&list, id) && !is_private(&run.catalog, id)
+        }),
+    );
     warnings.extend(plan.warnings.iter().cloned());
     warnings.extend(renamed(&plan.inferred, &run.mine));
     let mut hosted = if plan.has_source() {
@@ -3043,7 +3278,11 @@ mod tests {
             Ok(Step {
                 ok: true,
                 used: if run.with_mocks { vec![0] } else { vec![] },
-                snapshot: Some(Snapshot { last, total }),
+                snapshot: Some(Snapshot {
+                    last,
+                    total,
+                    ..Snapshot::default()
+                }),
                 ..Step::default()
             })
         }
@@ -3305,6 +3544,7 @@ mod tests {
             let snapshot = Snapshot {
                 last: [("run.es6".to_string(), vec![1, 2])].into(),
                 total: [("run.es6".to_string(), total(ran, partly))].into(),
+                ..Snapshot::default()
             };
             let start = Step {
                 ok: true,
@@ -3811,6 +4051,7 @@ mod tests {
             Some(Snapshot {
                 last: BTreeMap::from([("w.ts".to_string(), last.to_vec())]),
                 total: BTreeMap::from([("w.ts".to_string(), total)]),
+                ..Snapshot::default()
             })
         };
         let mut start = snapshot(&[]);
@@ -4447,6 +4688,7 @@ s|}
             Some(Snapshot {
                 last: BTreeMap::from([(file.to_string(), last)]),
                 total: BTreeMap::from([(file.to_string(), total)]),
+                ..Snapshot::default()
             })
         };
         let start = Step {
@@ -4994,9 +5236,14 @@ s|}
             no_case_of_it(plan, run);
         });
         assert_eq!(entry_of(&checked, "w::c").0, "unknown");
-        // One that states an effect keeps its proof.
+        // One that states an effect keeps its proof in a step with nothing else, and not in one with a
+        // use that it does not list.
+        assert_eq!(
+            entry_of(&with_private(ALL, |_, _| {}), "w::c").0,
+            "confirmed"
+        );
         let checked = with_private(ALL, with_write);
-        assert_eq!(entry_of(&checked, "w::c").0, "confirmed");
+        assert_eq!(entry_of(&checked, "w::c").0, "declared");
         // Not for a helper that another function has too: the write can be one of the helper.
         let with_helper = |write: bool| {
             let checked = with_private(&[20, 21, 22, 30], |plan, run| {

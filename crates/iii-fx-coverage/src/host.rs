@@ -23,9 +23,10 @@ use iii_fx_scan::{Own, Place, branching_macros, no_count, own_names};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::calls::{Asked, Off, Segment, place};
+use crate::calls::{Asked, Off, Segment, add_part, place};
 use crate::snapshot::{
-    FileTotal, Lines, NotCalled, Snapshot, py_splitlines, py_strip, result, source_lines,
+    FileTotal, Lines, NotCalled, NotRun, Ran, Snapshot, add_lines, py_splitlines, py_strip, result,
+    source_lines, that_ran,
 };
 use crate::{Archive, Tool};
 
@@ -53,15 +54,20 @@ struct SummaryNotes {
     /// Of each file since the start.
     #[serde(default)]
     off: BTreeMap<String, Vec<Off>>,
+    /// Of each file since the last summary.
+    #[serde(default)]
+    last_off: BTreeMap<String, Vec<Off>>,
 }
 
 /// The calls of a file by their place, and whether each one ran.
 type RanCalls = BTreeMap<(u32, u32), (NotCalled, bool)>;
 
-/// What an LLVM total says of each file, but for the counts of its lines.
+/// What an LLVM export says of each file, but for the counts of its lines.
 #[derive(Debug, Default)]
 struct Rest {
-    not_called: BTreeMap<String, Vec<NotCalled>>,
+    /// Of a `last`: it has only the calls on the lines that ran.
+    is_last: bool,
+    not_called: NotRun,
     no_count: BTreeMap<String, BTreeSet<u32>>,
 }
 
@@ -81,13 +87,19 @@ pub struct HostCoverage {
     taken: u64,
     /// Go: block to count, since the start.
     go_totals: GoTotals,
-    /// Go: the folders of the archives since the last good snapshot. Each one
+    /// Go: the numbers and folders of the archives since the last good snapshot. Each one
     /// passed `go tool covdata`; the `last` of the next good snapshot has all
     /// of them.
-    pending: Vec<PathBuf>,
+    pending: Vec<(u64, PathBuf)>,
+    /// The number of the last archive that is from before the last mark of [`HostCoverage::mark`].
+    marked: Option<u64>,
+    /// The lines that ran after the mark, of the archives since the last good snapshot. LLVM: the
+    /// VM says that there is a mark.
+    since: Option<Ran>,
+    after: Option<Ran>,
     /// LLVM: the exports since the last good snapshot, as one: the counts of
-    /// each line of their `last`, and the newest total.
-    exports: Option<(Lines, Lines, Rest)>,
+    /// each line of their `last`, with its calls that did not run, and the newest total.
+    exports: Option<((Lines, NotRun), Lines, Rest)>,
     /// LLVM, Go: the decoded bytes of one archive, at most.
     budget: u64,
     /// LLVM: the lines of one export, at most.
@@ -162,6 +174,9 @@ impl HostCoverage {
             taken: 0,
             go_totals: GoTotals::new(),
             pending: Vec::new(),
+            marked: None,
+            since: None,
+            after: None,
             exports: None,
             budget: ARCHIVE_BUDGET,
             lines_budget: LINES_BUDGET,
@@ -172,6 +187,23 @@ impl HostCoverage {
             note: None,
             lost: None,
         })
+    }
+
+    /// Takes the output of a good [`crate::mark_command`]: the next snapshot has
+    /// [`HostCoverage::after`]. False: it says no archive, and there is no mark.
+    pub fn mark(&mut self, output: &str) -> bool {
+        if self.tool == Tool::Llvm {
+            return true;
+        }
+        let archives = crate::read_manifest(output).map(|manifest| manifest.archives);
+        self.marked = archives.and_then(|archives| archives.last().map(|archive| archive.seq));
+        self.since = self.marked.map(|_| Ran::new());
+        self.marked.is_some()
+    }
+
+    /// The lines of the last good snapshot that ran after the last mark; None with no mark in it.
+    pub fn after(&self) -> Option<&Ran> {
+        self.after.as_ref()
     }
 
     /// The snapshot of the archives of a [`crate::Manifest`], with their bytes,
@@ -240,6 +272,15 @@ impl HostCoverage {
         self.lost = (!notes.is_empty()).then(|| notes.join("; "));
         notes.extend(later);
         self.note = (!notes.is_empty()).then(|| notes.join("; "));
+        if let Some(snapshot) = &snapshot {
+            self.marked = None;
+            self.after = self.since.take();
+            // A count of the part can be above zero, and the one of the step is not.
+            for (file, lines) in self.after.iter_mut().flatten() {
+                let last = snapshot.last.get(file).map_or(&[][..], Vec::as_slice);
+                lines.retain(|line| last.binary_search(line).is_ok());
+            }
+        }
         snapshot
     }
 
@@ -281,25 +322,37 @@ impl HostCoverage {
         if matches!(self.tool, Tool::V8 | Tool::CoveragePy) {
             let rejected =
                 |error| Failure::Rejected(format!("archive {seq}: no summary JSON: {error}"));
-            let summary: Snapshot = serde_json::from_slice(bytes).map_err(rejected)?;
+            let mut summary: Snapshot = serde_json::from_slice(bytes).map_err(rejected)?;
             let said: SummaryNotes = serde_json::from_slice(bytes).map_err(rejected)?;
-            // [`HostCoverage::summary`] reads these files.
-            let read = summary.total.keys().filter(|_| self.tool == Tool::V8);
-            for name in read {
+            // [`HostCoverage::js_calls`] reads these files.
+            let of_total = summary.total.keys().filter(|_| self.tool == Tool::V8);
+            for name in of_total.chain(said.last_off.keys()) {
                 worker_file(&self.folder, name, &self.outside).map_err(|why| {
                     Failure::Rejected(format!("archive {seq}: the summary names {name:?}: {why}"))
                 })?;
             }
             notes.extend(said.notes);
+            for (file, off) in said.last_off {
+                // An error is one of the total too, which says it.
+                let calls = self.js_calls(&file, &[], &off).unwrap_or_default();
+                summary.not_called.insert(file, calls);
+            }
+            if self.marked.is_some_and(|marked| seq > marked) {
+                add_lines(self.since.get_or_insert_default(), summary.last.clone());
+            }
             let all = match self.summaries.take() {
                 None => summary,
                 Some((mut all, _)) => {
-                    for (file, lines) in summary.last {
-                        let known = all.last.entry(file).or_default();
-                        known.extend(lines);
-                        known.sort_unstable();
-                        known.dedup();
-                    }
+                    let ran = |last: &BTreeMap<String, Vec<u32>>, file: &str, line| {
+                        last.get(file).is_some_and(|lines| lines.contains(&line))
+                    };
+                    add_part(
+                        &mut all.not_called,
+                        |file, line| ran(&all.last, file, line),
+                        summary.not_called,
+                        |file, line| ran(&summary.last, file, line),
+                    );
+                    add_lines(&mut all.last, summary.last);
                     all.total = summary.total;
                     // No line of a file whose text is not known ran.
                     all.last
@@ -334,7 +387,7 @@ impl HostCoverage {
             std::slice::from_ref(&folder.to_path_buf()),
             &folder.join("profile.txt"),
         )?;
-        self.pending.push(folder.to_path_buf());
+        self.pending.push((seq, folder.to_path_buf()));
         Ok(())
     }
 
@@ -394,7 +447,19 @@ impl HostCoverage {
                 notes.push(note);
             }
         }
-        let (pending, newest, rest) = self.exports.get_or_insert_with(Default::default);
+        match (read.after, &mut self.since) {
+            (Some(after), known) => *known = Some(that_ran(&after)),
+            // The mark is from before an archive that no good snapshot had.
+            (None, Some(known)) => add_lines(known, that_ran(&last)),
+            (None, None) => {}
+        }
+        let ((pending, calls), newest, rest) = self.exports.get_or_insert_with(Default::default);
+        add_part(
+            calls,
+            |file, line| did_run(pending, file, line),
+            read.calls,
+            |file, line| did_run(&last, file, line),
+        );
         for (file, counts) in last {
             let known = pending.entry(file).or_default();
             for (line, mut more) in counts {
@@ -409,12 +474,17 @@ impl HostCoverage {
     /// The Go snapshot of the pending folders: the profile of the check of
     /// the one folder, or else of all of them. After a [`Failure::Host`], they stay pending.
     fn go(&mut self, notes: &mut Vec<String>) -> Result<Snapshot, Failure> {
-        let newest = self.pending.last().cloned().unwrap_or_default();
+        let folders = |after: u64| -> Vec<PathBuf> {
+            let pending = self.pending.iter().filter(|(seq, _)| *seq > after);
+            pending.map(|(_, folder)| folder.clone()).collect()
+        };
+        let all = folders(0);
+        let newest = all.last().cloned().unwrap_or_default();
         let mut profile = newest.join("profile.txt");
-        if self.pending.len() > 1 || !profile.exists() {
+        if all.len() > 1 || !profile.exists() {
             profile = newest.join("pending.txt");
             let _ = fs::remove_file(&profile);
-            self.textfmt(&self.pending, &profile)
+            self.textfmt(&all, &profile)
                 .map_err(|failure| Failure::Host(failure.into_note()))?;
         }
         let Ok(bytes) = fs::read(&profile) else {
@@ -430,6 +500,23 @@ impl HostCoverage {
             macros: &BTreeSet::new(),
             lines: self.lines_budget,
         };
+        if let Some(marked) = self.marked {
+            let after = folders(marked);
+            let mut lines = Lines::new();
+            if !after.is_empty() {
+                let profile = newest.join("after.txt");
+                self.textfmt(&after, &profile)
+                    .map_err(|failure| Failure::Host(failure.into_note()))?;
+                let text = fs::read_to_string(&profile).map_err(|error| {
+                    Failure::Host(format!("cannot read {}: {error}", profile.display()))
+                })?;
+                let mut totals = GoTotals::new();
+                let read = go_lines_in(&text, &self.module, &bounds, &mut totals, &mut Vec::new());
+                // Bad data: the profile of the whole step says it below.
+                lines = read.map(|(last, _)| last).unwrap_or_default();
+            }
+            self.since = Some(that_ran(&lines));
+        }
         // The totals add the counters of the pending folders once, here. Bad
         // data is left out, with the folders: the next snapshot does not
         // read it again.
@@ -473,8 +560,9 @@ impl HostCoverage {
     /// export are the ones of the binary, so this is the `last` of the merge
     /// of their raw profiles.
     fn llvm(&mut self, notes: &mut Vec<String>) -> Snapshot {
-        let (last, total, mut rest) = self.exports.take().unwrap_or_default();
+        let ((last, calls), total, mut rest) = self.exports.take().unwrap_or_default();
         let mut snapshot = self.render(&last, &total, notes);
+        snapshot.not_called = calls;
         for (file, total) in &mut snapshot.total {
             total.not_called = rest.not_called.remove(file).unwrap_or_default();
             let no_count = rest.no_count.remove(file).unwrap_or_default();
@@ -495,19 +583,33 @@ impl HostCoverage {
                 continue;
             }
             let off = off.get(file).map_or(&[][..], Vec::as_slice);
-            let code = || source_bytes(&self.folder, file).ok().flatten();
-            let own = &mut self.asked.own;
-            let named = match own {
-                Some(_) => Ok(()),
-                None => js_names(&self.folder).map(|names| *own = Some(names)),
-            };
-            match named.and_then(|()| self.asked.js(file, total, off, code)) {
+            match self.js_calls(file, &total.not_run, off) {
                 Ok(calls) => total.not_called = calls,
                 Err(error) => notes.push(format!("the calls of {file}: {error:#}")),
             }
         }
         snapshot
     }
+
+    /// The calls of a file of a V8 summary that did not run (see [`Asked::js`]).
+    fn js_calls(
+        &mut self,
+        file: &str,
+        not_run: &[(u32, String)],
+        off: &[Off],
+    ) -> Result<Vec<NotCalled>> {
+        if self.asked.own.is_none() {
+            self.asked.own = Some(js_names(&self.folder)?);
+        }
+        let code = || source_bytes(&self.folder, file).ok().flatten();
+        self.asked.js(file, not_run, off, code)
+    }
+}
+
+/// Whether the line ran.
+fn did_run(lines: &Lines, file: &str, line: u32) -> bool {
+    let counts = lines.get(file).and_then(|lines| lines.get(&line));
+    counts.is_some_and(|counts| counts.iter().any(|&count| count > 0))
 }
 
 /// Why the host did not take the data of an archive.
@@ -705,6 +807,10 @@ fn check_all(mut tar: tar::Archive<Budget<Decoded<'_>>>) -> Result<(), String> {
 struct Exports {
     notes: String,
     last: Option<Lines>,
+    /// The calls on the lines of `last` that did not run.
+    calls: NotRun,
+    /// Of the raw profiles after the last mark.
+    after: Option<Lines>,
     total: Option<Lines>,
     rest: Rest,
     /// The files of the worker that the host does not read.
@@ -712,7 +818,7 @@ struct Exports {
 }
 
 /// Reads an LLVM archive with at most `budget` decoded bytes: its `notes`,
-/// and the lines of `last.json` and `total.json`, each parsed as it streams.
+/// and the lines of `last.json`, `after.json` and `total.json`, each parsed as it streams.
 /// The other entries are skipped and not kept. The archive must read to its
 /// end, as in [`unpack`].
 fn read_exports(
@@ -746,9 +852,12 @@ fn read_entries(
             continue;
         }
         let name = entry.path().map_err(unread)?.to_string_lossy().into_owned();
-        let is_last = match name.trim_start_matches("./") {
-            "last.json" => true,
-            "total.json" => false,
+        let name = name.trim_start_matches("./");
+        let is_last = name == "last.json";
+        let part = match name {
+            "last.json" => Some(&mut read.last),
+            "after.json" => Some(&mut read.after),
+            "total.json" => None,
             "notes" => {
                 let mut data = Vec::new();
                 entry.read_to_end(&mut data).map_err(unread)?;
@@ -762,13 +871,21 @@ fn read_entries(
         let json: Value = serde_json::from_reader(BufReader::new(&mut entry))
             .map_err(|error| format!("the llvm-cov export is not JSON: {error}"))?;
         let failed = |error: anyhow::Error| format!("{error:#}");
-        if is_last {
+        if let Some(part) = part {
             // A use of a macro with a branch has its count: an effect on its line can have run.
             let bounds = Bounds {
                 macros: &BTreeSet::new(),
                 ..*bounds
             };
-            read.last = Some(export_lines(&json, &bounds, ends, None).map_err(failed)?);
+            let mut rest = Rest {
+                is_last: true,
+                ..Rest::default()
+            };
+            let asks = Some((&mut *asked, &mut rest));
+            *part = Some(export_lines(&json, &bounds, ends, asks).map_err(failed)?);
+            if is_last {
+                read.calls = rest.not_called;
+            }
         } else {
             let rest = Some((&mut *asked, &mut read.rest));
             read.total = Some(export_lines(&json, bounds, ends, rest).map_err(failed)?);
@@ -1182,8 +1299,8 @@ fn js_names(folder: &Path) -> Result<Own> {
     own_names(own.map(|file| (file.path.as_path(), file.code.as_slice())))
 }
 
-/// [`llvm_lines`] of a parsed export. With `rest`, a total: also the calls that did not run and
-/// the lines with no count, and the lines with only a `?` have the count of its call.
+/// [`llvm_lines`] of a parsed export. With `rest`, also the calls that did not run. In a total, it has
+/// the lines with no count too, and the lines with only a `?` have the count of its call.
 fn export_lines(
     json: &Value,
     bounds: &Bounds,
@@ -1226,12 +1343,15 @@ fn export_lines(
         let counted = segments.iter().any(|s| s.3 && !s.5);
         let end = if counted { ends.of(file) } else { 0 };
         let lines = out.entry(file.to_string()).or_default();
+        // The lines of this entry. What a statement or a call adds to one of them is no new line.
+        let mut given: BTreeSet<u32> = BTreeSet::new();
         // Each count counts toward the budget before it is added, a file
         // named again too.
         for &(line, _, count, has_count, _, gap) in &segments {
             if has_count && !gap && (1..=end).contains(&line) {
                 kept = count_lines(kept, 1, bounds.lines, LLVM)?;
                 lines.entry(line).or_default().push(count);
+                given.insert(line);
             }
         }
         let mut sorted = segments;
@@ -1244,6 +1364,7 @@ fn export_lines(
             if has_count && !gap {
                 let inside = line.saturating_add(1)..stop;
                 kept = count_lines(kept, inside.len(), bounds.lines, LLVM)?;
+                given.extend(inside.clone());
                 for n in inside {
                     lines.entry(n).or_insert_with(|| vec![count]);
                 }
@@ -1253,18 +1374,32 @@ fn export_lines(
             if let Some((asked, rest)) = &mut rest {
                 let code = || source_bytes(&folder, file).ok().flatten();
                 let said = asked.rust(file, &sorted, code)?;
+                let mut with = |kept, line| match given.insert(line) {
+                    true => count_lines(kept, 1, bounds.lines, LLVM),
+                    false => Ok(kept),
+                };
                 for (line, count) in said.lines {
-                    kept = count_lines(kept, 1, bounds.lines, LLVM)?;
+                    kept = with(kept, line)?;
                     lines.entry(line).or_default().push(count);
+                }
+                if rest.is_last {
+                    // A call on its own line of a chain: its count can start on a line before it.
+                    let its = said.calls.iter().filter(|(_, ran)| *ran);
+                    let its: BTreeSet<u32> = its.map(|(call, _)| call.line).collect();
+                    for line in its {
+                        kept = with(kept, line)?;
+                        lines.entry(line).or_default().push(1);
+                    }
+                } else {
+                    let no_count = ends.no_count(file, &sorted, &BTreeSet::new())?;
+                    let known = rest.no_count.entry(file.to_string()).or_default();
+                    known.extend(no_count);
                 }
                 let known = ran.entry(file.to_string()).or_default();
                 for (call, ran) in said.calls {
                     let at = (call.line, call.column);
                     known.entry(at).or_insert((call, false)).1 |= ran;
                 }
-                let no_count = ends.no_count(file, &sorted, &BTreeSet::new())?;
-                let known = rest.no_count.entry(file.to_string()).or_default();
-                known.extend(no_count);
             }
             // The coverage does not know if this code ran: it counts as code that did not run.
             for &line in ends.no_count(file, &sorted, bounds.macros)? {
@@ -1275,8 +1410,10 @@ fn export_lines(
     }
     if let Some((_, rest)) = rest {
         let calls = ran.into_iter().map(|(file, calls)| {
+            let is_open = |call: &NotCalled| !rest.is_last || did_run(&out, &file, call.line);
             let calls = calls.into_values().filter(|(_, ran)| !ran);
-            (file, calls.map(|(call, _)| call).collect())
+            let calls = calls.map(|(call, _)| call).filter(is_open).collect();
+            (file, calls)
         });
         rest.not_called = calls.collect();
     }
@@ -1345,6 +1482,10 @@ fn counted_parts(sorted: &[Segment]) -> Vec<Range<Place>> {
         .collect()
 }
 
+/// `llvm-cov` gives a count below zero as a number from here on. It is the difference of two counters
+/// when a function waited while the check read them: no line of the part ran then.
+const BELOW_ZERO: u64 = 1 << 62;
+
 fn segment(value: &Value) -> Option<Segment> {
     let list = value.as_array()?;
     if list.len() != 6 {
@@ -1353,7 +1494,9 @@ fn segment(value: &Value) -> Option<Segment> {
     Some((
         u32::try_from(list[0].as_u64()?).ok()?,
         list[1].as_u64()?,
-        list[2].as_u64()?,
+        Some(list[2].as_u64()?)
+            .filter(|&count| count < BELOW_ZERO)
+            .unwrap_or(0),
         list[3].as_bool()?,
         list[4].as_bool()?,
         list[5].as_bool()?,
@@ -1804,6 +1947,22 @@ mod tests {
             counts(&lines, "src/main.rs"),
             [(1, vec![1]), (2, vec![1]), (3, vec![0, 1]), (4, vec![1])]
         );
+    }
+
+    /// The two counters of a line can be in two parts, when a function waited between them.
+    #[test]
+    fn llvm_lines_take_a_count_below_zero_as_no_run() {
+        let work = tempfile::tempdir().unwrap();
+        fs::create_dir_all(work.path().join("src")).unwrap();
+        fs::write(work.path().join("src/main.rs"), "//\n".repeat(4)).unwrap();
+        for below in [i64::MAX as u64, u64::MAX] {
+            let segments = format!(
+                "[[1,1,1,true,true,false],[2,1,{below},true,true,false],[3,1,0,false,false,false]]"
+            );
+            let json = export(&[(&named(work.path(), "src/main.rs"), &segments)]);
+            let lines = llvm_lines(&json, work.path()).unwrap();
+            assert_eq!(counts(&lines, "src/main.rs"), [(1, vec![1]), (2, vec![0])]);
+        }
     }
 
     /// `folder/file` as a JSON string of an export, without its quotes.
@@ -2507,6 +2666,75 @@ mod tests {
         assert!(host.exports.is_none());
     }
 
+    /// Each call of `with` ran in the first step, and in no other one.
+    #[test]
+    fn llvm_has_the_calls_of_each_step_that_did_not_run() {
+        let work = tempfile::tempdir().unwrap();
+        let (mut host, _) = rust_worker(work.path());
+        let main = work.path().join("worker/src/main.rs");
+        let code = include_str!("../tests/fixtures/llvm-calls/one_line.rs");
+        fs::write(&main, code).unwrap();
+        let counts = include_str!("../tests/fixtures/llvm-calls/one_line.json");
+        let counts: Value = serde_json::from_str(counts).unwrap();
+        let run = |name: &str| export(&[(main.to_str().unwrap(), &counts[name].to_string())]);
+        for rustc in ["1.97.1", "1.100.1"] {
+            let (on, off) = (run(&format!("{rustc} on")), run(&format!("{rustc} off")));
+            let seq = host.taken();
+            let step = |n, last| exports(seq + n, &[("./last.json", last), ("./total.json", &on)]);
+            let mut calls = |archives: &[_]| {
+                let snapshot = host.add(archives).expect("a snapshot");
+                let with = |calls: Option<&Vec<NotCalled>>| {
+                    let calls = calls.into_iter().flatten();
+                    calls.filter(|call| call.name.starts_with(".with")).count()
+                };
+                let total = snapshot.total.get("src/main.rs");
+                assert_eq!(with(total.map(|total| &total.not_called)), 0);
+                let last = snapshot.not_called.get("src/main.rs");
+                for call in last.into_iter().flatten() {
+                    assert!(snapshot.last["src/main.rs"].contains(&call.line));
+                }
+                with(last)
+            };
+            assert_eq!(calls(&[step(1, &on)]), 0, "{rustc}");
+            assert_eq!(calls(&[step(2, &off)]), 18, "{rustc}");
+            // Two parts of one step.
+            assert_eq!(calls(&[step(3, &off), step(4, &on)]), 0, "{rustc}");
+            assert_eq!(calls(&[step(5, &off), step(6, &off)]), 18, "{rustc}");
+        }
+    }
+
+    /// For `.addr()` alone on a line the counts have only the end of a part, or nothing. For `)?;` they
+    /// have only the count of the error.
+    #[test]
+    fn llvm_last_has_each_line_of_a_statement_that_ran() {
+        let work = tempfile::tempdir().unwrap();
+        let (mut host, _) = rust_worker(work.path());
+        let main = work.path().join("worker/src/main.rs");
+        fs::write(&main, include_str!("../tests/fixtures/llvm-calls/chain.rs")).unwrap();
+        let counts = include_str!("../tests/fixtures/llvm-calls/chain.json");
+        let counts: Value = serde_json::from_str(counts).unwrap();
+        for rustc in ["1.97.1", "1.100.1"] {
+            let run = |name: &str| {
+                let counts = &counts[format!("{rustc} {name}")];
+                export(&[(main.to_str().unwrap(), &counts.to_string())])
+            };
+            let mut lines_of = |name: &str| {
+                let (last, total) = (run(name), run("ok"));
+                let files = [("./last.json", &*last), ("./total.json", &*total)];
+                let archive = exports(host.taken() + 1, &files);
+                let snapshot = host.add(&[archive]).expect("a snapshot");
+                let last = snapshot.last["src/main.rs"].iter();
+                // The ones of `chain`.
+                last.copied()
+                    .filter(|n| (17..=28).contains(n))
+                    .collect::<Vec<u32>>()
+            };
+            assert_eq!(lines_of("no"), [0; 0], "{rustc}");
+            assert_eq!(lines_of("fails"), [17, 18, 19, 20, 21, 22, 28], "{rustc}");
+            assert_eq!(lines_of("ok"), (17..=28).collect::<Vec<_>>(), "{rustc}");
+        }
+    }
+
     /// An archive with no export, a `last.json` with no `total.json`, an
     /// export that is not JSON, or no tar.gz: it is left out with a note.
     #[test]
@@ -2610,14 +2838,17 @@ mod tests {
             let total = r#"{"lines":1,"ran":1,"partly":[],"not_run":[]}"#;
             let off = "[[1,1,4294967295]]";
             let name = serde_json::to_string(name).unwrap();
-            let summary =
-                format!(r#"{{"last":{{}},"total":{{{name}:{total}}},"off":{{{name}:{off}}}}}"#);
-            summary.into_bytes()
+            // Of the files since the start, and of the ones since the last summary.
+            [
+                format!(r#"{{"last":{{}},"total":{{{name}:{total}}},"off":{{{name}:{off}}}}}"#),
+                format!(r#"{{"last":{{}},"total":{{}},"last_off":{{{name}:{off}}}}}"#),
+            ]
         };
         let absolute = work.path().join("outside.js").display().to_string();
         let names = ["../../outside.js", "src/../../../outside.js", &absolute];
-        for (seq, name) in (1..).zip(names) {
-            assert_eq!(host.add(&[archive(seq, &summary(name))]), None, "{name}");
+        for (seq, text) in (1..).zip(names.into_iter().flat_map(summary)) {
+            let name = &text;
+            assert_eq!(host.add(&[archive(seq, text.as_bytes())]), None, "{name}");
             let note = host.note().unwrap();
             let start = format!("archive {seq}: the summary names ");
             assert!(
@@ -2626,8 +2857,17 @@ mod tests {
             );
             assert_eq!(host.taken(), seq);
         }
-        let own = host.add(&[archive(4, &summary("src/main.js"))]).unwrap();
+        let [own, _] = summary("src/main.js");
+        let own = host.add(&[archive(7, own.as_bytes())]).unwrap();
         assert_eq!(own.total["src/main.js"].not_called.len(), 1);
+
+        // coverage.py writes no `last_off`: a worker can.
+        let data = work.path().join("python");
+        let mut host = HostCoverage::new(Tool::CoveragePy, &folder, &data).unwrap();
+        let [_, text] = summary(&absolute);
+        assert_eq!(host.add(&[archive(1, text.as_bytes())]), None);
+        let note = host.note().unwrap();
+        assert!(note.starts_with("archive 1: the summary names "), "{note}");
     }
 
     /// V8 summaries: `add` skips the archives it took, stops at one whose bytes
@@ -2684,6 +2924,58 @@ mod tests {
             host.note(),
             Some("no new data since the last good snapshot")
         );
+    }
+
+    /// The archives after the one of the mark have the lines after it, also when a read fails
+    /// between them.
+    #[test]
+    fn the_lines_after_a_mark_are_the_ones_of_the_later_archives() {
+        let work = tempfile::tempdir().unwrap();
+        fs::write(work.path().join("main.js"), "1\n2\n3\n4\n").unwrap();
+        let data = work.path().join("data");
+        let mut host = HostCoverage::new(Tool::V8, work.path(), &data).unwrap();
+        let summary = |seq, last: &str| {
+            let json = format!(
+                r#"{{"last":{{"main.js":{last}}},"total":{{"main.js":{{"lines":4,"ran":4,"partly":[],"not_run":[]}}}}}}"#
+            );
+            archive(seq, json.as_bytes())
+        };
+        let manifest = |archives: &[&(Archive, Vec<u8>)]| {
+            let archives = archives
+                .iter()
+                .map(|(archive, _)| archive.clone())
+                .collect();
+            serde_json::to_string(&crate::Manifest { archives }).unwrap()
+        };
+        let after = |host: &HostCoverage| host.after().map(|after| after["main.js"].clone());
+        let (one, two, three) = (summary(1, "[1]"), summary(2, "[2,3]"), summary(3, "[3,4]"));
+        assert!(!host.mark("no manifest"));
+        assert!(host.mark(&manifest(&[&one])));
+        let mut cut = three.clone();
+        cut.1.pop();
+        assert_eq!(host.add(&[one, two, cut]), None);
+        assert_eq!(after(&host), None);
+        let snapshot = host.add(&[three]).unwrap();
+        assert_eq!(snapshot.last["main.js"], [1, 2, 3, 4]);
+        assert_eq!(after(&host), Some(vec![2, 3, 4]));
+        host.add(&[summary(4, "[1]")]).unwrap();
+        assert_eq!(after(&host), None);
+        // LLVM: the archive says it. Line 3 has a count in the part, and none in the step.
+        let rust = work.path().join("rust");
+        let (mut host, lines) = rust_worker(&rust);
+        let all = lines(&[(1, 1), (2, 1), (3, 0)]);
+        let part = lines(&[(1, 0), (2, 1), (3, 1)]);
+        let files = [
+            ("./last.json", &all[..]),
+            ("./total.json", &all),
+            ("./after.json", &part),
+        ];
+        assert!(host.mark(""));
+        let snapshot = host.add(&[exports(1, &files)]).unwrap();
+        assert_eq!(snapshot.last["src/main.rs"], [1, 2]);
+        assert_eq!(host.after().unwrap()["src/main.rs"], [2]);
+        host.add(&[exports(2, &files[..2])]).unwrap();
+        assert_eq!(host.after(), None);
     }
 
     #[cfg(unix)]

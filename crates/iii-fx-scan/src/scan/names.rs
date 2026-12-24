@@ -250,7 +250,7 @@ impl<'a> Scanner<'a> {
 
     /// The definitions of `key` for code in `file`, into `todo`. With `held`, also the
     /// functions that the member holds under another name.
-    fn definitions_of(
+    pub(super) fn definitions_of(
         &self,
         file: usize,
         key: &Key,

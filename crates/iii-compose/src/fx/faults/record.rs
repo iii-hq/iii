@@ -24,7 +24,7 @@ use super::super::json::{Json, Obj};
 use super::super::judge::{Found, Thing, covers, tried};
 use super::super::mocks::{self, Destination};
 use super::super::run::{Case, Flow, Lines, Step};
-use super::super::shared::Use;
+use super::super::shared::{self, Calls, Use};
 use super::{Change, Happened, NOT_AT_THE_END};
 
 /// What a case breaks, by its keys in the file and not by what happened in the step.
@@ -38,8 +38,11 @@ pub enum Broken {
     /// A mock answers a request of the method to the host and the port with an error. `None`: each
     /// use of the address.
     Request(String, u16, Option<String>),
-    /// No type is of it: `the start_thread`.
+    /// No type is of it: `the accept`.
     Other(String),
+    /// The same for an operation that has no effect (see [`Which::has_no_effect`]), and that goes
+    /// well again in the case. A line that hides nothing counts with no type.
+    Ended(String),
 }
 
 impl Broken {
@@ -53,11 +56,19 @@ impl Broken {
         let Some(Destination { host, port }) = Destination::of(mock) else {
             return function.map(Broken::Call);
         };
-        // The calls to a function of a peer are one connection.
         let request = mock.get("request").and_then(Json::as_obj);
         let method = text(request.and_then(|request| request.get("method")));
+        // As `of_call`.
         let method = method.filter(|_| function.is_none());
         Some(Broken::Request(host, port, method))
+    }
+
+    /// A call that fails or waits. The calls to the engine of a peer are one connection.
+    fn of_call(function: &str, peer: Option<&Destination>) -> Broken {
+        match peer {
+            Some(at) => Broken::Request(at.host.clone(), at.port, None),
+            None => Broken::Call(function.into()),
+        }
     }
 
     /// Whether the type says that a function uses it. For a file, a type of any access.
@@ -92,7 +103,7 @@ impl Broken {
                     ..Flow::default()
                 }),
             ),
-            Broken::Other(_) => false,
+            Broken::Other(_) | Broken::Ended(_) => false,
         }
     }
 
@@ -106,7 +117,7 @@ impl Broken {
             Broken::Request(host, port, Some(method)) => {
                 format!("its type of the {method} to {host}:{port}")
             }
-            Broken::Other(what) => {
+            Broken::Other(what) | Broken::Ended(what) => {
                 format!("a line that runs without a fault: no type is of {what}")
             }
         }
@@ -139,10 +150,10 @@ impl Case {
         }
     }
 
-    /// Each thing that the case breaks or changes.
-    pub fn broken_things(&self) -> BTreeSet<Broken> {
+    /// Each thing that the case breaks or changes. `ended`: see [`Happened::ended`].
+    pub fn broken_things(&self, ended: &BTreeSet<usize>) -> BTreeSet<Broken> {
         let mut out = BTreeSet::new();
-        for which in self.faults.all() {
+        for (at, which) in self.faults.all().enumerate() {
             let files = [&which.path, &which.to].into_iter().flatten();
             out.extend(files.cloned().map(Broken::File));
             if let (Some(host), Some(port)) = (&which.host, which.port) {
@@ -152,13 +163,16 @@ impl Case {
                 .iter()
                 .all(|of| of.is_none())
             {
-                out.insert(Broken::Other(which.text()));
+                out.insert(match which.has_no_effect() && ended.contains(&at) {
+                    true => Broken::Ended(which.text()),
+                    false => Broken::Other(which.text()),
+                });
             }
         }
         let restarts = self.faults.calls.iter().filter(|call| !call.is_error());
-        let calls = restarts.map(|call| &call.function);
-        let calls = calls.chain(self.faults.waits.iter().map(|call| &call.function));
-        out.extend(calls.cloned().map(Broken::Call));
+        out.extend(restarts.map(|call| Broken::of_call(&call.function, call.peer.as_ref())));
+        let waits = self.faults.waits.iter();
+        out.extend(waits.map(|wait| Broken::of_call(&wait.function, wait.peer.as_ref())));
         let steps = self.faults.waits.iter().flat_map(|wait| &wait.steps);
         for step in self.faults.before.iter().chain(steps) {
             match step {
@@ -170,14 +184,18 @@ impl Case {
                 Change::Wait { .. } | Change::Call { .. } => {}
             }
         }
-        for at in &self.down {
+        out.extend(self.services_down());
+        out
+    }
+
+    fn services_down(&self) -> impl Iterator<Item = Broken> {
+        self.down.iter().map(|at| {
             let (host, port) = at.rsplit_once(':').unwrap_or((at, ""));
-            out.insert(match port.parse() {
+            match port.parse() {
                 Ok(port) => Broken::Connection(host.into(), port),
                 Err(_) => Broken::Other(at.clone()),
-            });
-        }
-        out
+            }
+        })
     }
 }
 
@@ -206,6 +224,8 @@ impl By {
 pub struct FaultStep {
     /// The functions that the case is of.
     pub functions: Vec<String>,
+    /// The ones of `functions` with a thing in the step that only the type of another one explains.
+    pub not_clear: BTreeSet<String>,
     /// The ones that `during` calls in it: their lines are not of the case.
     pub called: BTreeSet<String>,
     /// The ones that the engine called at the time of these.
@@ -215,12 +235,18 @@ pub struct FaultStep {
     /// error is only in the steps of its case: a worker that keeps the error, and does less in a
     /// later case, is not seen here.
     pub broken: BTreeMap<Broken, By>,
+    /// The ones of `broken` that the case itself has in `down`.
+    pub down: BTreeSet<Broken>,
     /// The lines that ran in the step, and with no part that did not run until its end.
     pub lines: Lines,
+    /// The calls on `lines` that did not run in the step.
+    pub off: Calls,
     /// What the check saw in it (see [`uses_of`](super::super::shared::uses_of)).
     pub uses: Option<Vec<Use>>,
     /// The same at the time of the ones of `called`: a type of one of them can explain it.
     pub uses_of_called: Option<Vec<Use>>,
+    /// Of `lines`, the ones that ran after the last one of `called` ended.
+    pub after: Lines,
 }
 
 /// What the check saw in a step, and at the time of the calls of its `during`.
@@ -230,6 +256,13 @@ pub struct Uses {
 }
 
 impl FaultStep {
+    /// The line ran after the last one of `called` ended, so it did nothing before that.
+    pub fn is_after(&self, file: &str, line: u32) -> bool {
+        self.after
+            .get(file)
+            .is_some_and(|after| after.contains(&line))
+    }
+
     /// What the function with these types and these calls does not say of the things that are
     /// broken: with nothing here, a line of the step can count for it.
     pub fn not_said(
@@ -238,10 +271,20 @@ impl FaultStep {
         calls: &BTreeSet<String>,
     ) -> Vec<(&Broken, &By)> {
         let is_said = |what: &Broken, by: &By| {
-            matches!(what, Broken::Call(id) if calls.contains(id)) || !by.types.is_disjoint(types)
+            let is_call = matches!(what, Broken::Call(id) if calls.contains(id));
+            is_call || matches!(what, Broken::Ended(_)) || !by.types.is_disjoint(types)
         };
         let broken = self.broken.iter();
         broken.filter(|(what, by)| !is_said(what, by)).collect()
+    }
+
+    /// Of the services that the case has in `down`, the ones that none of these types says, each with
+    /// what the function needs.
+    pub fn down_with_no_type(&self, types: &BTreeSet<usize>) -> Vec<(&Broken, String)> {
+        let broken = self.broken.iter();
+        let down =
+            broken.filter(|(what, by)| self.down.contains(what) && by.types.is_disjoint(types));
+        down.map(|(what, _)| (what, what.needs())).collect()
     }
 }
 
@@ -270,10 +313,10 @@ pub fn not_of_it(step: &FaultStep, what: &str) -> String {
 }
 
 /// Why lines that a function of `called` can have run do not count for the one of the case.
-/// `not_known`: one that can have run too, and the check has no code of it.
+/// `not_known`: one that can have run too, and the check does not know which lines it can run.
 pub fn can_be_of_called(step: &FaultStep, not_known: Option<&String>) -> String {
     let who = match not_known {
-        Some(id) => format!("`{id}`, whose code the check does not know,"),
+        Some(id) => format!("`{id}`, whose code or calls the check does not know,"),
         None => format!("{}, which `during` calls there,", called_in(step)),
     };
     format!(
@@ -342,10 +385,11 @@ fn server(at: &str) -> Option<Thing> {
 }
 
 impl Record {
-    /// A step of the run as it is, with the types whose line ran. `case`: its name for the author.
+    /// A step of the run as it is, with the types whose line ran. `case`: its name for the author. For
+    /// `functions`, see [`FaultStep::functions`] and [`FaultStep::not_clear`].
     pub fn add(
         &mut self,
-        functions: &[String],
+        (functions, not_clear): (&[String], &BTreeSet<String>),
         case: (&Case, &str),
         step: &Step,
         types: &[Found],
@@ -356,7 +400,11 @@ impl Record {
         // The client of a server can keep an error. The SDK keeps none of a call: see below.
         let requests = case.mocks.iter().filter(|mock| mocks::is_http(mock));
         let requests = requests.filter_map(Broken::by);
-        for what in case.broken_things().into_iter().chain(requests) {
+        for what in case
+            .broken_things(&step.happened.ended)
+            .into_iter()
+            .chain(requests)
+        {
             let by = By::of(&what, name, types);
             self.broken.entry(what).or_insert(by);
         }
@@ -387,7 +435,7 @@ impl Record {
         let mut broken = self.broken.clone();
         let calls = case.mocks.iter().filter(|mock| !mocks::is_http(mock));
         let fails = case.faults.calls.iter().filter(|call| call.is_error());
-        let fails = fails.map(|call| Broken::Call(call.function.clone()));
+        let fails = fails.map(|call| Broken::of_call(&call.function, call.peer.as_ref()));
         for what in calls.filter_map(Broken::by).chain(fails) {
             let by = By::of(&what, name, types);
             broken.entry(what).or_insert(by);
@@ -403,6 +451,7 @@ impl Record {
         };
         self.steps.push(FaultStep {
             functions: functions.to_vec(),
+            not_clear: not_clear.clone(),
             called: case.faults.called().map(String::from).collect(),
             beside: step
                 .second
@@ -411,9 +460,17 @@ impl Record {
                 .collect(),
             case: name.to_string(),
             broken,
+            down: case.services_down().collect(),
             lines: snapshot.last.iter().filter_map(whole).collect(),
+            off: shared::off_of(step),
             uses: uses.step,
             uses_of_called: uses.called,
+            after: step
+                .after_second
+                .iter()
+                .flatten()
+                .map(|(file, lines)| (file.clone(), lines.iter().copied().collect()))
+                .collect(),
         });
     }
 

@@ -29,6 +29,7 @@ mod ended;
 mod hooks;
 mod kept;
 mod receiver;
+pub(super) mod shape;
 mod taken;
 mod tasks;
 
@@ -421,7 +422,7 @@ fn bounds_of<'a>(name: &str, scope: N<'a>) -> Option<(N<'a>, Vec<N<'a>>)> {
 }
 
 /// What gives a local name its value.
-enum Binding<'a> {
+pub(in crate::scan) enum Binding<'a> {
     /// A parameter of the function.
     Parameter(N<'a>),
     /// `let`, `if let`, `for`, `match`.
@@ -486,6 +487,8 @@ struct Search<'s, 'a> {
     /// The search is for this handler (see [`taken`]), with the values that it read.
     handler: Option<At<'a>>,
     taken: HashSet<(Span, bool)>,
+    /// The places in `code` of the functions that the code around the handler calls to make it.
+    makers: Vec<usize>,
 }
 
 impl<'a> Scanner<'a> {
@@ -504,6 +507,7 @@ impl<'a> Scanner<'a> {
             has_none: false,
             handler: None,
             taken: HashSet::new(),
+            makers: Vec::new(),
         }
     }
 
@@ -511,15 +515,39 @@ impl<'a> Scanner<'a> {
     /// around it: `h` of `RegisterFunction::new(move |x| h(x))`. None when the
     /// scan is not sure that it has each of them.
     pub(super) fn captured(&self, file: usize, handler: N<'a>) -> Option<Vec<At<'a>>> {
+        let (mut code, makers) = self.captured_and_makers(file, handler)?;
+        code.extend(makers);
+        Some(code)
+    }
+
+    /// [`Scanner::captured`]. The second list has the functions that the code around the handler only
+    /// calls: `make` of `let h = make(save); RegisterFunction::new(h)`.
+    pub(super) fn captured_and_makers(
+        &self,
+        file: usize,
+        handler: N<'a>,
+    ) -> Option<(Vec<At<'a>>, Vec<At<'a>>)> {
         let mut search = self.search();
         search.handler = Some((file, handler));
         search.taken(file, handler, true)?;
-        Some(search.code)
+        let makers = search.makers.iter().map(|&at| search.code[at]).collect();
+        let code = search.code.iter().enumerate();
+        let code = code.filter(|(at, _)| !search.makers.contains(at));
+        Some((code.map(|(_, &of)| of).collect(), makers))
     }
 
     /// The Rust name `name` is a parameter or a local variable where it is.
     pub(super) fn is_local(&self, name: N<'a>) -> bool {
         self.search().binding(name).is_some()
+    }
+
+    /// The closure of `let save = |note| ..`, when the name has no other value.
+    pub(super) fn closure_of(&self, name: N<'a>) -> Option<N<'a>> {
+        let search = self.search();
+        match search.binding(name).filter(|_| search.is_known_name(name)) {
+            Some(Binding::Value(value)) => Some(value),
+            _ => None,
+        }
     }
 
     /// See [`Search::names_of`].
@@ -1373,7 +1401,7 @@ impl<'a> Search<'_, 'a> {
 }
 
 /// The function item around a node: its parameters and its local names.
-fn enclosing_item(node: N) -> Option<N> {
+pub(super) fn enclosing_item(node: N) -> Option<N> {
     let mut function = enclosing_function(node, Lang::Rust);
     while let Some(f) = function.filter(|f| f.kind() != "function_item") {
         function = enclosing_function(f, Lang::Rust);

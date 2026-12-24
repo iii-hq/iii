@@ -1025,3 +1025,18 @@ fn the_lines_of_a_hook() {
         assert!(!has("w::f", line), "line {line}");
     }
 }
+
+/// A function that the handler runs too is no code of the hook alone.
+#[test]
+fn the_lines_that_only_a_hook_runs() {
+    let code = "iii.registerFunction('w::z', async (event) => {\n  return both(event)\n})\n\
+                iii.onObservationDeliver('w::z', async (call) => {\n  one(both(call))\n})\n\
+                function both(x) {\n  return x\n}\n\
+                function one(x) {\n  return x\n}\n";
+    let found = scan_of(&[("w.ts", &format!("{TS}{code}"))]);
+    let first = TS.lines().count() + 1;
+    let span = |from: usize| ("w.ts".to_string(), first + from, first + from + 2);
+    assert_eq!(found.hooks["w::z"], [span(3), span(9)]);
+    assert_eq!(found.functions["w::z"], [0, 3, 6, 9].map(span));
+    assert_eq!(found.hooks.len(), 1);
+}

@@ -181,6 +181,7 @@ mod tests {
                     snapshot: Some(Snapshot {
                         last: BTreeMap::from([("w.ts".to_string(), vec![line])]),
                         total: BTreeMap::from([("w.ts".to_string(), FileTotal::default())]),
+                        ..Snapshot::default()
                     }),
                     ..step
                 },

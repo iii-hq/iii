@@ -323,11 +323,15 @@ for (const file of gone) {
   console.error(`iii-fx-coverage: note: ${file} is gone, and no earlier snapshot has its text: its coverage is left out`)
 }
 
-const result = { last: {}, total: {}, off: {} }
+// The host finds the calls in them. A line that did not run is off as a whole.
+const offOf = (all) => all.filter((l) => l.max > 0).flatMap((l) => l.off.map(([from, end]) => [l.line, from + 1, end + 1]))
+
+const result = { last: {}, total: {}, last_off: {}, off: {} }
 for (const [file, counts] of Object.entries(last)) {
-  result.last[path.relative(root, file)] = linesOf(files[file], counts)
-    .filter((l) => l.max > 0)
-    .map((l) => l.line)
+  const all = linesOf(files[file], counts)
+  result.last[path.relative(root, file)] = all.filter((l) => l.max > 0).map((l) => l.line)
+  const off = offOf(all)
+  if (off.length > 0) result.last_off[path.relative(root, file)] = off
 }
 for (const [file, entry] of Object.entries(files)) {
   // With no line that is proof, it has only the number of its lines.
@@ -338,8 +342,7 @@ for (const [file, entry] of Object.entries(files)) {
     partly: all.filter((l) => l.min === 0 && l.max > 0).map((l) => [l.line, l.text]),
     not_run: all.filter((l) => l.max === 0).map((l) => [l.line, l.text]),
   }
-  // The host finds the calls in them. A line that did not run is off as a whole.
-  const off = all.filter((l) => l.max > 0).flatMap((l) => l.off.map(([from, end]) => [l.line, from + 1, end + 1]))
+  const off = offOf(all)
   if (off.length > 0) result.off[path.relative(root, file)] = off
 }
 // Once for each file: the host makes a warning of it.

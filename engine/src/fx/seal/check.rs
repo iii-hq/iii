@@ -27,6 +27,7 @@ use iii_sandbox_contract::{
 };
 
 use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 use super::listener::bearer;
 use super::{COMPOSE_PREFIX, SealBond, SealRegistry};
@@ -53,11 +54,6 @@ fn kept(id: &str) -> String {
 }
 
 impl SealRegistry {
-    /// Makes this the engine of a check: `token` opens every listener but the sealed one.
-    pub fn set_check_token(&self, token: TokenHash) {
-        let _ = self.check_token.set(token);
-    }
-
     /// Whether this is the engine of a check.
     pub(crate) fn is_check(&self) -> bool {
         self.check_token.get().is_some()
@@ -113,6 +109,13 @@ pub(crate) struct Refusal<'a> {
 }
 
 impl Engine {
+    /// Makes this the engine of a check: `token` opens every listener but the sealed one, and the
+    /// record has what the check reads.
+    pub(crate) fn set_check_token(&self, token: TokenHash) {
+        let _ = self.fx_seal.check_token.set(token);
+        self.calls.keep_names_only();
+    }
+
     /// [`Engine::sealed_allows`] for a worker of a check, past the functions that every sealed
     /// run may call:
     ///
@@ -203,13 +206,19 @@ impl Engine {
     }
 
     /// Records a message that a worker of a check sent.
-    pub(crate) fn record_sent(&self, worker: &WorkerConnection, message: SentMessage) {
+    pub(crate) fn record_sent(
+        &self,
+        worker: &WorkerConnection,
+        message: SentMessage,
+        answers: Option<Uuid>,
+    ) {
         let bond = worker.fx_seal.as_ref().filter(|bond| bond.check);
         if let Some(bond) = bond.filter(|_| self.calls.is_on()) {
             self.calls.record(CallEvent::Sent(Sent {
                 at_ms: calls_record::now_ms(),
                 worker: bond.worker.clone(),
                 message,
+                invocation_id: answers.map(|id| id.to_string()),
             }));
         }
     }

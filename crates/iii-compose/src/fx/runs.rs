@@ -27,24 +27,25 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use iii_fx_coverage::{FileTotal, NotCalled};
-use iii_fx_scan::START;
+use iii_fx_scan::{Risk, START};
 use indexmap::{IndexMap, IndexSet};
 
+use super::acts::Acts;
 use super::databases::Databases;
 use super::faults::record::{
-    FaultStep, can_be_of_called, does_not_count, is_beside_a_use, not_of_it,
+    Broken, FaultStep, can_be_of_called, does_not_count, is_beside_a_use, not_of_it,
 };
 use super::hide::Hidden;
 use super::json::{Json, Obj};
-use super::judge::{self, Found, Thing, covers, does, is_on_the_way, kind_of, not_seen};
-use super::list::{Fault, numbers_of, own_types};
+use super::judge::{self, Found, Thing, calls_of, covers, does, is_on_the_way, kind_of, not_seen};
+use super::list::{self, Fault, numbers_of, own_types};
 use super::places::resolved;
 use super::refusals::{Act, Did};
 use super::run::{
     Case, Coverage, Function, Lines, MockSums, OneRun, Plan, PrivateRun, RunError, RunResult,
     Start, Told, does_call, source_of, spans, take_background,
 };
-use super::shared::{self, Shown};
+use super::shared::{self, Open, Shown};
 
 /// The runs of a check, and what they are as one.
 #[derive(Clone, Debug, Default)]
@@ -90,7 +91,7 @@ pub struct Known<'a> {
     pub added: Added,
     /// The lines that ran only in the steps of others, and that do not count for the function (see
     /// [`super::shared`]).
-    pub not_its: Lines,
+    pub not_its: Open,
 }
 
 const OTHER_SCAN: &str = "the runs of the check have other effect types";
@@ -208,9 +209,12 @@ impl Runs {
             }
             out.written = Some(Box::new(written));
         }
-        // No owner counts, as when one run does not show it.
+        // No owner counts, and no file: each one says only what one of the two workers does.
         for (id, text) in other_owners {
             out.owners.shift_remove(&id);
+            for file in out.plan.files.values_mut() {
+                list::remove(file, &id);
+            }
             if out.run.mine.contains(&id) {
                 let functions = Some(vec![id]);
                 errors.push(Fault { text, functions });
@@ -231,7 +235,25 @@ impl Runs {
     }
 
     /// The sums, without what is of all the runs together.
-    fn of(each: Vec<OneRun>) -> Result<Runs, RunError> {
+    fn of(mut each: Vec<OneRun>) -> Result<Runs, RunError> {
+        let acts = each.first().map(|one| &one.plan);
+        let acts = acts.map(|plan| Acts::of(&plan.risks, &plan.implicit, &plan.flows));
+        let acts = acts.unwrap_or_default();
+        // Only these calls are calls that did not run.
+        for run in each.iter_mut().map(|one| &mut one.run) {
+            for step in &mut run.steps {
+                step.bare.retain(|id| run.shown.contains_key(id));
+                shared::only_acts(&mut step.off, &acts);
+            }
+            for step in &mut run.faults.steps {
+                shared::only_acts(&mut step.off, &acts);
+            }
+            let files = run.coverage.iter_mut().flat_map(|of| &mut of.files);
+            for (file, total) in files {
+                let calls = &mut total.not_called;
+                calls.retain(|call| acts.holds(file, call.line, call.column));
+            }
+        }
         let Some(first) = each.first() else {
             return Err(RunError::Driver("the check has no run".into()));
         };
@@ -673,14 +695,27 @@ impl Runs {
             }
         }
         let mut not_its = self.not_its(function_id, strict);
-        let added = match &coverage {
+        let mut added = match &coverage {
             Some(coverage) => self.added(function_id, coverage, &not_its),
             None => Added::default(),
         };
+        let down = self.down_with_no_type(function_id, &added.why_not);
+        added.why_not.extend(down);
         for ((_, file), lines) in &added.lines {
-            let lines = BTreeMap::from([(file.clone(), lines.clone())]);
-            shared::remove(&mut not_its, &lines);
+            if let Some(open) = not_its.get_mut(file) {
+                open.retain(|line, _| !lines.contains(line));
+            }
         }
+        // Another line than one that did not run for anybody: the coverage says that.
+        for (file, open) in &mut not_its {
+            let total = coverage
+                .as_ref()
+                .and_then(|coverage| coverage.files.get(file));
+            let not_run = total.into_iter().flat_map(|total| &total.not_run);
+            let not_run: BTreeSet<u32> = not_run.map(|(line, _)| *line).collect();
+            open.retain(|line, calls| calls.is_none() || !not_run.contains(line));
+        }
+        not_its.retain(|_, open| !open.is_empty());
         if !added.lines.is_empty()
             && let Some(coverage) = &mut coverage
         {
@@ -702,12 +737,54 @@ impl Runs {
         }
     }
 
+    /// What the function calls, and the types of all of them: they are in its chain.
+    fn chain_of(&self, function_id: &str) -> (BTreeSet<String>, BTreeSet<usize>) {
+        let called = does_call(
+            std::slice::from_ref(&function_id.to_string()),
+            &self.plan.project,
+        );
+        let is_its = |f: &String| f == function_id || called.contains(f);
+        let types = self.plan.types.iter().enumerate();
+        let types = types.filter(|(_, found)| found.functions.iter().any(is_its));
+        let types = types.map(|(t, _)| t).collect();
+        (called, types)
+    }
+
+    /// With its server down, a client can refuse the use by itself: no line and no record shows it. So
+    /// the function needs a type of each service that a case of its own has in `down`. `known`: the
+    /// reasons that the function has already.
+    fn down_with_no_type(&self, function_id: &str, known: &[String]) -> Vec<String> {
+        let Some(written) = &self.written else {
+            return vec![];
+        };
+        let (_, types) = self.chain_of(function_id);
+        let mut out: BTreeMap<&Broken, String> = BTreeMap::new();
+        for step in written.steps_of(function_id) {
+            if !step.functions.iter().any(|id| id == function_id) {
+                continue;
+            }
+            for (what, needs) in step.down_with_no_type(&types) {
+                if known.iter().any(|why| why.ends_with(&needs)) {
+                    continue;
+                }
+                out.entry(what).or_insert_with(|| {
+                    format!(
+                        "a client can refuse the use of a service in `down` by itself, which nobody \
+                         sees (case {}): the function needs {needs}",
+                        step.case
+                    )
+                });
+            }
+        }
+        out.into_values().collect()
+    }
+
     /// The lines of the function that no clean run has in full, or only for others (`not_its`), and
     /// that ran in full in a step of a case that breaks something. The step must be of a function that
     /// reaches the line: another line is the late work of an earlier case, or of a function that
     /// `during` calls. And it is of this function, or this function lists each use in it. For a
     /// function that states no effect, it is of this function.
-    fn added(&self, function_id: &str, clean: &Coverage, not_its: &Lines) -> Added {
+    fn added(&self, function_id: &str, clean: &Coverage, not_its: &Open) -> Added {
         let mut out = Added::default();
         let (Some(written), Some(handlers)) = (&self.written, &self.plan.handlers) else {
             return out;
@@ -719,46 +796,74 @@ impl Runs {
             let mut spans = spans.iter();
             spans.any(|(of, first, last)| of == file && (*first..=*last).contains(&(line as usize)))
         };
-        // What the function calls is in its chain.
-        let called = does_call(
-            std::slice::from_ref(&function_id.to_string()),
-            &self.plan.project,
-        );
-        let is_its = |f: &String| f == function_id || called.contains(f);
-        let types = self.plan.types.iter().enumerate();
-        let types = types.filter(|(_, found)| found.functions.iter().any(is_its));
-        let types: BTreeSet<usize> = types.map(|(t, _)| t).collect();
+        let (called, types) = self.chain_of(function_id);
         let went_well = self.run.faults.calls_of(function_id);
         let calls = &(&called | &went_well) | &written.run.faults.calls_of(function_id);
+        // What is open of each line: with no call, a step that ran the line in full closes it.
+        let mut left = not_its.clone();
+        for file in own.iter().map(|(file, ..)| file).collect::<BTreeSet<_>>() {
+            let Some(total) = clean.files.get(file).filter(|total| !total.unknown()) else {
+                left.remove(file);
+                continue;
+            };
+            let into = left.entry(file.clone()).or_default();
+            let partly = total.partly.iter().map(|(line, _)| (*line, None));
+            let calls = total.not_called.iter();
+            let calls = calls.map(|call| (call.line, Some(call.column)));
+            for (line, call) in partly.chain(calls) {
+                if is_in(own, file, line)
+                    && let Some(open) = into.entry(line).or_insert_with(|| Some(BTreeSet::new()))
+                {
+                    open.extend(call);
+                }
+            }
+            for (line, _) in &total.not_run {
+                if is_in(own, file, *line) {
+                    into.entry(*line).or_default();
+                }
+            }
+        }
+        // A line that ran in part does not lower the function, so no reason is of it. The part that did
+        // not run can have no effect when nothing on the line can, but for calls with a count.
+        let in_part = |(file, open): (&String, &BTreeMap<u32, Option<BTreeSet<u32>>>)| {
+            let has_counts = |line: u32| {
+                let risks = self.risks_at(own, file, line);
+                risks.iter().all(|risk| risk.is_call)
+            };
+            let lines = open.iter();
+            let lines = lines.filter(|(line, open)| {
+                open.as_ref().is_some_and(BTreeSet::is_empty) && has_counts(**line)
+            });
+            (file.clone(), lines.map(|(line, _)| *line).collect())
+        };
+        let in_part: Lines = left.iter().map(in_part).collect();
+        let is_in_part =
+            |file: &String, line: &u32| in_part.get(file).is_some_and(|of| of.contains(line));
         let mut counted = Lines::new();
         let mut why_not: Vec<(Lines, String)> = Vec::new();
+        // The first step that ran each line with a risk.
+        let mut hidden: BTreeMap<(String, u32), (&str, Vec<String>)> = BTreeMap::new();
         let is_bare = does(function_id, &self.plan.project).is_empty();
         for step in written.steps_of(function_id) {
-            let is_own = step.functions.iter().any(|id| id == function_id);
+            let is_own = step.functions.iter().any(|id| id == function_id)
+                && !step.not_clear.contains(function_id);
             if step.called.contains(function_id) || is_bare && !is_own {
                 continue;
             }
             let of_step = |file: &String, line: u32| {
-                let of_step = step.functions.iter().filter_map(|id| handlers.get(id));
-                own.iter().any(|(of, ..)| of == file)
-                    && is_in(own, file, line)
-                    && of_step.into_iter().any(|spans| is_in(spans, file, line))
+                let mut of_step = step.functions.iter().filter_map(|id| handlers.get(id));
+                of_step.any(|spans| is_in(spans, file, line))
             };
             let mut lines = Lines::new();
             for (file, ran) in &step.lines {
-                let Some(total) = clean.files.get(file).filter(|total| !total.unknown()) else {
-                    continue;
-                };
-                let open = total.partly.iter().chain(&total.not_run);
-                let open = open.map(|(line, _)| *line);
-                let open = open.chain(not_its.get(file).into_iter().flatten().copied());
-                let ran = open.filter(|line| ran.contains(line) && of_step(file, *line));
-                let ran: BTreeSet<u32> = ran.collect();
+                let open = left.get(file).into_iter().flat_map(BTreeMap::keys);
+                let ran = open.filter(|line| ran.contains(line) && of_step(file, **line));
+                let ran: BTreeSet<u32> = ran.copied().collect();
                 if !ran.is_empty() {
                     lines.insert(file.clone(), ran);
                 }
             }
-            // The coverage is of the whole step, and does not say which call ran a line.
+            // The coverage does not say which call ran a line of the time of the called function.
             if !step.called.is_empty() {
                 let mut of_called = Lines::new();
                 let ids = step.called.union(&step.beside).cloned();
@@ -766,11 +871,18 @@ impl Runs {
                 ids.extend(does_call(&ids, &self.plan.project));
                 // When one of them calls this function, its code is still its own.
                 ids.retain(|id| id != function_id);
-                let has_code = |id: &String| handlers.get(id).is_some_and(|of| !of.is_empty());
+                // With a call of an id that the scan does not know, it can run any function in the process.
+                let has_code = |id: &String| {
+                    handlers.get(id).is_some_and(|of| !of.is_empty())
+                        && !calls_of(id, &self.plan.types, &self.plan.sites).contains_key(&None)
+                };
                 let not_known = |id: &&String| self.run.mine.contains(*id) && !has_code(id);
                 let not_known = ids.iter().find(not_known);
                 for (file, lines) in &mut lines {
                     let can_run = |line: &u32| {
+                        if step.is_after(file, *line) {
+                            return false;
+                        }
                         let mut spans = ids.iter().filter_map(|id| handlers.get(id));
                         not_known.is_some() || spans.any(|spans| is_in(spans, file, *line))
                     };
@@ -799,23 +911,94 @@ impl Runs {
             }
             // With no type of this function, a type of the called one explains it, and nothing says so.
             if let Some(what) = shared::not_listed(&step.uses_of_called, function_id) {
-                why_not.push((lines, is_beside_a_use(step, what)));
-                continue;
+                let mut held = Lines::new();
+                for (file, lines) in &mut lines {
+                    let all = std::mem::take(lines).into_iter();
+                    let (after, rest) = all.partition(|line| step.is_after(file, *line));
+                    *lines = after;
+                    held.insert(file.clone(), rest);
+                }
+                why_not.push((held, is_beside_a_use(step, what)));
+            }
+            if !is_own {
+                let values = self.values_of(&mut lines);
+                if !values.is_empty() {
+                    let why = format!(
+                        "ran only with a fault in the case {}, and gives a value to other lines: add a \
+                         case of this function that runs it",
+                        step.case,
+                    );
+                    why_not.push((values, why));
+                }
             }
             for (file, lines) in &lines {
-                let known = counted.entry(file.clone()).or_default();
-                let new: BTreeSet<u32> = lines - known;
+                let Some(left) = left.get_mut(file) else {
+                    continue;
+                };
+                let mut new = BTreeSet::new();
+                for line in lines {
+                    let open = left.entry(*line).or_default();
+                    let before = open.clone();
+                    shared::ran(open, &step.off, file, *line);
+                    let risks = self.risks_at(own, file, *line);
+                    // A call that a clean run ran is no risk here.
+                    let risks = risks.iter().filter(|risk| match &before {
+                        Some(before) if risk.is_call => before.contains(&risk.column),
+                        _ => true,
+                    });
+                    let risks: Vec<&Risk> = risks.collect();
+                    if let Some(open) = open {
+                        open.extend(risks.iter().map(|risk| risk.column));
+                    }
+                    if !risks.is_empty() {
+                        let what = risks
+                            .iter()
+                            .map(|risk| format!("{} at {file}:{line}:{}", risk.what, risk.column));
+                        let first = hidden.entry((file.clone(), *line));
+                        first.or_insert_with(|| (&step.case, what.collect()));
+                    }
+                    if open.as_ref().is_some_and(BTreeSet::is_empty) {
+                        left.remove(line);
+                        new.insert(*line);
+                    }
+                }
                 if !new.is_empty() {
-                    known.extend(&new);
+                    counted.entry(file.clone()).or_default().extend(&new);
                     let into = out.lines.entry((step.case.clone(), file.clone()));
                     into.or_default().extend(new);
                 }
             }
         }
+        hidden.retain(|(file, line), _| {
+            let of_file = left.get(file);
+            of_file.is_some_and(|left| left.contains_key(line)) && !is_in_part(file, line)
+        });
+        let mut by_case: BTreeMap<&str, (Lines, Vec<String>)> = BTreeMap::new();
+        for ((file, line), (case, what)) in hidden {
+            let known = counted.entry(file.clone()).or_default();
+            known.insert(line);
+            let (lines, all) = by_case.entry(case).or_default();
+            lines.entry(file).or_default().insert(line);
+            all.extend(what);
+        }
+        for (case, (lines, mut what)) in by_case {
+            let more = what.len().saturating_sub(5);
+            what.truncate(5);
+            if more > 0 {
+                what.push(format!("{more} more"));
+            }
+            out.why_not.push(format!(
+                "{} ran only with a fault that the check made (case {case}), which can hide what \
+                 these do: {}. In `fails`, `\"times\": 1` can show it. To count, the line needs a \
+                 case that runs it with no fault",
+                shared::text_of(&lines),
+                what.join(", ")
+            ));
+        }
         for (mut lines, why) in why_not {
             for (file, lines) in &mut lines {
                 let known = counted.entry(file.clone()).or_default();
-                lines.retain(|line| known.insert(*line));
+                lines.retain(|line| !is_in_part(file, line) && known.insert(*line));
             }
             lines.retain(|_, lines| !lines.is_empty());
             if !lines.is_empty() {
@@ -849,6 +1032,74 @@ impl Runs {
             }
         }
         out
+    }
+
+    /// Takes the lines that give a value out of `lines`.
+    fn values_of(&self, lines: &mut Lines) -> Lines {
+        let mut out = Lines::new();
+        for (file, lines) in lines.iter_mut() {
+            let values = self.plan.values.get(file);
+            let gives = |line: &u32| values.is_none_or(|values| values.contains(line));
+            let of: BTreeSet<u32> = lines.iter().copied().filter(gives).collect();
+            lines.retain(|line| !of.contains(line));
+            if !of.is_empty() {
+                out.insert(file.clone(), of);
+            }
+        }
+        lines.retain(|_, lines| !lines.is_empty());
+        out
+    }
+
+    /// As [`shared::ran`], for a step in which another function can have done what the check saw: what
+    /// can have an effect on the line stays open, but for what another step showed.
+    pub(super) fn ran_with_another(
+        &self,
+        own: &[(String, usize, usize)],
+        open: &mut Option<BTreeSet<u32>>,
+        off: &shared::Calls,
+        (file, line): (&str, u32),
+    ) {
+        let before = open.clone();
+        shared::ran(open, off, file, line);
+        let mut acts = self.all_risks_at(own, file, line);
+        acts.retain(|risk| match &before {
+            Some(before) if risk.is_call => before.contains(&risk.column),
+            Some(before) => !before.is_empty(),
+            None => true,
+        });
+        if let Some(open) = open {
+            open.extend(acts.iter().map(|risk| risk.column));
+        }
+    }
+
+    /// What the line can do that a fault can hide: not one operation.
+    fn risks_at(&self, own: &[(String, usize, usize)], file: &str, line: u32) -> Vec<Risk> {
+        let mut risks = self.all_risks_at(own, file, line);
+        risks.retain(|risk| !risk.is_operation);
+        risks
+    }
+
+    /// What the line can do. `own`: the lines of a function. A call of code that is all in them is no
+    /// risk: each line of it counts by itself, or not.
+    fn all_risks_at(&self, own: &[(String, usize, usize)], file: &str, line: u32) -> Vec<Risk> {
+        let Some(risks) = self.plan.risks.get(file) else {
+            return vec![Risk {
+                line,
+                column: 1,
+                what: "code that the scan does not know".into(),
+                is_call: false,
+                own: vec![],
+                is_operation: false,
+            }];
+        };
+        let first = risks.partition_point(|risk| risk.line < line);
+        let its = risks[first..].iter().take_while(|risk| risk.line == line);
+        let is_own = |(of, first, last): &(String, usize, usize)| {
+            let mut own = own.iter();
+            own.any(|(file, from, to)| file == of && from <= first && last <= to)
+        };
+        let is_risk = |risk: &&Risk| risk.own.is_empty() || !risk.own.iter().all(is_own);
+        its.filter(is_risk).cloned().collect()
     }
 }
 
@@ -1530,6 +1781,55 @@ mod tests {
             ..of(&[], &[], &[(1, 5)])
         };
         assert_eq!(total(std::slice::from_ref(&unknown)), unknown);
+    }
+
+    /// `len.map_err(|e| refused(e))?`, where `refused` only makes an error.
+    #[test]
+    fn a_call_that_can_do_nothing_is_no_call_that_did_not_run() {
+        let total = |acts: &[(u32, u32)]| {
+            let one = one(|one| {
+                let risk = |&(line, column): &(u32, u32)| Risk {
+                    line,
+                    column,
+                    what: "save".into(),
+                    is_call: true,
+                    own: vec![],
+                    is_operation: false,
+                };
+                let risks = acts.iter().map(risk).collect();
+                one.plan.risks = [("a.rs".to_string(), risks)].into();
+                let errors = std::iter::once((1, 1)..(9, 1)).collect();
+                let flow = iii_fx_scan::ValueFlow {
+                    errors,
+                    ..Default::default()
+                };
+                one.plan.flows = [("a.rs".to_string(), flow)].into();
+                let call = |(line, column)| NotCalled {
+                    line,
+                    column,
+                    name: "refused".into(),
+                    code: "".into(),
+                };
+                let total = FileTotal {
+                    lines: 3,
+                    ran: 3,
+                    not_called: [(1, 5), (1, 20), (2, 9)].map(call).into(),
+                    ..FileTotal::default()
+                };
+                one.run.coverage = Some(Coverage {
+                    tool: iii_fx_coverage::Tool::Llvm,
+                    files: BTreeMap::from([("a.rs".into(), total)]),
+                });
+            });
+            let runs = Runs::new(vec![one]).expect("a run");
+            let total = runs.run.coverage.expect("the coverage").files["a.rs"].clone();
+            let not_run = total.not_run.iter().map(|(line, _)| *line);
+            let calls = total.not_called.iter().map(|call| (call.line, call.column));
+            (not_run.collect::<Vec<_>>(), calls.collect::<Vec<_>>())
+        };
+        assert_eq!(total(&[]), (vec![], vec![]));
+        assert_eq!(total(&[(1, 20)]), (vec![1], vec![(1, 20)]));
+        assert_eq!(total(&[(2, 1)]), (vec![], vec![]));
     }
 
     /// With no entry, and with one that the coverage does not have, the function can have run.

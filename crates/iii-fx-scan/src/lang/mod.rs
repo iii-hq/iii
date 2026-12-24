@@ -41,7 +41,7 @@ use std::collections::{HashMap, HashSet};
 use anyhow::Result;
 
 use crate::source::elements;
-use crate::tree::{N, called, object_of, starts_upper, strip_chars, text, unquote};
+use crate::tree::{N, called, keyed, object_of, starts_upper, strip_chars, text, unquote};
 use crate::value::{Dict, Value};
 use crate::{Bindings, HELPER_STEPS};
 
@@ -246,14 +246,37 @@ impl Lang {
         match self {
             Lang::JavaScript => &[
                 "function_declaration",
+                "generator_function_declaration",
                 "arrow_function",
                 "function_expression",
+                "generator_function",
                 "method_definition",
                 "function",
             ],
             Lang::Python => &["function_definition", "lambda"],
             Lang::Go => &["function_declaration", "method_declaration", "func_literal"],
             Lang::Rust => &["function_item", "closure_expression"],
+        }
+    }
+
+    /// Code that can go on for a long time after the lines before it ran: the loops, and in Rust the
+    /// `async` blocks, which a function gives to a task.
+    pub(crate) fn loop_types(self) -> &'static [&'static str] {
+        match self {
+            Lang::JavaScript => &[
+                "for_statement",
+                "for_in_statement",
+                "while_statement",
+                "do_statement",
+            ],
+            Lang::Python => &["for_statement", "while_statement"],
+            Lang::Go => &["for_statement"],
+            Lang::Rust => &[
+                "async_block",
+                "for_expression",
+                "loop_expression",
+                "while_expression",
+            ],
         }
     }
 
@@ -426,6 +449,14 @@ impl Lang {
             Lang::Rust => rust::unwrap(node),
             _ => node,
         }
+    }
+
+    /// The id in a side of an observer, and its `args`: of an object, or of the builder of Rust.
+    /// `None`: the side is an id by itself.
+    pub(crate) fn side_of_observer<'a>(self, side: N<'a>) -> Option<(N<'a>, Option<N<'a>>)> {
+        let id = keyed(side, &["function_id", "FunctionID"]);
+        let of_object = id.map(|id| (id, keyed(side, &["args", "Args"])));
+        of_object.or_else(|| rust::side_of_observer(side).filter(|_| self == Lang::Rust))
     }
 
     /// The name a call calls: `save` in save(x), self.save(x), mod::save(x).

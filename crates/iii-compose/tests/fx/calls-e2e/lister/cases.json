@@ -1,0 +1,102 @@
+{
+  "cases": [
+    {
+      "function": "lister::own"
+    },
+    {
+      "function": "lister::own",
+      "name": "with a mock",
+      "mocks": [
+        {
+          "type": "function",
+          "function": "engine::observers::list",
+          "response": {
+            "result": {
+              "observers": [
+                {
+                  "id": "one"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "function": "lister::other",
+      "name": "with a mock",
+      "mocks": [
+        {
+          "type": "function",
+          "function": "engine::observers::list",
+          "response": {
+            "result": {
+              "observers": [
+                {
+                  "id": "one"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "function": "lister::none",
+      "name": "with a mock",
+      "mocks": [
+        {
+          "type": "function",
+          "function": "engine::observers::list",
+          "response": {
+            "result": {
+              "observers": [
+                {
+                  "id": "one"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "function": "lister::tenant",
+      "name": "with a mock",
+      "mocks": [
+        {
+          "type": "function",
+          "function": "engine::observers::list",
+          "response": {
+            "result": {
+              "observers": [
+                {
+                  "id": "one"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "function": "lister::queued",
+      "name": "with a mock",
+      "mocks": [
+        {
+          "type": "function",
+          "function": "engine::observers::list",
+          "response": {
+            "result": {
+              "observers": [
+                {
+                  "id": "one"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

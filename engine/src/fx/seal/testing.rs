@@ -188,7 +188,7 @@ pub(crate) const CHECK_TOKEN: &str = "the-token-of-the-check";
 /// [`enable`], as the engine of an `fx::check`.
 pub(crate) fn enable_check(engine: &Engine) {
     enable(engine);
-    engine.fx_seal.set_check_token(TokenHash::of(CHECK_TOKEN));
+    engine.set_check_token(TokenHash::of(CHECK_TOKEN));
 }
 
 /// Arms `worker` as a worker of a check, in `default`, with its name as its entry.

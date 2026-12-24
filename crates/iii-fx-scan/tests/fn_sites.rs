@@ -34,14 +34,22 @@ fn read_bindings(file: &Path) -> Bindings {
 /// The scan of `workers/fn/<name>`, with the worker name `name`, as JSON text
 /// equals `expected`. A blessed file is written again with `FX_SCAN_BLESS=1`.
 /// A file of the reference scanner has no `inferred`: the scan is compared
-/// without it. No file has `entries` or `bodies`. Returns the scan.
+/// without it, and without the fields that no file has. Returns the scan.
 fn assert_golden(name: &str, bindings: Option<&Bindings>, expected: &str, blessed: bool) -> Scan {
     let root = fixtures();
     let folder = root.join("workers/fn").join(name);
     let found = scan_worker(&folder, bindings, Some(name)).expect("the scan");
     let mut compared = Scan {
         entries: BTreeMap::new(),
+        called: BTreeMap::new(),
         bodies: BTreeMap::new(),
+        risks: BTreeMap::new(),
+        parts: BTreeMap::new(),
+        hooks: BTreeMap::new(),
+        values: BTreeMap::new(),
+        flows: BTreeMap::new(),
+        implicit: BTreeMap::new(),
+        unread_sources: Default::default(),
         ..found.clone()
     };
     if !blessed {

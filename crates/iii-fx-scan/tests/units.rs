@@ -34,10 +34,17 @@ fn worker(name: &str, files: &[(&str, &str)]) -> PathBuf {
     folder
 }
 
-/// `tests/bodies.rs` has the tests of `bodies`.
+/// `tests/bodies.rs` has the tests of `bodies`, and `tests/entries.rs` the ones of `called`.
 fn scan_json(folder: &Path) -> Value {
     let mut found = scan(folder, None).expect("the scan");
     found.bodies.clear();
+    found.called.clear();
+    found.risks.clear();
+    found.parts.clear();
+    found.hooks.clear();
+    found.values.clear();
+    found.flows.clear();
+    found.implicit.clear();
     serde_json::to_value(found).expect("JSON")
 }
 
@@ -1061,6 +1068,27 @@ fn observer_target_object() {
     );
 }
 
+/// `iii.observe(changes(), 'w::b')`: the scan does not know which function `w::b` observes.
+#[test]
+fn the_target_of_an_observer_with_no_known_source() {
+    let folder = worker(
+        "observer-no-source",
+        &[(
+            "worker.ts",
+            "iii.observe(changes(), 'audit::run')\n\
+             iii.observe({ filters: {} }, { function_id: 'audit::paid' })\n\
+             iii.observe('orders::paid', 'audit::all')\n\
+             iii.observe(changes(), target())\n",
+        )],
+    );
+    let found = scan_json(&folder);
+    assert_eq!(
+        found["unread_sources"],
+        json!(["audit::paid", "audit::run"])
+    );
+    assert_eq!(found["observers"].as_array().map(Vec::len), Some(1));
+}
+
 /// The source of an observer is the own `function_id` of the object, and not
 /// the `function_id` of a value in it.
 #[test]
@@ -1093,6 +1121,85 @@ fn observer_source_with_a_type_assertion() {
     let found = scan_json(&folder);
     assert_eq!(found["observers"][0]["source"], json!("http::on-request"));
     assert_eq!(found["observers"][0]["target"], json!("orders::create"));
+}
+
+/// Rust: the SDK gives `Source::function(id)`, with more calls after it. The observer can be in a closure
+/// that a function of the worker gives to a helper.
+#[test]
+fn observers_of_a_rust_worker() {
+    let main = r#"
+mod hook;
+use iii_sdk::{self as sdk, Capture, RegisterFunction, Source, Source as From, Target};
+const UPDATED: &str = "configuration::on-updated";
+fn apply(iii: &IIIClient, slot: &Slot, on: bool) {
+    slot.reconcile(on, || {
+        iii.observe(
+            Source::function(hook::PRE_GENERATE).args(hook::args()),
+            hook::GUIDANCE,
+        )
+    });
+}
+async fn reload(state: State) { apply(&state.iii, &state.slot, true); }
+fn main() {
+    iii.register_function("w::on-change", RegisterFunction::new_async(reload));
+    iii.observe(
+        iii_sdk::Source::function(UPDATED.to_string()).filters(json!({})).capture([Capture::Output]),
+        Target::function("w::on-change").namespace("x"),
+    );
+    iii.observe("orders::paid", "w::paid");
+    iii.observe(UPDATED, String::from("w::updated"));
+    iii.observe(source_of(UPDATED), "w::no-source");
+    iii.observe(Source::other("a::b"), "w::no-function");
+    iii.observe(sdk::Source::function("a::as"), "w::as");
+    iii.observe(From::function("a::from"), "w::from");
+    iii.observe("paid", "w::no-colons");
+    iii.observe(own::Source::function("a::own"), "w::own");
+    metrics.observe("requests", "POST");
+}
+mod own {
+    pub struct Source;
+    impl Source { pub fn function(id: &str) -> String { format!("other::{id}") } }
+    fn start(iii: &IIIClient) { iii.observe(Source::function("a::in-own"), "w::own"); }
+}
+"#;
+    let hook = r#"
+pub const PRE_GENERATE: &str = "harness::on-pre-generate";
+pub const GUIDANCE: &str = "w::guidance";
+pub fn args() -> Value { json!({}) }
+"#;
+    let folder = worker("observer-rust", &[("main.rs", main), ("hook.rs", hook)]);
+    let found = scan_json(&folder);
+    assert_eq!(
+        found["unread_sources"],
+        json!(["w::no-colons", "w::no-function", "w::no-source", "w::own"])
+    );
+    let found = found["observers"].as_array().expect("the observers");
+    let found = found.iter().map(|o| {
+        let functions = o["functions"].as_array().expect("the functions");
+        let functions = functions
+            .iter()
+            .map(|id| id.as_str().unwrap())
+            .collect::<Vec<_>>();
+        let text = |key: &str| o[key].as_str().unwrap();
+        format!(
+            "{} -> {} {} {}",
+            text("source"),
+            text("target"),
+            text("args"),
+            functions.join(",")
+        )
+    });
+    assert_eq!(
+        found.collect::<Vec<_>>(),
+        [
+            "harness::on-pre-generate -> w::guidance hook::args() w::on-change",
+            "configuration::on-updated -> w::on-change  start",
+            "orders::paid -> w::paid  start",
+            "configuration::on-updated -> w::updated  start",
+            "a::as -> w::as  start",
+            "a::from -> w::from  start",
+        ]
+    );
 }
 
 /// A folder under the worker that the scan cannot read is an error, as a file is.

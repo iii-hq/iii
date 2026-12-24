@@ -48,6 +48,7 @@ const BEHIND: [(&str, &[&str]); 3] = [
 const LOCKS: [&str; 5] = ["get_mut", "into_inner", "lock", "read", "write"];
 /// The lists for JavaScript and TypeScript, as `String(x)` and `new Error(text)`.
 const JS_VALUES: [&str; 2] = ["Error", "String"];
+/// One that changes its value must be in `CHANGES` of `scan/values.rs` too.
 const JS_METHODS: [&str; 4] = ["endsWith", "startsWith", "toString", "trim"];
 
 /// Nothing but its count shows that a call of a deeper expression ran.
@@ -55,7 +56,7 @@ const MOST_DEEP: usize = 256;
 
 /// The names that the worker gives to its functions and macros (`save`, `save!`).
 #[derive(Debug, Default, PartialEq, Eq)]
-pub struct Own(BTreeSet<String>);
+pub struct Own(pub(crate) BTreeSet<String>);
 
 /// A call that can have an effect.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,13 +140,16 @@ fn language(path: &Path) -> Option<&'static str> {
 }
 
 impl Own {
-    fn has(&self, name: &str) -> bool {
+    pub(crate) fn has(&self, name: &str) -> bool {
         self.0.contains(name)
     }
 
-    /// The call is on the lists for Rust. Its name is `.clone` for a method, and else a path.
     fn lists(&self, call: &CallPlace) -> bool {
-        let name = call.name.as_str();
+        self.is_value(&call.name)
+    }
+
+    /// The call is on the lists for Rust. Its name is `.clone` for a method, and else a path.
+    pub(crate) fn is_value(&self, name: &str) -> bool {
         if let Some(path) = name.strip_suffix('!') {
             let (of, name) = path.rsplit_once("::").unwrap_or(("std", path));
             let of = of.trim_start_matches("::");
@@ -160,16 +164,20 @@ impl Own {
     }
 
     fn lists_js(&self, call: &CallPlace) -> bool {
-        match call.name.strip_prefix('.') {
+        self.is_js_value(&call.name)
+    }
+
+    pub(crate) fn is_js_value(&self, name: &str) -> bool {
+        match name.strip_prefix('.') {
             Some(name) => JS_METHODS.contains(&name) && !self.has(name),
-            None => JS_VALUES.contains(&call.name.as_str()) && !self.has(&call.name),
+            None => JS_VALUES.contains(&name) && !self.has(name),
         }
     }
 }
 
 /// The names of functions and macros in a Rust file. A macro of a list that comes from another
 /// crate than its own (`use logs::format;`) is one of them.
-fn rust_names(root: N, own: &mut BTreeSet<String>) {
+pub(crate) fn rust_names(root: N, own: &mut BTreeSet<String>) {
     for node in root.walk() {
         match node.kind() {
             "function_item" | "function_signature_item" => {
@@ -216,7 +224,7 @@ fn rust_names(root: N, own: &mut BTreeSet<String>) {
 }
 
 /// The names that a JavaScript or TypeScript file gives to anything.
-fn js_names(root: N, own: &mut BTreeSet<String>) {
+pub(crate) fn js_names(root: N, own: &mut BTreeSet<String>) {
     for node in root.walk() {
         let names = ["name", "alias", "key", "pattern"].map(|name| node.field(name));
         own.extend(names.into_iter().flatten().map(N::text));
@@ -242,7 +250,11 @@ fn js_calls(root: N) -> Calls {
         let of = match node.kind() {
             "call_expression" => node.field("function"),
             "new_expression" => node.field("constructor"),
-            "await_expression" => Some(node),
+            "await_expression" | "yield_expression" => Some(node),
+            "for_in_statement" => {
+                let waits = node.children().iter().any(|n| n.is(&["await"]));
+                waits.then_some(node)
+            }
             _ => None,
         };
         let Some(mut of) = of else { continue };
@@ -255,6 +267,8 @@ fn js_calls(root: N) -> Calls {
         }
         let (name, at) = match of.kind() {
             "await_expression" => ("await".to_string(), of),
+            "yield_expression" => ("yield".to_string(), of),
+            "for_in_statement" => ("for await".to_string(), of),
             "member_expression" => {
                 let name = of.field("property").unwrap_or(of);
                 (format!(".{}", name.text()), name)
@@ -271,7 +285,7 @@ fn js_calls(root: N) -> Calls {
 }
 
 /// The name of an expression that is called: its text, when it is a name.
-fn short(node: N) -> String {
+pub(crate) fn short(node: N) -> String {
     let name: String = node.text().split_whitespace().collect();
     match name.len() <= 80 && !name.contains(['(', '{', '|']) {
         true => name,
@@ -485,42 +499,12 @@ impl<'a> Reader<'a> {
             Some(of) if !of.is(&["scoped_identifier"]) => self.visit(of),
             _ => {}
         }
-        let arguments = node.field("arguments").filter(|_| !self.unlocks(node));
+        let arguments = node.field("arguments").filter(|_| !unlocks(node, self.own));
         if self.is_value(&name) {
             arguments.into_iter().for_each(|list| self.visit(list));
         } else {
             self.add(name, at, node, arguments);
         }
-    }
-
-    /// `store.lock().unwrap_or_else(|p| p.into_inner())`: the closure gives the value of a lock that
-    /// a panic left, and no case can make one.
-    fn unlocks(&self, node: N) -> bool {
-        let parts = || {
-            let (lock, method, arguments) = method_of(node)?;
-            let [closure] = arguments[..] else {
-                return None;
-            };
-            let parameters = closure.field("parameters")?.named_without(&["comment"]);
-            let [parameter] = parameters[..] else {
-                return None;
-            };
-            let (value, inner, none) = method_of(closure.field("body")?)?;
-            let is_closure = closure.is(&["closure_expression"])
-                && parameter.is(&["identifier"])
-                && value.is(&["identifier"])
-                && value.text() == parameter.text();
-            let (_, by, nothing) = method_of(lock)?;
-            let names = method == "unwrap_or_else" && inner == "into_inner";
-            Some(
-                names
-                    && is_closure
-                    && LOCKS.contains(&by.as_str())
-                    && none.is_empty()
-                    && nothing.is_empty(),
-            )
-        };
-        !self.own.has("into_inner") && parts() == Some(true)
     }
 
     /// `Error::Handler` of `Error::Handler(text)`.
@@ -608,6 +592,34 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// `store.lock().unwrap_or_else(|p| p.into_inner())`: the closure gives the value of a lock that
+/// a panic left, and no case can make one.
+pub(crate) fn unlocks(node: N, own: &Own) -> bool {
+    let parts = || {
+        let (lock, method, arguments) = method_of(node)?;
+        let [closure] = arguments[..] else {
+            return None;
+        };
+        let parameters = closure.field("parameters")?.named_without(&["comment"]);
+        let [parameter] = parameters[..] else {
+            return None;
+        };
+        let (value, inner, none) = method_of(closure.field("body")?)?;
+        let is_closure = closure.is(&["closure_expression"])
+            && parameter.is(&["identifier"])
+            && value.is(&["identifier"])
+            && value.text() == parameter.text();
+        let names = method == "unwrap_or_else" && inner == "into_inner";
+        Some(names && is_closure && is_lock(lock) && none.is_empty())
+    };
+    !own.has("into_inner") && parts() == Some(true)
+}
+
+/// `store.lock()`, with a method that says that a panic left the lock.
+pub(crate) fn is_lock(call: N) -> bool {
+    method_of(call).is_some_and(|(_, by, nothing)| LOCKS.contains(&&*by) && nothing.is_empty())
+}
+
 /// The value, the method and the arguments of `value.method(..)`.
 fn method_of(call: N) -> Option<(N, String, Vec<N>)> {
     let of = call
@@ -619,7 +631,7 @@ fn method_of(call: N) -> Option<(N, String, Vec<N>)> {
 }
 
 /// The name of a call, with the node of its last part: `.save` for a method, else its path.
-fn name_of(call: N) -> Option<(String, N)> {
+pub(crate) fn name_of(call: N) -> Option<(String, N)> {
     if !call.is(&["call_expression"]) {
         return None;
     }
@@ -660,7 +672,7 @@ fn called(mut node: N) -> Option<Place> {
 }
 
 /// The token `await` of `x.await`.
-fn await_of(node: N) -> Option<N> {
+pub(crate) fn await_of(node: N) -> Option<N> {
     node.children()
         .into_iter()
         .rfind(|token| token.is(&["await"]))

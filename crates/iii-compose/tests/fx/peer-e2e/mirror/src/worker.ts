@@ -22,6 +22,27 @@ iii.registerFunction('mirror::get', async ({ here }: { here?: boolean } = {}) =>
   return { store: 'here' }
 })
 
+let version = 0
+
+/** Two lines run only when the call to the store waits, and when it fails. */
+iii.registerFunction('mirror::read', async () => {
+  const before = version
+  try {
+    await asked('hello', {})
+  } catch {
+    return { read: 'no store' }
+  }
+  if (version !== before) {
+    return { read: 'a change' }
+  }
+  return { read: version }
+})
+
+iii.registerFunction('mirror::change', async () => {
+  version += 1
+  return asked('hello', {})
+})
+
 /** The case passes only when the store ran, with the configuration of the peer. */
 iii.registerFunction('mirror::ask', async () => {
   const answer = await asked('get', {})
@@ -39,6 +60,9 @@ iii.registerFunction('mirror::word', async () => {
 })
 
 iii.registerFunction('mirror::silent', async () => askedInSilence('get', {}))
+
+/** In its case, `mirror::change` runs too. That one has the type. */
+iii.registerFunction('mirror::beside', async () => askedInSilence('get', {}))
 
 /** The store sends its event after the answer. */
 iii.registerFunction('mirror::later', async ({ key }: { key: string }) => asked('later', { key }))

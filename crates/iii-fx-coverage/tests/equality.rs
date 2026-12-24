@@ -74,6 +74,9 @@ fn source_of(worker: &str) -> impl Fn(&str) -> Vec<String> {
 
 /// The snapshot without its calls: validate.py does not have them.
 fn without_calls(mut snapshot: Option<Snapshot>) -> Option<Snapshot> {
+    if let Some(snapshot) = &mut snapshot {
+        snapshot.not_called.clear();
+    }
     for total in snapshot.iter_mut().flat_map(|one| one.total.values_mut()) {
         total.not_called.clear();
     }

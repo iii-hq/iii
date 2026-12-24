@@ -46,9 +46,10 @@ use serde_json::{Value, json};
 use super::boundary::{self, Boundary, Chosen, HostProbe, SandboxChoice};
 use super::build::{self, Built, Host, Kind, ProjectLibrary, Request};
 use super::builder::{self, Job};
+use super::call_faults;
 use super::call_faults::relay::{Relay, Stopped};
 use super::call_faults::settle::{LIMITS, settle};
-use super::caller::{Observers, Through};
+use super::caller::{Connection, Observers, Through};
 use super::clients::{self, Alias, Library};
 use super::env;
 use super::error::FxError;
@@ -61,7 +62,7 @@ use super::json::{Json, Obj, py_str};
 use super::judge::Ran as RanLines;
 use super::list::Checked;
 use super::loopback;
-use super::mocks::{FunctionMocks, Mocks, file_mocks};
+use super::mocks::{Destination, FunctionMocks, Mocks, file_mocks};
 use super::observe::{self, Observe};
 use super::own;
 use super::peer;
@@ -70,14 +71,15 @@ use super::places::{Given, over};
 use super::refusals::Refusals;
 use super::report::Progress;
 use super::run::{
-    self, CallFrom, Case, DbSeen, Driver, FileChange, Flow, NO_ANSWER, Run as CaseRun, RunError,
-    Second, Started, Step, TOO_LARGE, publication_detail, recorded_identity,
+    self, CallFrom, Case, DbSeen, Driver, FileChange, Flow, NO_ANSWER, OwnConnection,
+    Run as CaseRun, RunError, Second, Started, Step, TOO_LARGE, publication_detail,
+    recorded_identity,
 };
 use super::runs::add_text;
 use super::source::{links_not_uploaded, not_uploaded, unlisted};
 use super::stack::{
-    self, CallParts, CallsReader, IMAGES, Options, RecordedCall, SHORT, Sandbox, Stack, WORKER_UP,
-    calls_of, set_mocks,
+    self, CLIENT_NAME, CallParts, CallsReader, IMAGES, Options, RecordedCall, SHORT, Sandbox,
+    Stack, WORKER_UP, calls_of, set_mocks,
 };
 use super::take::Answers;
 use super::target::{self, BINARY_IMAGE, FIRST_RUN, Member, Run, Target};
@@ -997,12 +999,16 @@ pub struct Live {
     supervisor: Option<Arc<Supervisor>>,
     /// A case makes a call of the worker fail or wait.
     has_relay: bool,
+    /// The peers that need one too.
+    relayed: BTreeSet<Destination>,
     /// What the worker under test dials then, in place of the engine.
     relay: Option<Relay>,
     /// The function ids of the cases: the target is up when it has them.
     case_ids: Vec<String>,
     /// The functions that a step of `during` calls.
     called: BTreeSet<String>,
+    /// The connections of their own, each with its case.
+    connections: Vec<(String, OwnConnection)>,
     test: Given,
     /// The `files` of the run.
     files: Vec<Placed>,
@@ -1045,8 +1051,12 @@ impl Live {
             .unwrap_or_default();
         let mut case_ids: Vec<String> = Vec::new();
         let mut called = BTreeSet::new();
+        let mut connections = Vec::new();
         for case in &target.cases.cases {
             called.extend(case.faults.called().map(str::to_string));
+            if let Some(CallFrom::Own(own)) = &case.caller {
+                connections.push((case.name.clone(), own.clone()));
+            }
             if !case_ids.contains(&case.function) {
                 case_ids.push(case.function.clone());
             }
@@ -1079,9 +1089,14 @@ impl Live {
             has_faults: loopback || faults().any(Faults::has_program),
             supervisor: None,
             has_relay: faults().any(Faults::has_relay),
+            relayed: faults()
+                .flat_map(Faults::peers)
+                .map(|(_, at)| at.clone())
+                .collect(),
             relay: None,
             case_ids,
             called,
+            connections,
             test: target.cases.test.clone(),
             files: target.cases.files.clone(),
             progress,
@@ -1228,11 +1243,13 @@ impl Live {
         set_mocks(stack.client(), &self.function_mocks).await?;
         self.fixtures.peers.open(&self.mocks).await?;
         if self.has_relay {
-            let relay = Relay::start(stack.guest_port()).await;
-            let relay = relay.map_err(|error| FxError::EngineFailed {
-                message: format!("the relay to the engine of the check did not start: {error}."),
+            let bad = |error: std::io::Error| FxError::EngineFailed {
+                message: format!("a relay to an engine of the check did not start: {error}."),
                 log: None,
-            })?;
+            };
+            let relay = Relay::start(stack.guest_port()).await.map_err(bad)?;
+            let peers = &mut self.fixtures.peers;
+            peers.relay(&relay, &self.relayed).await.map_err(bad)?;
             self.vms[self.at].dials = Some(relay.port);
             self.relay = Some(relay);
         }
@@ -1459,6 +1476,26 @@ impl Live {
         for function_id in &self.called {
             own::by_record(&self.calls, &self.target, function_id)?;
         }
+        for (case, own) in &self.connections {
+            let name = own.name.as_ref();
+            let is_worker = |name: &&String| self.workers.iter().any(|by| by.name == **name);
+            let from = own.from_function.as_ref();
+            let taken = (name.filter(is_worker))
+                .or(from.filter(|from| self.calls.is_worker_function(from)));
+            if let Some(taken) = taken {
+                return Err(FxError::bad(format!(
+                    "case `{case}`: the `connection` of its `caller` has `{taken}`, which is of a worker \
+                     of this run."
+                )));
+            }
+        }
+        // The caller of each case that says no other one.
+        let asked = json!({ "name": CLIENT_NAME });
+        if let Ok(check) = stack.call("engine::workers::info", asked, SHORT).await
+            && let Some(id) = check["worker"]["id"].as_str()
+        {
+            self.answers.hide_caller(id);
+        }
         Ok(started)
     }
 
@@ -1523,6 +1560,23 @@ impl Live {
             None => None,
         };
         self.calls.during(Some(run.function));
+        let mut own = None;
+        if let Some(CallFrom::Own(as_given)) = &run.case.caller {
+            let opened = Connection::open(stack, as_given).await;
+            let opened = opened.map_err(|why| {
+                FxError::bad(stack.hide(format!(
+                    "case `{}`: the check cannot open its connection: {why}.",
+                    run.case.name
+                )))
+            });
+            own = Some(opened?);
+        }
+        if let Some(own) = &own {
+            self.answers.hide_caller(&own.id);
+            if let Some(mocks) = self.function_mocks.with_caller(&own.id) {
+                set_mocks(stack.client(), &mocks).await?;
+            }
+        }
         let relay = self.relay.as_ref().filter(|_| faults.has_relay());
         if let Some(relay) = relay {
             self.calls.open_cut(&self.target);
@@ -1537,6 +1591,8 @@ impl Live {
             fixtures: &mut self.fixtures,
             mocks: &self.function_mocks,
             hidden: self.answers.hidden(),
+            measure: self.measure.as_mut(),
+            is_apart: false,
             until: Until {
                 files: changed,
                 ..Until::default()
@@ -1549,7 +1605,8 @@ impl Live {
         let answer = match (self.answers.payload(run.case), waits) {
             (Ok(payload), Some(relay)) => {
                 let limit = CALL + Duration::from_millis(WAIT_MAX_MS) * 3;
-                let call = called(stack, run.case, through.as_ref(), payload, limit);
+                let by = (through.as_ref(), own.as_mut());
+                let call = called(stack, run.case, by, payload, limit);
                 let (answer, ended) = now
                     .call_with(run.function, call, limit, relay, faults)
                     .await?;
@@ -1557,24 +1614,44 @@ impl Live {
                 answer.map_err(|error| stack.hide(code_of(&error, self.answers.hidden())))
             }
             (Ok(payload), None) => {
-                let answer = called(stack, run.case, through.as_ref(), payload, CALL).await;
+                let by = (through.as_ref(), own.as_mut());
+                let answer = called(stack, run.case, by, payload, CALL).await;
                 answer.map_err(|error| stack.hide(code_of(&error, self.answers.hidden())))
             }
             // The worker gets no call: a payload with no value is not the case of the file.
             (Err(why), _) => Err(why),
         };
         let Now {
-            until: earlier,
+            until: mut earlier,
             mut second,
             done,
+            is_apart,
             ..
         } = now;
         if let Some(through) = through {
             through.close().await;
         }
+        if let Some(own) = &mut own {
+            own.close(stack).await;
+        }
+        let mut answer = answer;
+        if let Some(left) = own.as_ref().and_then(|own| own.left.as_ref()) {
+            // Nobody gets the answer, and the function runs until then.
+            let of = (run.function, &left.calls[..]);
+            let read = self.calls.read_to_answer(stack.client(), of, CALL);
+            let (calls, is_answered) = read.await?;
+            self.pending.extend(calls);
+            answer = Err(match is_answered {
+                true => left.why.clone(),
+                false => NO_ANSWER.into(),
+            });
+        }
         // Of two runs, the one with the mocks is the case.
         let is_case = run.with_mocks != run.case.mocks.is_empty();
         if let Ok(answer) = &answer {
+            self.answers.hide(&run.case.name, answer, is_case);
+        }
+        for answer in own.iter().flat_map(|own| &own.others) {
             self.answers.hide(&run.case.name, answer, is_case);
         }
         if is_case {
@@ -1613,7 +1690,9 @@ impl Live {
             };
             self.pending.extend(settled);
         }
-        if run.observed || self.calls.sends(&self.target) || !self.observe.is_empty() {
+        // The worker can hear that the connection closed.
+        let has_event = run.observed || own.is_some() || !self.observe.is_empty();
+        if has_event || self.calls.sends(&self.target) {
             tokio::time::sleep(OBSERVER).await;
             let new = self.calls.read(stack.client()).await?;
             if new.is_empty() {
@@ -1633,6 +1712,17 @@ impl Live {
             // A call that comes too late waits too, and the check does no step for it.
             happened.waits = done;
             for call in &taken.stopped {
+                // Its engine did not see this use of the peer.
+                if let Some(at) = &call.peer {
+                    earlier.tried.push(Flow {
+                        protocol: "tcp".into(),
+                        host: at.host.clone(),
+                        port: at.port,
+                        action: call_faults::OP.into(),
+                        count: 1,
+                    });
+                    continue;
+                }
                 let of_engine = !self.calls.is_worker_function(&call.function_id)
                     && is_of_engine(stack, call).await;
                 happened.stopped.insert(call.function_id.clone());
@@ -1663,6 +1753,12 @@ impl Live {
         let late_parts = calls_of(&late_calls);
         let flows = vm.flows(stack, still).await?;
         let taken = self.mocks.taken();
+        if late.is_some() {
+            // The engine of a peer does not say which call of the worker used it: it is of the case.
+            let of_peers = self.fixtures.peers.step(&mut earlier.found);
+            earlier.databases.extend(of_peers.peers);
+            earlier.used.extend(of_peers.used);
+        }
         let servers = self.fixtures.step(flows.found).await?;
         // The two do not wait for each other: one reads the disk, and one the counters.
         let measured = async {
@@ -1676,6 +1772,8 @@ impl Live {
         };
         let (files, snapshot) = tokio::join!(vm.files(stack), measured);
         let (files, snapshot) = (files?, snapshot?);
+        let after = self.measure.as_ref().filter(|_| is_apart && late.is_none());
+        let after_second = after.and_then(Measure::after).cloned();
         let mut rest = Until {
             found: servers.flows,
             tried: servers.tried,
@@ -1735,6 +1833,7 @@ impl Live {
             used_of_run: of_run,
             loose: parts.loose,
             snapshot,
+            after_second,
             engine: parts.engine,
             databases: with_no_value(databases, self.answers.hidden()),
             happened,
@@ -1847,6 +1946,9 @@ struct Now<'a> {
     fixtures: &'a mut Running,
     mocks: &'a FunctionMocks,
     hidden: &'a Hidden,
+    measure: Option<&'a mut Measure>,
+    /// Each second call ended, and the coverage has the lines that ran after the last one apart.
+    is_apart: bool,
     /// What the worker did outside of the second calls.
     until: Until,
     second: Vec<Second>,
@@ -1908,7 +2010,8 @@ fn second_of(
 }
 
 impl<'a> Now<'a> {
-    /// What the worker did since the last look.
+    /// What the worker did since the last look. Not what it did at a peer: the engine of the peer
+    /// records it later, so it is of the function of the case, at the end of the step.
     async fn look(&mut self) -> Result<Until, FxError> {
         let flows = self.vm.flows(self.stack, Duration::ZERO).await?;
         let servers = self.fixtures.look(flows.found).await?;
@@ -2042,6 +2145,7 @@ impl<'a> Now<'a> {
         // What the worker did until now is of the case.
         let until = self.look().await?;
         self.until.add(until);
+        self.is_apart = false;
 
         // After the look: the record is of now.
         own::check(self.stack, self.calls, self.target, other).await?;
@@ -2066,7 +2170,14 @@ impl<'a> Now<'a> {
         };
         let error = answer.err();
         let error = error.map(|e| self.stack.hide(code_of(&e, self.hidden)));
+        if self.measure.is_some() {
+            // It can go on for a short time after its answer.
+            tokio::time::sleep(LIMITS.quiet).await;
+        }
         let until = self.look().await?;
+        if let Some(measure) = &mut self.measure {
+            self.is_apart = measure.mark(self.vm, self.stack).await?;
+        }
         self.calls.during(Some(function));
         let parts = calls_of(
             self.target,
@@ -2081,17 +2192,18 @@ impl<'a> Now<'a> {
     }
 }
 
-/// The call of a case, from the check or from its observer.
+/// The call of a case, from the check, from its observer or from a connection of its own.
 async fn called(
     stack: &Stack,
     case: &Case,
-    through: Option<&Through>,
+    (through, own): (Option<&Through>, Option<&mut Connection>),
     payload: Value,
     limit: Duration,
 ) -> Result<Value, iii_sdk::Error> {
-    match through {
-        Some(through) => through.call(stack, case, payload, limit).await,
-        None => stack.call_case(case, payload, limit).await,
+    match (through, own) {
+        (Some(through), _) => through.call(stack, case, payload, limit).await,
+        (_, Some(own)) => stack.call_from(own, case, payload, limit).await,
+        _ => stack.call_case(case, payload, limit).await,
     }
 }
 

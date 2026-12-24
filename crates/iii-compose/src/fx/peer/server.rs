@@ -32,6 +32,7 @@ use serde_json::json;
 use tokio::time::Instant;
 
 use super::Fixture;
+use crate::fx::call_faults::relay::Relay;
 use crate::fx::clients::Alias;
 use crate::fx::error::FxError;
 use crate::fx::gate::{Payload, Token};
@@ -86,6 +87,8 @@ struct Peer {
     at: Destination,
     name: String,
     engine: Stack,
+    /// Between the worker under test and the engine, when a case has a call there that fails or waits.
+    relay: Option<Relay>,
     vm: Vm,
     calls: CallsReader,
     /// The calls of the step on its engine.
@@ -139,6 +142,7 @@ impl Peers {
                         at: at.clone(),
                         name: name.clone(),
                         engine,
+                        relay: None,
                         vm,
                         calls: CallsReader::new(),
                         seen: Vec::new(),
@@ -173,6 +177,19 @@ impl Peers {
         Ok(())
     }
 
+    /// Before the worker under test starts: a relay beside `relay` for each of these peers.
+    pub async fn relay(
+        &mut self,
+        relay: &Relay,
+        named: &BTreeSet<Destination>,
+    ) -> std::io::Result<()> {
+        for peer in self.list.iter_mut().filter(|peer| named.contains(&peer.at)) {
+            let port = peer.engine.guest_port();
+            peer.relay = Some(relay.beside(port, peer.at.clone()).await?);
+        }
+        Ok(())
+    }
+
     /// The forwards of the network of the worker under test, for all of its run.
     pub fn forwards(&self) -> Vec<NetworkForward> {
         self.list
@@ -180,7 +197,10 @@ impl Peers {
             .map(|peer| NetworkForward {
                 name: peer.at.host.clone(),
                 port: peer.at.port,
-                to_port: peer.engine.guest_port(),
+                to_port: match &peer.relay {
+                    Some(relay) => relay.port,
+                    None => peer.engine.guest_port(),
+                },
             })
             .collect()
     }

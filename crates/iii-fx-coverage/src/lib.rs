@@ -48,6 +48,10 @@
 //! A [`Snapshot`] has the lines that ran since the last good snapshot
 //! (`last`), and the total since the start, line by line (`total`).
 //!
+//! A [`mark_command`] between two snapshots cuts the time between them in two:
+//! `last` stays whole, and [`HostCoverage::after`] has its lines that ran after
+//! the mark.
+//!
 //! A failed snapshot loses no data: the next good one covers it. The data stays
 //! in the VM when a worker cannot write it or does not answer, and an archive
 //! stays there until a confirm. Each manifest lists every archive in the VM,
@@ -168,11 +172,12 @@ pub use build::{
 };
 pub use host::{ARCHIVE_BUDGET, GoTotals, HostCoverage, LINES_BUDGET, go_lines, llvm_lines};
 pub use snapshot::{
-    FileTotal, Lines, NotCalled, Snapshot, is_fx_file, result, skip_line, source_lines, without_fx,
+    FileTotal, Lines, NotCalled, NotRun, Ran, Snapshot, is_fx_file, result, skip_line,
+    source_lines, without_fx,
 };
 pub use vm::{
     Archive, FAILED, Manifest, READ_CHUNK, confirm_command, decode_read, install_command,
-    prepare_command, read_command, read_commands, read_manifest, snapshot_command,
+    mark_command, prepare_command, read_command, read_commands, read_manifest, snapshot_command,
     snapshot_failure, start_env, vm_files,
 };
 

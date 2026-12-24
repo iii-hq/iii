@@ -16,9 +16,43 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot {
     /// The lines that ran since the last snapshot, sorted.
-    pub last: BTreeMap<String, Vec<u32>>,
+    pub last: Ran,
     /// The coverage since the start.
     pub total: BTreeMap<String, FileTotal>,
+    /// Rust, JavaScript and TypeScript: the calls on the lines of `last` that did not run since the
+    /// last snapshot, sorted.
+    #[serde(skip)]
+    pub not_called: NotRun,
+}
+
+/// The calls that did not run, of each file.
+pub type NotRun = BTreeMap<String, Vec<NotCalled>>;
+
+/// The lines that ran, sorted, by file.
+pub type Ran = BTreeMap<String, Vec<u32>>;
+
+/// Adds the lines of `more`.
+pub(crate) fn add_lines(all: &mut Ran, more: Ran) {
+    for (file, lines) in more {
+        let known = all.entry(file).or_default();
+        known.extend(lines);
+        known.sort_unstable();
+        known.dedup();
+    }
+}
+
+/// The lines with a count above zero.
+pub(crate) fn that_ran(lines: &Lines) -> Ran {
+    let ran = |lines: &BTreeMap<u32, Vec<u64>>| {
+        let ran = lines
+            .iter()
+            .filter(|(_, counts)| counts.iter().max().is_some_and(|&c| c > 0));
+        ran.map(|(&n, _)| n).collect()
+    };
+    let files = lines.iter();
+    files
+        .map(|(file, lines)| (file.clone(), ran(lines)))
+        .collect()
 }
 
 /// The coverage of one file since the start.
@@ -150,15 +184,10 @@ pub fn result<F>(last: &Lines, total: &Lines, mut source_of: F) -> Snapshot
 where
     F: FnMut(&str) -> Vec<String>,
 {
-    let mut out = Snapshot::default();
-    for (file, lines) in last {
-        let ran = lines
-            .iter()
-            .filter(|(_, counts)| counts.iter().max().is_some_and(|&c| c > 0))
-            .map(|(&n, _)| n)
-            .collect();
-        out.last.insert(file.clone(), ran);
-    }
+    let mut out = Snapshot {
+        last: that_ran(last),
+        ..Snapshot::default()
+    };
     for (file, lines) in total {
         let text = source_of(file);
         let mut file_total = FileTotal::default();
@@ -446,6 +475,7 @@ mod tests {
                     ..FileTotal::default()
                 },
             )]),
+            ..Snapshot::default()
         };
         let text = serde_json::to_string(&snapshot).unwrap();
         assert_eq!(

@@ -53,7 +53,7 @@ use tokio::task::JoinHandle;
 
 use super::boundary::Boundary;
 use super::call_faults::relay::Stopped;
-use super::caller;
+use super::caller::{self, Connection};
 use super::env::not_for_engine;
 use super::error::FxError;
 use super::gate::Token;
@@ -602,6 +602,25 @@ impl Stack {
         run_with_baggage(&baggage, sent).await
     }
 
+    /// The call of a case from a connection of its own.
+    pub async fn call_from(
+        &self,
+        connection: &mut Connection,
+        case: &Case,
+        payload: Value,
+        timeout: Duration,
+    ) -> Result<Value, iii_sdk::Error> {
+        let baggage = case.baggage.iter();
+        let baggage: Vec<_> = baggage.map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        run_with_baggage(&baggage, connection.call(case, payload, timeout)).await
+    }
+
+    /// The `Authorization` of a connection of the check.
+    pub(super) fn check_token(&self) -> String {
+        let token = self.seal.check_token().map(|token| token.as_str());
+        format!("Bearer {}", token.unwrap_or_default())
+    }
+
     /// The configuration of the adapter, then its process; waits until the
     /// router has its info ([`ADAPTER_UP`]), which must list `network.policy`.
     pub async fn start_sandbox(&mut self, sandbox: &Sandbox) -> Result<AdapterInfo, FxError> {
@@ -993,6 +1012,9 @@ pub struct Sent {
     pub worker: String,
     /// The `type` of the message.
     pub message: String,
+    /// The call that it answers.
+    #[serde(default)]
+    pub invocation_id: Option<String>,
 }
 
 /// The messages that answer another worker: a call, or an observer.
@@ -1072,7 +1094,7 @@ pub struct RecordedCall {
     /// None: nobody had the function.
     #[serde(default)]
     pub host: Option<Host>,
-    /// What the payload names. The rest of it is not kept.
+    /// What the payload names. The engine of a check gives nothing else of it.
     #[serde(default, deserialize_with = "payload_names")]
     pub payload: PayloadNames,
     pub caller: Caller,
@@ -1223,6 +1245,8 @@ pub struct CallsReader {
     unread: Vec<RecordedCall>,
     /// The ids of the observers of the check ([`super::observe`]).
     watching: BTreeSet<String>,
+    /// The calls that a worker answered in this case, by the worker.
+    answered: BTreeSet<(String, String)>,
     /// How many events are of each worker, and how many calls went to it.
     traffic: BTreeMap<String, Traffic>,
     /// How many observers each worker made, by the observed function and its target.
@@ -1365,6 +1389,29 @@ impl CallsReader {
         }
     }
 
+    /// Reads until the worker of `function` answered each of `ids`, whose caller left, or until `limit`.
+    /// What the workers called, and whether it did.
+    pub async fn read_to_answer(
+        &mut self,
+        client: &IIIClient,
+        (function, ids): (&str, &[String]),
+        limit: Duration,
+    ) -> Result<(Vec<RecordedCall>, bool), FxError> {
+        let by = self.publication(function).map(|(_, worker, _)| worker);
+        let by = by.unwrap_or_default().to_string();
+        let end = tokio::time::Instant::now() + limit;
+        let mut calls = Vec::new();
+        loop {
+            calls.extend(self.read(client).await?);
+            let answered = |id: &String| self.answered.contains(&(by.clone(), id.clone()));
+            let is_answered = ids.iter().all(answered);
+            if is_answered || tokio::time::Instant::now() >= end {
+                return Ok((calls, is_answered));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     /// The calls of a read that its caller stopped.
     pub fn unread(&mut self) -> Vec<RecordedCall> {
         std::mem::take(&mut self.unread)
@@ -1468,8 +1515,11 @@ impl CallsReader {
                     during: self.during.clone(),
                     ..refused
                 }),
-                // Only [`Self::traffic`] reads it.
-                CallEvent::Sent(_) => {}
+                // For [`Self::read_to_answer`]. [`Self::traffic`] counts it.
+                CallEvent::Sent(sent) => {
+                    let answer = sent.invocation_id.map(|id| (sent.worker, id));
+                    self.answered.extend(answer);
+                }
                 CallEvent::Other => self.refusals.unread = true,
             }
         }
@@ -1535,6 +1585,7 @@ impl CallsReader {
             self.ended = Some(ended);
         }
         self.unrouted = false;
+        self.answered.clear();
     }
 
     /// The check made the observer `id`, which calls [`EVENTS`].
@@ -2853,6 +2904,7 @@ mod tests {
         ])));
         let stopped = |id: &str, of_engine: bool| {
             let call = Stopped {
+                peer: None,
                 at_ms: 1,
                 function_id: id.into(),
                 namespace: None,
@@ -3015,6 +3067,7 @@ mod tests {
               "proof": "run-token" }
         ])));
         let call = Stopped {
+            peer: None,
             at_ms: 1,
             function_id: "w::job".into(),
             namespace: None,

@@ -203,6 +203,11 @@ impl Answers {
         &self.hidden
     }
 
+    /// Hides the id of the connection that makes the call of a case.
+    pub fn hide_caller(&mut self, id: &str) {
+        self.hidden.caller(id);
+    }
+
     /// Hides what the cases take from `answer`, of one run of `case`. `is_case`: they take it from
     /// this run.
     pub fn hide(&mut self, case: &str, answer: &Value, is_case: bool) {
@@ -290,7 +295,7 @@ pub fn is_pointer(text: &str) -> bool {
 
 /// Puts `value` at `to`: replaces what is there, or adds it to the object or at the end of the
 /// list. False: nothing is there that can have it.
-fn put(payload: &mut Value, to: &str, value: Value) -> bool {
+pub(super) fn put(payload: &mut Value, to: &str, value: Value) -> bool {
     let Some((parent, key)) = to.rsplit_once('/') else {
         return false;
     };

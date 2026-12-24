@@ -154,6 +154,7 @@ fn on_bench(test: impl AsyncFnOnce(&mut Bench)) {
 fn fails(function: &str, error: CallError, times: Option<u64>) -> CallFail {
     CallFail {
         function: function.into(),
+        peer: None,
         error,
         after: 0,
         times,
@@ -396,6 +397,7 @@ fn a_call_waits_while_the_same_call_of_another_function_goes_on() {
         bench.open(&[fails(TAKE, denied, Some(1))]);
         bench.relay.hold(&[CallWait {
             function: TAKE.into(),
+            peer: None,
             after: 0,
             steps: Vec::new(),
         }]);
@@ -567,11 +569,11 @@ fn the_check_calls_no_function_that_an_entry_names() {
     });
 }
 
-/// Each `engine::*` that this engine hosts, and one that it does not have, with a mock: the four
-/// reads get it, and no other one.
+/// Each `engine::*` that this engine hosts, and one that it does not have, with a mock: the reads get
+/// it, and no other one. The list of the observers gets it only for a function of the worker.
 #[test]
 #[serial_test::serial(fx_check_calls)]
-fn a_mock_answers_four_functions_of_the_engine_and_no_other() {
+fn a_mock_answers_only_the_reads_of_the_engine() {
     on_bench(async |bench| {
         let client = bench.stack.client();
         let asked = json!({ "include_internal": true, "prefix": "engine::" });
@@ -616,6 +618,22 @@ fn a_mock_answers_four_functions_of_the_engine_and_no_other() {
                 "engine::workers::list"
             ]
         );
+
+        let list = "engine::observers::list";
+        let own = json!({ "function_id": "orders::get" });
+        let answer = call(&bench.orders, list, own).await;
+        assert!(answer.is_err_and(|error| error.contains("MOCKED")));
+        let of_stock = json!({ "function_id": "stock::take" });
+        let tenant = json!({ "function_id": "orders::get", "namespace": "tenant" });
+        for closed in [&of_stock, &tenant] {
+            let error = call(&bench.orders, list, closed.clone()).await;
+            let error = error.expect_err("the engine refuses it");
+            assert!(error.contains("not allowed"), "{closed}: {error}");
+        }
+        // The check itself gets the real one.
+        let listed = call(client, list, of_stock).await.expect("the observers");
+        let listed = listed["observers"].as_array().expect("a list");
+        assert_eq!(listed.len(), 1, "{listed:?}");
     });
 }
 
@@ -798,8 +816,9 @@ fn grades(checked: &Value) -> Vec<(&str, &str)> {
     grade.collect()
 }
 
-/// Each line of `keeper` runs, and the grade says only what the cases showed: a call that the
-/// check stopped each time, with a type or with none, went well in no case.
+/// The grade says only what the cases showed: a call that the check stopped each time, with a type or
+/// with none, went well in no case. A line that ran only behind a fault, and whose call can hide an
+/// effect, counts as not run: the last call of `keeper::job` runs only when the engine starts again.
 #[test]
 #[ignore = "boots a microVM: needs /dev/kvm or HVF, the network, and III_FX_SANDBOX_ADAPTER"]
 #[serial_test::serial(fx_check_calls)]
@@ -812,14 +831,20 @@ fn the_cases_run_what_a_worker_does_when_its_engine_goes_away() {
         ("keeper::take", "confirmed"),
         ("keeper::lost", "declared"),
         ("keeper::silent", "declared"),
-        ("keeper::job", "confirmed"),
+        ("keeper::job", "declared"),
         ("keeper::who", "confirmed"),
         ("keeper::names", "confirmed"),
     ];
     assert_eq!(grades(&checked), expected);
     let functions = checked["functions"].as_array().expect("functions");
     for function in functions {
-        assert_eq!(function["not_reached"], json!({}), "{function:#}");
+        let left = match function["id"].as_str().expect("an id") {
+            "keeper::lost" => json!({ "src/worker.ts": "51" }),
+            "keeper::silent" => json!({ "src/worker.ts": "56" }),
+            "keeper::job" => json!({ "src/worker.ts": "33" }),
+            _ => json!({}),
+        };
+        assert_eq!(function["not_reached"], left, "{function:#}");
     }
     assert_eq!(checked["errors"], json!([]));
     let warnings = checked["warnings"].as_array().expect("warnings");
@@ -827,10 +852,19 @@ fn the_cases_run_what_a_worker_does_when_its_engine_goes_away() {
         let mut texts = warnings.iter().filter_map(Value::as_str);
         texts.any(|warning| warning.contains(text))
     };
-    let silent = functions.iter().find(|f| f["id"] == "keeper::silent");
-    let silent = silent.expect("keeper::silent")["not_seen"].to_string();
+    let not_seen = |id: &str| {
+        let function = functions.iter().find(|f| f["id"] == id);
+        function.expect(id)["not_seen"].to_string()
+    };
+    let silent = not_seen("keeper::silent");
     let why = "the check made its call of `bank::pay` fail in each case that made it";
     assert!(silent.contains(why), "{silent}");
+    // Only this shows that the job saw the engine start again: a line that no case ran is in
+    // `not_reached` too.
+    let job = not_seen("keeper::job");
+    let why = "src/worker.ts:33 ran only with a fault that the check made (case `the engine starts \
+               again`)";
+    assert!(job.contains(why), "{job}");
     assert!(!is_there("did not happen"), "{warnings:#?}");
 }
 
@@ -868,7 +902,8 @@ fn without_these_cases_the_lines_do_not_run() {
 /// effect of no function, and a warning. It lowers only the functions that state no effect: they can
 /// give a loop its work. The function that makes the same call has the effect. A line of `teller::open`
 /// runs only when its call waits and then fails. The last line of `teller::reset` runs only when it is
-/// called at that time: it does not count for it.
+/// called at that time: it does not count for it. A line of `teller::read` runs after a call of
+/// `teller::write` that came while it waited: it counts for it, also with the write of the other one.
 #[test]
 #[ignore = "boots a microVM: needs /dev/kvm or HVF, the network, and III_FX_SANDBOX_ADAPTER"]
 #[serial_test::serial(fx_check_calls)]
@@ -878,7 +913,8 @@ fn a_mock_of_the_run_and_a_call_that_waits() {
     let checked = check(folder.clone());
     let checked = checked.unwrap_or_else(|error| panic!("{}: {error}", error.code()));
     eprintln!("{checked:#}");
-    let all = ["name", "peek", "open", "reset", "stay"].map(|name| format!("teller::{name}"));
+    let all = ["name", "peek", "open", "reset", "read", "write", "stay"]
+        .map(|name| format!("teller::{name}"));
     let states_no_effect = |id: &str| ["teller::name", "teller::stay"].contains(&id);
     let grade = |id: &str| match id == "teller::reset" || states_no_effect(id) {
         true => "declared",
@@ -888,7 +924,7 @@ fn a_mock_of_the_run_and_a_call_that_waits() {
     assert_eq!(grades(&checked), expected.collect::<Vec<_>>());
     for function in checked["functions"].as_array().expect("functions") {
         let left = match function["id"] == "teller::reset" {
-            true => json!({ "src/worker.ts": "44" }),
+            true => json!({ "src/worker.ts": "45" }),
             false => json!({}),
         };
         assert_eq!(function["not_reached"], left, "{function:#}");
@@ -940,6 +976,46 @@ fn a_mock_of_the_run_and_a_call_that_waits() {
                    the end of the case.";
     let errors = checked["errors"].to_string();
     assert!(errors.contains(of_late), "{checked:#}");
+}
+
+/// The code of `lister` is the same for each list, and each function has a case with the mock. The
+/// engine refuses the list of a function of another worker, of no function, of another namespace, and
+/// through a queue. Then the mock does not answer. A refused call lowers each function of the worker.
+#[test]
+#[ignore = "boots a microVM: needs /dev/kvm or HVF, the network, and III_FX_SANDBOX_ADAPTER"]
+#[serial_test::serial(fx_check_calls)]
+fn a_mock_opens_no_list_of_observers_that_the_engine_closes() {
+    let root = tempfile::tempdir().expect("a temp root");
+    let folder = copy(root.path(), "lister");
+    let checked = check(folder.clone());
+    let checked = checked.unwrap_or_else(|error| panic!("{}: {error}", error.code()));
+    let all = ["own", "other", "none", "tenant", "queued"].map(|name| format!("lister::{name}"));
+    let declared = all.iter().map(|id| (id.as_str(), "declared"));
+    assert_eq!(
+        grades(&checked),
+        declared.collect::<Vec<_>>(),
+        "{checked:#}"
+    );
+    let used = |id: &String| {
+        let mocks = &checked["list"]["functions"][id]["mocks"];
+        (mocks["given"].as_u64(), mocks["used"].as_u64())
+    };
+    let [own, others @ ..] = &all;
+    assert_eq!(used(own), (Some(1), Some(1)), "{checked:#}");
+    for id in others {
+        assert_eq!(used(id), (Some(1), Some(0)), "{id}: {checked:#}");
+    }
+
+    // With no refused call, the case with the mock is a proof as each other one.
+    change_cases(&folder, |cases| {
+        cases.retain(|case| case["function"] == "lister::own")
+    });
+    let checked = check(folder).unwrap_or_else(|error| panic!("{}: {error}", error.code()));
+    assert_eq!(
+        grades(&checked)[0],
+        ("lister::own", "confirmed"),
+        "{checked:#}"
+    );
 }
 
 /// A restart that does not happen, and a worker that ends when its engine goes away: an error, and

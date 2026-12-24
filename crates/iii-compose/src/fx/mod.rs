@@ -57,6 +57,7 @@
 //! writes the file and answers with its `errors`. With `verify=true` it
 //! writes nothing: it compares its bytes with the file (see [`verify`]).
 
+pub mod acts;
 pub mod boundary;
 pub mod build;
 pub mod builder;

@@ -15,7 +15,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use iii_fx_scan::{CallPlace, Calls, Own, Place, calls};
 
-use crate::snapshot::{FileTotal, NotCalled};
+use crate::snapshot::{NotCalled, NotRun};
 
 /// `(line, column, count, has count, region entry, gap)`.
 pub(crate) type Segment = (u32, u64, u64, bool, bool, bool);
@@ -91,16 +91,17 @@ impl Asked {
         Ok(said)
     }
 
-    /// The calls of a JavaScript or TypeScript file that did not run, sorted.
+    /// The calls of a JavaScript or TypeScript file that did not run, sorted. `not_run`: the lines
+    /// that did not run.
     pub(crate) fn js(
         &mut self,
         file: &str,
-        total: &FileTotal,
+        not_run: &[(u32, String)],
         off: &[Off],
         code: impl FnOnce() -> Option<Vec<u8>>,
     ) -> Result<Vec<NotCalled>> {
         let read = self.of(file, code)?;
-        let not_run: HashSet<u32> = total.not_run.iter().map(|(line, _)| *line).collect();
+        let not_run: HashSet<u32> = not_run.iter().map(|(line, _)| *line).collect();
         let mut parts: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
         for &(line, from, end) in off {
             parts.entry(line).or_default().push((from, end));
@@ -152,6 +153,35 @@ impl File {
             code: code.unwrap_or_default(),
         }
     }
+}
+
+/// Adds the calls of a later part of one step to the ones of the parts before it (`known`): a call did
+/// not run in the step when it ran in none of the parts that ran its line. `had` and `has`: whether the
+/// parts before, and the later one, ran a line.
+pub(crate) fn add_part(
+    known: &mut NotRun,
+    had: impl Fn(&str, u32) -> bool,
+    later: NotRun,
+    has: impl Fn(&str, u32) -> bool,
+) {
+    let at = |call: &NotCalled| (call.line, call.column);
+    let left = |calls: &NotRun, other: &NotRun, ran: &dyn Fn(&str, u32) -> bool| {
+        let mut out = calls.clone();
+        for (file, calls) in &mut out {
+            let other = other.get(file).map_or(&[][..], Vec::as_slice);
+            let is_in = |call: &NotCalled| other.binary_search_by_key(&at(call), at).is_ok();
+            calls.retain(|call| is_in(call) || !ran(file, call.line));
+        }
+        out
+    };
+    let mut all = left(known, &later, &has);
+    for (file, calls) in left(&later, known, &had) {
+        let into = all.entry(file).or_default();
+        into.extend(calls);
+        into.sort_by_key(at);
+        into.dedup_by_key(|call| at(call));
+    }
+    *known = all;
 }
 
 /// What the counts of a Rust file say of its calls.
@@ -359,15 +389,12 @@ mod tests {
         let code = "\u{feff}import a from 'a'\n\
                     const x = '\u{1f600}é' && save(1) && keep(2)\n\
                     x || drop(new Error('a'))\nkeep(3)\n";
-        let total = FileTotal {
-            not_run: vec![(3, String::new())],
-            ..FileTotal::default()
-        };
+        let not_run = [(3, String::new())];
         // `save(1)` is at 20 to 27 in the text of Node.
         let calls = |off: &[Off]| {
             let mut asked = Asked::default();
             let code = || Some(code.as_bytes().to_vec());
-            let calls = asked.js("src/a.ts", &total, off, code).unwrap();
+            let calls = asked.js("src/a.ts", &not_run, off, code).unwrap();
             let calls = calls.into_iter();
             calls.map(|call| (call.line, call.name)).collect::<Vec<_>>()
         };
@@ -379,20 +406,36 @@ mod tests {
         assert_eq!(calls(&[(2, 21, 27), (4, 5, 6)]), [drop]);
     }
 
+    #[test]
+    fn a_call_of_a_step_ran_when_one_part_of_the_step_ran_it() {
+        let of = |calls: &[(u32, u32)]| {
+            let call = |&(line, column): &(u32, u32)| NotCalled {
+                line,
+                column,
+                name: "save".into(),
+                code: "".into(),
+            };
+            NotRun::from([("a.rs".to_string(), calls.iter().map(call).collect())])
+        };
+        // Line 1 ran in the two parts, line 2 in the first one, line 3 in the second one.
+        let mut known = of(&[(1, 5), (1, 9), (2, 5)]);
+        let later = of(&[(1, 2), (1, 9), (3, 5)]);
+        add_part(&mut known, |_, line| line < 3, later, |_, line| line != 2);
+        assert_eq!(known, of(&[(1, 9), (2, 5), (3, 5)]));
+        let mut none = NotRun::new();
+        add_part(&mut none, |_, _| false, known.clone(), |_, _| true);
+        assert_eq!(none, known);
+    }
+
     /// A minified bundle has its code on one line: the text of the line is there once.
     #[test]
     fn the_calls_of_a_bundle_are_small() {
         let (calls, call) = (100_000, "a();");
         let code = call.repeat(calls);
-        let total = FileTotal {
-            lines: 1,
-            partly: vec![(1, code.clone())],
-            ..FileTotal::default()
-        };
         let mut asked = Asked::default();
         let bytes = || Some(code.clone().into_bytes());
         let off = [(1, 1, code.len() as u32 + 1)];
-        let found = asked.js("bundle.js", &total, &off, bytes).unwrap();
+        let found = asked.js("bundle.js", &[], &off, bytes).unwrap();
         assert_eq!(found.len(), calls);
         let texts: BTreeMap<*const u8, usize> = found
             .iter()

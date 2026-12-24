@@ -31,6 +31,7 @@ use super::build::Arch;
 use super::call_faults::{self, CallFail, CallWait};
 use super::error::FxError;
 use super::json::{Json, Obj};
+use super::mocks::Destination;
 use super::own;
 use super::run::{FileChange, Flow};
 use super::vm::STATE;
@@ -225,6 +226,9 @@ pub struct Faults {
 pub struct Happened {
     /// The places in `fails` of the ones that happened.
     pub fails: BTreeSet<usize>,
+    /// The ones that happened as often as their `times`: the next operation goes well.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub ended: BTreeSet<usize>,
     /// The places in `calls` of the ones that happened.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub calls: BTreeSet<usize>,
@@ -251,6 +255,10 @@ impl Happened {
 }
 
 impl Which {
+    /// The operation is no effect: no type can say that a function uses it.
+    pub(super) fn has_no_effect(&self) -> bool {
+        ["accept", "start_thread"].contains(&self.op.as_str())
+    }
     /// `the rename of /data/a to /data/b`.
     pub fn text(&self) -> String {
         let of = match (&self.path, &self.stream, &self.host, self.port) {
@@ -297,6 +305,14 @@ impl Faults {
     /// Whether a call of the worker fails or waits.
     pub fn has_relay(&self) -> bool {
         !(self.calls.is_empty() && self.waits.is_empty())
+    }
+
+    /// The peers with a call that fails or waits, each with the list of its entry.
+    pub fn peers(&self) -> impl Iterator<Item = (&'static str, &Destination)> {
+        let calls = self.calls.iter().filter_map(|call| call.peer.as_ref());
+        let waits = self.waits.iter().filter_map(|wait| wait.peer.as_ref());
+        let calls = calls.map(|at| ("fails", at));
+        calls.chain(waits.map(|at| ("during", at)))
     }
 
     /// Whether the program in the VM or the jail does something for the case.

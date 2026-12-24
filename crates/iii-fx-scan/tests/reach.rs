@@ -448,6 +448,102 @@ export function flush(data) {
     );
 }
 
+/// A generator is a function: a declaration, a value, a method, and one of another file.
+#[test]
+fn javascript_generator_is_a_function() {
+    let worker_ts = r#"import { registerWorker } from 'iii-sdk'
+import { unlink } from 'node:fs/promises'
+import type { Delete, File, Fx } from 'iii-sdk/fx'
+import { pages } from './pages'
+
+const iii = registerWorker(process.env.III_URL!)
+
+async function* rows(all: boolean) {
+  yield 1
+  if (all) await unlink('/work/data/a') satisfies Fx<Delete<File<'/work/data/a'>>>
+}
+
+const lines = async function* () {
+  yield await iii.trigger({ function_id: 'out::lines', payload: {} })
+}
+
+const store = {
+  async *keys() {
+    yield await iii.trigger({ function_id: 'out::keys', payload: {} })
+  },
+}
+
+function* names() {
+  yield iii.trigger({ function_id: 'out::names', payload: {} })
+}
+
+iii.registerFunction('w::rows', async (input) => {
+  for await (const row of rows(input.all)) console.log(row)
+})
+iii.registerFunction('w::lines', async () => {
+  for await (const line of lines()) console.log(line)
+})
+iii.registerFunction('w::keys', async () => {
+  for await (const key of store.keys()) console.log(key)
+})
+iii.registerFunction('w::names', async () => [...names()])
+iii.registerFunction('w::pages', async () => {
+  for await (const page of pages()) console.log(page)
+})
+"#;
+    let pages_ts = r#"import { client } from './client'
+
+export async function* pages() {
+  yield await client.trigger({ function_id: 'out::pages', payload: {} })
+}
+"#;
+    let client_ts = r#"import { registerWorker } from 'iii-sdk'
+
+export const client = registerWorker(process.env.III_URL!)
+"#;
+    let files = [
+        ("worker.ts", worker_ts),
+        ("pages.ts", pages_ts),
+        ("client.ts", client_ts),
+    ];
+    let found = scan_json(&worker("javascript-generator", &files));
+    // As for each function: the start has the ones that are not at the top level of the file.
+    for (name, at_start) in [
+        ("lines", true),
+        ("keys", true),
+        ("names", false),
+        ("pages", true),
+    ] {
+        let mut expected = vec![format!("w::{name}")];
+        if at_start {
+            expected.insert(0, "start".to_string());
+        }
+        assert_eq!(
+            callers(&found, &format!("out::{name}")),
+            json!(expected),
+            "{name}"
+        );
+    }
+    assert_eq!(type_functions(&found, 10), json!(["w::rows"]));
+    let lines = |id: &str| found["functions"][id].clone();
+    let has = |id: &str, of: Value| lines(id).as_array().expect("lines").contains(&of);
+    assert!(
+        has("w::rows", json!(["worker.ts", 8, 11])),
+        "{}",
+        lines("w::rows")
+    );
+    assert!(
+        has("w::lines", json!(["worker.ts", 13, 15])),
+        "{}",
+        lines("w::lines")
+    );
+    assert!(
+        has("w::pages", json!(["pages.ts", 3, 5])),
+        "{}",
+        lines("w::pages")
+    );
+}
+
 /// Rust: a method call, or a call of a function of another crate, with the
 /// name of a local registration helper is not a registration.
 #[test]
