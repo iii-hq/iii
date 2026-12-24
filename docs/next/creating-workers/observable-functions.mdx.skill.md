@@ -1883,10 +1883,11 @@ expresses that:
   worker's call, and an activation is the engine's.
 - A private function is observable, and its observers receive every call its worker makes.
 - A private function cannot be an observer's target (`FORBIDDEN` at `observe`).
-- A worker's call to its own private function passes the input and the result by reference. No other
-  worker can read either value, so the SDK copies neither, and the handler and hooks treat both as
-  read-only. With `NODE_ENV=development`, the Node SDK freezes them, so a write throws. An
-  observer's target receives its own copy, serialized when the call matches.
+- A worker's call to its own private function passes the input and the result by reference when it
+  runs in-process ([local dispatch](../using-iii/observers#local-dispatch)). No other worker can
+  read either value, so the SDK copies neither, and the handler and hooks treat both as read-only.
+  With `NODE_ENV=development`, the Node SDK freezes them, so a write throws. An observer's target
+  receives its own copy, serialized when the call matches.
 
 Any function can be private; event sources are the common case.
 

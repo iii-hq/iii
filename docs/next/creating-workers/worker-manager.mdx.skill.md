@@ -343,19 +343,22 @@ capture `caller` receive it too, and filters can read it:
   token does not end the sessions already open with it.
 - **Return the same context for the same credential.** An SDK that reconnects sends the calls and
   observer reports it still holds on the new connection, and they get that connection's context. A
-  client that is to act for someone else must be a new client.
+  client that is to act for someone else must be a new client. A cookie can change under a page that
+  keeps its client, for example when someone else signs in in another tab: name the user or chat in
+  the connection URL's query as well, and have the auth function refuse a cookie that belongs to
+  another.
 - **It turns local dispatch off.** A connection with a `caller_context` calls its own functions
-  through the engine too, so that those calls carry the context. They then need the connection: a
-  call made while it is down is sent on reconnect, and fails with `function_not_found` when it
-  arrives before the function is registered again.
+  through the engine too, so that those calls carry the context. The message size limits apply to
+  those calls, and they need the connection: a call made while it is down is sent on reconnect, and
+  fails with `function_not_found` when it arrives before the function is registered again.
 - **It is for clients, not for workers that act for others.** Event sources, middleware, and queue
   workers call functions that someone else named, and each such call would carry their own context.
   Connect them without a `caller_context`.
 - **It does not vouch for the worker's name.** `caller.worker_name` is still the name the worker gave
   itself.
 
-It must be a JSON object of at most 4096 bytes. Anything else refuses the connection with
-`AUTH_ERROR`.
+A missing field or `null` means no context. Any other value must be a JSON object of at most 4096
+bytes, or the connection is refused with `AUTH_ERROR`.
 
 ## Admit browser pages
 
