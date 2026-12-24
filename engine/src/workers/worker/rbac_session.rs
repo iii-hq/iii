@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use axum::http::{HeaderMap, Uri};
 use serde::Deserialize;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::engine::{Engine, EngineTrait};
@@ -72,8 +72,10 @@ pub(crate) struct AuthResult {
     allow_function_registration: bool,
     #[serde(default = "default_context")]
     context: Value,
+    /// An object once decoded (see [`Self::decode`]); any value until then, so
+    /// that the refusal can name the field.
     #[serde(default)]
-    caller_context: Option<Map<String, Value>>,
+    caller_context: Option<Value>,
     #[serde(default)]
     function_registration_prefix: Option<String>,
 }
@@ -90,6 +92,12 @@ impl AuthResult {
         let auth: Self = serde_json::from_value(value)
             .map_err(|e| ErrorBody::new("AUTH_ERROR", e.to_string()))?;
         if let Some(context) = &auth.caller_context {
+            if !context.is_object() {
+                return Err(ErrorBody::new(
+                    "AUTH_ERROR",
+                    "caller_context must be a JSON object, or left out",
+                ));
+            }
             let bytes = serde_json::to_vec(context).map_or(usize::MAX, |text| text.len());
             if bytes > MAX_CALLER_CONTEXT_BYTES {
                 return Err(ErrorBody::new(
@@ -207,9 +215,7 @@ pub async fn handle_session(
         forbidden_functions: auth.forbidden_functions,
         allow_function_registration: auth.allow_function_registration,
         context: auth.context,
-        caller_context: auth
-            .caller_context
-            .map(|context| Arc::new(Value::Object(context))),
+        caller_context: auth.caller_context.map(Arc::new),
         function_registration_prefix: auth.function_registration_prefix,
     })
 }
@@ -284,14 +290,17 @@ mod tests {
         // `{"k":"..."}` is 8 bytes around the text.
         let sized = |bytes: usize| json!({ "k": "x".repeat(bytes - 8) });
         assert!(decode(sized(MAX_CALLER_CONTEXT_BYTES)).is_ok());
-        for refused in [
-            json!("s-1"),
-            json!(["s-1"]),
-            json!(1),
-            sized(MAX_CALLER_CONTEXT_BYTES + 1),
+        let not_an_object = "caller_context must be a JSON object, or left out";
+        let too_large = "caller_context takes 4097 bytes; at most 4096 are allowed";
+        for (refused, message) in [
+            (json!("s-1"), not_an_object),
+            (json!(["s-1"]), not_an_object),
+            (json!(1), not_an_object),
+            (sized(MAX_CALLER_CONTEXT_BYTES + 1), too_large),
         ] {
             let error = decode(refused).expect_err("refused");
             assert_eq!(error.code, "AUTH_ERROR");
+            assert_eq!(error.message, message);
         }
     }
 
