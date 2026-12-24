@@ -18,7 +18,11 @@ use std::{
     time::Duration,
 };
 
-use iii::observer::ObserversConfig;
+use iii::{
+    engine::{EngineTrait, Handler, RegisterFunctionRequest},
+    function::FunctionResult,
+    observer::ObserversConfig,
+};
 use observe_support::{
     Client, TestEngine, connect, connect_query, connect_v2, eventually, in_process, registered,
     spawn_engine, spawn_engine_with, unrestricted_listener,
@@ -64,6 +68,39 @@ async fn complete(supervisor: &mut Client, id: &str, drain_ms: u64) -> Uuid {
             }),
         )
         .await
+}
+
+/// Connects and says it replaces `name`, as `III_ISOLATION` makes a worker say.
+async fn announce_replacement(port: u16, name: &str) -> Client {
+    let next = Client::open(port, name).await;
+    replaces(next, name).await
+}
+
+async fn replaces(mut next: Client, name: &str) -> Client {
+    next.send(json!({
+        "type": "invokefunction",
+        "function_id": "engine::workers::register",
+        "data": {
+            "runtime": "test", "version": "0.25.0", "name": name,
+            // Only a worker with a process is listed.
+            "pid": std::process::id(), "isolation": "handover:next",
+            "features": observe_support::OBSERVE_V1,
+        },
+        "action": { "type": "void" },
+    }))
+    .await;
+    next
+}
+
+/// Opens the handover of `svc` for the worker that says it is `next`.
+async fn opened_for_next(supervisor: &mut Client) -> String {
+    let open = json!({ "action": "open", "name": "svc", "replacement": "next" });
+    let asked = supervisor.call(HANDOVER, open).await;
+    let answer = supervisor.result(asked).await;
+    answer["result"]["handover_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("open answered {answer}"))
+        .to_string()
 }
 
 /// A second `svc`, waiting for the name with `functions` queued.
@@ -632,4 +669,263 @@ async fn only_the_same_principal_replaces_a_worker() {
     let mut scoped = Client::open_query(t.port, "scoped", "").await;
     let refused = open(&mut scoped, "svc", 1_000).await;
     assert_eq!(refused["error"]["code"], "FORBIDDEN", "{refused}");
+}
+
+/// The worker drops and comes back before its replacement has registered: it has the name as
+/// ever, it is not taken for the replacement, and it is the one replaced.
+#[tokio::test]
+async fn a_worker_that_comes_back_is_not_taken_for_its_replacement() {
+    let t = engine().await;
+    let mut supervisor = connect(&t, "supervisor", true).await;
+    let old = connect(&t, "svc", true).await;
+    assert!(eventually(|| holds_name(&t, &old)).await);
+    let id = opened_for_next(&mut supervisor).await;
+    old.disconnect().await;
+    let back = connect(&t, "svc", true).await;
+    assert!(eventually(|| holds_name(&t, &back)).await);
+
+    let completing = complete(&mut supervisor, &id, 0).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !supervisor.has_seen(|frame| frame["invocation_id"] == completing.to_string()),
+        "the replacement has not arrived"
+    );
+    let mut next = announce_replacement(t.port, "svc").await;
+    next.register_function("svc::run").await;
+    let done = supervisor.result(completing).await;
+    assert_eq!(
+        done["result"]["worker_id"],
+        next.worker_id.to_string(),
+        "{done}"
+    );
+    assert_eq!(
+        done["result"]["previous_worker_id"],
+        back.worker_id.to_string()
+    );
+    assert!(holds_name(&t, &next));
+}
+
+/// The other order: the replacement is waiting when the worker drops. It does not take the free
+/// name by itself, so the worker that comes back gets it.
+#[tokio::test]
+async fn a_waiting_replacement_does_not_take_a_name_that_comes_free() {
+    let t = engine().await;
+    let mut supervisor = connect(&t, "supervisor", true).await;
+    let old = connect(&t, "svc", true).await;
+    assert!(eventually(|| holds_name(&t, &old)).await);
+    let id = opened_for_next(&mut supervisor).await;
+    let mut next = announce_replacement(t.port, "svc").await;
+    next.register_function("svc::run").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    old.disconnect().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!holds_name(&t, &next));
+    let back = connect(&t, "svc", true).await;
+    assert!(eventually(|| holds_name(&t, &back)).await);
+    assert!(!next.has_seen(rejected));
+
+    let completing = complete(&mut supervisor, &id, 0).await;
+    let done = supervisor.result(completing).await;
+    assert_eq!(
+        done["result"]["worker_id"],
+        next.worker_id.to_string(),
+        "{done}"
+    );
+    assert_eq!(
+        done["result"]["previous_worker_id"],
+        back.worker_id.to_string()
+    );
+    assert!(holds_name(&t, &next));
+}
+
+/// The token is for the engine alone: the worker is listed as it would be without it.
+#[tokio::test]
+async fn a_replacement_is_not_listed_with_its_token() {
+    let t = engine().await;
+    let mut supervisor = connect(&t, "supervisor", true).await;
+    let old = connect(&t, "svc", true).await;
+    assert!(eventually(|| holds_name(&t, &old)).await);
+    let id = opened_for_next(&mut supervisor).await;
+    let next = announce_replacement(t.port, "svc").await;
+    let completing = complete(&mut supervisor, &id, 0).await;
+    supervisor.result(completing).await;
+    let listed = supervisor.call("engine::workers::list", json!({})).await;
+    let listed = supervisor.result(listed).await;
+    let worker = listed["result"]["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|worker| worker["id"] == next.worker_id.to_string())
+        .unwrap_or_else(|| panic!("{listed}"));
+    assert_eq!(worker["isolation"], Value::Null, "{worker}");
+}
+
+/// A registration hook that holds the registration of one function until told to go on.
+#[derive(Clone)]
+struct Hook {
+    /// The function to hold, `None` to let everything through.
+    holding: Arc<std::sync::Mutex<Option<&'static str>>>,
+    entered: Arc<AtomicBool>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+/// A listener with that hook. Returns the engine, a port without it and the hook.
+async fn engine_with_registration_hook(config: ObserversConfig) -> (TestEngine, u16, Hook) {
+    let rbac = json!({
+        "auth_function_id": "test::auth",
+        "expose_functions": ["match(\"*\")"],
+        "on_function_registration_function_id": "test::hook",
+    });
+    let t = spawn_engine_with(config, Some(rbac)).await;
+    let trusted = unrestricted_listener(&t).await;
+    in_process(
+        &t.engine,
+        "test::auth",
+        |_| json!({ "context": { "user": "svc" } }),
+    );
+    let hook = Hook {
+        holding: Default::default(),
+        entered: Default::default(),
+        release: Default::default(),
+    };
+    let held = hook.clone();
+    t.engine.register_function_handler(
+        RegisterFunctionRequest {
+            function_id: "test::hook".into(),
+            description: None,
+            request_format: None,
+            response_format: None,
+            metadata: None,
+        },
+        Handler::new(move |input: Value| {
+            let held = held.clone();
+            async move {
+                let holding = *held.holding.lock().unwrap();
+                if holding.is_some() && input["function_id"].as_str() == holding {
+                    held.entered.store(true, Ordering::SeqCst);
+                    held.release.notified().await;
+                }
+                FunctionResult::Success(Some(json!({})))
+            }
+        }),
+    );
+    (t, trusted, hook)
+}
+
+/// A registration that takes long to apply is waited for: until then the worker being replaced
+/// keeps the function, and the handover is not complete.
+#[tokio::test]
+async fn a_registration_slow_to_apply_is_waited_for() {
+    let (t, trusted, hook) = engine_with_registration_hook(ObserversConfig::default()).await;
+    let mut supervisor = Client::connect(trusted, "supervisor", true).await;
+    let mut old = connect(&t, "svc", true).await;
+    old.register_function("svc::run").await;
+    registered(&t.engine, "default", "svc::run").await;
+
+    let id = opened(&mut supervisor, "svc").await;
+    let mut next = replacement(&t, &["svc::run"]).await;
+    *hook.holding.lock().unwrap() = Some("svc::run");
+    let completing = complete(&mut supervisor, &id, 0).await;
+    assert!(eventually(|| hook.entered.load(Ordering::SeqCst)).await);
+    tokio::time::sleep(Duration::from_millis(10_500)).await;
+    assert!(
+        !supervisor.has_seen(|frame| frame["invocation_id"] == completing.to_string()),
+        "the replacement's registration has not applied"
+    );
+    let call = supervisor.call("svc::run", json!({})).await;
+    let running = old.invoked("svc::run").await;
+    old.reply(&running, json!({ "by": "old" })).await;
+    assert_eq!(supervisor.result(call).await["result"]["by"], "old");
+
+    hook.release.notify_one();
+    let done = supervisor.result(completing).await;
+    assert_eq!(done["result"]["status"], "completed", "{done}");
+    let call = supervisor.call("svc::run", json!({})).await;
+    let served = next.invoked("svc::run").await;
+    next.reply(&served, json!({ "by": "next" })).await;
+    assert_eq!(supervisor.result(call).await["result"]["by"], "next");
+}
+
+/// An observer the replacement is refused for a limit leaves the one it would replace as it
+/// was, for as long as the replaced worker has it.
+#[tokio::test]
+async fn an_observer_refused_to_the_replacement_leaves_the_old_one_active() {
+    let config = ObserversConfig {
+        max_per_connection: 1,
+        ..Default::default()
+    };
+    let (t, trusted, hook) = engine_with_registration_hook(config).await;
+    let mut supervisor = Client::connect(trusted, "supervisor", true).await;
+    let mut source = Client::connect(trusted, "source", true).await;
+    source.register_function("source::event").await;
+    registered(&t.engine, "default", "source::event").await;
+    let observe = |id: &str, version: u64| json!({ "type": "observe", "id": id, "source": { "function_id": "source::event" }, "target": { "function_id": "svc::on" }, "metadata": { "version": version } });
+
+    let mut old = connect(&t, "svc", true).await;
+    old.register_function("svc::on").await;
+    old.observe_active(observe("stable", 1)).await;
+
+    let id = opened(&mut supervisor, "svc").await;
+    let mut next = replacement(&t, &["svc::on"]).await;
+    next.send(observe("first", 2)).await;
+    next.send(observe("stable", 2)).await;
+    // Its hook holds the handover while the registrations before it are in.
+    next.register_function("svc::slow").await;
+    *hook.holding.lock().unwrap() = Some("svc::slow");
+    let completing = complete(&mut supervisor, &id, 0).await;
+    let refused = next
+        .expect("the refusal", |f| {
+            f["type"] == "observeresult" && f["id"] == "stable"
+        })
+        .await;
+    assert_eq!(refused["error"]["code"], "LIMIT_EXCEEDED", "{refused}");
+    assert!(eventually(|| hook.entered.load(Ordering::SeqCst)).await);
+    assert!(
+        t.engine
+            .observers
+            .get("stable")
+            .is_some_and(|observer| observer.is_active()),
+        "the old observer stays until the handover ends"
+    );
+    hook.release.notify_one();
+    let done = supervisor.result(completing).await;
+    assert_eq!(done["result"]["status"], "completed", "{done}");
+}
+
+/// An observer of a replaced worker's function is active while its successor takes it in, and
+/// no longer: a successor that never acks it fails it, as any host does.
+#[tokio::test]
+async fn an_observer_the_successor_never_acks_does_not_stay_active() {
+    let t = spawn_engine(ObserversConfig {
+        owner_ack_timeout_ms: 1_000,
+        ..Default::default()
+    })
+    .await;
+    let mut supervisor = connect(&t, "supervisor", true).await;
+    let mut watcher = connect(&t, "watcher", true).await;
+    watcher.register_function("watcher::on").await;
+    let mut old = connect_v2(&t, "svc").await;
+    old.register_function("svc::run").await;
+    registered(&t.engine, "default", "svc::run").await;
+    watcher
+        .observe_active(json!({ "type": "observe", "id": "watching", "source": { "function_id": "svc::run" }, "target": { "function_id": "watcher::on" } }))
+        .await;
+
+    let id = opened(&mut supervisor, "svc").await;
+    let mut next = Client::open(t.port, "svc").await;
+    next.manual_acks();
+    next.announce_with(&["observe.v1", "observe.v2"]).await;
+    next.register_function("svc::run").await;
+    let completing = complete(&mut supervisor, &id, 0).await;
+    let done = supervisor.result(completing).await;
+    assert_eq!(done["result"]["status"], "completed", "{done}");
+    let watching = t.engine.observers.get("watching").unwrap();
+    assert!(
+        watching.is_active(),
+        "no gap while the successor takes it in"
+    );
+    assert!(
+        eventually(|| !watching.is_active()).await,
+        "it was never acked"
+    );
 }

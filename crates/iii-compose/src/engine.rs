@@ -497,13 +497,15 @@ impl EngineClient {
             .await
     }
 
-    /// Lets a second worker named `container` start and wait for the name. Returns the handover's
+    /// Lets a second worker named `container`, the one that says `token`
+    /// ([`replacement_isolation`]), start and wait for the name. Returns the handover's
     /// id, or why this engine cannot do it: it is older, it does not let this daemon, or no worker
     /// of that name is connected.
     pub(crate) async fn open_handover(
         &self,
         namespace: &str,
         container: &str,
+        token: &str,
     ) -> std::result::Result<String, String> {
         let answer = self
             .handover(
@@ -511,6 +513,7 @@ impl EngineClient {
                     "action": "open",
                     "name": container,
                     "namespace": namespace,
+                    "replacement": token,
                     "timeout_ms": u64::try_from(HANDOVER_OPEN_FOR.as_millis()).unwrap_or(u64::MAX),
                 }),
                 Duration::from_millis(CALL_TIMEOUT_MS),
@@ -756,6 +759,12 @@ fn first_misplaced(
                 && !before.contains(entry)
         })
         .cloned()
+}
+
+/// What a worker declares as its `isolation` (`III_ISOLATION` in its environment) to be the
+/// replacement of the handover opened with `token`.
+pub(crate) fn replacement_isolation(token: &str) -> String {
+    format!("handover:{token}")
 }
 
 #[cfg(test)]

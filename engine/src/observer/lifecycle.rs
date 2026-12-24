@@ -318,6 +318,9 @@ pub(crate) struct Flags {
     /// not speak observe (an older SDK, engine-hosted, HTTP-invoked), so there
     /// is nothing to wait for. `active` needs it (protocol.md §3.3).
     pub owner_acked: bool,
+    /// `owner_acked` is the previous host's: the worker that replaces it was
+    /// told about the observer and has yet to ack it.
+    pub ack_kept: bool,
     /// Reattached and waiting for its target before its owner hears about it
     /// again. Returning observers of one function are announced in creation
     /// order, so a later one waits behind an earlier unavailable target.
@@ -342,6 +345,11 @@ pub(crate) struct Flags {
 }
 
 impl Flags {
+    /// Whether the announced owner has still to answer.
+    pub(crate) fn awaits_ack(&self) -> bool {
+        !self.owner_acked || self.ack_kept
+    }
+
     /// The state these facts give, and why. Nothing is allocated: the
     /// reason is built from [`Why`] when it is read.
     fn state(&self) -> (ObserverState, Why) {
@@ -1214,7 +1222,7 @@ impl Observer {
         let flags = &status.flags;
         flags
             .announced
-            .filter(|_| !flags.owner_acked && flags.failed.is_none() && flags.disposed.is_none())
+            .filter(|_| flags.awaits_ack() && flags.failed.is_none() && flags.disposed.is_none())
     }
 
     /// Clears the owner announcement (no state depends on it) and returns

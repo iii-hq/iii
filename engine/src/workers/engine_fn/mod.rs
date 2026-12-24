@@ -445,6 +445,11 @@ pub enum WorkerHandoverInput {
         /// Its namespace. Absent means `default`.
         #[serde(default)]
         namespace: Option<String>,
+        /// A token of the caller's choosing: the replacement is then the worker that registers
+        /// with `isolation` `handover:<token>` (`III_ISOLATION` in its environment), and no
+        /// other takes the name, even free. Without one it is the first newcomer.
+        #[serde(default)]
+        replacement: Option<String>,
         /// How long the handover stays open, in milliseconds.
         #[serde(default = "default_handover_timeout_ms")]
         timeout_ms: u64,
@@ -1542,9 +1547,8 @@ impl EngineFunctionsWorker {
     )]
     pub async fn register_worker(
         &self,
-        input: RegisterWorkerInput,
+        mut input: RegisterWorkerInput,
     ) -> FunctionResult<RegisterWorkerResult, ErrorBody> {
-        let mut input = input;
         let worker_id = input.worker_id.clone();
 
         // Refused rather than read as absent. This is the namespace the whole
@@ -1625,7 +1629,12 @@ impl EngineFunctionsWorker {
             && let Ok(uuid) = uuid::Uuid::parse_str(&worker_id)
             && let Err(conflict) = self
                 .engine
-                .claim_worker_name_or_wait(&namespace, uuid, worker_name)
+                .claim_worker_name_or_wait(
+                    &namespace,
+                    uuid,
+                    worker_name,
+                    input.isolation.as_deref(),
+                )
                 .await
         {
             // Fatal, unlike a function-id conflict: reject and close. Return
@@ -1636,6 +1645,13 @@ impl EngineFunctionsWorker {
             self.engine.cancel_namespace_grace_timer(&uuid);
             self.engine.reject_worker_registration(uuid, conflict).await;
             return FunctionResult::Success(RegisterWorkerResult { success: false });
+        }
+        // The token in a replacement's `isolation` was for the claim: it is not listed, where
+        // people read `docker` or `libkrun`.
+        if input.isolation.as_deref().is_some_and(|isolation| {
+            isolation.starts_with(crate::engine::handover::REPLACEMENT_PREFIX)
+        }) {
+            input.isolation = None;
         }
         let features_fixed = self.register_worker_metadata(input).await;
 
@@ -1702,6 +1718,7 @@ impl EngineFunctionsWorker {
             WorkerHandoverInput::Open {
                 name,
                 namespace,
+                replacement,
                 timeout_ms,
             } => {
                 if crate::protocol::is_blank_namespace(&namespace) {
@@ -1722,7 +1739,7 @@ impl EngineFunctionsWorker {
                     ));
                 }
                 self.engine
-                    .open_handover(namespace, &name, millis(timeout_ms))
+                    .open_handover(namespace, &name, replacement.as_deref(), millis(timeout_ms))
                     .map(|(handover_id, holder)| WorkerHandoverResult {
                         handover_id,
                         status: "open".into(),

@@ -3879,7 +3879,16 @@ impl Engine {
         namespace: &str,
         worker_id: Uuid,
         worker_name: &str,
+        isolation: Option<&str>,
     ) -> Result<(), NamespaceConflict> {
+        let key = (namespace.to_string(), worker_name.to_string());
+        let token = isolation.and_then(|value| value.strip_prefix(handover::REPLACEMENT_PREFIX));
+        let refused = |owner: String| NamespaceConflict {
+            namespace: namespace.to_string(),
+            name: worker_name.to_string(),
+            owner_worker_id: owner,
+        };
+        let mut replacing = false;
         let mut logged = false;
         loop {
             // Listening before the claim: a release between the two still
@@ -3887,7 +3896,30 @@ impl Engine {
             let released = self.worker_names_released.notified();
             tokio::pin!(released);
             released.as_mut().enable();
-            let conflict = match self.claim_worker_name(namespace, worker_id, worker_name) {
+            if !replacing
+                && let Some(token) = token
+                && self.awaits_replacement(&key, token)
+            {
+                // Another has its place: it never takes the name by being first to a free one.
+                if !self.joins_handover(&key, worker_id, Some(token)) {
+                    return Err(refused(String::new()));
+                }
+                replacing = true;
+            }
+            // A replacement is given the name by `complete`, and by nothing else. Asked before
+            // the owner is read: `complete` sets the owner before it ends the handover.
+            let open = replacing && self.is_replacement(&key, worker_id);
+            let owner = self.worker_name_owners.get(&key).map(|owner| *owner);
+            let claimed = if !replacing || owner == Some(worker_id) {
+                self.claim_worker_name(namespace, worker_id, worker_name)
+            } else {
+                let conflict = refused(owner.map(|id| id.to_string()).unwrap_or_default());
+                if !open {
+                    return Err(conflict);
+                }
+                Err(conflict)
+            };
+            let conflict = match claimed {
                 Ok(()) => {
                     // A connection whose cleanup began may already have
                     // released its leases: one claimed now would outlive it.
@@ -3902,23 +3934,20 @@ impl Engine {
                     if !tearing_down {
                         return Ok(());
                     }
-                    let key = (namespace.to_string(), worker_name.to_string());
                     self.release_worker_names(worker_id, Some(&key));
-                    return Err(NamespaceConflict {
-                        namespace: key.0,
-                        name: key.1,
-                        owner_worker_id: String::new(),
-                    });
+                    return Err(refused(String::new()));
                 }
                 Err(conflict) => conflict,
             };
             let Some(waiter) = self.worker_registry.get_worker(&worker_id) else {
                 return Err(conflict);
             };
-            // Asked first: on a `wait` listener too, a handover has to know
+            // Asked first: on a `wait` listener too, a handover with no token has to know
             // which connection is the replacement.
-            let key = (namespace.to_string(), worker_name.to_string());
-            if !self.joins_handover(&key, worker_id) && !waits_for_its_name(&waiter) {
+            if !replacing
+                && !self.joins_handover(&key, worker_id, None)
+                && !waits_for_its_name(&waiter)
+            {
                 return Err(conflict);
             }
             // The register cancelled the grace timer before it came here. If
@@ -4951,7 +4980,7 @@ mod tests {
             let (engine, id) = (engine.clone(), worker.id);
             tokio::spawn(async move {
                 engine
-                    .claim_worker_name_or_wait("orders", id, "state")
+                    .claim_worker_name_or_wait("orders", id, "state", None)
                     .await
             })
         };
@@ -5035,7 +5064,7 @@ mod tests {
             let (engine, id) = (engine.clone(), waiter.id);
             tokio::spawn(async move {
                 engine
-                    .claim_worker_name_or_wait("orders", id, "state")
+                    .claim_worker_name_or_wait("orders", id, "state", None)
                     .await
             })
         };

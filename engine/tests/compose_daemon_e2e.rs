@@ -2088,7 +2088,7 @@ containers:
     std::fs::write(
         dir.join("workers/api/run.sh"),
         format!(
-            "echo $$ >> starts\nif [ $(wc -l < starts) -eq 2 ]; then {second}; fi\nexec sleep 30\n"
+            "echo $$ >> starts\necho \"$III_ISOLATION\" >> isolation\nif [ $(wc -l < starts) -eq 2 ]; then {second}; fi\nexec sleep 30\n"
         ),
     )
     .unwrap();
@@ -2110,9 +2110,43 @@ containers:
     (file, starts, api)
 }
 
+/// The `III_ISOLATION` the latest start recorded in `dir` got: what a worker declares, which the
+/// test declares for it.
+fn isolation(dir: &std::path::Path) -> Option<String> {
+    let recorded = std::fs::read_to_string(dir.join("isolation")).unwrap_or_default();
+    let latest = recorded.lines().last()?.trim();
+    (!latest.is_empty()).then(|| latest.to_string())
+}
+
+/// [`register_test_worker`], as the replacement its process says it is.
+fn register_replacement(
+    port: u16,
+    namespace: &str,
+    name: &str,
+    dir: &std::path::Path,
+) -> iii_sdk::IIIClient {
+    let metadata = iii_sdk::iii::WorkerMetadata {
+        name: name.to_string(),
+        namespace: Some(namespace.to_string()),
+        isolation: isolation(dir),
+        ..Default::default()
+    };
+    register_worker(
+        &format!("ws://127.0.0.1:{port}"),
+        InitOptions {
+            metadata: Some(metadata),
+            namespace: Some(namespace.to_string()),
+            ..Default::default()
+        },
+    )
+}
+
 /// Worker `api`, whose `api::who` answers `who` after the payload's `ms`.
 fn register_answering_worker(port: u16, namespace: &str, who: &'static str) -> iii_sdk::IIIClient {
-    let api = register_test_worker(port, namespace, "api");
+    answering(register_test_worker(port, namespace, "api"), who)
+}
+
+fn answering(api: iii_sdk::IIIClient, who: &'static str) -> iii_sdk::IIIClient {
     api.register_function(
         "api::who",
         RegisterFunction::new_async(move |input: Value| async move {
@@ -2172,7 +2206,11 @@ async fn a_start_first_restart_replaces_the_worker_without_a_gap() {
             json!({ "ms": 1_500 }),
         ));
         tokio::time::sleep(Duration::from_millis(300)).await;
-        let new = register_answering_worker(port, "start-first", "new");
+        let api = tmp.path().join("workers/api");
+        let new = answering(
+            register_replacement(port, "start-first", "api", &api),
+            "new",
+        );
         // Every call from here on is answered, first by one and then by the other.
         let mut answers = Vec::new();
         while answers.last() != Some(&json!("new")) {
@@ -2300,7 +2338,7 @@ async fn an_edit_of_two_start_first_workers_replaces_each_in_turn() {
     );
     let run = |second: &str| {
         format!(
-            "echo $$ >> starts\necho \"$MODE\" >> modes\nif [ $(wc -l < starts) -eq 2 ]; then {second}; fi\nexec sleep 30\n"
+            "echo $$ >> starts\necho \"$III_ISOLATION\" >> isolation\necho \"$MODE\" >> modes\nif [ $(wc -l < starts) -eq 2 ]; then {second}; fi\nexec sleep 30\n"
         )
     };
     let dir = |name: &str| tmp.path().join("workers").join(name);
@@ -2336,7 +2374,10 @@ async fn an_edit_of_two_start_first_workers_replaces_each_in_turn() {
         .expect("compose::add should answer");
     wait_for_attempts(&api_starts, 2).await;
     assert!(alive(pids(&api_starts)[0]), "not stopped first");
-    let new = register_answering_worker(port, "two-edited", "new");
+    let new = answering(
+        register_replacement(port, "two-edited", "api", &dir("api")),
+        "new",
+    );
     let operation = wait_for_operation(port, None, edited["operation_id"].as_str().unwrap()).await;
     assert_eq!(operation["status"], "failed", "{operation}");
 
@@ -2354,7 +2395,7 @@ async fn an_edit_of_two_start_first_workers_replaces_each_in_turn() {
         .await
         .expect("compose::add should answer");
     wait_for_attempts(&web_starts, 3).await;
-    let replaced = register_test_worker(port, "two-edited", "web");
+    let replaced = register_replacement(port, "two-edited", "web", &dir("web"));
     let operation = wait_for_operation(port, None, retried["operation_id"].as_str().unwrap()).await;
     assert_eq!(operation["status"], "succeeded", "{operation}");
     let (api_after, web_after) = (pids(&api_starts), pids(&web_starts));

@@ -350,7 +350,9 @@ containers:
 2. The engine moves the worker's name, functions, and observers to the new process. A call or an
    event reaches one of the two, so requests, queue messages, and schedules are neither lost nor run
    twice.
-3. The old process answers the calls it already has, for up to `stop_timeout`, and is stopped.
+3. The old process answers the calls it already has, for up to `stop_timeout`, and is stopped. A
+   worker's calls to its own functions are not waited for: one of them may be what asked for the
+   restart.
 
 If the new process fails to start, or registers nothing within `startup_timeout`, the restart fails
 with its error and the running worker keeps serving. After an edit, ask for the same edit again to
@@ -358,7 +360,12 @@ retry it.
 
 An observer moves when the new process registers it with the same options. One it registers with
 other options (another HTTP path, another schedule) is a new observer: it starts first, and the old
-one is removed after it.
+one is removed after it. Under the same stable `id`, the two cannot exist at once: the old one is
+removed as the new one is created.
+
+The new process says which one it is with the `III_ISOLATION` variable that Compose sets for it and
+every SDK reads. If it does not get there (a `scripts.run` that does not pass its environment on, or
+an SDK too old to read it), it is refused the name, and the restart fails.
 
 Use it only for a worker that can run twice for a moment. A worker that listens on a fixed port,
 holds a lock, or keeps its data in a file cannot: `http` and `state` are examples. The worker's

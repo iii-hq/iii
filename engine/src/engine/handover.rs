@@ -9,10 +9,13 @@
 //! A supervisor opens a handover for a worker name, starts the replacement
 //! beside the worker that holds the name, and completes the handover:
 //!
-//! 1. While it is open, a newcomer that registers the name waits for it, on
-//!    any listener, as `worker_name_conflict: wait` makes every newcomer do.
-//!    What it registers is queued. It has to be the same principal as the
-//!    holder: a client that only knows the name is refused, as always.
+//! 1. While it is open, the replacement registers the name and waits for it,
+//!    on any listener. What it registers is queued. It has to be the same
+//!    principal as the holder. Opened with a `replacement` token, only the
+//!    newcomer that says it in its `isolation` (`handover:<token>`, what
+//!    `III_ISOLATION` sets in every SDK) is the replacement, and only
+//!    completing gives it the name, even one that came free; any other is the
+//!    worker itself come back, and claims the name as ever.
 //! 2. Completing moves the name, and the replacement takes over each function
 //!    and each observer as its own registration of it is applied: a call or an
 //!    event finds one of the two workers, never both and never none. An
@@ -50,6 +53,9 @@ pub const HANDOVER_NOT_FOUND: &str = "HANDOVER_NOT_FOUND";
 /// No replacement was ready to take the name in time.
 pub const HANDOVER_TIMEOUT: &str = "HANDOVER_TIMEOUT";
 
+/// What precedes the replacement's token in its `isolation`.
+pub(crate) const REPLACEMENT_PREFIX: &str = "handover:";
+
 /// How often a completing handover looks again.
 const POLL: Duration = Duration::from_millis(20);
 /// How long the replacement's queue must stay unchanged once it holds all the
@@ -58,12 +64,13 @@ const SETTLED: Duration = Duration::from_millis(100);
 /// The same for a replacement that queued less than the old worker serves,
 /// which is a version that dropped a function or one still starting.
 const SETTLED_WITH_LESS: Duration = Duration::from_secs(2);
-/// How long applying the replacement's queued registrations may take.
-const APPLY_WITHIN: Duration = Duration::from_secs(10);
 
 /// An open handover, keyed by the `(namespace, worker_name)` it moves.
 pub(super) struct Handover {
     id: String,
+    /// What the replacement says it is, in its `isolation`. With none, it is
+    /// the first newcomer, and it takes a name that comes free.
+    token: Option<String>,
     /// The connection being replaced; the worker's new one when it reattaches.
     pub(super) holder: Uuid,
     /// The connection waiting for the name. The first to ask is the one.
@@ -79,12 +86,13 @@ pub(crate) struct HandedOver {
 }
 
 impl Engine {
-    /// Lets the next connection that registers `(namespace, name)` wait for
-    /// it, for at most `ttl`. Returns the handover's id and the holder's.
+    /// Lets the connection that says it replaces `(namespace, name)` with
+    /// `token` wait for it, for at most `ttl`. Returns the handover's id and the holder's.
     pub(crate) fn open_handover(
         &self,
         namespace: &str,
         name: &str,
+        token: Option<&str>,
         ttl: Duration,
     ) -> Result<(String, Uuid), ErrorBody> {
         let key = (namespace.to_string(), name.to_string());
@@ -106,6 +114,7 @@ impl Engine {
             {
                 occupied.insert(Handover {
                     id: id.clone(),
+                    token: token.map(str::to_string),
                     holder: holder.id,
                     replacement: None,
                 });
@@ -119,6 +128,7 @@ impl Engine {
             dashmap::mapref::entry::Entry::Vacant(vacant) => {
                 vacant.insert(Handover {
                     id: id.clone(),
+                    token: token.map(str::to_string),
                     holder: holder.id,
                     replacement: None,
                 });
@@ -148,10 +158,22 @@ impl Engine {
         closed
     }
 
-    /// Whether `worker_id` is the replacement an open handover of `key` waits
-    /// for; the first live connection of the holder's principal to ask becomes
-    /// it.
-    pub(super) fn joins_handover(&self, key: &(String, String), worker_id: Uuid) -> bool {
+    /// Whether an open handover of `key` is for the replacement `token`.
+    pub(super) fn awaits_replacement(&self, key: &(String, String), token: &str) -> bool {
+        self.handovers
+            .get(key)
+            .is_some_and(|open| open.token.as_deref() == Some(token))
+    }
+
+    /// Makes `worker_id` the replacement of the open handover of `key`, if it
+    /// is for `token` or has none: one live connection, of the holder's
+    /// principal.
+    pub(super) fn joins_handover(
+        &self,
+        key: &(String, String),
+        worker_id: Uuid,
+        token: Option<&str>,
+    ) -> bool {
         let Some(mut handover) = self.handovers.get_mut(key) else {
             return false;
         };
@@ -159,9 +181,15 @@ impl Engine {
             let worker = self.worker_registry.get_worker(id)?;
             Some(worker.session)
         };
-        // A holder already gone leaves the name to whoever asks for it.
-        if let (Some(before), Some(now)) = (session(&handover.holder), session(&worker_id))
-            && !same_principal(before.as_deref(), now.as_deref())
+        // A holder already gone leaves nothing to compare with.
+        if handover
+            .token
+            .as_deref()
+            .is_some_and(|open| Some(open) != token)
+            || matches!(
+                (session(&handover.holder), session(&worker_id)),
+                (Some(before), Some(now)) if !same_principal(before.as_deref(), now.as_deref())
+            )
         {
             return false;
         }
@@ -172,6 +200,13 @@ impl Engine {
                 true
             }
         }
+    }
+
+    /// Whether `worker_id` is the replacement an open handover of `key` waits for.
+    pub(super) fn is_replacement(&self, key: &(String, String), worker_id: Uuid) -> bool {
+        self.handovers
+            .get(key)
+            .is_some_and(|open| open.replacement == Some(worker_id))
     }
 
     /// Moves the name to the replacement once it has queued what it registers
@@ -245,17 +280,19 @@ impl Engine {
         if open.get().id != id {
             return Err(not_found(id));
         }
-        let previous = self
-            .live_name_holder(key)
-            .filter(|holder| holder.id != replacement.id);
+        // One entry for the read and the write: nobody claims the name in between.
+        let mut owner = self
+            .worker_name_owners
+            .entry(key.clone())
+            .or_insert(replacement.id);
+        let previous = (*owner != replacement.id && !self.is_connection_tearing_down(&owner))
+            .then(|| self.worker_registry.get_worker(&owner))
+            .flatten();
+        *owner = replacement.id;
+        drop(owner);
         if let Some(previous) = &previous {
             self.abort_namespace_resolution(previous);
             self.observers.hand_over(previous.id, replacement.id);
-            if let Some(mut owner) = self.worker_name_owners.get_mut(key)
-                && *owner == previous.id
-            {
-                *owner = replacement.id;
-            }
         }
         open.remove();
         Ok(previous)
@@ -272,20 +309,33 @@ impl Engine {
         let deadline = Instant::now() + wait;
         let mut seen = (Uuid::nil(), 0, Instant::now());
         loop {
-            let Some((key, replaced, replacement)) = self
+            let Some((key, replaced, replacement, untold)) = self
                 .handovers
                 .iter()
                 .find(|entry| entry.id == id)
-                .map(|entry| (entry.key().clone(), entry.holder, entry.replacement))
+                .map(|entry| {
+                    let key = entry.key().clone();
+                    (key, entry.holder, entry.replacement, entry.token.is_none())
+                })
             else {
                 return Err(not_found(id));
             };
             let holder = self.live_name_holder(&key);
-            // The worker went away on its own, and another has its name.
+            // With no token, the newcomer that took a name come free is the replacement, whether
+            // it was waiting for it or found it so.
             if let Some(holder) = &holder
-                && holder.id != replaced
+                && (replacement == Some(holder.id)
+                    || (untold && replacement.is_none() && holder.id != replaced))
             {
                 return Ok((key, holder.clone()));
+            }
+            // The worker went away and came back, or was restarted: that one is the holder now.
+            if let Some(holder) = &holder
+                && holder.id != replaced
+                && let Some(mut open) = self.handovers.get_mut(&key)
+                && open.id == id
+            {
+                open.holder = holder.id;
             }
             if let Some(replacement) =
                 replacement.and_then(|worker| self.worker_registry.get_worker(&worker))
@@ -347,14 +397,14 @@ impl Engine {
         Some(if as_much { SETTLED } else { SETTLED_WITH_LESS })
     }
 
-    /// Waits until what `worker` had queued is registered, or it is gone.
+    /// Waits until what `worker` had queued is registered, or it is gone. With no
+    /// deadline: what has not applied still has only the previous worker to serve it,
+    /// and a caller that gives up stops the replacement, which ends the wait.
     async fn registrations_applied(&self, worker: &WorkerConnection) {
-        let deadline = Instant::now() + APPLY_WITHIN;
         while matches!(
             self.namespace_states.get(&worker.id).as_deref(),
             Some(NamespaceState::Pending(..) | NamespaceState::Draining(..))
-        ) && Instant::now() < deadline
-        {
+        ) {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     }
@@ -373,7 +423,9 @@ impl Engine {
     }
 
     /// How many calls `worker` was sent and has not answered. The calls it
-    /// made itself are in the same set and do not count.
+    /// made itself are in the same set and do not count, those to its own
+    /// functions included: one of them may be what asked for this handover,
+    /// which would then wait on itself.
     async fn running_on(&self, worker: &WorkerConnection) -> usize {
         let calls = worker.invocations.read().await;
         calls
