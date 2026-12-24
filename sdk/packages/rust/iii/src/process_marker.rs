@@ -28,12 +28,13 @@ impl Drop for Marker {
     }
 }
 
-/// An empty or relative value is no home: the marker would go under the current folder.
+/// The variable is the one of the other SDKs and of `iii ps`: on Windows they do not read `HOME`. An
+/// empty or relative value is no home: the marker would go under the current folder.
 fn home_dir(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
-    ["HOME", "USERPROFILE"]
-        .into_iter()
-        .filter_map(|name| var(name).map(PathBuf::from))
-        .find(|home| home.is_absolute())
+    let name = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    var(name)
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
 }
 
 static ANNOUNCED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -70,14 +71,16 @@ mod tests {
         };
         let absolute = std::env::temp_dir();
         let absolute = absolute.to_str().unwrap();
+        let (own, other) = match cfg!(windows) {
+            true => ("USERPROFILE", "HOME"),
+            false => ("HOME", "USERPROFILE"),
+        };
         for bad in ["", "relative/home"] {
-            assert_eq!(home(&[("HOME", bad)]), None, "{bad:?}");
-            assert_eq!(
-                home(&[("HOME", bad), ("USERPROFILE", absolute)]),
-                Some(absolute.into())
-            );
+            assert_eq!(home(&[(own, bad)]), None, "{bad:?}");
+            assert_eq!(home(&[(own, bad), (other, absolute)]), None, "{bad:?}");
         }
-        assert_eq!(home(&[("HOME", absolute)]), Some(absolute.into()));
+        assert_eq!(home(&[(other, absolute)]), None);
+        assert_eq!(home(&[(own, absolute)]), Some(absolute.into()));
         assert_eq!(home(&[]), None);
     }
 
