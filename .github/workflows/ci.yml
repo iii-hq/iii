@@ -826,6 +826,21 @@ jobs:
             --config sdk/fixtures/config-test.yaml \
             --port 49199
 
+      - name: Register over WSS and reject an untrusted certificate
+        run: |
+          python3 sdk/packages/rust/ffi/tests/wss.py 49199 \
+            cargo test --locked --offline -p iii-sdk-ffi --test mobile_tls -- --ignored --exact register_over_wss
+
+      - name: Register with bundled roots alone
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.III_SDK_TEST_WSS_URL != ''
+        env:
+          III_TEST_WSS_URL: ${{ vars.III_SDK_TEST_WSS_URL }}
+        run: |
+          unset SSL_CERT_DIR
+          SSL_CERT_FILE="$(mktemp)"
+          export SSL_CERT_FILE
+          cargo test --locked --offline -p iii-sdk-ffi --test mobile_tls -- --ignored --exact register_over_wss
+
       - name: Tests (unit and engine)
         working-directory: sdk/packages/kotlin
         env:

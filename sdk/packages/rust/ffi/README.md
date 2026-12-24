@@ -61,9 +61,17 @@ For `wss://`, the WebSocket client uses native roots. On iOS and Android, `rustl
 cargo test -p iii-sdk-ffi --locked
 ```
 
-The host test checks the TLS features Cargo selects on the WebSocket dependency of `iii-sdk` for each iOS and Android target in the build scripts. It also checks that the macOS and Linux builds it samples use native roots alone. The Swift and Kotlin suites exercise the generated bindings against an engine on the host.
+The host test checks the production WebSocket features Cargo selects for `iii-sdk` on each iOS and Android target in the build scripts. It also checks that the macOS and Linux production builds it samples use native roots alone. The Swift and Kotlin suites exercise the generated bindings against an engine on the host.
 
-### Test a secure connection
+### Secure connections in CI
+
+The Kotlin job runs `register_over_wss` twice on the Linux host through a loopback TLS proxy to the test engine. The first run trusts the temporary CA and must register. The second uses an empty native root file and only the bundled roots. The proxy must receive an unknown CA alert and registration must fail. A timeout alone does not pass the check.
+
+The host test binary includes the bundled roots through a development dependency. Host release builds keep native roots alone. The mobile builds and their tests get the bundled roots from the mobile dependency.
+
+On pushes to `main`, a repository with `III_SDK_TEST_WSS_URL` set also runs a positive registration check with only the bundled roots. This variable must point to a dedicated test engine behind a publicly trusted certificate and contain no credentials. Pull requests use only the local TLS proxy.
+
+### Run against a dedicated test engine
 
 Use a dedicated test engine behind a TLS proxy with a publicly trusted certificate. Set `III_TEST_WSS_URL` in the test process to its `wss://` endpoint. Use a URL without credentials. The test registers a worker, waits up to 15 seconds for the engine to accept it, then disconnects.
 
@@ -71,7 +79,7 @@ Use a dedicated test engine behind a TLS proxy with a publicly trusted certifica
 cargo test --locked -p iii-sdk-ffi --test mobile_tls -- --ignored --exact register_over_wss
 ```
 
-That command tests the host. For an iOS simulator or Android emulator, use a Cargo runner for the target and pass `--target aarch64-apple-ios-sim` or `--target aarch64-linux-android` before the test arguments. The runner must forward `III_TEST_WSS_URL` to the test process. To exercise the bundled roots alone, set `SSL_CERT_FILE` to an empty file in the test environment and leave `SSL_CERT_DIR` unset. A successful registration then requires a server chain that the bundled roots can verify.
+That command tests the host. For an iOS simulator or Android emulator, configure a Cargo runner and the target toolchain (including the Android NDK for Android). Pass `--target aarch64-apple-ios-sim` or `--target aarch64-linux-android` before the test arguments. The runner must forward `III_TEST_WSS_URL` to the test process. To exercise the bundled roots alone, set `SSL_CERT_FILE` to an empty file in the test environment and leave `SSL_CERT_DIR` unset. A successful registration then requires a server chain that the bundled roots can verify.
 
 ## License
 

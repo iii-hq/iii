@@ -37,6 +37,11 @@ uniffi = { version = "0.33", default-features = false, features = ["tokio", "mac
 [target.'cfg(any(target_os = "ios", target_os = "android"))'.dependencies]
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["rustls-tls-webpki-roots"] }
 
+# Exercise the same trust store in host tests, without changing host builds.
+# Mobile tests must still get the feature from the production dependency.
+[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dev-dependencies]
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["rustls-tls-webpki-roots"] }
+
 # tokio-tungstenite is there for its feature only (see above).
 [package.metadata.cargo-shear]
 ignored = ["tokio-tungstenite"]

@@ -72,10 +72,12 @@ Runs the full test suite across the monorepo. Cancels in-progress runs for PRs.
 | `sdk-python-ci` | `engine-build` | Lint (ruff), type check (mypy), start engine, run pytest. Matrix: Python 3.10/3.11/3.12 |
 | `sdk-rust-ci` | `engine-build` | Fmt, clippy and tests for `iii-sdk`, `iii-helpers`, `iii-observability`, `iii-filter` against a live engine |
 | `sdk-go-ci` | `engine-build` | gofmt, vet, race unit tests, start engine, run `-tags integration` tests |
-| `sdk-kotlin-ci` | `changes`, `engine-build` | Lint and test the Rust bindings, build the Android library and run JVM tests against the engine |
+| `sdk-kotlin-ci` | `changes`, `engine-build` | Lint and test the Rust bindings, build the Android library, verify WSS registration and run JVM tests against the engine |
 | `sdk-swift-ci` | `changes` | Build the Apple framework, link for iOS and run Swift tests against a macOS engine |
 
 The Linux SDK jobs download the engine artifact. Swift builds the engine from the same checkout on macOS. The jobs start their engines with configurations from `sdk/fixtures`.
+
+The Kotlin job runs the FFI registration test through a loopback TLS proxy. The client must register with the temporary test CA and reject the same server with only the bundled roots. For a positive check with only those roots, set the repository variable `III_SDK_TEST_WSS_URL` to a dedicated test engine's publicly trusted `wss://` URL without credentials. The job runs that step only on pushes to `main` with the variable set.
 
 The `unused-deps-*` jobs never fail: `.github/scripts/unused_deps.py` turns every unused (or misplaced) dependency into a warning annotation on its manifest line, and a check that cannot run into one warning. Keep an intentional dependency in the tool's ignore list: `ignored` under `[package.metadata.cargo-shear]` / `[workspace.metadata.cargo-shear]`, `ignoreDependencies` in `knip.jsonc`, or `[tool.deptry]` in the project's `pyproject.toml`.
 
