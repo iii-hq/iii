@@ -16,6 +16,9 @@
 //!                    sends after it goes on
 //! ```
 //!
+//! The engine of a `peer` has a relay of its own when an entry names it: the same step, with the
+//! calls to that engine. There, what an entry stops is a use of the address and no call.
+//!
 //! `restart` is what a worker sees when its engine starts again. The engine of the check goes on:
 //! its record, its rules and the other workers stay.
 
@@ -27,11 +30,14 @@ use serde::{Deserialize, Serialize};
 
 use super::faults::Change;
 use super::json::{Json, Obj};
+use super::mocks::Destination;
 
 /// The `op` of these entries.
 pub const OP: &str = "call";
-const KEYS: [&str; 5] = ["op", "function", "error", "after", "times"];
-const WAIT_KEYS: [&str; 4] = ["op", "function", "after", "do"];
+/// What is wrong with a `host` or a `port`.
+const PLACE: &str = "must have the `host` and the `port` of a `peer`, or none of the two.";
+const KEYS: [&str; 7] = ["op", "function", "host", "port", "error", "after", "times"];
+const WAIT_KEYS: [&str; 6] = ["op", "function", "host", "port", "after", "do"];
 
 /// What the worker sees in place of the answer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,6 +56,9 @@ pub struct Nothing {}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CallFail {
     pub function: String,
+    /// The `peer` whose engine gets the call. None: the engine of the check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<Destination>,
     pub error: CallError,
     /// How many calls go well before.
     #[serde(default)]
@@ -63,6 +72,9 @@ pub struct CallFail {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CallWait {
     pub function: String,
+    /// As [`CallFail::peer`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<Destination>,
     /// How many calls go on before.
     #[serde(default)]
     pub after: u64,
@@ -84,6 +96,31 @@ fn function_of(entry: &Obj, keys: &[&str]) -> Result<String, String> {
     Ok(function.to_string())
 }
 
+/// The peer whose engine gets the call. As in a `function` mock.
+fn peer_of(entry: &Obj) -> Result<Option<Destination>, String> {
+    if entry.get("host").is_none() && entry.get("port").is_none() {
+        return Ok(None);
+    }
+    let peer = Destination::of(entry).filter(|at| !at.host.is_empty() && at.port > 0);
+    peer.map(Some).ok_or_else(|| PLACE.into())
+}
+
+/// The entry did not happen, for the author. `why`: what is missing then.
+fn missing(function: &str, peer: Option<&Destination>, why: &str) -> String {
+    let (at, look) = match peer {
+        Some(at) => (
+            format!(" on {at}"),
+            "its `function`, its `host`, its `port` and its `after`",
+        ),
+        None => (
+            String::new(),
+            "its `function` and its `after`. A call to the engine of a `peer` needs the `host` and \
+             the `port` of the peer",
+        ),
+    };
+    format!("the {OP} of {function}{at} did not happen, so nothing {why}. Look at {look}")
+}
+
 fn count(entry: &Obj, key: &str, least: u64) -> Result<Option<u64>, String> {
     let Some(given) = entry.get(key) else {
         return Ok(None);
@@ -99,6 +136,7 @@ impl CallWait {
     pub fn of(entry: &Obj, steps: Vec<Change>) -> Result<CallWait, String> {
         Ok(CallWait {
             function: function_of(entry, &WAIT_KEYS)?,
+            peer: peer_of(entry)?,
             after: count(entry, "after", 0)?.unwrap_or_default(),
             steps,
         })
@@ -106,10 +144,7 @@ impl CallWait {
 
     /// The entry did not happen, for the author.
     pub fn missing(&self) -> String {
-        format!(
-            "the {OP} of {} did not happen, so nothing waited. Look at its `function` and `after`",
-            self.function
-        )
+        missing(&self.function, self.peer.as_ref(), "waited")
     }
 }
 
@@ -126,8 +161,16 @@ impl CallFail {
             "must have as its `error` an object with a `code` and a `message`, or \
              `{ \"restart\": {} }`.",
         )?;
+        let peer = peer_of(entry)?;
+        if peer.is_some() && matches!(error, CallError::Restart { .. }) {
+            return Err(
+                "has a `restart` and a `host`: only the engine of the check can start again."
+                    .into(),
+            );
+        }
         Ok(CallFail {
             function,
+            peer,
             error,
             after: count(entry, "after", 0)?.unwrap_or_default(),
             times: count(entry, "times", 1)?,
@@ -140,10 +183,7 @@ impl CallFail {
 
     /// The entry did not happen, for the author.
     pub fn missing(&self) -> String {
-        format!(
-            "the {OP} of {} did not happen, so nothing failed. Look at its `function` and `after`",
-            self.function
-        )
+        missing(&self.function, self.peer.as_ref(), "failed")
     }
 
     /// Whether the call number `n` of its function fails, from 0.
@@ -203,6 +243,45 @@ mod tests {
         }
     }
 
+    /// With an address, the call is one to the engine of that peer.
+    #[test]
+    fn an_entry_can_name_a_peer() {
+        let main = Destination {
+            host: "main".into(),
+            port: 49134,
+        };
+        let fails = of(
+            r#"{"op": "call", "function": "a::b", "host": "Main", "port": "49134",
+                             "error": {"code": "X", "message": ""}}"#,
+        )
+        .expect("an error");
+        assert_eq!(fails.peer, Some(main.clone()));
+        assert_eq!(
+            fails.missing(),
+            "the call of a::b on main:49134 did not happen, so nothing failed. Look at its \
+             `function`, its `host`, its `port` and its `after`"
+        );
+        let text = serde_json::to_string(&fails).expect("JSON");
+        assert_eq!(serde_json::from_str::<CallFail>(&text).expect(&text), fails);
+
+        let wait = |text: &str| {
+            let entry = serde_json::from_str(text).expect("JSON");
+            CallWait::of(&entry, Vec::new())
+        };
+        let there = r#"{"op": "call", "function": "a::b", "host": "main", "port": 49134}"#;
+        let there = wait(there).expect("a wait");
+        assert_eq!(there.peer, Some(main));
+        let here = wait(r#"{"op": "call", "function": "a::b"}"#).expect("a wait");
+        assert_eq!(here.peer, None);
+        assert_eq!(
+            here.missing(),
+            "the call of a::b did not happen, so nothing waited. Look at its `function` and its \
+             `after`. A call to the engine of a `peer` needs the `host` and the `port` of the peer"
+        );
+        let error = wait(r#"{"op": "call", "function": "a::b", "port": 1}"#);
+        assert_eq!(error.expect_err("no host"), PLACE);
+    }
+
     #[test]
     fn a_bad_entry_is_refused() {
         let error = "must have as its `error` an object with a `code` and a `message`, or \
@@ -210,8 +289,8 @@ mod tests {
         for (entry, why) in [
             (
                 r#"{"op": "call", "path": "/work/a"}"#,
-                "has the key `path`. The keys of the op `call` are: op, function, error, after, \
-                 times.",
+                "has the key `path`. The keys of the op `call` are: op, function, host, port, \
+                 error, after, times.",
             ),
             (
                 r#"{"op": "call", "error": {"restart": {}}}"#,
@@ -242,6 +321,21 @@ mod tests {
             (
                 r#"{"op": "call", "function": "a::b", "error": {"restart": {}}, "after": -1}"#,
                 "must have a whole number from 0 as its `after`.",
+            ),
+            (
+                r#"{"op": "call", "function": "a::b", "host": "main",
+                    "error": {"code": "X", "message": ""}}"#,
+                PLACE,
+            ),
+            (
+                r#"{"op": "call", "function": "a::b", "host": "main", "port": 0,
+                    "error": {"code": "X", "message": ""}}"#,
+                PLACE,
+            ),
+            (
+                r#"{"op": "call", "function": "a::b", "host": "main", "port": 1,
+                    "error": {"restart": {}}}"#,
+                "has a `restart` and a `host`: only the engine of the check can start again.",
             ),
         ] {
             assert_eq!(of(entry).expect_err(entry), why);

@@ -154,7 +154,14 @@ fn the_fn_form_checks_as_the_registration_form() {
             inferred: Vec::new(),
             entries: recorded.entries.clone(),
             // The lines of the `fn` form are other ones.
+            called: recorded.called.clone(),
             bodies: recorded.bodies.clone(),
+            risks: recorded.risks.clone(),
+            values: recorded.values.clone(),
+            flows: recorded.flows.clone(),
+            implicit: recorded.implicit.clone(),
+            parts: recorded.parts.clone(),
+            hooks: recorded.hooks.clone(),
             ..scan.clone()
         };
         assert_eq!(without_inferred, recorded, "{worker}: the scan");

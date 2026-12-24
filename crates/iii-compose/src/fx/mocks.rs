@@ -31,6 +31,7 @@ use hyper::service::service_fn;
 use hyper::{Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use iii_sandbox_contract::NetworkForward;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -41,6 +42,7 @@ use super::error::FxError;
 use super::fixtures::TYPES;
 use super::json::{Json, Obj, dumps, py_str};
 use super::run::{Case, Request};
+use super::take::{is_pointer, put};
 use super::target::known_keys;
 
 /// The types of mock, and the keys that say where each one is.
@@ -64,7 +66,7 @@ fn keys_of(kind: &str) -> [&'static [&'static str]; 3] {
         "function" => [
             &["type", "function", "host", "port", "request", "response"],
             &["payload"],
-            &["result", "error"],
+            &["result", "error", "caller_id"],
         ],
         _ => [&["type", "path", "response"], &[], &["content"]],
     }
@@ -102,7 +104,7 @@ impl Kind {
 }
 
 /// Where an http or a tcp mock is: the host in lower case, and the port.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Destination {
     pub host: String,
     pub port: u16,
@@ -246,6 +248,14 @@ fn check(of: &str, mock: &Json) -> Result<(), FxError> {
             }
             status_of(&response).map_err(|why| FxError::bad(format!("{of}: {why}")))?;
             headers_of(&response).map_err(|why| FxError::bad(format!("{of}: {why}")))?;
+        }
+        "function" => {
+            let places = caller_places(&response).map_err(|why| {
+                FxError::bad(format!("{of}: the `caller_id` of a `function` mock {why}"))
+            })?;
+            if of_peer && !places.is_empty() {
+                return bad("a `function` mock on the engine of a peer has no `caller_id`: no caller of a case is there.".into());
+            }
         }
         "tcp" => {
             for (part, value) in [("request", &request), ("response", &response)] {
@@ -515,6 +525,8 @@ pub struct FunctionMocks {
     /// `{function_id, request?: {payload}, response: {result} | {error: {code, message}}}`.
     pub mocks: Vec<Value>,
     index: Vec<Place>,
+    /// The places in the `result` of each one for the id of the connection that calls.
+    callers: Vec<Vec<String>>,
 }
 
 impl FunctionMocks {
@@ -540,9 +552,26 @@ impl FunctionMocks {
             if is_function(mock) && Destination::of(mock).as_ref() == at {
                 self.mocks.push(engine_mock(mock));
                 self.index.push(place(index));
+                let response = part_of(mock, "response").unwrap_or_default();
+                self.callers
+                    .push(caller_places(&response).unwrap_or_default());
             }
         }
         self
+    }
+
+    /// The same mocks, for a call from the connection `id`. None: they are the same for each one.
+    pub fn with_caller(&self, id: &str) -> Option<Self> {
+        if self.callers.iter().all(Vec::is_empty) {
+            return None;
+        }
+        let mut out = self.clone();
+        for (mock, places) in out.mocks.iter_mut().zip(&self.callers) {
+            for to in places {
+                put(&mut mock["response"]["result"], to, json!(id));
+            }
+        }
+        Some(out)
     }
 
     /// The input of `engine::calls::set`.
@@ -606,6 +635,29 @@ fn engine_mock(mock: &Obj) -> Value {
     };
     out.insert("response".into(), answer);
     Value::Object(out)
+}
+
+/// The `caller_id` of a response: JSON pointers in its `result`.
+fn caller_places(response: &Obj) -> Result<Vec<String>, String> {
+    let Some(given) = response.get("caller_id") else {
+        return Ok(Vec::new());
+    };
+    let places = given.as_array().filter(|places| !places.is_empty());
+    let texts = places.and_then(|places| {
+        let texts = places
+            .iter()
+            .map(|to| to.as_str().filter(|to| is_pointer(to)));
+        texts.collect::<Option<Vec<_>>>()
+    });
+    let texts =
+        texts.ok_or("must be a list of JSON pointers in its `result`, such as `/worker/id`.")?;
+    let mut result = response.get("result").map_or(Value::Null, value_of);
+    match texts.iter().find(|to| !put(&mut result, to, Value::Null)) {
+        Some(to) => Err(format!(
+            "goes to `{to}`, and the `result` has no object or list for it."
+        )),
+        None => Ok(texts.into_iter().map(String::from).collect()),
+    }
 }
 
 /// The code and the message of an `error` of `cases.json`.
@@ -1457,6 +1509,67 @@ mod tests {
     }
 
     // ---- function and file mocks
+
+    #[test]
+    fn a_mock_answers_with_the_id_of_the_caller() {
+        let mock = |response: &str| {
+            obj(&format!(
+                r#"{{"type": "function", "function": "a::b", "response": {response}}}"#
+            ))
+        };
+        let plain = mock(r#"{"result": {"caller_id": "stays"}}"#);
+        let places = mock(
+            r#"{"result": {"workers": [{"id": "x"}], "of": {}}, "caller_id": ["/workers/0/id", "/of/id"]}"#,
+        );
+        assert!(
+            FunctionMocks::of(std::slice::from_ref(&plain))
+                .with_caller("c-1")
+                .is_none()
+        );
+        let mocks = FunctionMocks::of(&[plain, places]);
+        let as_given = json!({ "workers": [{ "id": "x" }], "of": {} });
+        assert_eq!(mocks.mocks[1]["response"], json!({ "result": as_given }));
+        let given = mocks.with_caller("c-1").expect("a place");
+        assert_eq!(given.mocks[0], mocks.mocks[0]);
+        let with_id = json!({ "workers": [{ "id": "c-1" }], "of": { "id": "c-1" } });
+        assert_eq!(given.mocks[1]["response"], json!({ "result": with_id }));
+        assert_eq!(given.case_index(1), Some(1));
+
+        for (response, why) in [
+            (
+                r#"{"result": {}, "caller_id": "/id"}"#,
+                "a list of JSON pointers",
+            ),
+            (
+                r#"{"result": {}, "caller_id": []}"#,
+                "a list of JSON pointers",
+            ),
+            (
+                r#"{"result": {}, "caller_id": ["id"]}"#,
+                "a list of JSON pointers",
+            ),
+            (
+                r#"{"result": {}, "caller_id": ["/worker/id"]}"#,
+                "goes to `/worker/id`",
+            ),
+            (r#"{"result": "x", "caller_id": [""]}"#, "goes to ``"),
+            (
+                r#"{"error": {"code": "X"}, "caller_id": ["/id"]}"#,
+                "goes to `/id`",
+            ),
+        ] {
+            let refused = check("the mock", &Json::Object(mock(response)));
+            let refused = refused.expect_err(response).to_string();
+            assert!(refused.contains(why), "{response}: {refused}");
+        }
+        let of_peer = r#"{"type": "function", "function": "a::b", "host": "h", "port": 1,
+                          "response": {"result": {}, "caller_id": ["/id"]}}"#;
+        let refused = check("the mock", &Json::Object(obj(of_peer))).expect_err("a peer");
+        assert!(
+            refused.to_string().contains("no caller of a case is there"),
+            "{refused}"
+        );
+    }
 
     #[test]
     fn function_mocks_have_the_form_of_engine_calls_set() {

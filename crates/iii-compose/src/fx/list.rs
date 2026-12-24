@@ -23,6 +23,7 @@ use super::places::{no_place_key, resolved, unset_key};
 use super::refusals::{Reasons, SHOWN, shown};
 use super::run::{Coverage, Plan, RunResult, does_call, is_private, spans};
 use super::runs::{Known, Runs, in_run, unique};
+use super::shared::{Open, call_at};
 use crate::fx_obj;
 
 /// The note at the top of the list.
@@ -186,6 +187,16 @@ pub fn not_reached(
     handler: &[(String, usize, usize)],
     coverage: Option<&Coverage>,
 ) -> IndexMap<String, String> {
+    let lines = lines_not_reached(handler, coverage).into_iter();
+    lines
+        .map(|(file, numbers)| (file, spans(&numbers)))
+        .collect()
+}
+
+fn lines_not_reached(
+    handler: &[(String, usize, usize)],
+    coverage: Option<&Coverage>,
+) -> IndexMap<String, BTreeSet<u32>> {
     let mut out: IndexMap<String, BTreeSet<u32>> = IndexMap::new();
     for (file, first, last) in handler {
         let numbers = coverage
@@ -201,10 +212,8 @@ pub fn not_reached(
             .unwrap_or_default();
         out.entry(file.clone()).or_default().extend(numbers);
     }
-    out.into_iter()
-        .filter(|(_, numbers)| !numbers.is_empty())
-        .map(|(file, numbers)| (file, spans(&numbers)))
-        .collect()
+    out.retain(|_, numbers| !numbers.is_empty());
+    out
 }
 
 /// The most lines of a function with a call that did not run that its `not_seen` names: a function
@@ -382,6 +391,14 @@ fn entries_of(interface: &Obj) -> impl Iterator<Item = &Obj> {
         .filter_map(Json::as_obj)
 }
 
+/// Takes the entry of a function out of the file of its worker.
+pub(super) fn remove(interface: &mut Obj, function_id: &str) {
+    if let Some(Json::Array(entries)) = interface.get_mut("functions") {
+        let id = |entry: &Json| entry.as_obj()?.get("id")?.as_str().map(str::to_string);
+        entries.retain(|entry| id(entry).as_deref() != Some(function_id));
+    }
+}
+
 /// Why `interface` is not valid when two entries have one `id`, as a bad git
 /// merge can leave them.
 pub(crate) fn repeated_id(interface: &Obj) -> Option<String> {
@@ -521,20 +538,19 @@ impl<'a> Callees<'a> {
         }
     }
 
-    /// The worker and the entry of `called` in a file. With more than one
-    /// file, the file of the worker that registered it in this run, not the
-    /// order of the files. Err: the run does not tell; the workers of the files.
+    /// The worker and the entry of `called` in a file: the file of the worker
+    /// that registered it in this run. When the run does not show that worker,
+    /// the only file. Err: no file counts; the workers of the files.
     fn entry(&self, called: &str) -> Result<Option<(&'a str, &'a Obj)>, Vec<&'a str>> {
         let Some(listed) = self.filed.get(called) else {
             return Ok(None);
         };
-        if let [one] = listed.as_slice() {
-            return Ok(Some(*one));
-        }
-        let owner = self.owners.get(called).map(String::as_str);
-        listed
-            .iter()
-            .find(|(worker, _)| Some(*worker) == owner)
+        let found = match (self.owners.get(called), listed.as_slice()) {
+            (Some(owner), _) => listed.iter().find(|(worker, _)| worker == owner),
+            (None, [one]) => Some(one),
+            (None, _) => None,
+        };
+        found
             .map(|found| Some(*found))
             .ok_or_else(|| listed.iter().map(|(worker, _)| *worker).collect())
     }
@@ -550,9 +566,13 @@ impl<'a> Callees<'a> {
         }
         let entry = self.entry(called).unwrap_or_else(|workers| {
             let workers: Vec<String> = workers.iter().map(|w| format!("`{w}`")).collect();
+            let why = match self.owners.get(called) {
+                Some(owner) => format!("and `{owner}` registered it"),
+                None => "and the run does not show which of them registered it".to_string(),
+            };
             self.warn(format!(
-                "`{called}` is in the interface.json of {}, and the run does not show which \
-                 of them registered it: the check uses none of these files, and `{called}` is unknown.",
+                "`{called}` is in the interface.json of {}, {why}: the check uses none of these \
+                 files, and `{called}` is unknown.",
                 workers.join(" and ")
             ));
             None
@@ -796,9 +816,9 @@ pub fn interface_of(
 /// The functions that the engine hosts are not known with no run: a call to
 /// a function that no file has, and that has no `from` item in `committed`,
 /// is to one of them, and gets no item. None when two files have a called
-/// function: only the run says which worker registered it. None also for a
-/// `committed` with an id twice, or with the old name of `evidence`: the run
-/// writes it again.
+/// function, or when a file has one that `committed` does not know: only the
+/// run says which worker registered it. None also for a `committed` with an id
+/// twice, or with the old name of `evidence`: the run writes it again.
 pub fn relink(
     committed: &Obj,
     files: &IndexMap<String, Obj>,
@@ -838,8 +858,22 @@ pub fn relink(
     let hosted: BTreeSet<String> = {
         let probe = Callees::new(&own, files, &none, &owners);
         let reachable = probe.reachable();
-        let twice = |called: &str| probe.filed.get(called).is_some_and(|l| l.len() > 1);
-        if reachable.iter().any(|called| twice(called)) {
+        let not_known: BTreeSet<&str> = entries_of(committed)
+            .flat_map(effects_of)
+            .filter_map(Json::as_obj)
+            .filter(|item| item.get("kind").and_then(Json::as_str) == Some("unknown"))
+            .filter_map(|item| Some((item.get("function")?, item.get("from")?.get("function")?)))
+            .filter(|(called, from)| called == from)
+            .filter_map(|(called, _)| called.as_str())
+            .collect();
+        let has_effects =
+            |(_, entry): &(&str, &Obj)| matches!(entry.get("effects"), Some(Json::Array(_)));
+        let is_of_run = |called: &str| match probe.filed.get(called).map(Vec::as_slice) {
+            None => false,
+            Some([one]) => not_known.contains(called) && has_effects(one),
+            Some(_) => true,
+        };
+        if reachable.iter().any(|called| is_of_run(called)) {
             return None;
         }
         reachable
@@ -931,7 +965,8 @@ fn coverage_json(coverage: Option<&Coverage>) -> Json {
 ///
 /// Here a line ran when a case of the function, or the start, ran it: a line
 /// that only a case of another function ran did not run. A file of the function
-/// that the coverage does not have did not run.
+/// that the coverage does not have did not run. A line that only a hook of the function
+/// runs is no ERROR: see [`no_observer_ran`].
 fn unread_faults(runs: &Runs, listed: &Obj, errors: &[Fault]) -> Vec<Fault> {
     let (plan, run) = (&runs.plan, &runs.run);
     let Some(handlers) = &plan.handlers else {
@@ -1031,7 +1066,8 @@ fn unread_faults(runs: &Runs, listed: &Obj, errors: &[Fault]) -> Vec<Fault> {
                     .get(function_id)
                     .is_some_and(|f| f.cases + f.left_out > 0);
             let known = runs.known(function_id, true);
-            let first = first_unrun(lines, known.coverage.as_deref(), &known.not_its, &owners);
+            let lines = without_hooks(plan, function_id, lines);
+            let first = first_unrun(&lines, known.coverage.as_deref(), &known.not_its, &owners);
             let why = match (called, run.coverage.is_some(), first) {
                 (true, true, None) => continue, // its cases ran each line: the run saw it all
                 (_, false, _) => "the run measured no coverage of it".to_string(),
@@ -1051,6 +1087,35 @@ fn unread_faults(runs: &Runs, listed: &Obj, errors: &[Fault]) -> Vec<Fault> {
     out
 }
 
+/// (file, first, last)
+type Span = (String, usize, usize);
+
+/// The lines of a function that its handler runs, and not only a hook of it.
+fn without_hooks(plan: &Plan, function_id: &str, lines: &[Span]) -> Vec<Span> {
+    let of_hooks = plan.hooks.get(function_id);
+    let is_hook = |span: &&Span| of_hooks.is_some_and(|hooks| hooks.contains(span));
+    lines
+        .iter()
+        .filter(|span| !is_hook(span))
+        .cloned()
+        .collect()
+}
+
+/// The first line of a hook of the function that did not run. A call of the function does not run
+/// it, but for an observer.
+fn no_observer_ran(
+    plan: &Plan,
+    function_id: &str,
+    coverage: Option<&Coverage>,
+    not_its: &Open,
+) -> Option<String> {
+    let hooks = plan.hooks.get(function_id)?;
+    let first = first_unrun(hooks, coverage, not_its, &HashMap::new())?;
+    Some(format!(
+        "{first}: it is code of a hook, for an observer of the function. Add a run with `observe`"
+    ))
+}
+
 /// Where the function did not run, as `src/a.rs:7 did not run` or `src/lazy.rs
 /// is not in the coverage`: the first such line of the span that the fewest
 /// functions reach (then by file and line). A line did not run when the
@@ -1059,7 +1124,7 @@ fn unread_faults(runs: &Runs, listed: &Obj, errors: &[Fault]) -> Vec<Fault> {
 fn first_unrun(
     lines: &[(String, usize, usize)],
     coverage: Option<&Coverage>,
-    not_its: &super::run::Lines,
+    not_its: &Open,
     owners: &HashMap<&(String, usize, usize), usize>,
 ) -> Option<String> {
     let coverage = coverage?;
@@ -1071,18 +1136,25 @@ fn first_unrun(
         }
         let total = coverage.files.get(file)?;
         let in_span = |n: &u32| (*first..=*last).contains(&(*n as usize));
-        let other_cases = not_its.get(file).into_iter().flatten();
-        total
-            .not_run
-            .iter()
-            .map(|(n, _)| *n)
-            .chain(other_cases.copied())
-            .filter(in_span)
-            .min()
-            .map(|n| {
-                let calls = not_called(total, file, n as usize, n as usize).pop();
-                calls.map_or_else(|| format!("{file}:{n} did not run"), |(_, text)| text)
-            })
+        let other_cases = not_its.get(file);
+        let not_run = total.not_run.iter().map(|(n, _)| *n);
+        let not_run = not_run.chain(other_cases.into_iter().flat_map(BTreeMap::keys).copied());
+        not_run.filter(in_span).min().map(|n| {
+            if let Some((_, text)) = not_called(total, file, n as usize, n as usize).pop() {
+                return text;
+            }
+            let calls = other_cases.and_then(|lines| lines.get(&n)?.as_ref()?.first());
+            let what = match calls {
+                Some(column) => call_at(file, n, *column),
+                None => format!("{file}:{n}"),
+            };
+            // The coverage says that it ran: in the case of another function, or with a fault.
+            let of = match total.not_run.iter().any(|(line, _)| *line == n) {
+                true => "",
+                false => " in a case that counts for this function",
+            };
+            format!("{what} did not run{of}")
+        })
     })
 }
 
@@ -1502,6 +1574,7 @@ pub fn build_list(runs: &Runs) -> (Obj, Vec<Fault>, Vec<String>) {
                 .chain(runs.not_shown(function_id))
                 .chain(runs.not_of_loop(function_id))
                 .chain(not_measured)
+                .chain(no_observer_ran(plan, function_id, coverage, &not_its))
                 .chain(
                     not_called
                         .into_iter()
@@ -1566,13 +1639,6 @@ pub fn build_list(runs: &Runs) -> (Obj, Vec<Fault>, Vec<String>) {
                     fx_obj! { "given" => mocks.given, "used" => mocks.used, "new_lines" => new_lines }.into(),
                 );
             }
-            let handler = plan
-                .handlers
-                .as_ref()
-                .and_then(|h| h.get(function_id))
-                .map(Vec::as_slice)
-                .unwrap_or_default();
-            let missing = not_reached(handler, coverage.as_deref());
             if !added.lines.is_empty() {
                 let only_with = added.lines.iter().map(|((case, file), lines)| {
                     fx_obj! { "case" => case.as_str(), "file" => file.as_str(), "lines" => spans(lines) }
@@ -1580,14 +1646,28 @@ pub fn build_list(runs: &Runs) -> (Obj, Vec<Fault>, Vec<String>) {
                 });
                 entry.insert("with_faults".into(), Json::Array(only_with.collect()));
             }
-            if !missing.is_empty() {
-                let missing: Obj = missing
-                    .into_iter()
-                    .map(|(file, spans)| (file, spans.into()))
-                    .collect();
-                entry.insert("not_reached".into(), missing.into());
-            }
             warnings.extend(data.warnings.iter().cloned());
+        }
+        // Also of a function that no case calls: the case of another one can run a part of it.
+        let handlers = plan.handlers.as_ref().filter(|_| !is_start);
+        let handler = handlers.and_then(|h| h.get(function_id));
+        let handler = handler.map(Vec::as_slice).unwrap_or_default();
+        let missing = lines_not_reached(handler, coverage.as_deref());
+        // The ones that a case ran: the reasons say why they do not count.
+        let not_counted = missing.iter().filter_map(|(file, numbers)| {
+            let ran: BTreeSet<u32> = numbers & runs.in_cases.get(file)?;
+            (!ran.is_empty()).then(|| (file.clone(), spans(&ran).into()))
+        });
+        let not_counted: Obj = not_counted.collect();
+        if !missing.is_empty() {
+            let missing = missing.iter();
+            let missing: Obj = missing
+                .map(|(file, numbers)| (file.clone(), spans(numbers).into()))
+                .collect();
+            entry.insert("not_reached".into(), missing.into());
+        }
+        if !not_counted.is_empty() {
+            entry.insert("not_counted".into(), not_counted.into());
         }
         out.insert(function_id.clone(), Json::Object(entry));
     }
@@ -2578,7 +2658,7 @@ mod tests {
                 "w::idle: no case calls it (src/a.rs:11 did not run), and the worker states no effect type: the check cannot read what its code does",
                 "w::foreign: src/main.rs:20: the check cannot read its code: its handler `x::h` is no function of the worker",
                 "w::lost: the check found no registration of it in the code that the scan reads (the scan cannot read the id at src/main.rs:30)",
-                "w::shared: src/a.rs:1 did not run, and the worker states no effect type: the check cannot read what its code does",
+                "w::shared: src/a.rs:1 did not run in a case that counts for this function, and the worker states no effect type: the check cannot read what its code does",
             ]
         );
         for fault in &errors[1..] {
@@ -2628,7 +2708,7 @@ mod tests {
                 "w::foreign: src/main.rs:20: the check cannot read its code: its handler `x::h` is no function of the worker",
                 "w::lost: the check found no registration of it in the code that the scan reads",
                 "w::failed: src/a.rs:15 did not run, and the check found no effect in its code: the check cannot read what its code does",
-                "w::shared: src/a.rs:1 did not run, and the check found no effect in its code: the check cannot read what its code does",
+                "w::shared: src/a.rs:1 did not run in a case that counts for this function, and the check found no effect in its code: the check cannot read what its code does",
                 "w::later: src/lazy.rs is not in the coverage, and the check found no effect in its code: the check cannot read what its code does",
             ]
         );
@@ -2674,6 +2754,68 @@ mod tests {
                 "src/a.rs:2: Write<E>: the test cannot read it: no such thing",
                 "w::lost2: the check found no registration of it in the code that the scan reads: a build tool renamed the function of `fn` at worker.js:4",
             ]
+        );
+    }
+
+    /// The case of `w::f` runs a part of the private `w::p`, which no case can call.
+    #[test]
+    fn a_function_with_no_case_names_its_lines_that_did_not_run() {
+        use iii_fx_coverage::{FileTotal, Tool};
+        let handler = |first, last| vec![("src/a.rs".to_string(), first, last)];
+        let plan = Plan {
+            name: "w".into(),
+            handlers: Some(
+                [("w::f", handler(1, 5)), ("w::p", handler(6, 10))]
+                    .map(|(id, lines)| (id.to_string(), lines))
+                    .into(),
+            ),
+            private: ["w::p".to_string()].into(),
+            types: vec![Found {
+                file: "src/a.rs".into(),
+                line: 6,
+                lines: (6, 6),
+                text: "Write<M>".into(),
+                effect: Some(obj(r#"{"kind": "write", "memory": "m"}"#)),
+                why: String::new(),
+                functions: vec!["w::p".into()],
+            }],
+            ..Plan::default()
+        };
+        let total = FileTotal {
+            lines: 10,
+            ran: 9,
+            not_run: vec![(8, "save(note)".into())],
+            ..FileTotal::default()
+        };
+        let case = super::super::run::Function {
+            cases: 1,
+            ..Default::default()
+        };
+        let run = RunResult {
+            functions: [("w::f".to_string(), case)].into(),
+            coverage: Some(Coverage {
+                tool: Tool::Llvm,
+                files: [("src/a.rs".to_string(), total)].into(),
+            }),
+            catalog: ["w::f", "w::p"]
+                .map(|id| (id.to_string(), Json::Object(Obj::new())))
+                .into(),
+            ..RunResult::default()
+        };
+        let (list, ..) = build_list(&plan, &run);
+        let functions = list.get("functions").and_then(Json::as_obj).expect("them");
+        let entry = |id: &str| functions.get(id).and_then(Json::as_obj).expect(id);
+        assert!(!entry("w::f").contains_key("not_reached"));
+        let lines: Obj = [("src/a.rs".to_string(), Json::from("8"))]
+            .into_iter()
+            .collect();
+        assert_eq!(entry("w::p").get("not_reached"), Some(&lines.into()));
+        assert_eq!(entry("w::p")["grade"], Json::from("declared"));
+        let rows = super::super::report::grade_lines(&list, &[], &Default::default());
+        let row = rows.iter().find(|row| row.contains("w::p"));
+        assert!(
+            row.is_some_and(|row| row.contains("no case ran src/a.rs:8")),
+            "{rows:?}"
         );
     }
 
@@ -2844,7 +2986,7 @@ mod tests {
         assert_eq!(
             texts,
             [
-                "w::tail: src/t.rs:3 did not run, and the worker states no effect type: the check cannot read what its code does"
+                "w::tail: src/t.rs:3 did not run in a case that counts for this function, and the worker states no effect type: the check cannot read what its code does"
             ]
         );
     }

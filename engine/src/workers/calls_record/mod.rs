@@ -24,7 +24,7 @@ use std::{
     collections::VecDeque,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -195,6 +195,7 @@ pub struct Call {
     /// Who has the function called. Absent: nobody.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<Host>,
+    // On the engine of a check, only what `names_of` keeps.
     pub payload: Value,
     /// The id the caller gave the call. Absent on a call nobody waits for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -415,6 +416,9 @@ pub struct Sent {
     /// The worker, by its token.
     pub worker: String,
     pub message: SentMessage,
+    /// The call that an `invocationresult` answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invocation_id: Option<String>,
 }
 
 /// The `type` of the message, or what came in its place.
@@ -635,7 +639,29 @@ pub struct CallRecord {
     run: AtomicU64,
     /// The number of the last [`Attempt`].
     attempts: AtomicU64,
+    /// It keeps only the names in a payload: see [`names_of`].
+    names_only: AtomicBool,
     inner: Mutex<Inner>,
+}
+
+/// What a check reads of a payload: the entry, the function and the namespace that it names, each one
+/// as a text. A namespace that is no text is its JSON.
+fn names_of(payload: &Value) -> Value {
+    let text = |key: &str| payload.get(key).filter(|value| value.is_string()).cloned();
+    let namespace = payload.get("namespace").filter(|value| !value.is_null());
+    let namespace = namespace.map(|value| match value {
+        Value::String(_) => value.clone(),
+        _ => Value::String(value.to_string()),
+    });
+    let names = [
+        ("id", text("id")),
+        ("function_id", text("function_id")),
+        ("namespace", namespace),
+    ];
+    let names = names
+        .into_iter()
+        .filter_map(|(key, name)| Some((key.to_string(), name?)));
+    Value::Object(names.collect())
 }
 
 #[derive(Default)]
@@ -734,11 +760,20 @@ impl CallRecord {
         }
     }
 
+    /// For the engine of a check: no payload is in the record, only the names in it.
+    pub(crate) fn keep_names_only(&self) {
+        self.names_only.store(true, Ordering::Release);
+    }
+
     /// Adds an event, when the record is on.
-    pub fn record(&self, event: CallEvent) {
-        if let Some(run) = self.run() {
-            self.append(run, event);
+    pub fn record(&self, mut event: CallEvent) {
+        let Some(run) = self.run() else { return };
+        if let CallEvent::Call(call) = &mut event
+            && self.names_only.load(Ordering::Acquire)
+        {
+            call.payload = names_of(&call.payload);
         }
+        self.append(run, event);
     }
 
     /// The run an event belongs to, or `None` when the record is off. The

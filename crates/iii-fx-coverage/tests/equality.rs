@@ -74,6 +74,9 @@ fn source_of(worker: &str) -> impl Fn(&str) -> Vec<String> {
 
 /// The snapshot without its calls: validate.py does not have them.
 fn without_calls(mut snapshot: Option<Snapshot>) -> Option<Snapshot> {
+    if let Some(snapshot) = &mut snapshot {
+        snapshot.not_called.clear();
+    }
     for total in snapshot.iter_mut().flat_map(|one| one.total.values_mut()) {
         total.not_called.clear();
     }
@@ -420,7 +423,8 @@ fn the_vm_side_is_the_one_of_validate_py() {
 /// thread reads again after EINTR, the V8 summary commits its state before it
 /// removes a report, and the coverage.py summary prints each context that no
 /// summary printed yet. The V8 summary also has the comment rule of
-/// snapshot.rs: stars start a comment line only before white space, `/` or the end.
+/// snapshot.rs: stars start a comment line only before white space, `/` or the end, and in an
+/// open comment.
 #[test]
 fn the_shims_that_did_not_change_are_the_ones_of_validate_py() {
     let side: Value = serde_json::from_str(&read("vm-side.json")).unwrap();

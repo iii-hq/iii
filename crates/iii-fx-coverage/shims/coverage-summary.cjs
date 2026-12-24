@@ -145,6 +145,24 @@ const CLOSES = /[)\]};,]/
 // Code after a comment on its line is code: `/* c8 ignore next */ save()`.
 const afterComments = (code) => code.replace(/^\s*((\/\*|\*+\s).*?\*\/\s*|\*+\/\s*)*/, '')
 
+// For each line of a text: the column of its first code, and whether it has none. A `*` starts
+// a line of a block comment that is open, not a generator method (`*items() {`) and not the rest
+// of a product (`* (all ? save() : 1)`).
+function firstCode(text) {
+  let open = false
+  return text.split('\n').map((line) => {
+    const code = line.trim()
+    const product = !open && /^\*+\s/.test(code)
+    const end = code.indexOf('*/')
+    const after = afterComments(!open ? code : end < 0 ? '' : code.slice(end + 2))
+    open = (open && end < 0) || after.startsWith('/*')
+    if (product) return { column: line.length - line.trimStart().length, none: false }
+    const bare = afterComments(code)
+    const none = !bare || /^(\/\/|\/\*|\*+(\s|\/|$))/.test(bare) || /^[\])};,\s]+$/.test(bare)
+    return { column: line.length - afterComments(line).length, none }
+  })
+}
+
 // A line ran when its first code did, or a function that starts on it (`starts`:
 // the offset of each function). A count of a later character proves nothing:
 // after a `return` in an `if`, V8 gives 0 to the code only up to the next `??`,
@@ -155,17 +173,14 @@ function lines(text, counts, starts = []) {
   const functions = new Set(starts)
   const out = []
   let start = 0
+  const first = firstCode(text)
   text.split('\n').forEach((line, i) => {
-    const code = line.trim()
-    // A `*` starts a line of a block comment, not a generator method (`*items() {`).
-    const bare = afterComments(code)
-    const skip = !bare || /^(\/\/|\/\*|\*+(\s|\/|$))/.test(bare) || /^[\])};,\s]+$/.test(bare)
-    if (!skip) {
+    if (!first[i].none) {
       let min = Infinity
       let max
       const off = []
       let wasOff = false
-      for (let j = line.length - afterComments(line).length; j < line.length; j++) {
+      for (let j = first[i].column; j < line.length; j++) {
         if (/\s/.test(line[j])) continue
         const c = counts[start + j] || 0
         min = Math.min(min, c)
@@ -173,7 +188,7 @@ function lines(text, counts, starts = []) {
         wasOff = c === 0
         if (max === undefined ? !CLOSES.test(line[j]) : functions.has(start + j)) max = Math.max(max ?? 0, c)
       }
-      out.push({ line: i + 1, min, max, text: code, off })
+      out.push({ line: i + 1, min, max, text: line.trim(), off })
     }
     start += line.length + 1
   })
@@ -192,8 +207,8 @@ function lines(text, counts, starts = []) {
 // there is no code of it to run, and it is left out.
 function mappedLines(text, counts, map, starts) {
   const code = text.split('\n')
-  const first = code.map((line) => line.length - afterComments(line).length)
-  const isCode = ([, line, column]) => /\S/.test(code[line]?.[column] ?? '') && !CLOSES.test(code[line][column]) && column >= first[line]
+  const first = firstCode(text)
+  const isCode = ([, line, column]) => /\S/.test(code[line]?.[column] ?? '') && !CLOSES.test(code[line][column]) && column >= first[line].column
   const order = (a, b) => a[1] - b[1] || a[2] - b[2]
   const least = (from, to) => counts.slice(from, to).reduce((a, b) => Math.min(a, b), Infinity)
   const copies = new Map()
@@ -323,11 +338,15 @@ for (const file of gone) {
   console.error(`iii-fx-coverage: note: ${file} is gone, and no earlier snapshot has its text: its coverage is left out`)
 }
 
-const result = { last: {}, total: {}, off: {} }
+// The host finds the calls in them. A line that did not run is off as a whole.
+const offOf = (all) => all.filter((l) => l.max > 0).flatMap((l) => l.off.map(([from, end]) => [l.line, from + 1, end + 1]))
+
+const result = { last: {}, total: {}, last_off: {}, off: {} }
 for (const [file, counts] of Object.entries(last)) {
-  result.last[path.relative(root, file)] = linesOf(files[file], counts)
-    .filter((l) => l.max > 0)
-    .map((l) => l.line)
+  const all = linesOf(files[file], counts)
+  result.last[path.relative(root, file)] = all.filter((l) => l.max > 0).map((l) => l.line)
+  const off = offOf(all)
+  if (off.length > 0) result.last_off[path.relative(root, file)] = off
 }
 for (const [file, entry] of Object.entries(files)) {
   // With no line that is proof, it has only the number of its lines.
@@ -338,8 +357,7 @@ for (const [file, entry] of Object.entries(files)) {
     partly: all.filter((l) => l.min === 0 && l.max > 0).map((l) => [l.line, l.text]),
     not_run: all.filter((l) => l.max === 0).map((l) => [l.line, l.text]),
   }
-  // The host finds the calls in them. A line that did not run is off as a whole.
-  const off = all.filter((l) => l.max > 0).flatMap((l) => l.off.map(([from, end]) => [l.line, from + 1, end + 1]))
+  const off = offOf(all)
   if (off.length > 0) result.off[path.relative(root, file)] = off
 }
 // Once for each file: the host makes a warning of it.

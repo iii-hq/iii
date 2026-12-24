@@ -79,5 +79,40 @@
   "private": ["stock::on-reserved"],
   "laws": {
     "stock::reserve": ["commutative"]
+  },
+  "risks": {
+    "main.go": [
+      {"line": 42, "column": 48, "what": "`fx.Do[fx.Commutative](func(ctx context.C..`", "is_call": false, "own": []},
+      {"line": 42, "column": 70, "what": "`func(ctx context.Context, data json.RawM..`", "is_call": false, "own": []},
+      {"line": 42, "column": 74, "what": "`(ctx context.Context, data json.RawMessa..`", "is_call": false, "own": []},
+      {"line": 42, "column": 75, "what": "`ctx context.Context`", "is_call": false, "own": []},
+      {"line": 42, "column": 96, "what": "`data json.RawMessage`", "is_call": false, "own": []},
+      {"line": 44, "column": 13, "what": "`json.Unmarshal(data, &input)`", "is_call": false, "own": []},
+      {"line": 52, "column": 14, "what": "`workers.Audit.Log(ctx, event)`", "is_call": false, "own": []},
+      {"line": 57, "column": 3, "what": "`mu.Lock()`", "is_call": false, "own": []},
+      {"line": 58, "column": 3, "what": "`reserved[input.Sku] = fx.Do[fx.Write[Sto..`", "is_call": false, "own": []},
+      {"line": 58, "column": 25, "what": "`fx.Do[fx.Write[Stock]](reserved[input.Sk..`", "is_call": false, "own": []},
+      {"line": 60, "column": 3, "what": "`mu.Unlock()`", "is_call": false, "own": []},
+      {"line": 61, "column": 17, "what": "`json.Marshal(event)`", "is_call": false, "own": []},
+      {"line": 62, "column": 16, "what": "`client.III.Call(ctx, iii.CallRequest{Fun..`", "is_call": false, "own": []},
+      {"line": 70, "column": 52, "what": "`func(ctx context.Context, data json.RawM..`", "is_call": false, "own": []},
+      {"line": 70, "column": 56, "what": "`(ctx context.Context, data json.RawMessa..`", "is_call": false, "own": []},
+      {"line": 70, "column": 57, "what": "`ctx context.Context`", "is_call": false, "own": []},
+      {"line": 70, "column": 78, "what": "`data json.RawMessage`", "is_call": false, "own": []},
+      {"line": 71, "column": 10, "what": "`fx.Do[fx.Read[Stock]](data)`", "is_call": false, "own": []},
+      {"line": 83, "column": 47, "what": "`refill(conf.Supplier.URL)`", "is_call": false, "own": []},
+      {"line": 111, "column": 1, "what": "`func refill(url string) func(context.Con..`", "is_call": false, "own": []},
+      {"line": 111, "column": 12, "what": "`(url string)`", "is_call": false, "own": []},
+      {"line": 111, "column": 13, "what": "`url string`", "is_call": false, "own": []},
+      {"line": 112, "column": 9, "what": "`func(ctx context.Context, data json.RawM..`", "is_call": false, "own": []},
+      {"line": 112, "column": 13, "what": "`(ctx context.Context, data json.RawMessa..`", "is_call": false, "own": []},
+      {"line": 112, "column": 14, "what": "`ctx context.Context`", "is_call": false, "own": []},
+      {"line": 112, "column": 35, "what": "`data json.RawMessage`", "is_call": false, "own": []},
+      {"line": 113, "column": 15, "what": "`fx.Do2[fx.Post[Supplier]](http.Post(url+..`", "is_call": false, "own": []},
+      {"line": 113, "column": 41, "what": "`http.Post(url+\"/v1/orders\", \"application..`", "is_call": false, "own": []},
+      {"line": 113, "column": 89, "what": "`bytes.NewReader(data)`", "is_call": false, "own": []},
+      {"line": 117, "column": 3, "what": "`defer res.Body.Close()`", "is_call": false, "own": []},
+      {"line": 117, "column": 9, "what": "`res.Body.Close()`", "is_call": false, "own": []}
+    ]
   }
 }

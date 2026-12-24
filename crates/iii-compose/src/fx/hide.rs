@@ -109,6 +109,11 @@ impl Hidden {
         }
     }
 
+    /// Hides the id of the connection that calls: the engine gives each one another id.
+    pub fn caller(&mut self, id: &str) {
+        self.add_text("id of the caller", id);
+    }
+
     /// Hides the large text of `case`.
     pub fn repeat(&mut self, case: &str, repeat: &Repeat) {
         let what = format!("repeat {case} {}", repeat.to);
@@ -183,7 +188,23 @@ impl Hidden {
             return;
         }
         self.source = source();
+        // The source of a large worker has many megabytes, and almost no place in it has the first
+        // two bytes of a form.
+        let pair = |one: u8, two: u8| usize::from(one) << 8 | usize::from(two);
+        let mut begins = vec![false; 1 << 16];
+        for form in &self.forms {
+            match *form.text.as_bytes() {
+                [] => {}
+                [one] => begins[pair(one, 0)..=pair(one, u8::MAX)].fill(true),
+                [one, two, ..] => begins[pair(one, two)] = true,
+            }
+        }
+        let bytes = self.source.as_bytes();
         for (at, _) in self.source.char_indices() {
+            let next = bytes.get(at + 1).copied().unwrap_or_default();
+            if !begins[pair(bytes[at], next)] {
+                continue;
+            }
             let rest = &self.source[at..];
             let there = Vec::from_iter(self.starting(rest, Code::None));
             for form in there {
@@ -546,6 +567,23 @@ mod tests {
         ] {
             let text = format!("x{form}y");
             assert_eq!(hidden.name(&text), "x<take begin /odd>y", "{form}");
+        }
+    }
+
+    /// Also a value of one character, at the end of the source, and of other than ASCII.
+    #[test]
+    fn a_value_of_the_source_is_known_at_each_place() {
+        let values = ["7", "é", "ab", "7é", "orders-7f3a", "zz", "8"];
+        for source in ["7", "é", "x ab", "orders-7f3a 7é", "é7éab", "a b", "AB zZ"] {
+            let mut hidden = Hidden::default();
+            for value in values {
+                hidden.add(value, value, Kind::Text);
+            }
+            hidden.know(|| source.into());
+            for form in &hidden.forms {
+                let there = source.contains(&form.text);
+                assert_eq!(form.in_source, there, "{} in {source}", form.text);
+            }
         }
     }
 

@@ -1,7 +1,7 @@
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { announceProcess } from '../src/process-marker'
 
 const read = (dir: string, file: string) =>
@@ -37,6 +37,22 @@ describe('announceProcess', () => {
 
     billing()
     fs.rmSync(dir, { recursive: true, force: true })
+  })
+
+  it.each(['', 'relative/home'])('writes nothing when HOME is %j', home => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'iii-marker-'))
+    const back = process.cwd()
+    vi.stubEnv('HOME', home)
+    process.chdir(cwd)
+    try {
+      const remove = announceProcess('ws://127.0.0.1:49134', 'orders')
+      expect(fs.readdirSync(cwd)).toEqual([])
+      remove()
+    } finally {
+      process.chdir(back)
+      vi.unstubAllEnvs()
+      fs.rmSync(cwd, { recursive: true, force: true })
+    }
   })
 
   it('never throws when the directory cannot be written', () => {

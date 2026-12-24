@@ -66,13 +66,20 @@ check ended.
 | `grade`       | string  | `confirmed` when a case ran the function, each line ran in the run of the worker, the check knows the lines that ran of each of its files, the check knows the place of each of its effects, and `not_seen` is empty, else `declared`. `unknown` when an ERROR names it. |
 | `cases`       | integer | The cases of the function. `0` when `relinked`.                                                                                                                                        |
 | `stopped`     | boolean | A call of a case failed after a refused connection, or after a request that no mock answered.                                                                                          |
-| `not_reached` | object  | The lines of the function that did not run in the run of the worker: `{ "<file>": "<line ranges>" }`.                                                                                  |
+| `not_reached` | object  | The lines of the function that did not run in the run of the worker: `{ "<file>": "<line ranges>" }`. Also the lines that ran in a case and do not count for the function: `not_seen` says why. |
 | `with_faults` | array   | The lines of the function that ran only in a case with [faults](#faults) or with a [mock](#mock-types) that answers with an error, each file with its first case: `{ "case": "...", "file": "...", "lines": "<line ranges>" }`. Absent when there is none. |
 | `not_seen`    | array   | What the check did not see, one text for each table or file (see below). For the calls that did not run: at most 20 lines, and then the number of the others. Not empty: at most `declared`. |
 
+In `list`, a function also has `not_counted`: the lines of its `not_reached` that ran in a case and do not
+count for it, in the same form. It is absent when there is none.
+
 `grade` and `not_reached` read the coverage of each whole run of the worker: its start and each case.
-A line of the function that ran only at the start counts as run. The run includes the steps of the
+A line of the function that ran only at the start counts as run when it is code of the registration,
+or when the function lists each use that the check saw at the start: see
+[The lines that functions share](#the-lines-that-functions-share). The run includes the steps of the
 calls that the engine refused.
+A function that no case calls has its `not_reached` too: a private function names each line that the
+cases of the other functions did not run.
 
 `not_seen` has a text for each table that the function reads, writes, or deletes from by its own
 types, and that the check did not see, and for each of its files whose lines that ran are not known.
@@ -172,8 +179,9 @@ The `stderr` stream shows one row per worker while the check runs, then the repo
 worker's label: the list of each function, the grade of each function, the errors and warnings, and
 the boundary, such as `== boundary: jail (sandbox=auto: this host has no KVM ...)`.
 
-The row of a `declared` function in the grades has the lines that no case ran and each text of
-`not_seen`. After `at most declared:` it has each reason that comes from a warning, also when the
+The row of a `declared` function in the grades has the lines that no case ran, the ones that ran in a
+case and do not count for the function, and each text of `not_seen`, which says why they do not count.
+After `at most declared:` it has each reason that comes from a warning, also when the
 warning is on other code of the worker: for example `the engine refused compose::status (used outside a
 function)`, or a function that each of its cases failed. The warnings have the details. This reason is
 only in the report: `list` and `interface.json` have the grade.
@@ -211,7 +219,7 @@ change to the key changes the hash of `iii.worker.yaml` in `source`. A folder wi
 | Condition                                                                                                                                                                                                                           | Result               |
 | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------- |
 | `full` is `false`, the file has `source` and `build`, each hash of `source` is the hash of its file now, and `build` is the block of `iii.worker.yaml` now                                                                          | The relink           |
-| Any other case, two `interface.json` of the run have one called function, the file of another worker does not read (not a JSON object, or an `id` twice), or an item of the `interface.json` of the worker has `grade` and not `evidence` | The run of the cases |
+| Any other case, two `interface.json` of the run have one called function, a called function that is an `unknown` item of the file now has its effects in the `interface.json` of another worker, the file of another worker does not read (not a JSON object, or an `id` twice), or an item of the `interface.json` of the worker has `grade` and not `evidence` | The run of the cases |
 
 The relink keeps each key, each grade, and each own item of the file, except for one grade: a
 `confirmed` of a function that has a `not_seen` (an older iii wrote it) becomes `declared`. With a
@@ -219,8 +227,10 @@ The relink keeps each key, each grade, and each own item of the file, except for
 `setup` file. The relink makes each `from` item again, as the run does (see [An item](#an-item)), from
 the `interface.json` of the other workers of the compose file and of the `package://` workers of the
 run. A call to a function that no file has, and that has no `from` item in the file, is a function
-that the engine hosts: no item. Each text of the `errors` of a function stays an ERROR. No engine,
-adapter, VM, or jail starts. `full=true` runs the cases, and gives each grade of this iii.
+that the engine hosts: no item. For a function that is new in the chain, the relink does not know the
+worker, and uses the file when only one file has the function. Each text of the `errors` of a function
+stays an ERROR. No engine, adapter, VM, or jail starts. `full=true` runs the cases, and gives each
+grade of this iii.
 
 ## The worker folder
 
@@ -469,7 +479,9 @@ function: its types, its calls, and its grade.
   | `onObserverAdded`, `onObserverRemoved`, and their forms in the other languages                            | The function and the start |
 
   The function has the effects of the hook, and its `not_reached` has the lines of the hook that no
-  case ran. A function that calls it has these effects in its chain, as items with `from`.
+  case ran. A call runs a hook only for an observer. So a line of a hook that did not run is no ERROR:
+  the function is at most `declared`, and `not_seen` says to add a run with
+  [`observe`](#observers-of-the-check). A function that calls it has these effects in its chain, as items with `from`.
   The function is the one of the id, of the ref (`ref.onObserverAdded(..)`,
   `@ref.on_observer_added`), or of each id of a Rust `for id in [A, B]`. The id has the same forms as
   the id of a registration.
@@ -569,23 +581,53 @@ ran it, or when your function lists everything that one step which ran the line 
 | The line ran in | It counts for the function |
 | --------------- | -------------------------- |
 | A case of the function | Yes. |
-| For a private function with an effect type or a call: a case of a function that calls it | Yes for a line that no other function has. For a line of a helper that functions share, see the next row. |
+| For a private function with an effect type or a call: a case of a function that calls it | Yes for a line that no other function has, when the private function, or a function that it calls, has an effect type or a call for each use that the check saw in the step. Else the use can be one of the private function, and only a line that can have no effect counts: it has only what [this table](#a-line-behind-a-fault) says. For a line of a helper that functions share, see the next row. |
 | A case of another function, or the start | When the function lists each use that the check saw in one such step: an effect type of the same kind and place, or the call. A connection does not show the operation, so the function needs each kind that the types of the step state at that address. |
-| Only the start, and no case ran a local function or a closure around the line | Yes. It is code of the start, as a registration of the function. |
+| Only the start: a line of the registration, or of code that only the registration calls, as `text` in `.description(text())` | Yes. It is code of the start. A loop of `main` that goes on in the cases does not change that for the lines before it. In Python, `main` needs a call before the loop, not in an `if`. |
+| Only the start: a local function or a closure that a call of the function can run | The same as for a case of another function. |
 
 - One step must show it. Two steps that each show a part do not.
+- A call can run each function that the code of the registration only names: `step` in `[noop, step]`, a
+  closure, what a macro names. The code that the registration calls (`text`, `cached` in `cached(save)`)
+  is code of the start, when no call can run it too.
+- What a called name holds is of the call too: `purge`, when `const guarded = withFallback(purge)` and the
+  code of the registration has `guarded(save)`. So is what goes on after the registration: `go serve()` of
+  Go, a generator expression of Python, an `async` function of TypeScript that the code calls with no
+  `await`.
 - A call that the code of the worker makes has its own line, so it is no use of the other lines. A line
   whose call has an id that the scan does not know explains one called function. When the step called
   more functions than such lines explain, each one with no line of its own is a use.
 - A step that ended with an error can have stopped before an effect. The function also needs each effect
   type on a line that ran in it.
-- A step shows nothing to another function when it has a second call, when a call or a request of it
-  gets an error as its answer, or when the case runs again without its mocks.
-- The same is true for a line that ran only with a [fault](#faults), in the case of another function.
+- A step shows nothing to another function when it has a second call, or when the case runs again
+  without its mocks.
+- A line that ran only with a [fault](#faults), or only where a mock answers with an error, needs more.
+  Your function must list each use of that step and each effect type on a line that ran in it, and have
+  a type of what the fault or the mock is of. The line must have only what
+  [A line behind a fault](#a-line-behind-a-fault) says. And it must give no value to other lines:
+  `return path`, `return []`, `path = other`, and the `continue` or the `break` of a loop need a case of
+  your function. So does a `return` with no value, when another line of the same function returns or
+  yields one, or in a Go function with results. A condition, a log, `throw`, `return Err(..)`, and in Go
+  a `return` in `if err != nil`, when `err` is a result of the function, do not. A `macro_rules! warn` or
+  a `console` that the worker makes is no log.
 
 A line that does not count makes the function at most `declared`, and `not_seen` says why: ``src/store.ts:15
 ran only in the case `plain` of notes::put, with a use that this function does not list (delete of the
 file /work/data/x): add a case of this function that runs it``.
+
+A private function that is `declared` does not lower the functions that call it. So when a line of it
+ran only with a use that it does not list, a warning names each function that calls it, is `confirmed`,
+does not list the use, and has no case that ran the line: ``notes::log: src/log.ts:9 ran in the case
+`plain` of notes::put, with a use that notes::log does not list (delete of the file /work/data/x). ..
+When it was notes::log, add the type: without it, interface.json does not show the use on notes::list, and
+no case of notes::list ran this``.
+
+In a Rust, JavaScript, or TypeScript worker, each call on the line counts by the same rule. A case with a
+false `urgent` runs the line `urgent && save()`, and not `save()`. When only a case of another function
+ran `save()`, and your function does not list what that step did, `not_seen` has the place of the call:
+``the call at src/store.ts:15:13 ran only in the case `plain` of notes::put, ..``. For a function that
+states no effect type, only its own cases count, and such a call is an ERROR. A call that is on the line
+and not in the code of the function, as `iii.registerFunction` before the `=> {`, is of the start.
 
 | Language               | Registration call                                    | `fn` definition                                                                                                                                                              |
 | ---------------------- | ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -658,8 +700,13 @@ src/store.rs:278: `discard` did not run
 It names at most 20 such lines of a function, and five calls of a line, and says how many more there
 are.
 
-A line that ran in part with no such call counts as run. Which lines ran in one case does not
-change: a type on the line explains what that case did, as before.
+A line that ran in part with no such call counts as run, but for a call that ran only for another
+function: see [The lines that functions share](#the-lines-that-functions-share). In one case, a line
+ran when a part of it ran: a type on the line explains what that case did.
+
+In a Go or Python worker, nothing says which calls on such a line did not run, so the line counts as
+run. But when a case of another function ran the rest of the line behind a [fault](#faults), and the
+line has a call, your function needs its own case.
 
 A call that only makes a value does not count. The arguments of such a call are calls of their own.
 
@@ -674,10 +721,34 @@ A name that a file of the worker gives to a function, a method, or a macro is in
 The closure of `store.lock().unwrap_or_else(|p| p.into_inner())` does not count in a Rust worker: it
 gives the value of a lock that a panic left, and no case can make one. The same is true after
 `.read()`, `.write()`, `.get_mut()` and `.into_inner()`, when the worker has no `fn into_inner` of its
-own.
+own, and for `PoisonError::into_inner` of `std::sync` in the place of the closure.
 
-A line of a Rust statement with only a `?` has the count of the call before the `?`. For what the
-check does not see, see [the known limits](./fx-known-limits#calls-that-did-not-run).
+A call that no case ran does not count either when it can change nothing of what the function does. The
+scan reads that from the code. It is so when all three are true:
+
+- The call can have no effect: it has only what the table of
+  [A line behind a fault](#a-line-behind-a-fault) says. The row for one operation on a file does not apply
+  here: with another path, it is another effect. A call of a function of the worker can have an effect
+  when a line of that function can.
+- Its value goes only to an error that leaves, or to a log: `console`, a log macro with no closure in
+  it, the text of an `ensure!` (not its condition), a `throw` with no `catch` around it, and `Err(..)`
+  and the argument of `map_err`, `ok_or`, `ok_or_else`, `context` and `with_context`, when a `?` or a
+  `return` comes after it, or when it is the value that the function returns. A `?` in an `async` block
+  that has its `.await` there does not leave the function.
+- Its code changes nothing that other code has: no field, no index, no variable of the file, and no
+  list that it did not make.
+
+```rust
+let size = usize::try_from(len).map_err(|e| invalid(e))?; // `invalid` only makes an error
+let path = if all { shared() } else { mine() };           // a later line writes there: a case must run each call
+```
+
+Some code of a worker runs with no call, as a `Display`, an operator or a getter. When such code can
+have an effect, or the scan cannot read it, each call that did not run counts.
+
+In Rust, a line with only the end of a call (`)?;`) has the count of that call, and a line with only a
+call of a chain (`.send()`) the count of its own call. For what the check does not see, see
+[the known limits](./fx-known-limits#calls-that-did-not-run).
 
 ## `interface.json`
 
@@ -799,6 +870,7 @@ What a step sees belongs to the function of its case, with these rules:
 | The engine refused the call of the case: `FORBIDDEN` for a private function, so its handler did not run | The start of the worker, not the function. `interface.json` does not list the start. A type of the start or of the function can explain what it saw, each step by itself. A warning names each thing. The check reads the refusal in the record of the engine, not in the answer: when the worker gets the call and answers `FORBIDDEN`, the step belongs to the function, as in each other case. When the engine refused each case of a function, the function is at most `declared`, unless the case of another function proves it: the code of that function calls it, a line ran in its handler and in each local function that the handler names, and each thing of the step has a type or a caller. A handler that two functions have is no proof. For the case of a function of another worker, the functions that call it are the ones that an observer of that function calls, and what they call. These leave it `declared`, and the warning gives the reason: a run in the step of a function whose code does not call it, as through an observer of the worker, after the answer or in a loop; and a handler whose lines in the registration all ran at the start, such as a handler on one line that the start calls, a Python `lambda`, or the name of a function. The same for a private function with no effect type and no call, and its proof needs one thing more: each of its lines that ran also ran in the case, which passes, of a function that calls it, in a step with no effect. In a step with an effect that a type of another function states, the run cannot tell which of the two had it. With no case of its own, it is at most `declared`, with a warning. When no such case runs its handler, or when it also ran in the step of a function whose code does not call it, nothing says what its code does, and it is `unknown` (see [The functions of the source](#the-functions-of-the-source)). A write of the function in a place that only a type of the other function names has no ERROR. |
 | The call of the case fails, or gives no answer in 30 s | The function, as in each other case. When each case of the function fails, it is at most `declared`: a call that fails can stop before the function does what it does. When another case passes, the function can be `confirmed`. In both forms, a warning names the first case that failed and the code of its error, when the function has no other reason for `declared`. A case with no answer, with no value for its [`take`](#values-of-an-earlier-case), or with a call or an answer that is [larger than a message](#a-large-text), always has a warning. For a case with mocks, only the run with the mocks says if it passes. A line of the function that ran only in a run without the mocks that failed gives a warning, which names the line and the case. When no effect type and no call says what the function does, it is then at most `declared`. When the case calls a function of another worker, the case counts for each function that an observer of that function calls, when it passes and when it fails. A function with no such case is at most `declared`, with a warning. |
 | The call of an observer to a function fails | The function that the observer calls is at most `declared`, also when other calls of the observer pass, and also in the run of a case without its mocks. The same for a private function that it calls, when the two ran in one case. A warning gives the reason, when the function has no other one for `declared`. The same when the engine no longer has the observer at the end of the run, or has a new one with its id: the check cannot see how its calls ended. |
+| The case calls a function of another worker, and the worker under test has an observer | Each function that an observer of the called function calls. When no observer watches the called function, each function that an observer calls. A type on a line that ran says whose a thing is: only of the functions that have the type, or that call a private function with it. With no such type, it is an ERROR of each of these functions, and of each function that another observer calls and that has a line that ran in the step. When only the type of another function explains a thing, no line that ran only in this step counts for the function, which can have done the same: it is at most `declared`. Add a case that calls the function itself. |
 | A call that has another function of the worker as its `caller.function_id`                              | Also that function. The function of the case keeps the call. The copy does not stop the ERROR of a line that did not run. |
 | A call with no `caller.function_id`                                                                     | The function of the case, or the start.                                                            |
 
@@ -911,10 +983,11 @@ The items of a called function come from the first of these:
 | A function that no file has, or an entry with `effects: null`                                      | `{ "kind": "unknown", "function": "<id>", "from": { "function": "<id>", "grade": "unknown" } }`                                              |
 
 A function of the worker is one that it registered in the run. A case that runs a function of
-another worker does not make it one. When more than one file has the function, the check uses the
-file of the worker that registered it in the run. When the run does not show that worker, or another
-worker registered it in another [run](#runs), the check gives a warning and uses no file: the function
-gets the `unknown` item.
+another worker does not make it one. The check uses only the file of the worker that registered the
+function in the run. When the run does not show that worker, the check uses the file if only one file
+has the function. In each other case the check gives a warning and uses no file, and the function gets
+the `unknown` item: another worker registered it, also in another [run](#runs), or more than one file
+has it.
 
 The engine is asked only about the functions that the entries reach: their calls, and the calls in
 the file of each called function.
@@ -1006,7 +1079,8 @@ A worker can call the functions that a seal opens (see
 | A function that a worker of the run registered | |
 | An id that nothing has | A mock answers it, or it is `function_not_found`. |
 | A function that has a mock in the case, not of `engine::*` | The mock answers, also for a function that is closed. The run of the case without its mocks gets the refusal. |
-| `engine::workers::list`, `engine::workers::info`, `engine::functions::list` and `engine::functions::info`, with a mock in the case or in the run | The mock answers. A mock answers no other `engine::*`. |
+| `engine::workers::list`, `engine::workers::info`, `engine::functions::list` and `engine::functions::info`, with a mock in the case or in the run | The mock answers. A mock answers no other `engine::*` but the next one. |
+| `engine::observers::list` | With a `function_id` that the worker registered, in its namespace, and not through a queue. A mock in the case or in the run answers this call. It does not answer a call that the engine refuses. |
 | `engine::workers::info` | |
 | `configuration::register`, `configuration::schema` | With the `id` of its own entry. |
 | `engine::on-functions-changed`, `engine::on-workers-changed` | It can observe them, not call them. |
@@ -1053,7 +1127,7 @@ one of these explanations, or it lowers a grade:
 | A call that the worker sends through an observer, and the engine refuses | None. | A warning, and the same functions as for any other refused call are at most `declared`. |
 | A call that the worker sends through an observer of the check, or the event that the engine sends to it | The check made the observer (see [Observers of the check](#observers-of-the-check)). |                                                                                         |
 | A call that a worker of the run sends through an observer, and the record does not say what it called | None: the observer can be of the worker under test. | The same. |
-| An observer that the worker makes while the cases run | The scan finds it in the code, on a line that ran until then: at the start, or in the cases until that one. The report shows it, and `interface.json` does not list it. | A warning, and each function is at most `declared`: the engine does not know which one made it. |
+| An observer that the worker makes while the cases run | The scan finds it in the code, on a line that ran until then: at the start, or in the cases until that one. It reads an id, a constant with the id, an object with the id, and the Rust `Source::function(ID)` and `Target::function(ID)`; it does not find a source that a function of the worker gives. In Rust, two texts with no `::` are ids only when the scan sees that the client of the SDK has the method: from the type `IIIClient` in the code, or from `register_worker`. The report shows it, and `interface.json` does not list it. | A warning, and each function is at most `declared`: the engine does not know which one made it. |
 | A function that the worker has no more, while the cases run | None: another worker can take its id. After a [restart](#a-call-that-fails) it is there again. | The same. |
 | A function that the worker registers while the cases run | None: `interface.json` has only the functions of its start. | A warning, and each function that somebody entered in that run is at most `declared`. Another function keeps its grade, so give the case that registers a [run](#runs) of its own. Not for the functions that it has again after a [restart](#a-call-that-fails). |
 | An event of a kind that this version does not know | None. | An ERROR of each function. |
@@ -1392,7 +1466,7 @@ A case:
 | `payload`    | any    | no       | `{}`       | The payload of the call.                                                                                                        |
 | `metadata`   | object | no       |            | The metadata of the call: see [Metadata and baggage](#metadata-and-baggage).                                                    |
 | `baggage`    | object | no       |            | The baggage of the call. Each value is a text.                                                                                  |
-| `caller`     | object | no       |            | `{ "observer": {} }`: the call of an observer. See [Caller](#caller).                                                           |
+| `caller`     | object | no       |            | A connection of its own, or an observer of the check: see [Caller](#caller).                                                    |
 | `take`       | array  | no       | `[]`       | Values from the answers of earlier cases: see [Values of an earlier case](#values-of-an-earlier-case).                          |
 | `repeat`     | array  | no       | `[]`       | Large texts in the payload, for the size limits of a worker: see [A large text](#a-large-text).                                 |
 | `mocks`      | array  | no       | `[]`       | The mocks. A case with mocks runs twice: with them, and again without them after all the cases of the run. |
@@ -1564,11 +1638,61 @@ the function:
   ones of the case, and the check gets the answer. For the grade, it is a case as each other one.
 - The observer calls only a function of the worker under test. With another one, or with a private function
   of the worker, the check stops with `FX_BAD_REQUEST`, and calls nothing.
-- Another value is `FX_BAD_REQUEST`: a case cannot say that it is another worker or another function.
+- Another value is `FX_BAD_REQUEST`: a case cannot say that it is another worker of the run.
 - The caller is the connection of the check, and all cases of a run come from it. A worker that
   remembers a connection may do its lookup only in the first such case of a run. To see the lookup
-  again, use another [run](#runs).
+  again, use a connection of its own for the case, or another [run](#runs).
 - The connection has a function only when the run has [observers of the check](#observers-of-the-check).
+
+#### A connection of its own
+
+With `connection`, the check opens a new connection for the case, calls from it, and closes it after the
+answer. It is for a worker that asks the engine who calls, or that remembers each connection:
+
+```json
+{
+  "function": "queue::publish",
+  "name": "from a page that says its name late",
+  "payload": { "topic": "orders" },
+  "caller": { "connection": { "name": "page", "names_after_ms": 20, "closes_after_ms": 3000 } }
+}
+```
+
+| Key               | Type   | Description                                                                                                  |
+| ----------------- | ------ | ------------------------------------------------------------------------------------------------------------ |
+| `name`            | string | The name that the connection says to the engine. Without it, the connection has no name.                     |
+| `from_function`   | string | The `function_id` of the `caller` that the worker sees. Without it, no function makes the call.              |
+| `calls`           | int    | The connection makes the call this number of times, from 2 to 16, one directly after the other.              |
+| `names_after_ms`  | int    | The connection says its `name` this time after the call. Without it, the connection has its name before the call. |
+| `closes_after_ms` | int    | The connection closes this time after the call, if there is no answer yet.                                   |
+
+- No key is required: `{ "connection": {} }` is a connection with no name, which makes one call. A time is
+  from 1 to 10000. `names_after_ms` needs a `name`, and is less than `closes_after_ms`.
+- The connection has no process and no function. When it says its name, it also says the runtime `browser`,
+  as a page does. `engine::workers::info` finds it by its name. `engine::workers::list` has only the workers
+  with a process.
+  The engine sends it an answer of 16 MiB at most. With a larger one, the error of the case is
+  `payload_too_large`.
+- After `closes_after_ms`, the error of the case is `connection_closed`. The check waits up to 30 s until the
+  function ends, so the lines after the close count. As with each other error, the function needs another case
+  that passes. The same is true when the engine refuses the late name.
+- `calls` is for a function that does something else when a call comes while another one runs. All the calls
+  have the same payload, and the check waits for each answer. The case passes when each call passes, and its
+  answer is the one of the first call. What a later case takes from it is hidden in each of the answers. An
+  entry of `fails` counts what all of them do, in no fixed order.
+- When the answer comes before `names_after_ms`, the connection never says its name. Give that case a function
+  that waits for the name.
+- While the check does the steps of [`during`](#a-call-that-waits), the connection says no name and does not
+  close, also when its time comes. It does so after the steps. Do not use `during` in a case with
+  `names_after_ms` or `closes_after_ms`.
+- `name` and `from_function` have 1 to 128 printable ASCII characters, with no space at the start or the end.
+  The `name` of a worker of the run, and a `from_function` of one, is `FX_BAD_REQUEST`. A name of the check is
+  too, and so is a function of the engine.
+- The connection is of the check. What it does is no effect of a function.
+- The engine sends `engine::on-workers-changed` when the connection opens, says its name and closes. When the
+  worker observes it, its handler runs in the case, and what the handler does is of the function of the case.
+- The id of a caller, this connection or the check itself, is another one in each check, and interface.json
+  does not have it. For the id in the answer of a mock, see `caller_id` in [Mock types](#mock-types).
 
 ### Values of an earlier case
 
@@ -1919,7 +2043,7 @@ A step of `do` or `before` is an object with one key:
 | `write_file`  | `path`, `content`     | A text. A file that is there stays the same file, with the new content. The folders of the path are made.                            |
 | `make_folder` | `path`                | With the folders above it.                                                                                                           |
 | `delete`      | `path`                | A file, or a folder with all that is in it.                                                                                          |
-| `wait`        | `ms`                  | From 1 to 10000.                                                                                                                     |
+| `wait`        | `ms`                  | From 1 to 10000. The check does the next step after this time, and after the last step of `before` the call of the case. |
 | `call`        | `function`, `payload`, `wait` | Only in `do`. A call of a function of the worker, while its call waits. With no answer in 10 s, it is an ERROR of the two functions. With `"wait": false` the check does the next step at once: see [a call that waits](#a-call-that-waits). |
 
 - Another key, another pair of `op` and `error`, or a path below `/run/.iii-fx` is `FX_BAD_REQUEST`.
@@ -1940,18 +2064,42 @@ What a case with a fault says:
 | An operation that the check made fail             | It is an effect that the worker tried. A write, a delete, or a read of its path needs a type on a line that ran, else it is an ERROR. `stat`, `close`, `start_thread`, `accept`, a `stream`, and the `fsync` of a folder are no effect. |
 | A `connect`, `send` or `receive` that the check made fail | The function used that address. Only a `Connect` type of the address explains it, else it is an ERROR. Nobody saw the statement or the request, and the library can refuse the next ones by itself: a type of one table or of one HTTP method would hide another one. |
 | A call that the check made fail                   | It is a call that the worker tried: an item, as each other call. With no call of that id that goes well, the function is at most `declared`.                                                                                           |
-| A line                                            | A line that ran in a run without the faults counts as each other line. A line that ran only in a case with a fault counts for a function when the function of the case has this line too, and the function has a type of each thing that the check broke in the run until then: of the file, or the `Connect` type of the address; for a call, the function makes that call. A type of a function that it calls is enough. The report and `with_faults` of the result name the line with the case. Else the function is at most `declared`, and the report says which type it needs. |
-| A line that ran only with a fault of `start_thread`, `accept` or a `stream` in the run | The function is at most `declared`: no type is of these.                                                                                                                                   |
+| A line                                            | A line that ran in a run without the faults counts as each other line. A line that ran only in a case with a fault counts for a function when the function of the case has this line too, and the function has a type of each thing that the check broke in the run until then: of the file, or the `Connect` type of the address; for a call, the function makes that call. A type of a function that it calls is enough. And no part of the line can have an effect that the fault hides: see [the table below](#a-line-behind-a-fault). The report and `with_faults` of the result name the line with the case. Else the function is at most `declared`, and the report says which type it needs. |
+| A line that ran only with a fault of `start_thread` or `accept` in the run | No type is of these. The line counts with no type when the entry has `times` and happened that often, so the next thread or connection of the case works, and when the line has only what [the table below](#a-line-behind-a-fault) says. Else the function is at most `declared`. |
+| A line that ran only with a fault of a `stream` in the run | The function is at most `declared`: no type is of it. |
 | The case itself                                   | Without its fault it is a case as each other one: it can pass, and it can end with an error. A case in which a call gets an error with a `code` has no run without it. A function with no case that passes in a run without the faults is at most `declared`: give it one case that works. |
 | What the function does only in the run with the faults | An effect with no type is an ERROR. A call is in the list of the function.                                                                                                                              |
 | A type whose line ran only in cases where its operation or call failed | The function is at most `declared`.                                                                                                                                                             |
 | What a step of the check changes                  | It is not an effect of the worker. What the worker does to the same file before or after it is.                                                                                                              |
-| What the worker does during a `call`, and after one with `"wait": false` | It is of the called function and of the function of the case: a type of one of them explains it, else it is an ERROR of both. When the function of the case does not list it, no line that ran only in this case counts for that function: the check cannot tell which of the two did it.                                                                                |
+| What the worker does during a `call`, and after one with `"wait": false` | It is of the called function and of the function of the case: a type of one of them explains it, else it is an ERROR of both. The use of a [`peer`](#peer) is only of the function of the case. When the function of the case does not list it, no line that ran only in this case counts for that function until the called one gave its answer: the check cannot tell which of the two did it. See [A call that waits](#a-call-that-waits).                                                                                |
 
 The check runs the worker below a small program of its own, in the same VM or jail, only when a case
 has `before`, an entry of `fails` with another `op` than `call`, or a step of `during` that changes a file. The program
 holds the chosen system calls, and it answers with "go on" or with an error. It gives the worker no right that it does not have. When the kernel or the jail
 refuses it, the check stops.
+
+#### A line behind a fault
+
+A library can keep an error, and do nothing when the code for the error calls it: then the check sees
+no effect on that line. So a line that ran only in a case with a fault counts when it has only this:
+
+| Language | On the line |
+| -------- | ----------- |
+| Rust, JavaScript, TypeScript | Values, fields, operators, `if`, `match`, `return`, `throw`. |
+| Rust, JavaScript, TypeScript | A call that only makes a value: `format!`, `anyhow!`, `Error::Read(..)`, `.to_string()`, `.clone()`, `.kind()`, `.context(..)`, `.map_err(..)` and `.with_context(..)` with a closure, `Duration::from_millis(..)`; `String(e)`, `new Error(..)`, `.toString()`. Not when the worker has a function of that name. |
+| Rust, JavaScript, TypeScript | A log or a text of the process: the macros of `tracing` and `log`, `println!`, `console.error(..)`. A call in its arguments is a call of the line. |
+| Rust, JavaScript, TypeScript | A wait: `tokio::time::sleep(..).await`, `std::thread::sleep(..)`, `setTimeout` of `node:timers/promises`, `new Promise((done) => setTimeout(done, 50))`. |
+| Rust, JavaScript, TypeScript | One operation on a file, with its effect type on it: `create_dir`, `create_dir_all`, `remove_dir`, `remove_file`, `rename` and `write` of `std::fs` and `tokio::fs`; `mkdir`, `rename`, `rmdir`, `unlink` and `writeFile` of `node:fs/promises`, and the `Sync` ones of `node:fs`. |
+| Rust, JavaScript, TypeScript | A call of a function of the worker that the scan finds: each line of that function counts by itself. |
+| Go, Python | Values, fields, operators on them, `if`, `return`, `raise`, and an assignment to a variable of the function. The only calls: `fmt.Errorf`, `errors.New`, and in a `raise` an exception of Python itself. |
+
+Another call, an `await` of a value that an earlier line made, a loop over a value that is no array of
+the source, `select!`, `join!`, and a send into a channel keep the function at `declared`. In a
+JavaScript, TypeScript or Python statement on more than one line, this is only of the line with the
+`await` or the `for`: a value on a later line of it does not keep the function at `declared` (see
+[the known limits](./fx-known-limits#limits-of-the-detection)). The report names them, each with its
+place. With `"times": 1` the next operation works again, so the run can show what the line does. For
+the line to count, give it a case that runs it with no fault.
 
 #### A call that fails
 
@@ -1971,13 +2119,14 @@ runs only then.
 }
 ```
 
-| Key        | Required | Description                                                                                                       |
-| ---------- | -------- | ----------------------------------------------------------------------------------------------------------------- |
-| `op`       | yes      | `call`.                                                                                                           |
-| `function` | yes      | The id of the called function, in any namespace.                                                                  |
-| `error`    | yes      | `{ "code", "message" }`: the worker gets this error. `{ "restart": {} }`: the worker sees its engine start again. |
-| `after`    | no       | How many calls of this function in the case go well before the first one that fails. Default `0`.                 |
-| `times`    | no       | How many calls fail after that. Default: each one until the end of the case.                                      |
+| Key            | Required | Description                                                                                                       |
+| -------------- | -------- | ----------------------------------------------------------------------------------------------------------------- |
+| `op`           | yes      | `call`.                                                                                                           |
+| `function`     | yes      | The id of the called function, in any namespace.                                                                  |
+| `host`, `port` | no       | The address of a [`peer`](#peer): the call is one to its engine. Default: the engine of the check.                |
+| `error`        | yes      | `{ "code", "message" }`: the worker gets this error. `{ "restart": {} }`: the worker sees its engine start again. |
+| `after`        | no       | How many calls of this function in the case go well before the first one that fails. Default `0`.                 |
+| `times`        | no       | How many calls fail after that. Default: each one until the end of the case.                                      |
 
 ```text
 no entry in the run:   the worker ──────────────► the engine of the check
@@ -2006,8 +2155,10 @@ an entry in a case:    the worker ──► a relay ──► the engine of the 
   stops it with `FX_WORKER_NOT_UP`. The check waits 45 s after the last thing that happened.
 - An entry does not reach a call to a function of the worker itself, which does not go to the engine, a
   call with the `enqueue` action, or a call through an observer.
-- An entry reaches only the calls to the engine of the check, and none to the engine of a [`peer`](#peer).
-  For an error from the engine of a `peer`, use a [`function` mock](#mock-types) with its `host` and `port`.
+- With the `host` and the `port` of a [`peer`](#peer), as in a [`function` mock](#mock-types), the entry is of
+  the calls to the engine of that peer. Without them it is of the calls to the engine of the check, and
+  each entry counts only its own. What fails there is a use of the peer: it needs the `Connect` type of the
+  address, and a line that runs only then needs that type too. The engine of a peer cannot start again.
 - `after` and `times` count each call of the function in the case, also one that a loop of the worker makes.
 
 #### A call that waits
@@ -2038,12 +2189,13 @@ the check                                       └─ store::on-secret ──�
 store::on-secret  ─────────────────────────────── secrets::resolve (2) ──► goes on ──► its answer
 ```
 
-| Key        | Required | Description                                                                             |
-| ---------- | -------- | --------------------------------------------------------------------------------------- |
-| `op`       | yes      | `call`.                                                                                 |
-| `function` | yes      | The id of the called function, in any namespace.                                        |
-| `after`    | no       | How many calls of this function in the case go on before the one that waits. Default `0`. |
-| `do`       | yes      | The steps: see [Faults](#faults).                                                       |
+| Key            | Required | Description                                                                                        |
+| -------------- | -------- | -------------------------------------------------------------------------------------------------- |
+| `op`           | yes      | `call`.                                                                                            |
+| `function`     | yes      | The id of the called function, in any namespace.                                                   |
+| `host`, `port` | no       | The address of a [`peer`](#peer): the call is one to its engine. Default: the engine of the check. |
+| `after`        | no       | How many calls of this function in the case go on before the one that waits. Default `0`.          |
+| `do`           | yes      | The steps: see [Faults](#faults).                                                                  |
 
 - One call waits, one time. The other messages of the worker go on, also other calls of the same function.
 - An entry of `fails` can name the same call: it waits, and then it fails. The two entries count the same
@@ -2053,14 +2205,20 @@ store::on-secret  ────────────────────�
   function can wait for the one of the case. The check takes its answer before the case ends. With no
   answer 10 s after the answer of the case, it is an ERROR of the two functions. A case with such a
   `call` has no other `call` in its `do`.
-- A line that ran only in such a case does not count for a function that a `call` of `do` calls. It counts
-  for the function of the case only when the called function cannot run it: the line is not in the code of
-  the called function, of a function that it calls, or of one that the engine called at that time. When
-  the check does not know the code of one of them, no such line counts. When the worker did something at
-  that time that the function of the case does not list, no line that ran only in this case counts for it.
-  The function is then at most `declared`, and `not_seen` has the reason: ``ran only in the case `<case>`,
-  where the worker did something that this function does not list (<use>) at the time of `<id>` ``.
-- A call to the engine of a [`peer`](#peer) cannot wait. The entry is an ERROR: its call did not happen.
+- A line that ran only in such a case does not count for a function that a `call` of `do` calls.
+- The check waits 0.5 s after the answer of the called function. A line that runs after that time counts for
+  the function of the case, as when this function sees the change that the called one made. This is not so
+  when the function of the case does something then that it does not list.
+- For each other line, and for each line of a case with `"wait": false`, the coverage does not say which
+  function ran it. It counts for the function of the case only when the called function cannot run it: the
+  line is not in the code of the called function, of a function that it calls, or of one that the engine
+  called at that time. When the check does not know the code of one of them, or the id of a function that
+  one of them calls, no such line counts. When the worker did something at that time that the function of
+  the case does not list, no such line counts. The function is then at most `declared`, and `not_seen` has
+  the reason: ``ran only in the case `<case>`, where the worker did something that this function does not
+  list (<use>) at the time of `<id>` ``.
+- With the `host` and the `port` of a [`peer`](#peer), a call to the engine of that peer waits: see
+  [a call that fails](#a-call-that-fails).
 - A call that waits when its connection closes is lost. The result has it: the worker tried it.
 
 ### Mock types
@@ -2069,7 +2227,7 @@ store::on-secret  ────────────────────�
 | ---------- | -------------- | --------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `http`     | `host`, `port` | Optional match: `method`, `path`, `query` (object), `body`. An object or array `body` matches when the request JSON has its keys. | `status` (default `200`), `headers`, `body` (text as is, other values as JSON). `Content-Type` defaults to `text/plain` or `application/json`.                                 |
 | `tcp`      | `host`, `port` | `data` (text) or `base64`: the bytes the connection starts with.                                                                  | `data` or `base64`: the bytes sent back.                                                                                                                                       |
-| `function` | `function`     | Optional `payload`: the payload to match.                                                                                         | `result`, or `error` with `code` and `message` (default `MOCK` and `an error of a mock`).                                                                                      |
+| `function` | `function`     | Optional `payload`: the payload to match.                                                                                         | `result`, or `error` with `code` and `message` (default `MOCK` and `an error of a mock`). `caller_id`: see below.                                                              |
 | `file`     | `path`         | None.                                                                                                                             | `content`: text as is, other values as JSON. The file is in the VM for the run with mocks only: the check removes it before the run without mocks and after the run with them. |
 
 - `request` and `response` are objects when present.
@@ -2077,6 +2235,29 @@ store::on-secret  ────────────────────�
 - One `host:port` has one mock type in a run.
 - A `function` mock answers on the engine of the check. With a `host` and a `port` it answers on the engine
   of the [`peer`](#peer) at that address, and not on the engine of the check.
+- `caller_id` of a `function` mock is a list of JSON pointers in its `result`. In a case with a
+  [connection of its own](#a-connection-of-its-own), the id of this connection goes to each place. The object
+  or the list for it must be there. In another case, the `result` stays as it is. A mock on the engine of a
+  peer has no `caller_id`:
+
+  ```json
+  {
+    "cases": [
+      {
+        "function": "queue::publish",
+        "caller": { "connection": { "name": "page" } },
+        "mocks": [
+          {
+            "type": "function",
+            "function": "engine::workers::info",
+            "response": { "result": { "worker": { "name": "page" }, "functions": [] }, "caller_id": ["/worker/id"] }
+          }
+        ]
+      }
+    ]
+  }
+  ```
+
 - `function` mocks for the whole run, also when no case runs: see [Mocks of a run](#mocks-of-a-run).
 - An `http` mock listener that receives a TLS handshake records the request as TLS and closes it.
 - An HTTP request that no mock answers gets no response: the listener closes the connection, as for
@@ -2476,8 +2657,10 @@ The check makes the run two times, first with the service up in each case: see [
   with the type of a table or of an HTTP method, or with none, the use is an ERROR.
 - A use is a new connection, or bytes that the worker writes on one that ended. The bytes count until the worker closes the
   connection, also in a later case.
-- A client can also refuse a use by itself, and then nothing shows it. So a line that ran only while the service was down
-  counts only for a function with a `Connect` type for it. The type can be of a function that it calls.
+- A client can also refuse a use by itself, and then nothing shows it. So a function with a case that has a service in
+  `down` needs a `Connect` type for this service, else it is at most `declared`. For any other function, a line that ran
+  only while the service was down does not count with no such type. The type can be of a function that it calls.
+  When the function does not use the service, take the service out of `down` in the cases of this function.
 - When the line of a `Connect` type ran only while the service was down, its function is at most `declared`: add a case in
   which the service answers.
 - The check waits at most 3 s after the case for a client that connects again by itself. That connection is a use of the

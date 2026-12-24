@@ -172,22 +172,28 @@ pub fn fixtures(
     Ok(out)
 }
 
-/// An error for a function mock on the engine of a peer that its run does not have.
+/// An error for a function mock, or a call that fails or waits, on the engine of a peer that its run
+/// does not have.
 pub fn peers_of_mocks(cases: &[Case], of_run: &[Obj], fixtures: &[Fixture]) -> Result<(), FxError> {
     let has = |at: &Destination| {
         let mut peers = fixtures.iter().filter(|f| matches!(f, Fixture::Peer(_)));
         peers.any(|peer| peer.destination() == at)
     };
-    let of_cases = cases
-        .iter()
-        .map(|case| (format!("case `{}`", case.name), &case.mocks[..]));
-    let of_run = ("the `mocks` of the run".to_string(), of_run);
-    for (of, mocks) in of_cases.chain([of_run]) {
-        let at = mocks.iter().filter_map(peer_of).find(|at| !has(at));
-        if let Some(Destination { host, port }) = at {
+    let of_mocks = |mocks: &[Obj]| -> Vec<(String, Destination)> {
+        let at = mocks.iter().filter_map(peer_of);
+        at.map(|at| ("a `function` mock".into(), at)).collect()
+    };
+    let of_cases = cases.iter().map(|case| {
+        let entries = case.faults.peers();
+        let entries = entries.map(|(list, at)| (format!("an entry of `{list}`"), at.clone()));
+        let all = of_mocks(&case.mocks).into_iter().chain(entries);
+        (format!("case `{}`", case.name), all.collect())
+    });
+    let of_run = ("the `mocks` of the run".to_string(), of_mocks(of_run));
+    for (of, all) in of_cases.chain([of_run]) {
+        if let Some((what, at)) = all.into_iter().find(|(_, at)| !has(at)) {
             return Err(FxError::bad(format!(
-                "{of}: a `function` mock is on {host}:{port}, and the run has no `{}` fixture \
-                 with this host and port.",
+                "{of}: {what} is on {at}, and the run has no `{}` fixture with this host and port.",
                 peer::TYPE
             )));
         }

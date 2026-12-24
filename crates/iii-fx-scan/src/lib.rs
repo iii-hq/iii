@@ -321,11 +321,30 @@ pub struct Scan {
     /// [(file, first, last)]}. The first line of each one only opens it. In doubt an id is not here.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub entries: BTreeMap<String, Vec<(String, usize, usize)>>,
-    /// {file: the first and the last line of each function and closure in it}. In Python they start
-    /// after the `def`, which runs before a call.
+    /// {id: the lines of `functions` that a call of it can run, as [(file, first, last)]}: not the ones
+    /// that only its registration runs, as the lines of `fn text` for `.description(text())`. In doubt
+    /// a call can run them. An id that is not here has all its lines.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub called: BTreeMap<String, Vec<(String, usize, usize)>>,
+    /// {id: the lines of which only a part is its code, as [(file, line, first column, column after
+    /// it)]}, from 1: the call that registers a closure, on the first line of the closure. Only of
+    /// Rust and JavaScript. A line that is not here is all its code.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub parts: Parts,
+    /// {id: the lines of `functions` that only its hooks run, as [(file, first, last)]}: what the worker
+    /// does for its observers, and no handler.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub hooks: BTreeMap<String, Vec<(String, usize, usize)>>,
+    /// {file: the first and the last line of each function, closure and loop in it, and of each `async`
+    /// block of Rust}. In Python a function starts after the `def`, which runs before a call, and a loop
+    /// is here only after a call that its function always runs: a loop alone can be all that a call ran.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub bodies: BTreeMap<String, BTreeSet<(usize, usize)>>,
     pub observers: Vec<Observer>,
+    /// The targets of the observers whose source the scan cannot read, as `iii.observe(source(), "w::f")`,
+    /// and of a Rust `x.observe("paid", "received")` when it does not know that `x` is the client.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub unread_sources: BTreeSet<String>,
     /// The ids of the private functions.
     pub private: BTreeSet<String>,
     /// {id: the laws that the statement of its registration states}.
@@ -351,6 +370,58 @@ pub struct Scan {
     /// The Rust tasks that do work for a function, in the order of the source.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tasks: Vec<Task>,
+    /// What the code of the functions can do that a fault can hide.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub risks: Risks,
+    /// The lines that give a value to the code after them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub values: Values,
+    /// Where the values of the calls go, of each Rust and JavaScript file.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub flows: ValueFlows,
+    /// The code of the worker that runs with no call that somebody can see, as the `Display` of a type
+    /// (see `scan::risks::implicit`). `own`: its lines. None: the scan cannot read it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub implicit: Risks,
+}
+
+/// See [`Scan::parts`].
+pub type Parts = BTreeMap<String, Vec<(String, usize, usize, usize)>>;
+
+/// {file: its lines that give a value}. A file that is not here is not known.
+pub type Values = BTreeMap<String, BTreeSet<u32>>;
+
+pub type ValueFlows = BTreeMap<String, ValueFlow>;
+
+/// What the calls of a file do with values (see `scan::flows`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValueFlow {
+    /// The value of a call in one of these goes only to an error that leaves, or to a log.
+    pub errors: Vec<std::ops::Range<Place>>,
+    /// The lines that change something that other code can have.
+    pub changes: std::collections::BTreeSet<u32>,
+}
+
+/// {file: its risks, in the order of the source}. A file that is not here is not known.
+pub type Risks = BTreeMap<String, Vec<Risk>>;
+
+/// A part of a line that can have an effect that the check does not see when a fault is on (see
+/// `scan::risks`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Risk {
+    pub line: u32,
+    /// In bytes, from 1: the place of the call in [`calls`], when it is one.
+    pub column: u32,
+    /// For the author: `.del`, or the start of the code.
+    pub what: String,
+    pub is_call: bool,
+    /// The functions of the worker of which the call is one, as [(file, first, last)]: no risk where
+    /// each line of them counts. The risks of their lines are in the list too.
+    pub own: Vec<(String, usize, usize)>,
+    /// One operation of the system, with its effect type: no fault hides it. With another argument, it
+    /// can do another thing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_operation: bool,
 }
 
 /// The engine calls and the effect types in the source of a worker folder.

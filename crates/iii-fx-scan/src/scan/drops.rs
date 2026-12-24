@@ -66,6 +66,13 @@ impl<'a> Scanner<'a> {
         out
     }
 
+    /// A type with this name has an own `drop`.
+    pub(super) fn has_drop(&self, name: &str) -> bool {
+        self.drops
+            .get_or_init(|| self.all_drops())
+            .contains_key(name)
+    }
+
     /// The `drop` of each type of which the Rust node `node` can make a value.
     pub(super) fn drops(&self, file: usize, node: N<'a>) -> Vec<At<'a>> {
         let all = self.drops.get_or_init(|| self.all_drops());

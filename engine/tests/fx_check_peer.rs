@@ -19,10 +19,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use iii_compose::fx::call_faults::relay::Relay;
+use iii_compose::fx::call_faults::{CallError, CallFail, CallWait};
 use iii_compose::fx::error::FxError;
 use iii_compose::fx::json::Obj;
 use iii_compose::fx::live::{SANDBOX_HOME_ENV, Settings};
-use iii_compose::fx::mocks::FunctionMocks;
+use iii_compose::fx::mocks::{Destination, FunctionMocks};
 use iii_compose::fx::peer::server;
 use iii_compose::fx::refusals::RefusedAction;
 use iii_compose::fx::report::Progress;
@@ -283,6 +285,86 @@ fn a_mock_on_the_engine_of_the_peer_answers_there_only() {
         let mocked: Vec<Option<usize>> =
             calls.expect("the record").iter().map(|c| c.mock).collect();
         assert_eq!(mocked, [Some(0), Some(1), None]);
+        two
+    });
+}
+
+/// The worker under test dials the peer through a relay, and has its rights there. One call waits
+/// and the next one fails: the engine of the peer gets the first one, when the check lets it go. The
+/// function with this id on the engine of the check answers all the time.
+#[test]
+#[serial_test::serial(fx_check_peer)]
+fn a_call_to_the_engine_of_the_peer_waits_and_fails() {
+    on_two(|mut two| async move {
+        const GET: &str = "orders::get";
+        let at = Destination {
+            host: "main".into(),
+            port: 49134,
+        };
+        let relay = Relay::start(two.main.guest_port()).await.expect("a relay");
+        let beside = relay.beside(two.peer.guest_port(), at.clone()).await;
+        let beside = beside.expect("the relay of the peer");
+        two.here.shutdown_async().await;
+        two.there.shutdown_async().await;
+        two.here = connect(relay.port, "orders", &two.tokens[0]);
+        answers(&two.here, GET, "the worker under test");
+        two.there = connect(beside.port, "orders", &two.tokens[0]);
+        let first = call(&two.there, GET, json!({})).await;
+        assert_eq!(first.expect("the peer")["from"], "the peer");
+        let mut calls = Vec::new();
+        let quiet = server::quiet(&mut two.peer_calls, &two.peer, &mut calls).await;
+        assert!(quiet.expect("the record"));
+
+        relay.open(&[CallFail {
+            function: GET.into(),
+            peer: Some(at.clone()),
+            error: CallError::Answer {
+                code: "DENIED".into(),
+                message: "no".into(),
+            },
+            after: 1,
+            times: Some(1),
+        }]);
+        relay.hold(&[CallWait {
+            function: GET.into(),
+            peer: Some(at.clone()),
+            after: 0,
+            steps: Vec::new(),
+        }]);
+        let there = two.there.clone();
+        let waits = tokio::spawn(async move { call(&there, GET, json!({})).await });
+        let held = tokio::time::timeout(WAIT, relay.waiting()).await;
+        let held = held.expect("a call that waits");
+        let here = two.main.call(GET, json!({}), WAIT).await;
+        assert_eq!(here.expect("its own")["from"], "the worker under test");
+        calls.clear();
+        let quiet = server::quiet(&mut two.peer_calls, &two.peer, &mut calls).await;
+        assert!(quiet.expect("the record"));
+        assert!(
+            calls.iter().all(|call| call.function_id != GET),
+            "{calls:?}"
+        );
+        assert!(!waits.is_finished());
+
+        relay.go(&held);
+        let waited = waits.await.expect("the call").expect("the peer");
+        assert_eq!(waited["from"], "the peer");
+        let next = call(&two.there, GET, json!({})).await;
+        let next = next.expect_err("it fails");
+        assert!(next.contains("DENIED"), "{next}");
+        let quiet = server::quiet(&mut two.peer_calls, &two.peer, &mut calls).await;
+        assert!(quiet.expect("the record"));
+        let calls = calls.iter().filter(|call| call.function_id == GET);
+        assert_eq!(
+            calls.count(),
+            1,
+            "the engine of the peer has the first one only"
+        );
+        let taken = relay.close();
+        assert_eq!((taken.waited.len(), taken.happened.len()), (1, 1));
+        let stopped: Vec<_> = taken.stopped.iter().map(|call| call.peer.clone()).collect();
+        assert_eq!(stopped, [Some(at)]);
+        relay.readable().expect("each message");
         two
     });
 }
@@ -562,9 +644,14 @@ fn the_peer_of_mirror_counts_for_nothing() {
     eprintln!("{checked:#}");
     let expected = [
         ("mirror::get", "declared"),
+        // Its calls to the peer wait and fail.
+        ("mirror::read", "confirmed"),
+        ("mirror::change", "confirmed"),
         ("mirror::ask", "confirmed"),
         ("mirror::word", "confirmed"),
         ("mirror::silent", "unknown"),
+        // The type of the function that a `call` calls in its case explains no use of the peer.
+        ("mirror::beside", "unknown"),
         ("mirror::later", "unknown"),
         // It has no type for the peer, and the use of `silent` can be late work of it.
         ("mirror::after", "declared"),
@@ -585,7 +672,8 @@ fn the_peer_of_mirror_counts_for_nothing() {
     let late =
         "mirror::later: write of the file /work/event-b.txt: seen, no type on a line that ran";
     let silent = "mirror::silent: tcp main:49134: seen, no type on a line that ran";
-    assert_eq!(checked["errors"], json!([silent, late]));
+    let beside = "mirror::beside: tcp main:49134: seen, no type on a line that ran";
+    assert_eq!(checked["errors"], json!([silent, beside, late]));
 
     // The file that it writes, its calls, its functions, its name.
     let interface = std::fs::read_to_string(root.path().join("mirror/interface.json"));
@@ -616,14 +704,16 @@ fn a_case_that_runs_the_line_of_the_peer_confirms_the_function() {
     let here = json!({ "function": "mirror::get", "name": "here", "payload": { "here": true } });
     let list = cases["cases"].as_array_mut().expect("the cases");
     list.push(here);
-    // Its ERROR lowers each function with no type for the peer.
-    list.retain(|case| case["function"] != "mirror::silent");
+    // Their ERROR lowers each function with no type for the peer.
+    let silent = [json!("mirror::silent"), json!("mirror::beside")];
+    list.retain(|case| !silent.contains(&case["function"]));
     std::fs::write(&path, cases.to_string()).expect("write");
     let checked = check(folder);
     let checked = checked.unwrap_or_else(|error| panic!("{}: {error}", error.code()));
     let grades = grades(&checked);
     for function in [
         "mirror::get",
+        "mirror::read",
         "mirror::ask",
         "mirror::word",
         "mirror::after",

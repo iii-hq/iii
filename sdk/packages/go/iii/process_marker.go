@@ -23,7 +23,8 @@ var announced atomic.Int64
 func announceProcess(url, name, dir string) func() {
 	if dir == "" {
 		home, err := os.UserHomeDir()
-		if err != nil {
+		// A relative HOME would put the marker under the current folder.
+		if err != nil || !filepath.IsAbs(home) {
 			return func() {}
 		}
 		dir = filepath.Join(home, ".iii", "run")

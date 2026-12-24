@@ -105,6 +105,37 @@ pub(super) fn unwrap(node: Option<N>) -> Option<N> {
     node
 }
 
+/// The id in a side of an observer, and what its `.args(..)` gets:
+/// `Source::function(ID).args(json!({})).capture([Capture::Output])`, `Target::function(ID)`. The type is
+/// the one of the SDK, by its path or by a `use`.
+pub(super) fn side_of_observer<'a>(side: N<'a>) -> Option<(N<'a>, Option<N<'a>>)> {
+    let (mut node, mut args) = (side, None);
+    while node.kind() == "call_expression" {
+        let function = node.field("function")?;
+        let given = Lang::Rust.call_args(node).first().copied();
+        if function.kind() == "field_expression" {
+            if text(function.field("field")) == "args" {
+                args = args.or(given);
+            }
+            node = function.field("value")?;
+            continue;
+        }
+        let mut path = parts(Some(function));
+        let method = path.pop()?;
+        let full = match path.first()?.is_empty() {
+            true => path.split_off(1),
+            false => resolved(function, &path),
+        };
+        let is_of_sdk = full.first().is_some_and(|of| of == SDK[0]);
+        let is_side = full
+            .last()
+            .is_some_and(|of| of == "Source" || of == "Target");
+        let is_function = method == "function" && is_of_sdk && is_side;
+        return given.filter(|_| is_function).map(|id| (id, args));
+    }
+    None
+}
+
 pub(super) fn constants<'a>(root: N<'a>) -> Vec<(N<'a>, String, String)> {
     constant_items(root)
         .filter_map(|node| {

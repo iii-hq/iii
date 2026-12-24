@@ -17,8 +17,9 @@ import * as path from 'node:path'
 export function announceProcess(
   url: string,
   name: string,
-  dir = path.join(os.homedir(), '.iii', 'run'),
+  dir = markerDir(),
 ): () => void {
+  if (dir === undefined) return () => {}
   const file = path.join(dir, `worker-${process.pid}-${++announced}.json`)
   try {
     fs.mkdirSync(dir, { recursive: true })
@@ -37,6 +38,12 @@ export function announceProcess(
   }
   markers.add(file)
   return () => remove(file)
+}
+
+/** An empty or relative HOME is none: the marker would go under the current folder. */
+function markerDir(): string | undefined {
+  const home = os.homedir()
+  return path.isAbsolute(home) ? path.join(home, '.iii', 'run') : undefined
 }
 
 const markers = new Set<string>()

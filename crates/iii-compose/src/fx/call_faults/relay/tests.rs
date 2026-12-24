@@ -91,6 +91,7 @@ fn call(function: &str, id: u32) -> Value {
 fn fails(function: &str, error: CallError, after: u64, times: Option<u64>) -> CallFail {
     CallFail {
         function: function.into(),
+        peer: None,
         error,
         after,
         times,
@@ -266,6 +267,7 @@ async fn a_call_that_fails_does_not_reach_the_engine() {
 fn waits(function: &str, after: u64) -> CallWait {
     CallWait {
         function: function.into(),
+        peer: None,
         after,
         steps: Vec::new(),
     }
@@ -352,6 +354,64 @@ async fn no_call_waits_for_ever_and_none_is_lost_in_silence() {
     let taken = relay.close();
     assert_eq!(taken.stopped.len(), 1);
     assert_eq!(taken.stopped[0].payload["id"], 2);
+}
+
+/// A call that still waits at the end of its case goes on, or fails, before that end. So no entry of
+/// the next case is for it, and that case has no use by it.
+#[tokio::test]
+async fn a_call_that_waits_at_the_end_is_of_its_own_case() {
+    let (relay, _beside, _here, mut there) = with_a_peer().await;
+    let fail = |code: &str| CallFail {
+        peer: Some(peer(1)),
+        ..fails("shop::job", answer(code), 0, Some(1))
+    };
+    let wait = CallWait {
+        peer: Some(peer(1)),
+        ..waits("shop::job", 0)
+    };
+    for (id, fails_there) in [(1, true), (2, false)] {
+        let entries = [fail("FIRST")];
+        relay.open(&entries[..usize::from(fails_there)]);
+        relay.hold(std::slice::from_ref(&wait));
+        there.worker_sends(&call("shop::job", id)).await;
+        waiting(&relay).await;
+        relay.let_all_go().await.expect("no call waits");
+        let first = relay.close();
+        relay.open(&[fail("NEXT")]);
+        if fails_there {
+            assert_eq!(there.worker_gets().await["error"]["code"], "FIRST");
+        } else {
+            assert_eq!(there.engine_gets().await, call("shop::job", id));
+        }
+        let failed = usize::from(fails_there);
+        assert_eq!(
+            (first.happened.len(), first.stopped.len()),
+            (failed, failed)
+        );
+        let next = relay.close();
+        assert!(next.happened.is_empty() && next.stopped.is_empty());
+    }
+}
+
+/// The engine takes no message: the check ends with an error, and not with a grade.
+// Windows takes one send of any size into its own buffer, so this call goes on there.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_call_that_cannot_go_on_ends_the_check() {
+    let (engine, relay) = bench().await;
+    let mut line = Line::new(&relay, &engine, "/").await;
+    relay.open(&[]);
+    relay.hold(&[waits("shop::job", 0)]);
+    let mut large = call("shop::job", 1);
+    large["data"]["text"] = "a".repeat(12 << 20).into();
+    line.worker_sends(&large).await;
+    waiting(&relay).await;
+    let error = relay.let_all_go().await.expect_err("it does not go on");
+    let error = error.to_string();
+    assert!(
+        error.contains("a call that waited did not go on"),
+        "{error}"
+    );
 }
 
 /// What the engine calls itself is no call of the worker, and nobody waits for a `void`.
@@ -510,6 +570,118 @@ async fn a_restart_closes_each_connection_and_changes_the_start_time() {
     assert_eq!((taken.restarts, taken.stopped.len()), (2, 5));
     assert_eq!(taken.happened, BTreeSet::from([0]));
     relay.readable().expect("each message");
+}
+
+fn peer(port: u16) -> Destination {
+    let host = "main".into();
+    Destination { host, port }
+}
+
+/// A relay with one more to the engine of a peer, and a connection through each.
+async fn with_a_peer() -> (Relay, Relay, Line, Line) {
+    let (engine, relay) = bench().await;
+    let other = TcpListener::bind(("127.0.0.1", 0)).await.expect("a port");
+    let port = other.local_addr().expect("an address").port();
+    let beside = relay.beside(port, peer(1)).await.expect("one more");
+    let here = Line::new(&relay, &engine, "/").await;
+    let there = Line::new(&beside, &other, "/").await;
+    (relay, beside, here, there)
+}
+
+/// The two engines have a function with one id. An entry is of the calls to one of them, and it
+/// counts these only.
+#[tokio::test]
+async fn an_entry_is_of_the_calls_to_one_engine() {
+    let (relay, _beside, mut here, mut there) = with_a_peer().await;
+    relay.open(&[
+        CallFail {
+            peer: Some(peer(1)),
+            ..fails("shop::job", answer("DENIED"), 1, Some(1))
+        },
+        fails("shop::job", answer("TIMEOUT"), 2, Some(1)),
+    ]);
+    for id in [1, 2] {
+        here.worker_sends(&call("shop::job", id)).await;
+        assert_eq!(here.engine_gets().await, call("shop::job", id));
+    }
+    there.worker_sends(&call("shop::job", 3)).await;
+    assert_eq!(there.engine_gets().await, call("shop::job", 3));
+    there.worker_sends(&call("shop::job", 4)).await;
+    assert_eq!(there.worker_gets().await["error"]["code"], "DENIED");
+    assert_eq!(relay.pending(), Pending::Call);
+    here.worker_sends(&call("shop::job", 5)).await;
+    assert_eq!(here.worker_gets().await["error"]["code"], "TIMEOUT");
+    assert_eq!(relay.pending(), Pending::Nothing);
+
+    let taken = relay.close();
+    assert_eq!(taken.happened, BTreeSet::from([0, 1]));
+    let of = |call: &Stopped| (call.peer.clone(), call.payload["id"].clone());
+    let stopped: Vec<_> = taken.stopped.iter().map(of).collect();
+    assert_eq!(stopped, [(Some(peer(1)), json!(4)), (None, json!(5))]);
+}
+
+/// The step knows of the call that waits on the way to the peer, and lets it go. The end of that
+/// connection loses it.
+#[tokio::test]
+async fn a_call_to_a_peer_waits() {
+    let (relay, _beside, mut here, mut there) = with_a_peer().await;
+    let wait = CallWait {
+        peer: Some(peer(1)),
+        ..waits("shop::job", 0)
+    };
+    for lets_go in [true, false] {
+        relay.open(&[]);
+        relay.hold(std::slice::from_ref(&wait));
+        here.worker_sends(&call("shop::job", 1)).await;
+        assert_eq!(here.engine_gets().await, call("shop::job", 1));
+        assert!(!relay.is_done());
+        there.worker_sends(&call("shop::job", 2)).await;
+        there.worker_sends(&call("shop::other", 3)).await;
+        assert_eq!(waiting(&relay).await, BTreeSet::from([0]));
+        assert_eq!(there.engine_gets().await, call("shop::other", 3));
+        if lets_go {
+            relay.go(&BTreeSet::from([0]));
+            assert_eq!(there.engine_gets().await, call("shop::job", 2));
+            assert!(relay.is_done());
+            let taken = relay.close();
+            assert_eq!((taken.waited.len(), taken.stopped.len()), (1, 0));
+        }
+    }
+    there.worker.shutdown().await.expect("the end");
+    there.has_ended().await;
+    let is_lost = async {
+        while relay.shared.state().taken.stopped.is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let is_lost = tokio::time::timeout(WAIT, is_lost).await;
+    is_lost.expect("the call that waited is in the record");
+    assert_eq!(relay.close().stopped[0].peer, Some(peer(1)));
+}
+
+/// Only the engine of the check starts again: the peer has its connections, and its times.
+#[tokio::test]
+async fn a_restart_leaves_the_peer_as_it_is() {
+    let (relay, _beside, mut here, mut there) = with_a_peer().await;
+    relay.open(&[fails("shop::job", restart(), 0, Some(1))]);
+    here.worker_sends(&call("shop::job", 1)).await;
+    here.has_ended().await;
+    assert_eq!(relay.restarts(), 1);
+    let rows = json!({ "type": "invocationresult", "function_id": WORKERS,
+                       "result": { "workers": [{ "runtime": "engine", "connected_at_ms": 5 }] } });
+    let frame = Frame::text(&rows.to_string(), None).raw;
+    there.engine.write_all(&frame).await.expect("rows");
+    assert_eq!(exact(&mut there.worker, frame.len()).await, frame);
+    there.worker_sends(&call("shop::job", 2)).await;
+    assert_eq!(there.engine_gets().await, call("shop::job", 2));
+
+    // A message that nobody can read stops the check, also from the way to a peer.
+    let bad = Frame::text("no JSON", MASK).raw;
+    there.worker.write_all(&bad).await.expect("a message");
+    there.has_ended().await;
+    let error = relay.readable().expect_err("the check stops").to_string();
+    let of_peer = format!("and the engine of the `peer` {}: a message", peer(1));
+    assert!(error.contains(&of_peer), "{error}");
 }
 
 /// A message that the relay does not understand can be a call. It goes no further, and the check

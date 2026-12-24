@@ -605,7 +605,7 @@ impl EngineBuilder {
     pub fn with_fx_bootstrap(mut self, bootstrap: iii_sandbox_contract::FxBootstrap) -> Self {
         self.engine.fx_seal.set_secret(bootstrap.control.clone());
         if let Some(token) = &bootstrap.check_token {
-            self.engine.fx_seal.set_check_token(token.clone());
+            self.engine.set_check_token(token.clone());
         }
         // Before any listener accepts: a breached worker is Unknown from its first frame.
         self.engine

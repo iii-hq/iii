@@ -1703,7 +1703,7 @@ fn statements(scope: N) -> Vec<N> {
 fn bindings<'a>(statement: N<'a>, scope: N<'a>, out: &mut HashMap<String, Vec<Bound<'a>>>) {
     let mut add = |name: String, bound| out.entry(name).or_default().push(bound);
     match statement.kind() {
-        "function_declaration" => {
+        "function_declaration" | "generator_function_declaration" => {
             add(
                 text(statement.field("name")),
                 Bound::Value(statement, scope),
@@ -1736,7 +1736,7 @@ fn bindings<'a>(statement: N<'a>, scope: N<'a>, out: &mut HashMap<String, Vec<Bo
                 }
             }
         }
-        "generator_function_declaration" | "class_declaration" => {
+        "class_declaration" => {
             add(text(statement.field("name")), Bound::Other);
         }
         _ => {}

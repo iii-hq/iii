@@ -10,6 +10,7 @@
 //! places where the port is not the same as scan.py, because scan.py is wrong
 //! there: one test for each fix.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -34,10 +35,17 @@ fn worker(name: &str, files: &[(&str, &str)]) -> PathBuf {
     folder
 }
 
-/// `tests/bodies.rs` has the tests of `bodies`.
+/// `tests/bodies.rs` has the tests of `bodies`, and `tests/entries.rs` the ones of `called`.
 fn scan_json(folder: &Path) -> Value {
     let mut found = scan(folder, None).expect("the scan");
     found.bodies.clear();
+    found.called.clear();
+    found.risks.clear();
+    found.parts.clear();
+    found.hooks.clear();
+    found.values.clear();
+    found.flows.clear();
+    found.implicit.clear();
     serde_json::to_value(found).expect("JSON")
 }
 
@@ -1061,6 +1069,27 @@ fn observer_target_object() {
     );
 }
 
+/// `iii.observe(changes(), 'w::b')`: the scan does not know which function `w::b` observes.
+#[test]
+fn the_target_of_an_observer_with_no_known_source() {
+    let folder = worker(
+        "observer-no-source",
+        &[(
+            "worker.ts",
+            "iii.observe(changes(), 'audit::run')\n\
+             iii.observe({ filters: {} }, { function_id: 'audit::paid' })\n\
+             iii.observe('orders::paid', 'audit::all')\n\
+             iii.observe(changes(), target())\n",
+        )],
+    );
+    let found = scan_json(&folder);
+    assert_eq!(
+        found["unread_sources"],
+        json!(["audit::paid", "audit::run"])
+    );
+    assert_eq!(found["observers"].as_array().map(Vec::len), Some(1));
+}
+
 /// The source of an observer is the own `function_id` of the object, and not
 /// the `function_id` of a value in it.
 #[test]
@@ -1093,6 +1122,164 @@ fn observer_source_with_a_type_assertion() {
     let found = scan_json(&folder);
     assert_eq!(found["observers"][0]["source"], json!("http::on-request"));
     assert_eq!(found["observers"][0]["target"], json!("orders::create"));
+}
+
+/// Rust: the SDK gives `Source::function(id)`, with more calls after it. The observer can be in a closure
+/// that a function of the worker gives to a helper.
+#[test]
+fn observers_of_a_rust_worker() {
+    let main = r#"
+mod hook;
+use iii_sdk::{self as sdk, Capture, RegisterFunction, Source, Source as From, Target};
+const UPDATED: &str = "configuration::on-updated";
+fn apply(iii: &IIIClient, slot: &Slot, on: bool) {
+    slot.reconcile(on, || {
+        iii.observe(
+            Source::function(hook::PRE_GENERATE).args(hook::args()),
+            hook::GUIDANCE,
+        )
+    });
+}
+async fn reload(state: State) { apply(&state.iii, &state.slot, true); }
+fn main() {
+    iii.register_function("w::on-change", RegisterFunction::new_async(reload));
+    iii.observe(
+        iii_sdk::Source::function(UPDATED.to_string()).filters(json!({})).capture([Capture::Output]),
+        Target::function("w::on-change").namespace("x"),
+    );
+    iii.observe("orders::paid", "w::paid");
+    iii.observe(UPDATED, String::from("w::updated"));
+    iii.observe(source_of(UPDATED), "w::no-source");
+    iii.observe(Source::other("a::b"), "w::no-function");
+    iii.observe(sdk::Source::function("a::as"), "w::as");
+    iii.observe(From::function("a::from"), "w::from");
+    iii.observe("paid", "w::no-colons");
+    iii.observe(own::Source::function("a::own"), "w::own");
+    metrics.observe("requests", "POST");
+}
+mod own {
+    pub struct Source;
+    impl Source { pub fn function(id: &str) -> String { format!("other::{id}") } }
+    fn start(iii: &IIIClient) { iii.observe(Source::function("a::in-own"), "w::own"); }
+}
+"#;
+    let hook = r#"
+pub const PRE_GENERATE: &str = "harness::on-pre-generate";
+pub const GUIDANCE: &str = "w::guidance";
+pub fn args() -> Value { json!({}) }
+"#;
+    let folder = worker("observer-rust", &[("main.rs", main), ("hook.rs", hook)]);
+    let found = scan_json(&folder);
+    assert_eq!(
+        found["unread_sources"],
+        json!([
+            "POST",
+            "w::no-colons",
+            "w::no-function",
+            "w::no-source",
+            "w::own"
+        ])
+    );
+    let found = found["observers"].as_array().expect("the observers");
+    let found = found.iter().map(|o| {
+        let functions = o["functions"].as_array().expect("the functions");
+        let functions = functions
+            .iter()
+            .map(|id| id.as_str().unwrap())
+            .collect::<Vec<_>>();
+        let text = |key: &str| o[key].as_str().unwrap();
+        format!(
+            "{} -> {} {} {}",
+            text("source"),
+            text("target"),
+            text("args"),
+            functions.join(",")
+        )
+    });
+    assert_eq!(
+        found.collect::<Vec<_>>(),
+        [
+            "harness::on-pre-generate -> w::guidance hook::args() w::on-change",
+            "configuration::on-updated -> w::on-change  start",
+            "orders::paid -> w::paid  start",
+            "configuration::on-updated -> w::updated  start",
+            "a::as -> w::as  start",
+            "a::from -> w::from  start",
+        ]
+    );
+}
+
+/// An id needs no `::`. In Rust, where another type can have the method, the client of the SDK takes it, and
+/// what the scan does not know is in `unread_sources`.
+#[test]
+fn observers_of_ids_with_no_colons() {
+    let main = r#"
+use std::sync::Arc;
+use iii_sdk::{IIIClient, InitOptions, Source, Target, register_worker};
+type Client = Arc<IIIClient>;
+struct App { iii: Client, metrics: Metrics }
+struct Metrics;
+impl Metrics { fn observe(&self, name: &str, label: &str) {} }
+impl App {
+    fn client(&self) -> &IIIClient { &self.iii }
+    fn start(&self) {
+        self.iii.observe("field", "to-field");
+        self.client().observe("method", "to-method");
+        self.metrics.observe("requests", "to-metrics");
+    }
+}
+fn parameter(iii: &IIIClient, other: &Metrics) {
+    iii.observe("parameter", "to-parameter");
+    let again = move || iii.observe("closure", "to-closure");
+    other.observe("requests", "to-other");
+}
+fn main() {
+    let iii = register_worker("ws://localhost:1", InitOptions::default());
+    iii.observe("paid", "received");
+    let copy = Arc::new(iii.clone());
+    copy.observe("copy", "to-copy");
+    iii.observe(source(), "to-no-source");
+    gone::client().observe("gone", "to-gone");
+    gone::client().observe(Source::function("sdk"), "to-sdk");
+    gone::client().observe("sdk", Target::function("to-target"));
+}
+"#;
+    let folder = worker(
+        "observer-no-colons",
+        &[
+            ("main.rs", main),
+            ("a.py", "iii.observe(\"python\", \"to-python\")\n"),
+            ("a.ts", "iii.observe('script', 'to-script')\n"),
+            (
+                "a.go",
+                "package a\nfunc start() { iii.Observe(\"go\", \"to-go\") }\n",
+            ),
+        ],
+    );
+    let found = scan_json(&folder);
+    let all = found["observers"].as_array().expect("the observers");
+    let of = |o: &Value, key: &str| o[key].as_str().expect("an id").to_string();
+    let pairs: BTreeSet<String> = (all.iter())
+        .map(|o| format!("{} -> {}", of(o, "source"), of(o, "target")))
+        .collect();
+    let expected = [
+        "closure -> to-closure",
+        "copy -> to-copy",
+        "field -> to-field",
+        "go -> to-go",
+        "method -> to-method",
+        "paid -> received",
+        "parameter -> to-parameter",
+        "python -> to-python",
+        "script -> to-script",
+        "sdk -> to-sdk",
+        "sdk -> to-target",
+    ];
+    assert_eq!(pairs, expected.map(str::to_string).into());
+    assert_eq!(
+        found["unread_sources"],
+        json!(["to-gone", "to-metrics", "to-no-source", "to-other"])
+    );
 }
 
 /// A folder under the worker that the scan cannot read is an error, as a file is.

@@ -7,6 +7,8 @@
 //! A node with its source, and the small text rules of the reference scanner
 //! (scan.py), which are Python's: `str.split()`, `str.strip()`, `int()`.
 
+use std::ops::Range;
+
 use tree_sitter::{Node, TreeCursor};
 
 /// A node of a parsed file, with the bytes of that file.
@@ -140,6 +142,26 @@ impl<'a> N<'a> {
 
     pub(crate) fn last_line(self) -> usize {
         self.node.end_position().row + 1
+    }
+
+    /// The first and the last line of the node: the number and the text of each one, and the columns
+    /// that the node has there, from 1.
+    pub(crate) fn edges(self) -> [(usize, &'a [u8], Range<usize>); 2] {
+        let line_at = |at: tree_sitter::Point, byte: usize| {
+            let text = &self.code[byte - at.column..];
+            let end = text.iter().position(|b| *b == b'\n');
+            (at.row + 1, &text[..end.unwrap_or(text.len())])
+        };
+        let (from, to) = (self.node.start_position(), self.node.end_position());
+        let (first, its_first) = line_at(from, self.start());
+        let (last, its_last) = line_at(to, self.end());
+        let one_line = first == last;
+        let end = if one_line { to.column } else { its_first.len() };
+        let begin = if one_line { from.column } else { 0 };
+        [
+            (first, its_first, from.column + 1..end + 1),
+            (last, its_last, begin + 1..to.column + 1),
+        ]
     }
 
     pub(crate) fn same(self, other: Self) -> bool {

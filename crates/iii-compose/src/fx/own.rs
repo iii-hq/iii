@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 
 use super::error::FxError;
 use super::run::{publication_detail, recorded_identity};
-use super::stack::{CallsReader, Stack};
+use super::stack::{ADAPTER, CLIENT_NAME, CallsReader, Stack};
 
 /// What an engine of a check hosts. The list only gives the error early: the record decides.
 const HOSTED: [&str; 4] = ["engine::", "sandbox::", "configuration::", "compose::"];
@@ -41,6 +41,12 @@ pub fn hosted(function_id: &str) -> Option<&'static str> {
     is_hosted.then_some(
         "is of the engine or of the sandbox: a step may call only functions of this worker",
     )
+}
+
+/// The name of a worker, or the id of a function, that is of the check itself.
+pub fn is_of_check(name: &str) -> bool {
+    let worker = name.split("::").next().unwrap_or_default();
+    worker == ADAPTER || worker == CLIENT_NAME || worker == "fx"
 }
 
 /// Only `worker` has the function, by the record of the run. Read the record before.
