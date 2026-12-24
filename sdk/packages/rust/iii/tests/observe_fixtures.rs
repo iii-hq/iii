@@ -308,10 +308,10 @@ fn engine_to_worker_fixtures_carry_their_meaning() {
     };
     let caller = caller.unwrap();
     assert_eq!(caller.worker_name.as_deref(), Some("billing"));
-    assert_eq!(
-        caller.parent.unwrap().function_id.as_deref(),
-        Some("checkout::confirm")
-    );
+    assert_eq!(caller.namespace.as_deref(), Some("finance"));
+    let parent = caller.parent.unwrap();
+    assert_eq!(parent.function_id.as_deref(), Some("checkout::confirm"));
+    assert_eq!(parent.namespace.as_deref(), Some("default"));
 
     let Message::InvocationsObserved { items } = decode(&fixture("invocationsobserved.json"))
     else {
@@ -325,7 +325,9 @@ fn engine_to_worker_fixtures_carry_their_meaning() {
         items
             .iter()
             .filter_map(|item| item.caller.as_ref())
-            .all(|caller| caller.worker_id.is_none() && caller.worker_name.is_none()),
+            .all(|caller| caller.worker_id.is_none()
+                && caller.worker_name.is_none()
+                && caller.namespace.is_none()),
         "the engine stamps the worker"
     );
 

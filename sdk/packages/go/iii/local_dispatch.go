@@ -160,7 +160,8 @@ func (c *Client) invokeLocal(ctx context.Context, fn registeredFunction, st *cal
 
 	parent := invocationFrom(ctx)
 	workerID, workerName := c.identity()
-	caller := &Caller{WorkerID: workerID, WorkerName: workerName}
+	// The engine registered this function, and so this worker, in st.namespace.
+	caller := &Caller{WorkerID: workerID, WorkerName: workerName, Namespace: st.namespace}
 	inv := &invocation{functionID: functionID, invocationID: uuid.NewString(), caller: caller}
 	if parent != nil {
 		caller.FunctionID = parent.functionID

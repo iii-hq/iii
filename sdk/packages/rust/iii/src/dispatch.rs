@@ -614,12 +614,13 @@ fn item(
 }
 
 /// The `caller` a report item carries: the call's context, without the
-/// `worker_id`, `worker_name` and `context` the engine stamps itself; `None`
-/// for a call made outside any handler.
+/// `worker_id`, `worker_name`, `namespace` and `context` the engine stamps
+/// itself; `None` for a call made outside any handler.
 fn report_caller(caller: &Caller) -> Option<Caller> {
     let caller = Caller {
         worker_id: None,
         worker_name: None,
+        namespace: None,
         context: None,
         ..caller.clone()
     };
@@ -702,9 +703,19 @@ impl IIIClient {
         LocalTarget::Here(handler.clone(), data.observe.clone())
     }
 
-    /// The invocation context of a local call made from the current task.
-    fn local_ctx(&self, function_id: &str, metadata: Option<Value>) -> InvocationCtx {
-        let me = self.self_caller();
+    /// The invocation context of a local call made from the current task to
+    /// `entry`, a function this worker hosts: the namespace the engine
+    /// registered it in is this worker's.
+    fn local_ctx(
+        &self,
+        function_id: &str,
+        entry: &FunctionEntry,
+        metadata: Option<Value>,
+    ) -> InvocationCtx {
+        let me = Caller {
+            namespace: entry.namespace().map(|namespace| namespace.to_string()),
+            ..self.self_caller()
+        };
         with_current(|parent| InvocationCtx {
             function_id: function_id.to_string(),
             invocation_id: uuid::Uuid::new_v4().to_string(),
@@ -735,7 +746,7 @@ impl IIIClient {
         metadata: Option<Value>,
         deadline: tokio::time::Instant,
     ) -> Result<Value, Error> {
-        let ctx = self.local_ctx(&request.function_id, metadata);
+        let ctx = self.local_ctx(&request.function_id, &entry, metadata);
         let is_void = matches!(request.action, Some(CallAction::Void));
         // The sources the caller passes are the handler's now: sending one
         // again fails, as after a call through the engine.

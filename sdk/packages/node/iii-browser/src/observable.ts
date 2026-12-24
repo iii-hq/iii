@@ -145,13 +145,14 @@ function filterDoc(call: Partial<Call>): FilterDoc {
 }
 
 /**
- * The caller a report item carries: the engine sets `worker_id`, `worker_name`
- * and `context` itself, so they are left out (a `parent` keeps its own ids).
+ * The caller a report item carries: the engine sets `worker_id`, `worker_name`,
+ * `namespace` and `context` itself, so they are left out (a `parent` keeps its
+ * own ids and namespace).
  * Nothing for a call made outside any handler.
  */
 function reportCaller(caller: CallerWire | undefined): CallerWire | undefined {
   if (!caller) return undefined
-  const { worker_id: _, worker_name: __, context: ___, ...rest } = caller
+  const { worker_id: _, worker_name: __, namespace: ___, context: ____, ...rest } = caller
   return Object.keys(rest).length > 0 ? rest : undefined
 }
 

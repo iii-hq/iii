@@ -32,6 +32,15 @@ type: "reference"
 
   After a reconnect, a worker's calls to its own functions wait until the engine has confirmed the
   function on the new connection. See [Local dispatch](/next/using-iii/observers#local-dispatch).
+
+  ## Functions can see which namespace a call comes from
+
+  `caller.namespace` is the namespace the calling worker registered in. A worker name is unique only
+  within a namespace, so read the two together to tell which worker called. Observers can filter on
+  it. See [Caller and causality](/next/using-iii/observers#caller-and-causality).
+
+  - In Rust, add `namespace: None` to `Caller` and `ParentCaller` literals that name every field.
+    Without the new field they no longer compile.
 </Update>
 
 <Update label="0.28.1" description="December 22, 2026">

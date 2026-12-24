@@ -141,6 +141,7 @@ impl PendingItem {
                 + c.parent.as_ref().map_or(0, |p| {
                     text(&p.worker_id)
                         + text(&p.worker_name)
+                        + text(&p.namespace)
                         + text(&p.function_id)
                         + text(&p.invocation_id)
                         + 96

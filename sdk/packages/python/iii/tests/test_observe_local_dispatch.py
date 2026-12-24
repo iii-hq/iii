@@ -736,15 +736,16 @@ def test_current_invocation_in_a_local_handler_and_the_caller_chain_of_nested_lo
     client.call({"function_id": "ctx::outer", "payload": {}})
     out, inn = seen["outer"], seen["inner"]
     assert out.function_id == "ctx::outer"
-    assert out.caller == {"worker_id": "worker-1", "worker_name": "observe-test"}
+    assert out.caller == {"worker_id": "worker-1", "worker_name": "observe-test", "namespace": "default"}
     assert out.observe_depth == 0
     assert inn.function_id == "ctx::inner"
     assert inn.caller == {
         "worker_id": "worker-1",
         "worker_name": "observe-test",
+        "namespace": "default",
         "function_id": "ctx::outer",
         "invocation_id": out.invocation_id,
-        "parent": {"worker_id": "worker-1", "worker_name": "observe-test"},
+        "parent": {"worker_id": "worker-1", "worker_name": "observe-test", "namespace": "default"},
     }
     assert client.current_invocation() is None
 

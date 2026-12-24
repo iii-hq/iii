@@ -1826,6 +1826,8 @@ class Sdk implements ISdk {
       this.workerId !== undefined
         ? { worker_id: this.workerId, worker_name: this.workerName }
         : { worker_name: this.workerName }
+    // Where the engine registered this function, and so this worker.
+    if (observe.namespace !== undefined) caller.namespace = observe.namespace
     if (parent) {
       caller.function_id = parent.function_id
       caller.invocation_id = parent.invocation_id

@@ -355,7 +355,8 @@ capture `caller` receive it too, and filters can read it:
   workers call functions that someone else named, and each such call would carry their own context.
   Connect them without a `caller_context`.
 - **It does not vouch for the worker's name.** `caller.worker_name` is still the name the worker gave
-  itself.
+  itself. So is `caller.namespace`, within the [`namespaces`](#scope-a-session-to-namespaces) its
+  auth function returned, if any.
 
 A missing field or `null` means no context. Any other value must be a JSON object of at most 4096
 bytes, or the connection is refused with `AUTH_ERROR`.

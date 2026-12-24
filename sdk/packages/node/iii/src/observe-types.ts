@@ -22,13 +22,19 @@ export type Target = string | { function_id: string; namespace?: string }
 export type ObserveReason = { code: string; message: string }
 
 /**
- * Who started an invocation: the worker (`worker_id` / `worker_name`, stamped
- * by the engine), and the function and invocation the call was made from.
+ * Who started an invocation: the worker (`worker_id` / `worker_name` /
+ * `namespace`, stamped by the engine), and the function and invocation the call
+ * was made from.
  */
 export interface Caller {
   /** Absent on activations, whose caller is the engine (`worker_name: 'iii-engine'`). */
   worker_id?: string
   worker_name?: string
+  /**
+   * The namespace the worker registered in: a worker name is unique only within one.
+   * Absent on activations, and from an engine that does not send it.
+   */
+  namespace?: string
   /**
    * What the auth function of the calling worker's listener said about its
    * connection (`AuthResult.caller_context`), stamped by the engine: a caller

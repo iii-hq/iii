@@ -3592,6 +3592,9 @@ class III:
             _streams.check_local_streams(call.payload)
         parent = current_context()
         caller: dict[str, Any] = dict(self._observe_host.identity())
+        if state.namespace is not None:
+            # Where the engine registered this function, and so this worker.
+            caller["namespace"] = state.namespace
         if parent is not None:
             caller["function_id"] = parent.function_id
             caller["invocation_id"] = parent.invocation_id

@@ -1026,11 +1026,11 @@ impl Engine {
 
                 let session = worker.session.clone();
 
-                // `worker_*` and `context` are stamped from this connection
-                // (D9); the rest of the caller is what its SDK asserted. A
-                // connection without `observe.v1` never sends a depth: the
-                // loop guard takes the deepest one it is running (a heuristic,
-                // see `WorkerConnection::legacy_depth`).
+                // `worker_*`, `namespace` and `context` are stamped from this
+                // connection (D9); the rest of the caller is what its SDK
+                // asserted. A connection without `observe.v1` never sends a
+                // depth: the loop guard takes the deepest one it is running
+                // (a heuristic, see `WorkerConnection::legacy_depth`).
                 let observe_depth = match observe_depth {
                     None if !worker.features.observe_v1() => worker.inflight_depth(),
                     depth => depth,

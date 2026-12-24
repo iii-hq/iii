@@ -2083,10 +2083,11 @@ impl ObserverRegistry {
                 );
             }
         }
-        let worker_name = self
+        let (worker_name, worker_namespace) = self
             .deps
             .get()
-            .and_then(|deps| deps.workers.get_worker_name(&connection));
+            .map(|deps| deps.workers.registered_identity(&connection))
+            .unwrap_or_default();
         let invocations = self.deps.get().and_then(|deps| deps.invocations.upgrade());
 
         for item in items.items {
@@ -2152,6 +2153,7 @@ impl ObserverRegistry {
             let mut caller = caller.unwrap_or_default();
             caller.worker_id = Some(connection.to_string());
             caller.worker_name = worker_name.clone();
+            caller.namespace = worker_namespace.clone();
             caller.context = None;
             // The payloads stay the text the host sent: a worker's activation
             // sends it as is, a target that takes a value decodes it, once

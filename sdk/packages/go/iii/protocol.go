@@ -251,13 +251,17 @@ func (m *InvokeFunctionMessage) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// Caller is who started an invocation: the worker (WorkerID / WorkerName, stamped by
-// the engine and never forgeable), and the function and invocation the call was made
-// from. Parent is the caller of that handler, one level only. Every field may be
-// empty: a top-level call has no function.
+// Caller is who started an invocation: the worker (WorkerID / WorkerName / Namespace,
+// stamped by the engine and never forgeable), and the function and invocation the call
+// was made from. Parent is the caller of that handler, one level only, sent by the
+// calling SDK and not stamped by the engine. Every field may be empty: a top-level call
+// has no function.
 type Caller struct {
 	WorkerID   string `json:"worker_id,omitempty"`
 	WorkerName string `json:"worker_name,omitempty"`
+	// Namespace is the one the worker registered in: a worker name is unique only
+	// within one. Empty on activations, and from an engine that does not send it.
+	Namespace string `json:"namespace,omitempty"`
 	// Context is what the auth function of the calling worker's listener said about its
 	// connection (AuthResult.CallerContext in package helpers/workerconnection), a JSON
 	// object stamped by the engine: a caller cannot set it, and a Parent has none. nil when
@@ -272,8 +276,8 @@ type Caller struct {
 
 // isZero reports whether c names nothing.
 func (c *Caller) isZero() bool {
-	return c.WorkerID == "" && c.WorkerName == "" && c.Context == nil && c.FunctionID == "" &&
-		c.InvocationID == "" && c.Parent == nil
+	return c.WorkerID == "" && c.WorkerName == "" && c.Namespace == "" && c.Context == nil &&
+		c.FunctionID == "" && c.InvocationID == "" && c.Parent == nil
 }
 
 // Activation marks the invocation of an observer's target.
@@ -295,6 +299,7 @@ func decodeCaller(raw json.RawMessage, depth int) *Caller {
 	c := &Caller{}
 	c.WorkerID, _ = jsonString(fields["worker_id"])
 	c.WorkerName, _ = jsonString(fields["worker_name"])
+	c.Namespace, _ = jsonString(fields["namespace"])
 	c.FunctionID, _ = jsonString(fields["function_id"])
 	c.InvocationID, _ = jsonString(fields["invocation_id"])
 	if depth == 0 {

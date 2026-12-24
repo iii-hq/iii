@@ -87,6 +87,18 @@ impl WorkerConnectionRegistry {
         self.workers.get(id).and_then(|w| w.value().name.clone())
     }
 
+    /// The name and the namespace `id` registered with
+    /// (`engine::workers::register`), read together. Both are `None` until the
+    /// connection has registered and once it is gone: unlike
+    /// [`Self::get_namespace`], this never answers [`DEFAULT_NAMESPACE`] for a
+    /// connection whose namespace is not known.
+    pub(crate) fn registered_identity(&self, id: &Uuid) -> (Option<String>, Option<String>) {
+        self.workers
+            .get(id)
+            .map(|w| (w.value().name.clone(), w.value().namespace.clone()))
+            .unwrap_or_default()
+    }
+
     /// Effective namespace of a connection: the namespace it registered with,
     /// or [`DEFAULT_NAMESPACE`] when it sent none (or is unknown).
     pub fn get_namespace(&self, id: &Uuid) -> String {

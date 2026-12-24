@@ -85,13 +85,14 @@ export type ObserverStateWire = OpenEnum<'pending' | 'active' | 'suspended' | 'e
 
 /**
  * Who started an invocation. Engine → worker: `worker_id` / `worker_name` /
- * `context` are stamped by the engine from the calling connection. Worker → engine:
- * the SDK sends `function_id`, `invocation_id` and `parent` (the caller of the
- * handler the call was made from, one level only).
+ * `namespace` / `context` are stamped by the engine from the calling connection.
+ * Worker → engine: the SDK sends `function_id`, `invocation_id` and `parent` (the
+ * caller of the handler the call was made from, one level only).
  */
 export type CallerWire = {
   worker_id?: string
   worker_name?: string
+  namespace?: string
   context?: Record<string, unknown>
   function_id?: string
   invocation_id?: string
@@ -607,7 +608,7 @@ export type InvokeFunctionMessage = {
   metadata?: unknown
   /**
    * Who made the call. Sent by the SDK when the call is made inside a handler;
-   * on inbound calls `worker_id` / `worker_name` are stamped by the engine.
+   * on inbound calls `worker_id` / `worker_name` / `namespace` are stamped by the engine.
    */
   caller?: CallerWire
   /** Depth of the causal chain in observe hops; omitted when 0. */

@@ -272,7 +272,8 @@ pub enum Message {
         namespace: Option<String>,
         /// Who made the call (protocol.md §2.4). Worker→engine: the handler
         /// the call was made from, asserted by the SDK. Engine→worker: also
-        /// `worker_id` / `worker_name`, stamped from the calling connection.
+        /// `worker_id` / `worker_name` / `namespace`, stamped from the calling
+        /// connection.
         /// Boxed so the variant stays small on the hot path.
         ///
         /// The three observe fields are read leniently: a malformed value is
@@ -838,13 +839,18 @@ pub struct ObserverView {
 
 /// Who made an invocation (README §4.3). Every field is optional on the wire:
 /// SDKs assert `function_id` / `invocation_id` / `parent`, the engine stamps
-/// `worker_id` / `worker_name` / `context` from the connection.
+/// `worker_id` / `worker_name` / `namespace` / `context` from the connection.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Caller {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_name: Option<String>,
+    /// The namespace the calling worker registered in: a worker name is unique
+    /// only within one. Absent, like `worker_name`, until the connection has
+    /// registered, and when the engine itself is the caller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
     /// What the auth function said about the calling connection
     /// (`AuthResult.caller_context`). Never read from the wire: a `context` a
     /// client sends is dropped here, so a value is always the engine's own.
@@ -861,13 +867,16 @@ pub struct Caller {
     pub parent: Option<ParentCaller>,
 }
 
-/// [`Caller::parent`]: a caller without a parent of its own.
+/// [`Caller::parent`]: a caller without a parent of its own. Asserted by the
+/// calling SDK as a whole, `worker_id`, `worker_name` and `namespace` included.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ParentCaller {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub function_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

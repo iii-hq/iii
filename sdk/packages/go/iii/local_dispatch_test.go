@@ -537,6 +537,7 @@ func TestInvocationContextOfLocalCalls(t *testing.T) {
 		t.Errorf("invocation id %q", outer.InvocationID)
 	}
 	if inner.Caller.FunctionID != "chain::outer" || inner.Caller.InvocationID != outer.InvocationID || inner.Caller.Parent == nil ||
+		inner.Caller.Namespace != "default" || inner.Caller.Parent.Namespace != "default" ||
 		inner.Caller.Parent.WorkerName != "observe-test" || inner.Caller.Parent.Parent != nil {
 		t.Errorf("inner caller %+v parent %+v", inner.Caller, inner.Caller.Parent)
 	}
@@ -655,7 +656,7 @@ func TestMatchedLocalCallsAreReported(t *testing.T) {
 		return map[string]any{"charged": in.Amount}, nil
 	})
 	big := observerInfo("big", "x::y", "", `{"$and":[{"input.amount":{"$gte":500}}]}`, CaptureInput)
-	caller := observerInfo("by-worker", "x::y", "", `{"$and":[{"caller.worker_name":{"$eq":"observe-test"}},{"output.charged":{"$gt":0}}]}`, CaptureOutput, CaptureMetadata)
+	caller := observerInfo("by-worker", "x::y", "", `{"$and":[{"caller.worker_name":{"$eq":"observe-test"}},{"caller.namespace":{"$eq":"default"}},{"output.charged":{"$gt":0}}]}`, CaptureOutput, CaptureMetadata)
 	// error without input or output: fires on failures only
 	failures := observerInfo("failures", "x::y", "", "", CaptureError, CaptureCaller)
 	for _, o := range []ObserverInfo{big, caller, failures} {

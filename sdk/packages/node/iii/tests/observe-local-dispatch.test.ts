@@ -460,7 +460,7 @@ describe('the invocation context and caller propagation', () => {
     expect(seen.outer).toEqual({
       function_id: 'chain::outer',
       invocation_id: expect.any(String),
-      caller: { worker_id: 'worker-1', worker_name: 'billing' },
+      caller: { worker_id: 'worker-1', worker_name: 'billing', namespace: 'default' },
       observe_depth: 0,
     })
     expect(seen.inner).toEqual({
@@ -469,9 +469,10 @@ describe('the invocation context and caller propagation', () => {
       caller: {
         worker_id: 'worker-1',
         worker_name: 'billing',
+        namespace: 'default',
         function_id: 'chain::outer',
         invocation_id: seen.outer?.invocation_id,
-        parent: { worker_id: 'worker-1', worker_name: 'billing' },
+        parent: { worker_id: 'worker-1', worker_name: 'billing', namespace: 'default' },
       },
       observe_depth: 0,
     })
@@ -619,7 +620,7 @@ describe("iii's delivery: local calls are evaluated and reported (v2 §4.4)", ()
     expect(items[1]).not.toHaveProperty('output')
   })
 
-  it('the caller of a call made inside a handler: that invocation, never worker_id / worker_name / context', async () => {
+  it('the caller of a call made inside a handler: that invocation, never worker_id / worker_name / namespace / context', async () => {
     const { sdk, socket } = await observed([observerInfo('all', 'audit::all', { capture: ['input', 'caller'] })])
     let caller: unknown
     sdk.registerFunction('checkout::confirm', async () => {
@@ -636,6 +637,7 @@ describe("iii's delivery: local calls are evaluated and reported (v2 §4.4)", ()
       caller: {
         worker_id: 'w-web',
         worker_name: 'web',
+        namespace: 'edge',
         context: { session_id: 's-1' },
         function_id: 'web::submit',
         invocation_id: 'inv-web',
@@ -648,7 +650,13 @@ describe("iii's delivery: local calls are evaluated and reported (v2 §4.4)", ()
       {
         function_id: 'checkout::confirm',
         invocation_id: 'inv-confirm',
-        parent: { worker_id: 'w-web', worker_name: 'web', function_id: 'web::submit', invocation_id: 'inv-web' },
+        parent: {
+          worker_id: 'w-web',
+          worker_name: 'web',
+          namespace: 'edge',
+          function_id: 'web::submit',
+          invocation_id: 'inv-web',
+        },
       },
     ])
   })
