@@ -512,6 +512,7 @@ does not see each such call:
 |---|---|
 | A function that the engine hosts (`engine::*`, `configuration::*`, and others) is not gated by tiers. | A `read-only` tier does not cover a call to one. Role-based access control (RBAC) does. |
 | An effect table for engine-hosted functions | None. It follows the release. |
+| A function that the args of an observer give, such as a middleware of an HTTP route (`middleware_function_ids`) | The engine checks it, and the calls that it declares, against the tier of the worker that adds the route. The function runs with no tier on its path: a call that it makes and does not declare is not refused. The check needs the first `http` version with this mark: for an older one, the engine does not check these functions. |
 | The offline preview `fx::tiers` | Cannot know which ids the engine hosts. |
 
 A declared call to an engine-hosted function of the `default` namespace counts as hosted in every

@@ -303,6 +303,11 @@ pub struct ObserverRegistry {
     by_connection: ByConnection<HeldSet>,
     by_function: DashMap<Arc<FnKey>, Arc<owner::FunctionEntry>>,
     by_target: DashMap<Arc<FnKey>, HeldSet>,
+    /// The sources whose `args_format` marks function ids: a change of one of those functions
+    /// checks their observers again.
+    naming: lifecycle::Lock<HashSet<FnKey>>,
+    /// Whether a sealed worker ever added an observer with args.
+    sealed_args: std::sync::atomic::AtomicBool,
     /// The routed hook's view (see [`ObserverRegistry::route`]): functions
     /// with active observers and private functions a connection hosts, each
     /// with its active set, and the functions anyone may call whose last
@@ -405,6 +410,8 @@ impl ObserverRegistry {
             by_connection: ByConnection::default(),
             by_function: DashMap::new(),
             by_target: DashMap::new(),
+            naming: Default::default(),
+            sealed_args: Default::default(),
             routed: owner::RoutedShards::new(),
             routed_live: AtomicUsize::new(0),
             rebuild: lifecycle::Lock::new(()),
@@ -657,11 +664,19 @@ pub(crate) mod work {
 /// ([`interleave::enable`]).
 #[cfg(test)]
 pub(crate) mod interleave {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
+
+    type Step = Box<dyn FnOnce()>;
 
     thread_local! {
         /// The thread's xorshift state; `0` while it pauses nowhere.
         static STATE: Cell<u64> = const { Cell::new(0) };
+        static ONCE: RefCell<Option<Step>> = const { RefCell::new(None) };
+    }
+
+    /// Runs `step` at the next point of this thread.
+    pub(crate) fn once(step: impl FnOnce() + 'static) {
+        ONCE.set(Some(Box::new(step)));
     }
 
     /// Pauses this thread at random at every point from now on.
@@ -672,6 +687,9 @@ pub(crate) mod interleave {
     /// One point: a yield one time in four, a sleep of up to 63 µs another,
     /// nothing otherwise.
     pub(crate) fn point() {
+        if let Some(step) = ONCE.take() {
+            return step();
+        }
         STATE.with(|state| {
             let mut x = state.get();
             if x == 0 {

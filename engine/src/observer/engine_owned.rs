@@ -225,6 +225,8 @@ impl ObserverRegistry {
                 failed: None,
                 disposed: None,
                 tombstone: true,
+                withheld: false,
+                was_withheld: false,
             },
             function: self.function_key(function),
         }));

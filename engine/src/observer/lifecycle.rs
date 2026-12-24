@@ -322,6 +322,11 @@ pub(crate) struct Flags {
     /// again. Returning observers of one function are announced in creation
     /// order, so a later one waits behind an earlier unavailable target.
     pub returning: bool,
+    /// Its tier refuses a function that its args name, or that function is not there yet: the
+    /// owner does not have the observer.
+    pub withheld: bool,
+    /// Whether it ever was `withheld`.
+    pub was_withheld: bool,
     /// How the current owner was told about the observer
     /// (`functionregistered` or `observeradded`); `None` while it was not.
     /// An ack or an ack timeout counts only for the announcement it answers,
@@ -409,17 +414,47 @@ struct Status {
 
 impl Status {
     fn refresh_fx(&mut self, registry: &ObserverRegistry, observer: &Observer) -> bool {
-        let previous = self.fx_pending.take();
-        self.fx_pending = if self.flags.observing_connected
-            && self.flags.function_available
-            && self.flags.target_available
-            && self.flags.failed.is_none()
-            && self.flags.disposed.is_none()
-        {
-            registry.pending_fx_reason(observer, self.observing.connection)
+        let named = self.refresh_withheld(registry, observer);
+        let reason = if self.is_live() && self.flags.target_available {
+            registry
+                .pending_fx_reason(observer, self.observing.connection)
+                .or(named)
         } else {
             None
         };
+        self.set_fx_pending(reason)
+    }
+
+    /// As [`Self::refresh_fx`], for the functions that the args name only: an observer that is not
+    /// waiting for its tier is checked on each activation.
+    fn refresh_named_fx(&mut self, registry: &ObserverRegistry, observer: &Observer) -> bool {
+        let reason = self.refresh_withheld(registry, observer);
+        self.set_fx_pending(reason)
+    }
+
+    fn is_live(&self) -> bool {
+        self.flags.observing_connected
+            && self.flags.function_available
+            && self.flags.failed.is_none()
+            && self.flags.disposed.is_none()
+    }
+
+    fn refresh_withheld(
+        &mut self,
+        registry: &ObserverRegistry,
+        observer: &Observer,
+    ) -> Option<ErrorBody> {
+        let reason = self
+            .is_live()
+            .then(|| registry.named_fx_reason(observer, self.observing.connection))
+            .flatten();
+        self.flags.withheld = reason.is_some();
+        self.flags.was_withheld |= self.flags.withheld;
+        reason
+    }
+
+    fn set_fx_pending(&mut self, reason: Option<ErrorBody>) -> bool {
+        let previous = std::mem::replace(&mut self.fx_pending, reason);
         match (previous.as_ref(), self.fx_pending.as_ref()) {
             (Some(old), Some(new)) => {
                 old.code != new.code || old.message != new.message || old.details != new.details
@@ -1386,6 +1421,11 @@ impl ObserverRegistry {
         if let Some(transition) = self.transition_with_fx(observer, change) {
             self.settle(observer, transition);
         }
+        if observer.with_flags(|flags| flags.was_withheld)
+            && let Some(registry) = self.this()
+        {
+            registry.settle_withheld(observer);
+        }
     }
 
     pub(super) fn transition_with_fx(
@@ -1430,6 +1470,12 @@ impl ObserverRegistry {
         for observer in candidates {
             self.refresh_pending_fx_observer(&observer, |status| status.why == Why::FxDenied);
         }
+        for observer in self.naming_observers(namespace) {
+            // Else it is one of the candidates above.
+            if observer.target.0 != namespace {
+                self.refresh_pending_fx_observer(&observer, |status| status.why == Why::FxDenied);
+            }
+        }
     }
 
     fn refresh_pending_fx_observer(
@@ -1437,16 +1483,29 @@ impl ObserverRegistry {
         observer: &Arc<Observer>,
         should_refresh: impl FnOnce(&Status) -> bool,
     ) {
+        let names = !self
+            .named_functions(&observer.function, &observer.args)
+            .is_empty();
         let transition = {
             let mut status = observer.status.write();
-            if status.state != ObserverState::Pending || !should_refresh(&status) {
-                return;
-            }
-            let fx_reason_changed = status.refresh_fx(self, observer);
+            let fx_reason_changed =
+                if status.state == ObserverState::Pending && should_refresh(&status) {
+                    status.refresh_fx(self, observer)
+                } else if names {
+                    status.refresh_named_fx(self, observer)
+                } else {
+                    return;
+                };
             self.transition_locked(observer, &mut status, true, fx_reason_changed)
         };
         if let Some(transition) = transition {
             self.settle(observer, transition);
+        }
+        if names && let Some(registry) = self.this() {
+            registry.settle_withheld(observer);
+            if observer.with_flags(|flags| flags.returning && flags.was_withheld) {
+                registry.announce_returned(std::slice::from_ref(observer));
+            }
         }
     }
 

@@ -463,7 +463,7 @@ fn not_open(function_id: &str, id: Option<&str>, entry: Option<&str>, elsewhere:
         function_id,
         "engine::workers::register" | "engine::channels::create"
     ) {
-        "a check and a seal open it by a call, not through a queue".to_string()
+        "a check and a seal open it only by a call of the worker itself".to_string()
     } else {
         "neither a check nor a seal opens it".to_string()
     }
@@ -1095,8 +1095,8 @@ mod tests {
                 "orders::create calls configuration::get with the id `stock`: a check and a seal \
                  open it only with its own entry `orders`. The engine refused it (FORBIDDEN). At most declared: \
                  orders::create.",
-                "orders::create calls engine::channels::create: a check and a seal open it by a \
-                 call, not through a queue. The engine refused it (FORBIDDEN). At most declared: \
+                "orders::create calls engine::channels::create: a check and a seal open it only by \
+                 a call of the worker itself. The engine refused it (FORBIDDEN). At most declared: \
                  orders::create.",
                 "orders::create calls sandbox::exec: neither a check nor a seal opens it. The \
                  engine refused it (FORBIDDEN). At most declared: orders::create.",
