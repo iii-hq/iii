@@ -12,17 +12,19 @@ VECTORS = Path(__file__).parents[4] / "fixtures/protocol/worker-names/vectors.js
 def test_worker_names_vectors(case):
     result = AuthResult.model_validate(case["auth_result"])
     sent = json.loads(result.model_dump_json())
-    assert {key: value for key, value in sent.items() if key == "worker_names"} == case["sent"]
+    fields = ("worker_names", "worker_name_prefixes")
+    assert {key: value for key, value in sent.items() if key in fields} == case["sent"]
 
 
-def test_auth_result_omits_unrestricted_worker_names():
+def test_auth_result_omits_unset_name_grants():
     expected = (
         '{"namespaces":{},"allowed_functions":[],"forbidden_functions":[],'
         '"allow_function_registration":true,"function_registration_prefix":null,"context":{}}'
     )
     assert AuthResult().model_dump_json() == expected
-    assert AuthResult(worker_names=None).model_dump_json() == expected
+    assert AuthResult(worker_names=None, worker_name_prefixes=None).model_dump_json() == expected
     assert "worker_names" not in AuthResult().model_dump()
+    assert "worker_name_prefixes" not in AuthResult().model_dump()
 
 
 def test_auth_result_preserves_worker_name_lists():

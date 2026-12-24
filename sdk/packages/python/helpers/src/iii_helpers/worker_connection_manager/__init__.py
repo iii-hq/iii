@@ -51,11 +51,17 @@ class AuthResult(BaseModel):
         function_registration_prefix: Optional prefix applied to all function IDs registered
             by this worker.
         worker_names: Worker names the session may register under on
-            ``engine::workers::register``, matched exactly. ``None`` limits nothing. An empty
-            list allows no name: a registration that names a worker is refused with
+            ``engine::workers::register``, matched exactly. ``None`` skips this check.
+            Names that start with ``page:`` still need a grant here or in
+            ``worker_name_prefixes``. An empty list allows no name: a registration that names a worker is refused with
             ``WORKER_NAME_FORBIDDEN``. Engines without this field ignore it and allow any
             name: every release and prerelease published so far, 0.28.1 included.
             Enforcement starts with the first release that includes it.
+        worker_name_prefixes: Literal, case-sensitive prefixes. The worker name must start
+            with one of them. ``None`` skips this check. An empty list allows no name, and an
+            empty prefix matches nothing. If ``worker_names`` is also set, the name must match
+            both. A name that starts with ``page:`` needs a prefix that also starts with
+            ``page:``. Engines through 0.28.1 ignore this field.
         context: Arbitrary context forwarded to the middleware function on every invocation.
     """
 
@@ -92,11 +98,22 @@ class AuthResult(BaseModel):
         default=None,
         description=(
             "Worker names the session may register under on ``engine::workers::register``, "
-            "matched exactly. ``None`` limits nothing. An empty list allows no name: a "
+            "matched exactly. ``None`` skips this check. Names that start with ``page:`` still "
+            "need a grant here or in ``worker_name_prefixes``. An empty list allows no name: a "
             "registration that names a worker is refused with ``WORKER_NAME_FORBIDDEN``. "
             "Engines without this field ignore it and allow any name: every release and "
             "prerelease published so far, 0.28.1 included. Enforcement starts with the "
             "first release that includes it."
+        ),
+    )
+    worker_name_prefixes: list[str] | None = Field(
+        default=None,
+        description=(
+            "Literal, case-sensitive prefixes. The worker name must start with one of them. "
+            "``None`` skips this check. An empty list allows no name, and an empty prefix "
+            "matches nothing. If ``worker_names`` is also set, the name must match both. A name "
+            "that starts with ``page:`` needs a prefix that also starts with ``page:``. "
+            "Engines through 0.28.1 ignore this field."
         ),
     )
     context: dict[str, Any] = Field(
@@ -105,10 +122,11 @@ class AuthResult(BaseModel):
     )
 
     @model_serializer(mode="wrap")
-    def _omit_unrestricted_worker_names(self, handler):  # type: ignore[no-untyped-def]
+    def _omit_unset_name_grants(self, handler):  # type: ignore[no-untyped-def]
         data = handler(self)
-        if self.worker_names is None:
-            data.pop("worker_names", None)
+        for field in ("worker_names", "worker_name_prefixes"):
+            if getattr(self, field) is None:
+                data.pop(field, None)
         return data
 
 

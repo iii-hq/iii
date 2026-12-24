@@ -78,6 +78,7 @@ fn session_with(
         context: json!({}),
         function_registration_prefix: None,
         worker_names: None,
+        worker_name_prefixes: None,
     }
 }
 

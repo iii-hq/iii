@@ -675,18 +675,18 @@ severity:
 | `INVALID_ARGS_FORMAT`         | `function_id`  | stays open           | Non-fatal. The function's `args_format` is not a valid JSON Schema; the function is not registered.                                                                           |
 | `UNSUPPORTED`                 | `function_id`  | stays open           | Non-fatal. A 0.25 SDK's [`observe` object](#registrations-from-older-sdks) asks for `delivery: "owner"`, or a value the engine does not know; the function is not registered. |
 | `NAMESPACE_FORBIDDEN`         | `worker_name`  | closed by the engine | Fatal. The session's auth scope does not permit the namespace the worker declared. `owner_worker_id` is empty.                                                                |
-| `WORKER_NAME_FORBIDDEN`       | `worker_name`  | closed by the engine | Fatal. The session's `worker_names` list does not include the sanitized worker name. `owner_worker_id` is empty.                                                              |
+| `WORKER_NAME_FORBIDDEN`       | `worker_name`  | closed by the engine | Fatal. The session cannot hold the sanitized worker name. `owner_worker_id` is empty.                                                                                         |
 
 A fatal rejection ends the session: the engine sends a Close and releases the connection's
 registrations without waiting for the worker's own Close. It drops the socket if none comes.
 
 On a listener with `worker_name_conflict: wait`, the engine sends no `WORKER_NAMESPACE_CONFLICT`. It
 holds the worker's `engine::workers::register` until the owner's connection closes, then registers
-the worker and processes its held messages. A name the session's `worker_names` does not list is
+the worker and processes its held messages. A name outside the session's grants is
 still refused with `WORKER_NAME_FORBIDDEN`, before any wait. A worker refused its name, or still
 waiting for it, gets no observers back from a pending `Reattach`.
 
-If a reconnecting session's `worker_names` excludes the old name, the engine releases that name
+If a reconnecting session cannot hold the old name, the engine releases that name
 when the previous connection retires. Observer reattachment can happen later. When it runs, the
 engine disposes any of the previous connection's remaining observers under the excluded name
 with `FORBIDDEN`, even if the worker has yet to register. If a restart already replaced a suspended
@@ -694,8 +694,10 @@ observer, the old observer keeps its `OBSERVER_DISCONNECTED` reason and the repl
 unaffected. If the new session permits the old name, its observers keep that name even when the
 worker registers under another permitted name.
 
-Engine releases and prereleases through 0.28.1 ignore `worker_names` and send no
-`WORKER_NAME_FORBIDDEN`.
+The engine reserves `page:` names for sessions with an explicit grant. See
+[Bind worker names to a session](../creating-workers/worker-manager#bind-worker-names-to-a-session).
+Engine releases and prereleases through 0.28.1 ignore `worker_names` and `worker_name_prefixes`,
+leave `page:` unreserved and send no `WORKER_NAME_FORBIDDEN`.
 
 A function id refused because it is [reserved](#reserved-ids) also arrives as
 `FUNCTION_NAMESPACE_CONFLICT`. No worker owns it, so `owner_worker_id` is `engine (reserved prefix)`.

@@ -8,11 +8,11 @@
 //! result lists worker names registers under those names only. A name outside
 //! the list is refused with `WORKER_NAME_FORBIDDEN` and the connection closed,
 //! before the lease is granted and, under `worker_name_conflict: wait`, before
-//! the claim waits. An auth result without the field limits nothing.
+//! the claim waits. Page names require an explicit grant.
 //!
 //! The auth function below reads the upgrade's query string: `name=<n>` (any
 //! number of times) lists the names, `grant=none` returns an empty list,
-//! `grant=null` returns `null`, and no query returns no `worker_names` at all.
+//! `grant=null` returns `null`, and `name_prefix=<p>` lists literal prefixes.
 
 mod observe_support;
 
@@ -24,6 +24,7 @@ use std::{
     time::Duration,
 };
 
+use iii::observer::InvocationCtx;
 use iii::protocol::ObserverState;
 use observe_support::{
     Client, Setup, TestEngine, connect, connect_query, eventually, in_process, registered, spawn,
@@ -40,6 +41,9 @@ fn grants(input: Value) -> Value {
             None => json!({}),
         },
     };
+    if let Some(prefixes) = query["name_prefix"].as_array() {
+        result["worker_name_prefixes"] = json!(prefixes);
+    }
     if let Some(namespace) = query["namespace"][0].as_str() {
         result["namespaces"] = json!({ namespace: ["*"] });
     }
@@ -454,10 +458,66 @@ async fn a_refused_worker_that_ignores_the_close_is_torn_down() {
     }
 }
 
-/// An auth result without `worker_names`, or with `null`, constrains no
-/// name: the session registers under any name, as before the field existed.
 #[tokio::test]
-async fn without_worker_names_any_name_registers() {
+async fn page_names_require_a_grant_even_on_a_plain_listener() {
+    for t in [spawn(Setup::default()).await, engine(None).await] {
+        let mut page = Client::open(t.port, " \u{2066}page:todos:1 ").await;
+        page.announce(true).await;
+        assert_eq!(
+            refused(&t, &mut page).await["code"],
+            "WORKER_NAME_FORBIDDEN"
+        );
+        connect(&t, "browser:1", true).await;
+    }
+}
+
+#[tokio::test]
+async fn a_callee_sees_the_granted_page_name() {
+    let t = spawn(Setup {
+        rbac: Some(json!({
+            "auth_function_id": "test::auth",
+            "expose_functions": ["match(\"test::caller\")"],
+        })),
+        ..Setup::default()
+    })
+    .await;
+    in_process(&t.engine, "test::auth", grants);
+    in_process(&t.engine, "test::caller", |_| {
+        let name = InvocationCtx::current()
+            .and_then(|ctx| ctx.caller().and_then(|caller| caller.worker_name.clone()));
+        json!({ "name": name })
+    });
+    let mut page = connect_query(&t, "page:todos:1", true, "name_prefix=page:todos:").await;
+    let call = page.call("test::caller", json!({})).await;
+    let answer = page.result(call).await;
+    assert_eq!(answer["result"]["name"], "page:todos:1", "{answer}");
+}
+
+#[tokio::test]
+async fn a_page_prefix_grants_only_its_own_names() {
+    let t = engine(Some("wait")).await;
+    let grant = "name_prefix=page:todos:";
+    let owner = connect_query(&t, "page:todos:1", true, grant).await;
+    let second = connect_query(&t, "page:todos:2", true, grant).await;
+    assert_eq!(name_of(&t, &second).as_deref(), Some("page:todos:2"));
+    for (name, query) in [
+        ("page:todos:1", ""),
+        ("page:todos:3", "grant=none&name_prefix=page:todos:"),
+        ("page:billing:1", grant),
+        ("todos", grant),
+    ] {
+        let mut client = Client::open_query(t.port, name, query).await;
+        client.announce(true).await;
+        assert_eq!(
+            refused(&t, &mut client).await["code"],
+            "WORKER_NAME_FORBIDDEN"
+        );
+    }
+    assert_eq!(name_of(&t, &owner).as_deref(), Some("page:todos:1"));
+}
+
+#[tokio::test]
+async fn without_name_grants_unreserved_names_register() {
     let t = engine(None).await;
     let mut absent = connect_query(&t, "anything", true, "").await;
     let mut null = connect_query(&t, "something-else", true, "grant=null").await;
@@ -542,10 +602,9 @@ async fn a_reattach_does_not_move_a_name_its_new_session_may_not_hold() {
 }
 
 /// An engine as [`engine`] whose sessions may invoke `api::*`, with a host
-/// for `api::orders` and `api::sink`, and a worker `billing`, on a session
-/// whose grants are `query`, observing one with the other (observer
-/// `watch`). Returns the engine and the live clients.
-async fn observed_by_billing(query: &str) -> (TestEngine, Client, Client) {
+/// for `api::orders` and `api::sink`, and a worker observing one with the
+/// other (observer `watch`). Returns the engine and the live clients.
+async fn observed_by(name: &str, query: &str) -> (TestEngine, Client, Client) {
     let t = spawn(Setup {
         rbac: Some(json!({
             "auth_function_id": "test::auth",
@@ -560,15 +619,31 @@ async fn observed_by_billing(query: &str) -> (TestEngine, Client, Client) {
         host.register_function(function).await;
         registered(&t.engine, "default", function).await;
     }
-    let mut billing = connect_query(&t, "billing", true, query).await;
-    billing
+    let mut worker = connect_query(&t, name, true, query).await;
+    worker
         .observe_active(json!({
             "id": "watch",
             "source": { "function_id": "api::orders" },
             "target": { "function_id": "api::sink" },
         }))
         .await;
-    (t, host, billing)
+    (t, host, worker)
+}
+
+#[tokio::test]
+async fn a_page_observer_requires_a_fresh_grant_on_reattach() {
+    let (t, _host, page) = observed_by("page:todos:1", "name_prefix=page:todos:").await;
+    let mut back = Client::open(t.port, "browser:1").await;
+    back.send(json!({
+        "type": "reattach",
+        "previous_worker_id": page.worker_id.to_string(),
+        "reattach_token": page.reattach_token,
+    }))
+    .await;
+    back.announce(true).await;
+    let disposed = back.state_becomes("watch", "disposed").await;
+    assert_eq!(disposed["reason"]["code"], "FORBIDDEN", "{disposed}");
+    assert_eq!(name_of(&t, &back).as_deref(), Some("browser:1"));
 }
 
 /// A `Reattach` from a session that may not hold the previous connection's
@@ -577,7 +652,7 @@ async fn observed_by_billing(query: &str) -> (TestEngine, Client, Client) {
 /// the new connection does not hold.
 #[tokio::test]
 async fn a_reattach_on_a_session_without_the_name_disposes_its_observers() {
-    let (t, _host, billing) = observed_by_billing("name=billing").await;
+    let (t, _host, billing) = observed_by("billing", "name=billing").await;
 
     let mut back = Client::open_query(t.port, "ops", "name=ops").await;
     back.send(json!({
@@ -598,17 +673,26 @@ async fn a_reattach_on_a_session_without_the_name_disposes_its_observers() {
     drop(billing);
 }
 
-/// A `Reattach` from a session that lists the name keeps the observers, as
-/// one without `worker_names` does.
+/// A `Reattach` from a session that may hold the name keeps the observers,
+/// whether the grant is an exact name or a prefix.
 #[tokio::test]
 async fn a_reattach_on_a_session_with_the_name_keeps_its_observers() {
-    let (t, _host, billing) = observed_by_billing("name=billing").await;
+    for (name, query) in [
+        ("billing", "name=billing"),
+        ("page:todos:1", "name_prefix=page:todos:"),
+    ] {
+        reattach_keeps_observers(name, query).await;
+    }
+}
 
-    let mut back = Client::open_query(t.port, "billing", "name=billing").await;
+async fn reattach_keeps_observers(name: &str, query: &str) {
+    let (t, _host, previous) = observed_by(name, query).await;
+
+    let mut back = Client::open_query(t.port, name, query).await;
     back.send(json!({
         "type": "reattach",
-        "previous_worker_id": billing.worker_id.to_string(),
-        "reattach_token": billing.reattach_token,
+        "previous_worker_id": previous.worker_id.to_string(),
+        "reattach_token": previous.reattach_token,
     }))
     .await;
     back.announce(true).await;
@@ -623,8 +707,8 @@ async fn a_reattach_on_a_session_with_the_name_keeps_its_observers() {
         .await,
         "the observer moves to the new connection"
     );
-    assert_eq!(name_of(&t, &back).as_deref(), Some("billing"));
-    drop(billing);
+    assert_eq!(name_of(&t, &back).as_deref(), Some(name));
+    drop(previous);
 }
 
 /// A `Reattach` on a session whose grant leaves out the previous name, after
@@ -633,7 +717,7 @@ async fn a_reattach_on_a_session_with_the_name_keeps_its_observers() {
 /// The grant decides, not the register.
 #[tokio::test]
 async fn a_reattach_without_the_name_disposes_its_observers_before_any_register() {
-    let (t, _host, billing) = observed_by_billing("name=billing").await;
+    let (t, _host, billing) = observed_by("billing", "name=billing").await;
     let (id, token) = (billing.worker_id, billing.reattach_token.clone());
     billing.disconnect().await;
     assert!(

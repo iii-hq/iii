@@ -128,6 +128,7 @@ fn ensure_functions_registered() {
                             context: json!({ "role": "anonymous", "user_id": "anonymous" }),
                             function_registration_prefix: None,
                             worker_names: None,
+                            worker_name_prefixes: None,
                         }),
                         Some("valid-token") => Ok(AuthResult {
                             namespaces: Default::default(),
@@ -137,6 +138,7 @@ fn ensure_functions_registered() {
                             context: json!({ "role": "admin", "user_id": "user-1" }),
                             function_registration_prefix: None,
                             worker_names: None,
+                            worker_name_prefixes: None,
                         }),
                         Some("restricted-token") => Ok(AuthResult {
                             namespaces: Default::default(),
@@ -146,6 +148,7 @@ fn ensure_functions_registered() {
                             context: json!({ "role": "restricted", "user_id": "user-2" }),
                             function_registration_prefix: None,
                             worker_names: None,
+                            worker_name_prefixes: None,
                         }),
                         Some("prefix-token") => Ok(AuthResult {
                             namespaces: Default::default(),
@@ -155,6 +158,7 @@ fn ensure_functions_registered() {
                             context: json!({ "role": "prefixed", "user_id": "user-prefix" }),
                             function_registration_prefix: Some("test-prefix".to_string()),
                             worker_names: None,
+                            worker_name_prefixes: None,
                         }),
                         _ => Err(iii_sdk::Error::Handler("invalid token".to_string())),
                     }

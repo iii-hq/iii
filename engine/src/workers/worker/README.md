@@ -48,7 +48,7 @@ engine:
 | `rbac` | RbacConfig | RBAC block. When present, the listener applies role-based access control to every connection. |
 | `handshake_timeout_ms` | integer | Deadline for an accepted connection to complete the WebSocket upgrade. Defaults to `10000`. |
 | `idle_timeout_ms` | integer | A worker session that sends nothing for this long is closed and cleaned up like a disconnect, freeing its worker name, functions and observers. The engine pings a session quiet for a third of it, so a client that answers pings stays. Defaults to `60000`; `0` turns it off; otherwise at least `1000`. |
-| `worker_name_conflict` | `reject` \| `wait` | What `engine::workers::register` does when another live connection holds the same `(namespace, worker_name)`. `reject` (default) refuses it with `WORKER_NAMESPACE_CONFLICT`. `wait` keeps it connected, with its registrations queued, until the holder's connection closes, then grants it the name. For legacy connections, `wait` applies to a register that arrives within `registration_namespace_grace_ms`. A waiting connection queues at most 64 MiB of registrations; past that, the engine closes it. A name outside the session's `worker_names` is refused before either applies, so it never waits ([Worker Names](#worker-names)). |
+| `worker_name_conflict` | `reject` \| `wait` | What `engine::workers::register` does when another live connection holds the same `(namespace, worker_name)`. `reject` (default) refuses it with `WORKER_NAMESPACE_CONFLICT`. `wait` keeps it connected, with its registrations queued, until the holder's connection closes, then grants it the name. For legacy connections, `wait` applies to a register that arrives within `registration_namespace_grace_ms`. A waiting connection queues at most 64 MiB of registrations; past that, the engine closes it. A name outside the session's name grants is refused before either applies, so it never waits ([Worker Names](#worker-names)). |
 | `allowed_origins` | string[] | Browser origins admitted on this listener (`https://app.example.com`, `"null"`, or `"*"`, quoted in YAML). An upgrade without `Origin` (every native SDK) is always admitted. Unset, a listener with `rbac` admits any origin and one without refuses every origin with `403`. An empty list refuses every origin. |
 
 ## Namespace on connect and reconnect
@@ -155,6 +155,7 @@ expose_functions:
 | `function_registration_prefix` | string or omitted | omitted | When set, function IDs registered by this worker are prefixed with `{prefix}::`, and so is the target function of each observer it creates. The prefix is stripped when invoking the worker, so the worker SDK never sees it. |
 | `context` | object | `{}` | Arbitrary context forwarded to `middleware_function_id` and registration hooks on every call from this session. |
 | `worker_names` | string[], null or omitted | omitted | When set, the worker names this session may register under, matched exactly. An empty list allows no name. See [Worker Names](#worker-names). |
+| `worker_name_prefixes` | string[], null or omitted | omitted | When set, the stored name must start with a nonempty listed prefix. |
 
 ### Access Resolution Order
 
@@ -193,15 +194,19 @@ This gives every authenticated session a private namespace without the worker co
 
 When `AuthResult.worker_names` is a list, the session may register only under a listed name. `engine::workers::register` checks the name before any lease claim.
 
+For a variable suffix, return `{"worker_name_prefixes": ["page:todos:"]}` to allow names such as `page:todos:1`. The engine matches literal, case-sensitive prefixes against the stored name. Include the trailing colon to separate the worker name from the suffix. An empty prefix matches nothing. When both lists are present, the name must match both.
+
+The engine reserves `page:` on every worker listener. Grant the exact name or a matching prefix starting with `page:`. Without an auth function a listener grants no page names. Rename existing workers using this prefix or grant their names before upgrading. The browser SDK's `browser:` prefix remains unreserved.
+
 The engine removes Unicode control characters (U+0000–U+001F and U+007F–U+009F), line and paragraph separators (U+2028 and U+2029), and bidirectional formatting characters in U+202A–U+202E and U+2066–U+2069. It then keeps the first 280 remaining Unicode scalar values and trims leading and trailing Unicode whitespace. An empty result counts as no name. The engine compares the stored name against `worker_names` exactly. List entries must already match this sanitized form.
 
-- The engine checks names with the `iii-cli:` prefix against `worker_names` but takes no lease for them. This lets concurrent iii CLI commands share a name such as `iii-cli:call`.
-- For other listed names, the engine grants a lease. If another live connection holds the name, `worker_name_conflict` determines whether the engine refuses the registration or waits.
-- An unlisted name is refused before the lease and, under `worker_name_conflict: wait`, before the wait. The worker receives `RegistrationRejected` with code `WORKER_NAME_FORBIDDEN`, and the engine closes the connection. A caller that awaits the register gets `FORBIDDEN`, with the permitted names in the message.
-- An empty list allows no name. Omitting the field, or returning `null`, limits nothing.
-- A register that declares no name claims none, so the list does not apply to it.
+- The engine checks names with the `iii-cli:` prefix against both lists but takes no lease for them. This lets concurrent iii CLI commands share a name such as `iii-cli:call`.
+- For other permitted names, the engine grants a lease. If another live connection holds the name, `worker_name_conflict` determines whether the engine refuses the registration or waits.
+- A name outside the grants is refused before the lease and, under `worker_name_conflict: wait`, before the wait. The worker receives `RegistrationRejected` with code `WORKER_NAME_FORBIDDEN`, and the engine closes the connection. A caller that awaits the register gets `FORBIDDEN`.
+- An empty list allows no name. Omitting a list or returning `null` skips that list. With neither list, only unreserved names are available.
+- A register that declares no name claims none, so neither list applies to it.
 
-The list applies in every namespace the session may declare. The namespace is checked first: a register outside the session's `namespaces` is refused with `NAMESPACE_FORBIDDEN`, whatever its name. `function_registration_prefix` applies only to function IDs.
+Both lists apply in every namespace the session may declare. The namespace is checked first: a register outside the session's `namespaces` is refused with `NAMESPACE_FORBIDDEN`, whatever its name. `function_registration_prefix` applies only to function IDs.
 
 A worker that reconnects (`Reattach`) keeps its previous name only if the new session may hold it. Otherwise the engine releases the name when the old connection retires. When reattach is applied, the engine disposes any of the previous connection's remaining observers under that name with `FORBIDDEN`, even before registration. If a restart under the same name, namespace and principal already replaced a suspended observer, the old observer keeps its `OBSERVER_DISCONNECTED` reason. The replacement starts with fresh counters and expiry. Reattaching the previous connection leaves the replacement unaffected.
 
@@ -209,7 +214,7 @@ If the new session may hold the previous name, its observers keep that name even
 
 `engine::workers::register` applies to the calling connection. The engine reads an object or a positional array input as the object before it checks the namespace and the name. An `observe` that names it as the target is refused with `FORBIDDEN`, so no observer can reach it; the engine checks again before any activation (not run, counted as a `TARGET_ERROR` failure) or call through an observer (`FORBIDDEN`), in case one ever exists. The engine also refuses `CallAction::Enqueue` for this function with `FORBIDDEN` because a queue worker would run it on its own connection.
 
-The engine enforces `worker_names` on its own `rbac` listeners. Engine releases and prereleases through 0.28.1 ignore the field. A standalone `rbac-proxy` that authenticates workers must enforce the list itself. Verify support on every listener or proxy accepting the credential before relying on the list.
+The engine enforces both lists on its own `rbac` listeners. Engine releases and prereleases through 0.28.1 ignore both fields and leave `page:` unreserved. For a `page:` name, connect directly to an engine listener whose auth function grants it. The [documented `rbac-proxy` setup](https://github.com/iii-hq/workers/blob/main/rbac-proxy/README.md) forwards to a listener without an `rbac` block. That listener refuses `page:` names even if the proxy grants the exact name. For other names, verify the proxy's own naming rules before relying on a grant.
 
 ### Registration Hooks
 

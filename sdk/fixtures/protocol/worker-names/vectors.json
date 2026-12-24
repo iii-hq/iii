@@ -1,16 +1,31 @@
 {
   "cases": [
-    { "name": "an absent list limits nothing", "auth_result": {}, "sent": {} },
-    { "name": "null limits nothing", "auth_result": { "worker_names": null }, "sent": {} },
+    { "name": "absent lists are left out", "auth_result": {}, "sent": {} },
+    { "name": "a null list of names is left out", "auth_result": { "worker_names": null }, "sent": {} },
     {
-      "name": "an empty list allows no name",
+      "name": "an empty list of names stays a list",
       "auth_result": { "worker_names": [] },
       "sent": { "worker_names": [] }
     },
     {
-      "name": "a list allows its names",
+      "name": "a list of names is kept",
       "auth_result": { "worker_names": ["billing", "audit"] },
       "sent": { "worker_names": ["billing", "audit"] }
+    },
+    {
+      "name": "a null list of prefixes is left out",
+      "auth_result": { "worker_name_prefixes": null },
+      "sent": {}
+    },
+    {
+      "name": "an empty list of prefixes stays a list",
+      "auth_result": { "worker_name_prefixes": [] },
+      "sent": { "worker_name_prefixes": [] }
+    },
+    {
+      "name": "both lists are kept",
+      "auth_result": { "worker_names": ["page:todos:1"], "worker_name_prefixes": ["page:todos:"] },
+      "sent": { "worker_names": ["page:todos:1"], "worker_name_prefixes": ["page:todos:"] }
     }
   ]
 }

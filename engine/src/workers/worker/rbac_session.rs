@@ -56,9 +56,10 @@ pub struct Session {
     pub context: Value,
     pub function_registration_prefix: Option<String>,
     /// The worker names this connection may register under, matched exactly.
-    /// `None` (the auth result has no `worker_names`, or it is `null`) limits
-    /// nothing; an empty list allows no name.
+    /// An empty list allows no name.
     pub worker_names: Option<Vec<String>>,
+    /// When present, the name must also start with a nonempty listed prefix.
+    pub worker_name_prefixes: Option<Vec<String>>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -77,6 +78,8 @@ pub(crate) struct AuthResult {
     function_registration_prefix: Option<String>,
     #[serde(default)]
     worker_names: Option<Vec<String>>,
+    #[serde(default)]
+    worker_name_prefixes: Option<Vec<String>>,
 }
 
 /// Auth result fields this engine ignores, with one warning per process.
@@ -106,12 +109,24 @@ fn warn_removed_fields(result: &Value, warned: &std::sync::atomic::AtomicBool) {
 }
 
 impl Session {
-    /// Whether this session may hold the worker name `name`: any name when the
-    /// auth result has no `worker_names`, otherwise only a name the list holds.
+    /// Both lists constrain the stored name. A page name needs an explicit
+    /// grant: either the exact name or a prefix starting with `page:`.
     pub(crate) fn may_hold_worker_name(&self, name: &str) -> bool {
-        self.worker_names
-            .as_ref()
-            .is_none_or(|names| names.iter().any(|allowed| allowed == name))
+        const PAGE: &str = "page:";
+        if let Some(names) = &self.worker_names
+            && !names.iter().any(|allowed| allowed == name)
+        {
+            return false;
+        }
+        let reserved = name.starts_with(PAGE);
+        match &self.worker_name_prefixes {
+            Some(prefixes) => prefixes.iter().any(|prefix| {
+                !prefix.is_empty()
+                    && name.starts_with(prefix)
+                    && (!reserved || prefix.starts_with(PAGE))
+            }),
+            None => !reserved || self.worker_names.is_some(),
+        }
     }
 
     /// Why this session may not make the `engine::workers::register` call
@@ -141,7 +156,6 @@ impl Session {
                 ),
             ));
         }
-        let allowed = self.worker_names.as_ref()?;
         let name = data
             .get("name")
             .and_then(Value::as_str)
@@ -150,6 +164,18 @@ impl Session {
         if self.may_hold_worker_name(&name) {
             return None;
         }
+        if self.worker_name_prefixes.is_some() {
+            return Some((
+                WORKER_NAME_FORBIDDEN,
+                format!("worker name '{name}' outside this session's name grants"),
+            ));
+        }
+        let Some(allowed) = &self.worker_names else {
+            return Some((
+                WORKER_NAME_FORBIDDEN,
+                format!("worker name '{name}' requires an explicit page: grant"),
+            ));
+        };
         let mut permitted: Vec<&str> = allowed.iter().map(String::as_str).collect();
         permitted.sort_unstable();
         let permitted = if permitted.is_empty() {
@@ -181,6 +207,7 @@ impl Session {
                 context: json!({}),
                 function_registration_prefix: None,
                 worker_names: None,
+                worker_name_prefixes: None,
             });
         };
 
@@ -240,6 +267,7 @@ pub async fn handle_session(
         context: auth.context,
         function_registration_prefix: auth.function_registration_prefix,
         worker_names: auth.worker_names,
+        worker_name_prefixes: auth.worker_name_prefixes,
     })
 }
 
@@ -312,10 +340,38 @@ mod tests {
             context: json!({}),
             function_registration_prefix: None,
             worker_names: worker_names.map(|names| names.iter().map(|n| n.to_string()).collect()),
+            worker_name_prefixes: None,
         }
     }
 
-    /// `worker_names` absent or `null` limits nothing; a list, an empty one
+    #[test]
+    fn page_names_need_an_explicit_grant_and_both_lists_apply() {
+        let page = "page:todos:1";
+        let mut s = session(&[], None);
+        assert!(!s.may_hold_worker_name(page));
+        assert!(s.may_hold_worker_name("browser:1"));
+        for prefixes in [vec![], vec![""], vec!["p", "page"]] {
+            s.worker_name_prefixes = Some(prefixes.into_iter().map(String::from).collect());
+            assert!(!s.may_hold_worker_name(page));
+            assert!(!s.may_hold_worker_name("billing"));
+        }
+        s.worker_name_prefixes = Some(vec!["page:todos:".into(), "job:".into()]);
+        assert!(s.may_hold_worker_name(page));
+        assert!(s.may_hold_worker_name("job:1"));
+        assert!(!s.may_hold_worker_name("page:todos2:1"));
+        assert!(!s.may_hold_worker_name("todos"));
+        assert!(s.register_refusal(&json!({})).is_none());
+        s.worker_names = Some(vec![]);
+        assert!(!s.may_hold_worker_name(page));
+        s.worker_names = Some(vec![page.into(), "billing".into()]);
+        assert!(s.may_hold_worker_name(page));
+        assert!(!s.may_hold_worker_name("page:todos:2"));
+        assert!(!s.may_hold_worker_name("billing"));
+        s.worker_name_prefixes = None;
+        assert!(s.may_hold_worker_name(page));
+    }
+
+    /// `worker_names` absent or `null` leaves the field unset. A list, an empty one
     /// included, is kept as given.
     #[test]
     fn an_auth_result_reads_worker_names() {
@@ -333,10 +389,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_auth_result_reads_worker_name_prefixes() {
+        let read = |value: Value| {
+            serde_json::from_value::<AuthResult>(value)
+                .expect("decodes")
+                .worker_name_prefixes
+        };
+        assert_eq!(read(json!({})), None);
+        assert_eq!(read(json!({ "worker_name_prefixes": null })), None);
+        assert_eq!(read(json!({ "worker_name_prefixes": [] })), Some(vec![]));
+        assert_eq!(
+            read(json!({ "worker_name_prefixes": ["page:todos:"] })),
+            Some(vec!["page:todos:".to_string()])
+        );
+    }
+
     /// A register is refused for a namespace outside the session's scope
     /// first, then for a name outside its `worker_names`, matched exactly
-    /// against the name the engine stores. A session scoped to neither, and a
-    /// register that declares no name, are not refused for a name.
+    /// against the name the engine stores. A register without a name claims none.
     #[test]
     fn register_refusal_follows_the_namespace_and_worker_name_grants() {
         let code =

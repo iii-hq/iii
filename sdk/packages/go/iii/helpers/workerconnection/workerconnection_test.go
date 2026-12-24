@@ -30,7 +30,7 @@ func TestJSONNamesMatchNode(t *testing.T) {
 		{"AuthInput", AuthInput{}, []string{"headers", "query_params", "ip_address"}},
 		{"AuthResult", AuthResult{}, []string{
 			"namespaces", "allowed_functions", "forbidden_functions", "allow_function_registration", "context",
-			"function_registration_prefix", "worker_names",
+			"function_registration_prefix", "worker_names", "worker_name_prefixes",
 		}},
 		{"OnFunctionRegistrationInput", OnFunctionRegistrationInput{}, []string{
 			"function_id", "description", "metadata", "namespace", "context", "private", "observable", "args_format",
@@ -107,7 +107,7 @@ func TestAuthResultDecodesDefaults(t *testing.T) {
 	}
 	if r.Namespaces != nil || r.AllowedFunctions != nil || r.ForbiddenFunctions != nil ||
 		r.AllowFunctionRegistration != nil || r.Context != nil || r.FunctionRegistrationPrefix != "" ||
-		r.WorkerNames != nil {
+		r.WorkerNames != nil || r.WorkerNamePrefixes != nil {
 		t.Fatalf("decoded {} = %+v, want the zero value", r)
 	}
 }
@@ -199,8 +199,10 @@ func TestWorkerNamesVectors(t *testing.T) {
 				t.Fatal(err)
 			}
 			got := map[string]any{}
-			if names, ok := sent["worker_names"]; ok {
-				got["worker_names"] = names
+			for _, field := range []string{"worker_names", "worker_name_prefixes"} {
+				if list, ok := sent[field]; ok {
+					got[field] = list
+				}
 			}
 			if !reflect.DeepEqual(got, tc.Sent) {
 				t.Errorf("sent %v, want %v", got, tc.Sent)
@@ -234,5 +236,26 @@ func TestAuthResultWorkerNames(t *testing.T) {
 	}
 	if r.WorkerNames == nil || *r.WorkerNames == nil || len(*r.WorkerNames) != 0 {
 		t.Fatalf("decoded worker_names [] = %v, want a pointer to an empty slice", r.WorkerNames)
+	}
+}
+
+func TestAuthResultWorkerNamePrefixes(t *testing.T) {
+	var nilSlice []string
+	for _, tc := range []struct {
+		prefixes *[]string
+		want     string
+	}{
+		{nil, `{}`},
+		{&nilSlice, `{"worker_name_prefixes":null}`},
+		{&[]string{}, `{"worker_name_prefixes":[]}`},
+		{&[]string{"page:todos:"}, `{"worker_name_prefixes":["page:todos:"]}`},
+	} {
+		out, err := json.Marshal(AuthResult{WorkerNamePrefixes: tc.prefixes})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(out) != tc.want {
+			t.Errorf("AuthResult = %s, want %s", out, tc.want)
+		}
 	}
 }

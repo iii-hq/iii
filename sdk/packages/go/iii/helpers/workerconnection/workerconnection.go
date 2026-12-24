@@ -39,7 +39,8 @@ type AuthInput struct {
 //
 // Every field is optional; the zero value of a field means "use the engine default":
 // no namespace-scoped grants, no extra allowed or forbidden functions, function
-// registration allowed, an empty context, no function ID prefix and any worker name.
+// registration allowed, an empty context, no function ID prefix and any worker
+// name that does not start with page:.
 type AuthResult struct {
 	// Namespaces grants functions scoped to one namespace each, for example
 	// {"orders": ["svc::*"]}. A value is an exact function ID or a wildcard, in either
@@ -69,13 +70,21 @@ type AuthResult struct {
 	FunctionRegistrationPrefix string `json:"function_registration_prefix,omitempty"`
 	// WorkerNames lists the worker names the session may register under on
 	// engine::workers::register, matched exactly. A nil pointer omits the field.
-	// A pointer to a nil slice sends null. Both allow any name. A pointer to a
+	// A pointer to a nil slice sends null. Both skip this check. Names that start
+	// with page: still need a grant here or in WorkerNamePrefixes. A pointer to a
 	// non-nil empty slice sends [] and allows no name. The engine rejects every
 	// named registration in that case with WORKER_NAME_FORBIDDEN. Engines
 	// without this field ignore it and allow any name: every release and
 	// prerelease published so far, 0.28.1 included. Enforcement starts with
 	// the first release that includes it.
 	WorkerNames *[]string `json:"worker_names,omitempty"`
+	// WorkerNamePrefixes lists literal, case-sensitive prefixes. The worker name must
+	// start with one of them. A nil pointer omits the field and a pointer to a nil
+	// slice sends null. Both skip this check. A pointer to a non-nil empty slice sends
+	// [] and allows no name. An empty prefix matches nothing. If WorkerNames is also
+	// set, the name must match both. A name that starts with page: needs a prefix that
+	// also starts with page:. Engines through 0.28.1 ignore this field.
+	WorkerNamePrefixes *[]string `json:"worker_name_prefixes,omitempty"`
 }
 
 // OnFunctionRegistrationInput is the input passed to the

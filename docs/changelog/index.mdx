@@ -10,16 +10,27 @@ type: "reference"
 <Update label="Unreleased" description="Next release">
   ## Bind worker names to a session
 
-  An RBAC auth function can return `worker_names` to limit a session to exact worker names.
-  An empty list allows no name. Omit the field or return `null` to allow any name. See
+  An RBAC auth function can return `worker_names` to limit a session to exact worker names,
+  or `worker_name_prefixes` to limit it to names that start with a listed prefix. If it returns both,
+  the name must match both. An empty list allows no name. Omit a field or return `null` to skip that
+  check. See
   [Bind worker names to a session](/next/creating-workers/worker-manager#bind-worker-names-to-a-session).
 
-  The engine enforces this list on its own `rbac` listeners. Releases and prereleases through
-  0.28.1 ignore the field. If `rbac-proxy` authenticates workers, verify that the proxy also
-  supports `worker_names` before relying on it.
+  The engine enforces these lists on its own `rbac` listeners. Releases and prereleases through
+  0.28.1 ignore both fields. If `rbac-proxy` authenticates workers, check which names it forwards
+  before relying on either list.
 
-  In Rust, add `worker_names: None` to existing `AuthResult` struct literals to preserve their
-  previous behavior.
+  In Rust, add `worker_names: None` and `worker_name_prefixes: None` to existing `AuthResult` struct
+  literals.
+
+  ## Worker names that start with `page:` need a grant
+
+  Every worker listener now refuses a worker name that starts with `page:` unless the session's auth
+  function grants it. A listener without an auth function cannot grant one. Before you upgrade, rename
+  any worker that uses the prefix, or connect it through an `rbac` listener whose auth function
+  returns the name in `worker_names` or a matching `page:` prefix in `worker_name_prefixes`.
+  An SDK worker without a name of its own registers as `hostname:pid`, so name it if its host is called
+  `page`.
 
   ## `compose::update-check` shows what an update would move
 

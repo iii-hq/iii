@@ -1853,9 +1853,8 @@ impl Engine {
                     // preferences. Once the auth function scopes a session to a
                     // set of namespaces or worker names, registering outside
                     // them is refused here — before the lease is claimed or
-                    // waited for, so nothing has to be undone. A session the
-                    // auth function scoped to neither declares freely, which is
-                    // every deployment that has not adopted scoped grants.
+                    // waited for. Reserved names need an explicit grant even
+                    // on a listener without an auth function.
                     if function_id == "engine::workers::register"
                         && let Some((code, message)) = session.register_refusal(data)
                     {
@@ -2799,7 +2798,7 @@ impl Engine {
                         .clone(),
                 };
                 // A name this connection's session may not hold (its auth
-                // result's `worker_names`) is not moved: it is released with
+                // result's name grants) is not moved: it is released with
                 // the old connection, as this one's register would be refused.
                 if let Some(key) = key
                     && worker
@@ -4998,6 +4997,7 @@ mod tests {
                 context: json!({}),
                 function_registration_prefix: None,
                 worker_names: None,
+                worker_name_prefixes: None,
             }));
             engine.worker_registry.register_worker(worker.clone());
             worker
@@ -5078,6 +5078,7 @@ mod tests {
                 context: json!({}),
                 function_registration_prefix: None,
                 worker_names: None,
+                worker_name_prefixes: None,
             }));
             engine.worker_registry.register_worker(worker.clone());
             worker
@@ -5144,6 +5145,7 @@ mod tests {
                 context: json!({}),
                 function_registration_prefix: None,
                 worker_names: None,
+                worker_name_prefixes: None,
             }));
             engine.begin_namespace_resolution(&worker);
             worker
@@ -5567,6 +5569,7 @@ mod tests {
             context: serde_json::json!({}),
             function_registration_prefix: Some(prefix.to_string()),
             worker_names: None,
+            worker_name_prefixes: None,
         }
     }
 
@@ -9545,6 +9548,7 @@ mod tests {
             context: serde_json::json!({ "tenant": "acme" }),
             function_registration_prefix: None,
             worker_names: None,
+            worker_name_prefixes: None,
         }
     }
 
