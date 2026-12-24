@@ -161,6 +161,7 @@ iii call compose::stop    --namespace dev
 | `compose::remove`        | `file`, `workers`, `prune`, `stderr`                                                      | An accepted operation; with `stderr`, its progress, then its outcome.                           |
 | `compose::restart`       | `file`, `container`, `stderr`                                                             | The `down` and the `up`, or one worker's restart; with `stderr`, its progress first.            |
 | `compose::update`        | `file`, `workers`, `stderr`                                                               | An accepted operation; with `stderr`, its progress, then its outcome.                           |
+| `compose::update-check`  | `file`, `workers`                                                                         | What `compose::update` would move, and why each other worker stays. Changes nothing.            |
 | `compose::build`         | `file`, `worker`, `operation_id`, `stderr`                                                | An accepted operation; with `stderr`, its progress and build lines, then its results.           |
 | `compose::engine-check`  | `file`, `version`, `fresh`                                                                | The release an update would install, whether this daemon can install it, and each worker on it. |
 | `compose::engine-update` | `file`, `version`, `workers`, `operation_id`                                              | An accepted operation that updates the engine and restarts the daemon on it.                    |
@@ -502,6 +503,9 @@ iii call compose::update worker=state worker=queue
 # Move a worker to a version or a tag. This is also how you downgrade.
 iii call compose::update worker=state@0.21.4
 iii call compose::update worker=state@latest
+
+# Show what an update would move, and change nothing.
+iii call compose::update-check worker=state
 ```
 
 | Field     | Description                                                       |
@@ -518,6 +522,48 @@ iii call compose::update worker=state@latest
 
 For what an update resolves, downloads, and rebuilds, see
 [Updating packages](../understanding-iii/compose#updating-packages).
+
+#### Checking an update
+
+`compose::update-check` takes the `file`, `worker`, and `workers` of `compose::update` and answers
+what that update would do, without doing it. It resolves the same workers the same way, then stops
+before it downloads anything: it writes neither `worker-compose.yaml` nor its lock, restarts
+nothing, and answers in the call, without an operation. Like `compose::engine-check`, it never makes
+a change wait: it reads the file and its lock as they are, so a check that runs while another change
+writes them may answer from a mix of the two, or fail; asked again, it answers for what was written.
+During an engine update it is refused with `ENGINE_UPDATE_RUNNING`. It answers:
+
+| Field          | Description                                                                        |
+| -------------- | ---------------------------------------------------------------------------------- |
+| `changed`      | Whether the update would write the compose file or the lock.                       |
+| `file_changed` | Whether it would edit the compose file: a dependency added or removed, a selector. |
+| `lock_changed` | Whether it would write the lock.                                                   |
+| `restart`      | Whether it would restart the project.                                              |
+| `workers`      | One entry per container, in file order, then the dependencies it would add.        |
+
+Each entry has `worker`, the container key, and `change`, what happens to its package version:
+`update`, `add`, `remove`, or `none`. `from` is the version the lock holds now, `to` the version the
+update would lock. An `update` can show the same `from` and `to` when the package of that release
+changed.
+
+For a package that would remain or be added, `selector` gives the registry selector after the
+update. A removed dependency or a `path://` worker has no resulting selector. `selector_from`
+appears when the update would replace a selector. Without named workers, `compose::update` selects
+`latest` for ordinary package roots. Generated dependencies follow the resolved graph, and the
+sandbox adapter stays within its supported range.
+
+An entry with `change: none` says why in `reason`:
+
+| `reason`        | Meaning                                                                                   |
+| --------------- | ----------------------------------------------------------------------------------------- |
+| `current`       | The lock already holds the release its selector resolves to.                              |
+| `pinned`        | Its selector is an exact version, which the update keeps.                                 |
+| `path`          | A `path://` worker, which has no registry selector.                                       |
+| `not_requested` | The update would not resolve it: the call named other workers.                            |
+| `unreached`     | A dependency `compose::add` generated that no updated dependency graph includes any more. |
+
+A rebuild that an earlier add or update left unfinished is not part of the answer. See
+[Rebuilds](../understanding-iii/compose#rebuilds).
 
 ### Updating the engine
 
