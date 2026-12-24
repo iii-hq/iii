@@ -668,6 +668,10 @@ fn project_input(value: &Value, fields: &std::collections::BTreeMap<Box<str>, us
 pub struct HostDelivery {
     /// The connection that answered.
     pub host: Uuid,
+    /// The engine sent the call to `host`: its answer counts for the
+    /// observers whether or not it hosts the function now (a replica that
+    /// unregistered it, draining, answers the calls it holds).
+    pub sent_here: bool,
     /// How the call is delivered.
     pub delivery: RoutedDelivery,
 }
@@ -1400,8 +1404,12 @@ impl ObserverRegistry {
                 return;
             }
             None => Matching::Filters,
-            Some(HostDelivery { host, delivery }) => {
-                if !self.hosts(host, namespace, function_id) {
+            Some(HostDelivery {
+                host,
+                sent_here,
+                delivery,
+            }) => {
+                if !sent_here && !self.hosts(host, namespace, function_id) {
                     self.refuse_answer(&call.set, namespace, function_id, &delivery);
                     return;
                 }
@@ -1514,11 +1522,17 @@ impl ObserverRegistry {
     }
 
     /// Whether `connection` hosts `(namespace, function_id)` now.
+    /// A replica of the function hosts it too: any of them answers its calls.
     fn hosts(&self, connection: Uuid, namespace: &str, function_id: &str) -> bool {
         self.deps.get().is_some_and(|deps| {
+            let key = &(namespace, function_id) as &dyn crate::function::FunctionKey;
             deps.function_owners
-                .get(&(namespace, function_id) as &dyn crate::function::FunctionKey)
+                .get(key)
                 .is_some_and(|owner| owner.0 == connection)
+                || deps
+                    .replicas
+                    .get(key)
+                    .is_some_and(|set| set.contains(&connection))
         })
     }
 
@@ -1803,7 +1817,7 @@ impl ObserverRegistry {
                 drop_event(observer, observe_codes::INACTIVE);
                 return false;
             }
-            let run_now = if flow.running < observer.policy.max_in_flight && flow.queue.is_empty() {
+            let run_now = if flow.running < observer.max_in_flight() && flow.queue.is_empty() {
                 flow.running += 1;
                 Some(PendingActivation::running(completed.clone()))
             } else if flow.queue.len() < observer.policy.max_queue
@@ -1995,6 +2009,13 @@ impl ObserverRegistry {
         let Some(deps) = self.deps.get() else {
             return;
         };
+        // A function with replicas: whichever of them took it.
+        if let Some(set) = deps.replicas.get(target).map(|set| Arc::clone(&set)) {
+            for replica in set.members() {
+                replica.remove_invocation(&invocation_id).await;
+            }
+            return;
+        }
         let owner = deps.function_owners.get(target).map(|owner| owner.0);
         if let Some(worker) = owner.and_then(|id| deps.workers.get_worker(&id)) {
             worker.remove_invocation(&invocation_id).await;
@@ -2117,7 +2138,9 @@ impl ObserverRegistry {
                 .into_iter()
                 .filter(|id| seen.insert(id.clone()))
                 .collect();
-            if self.owner_of(&key).map(|owner| owner.connection) != Some(connection) {
+            // A replica that passed the function on (a drain) still reports
+            // the calls it ran in-process until it hears so.
+            if !self.hosts(connection, &key.0, &key.1) {
                 self.drop_matched(&key, &matched, observe_codes::REPORTER_NOT_OWNER);
                 continue;
             }
@@ -2209,10 +2232,15 @@ impl ObserverRegistry {
 
     /// Whether `connection` hosts `observer`'s target.
     fn hosts_target(&self, connection: Uuid, observer: &Observer) -> bool {
-        self.deps
-            .get()
-            .and_then(|deps| deps.function_owners.get(&*observer.target).map(|o| o.0))
-            == Some(connection)
+        self.deps.get().is_some_and(|deps| {
+            deps.function_owners
+                .get(&*observer.target)
+                .is_some_and(|owner| owner.0 == connection)
+                || deps
+                    .replicas
+                    .get(&*observer.target)
+                    .is_some_and(|set| set.contains(&connection))
+        })
     }
 
     /// Backpressure on a reporting connection (protocol.md §3.4). After a
@@ -2349,11 +2377,9 @@ impl ObserverRegistry {
                 format!("no observer `{observer_id}`"),
             );
         };
-        if self
-            .owner_of(&observer.function)
-            .map(|owner| owner.connection)
-            != Some(worker)
-        {
+        // A replica that passed the function on (a drain) delivers the calls
+        // it still holds.
+        if !self.hosts(worker, &observer.function.0, &observer.function.1) {
             return refuse(
                 Some(&observer),
                 observe_codes::NOT_FUNCTION_OWNER,
@@ -2435,15 +2461,16 @@ impl ObserverRegistry {
                     format!("observer `{}` is not active", observer.id),
                 ));
             }
-            if flow.running >= observer.policy.max_in_flight {
+            let max_in_flight = observer.max_in_flight();
+            if flow.running >= max_in_flight {
                 drop(flow);
                 observer.fires.fetch_sub(1, Ordering::AcqRel);
                 return refuse(
                     observe_codes::OVERFLOW,
                     observe_codes::OVERFLOW,
                     format!(
-                        "observer `{}` already has {} calls in flight",
-                        observer.id, observer.policy.max_in_flight
+                        "observer `{}` already has {max_in_flight} calls in flight",
+                        observer.id
                     ),
                 );
             }
@@ -3470,7 +3497,11 @@ mod tests {
             "test::src",
             Uuid::new_v4(),
             &Ok(Ok(Some(json!({ "n": n })))),
-            Some(super::HostDelivery { host, delivery }),
+            Some(super::HostDelivery {
+                host,
+                sent_here: false,
+                delivery,
+            }),
             &ctx,
         );
     }

@@ -445,6 +445,7 @@ async fn middleware_runs_for_non_infrastructure_engine_prefix() {
                 private: false,
                 observable: true,
                 observe: None,
+                delivery_hooks: None,
             },
         )
         .await

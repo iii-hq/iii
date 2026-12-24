@@ -111,6 +111,15 @@ impl ChannelManager {
         self.channels.remove(id);
     }
 
+    /// How many open channels the given worker owns (a response it still
+    /// streams, say).
+    pub fn count_by_worker(&self, worker_id: &Uuid) -> usize {
+        self.channels
+            .iter()
+            .filter(|entry| entry.value().owner_worker_id.as_ref() == Some(worker_id))
+            .count()
+    }
+
     /// Removes all channels owned by the given worker. A writer end that never
     /// attached is aborted, not ended: the owner may have been that writer.
     /// (`remove_channel` and the TTL sweep end it cleanly, as callers expect.)

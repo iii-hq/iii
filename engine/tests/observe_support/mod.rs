@@ -295,6 +295,33 @@ impl Client {
         let (ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/?{query}"))
             .await
             .expect("connect");
+        Self::over(ws, name).await
+    }
+
+    /// As [`Client::open_query`], from `local`, another address of this
+    /// host (`127.0.0.2`, say): the engine sees it as the connection's IP.
+    pub async fn open_from(port: u16, name: &str, local: std::net::IpAddr, query: &str) -> Client {
+        let socket = tokio::net::TcpSocket::new_v4().expect("socket");
+        socket.bind((local, 0).into()).expect("bind");
+        let stream = socket
+            .connect(([127, 0, 0, 1], port).into())
+            .await
+            .expect("connect");
+        let (ws, _) = tokio_tungstenite::client_async(
+            format!("ws://127.0.0.1:{port}/?{query}"),
+            tokio_tungstenite::MaybeTlsStream::Plain(stream),
+        )
+        .await
+        .expect("handshake");
+        Self::over(ws, name).await
+    }
+
+    async fn over(
+        ws: tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        name: &str,
+    ) -> Client {
         let (sink, mut stream) = ws.split();
         let sink: Sink = Arc::new(tokio::sync::Mutex::new(sink));
         let (tx, frames) = mpsc::unbounded_channel();
@@ -603,6 +630,25 @@ pub async fn connect(t: &TestEngine, name: &str, features: bool) -> Client {
 /// As [`connect`], declaring `features`.
 pub async fn connect_with(t: &TestEngine, name: &str, features: &[&str]) -> Client {
     let mut client = Client::open(t.port, name).await;
+    client.announce_with(features).await;
+    let id = client.worker_id;
+    assert!(
+        eventually(|| t.engine.worker_registry.get_worker_name(&id).as_deref() == Some(name)).await,
+        "`{name}` never finished engine::workers::register"
+    );
+    client
+}
+
+/// As [`connect_with`], from `local` with `query` (see
+/// [`Client::open_from`]).
+pub async fn connect_from(
+    t: &TestEngine,
+    name: &str,
+    features: &[&str],
+    local: std::net::IpAddr,
+    query: &str,
+) -> Client {
+    let mut client = Client::open_from(t.port, name, local, query).await;
     client.announce_with(features).await;
     let id = client.worker_id;
     assert!(

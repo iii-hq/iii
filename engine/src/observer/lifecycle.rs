@@ -16,7 +16,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering},
     },
     time::Instant,
 };
@@ -841,6 +841,9 @@ pub struct Observer {
     /// Its function's active set in the routed view holds it: set and
     /// cleared with the set, under the registry's `rebuild` lock.
     in_active_set: AtomicBool,
+    /// How many connections own it: more than one when replicas share it (the
+    /// registry's `owners`, set with it).
+    owners: AtomicU32,
     /// The engine created it for one of its own modules
     /// ([`super::ENGINE_CONNECTION`] observes it, for its whole life).
     engine_owned: bool,
@@ -907,6 +910,7 @@ impl Observer {
             member: AtomicBool::new(false),
             joined: std::sync::OnceLock::new(),
             in_active_set: AtomicBool::new(false),
+            owners: AtomicU32::new(1),
             engine_owned,
         };
         if let Some(spec) = spec
@@ -942,8 +946,32 @@ impl Observer {
         }
     }
 
+    /// The fields in which `spec` differs from the spec the observer was
+    /// created with, when the two observe one function for one target with
+    /// the same args: empty otherwise.
+    pub(crate) fn spec_differences(&self, spec: &ObserveSpec) -> Vec<&'static str> {
+        let Some(own) = &self.spec else {
+            return Vec::new();
+        };
+        if own.function != spec.function || own.target != spec.target || own.args != spec.args {
+            return Vec::new();
+        }
+        [
+            ("filters", own.filters != spec.filters),
+            ("on", own.capture != spec.capture),
+            ("deliver", own.deliver != spec.deliver),
+            ("metadata", own.metadata != spec.metadata),
+            ("max_fires", own.max_fires != spec.max_fires),
+            ("expires_in_ms", own.expires_in_ms != spec.expires_in_ms),
+            ("max_in_flight", own.max_in_flight != spec.max_in_flight),
+        ]
+        .into_iter()
+        .filter_map(|(field, differs)| differs.then_some(field))
+        .collect()
+    }
+
     /// Whether the observer's own fields give `spec`.
-    fn has_spec(&self, spec: &ObserveSpec) -> bool {
+    pub(crate) fn has_spec(&self, spec: &ObserveSpec) -> bool {
         spec.function == *self.function
             && spec.target == *self.target
             && spec.args == self.args
@@ -1125,8 +1153,21 @@ impl Observer {
         self.in_active_set.store(held, Ordering::Release);
     }
 
+    /// Its `max_in_flight` for all its owners: each replica that shares it
+    /// brings its own.
+    pub(crate) fn max_in_flight(&self) -> u32 {
+        self.policy
+            .max_in_flight
+            .saturating_mul(self.owners.load(Ordering::Relaxed))
+    }
+
     pub fn fires(&self) -> u64 {
         self.fires.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn count_owners(&self, owners: usize) {
+        let owners = u32::try_from(owners).unwrap_or(u32::MAX).max(1);
+        self.owners.store(owners, Ordering::Relaxed);
     }
 
     pub(crate) fn set_observing(&self, observing: Observing) {
@@ -1379,15 +1420,30 @@ impl ObserverRegistry {
         let unqueued = self.observer_changed(observer, &state, &|| status.reason(observer));
         // The engine hears nothing about the observers it owns.
         if tell && !observer.is_engine_owned() {
-            self.notify(
-                status.observing.connection,
-                Message::ObserverStateChanged {
-                    id: observer.id.clone(),
-                    state: state.clone(),
-                    reason: status.reason(observer),
-                    fires: observer.fires(),
-                },
-            );
+            // Each owner hears it under the id it knows it by: replicas
+            // that share it under their own, the one observing for it too.
+            let mut owners = self
+                .owners
+                .get(&observer.id)
+                .map(|owners| owners.clone())
+                .unwrap_or_default();
+            if !owners
+                .iter()
+                .any(|(owner, _)| *owner == status.observing.connection)
+            {
+                owners.push((status.observing.connection, observer.id.clone()));
+            }
+            for (owner, id) in owners {
+                self.notify(
+                    owner,
+                    Message::ObserverStateChanged {
+                        id,
+                        state: state.clone(),
+                        reason: status.reason(observer),
+                        fires: observer.fires(),
+                    },
+                );
+            }
         }
         Some(Transition {
             activeness_changed: was_active != (state == ObserverState::Active),
@@ -1606,6 +1662,51 @@ impl ObserverRegistry {
             });
     }
 
+    /// Leaves each replica that shares `observer`, now disposed, a tombstone
+    /// under the id it knows it by, as [`Self::forget`] does for the one that
+    /// observes for it: its `disposed` may be lost with a connection that
+    /// closes next. Before the observer leaves the indexes: a close finds it
+    /// there, or its tombstone.
+    ///
+    /// ponytail: a tombstone goes by its id alone, so of the replicas whose
+    /// code fixed one id, one keeps it; key them by connection too if
+    /// `max_fires` under a fixed id matters there.
+    fn tell_co_owners_why(&self, observer: &Arc<Observer>) {
+        let Some(owners) = self.owners.get(&observer.id).map(|owners| owners.clone()) else {
+            return;
+        };
+        let (connection, reason) = {
+            let status = observer.status.read();
+            let reason = status.flags.disposed.clone();
+            (
+                status.observing.connection,
+                reason.filter(|_| status.flags.tombstone),
+            )
+        };
+        let Some(reason) = reason.filter(|reason| !super::registry::ended_with_its_owner(reason))
+        else {
+            return;
+        };
+        let until =
+            Instant::now() + std::time::Duration::from_millis(self.config.load().observer_grace_ms);
+        for (owner, id) in owners {
+            if owner == connection {
+                continue;
+            }
+            let id: Arc<str> = Arc::from(id);
+            self.remember_tombstone(
+                id.clone(),
+                Tombstone {
+                    connection: owner,
+                    reason: reason.clone(),
+                    until,
+                    heard: true,
+                },
+            );
+            self.note_tombstones(owner, [(until, id)]);
+        }
+    }
+
     /// Drops every index entry of a disposed observer. Its observing worker
     /// replaying it later learns why it is gone from its tombstone, unless
     /// that worker disposed of it, or the engine owns it (the engine replays
@@ -1614,9 +1715,17 @@ impl ObserverRegistry {
     /// that connection: the id is free for it at once (decision 56).
     pub(super) fn forget(&self, observer: &Arc<Observer>) {
         observer.cancel_timers();
-        self.by_id.remove_if(observer.id.as_str(), |current, _| {
+        self.tell_co_owners_why(observer);
+        let removed = self.by_id.remove_if(observer.id.as_str(), |current, _| {
             Arc::ptr_eq(&current.0, observer)
         });
+        if removed.is_some()
+            && let Some((_, owners)) = self.owners.remove(&observer.id)
+        {
+            for (owner, id) in owners {
+                self.aliases.remove(&(owner, id));
+            }
+        }
         let (connection, connected, answered, tombstone, reason) = {
             let status = observer.status.read();
             (
@@ -1896,6 +2005,7 @@ mod tests {
             workers,
             Arc::downgrade(&invocations),
             Arc::new(DashMap::new()),
+            Arc::default(),
         );
 
         // The first fills the connection's channel; the rest wait in its

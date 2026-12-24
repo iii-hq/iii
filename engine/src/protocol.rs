@@ -240,6 +240,14 @@ pub enum Message {
         /// do. Boxed like `Observe.source`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         observe: Option<Box<ObserveDescriptor>>,
+        /// Whether the function has a match or deliver hook in this
+        /// connection's code: `false`, neither, so the connection's answer
+        /// delivers a routed call to the observers as their host's would.
+        /// Absent (an SDK that does not say): as `true`. Not part of what
+        /// replicas must register alike; an SDK sends the registration again
+        /// when it changes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delivery_hooks: Option<bool>,
     },
     UnregisterFunction {
         id: String,
@@ -2037,6 +2045,7 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            delivery_hooks: None,
         });
         assert_no_new_keys(&Message::InvocationResult {
             invocation_id: uuid::Uuid::new_v4(),

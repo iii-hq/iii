@@ -56,6 +56,23 @@ pub struct Session {
     pub function_registration_prefix: Option<String>,
 }
 
+/// Whether two connections are the same principal: both without a session or
+/// without `rbac`, or both on RBAC ports with the same auth `context`, one
+/// that names someone (an empty context names no one).
+pub(crate) fn same_principal(a: Option<&Session>, b: Option<&Session>) -> bool {
+    let names_someone =
+        |c: &Value| !matches!(c, Value::Null) && !matches!(c, Value::Object(m) if m.is_empty());
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => match (&a.config.rbac, &b.config.rbac) {
+            (None, None) => true,
+            (Some(_), Some(_)) => names_someone(&a.context) && a.context == b.context,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 #[derive(Deserialize, Debug)]
 pub(crate) struct AuthResult {
     #[serde(default)]

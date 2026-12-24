@@ -1105,7 +1105,8 @@ impl ObserverRegistry {
         };
         match routed.callers {
             Callers::Anyone => {}
-            Callers::Host(host) if Some(host) == caller => {}
+            Callers::Host(host)
+                if caller.is_some_and(|caller| self.hosts_private(key, host, caller)) => {}
             Callers::Host(_) | Callers::Nobody => return Err(private_refusal(function_id)),
         }
         Ok(routed.active.load_full())
@@ -1119,11 +1120,23 @@ impl ObserverRegistry {
     pub fn hosts_privately(&self, namespace: &str, function_id: &str, connection: Uuid) -> bool {
         let key = &(namespace, function_id) as &dyn FunctionKey;
         self.routed_live.load(Ordering::Acquire) != 0
-            && self
-                .routed
-                .load(key)
-                .get(key)
-                .is_some_and(|routed| routed.callers == Callers::Host(connection))
+            && self.routed.load(key).get(key).is_some_and(|routed| {
+                matches!(routed.callers, Callers::Host(host) if self.hosts_private(key, host, connection))
+            })
+    }
+
+    /// Whether `connection` hosts the private function `key` whose view
+    /// names `host`: `host` itself, or one of the function's replicas (one
+    /// worker, `worker_name_conflict: share`), read now. The view names the
+    /// connection that registered it first; the replicas hosting it after
+    /// (a drain, that one leaving) are in the set.
+    fn hosts_private(&self, key: &dyn FunctionKey, host: Uuid, connection: Uuid) -> bool {
+        host == connection
+            || self.deps.get().is_some_and(|deps| {
+                deps.replicas
+                    .get(key)
+                    .is_some_and(|set| set.contains(&connection))
+            })
     }
 
     /// `FORBIDDEN` when `target` is private: only its host invokes it, so
@@ -1672,6 +1685,22 @@ impl ObserverRegistry {
         Some(self.owner(connection, kind))
     }
 
+    /// The connection that hosts `key`'s observers, when the function has
+    /// active observers and its host says how its calls are delivered
+    /// ([`Self::host_delivers`]): of a function's replicas, the one whose
+    /// answer knows the observers.
+    pub(crate) fn delivering_host(&self, key: &FnKey) -> Option<Uuid> {
+        let host = self.deps.get()?.function_owners.get(key)?.0;
+        // Asked as the host, which may call a private function: asked as
+        // nobody, a private one would read as unobserved.
+        let observed = self
+            .route(&key.0, &key.1, Some(host))
+            .ok()
+            .flatten()
+            .is_some();
+        (observed && self.host_delivers(key)).then_some(host)
+    }
+
     /// Whether only `key`'s host's answer says how a routed call is delivered
     /// (v2 §8.2, decision 55): a connection that declared `observe.v2` and
     /// hosts the function, not an HTTP-invoked registration (decision 43).
@@ -1827,6 +1856,75 @@ impl ObserverRegistry {
             local_dispatch,
             "functionregistered"
         );
+    }
+
+    /// `worker`, a replica of the function, hosts it from now on in another's
+    /// place, which may be gone: only `worker` and the other replicas may
+    /// call a private one, and its observers are announced to `worker`, or
+    /// need no ack when it does not speak observe.
+    pub(crate) fn host_passed(
+        self: &Arc<Self>,
+        engine: &Engine,
+        worker: &WorkerConnection,
+        namespace: &str,
+        function_id: &str,
+    ) {
+        if self.options(namespace, function_id).private {
+            self.set_callers(&(namespace.to_string(), function_id.to_string()), true);
+        }
+        if worker.features.observe_v1() {
+            self.function_registered(engine, worker, namespace, function_id);
+            return;
+        }
+        // Under `sync`, as an announcement: another replica may host it by
+        // now, and have the observers announced to it.
+        let key: FnKey = (namespace.to_string(), function_id.to_string());
+        self.with_owner_sync(&key, |entry, sync, owner| {
+            if owner.map(|owner| owner.connection) != Some(worker.id) {
+                return;
+            }
+            sync.announced_to = None;
+            entry.announced.store(false, Ordering::Release);
+            for observer in entry.observers() {
+                observer.cancel_ack_timer();
+                self.update(&observer, |flags| {
+                    flags.owner_acked = true;
+                    flags.announced = None;
+                    flags.rejected_by_owner = false;
+                });
+            }
+        });
+        self.drop_entry_if_unused(&key);
+    }
+
+    /// `connection`, a replica of `key` that hosted it before, hosts none of
+    /// its observers: nothing is sent when it hosts it again, or left.
+    pub(crate) fn host_retired(self: &Arc<Self>, connection: Uuid, key: &FnKey) {
+        let is_replica = self.deps.get().is_some_and(|deps| {
+            deps.replicas
+                .get(key)
+                .is_some_and(|set| set.contains(&connection))
+        });
+        if !is_replica {
+            return;
+        }
+        // Under `sync`, as an announcement: one that makes it the host again
+        // comes after this.
+        self.with_owner_sync(key, |_, sync, owner| {
+            if owner.is_some_and(|owner| owner.connection != connection) {
+                self.notify(
+                    connection,
+                    Message::FunctionRegistered {
+                        id: key.1.clone(),
+                        namespace: key.0.clone(),
+                        revision: sync.revision,
+                        local_dispatch: false,
+                        observers: Vec::new(),
+                    },
+                );
+            }
+        });
+        self.drop_entry_if_unused(key);
     }
 
     /// Records that `owner` is being told about `observer` at `revision` (the
@@ -2415,6 +2513,7 @@ mod tests {
             Arc::new(crate::worker_connections::WorkerConnectionRegistry::new()),
             Arc::downgrade(&invocations),
             owners,
+            Arc::default(),
         );
         let (namespace, function_id) = key();
         assert!(registry.route(&namespace, &function_id, None).is_ok());

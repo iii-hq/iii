@@ -230,6 +230,12 @@ pub enum WorkerNameConflict {
     /// by `idle_timeout_ms`) takes over on its own. A duplicate by mistake
     /// waits silently, so this is opt-in.
     Wait,
+    /// Replicas: every connection of this listener with the same name, in
+    /// the same namespace and with the same RBAC principal is one more
+    /// replica of one worker. They register the same functions, which the
+    /// engine routes to the replica with the fewest calls in flight, and
+    /// their identical observers of a worker-hosted source are one observer.
+    Share,
 }
 
 fn default_port() -> u16 {

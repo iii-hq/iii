@@ -4,6 +4,7 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
+pub(crate) mod replicas;
 pub mod traits;
 
 use std::{
@@ -374,6 +375,10 @@ pub struct WorkerConnection {
     pub function_ids: Arc<RwLock<HashSet<String>>>,
     pub external_function_ids: Arc<RwLock<HashSet<String>>>,
     pub invocations: Arc<RwLock<HashSet<Uuid>>>,
+    /// The invocations forwarded to this connection that it has not answered
+    /// yet (a subset of `invocations`, which also holds the calls it made):
+    /// the load the replicas of a function are balanced on.
+    pub(crate) executing: Arc<std::sync::Mutex<HashSet<Uuid>>>,
     pub runtime: Option<String>,
     pub version: Option<String>,
     pub connected_at: Timestamp,
@@ -451,6 +456,21 @@ pub struct WorkerConnection {
     /// The worker-name lease a `Reattach` moved to this connection, until its
     /// register keeps or releases it.
     pub(crate) moved_lease: Arc<std::sync::Mutex<Option<(String, String)>>>,
+    /// The `(namespace, worker_name)` this connection's register claimed or
+    /// shares, from the claim on (the registry gets the name later).
+    pub(crate) claimed_name: Arc<std::sync::Mutex<Option<(String, String)>>>,
+    /// Held while one of the connection's (un)registrations is handled: the
+    /// engine replaying one for it waits its turn.
+    pub(crate) registering: Arc<tokio::sync::Mutex<()>>,
+    /// The functions this connection registered with `delivery_hooks:
+    /// false`: no match or deliver hook in its code.
+    pub(crate) hookless_functions: Arc<std::sync::Mutex<HashSet<String>>>,
+    /// Drained (`engine::workers::drain`) until this instant: it joins no
+    /// function's replicas, hosts no observer another replica can, and gets
+    /// a call only when no other replica takes it. Past it, a connection
+    /// still open (its pod was not stopped after all) is a replica as
+    /// before.
+    pub(crate) draining_until: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
     /// When the peer last sent bytes (the connection's inbound reader keeps it).
     pub(crate) activity: Arc<crate::workers::worker::inbound::Activity>,
 }
@@ -479,6 +499,7 @@ impl WorkerConnection {
             id,
             channel,
             invocations: Arc::new(RwLock::new(HashSet::new())),
+            executing: Arc::default(),
             function_ids: Arc::new(RwLock::new(HashSet::new())),
             external_function_ids: Arc::new(RwLock::new(HashSet::new())),
             runtime: None,
@@ -512,6 +533,10 @@ impl WorkerConnection {
             routed_answers: Arc::new(crate::observer::RoutedAnswers::default()),
             pending_reattach: Arc::default(),
             moved_lease: Arc::default(),
+            claimed_name: Arc::default(),
+            registering: Arc::default(),
+            hookless_functions: Arc::default(),
+            draining_until: Arc::default(),
             activity: Arc::new(crate::workers::worker::inbound::Activity::new()),
         }
     }
@@ -522,6 +547,7 @@ impl WorkerConnection {
             id,
             channel,
             invocations: Arc::new(RwLock::new(HashSet::new())),
+            executing: Arc::default(),
             function_ids: Arc::new(RwLock::new(HashSet::new())),
             external_function_ids: Arc::new(RwLock::new(HashSet::new())),
             runtime: None,
@@ -555,6 +581,10 @@ impl WorkerConnection {
             routed_answers: Arc::new(crate::observer::RoutedAnswers::default()),
             pending_reattach: Arc::default(),
             moved_lease: Arc::default(),
+            claimed_name: Arc::default(),
+            registering: Arc::default(),
+            hookless_functions: Arc::default(),
+            draining_until: Arc::default(),
             activity: Arc::new(crate::workers::worker::inbound::Activity::new()),
         }
     }
@@ -624,8 +654,93 @@ impl WorkerConnection {
     /// Forgets `invocation_id`; `true` when it was this connection's.
     pub async fn remove_invocation(&self, invocation_id: &Uuid) -> bool {
         let removed = self.invocations.write().await.remove(invocation_id);
+        if crate::engine::shares_its_name(self) {
+            self.forget_executing(invocation_id);
+        }
         self.forget_inflight_depth(invocation_id);
         removed
+    }
+
+    /// Records that `invocation_id` was forwarded to this connection.
+    pub(crate) fn remember_executing(&self, invocation_id: Uuid) {
+        self.executing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(invocation_id);
+    }
+
+    pub(crate) fn forget_executing(&self, invocation_id: &Uuid) {
+        self.executing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(invocation_id);
+    }
+
+    /// Records what the connection's `registerfunction` of `function_id`
+    /// said of its match and deliver hooks (`None`: nothing, as `true`).
+    pub(crate) fn declare_delivery_hooks(&self, function_id: &str, hooks: Option<bool>) {
+        let mut hookless = self
+            .hookless_functions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if hooks == Some(false) {
+            hookless.insert(function_id.to_string());
+        } else {
+            hookless.remove(function_id);
+        }
+    }
+
+    /// Whether the connection registered `function_id` saying it has no
+    /// match or deliver hook.
+    pub(crate) fn has_no_delivery_hooks(&self, function_id: &str) -> bool {
+        self.hookless_functions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(function_id)
+    }
+
+    /// Whether `engine::workers::drain` drained the connection, and it has
+    /// not expired.
+    pub(crate) fn is_draining(&self) -> bool {
+        self.draining_until
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|until| std::time::Instant::now() < until)
+    }
+
+    /// Drains the connection until `until`, or later when a drain already
+    /// lasts longer.
+    pub(crate) fn drain_until(&self, until: std::time::Instant) {
+        let mut current = self
+            .draining_until
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *current = Some(current.map_or(until, |current| current.max(until)));
+    }
+
+    /// Whether `invocation_id` was forwarded to this connection, unanswered.
+    pub fn is_executing(&self, invocation_id: &Uuid) -> bool {
+        self.executing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(invocation_id)
+    }
+
+    /// How many invocations forwarded to this connection it has not answered.
+    pub(crate) fn executing_ids(&self) -> Vec<Uuid> {
+        self.executing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .copied()
+            .collect()
+    }
+
+    pub fn executing_count(&self) -> usize {
+        self.executing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 
     /// Records that `invocation_id`, forwarded to this connection, runs at
