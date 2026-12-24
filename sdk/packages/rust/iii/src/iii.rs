@@ -3961,8 +3961,9 @@ impl IIIClient {
     /// that names a function (`FUNCTION_NAMESPACE_CONFLICT`,
     /// `INVALID_ARGS_FORMAT`, `UNSUPPORTED`, or a code this SDK does not know)
     /// refuses that one registration: the connection stays open and every
-    /// other export keeps serving. A rejection of an unknown code that names
-    /// no function is fatal, the safe default.
+    /// other export keeps serving. A refusal by the session's permissions
+    /// (`WORKER_NAME_FORBIDDEN`, `NAMESPACE_FORBIDDEN`, `FORBIDDEN`) is fatal,
+    /// and so is an unknown code that names no function, the safe default.
     fn handle_registration_rejected(
         &self,
         code: String,
@@ -4013,10 +4014,12 @@ impl IIIClient {
                 }
             }
             (_, None) => {
-                tracing::error!(
-                    code = %code,
-                    "registration rejected with a code that names no function; treating as fatal"
-                );
+                if crate::error::session_refusal(&code).is_none() {
+                    tracing::error!(
+                        code = %code,
+                        "registration rejected with a code that names no function; treating as fatal"
+                    );
+                }
                 self.fail_registration_fatal(
                     code,
                     namespace,
@@ -6242,6 +6245,56 @@ mod tests {
             }
             Ok(())
         });
+    }
+
+    /// Only a conflict names an owner. A refusal by the session's permissions
+    /// is fatal and says what the session may not do.
+    #[test]
+    #[tracing_test::traced_test]
+    fn a_session_refusal_says_what_it_may_not_do_and_names_no_owner() {
+        for (code, worker_name, reason) in [
+            (
+                "WORKER_NAME_FORBIDDEN",
+                Some("ops"),
+                " for worker 'ops': this session may not use this worker name",
+            ),
+            (
+                "NAMESPACE_FORBIDDEN",
+                None,
+                ": this session may not use this namespace",
+            ),
+            (
+                "FORBIDDEN",
+                None,
+                ": this session may not register a worker",
+            ),
+        ] {
+            let iii = IIIClient::new("ws://localhost:1234");
+            iii.inner.running.store(true, Ordering::SeqCst);
+            let mut rejection = json!({ "type": "registrationrejected", "code": code,
+                                        "namespace": "orders", "owner_worker_id": "" });
+            if let Some(name) = worker_name {
+                rejection["worker_name"] = json!(name);
+            }
+            iii.handle_message(&rejection.to_string()).unwrap();
+            assert_eq!(iii.get_connection_state(), IIIConnectionState::Failed);
+            assert_eq!(
+                iii.fatal_error().unwrap().to_string(),
+                format!("registration rejected ({code}) in namespace 'orders'{reason}")
+            );
+        }
+        assert!(!logs_contain("a code that names no function"));
+        let conflict = Error::RegistrationRejected {
+            code: WORKER_NAMESPACE_CONFLICT.to_string(),
+            namespace: "orders".to_string(),
+            worker_name: Some("ops".to_string()),
+            function_id: None,
+            owner_worker_id: "w-1".to_string(),
+        };
+        assert_eq!(
+            conflict.to_string(),
+            "registration rejected (WORKER_NAMESPACE_CONFLICT) in namespace 'orders' by worker 'w-1'"
+        );
     }
 
     /// A rejection that names no function, with a code this SDK does not

@@ -63,9 +63,10 @@ func (e *InvocationError) Error() string {
 func (e *InvocationError) Unwrap() error { return e.cause }
 
 // RegistrationRejectedError is the terminal error the engine returns when a
-// worker's registration is refused for good, typically a WORKER_NAMESPACE_CONFLICT,
-// where another live worker already owns this name in the namespace. It is
-// delivered to every pending invocation and reported by [Client.FatalError];
+// worker's registration is refused for good: a WORKER_NAMESPACE_CONFLICT, where
+// another live worker already owns this name in the namespace, or a name or
+// namespace the session may not use (WORKER_NAME_FORBIDDEN, NAMESPACE_FORBIDDEN).
+// It is delivered to every pending invocation and reported by [Client.FatalError];
 // the worker stops and does not reconnect. Mirrors the Node/Python/Rust SDKs.
 //
 // Recover the details with errors.As:
@@ -75,23 +76,38 @@ func (e *InvocationError) Unwrap() error { return e.cause }
 type RegistrationRejectedError struct {
 	// Code is the rejection code, e.g. "WORKER_NAMESPACE_CONFLICT".
 	Code string
-	// Namespace is the namespace the conflict occurred in.
+	// Namespace is the namespace of the refused registration.
 	Namespace string
-	// WorkerName is the rejected worker name for a worker conflict.
+	// WorkerName is the refused worker name, when the engine sends it.
 	WorkerName string
 	// FunctionID is the rejected function id for a function conflict.
 	FunctionID string
-	// OwnerWorkerID is the id of the worker that already owns the name.
+	// OwnerWorkerID is the id of the worker that already owns the name, empty when
+	// the refusal is not a conflict.
 	OwnerWorkerID string
 }
 
+// sessionRefusals says what the session may not do, for the codes that refuse its
+// permissions. No other worker is involved, so the engine names no owner.
+var sessionRefusals = map[string]string{
+	"WORKER_NAME_FORBIDDEN": "use this worker name",
+	"NAMESPACE_FORBIDDEN":   "use this namespace",
+	"FORBIDDEN":             "register a worker",
+}
+
 func (e *RegistrationRejectedError) Error() string {
+	kind, name := "worker", e.WorkerName
 	if e.FunctionID != "" {
-		return fmt.Sprintf("iii: registration rejected (%s): function %q in namespace %q already owned by worker %s",
-			e.Code, e.FunctionID, e.Namespace, e.OwnerWorkerID)
+		kind, name = "function", e.FunctionID
 	}
-	return fmt.Sprintf("iii: registration rejected (%s): worker %q in namespace %q already owned by worker %s",
-		e.Code, e.WorkerName, e.Namespace, e.OwnerWorkerID)
+	reason := ""
+	if e.OwnerWorkerID != "" {
+		reason = " already owned by worker " + e.OwnerWorkerID
+	} else if refusal, ok := sessionRefusals[e.Code]; ok {
+		reason = ": this session may not " + refusal
+	}
+	return fmt.Sprintf("iii: registration rejected (%s): %s %q in namespace %q%s",
+		e.Code, kind, name, e.Namespace, reason)
 }
 
 // The codes of the stream errors: an [*InvocationError] with one of these Code values,

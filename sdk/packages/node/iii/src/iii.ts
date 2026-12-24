@@ -136,6 +136,7 @@ import {
   stripCaller,
 } from './observe-wire'
 import { ObserverHandleImpl, toObserverState } from './observer-handle'
+import { sessionRefusal } from './registration-rejection'
 import { Reporter, type ReporterLimits } from './reporter'
 import type { IStream } from './stream'
 import {
@@ -2512,6 +2513,8 @@ class Sdk implements IIIClient {
    *   other functions. Non-fatal -- log a warning and continue.
    * - {@link FUNCTION_REJECTIONS} on one function: only that function is
    *   refused. Non-fatal -- log an error and continue.
+   * - A code of {@link sessionRefusal}: the session may not use this name or
+   *   namespace. The engine closes the connection -- fatal, as a conflict is.
    * - Any other code: treated as fatal (safe default).
    */
   private onRegistrationRejected(init: {
@@ -2542,7 +2545,7 @@ class Sdk implements IIIClient {
     // Record it so callers can poll for the terminal cause (parity with the
     // Python/Rust SDKs); the connection also transitions to `failed` below.
     this.fatalError = error
-    if (init.code === WORKER_NAMESPACE_CONFLICT) {
+    if (init.code === WORKER_NAMESPACE_CONFLICT || sessionRefusal(init.code)) {
       this.logError('Registration rejected by engine', error)
     } else {
       this.logError(`Registration rejected by engine with unknown code "${init.code}"; treating as fatal`, error)

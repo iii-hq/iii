@@ -1351,7 +1351,10 @@ class III:
           Schema, an option it does not support). Non-fatal, like the above.
         * ``WORKER_NAMESPACE_CONFLICT`` -- another live worker already holds this
           ``(namespace, worker_name)``. The engine closes the connection. Fatal:
-          stop and do NOT reconnect. Any unknown code is treated as fatal too.
+          stop and do NOT reconnect.
+        * ``WORKER_NAME_FORBIDDEN``, ``NAMESPACE_FORBIDDEN``, ``FORBIDDEN`` --
+          the session may not use this name or namespace, or register at all.
+          Fatal, like the above. Any unknown code is treated as fatal too.
         """
         rejected = RegistrationRejectedMessage.model_validate(data)
         code = rejected.code
@@ -1388,14 +1391,7 @@ class III:
             worker_name=rejected.worker_name or "",
             owner_worker_id=rejected.owner_worker_id,
         )
-        log.error(
-            "Worker registration rejected (%s): namespace=%r worker_name=%r "
-            "owner_worker_id=%r. Fatal; not reconnecting.",
-            error.code,
-            error.namespace,
-            error.worker_name,
-            error.owner_worker_id,
-        )
+        log.error("Worker registration rejected: %s. Fatal; not reconnecting.", error)
         self._fatal_error = error
         # Stop first so the receive loop's ConnectionClosed handler (and any
         # pending reconnect loop) sees `_running is False` and gives up.
