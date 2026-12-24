@@ -909,7 +909,7 @@ impl FxGraphs {
                 if let Some(details) = &mut error.details {
                     details.remove("missing");
                     details.insert("missing_text".into(), Value::String(message.into()));
-                    details.insert("change".into(), Value::String("Use a function with known effects, or review the scope's Unknown grants.".into()));
+                    details.insert("change".into(), Value::String("Use a function with known effects. An entry under unknown in a tier admits a direct call only, while its chain has no known effect.".into()));
                 }
                 return error;
             }
