@@ -3996,7 +3996,7 @@ impl Engine {
     /// Close, then has the read loop exit and run the cleanup. The peer's
     /// answer to the Close is not waited for, so a worker that ignores it can
     /// neither keep its registrations nor go on calling functions. One that
-    /// stopped reading loses its session after [`REFUSAL_TIMEOUT`].
+    /// stopped reading loses its session within [`REFUSAL_TIMEOUT`].
     async fn refuse_connection(&self, worker: &WorkerConnection, messages: Vec<Message>) {
         // First: what it buffered, or sends while the refusal is queued, must
         // not be registered by the grace timer.
