@@ -1769,6 +1769,12 @@ impl EngineFunctionsWorker {
                         status: "cancelled".into(),
                         ..Default::default()
                     })
+                } else if self.engine.handover_completed(&handover_id) {
+                    Ok(WorkerHandoverResult {
+                        handover_id,
+                        status: "completed".into(),
+                        ..Default::default()
+                    })
                 } else {
                     Err(crate::engine::handover::not_found(&handover_id))
                 }

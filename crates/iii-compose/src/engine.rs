@@ -583,15 +583,22 @@ impl EngineClient {
         }
     }
 
-    /// Gives up a handover. `true` only when the engine says that nothing moved: with no answer
-    /// the name may be the replacement's, and stopping and starting the worker is right either way.
-    pub(crate) async fn cancel_handover(&self, id: &str) -> bool {
-        self.handover(
-            json!({ "action": "cancel", "handover_id": id }),
-            Duration::from_millis(CALL_TIMEOUT_MS),
-        )
-        .await
-        .is_ok()
+    /// Gives up a handover.
+    pub(crate) async fn cancel_handover(&self, id: &str) -> Cancelled {
+        let answer = self
+            .handover(
+                json!({ "action": "cancel", "handover_id": id }),
+                Duration::from_millis(CALL_TIMEOUT_MS),
+            )
+            .await;
+        match answer {
+            Ok(answer) if answer["status"] == "completed" => Cancelled::Moved,
+            Ok(_) => Cancelled::NothingMoved,
+            Err(iii_sdk::Error::Remote { code, .. }) if code == "HANDOVER_NOT_FOUND" => {
+                Cancelled::NotFound
+            }
+            Err(_) => Cancelled::Unknown,
+        }
     }
 
     /// Whether a worker named `container` is connected in `namespace`.
@@ -759,6 +766,20 @@ fn first_misplaced(
                 && !before.contains(entry)
         })
         .cloned()
+}
+
+/// What giving up a handover found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Cancelled {
+    NothingMoved,
+    /// The engine does not know the handover: it restarted, or the handover ran out. Who holds
+    /// the name now is not known.
+    NotFound,
+    /// The name is the replacement's: `complete` went through and its answer was lost, or the
+    /// replacement died before the old worker had answered its calls.
+    Moved,
+    /// The engine did not answer.
+    Unknown,
 }
 
 /// What a worker declares as its `isolation` (`III_ISOLATION` in its environment) to be the

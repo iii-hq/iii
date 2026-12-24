@@ -2088,7 +2088,7 @@ containers:
     std::fs::write(
         dir.join("workers/api/run.sh"),
         format!(
-            "echo $$ >> starts\necho \"$III_ISOLATION\" >> isolation\nif [ $(wc -l < starts) -eq 2 ]; then {second}; fi\nexec sleep 30\n"
+            "echo \"$III_ISOLATION\" >> isolation\necho $$ >> starts\nif [ $(wc -l < starts) -eq 2 ]; then {second}; fi\nexec sleep 30\n"
         ),
     )
     .unwrap();
@@ -2338,7 +2338,7 @@ async fn an_edit_of_two_start_first_workers_replaces_each_in_turn() {
     );
     let run = |second: &str| {
         format!(
-            "echo $$ >> starts\necho \"$III_ISOLATION\" >> isolation\necho \"$MODE\" >> modes\nif [ $(wc -l < starts) -eq 2 ]; then {second}; fi\nexec sleep 30\n"
+            "echo \"$III_ISOLATION\" >> isolation\necho $$ >> starts\necho \"$MODE\" >> modes\nif [ $(wc -l < starts) -eq 2 ]; then {second}; fi\nexec sleep 30\n"
         )
     };
     let dir = |name: &str| tmp.path().join("workers").join(name);

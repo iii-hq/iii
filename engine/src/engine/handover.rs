@@ -52,9 +52,14 @@ pub const HANDOVER_IN_PROGRESS: &str = "HANDOVER_IN_PROGRESS";
 pub const HANDOVER_NOT_FOUND: &str = "HANDOVER_NOT_FOUND";
 /// No replacement was ready to take the name in time.
 pub const HANDOVER_TIMEOUT: &str = "HANDOVER_TIMEOUT";
+/// The replacement left after taking the name and before all it registers applied.
+pub const HANDOVER_REPLACEMENT_LOST: &str = "HANDOVER_REPLACEMENT_LOST";
 
 /// What precedes the replacement's token in its `isolation`.
 pub(crate) const REPLACEMENT_PREFIX: &str = "handover:";
+
+/// How long a completed handover is still told apart from one that never moved.
+const REMEMBERED_FOR: Duration = Duration::from_secs(3600);
 
 /// How often a completing handover looks again.
 const POLL: Duration = Duration::from_millis(20);
@@ -209,6 +214,11 @@ impl Engine {
             .is_some_and(|open| open.replacement == Some(worker_id))
     }
 
+    /// Whether handover `id` moved its name, in the last hour.
+    pub(crate) fn handover_completed(&self, id: &str) -> bool {
+        self.completed_handovers.contains(id)
+    }
+
     /// Moves the name to the replacement once it has queued what it registers
     /// (within `wait`), then lets the previous connection finish the calls it
     /// is running (within `drain`).
@@ -222,7 +232,7 @@ impl Engine {
         let Some(previous) = self.move_name(&key, id, &replacement)? else {
             // It went away on its own: the name is the replacement's.
             self.worker_names_released.notify_waiters();
-            self.registrations_applied(&replacement).await;
+            self.registrations_applied(&key, &replacement).await?;
             return Ok(HandedOver {
                 previous: replacement.id,
                 current: replacement.id,
@@ -238,7 +248,7 @@ impl Engine {
             "Handing the worker name to its replacement"
         );
         self.worker_names_released.notify_waiters();
-        self.registrations_applied(&replacement).await;
+        self.registrations_applied(&key, &replacement).await?;
         // What the replacement no longer registers.
         self.observers
             .handed_over(previous.id, previous.reattach_token, replacement.id);
@@ -295,6 +305,12 @@ impl Engine {
             self.observers.hand_over(previous.id, replacement.id);
         }
         open.remove();
+        let (completed, id) = (self.completed_handovers.clone(), id.to_string());
+        completed.insert(id.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(REMEMBERED_FOR).await;
+            completed.remove(&id);
+        });
         Ok(previous)
     }
 
@@ -397,16 +413,32 @@ impl Engine {
         Some(if as_much { SETTLED } else { SETTLED_WITH_LESS })
     }
 
-    /// Waits until what `worker` had queued is registered, or it is gone. With no
+    /// Waits until what `worker` had queued is registered. An error when it left first:
+    /// what it did not register is still the previous worker's to serve. With no
     /// deadline: what has not applied still has only the previous worker to serve it,
     /// and a caller that gives up stops the replacement, which ends the wait.
-    async fn registrations_applied(&self, worker: &WorkerConnection) {
+    async fn registrations_applied(
+        &self,
+        key: &(String, String),
+        worker: &WorkerConnection,
+    ) -> Result<(), ErrorBody> {
         while matches!(
             self.namespace_states.get(&worker.id).as_deref(),
             Some(NamespaceState::Pending(..) | NamespaceState::Draining(..))
         ) {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
+        // Teardown leaves those states too, having applied nothing more.
+        if self.is_live(&worker.id) {
+            return Ok(());
+        }
+        Err(ErrorBody::new(
+            HANDOVER_REPLACEMENT_LOST,
+            format!(
+                "the replacement for worker '{}' in namespace '{}' left while it registered",
+                key.1, key.0
+            ),
+        ))
     }
 
     fn is_live(&self, worker_id: &Uuid) -> bool {

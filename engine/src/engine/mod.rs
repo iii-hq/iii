@@ -503,6 +503,8 @@ pub struct Engine {
     worker_names_released: Arc<tokio::sync::Notify>,
     /// The worker names being handed to a replacement (`engine::workers::handover`).
     handovers: Arc<DashMap<(String, String), handover::Handover>>,
+    /// The handovers that moved their name, so that a lost answer can be told apart.
+    completed_handovers: Arc<dashmap::DashSet<String>>,
     /// Namespace resolution state per WS connection, seeded by
     /// `begin_namespace_resolution` when the connection is accepted and dropped
     /// by `cleanup_worker`. A connection with no entry here (in-process
@@ -580,6 +582,7 @@ impl Engine {
             worker_name_owners: Arc::new(DashMap::new()),
             worker_names_released: Arc::new(tokio::sync::Notify::new()),
             handovers: Arc::new(DashMap::new()),
+            completed_handovers: Default::default(),
             namespace_states: Arc::new(DashMap::new()),
             namespace_grace_tasks: Arc::new(DashMap::new()),
             active_scope,

@@ -1513,7 +1513,7 @@ impl ObserverRegistry {
         }
     }
 
-    /// Whether `connection` hosts `(namespace, function_id)` now, or did until
+    /// Whether `connection` hosts `(namespace, function_id)` now, or did when
     /// the worker that hosts it now replaced it: it answers for the calls it
     /// was running then ([`Self::hand_over`]).
     fn hosts(&self, connection: Uuid, namespace: &str, function_id: &str) -> bool {
@@ -1522,7 +1522,11 @@ impl ObserverRegistry {
                 .get(&(namespace, function_id) as &dyn crate::function::FunctionKey)
                 .map(|owner| owner.0)
         });
-        owner.is_some_and(|owner| owner == connection || self.was_replaced_by(connection, owner))
+        owner.is_some_and(|owner| {
+            owner == connection
+                || (self.served_before(connection, namespace, function_id)
+                    && self.was_replaced_by(connection, owner))
+        })
     }
 
     /// The observers a host's match hook named for a call of `(namespace,
@@ -1884,14 +1888,16 @@ impl ObserverRegistry {
         // A target a worker connection hosts gets the event's payloads as
         // the JSON text every activation of the event shares; any other gets
         // its own values, moved out of the event when it is the last holder.
+        // Read once: the worker may take the observer over under another id.
+        let observer_id = observer.id_for_worker();
         let dispatch = match encoded_handler {
             Some(handler) => Dispatch::Encoded {
                 handler,
-                body: project_encoded(observer, &event, &activation_id),
+                body: project_encoded(observer, &observer_id, &event, &activation_id),
             },
             None => Dispatch::Value {
                 handler,
-                body: project_owned(observer, &mut event, &activation_id),
+                body: project_owned(observer, &observer_id, &mut event, &activation_id),
             },
         };
         let ctx = InvocationCtx::activation(
@@ -1903,7 +1909,7 @@ impl ObserverRegistry {
             },
             event.depth.saturating_add(1),
             Activation {
-                observer_id: observer.id_for_worker(),
+                observer_id,
                 activation_id: Some(activation_id),
             },
         );
@@ -2856,7 +2862,13 @@ impl Payload {
 /// stays whole.
 #[cfg(test)]
 fn project(observer: &Observer, completed: &Completed, activation_id: &str) -> Value {
-    payload(observer, completed, activation_id, None)
+    payload(
+        observer,
+        &observer.id_for_worker(),
+        completed,
+        activation_id,
+        None,
+    )
 }
 
 /// The target's first argument for the activation holding `completed`.
@@ -2866,11 +2878,12 @@ fn project(observer: &Observer, completed: &Completed, activation_id: &str) -> V
 /// field.
 fn project_owned(
     observer: &Observer,
+    observer_id: &str,
     completed: &mut Arc<Completed>,
     activation_id: &str,
 ) -> Value {
     let taken = Arc::get_mut(completed).map(Taken::from);
-    payload(observer, completed, activation_id, taken)
+    payload(observer, observer_id, completed, activation_id, taken)
 }
 
 /// The payload (the top-level fields plus what the observer captures that
@@ -2884,6 +2897,7 @@ fn project_owned(
 /// activations that take a value (see [`Payload::value`]).
 fn payload(
     observer: &Observer,
+    observer_id: &str,
     completed: &Completed,
     activation_id: &str,
     mut taken: Option<Taken>,
@@ -2899,7 +2913,7 @@ fn payload(
     }
     let capture = observer.capture;
     let mut envelope = Map::new();
-    envelope.insert("observer_id".into(), observer.id_for_worker().into());
+    envelope.insert("observer_id".into(), observer_id.into());
     envelope.insert("activation_id".into(), activation_id.into());
     envelope.insert("function_id".into(), completed.function.1.clone().into());
     envelope.insert("namespace".into(), completed.function.0.clone().into());
@@ -2947,7 +2961,12 @@ type EncodedReader = fn(&Completed) -> Option<Arc<str>>;
 /// [`payload`] as JSON text, for a target a worker connection hosts: the
 /// same value, with the event's payloads encoded once and shared by its
 /// activations instead of copied into each.
-fn project_encoded(observer: &Observer, completed: &Completed, activation_id: &str) -> EncodedJson {
+fn project_encoded(
+    observer: &Observer,
+    observer_id: &str,
+    completed: &Completed,
+    activation_id: &str,
+) -> EncodedJson {
     let shipped = |text: Option<Arc<str>>| match text {
         Some(text) => EncodedJson::shared(text),
         None => EncodedJson::of(&Value::Null),
@@ -2959,7 +2978,7 @@ fn project_encoded(observer: &Observer, completed: &Completed, activation_id: &s
     }
     let capture = observer.capture;
     let mut envelope = ObjectWriter::new();
-    observer.with_id_for_worker(|id| envelope.field("observer_id", &id));
+    envelope.field("observer_id", &observer_id);
     envelope.field("activation_id", &activation_id);
     envelope.field("function_id", &completed.function.1);
     envelope.field("namespace", &completed.function.0);
@@ -4831,7 +4850,12 @@ mod tests {
                 for capture in [CaptureSet::DEFAULT, every, none] {
                     let observer = observer(deliver, capture);
                     let mut text = String::new();
-                    let encoded = super::project_encoded(&observer, completed, "a-1");
+                    let encoded = super::project_encoded(
+                        &observer,
+                        &observer.id_for_worker(),
+                        completed,
+                        "a-1",
+                    );
                     encoded.write_to(&mut text);
                     assert_eq!(text.len(), encoded.len());
                     assert_eq!(
@@ -5501,7 +5525,8 @@ mod tests {
 
         for event in [&echoed, &plain] {
             let mut sent = String::new();
-            super::project_encoded(&observer, event, "a-1").write_to(&mut sent);
+            super::project_encoded(&observer, &observer.id_for_worker(), event, "a-1")
+                .write_to(&mut sent);
             assert_eq!(
                 serde_json::from_str::<Value>(&sent).unwrap(),
                 super::project(&observer, event, "a-1")

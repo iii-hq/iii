@@ -753,20 +753,42 @@ impl ObserverRegistry {
     /// running, and the observers of its functions get them.
     pub(crate) fn hand_over(&self, previous: Uuid, successor: Uuid) {
         self.successors.insert(successor, previous);
-        self.replaced.insert(previous, successor);
+        let served = self.deps.get().map(|deps| {
+            let owned = deps.function_owners.iter();
+            owned
+                .filter(|owner| owner.value().0 == previous)
+                .map(|owner| owner.key().clone())
+                .collect()
+        });
+        self.replaced
+            .insert(previous, (successor, served.unwrap_or_default()));
     }
 
     /// Whether `owner` replaced `connection`, itself or through the workers
     /// in between.
     pub(super) fn was_replaced_by(&self, connection: Uuid, owner: Uuid) -> bool {
         let mut current = connection;
-        while let Some(next) = self.replaced.get(&current).map(|next| *next) {
+        while let Some(next) = self.replaced.get(&current).map(|link| link.0) {
             if next == owner {
                 return true;
             }
             current = next;
         }
         false
+    }
+
+    /// Whether `connection`, replaced since, hosted `(namespace, function_id)`
+    /// when it was.
+    pub(super) fn served_before(
+        &self,
+        connection: Uuid,
+        namespace: &str,
+        function_id: &str,
+    ) -> bool {
+        self.replaced.get(&connection).is_some_and(|link| {
+            link.1
+                .contains(&(namespace.to_string(), function_id.to_string()))
+        })
     }
 
     /// `successor` has observed all it was going to: what `previous` still
@@ -1023,13 +1045,20 @@ impl ObserverRegistry {
     /// the disposal.
     pub fn connection_closed(self: &Arc<Self>, connection: Uuid, reattach_token: Uuid) {
         // What it had replaced is now replaced by its own successor.
-        if let Some((_, successor)) = self.replaced.remove(&connection) {
+        let relinking = self
+            .relinking
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, (successor, _))) = self.replaced.remove(&connection) {
+            #[cfg(test)]
+            super::interleave::point();
             for mut link in self.replaced.iter_mut() {
-                if *link == connection {
-                    *link = successor;
+                if link.0 == connection {
+                    link.0 = successor;
                 }
             }
         }
+        drop(relinking);
         self.observing_ended(connection, reattach_token);
     }
 
@@ -1980,6 +2009,53 @@ mod tests {
         observers.hand_over(b, c);
         observers.connection_closed(b, uuid::Uuid::new_v4());
         assert!(observers.was_replaced_by(a, c));
+    }
+
+    /// Two closes at once must not leave the first worker linked to one of them.
+    #[tokio::test]
+    async fn replaced_workers_closing_at_once_keep_the_first_one_linked() {
+        let engine = engine_with_functions();
+        let observers = &engine.observers;
+        for seed in 0..500u64 {
+            let [a, b, c, d] = [(); 4].map(|()| uuid::Uuid::new_v4());
+            observers.hand_over(a, b);
+            observers.hand_over(b, c);
+            observers.hand_over(c, d);
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|threads| {
+                for (n, closing) in [b, c].into_iter().enumerate() {
+                    let start = &start;
+                    threads.spawn(move || {
+                        crate::observer::interleave::enable(seed * 2 + n as u64 * 7919);
+                        start.wait();
+                        observers.connection_closed(closing, uuid::Uuid::new_v4());
+                    });
+                }
+            });
+            assert!(observers.was_replaced_by(a, d), "seed {seed}");
+        }
+    }
+
+    /// An ack kept from the previous host of a function is not the new one's answer.
+    #[tokio::test]
+    async fn an_ack_kept_from_the_previous_host_is_still_awaited_when_withdrawn() {
+        let engine = engine_with_functions();
+        let (worker, _socket) = test_support::worker(&engine);
+        engine
+            .observers
+            .observe(
+                &engine,
+                &worker,
+                test_support::request("obs", "test::src", "test::dst", None),
+            )
+            .await;
+        let observer = engine.observers.get("obs").expect("observed");
+        engine.observers.update(&observer, |flags| {
+            flags.owner_acked = true;
+            flags.ack_kept = true;
+        });
+        let (_, _, acked, _) = observer.take_announcement();
+        assert!(!acked);
     }
 
     /// An `observe` handled while its connection is being torn down joins

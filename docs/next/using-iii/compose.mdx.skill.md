@@ -371,7 +371,8 @@ Use it only for a worker that can run twice for a moment. A worker that listens 
 holds a lock, or keeps its data in a file cannot: `http` and `state` are examples. The worker's
 `pre_run` and `post_run` run while the other process serves. The two processes share one
 [configuration](#configuration-precedence): a worker that applies changes live gets the new values before
-the new process takes over, and the previous ones again if it fails.
+the new process takes over, and the previous ones again if it fails. Where there was no entry, the one
+the new process was started with stays.
 
 `order` applies to `compose::restart` with a `worker`, and to a worker restarted because its settings
 changed. Compose stops the worker first, and says so in its output, when the worker runs in a VM or
