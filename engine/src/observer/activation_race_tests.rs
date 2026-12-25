@@ -14,12 +14,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::{runtime::Handle, sync::mpsc};
 use uuid::Uuid;
 
 use super::{
-    Deliver, EngineObserver, Observer,
+    Deliver, EngineObserver, FunctionOptions, Observer,
     engine_owned::no_args,
     events::{
         ON_OBSERVERS_CHANGED, register_engine_event_sources,
@@ -28,10 +28,11 @@ use super::{
     interleave,
 };
 use crate::{
-    engine::{Engine, InvocationKind, Outbound},
-    function::FunctionChange,
-    protocol::{DEFAULT_NAMESPACE, Message, ObserverState},
+    engine::{Engine, EngineTrait, Handler, InvocationKind, Outbound, RegisterFunctionRequest},
+    function::{FunctionChange, FunctionResult},
+    protocol::{DEFAULT_NAMESPACE, Message, ObserverState, observe_codes},
     worker_connections::WorkerConnection,
+    workers::worker::{WorkerManagerConfig, rbac_config::RbacConfig, rbac_session::Session},
 };
 
 const SOURCE: &str = "test::src";
@@ -486,7 +487,8 @@ async fn the_active_of_an_observer_of_the_observers_is_told_after_it_joins() {
 
 /// Runs `step` at the `n`th point of this thread from now on. In an `observe`
 /// the first is in `publish`, the second before it reads again whether the
-/// function and the target are registered, the third after that.
+/// function and the target are registered, the third after that and before
+/// its checks, the fourth after them.
 fn at_point(n: usize, step: Box<dyn FnOnce()>) {
     interleave::once(move || match n {
         1 => step(),
@@ -566,7 +568,7 @@ async fn an_observer_whose_function_or_target_registers_after_the_read_goes_acti
         let (watcher, mut socket) = test_support::worker(&engine);
         let registering = engine.clone();
         let register = move || drop(test_support::capture(&registering, last));
-        at_point(3, Box::new(register));
+        at_point(4, Box::new(register));
         observe(&engine, &watcher, "o-1").await;
         let heard = [
             result("o-1", ObserverState::Pending),
@@ -590,12 +592,12 @@ async fn an_observer_whose_function_or_target_goes_away_after_the_read_is_not_ac
             let remove = move || removing.functions.remove(DEFAULT_NAMESPACE, last);
             if before {
                 let _ = test_support::capture(&engine, last);
-                at_point(3, Box::new(remove));
+                at_point(4, Box::new(remove));
             } else {
                 let registering = engine.clone();
                 let hook = async move {
                     let _ = test_support::capture(&registering, last);
-                    at_point(3, Box::new(remove));
+                    at_point(4, Box::new(remove));
                 };
                 *engine.observers.before_publish.lock().unwrap() = Some(Box::pin(hook));
             }
@@ -633,7 +635,7 @@ async fn an_engine_observer_whose_function_or_target_changes_after_the_read_foll
                 true => drop(test_support::capture(&changing, last)),
                 false => changing.functions.remove(DEFAULT_NAMESPACE, last),
             };
-            at_point(3, Box::new(change));
+            at_point(4, Box::new(change));
             let key = |id: &str| (DEFAULT_NAMESPACE.to_string(), id.to_string());
             let request = EngineObserver {
                 id: "e-1".into(),
@@ -715,10 +717,255 @@ async fn a_late_end_of_an_earlier_registration_hides_no_function() {
             let (ended, observers) = (FunctionChange::Unregistered, &telling.observers);
             observers.on_function_change(ended, DEFAULT_NAMESPACE, late);
         };
-        at_point(3, Box::new(tell));
+        at_point(4, Box::new(tell));
         observe(&engine, &watcher, "o-1").await;
         let observer = engine.observers.get("o-1").unwrap();
         assert_eq!(observer.state(), ObserverState::Active, "{late}");
         assert_eq!(routed(&engine), 1, "{late}");
+    }
+}
+
+/// Registers `id` as the engine does for a worker: its options first.
+fn register(engine: &Engine, id: &str, options: FunctionOptions, format: Value, metadata: Value) {
+    engine.observers.set_options(DEFAULT_NAMESPACE, id, options);
+    let request = RegisterFunctionRequest {
+        function_id: id.to_owned(),
+        description: None,
+        request_format: Some(format),
+        response_format: None,
+        metadata: Some(metadata),
+    };
+    let handler = Handler::new(|_: Value| async { FunctionResult::Success(None) });
+    engine.register_function_handler(request, handler);
+}
+
+/// A session that may use the functions with `"public": true` alone.
+fn session(engine: &Arc<Engine>) -> Session {
+    let rules = json!({ "expose_functions": [{ "metadata": { "public": true } }] });
+    let rbac: RbacConfig = serde_json::from_value(rules).unwrap();
+    Session {
+        engine: engine.clone(),
+        config: Arc::new(WorkerManagerConfig {
+            rbac: Some(rbac),
+            ..WorkerManagerConfig::default()
+        }),
+        ip_address: "127.0.0.1".into(),
+        session_id: Uuid::new_v4(),
+        namespaces: Default::default(),
+        allowed_functions: Vec::new(),
+        forbidden_functions: Vec::new(),
+        allow_function_registration: true,
+        context: Value::Null,
+        function_registration_prefix: None,
+        fx_seal: None,
+    }
+}
+
+/// The checks of a registration hold also for a function or a target that
+/// registers during the `observe`, at each moment of it: before it is
+/// published (`0`), then at each point.
+#[tokio::test]
+async fn a_registration_during_an_observe_is_checked_like_every_other() {
+    let args = |args_format| FunctionOptions {
+        args_format: Some(args_format),
+        ..FunctionOptions::default()
+    };
+    let unobservable = FunctionOptions {
+        observable: false,
+        ..FunctionOptions::default()
+    };
+    let open = FunctionOptions::default;
+    let numbers = json!({ "type": "object", "properties": { "n": { "type": "integer" } } });
+    let (public, internal) = (json!({ "public": true }), json!({}));
+    let forbidden = observe_codes::FORBIDDEN;
+    let cases = [
+        (
+            "observable",
+            SOURCE,
+            unobservable,
+            &public,
+            observe_codes::NOT_OBSERVABLE,
+        ),
+        (
+            "args",
+            SOURCE,
+            args(numbers.clone()),
+            &public,
+            observe_codes::INVALID_ARGS,
+        ),
+        (
+            "filter path",
+            SOURCE,
+            open(),
+            &public,
+            observe_codes::INVALID_FILTER_PATH,
+        ),
+        (
+            "function of the session",
+            SOURCE,
+            open(),
+            &internal,
+            forbidden,
+        ),
+        (
+            "target of the session",
+            TARGET,
+            open(),
+            &internal,
+            forbidden,
+        ),
+        (
+            "private target",
+            TARGET,
+            FunctionOptions::private(),
+            &public,
+            forbidden,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (check, changes, options, metadata, code) in cases {
+        for moment in 0..=4 {
+            let engine = Arc::new(Engine::new());
+            for id in [SOURCE, TARGET] {
+                let options = match check {
+                    "args" if id == SOURCE => args(json!({ "type": "object" })),
+                    _ => open(),
+                };
+                register(&engine, id, options, numbers.clone(), public.clone());
+            }
+            let (mut watcher, mut socket) = test_support::worker(&engine);
+            watcher.session = Some(Arc::new(session(&engine)));
+            let (registering, options, metadata) =
+                (engine.clone(), options.clone(), metadata.clone());
+            let format = json!({ "type": "object", "additionalProperties": false });
+            let change = move || register(&registering, changes, options, format, metadata);
+            match moment {
+                0 => {
+                    let hook = Box::pin(async move { change() });
+                    *engine.observers.before_publish.lock().unwrap() = Some(hook);
+                }
+                n => at_point(n, Box::new(change)),
+            }
+            let filters = (check == "filter path").then(|| json!({ "input.n": { "$eq": 1 } }));
+            let mut request = test_support::request("o-1", SOURCE, TARGET, filters);
+            request.source.args = (check == "args").then(|| json!({ "n": "one" }));
+            engine.observers.observe(&engine, &watcher, request).await;
+
+            let observer = engine.observers.get("o-1");
+            let reason = observer.as_ref().and_then(|o| o.reason()).map(|e| e.code);
+            let state = told(&mut socket).pop().map(|(_, _, state)| state);
+            let found = (state, reason.as_deref(), routed(&engine));
+            if found != (Some(ObserverState::Error), Some(code), 0) {
+                wrong.push(format!("{check}, moment {moment}: {found:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "not refused:\n{}", wrong.join("\n"));
+}
+
+/// The function goes away between the read and the checks, and takes its
+/// options with it: what they no longer allow is no refusal.
+#[tokio::test]
+async fn a_function_that_goes_away_during_the_checks_refuses_no_observer() {
+    let engine = Arc::new(Engine::new());
+    let _ = test_support::capture(&engine, TARGET);
+    let options = FunctionOptions {
+        args_format: Some(json!({ "type": "object" })),
+        ..FunctionOptions::default()
+    };
+    engine
+        .observers
+        .set_options(DEFAULT_NAMESPACE, SOURCE, options);
+    let _ = test_support::capture(&engine, SOURCE);
+    let (watcher, mut socket) = test_support::worker(&engine);
+    let going = engine.clone();
+    let go = move || {
+        let key = (DEFAULT_NAMESPACE.to_string(), SOURCE.to_string());
+        going.functions.functions.remove(&key);
+        let none = FunctionOptions::default();
+        going.observers.set_options(DEFAULT_NAMESPACE, SOURCE, none);
+    };
+    at_point(3, Box::new(go));
+    let mut request = test_support::request("o-1", SOURCE, TARGET, None);
+    request.source.args = Some(json!({ "n": 1 }));
+    engine.observers.observe(&engine, &watcher, request).await;
+    // Its event comes last.
+    let observers = &engine.observers;
+    observers.on_function_change(FunctionChange::Unregistered, DEFAULT_NAMESPACE, SOURCE);
+    let heard = told(&mut socket);
+    assert_eq!(heard.last().unwrap().2, ObserverState::Pending, "{heard:?}");
+}
+
+/// The function is replaced by one that takes observers after the checks of
+/// the one before: the refusal is about a function that is gone.
+#[tokio::test]
+async fn a_function_replaced_after_its_checks_refuses_no_observer() {
+    let engine = Arc::new(Engine::new());
+    let _ = test_support::capture(&engine, SOURCE);
+    let _ = test_support::capture(&engine, TARGET);
+    let key = (DEFAULT_NAMESPACE.to_string(), SOURCE.to_string());
+    let open = engine.functions.functions.get(&key).unwrap().clone();
+    let unobservable = FunctionOptions {
+        observable: false,
+        ..FunctionOptions::default()
+    };
+    let (watcher, mut socket) = test_support::worker(&engine);
+    let changing = engine.clone();
+    let hook = async move {
+        let format = json!({ "type": "object" });
+        register(&changing, SOURCE, unobservable, format, json!({}));
+        let replacing = changing.clone();
+        let replace = move || {
+            let options = FunctionOptions::default();
+            let observers = &replacing.observers;
+            observers.set_options(DEFAULT_NAMESPACE, SOURCE, options);
+            replacing.functions.functions.insert(key, open);
+        };
+        at_point(4, Box::new(replace));
+    };
+    *engine.observers.before_publish.lock().unwrap() = Some(Box::pin(hook));
+    observe(&engine, &watcher, "o-1").await;
+    // Its event comes last.
+    let observers = &engine.observers;
+    observers.on_function_change(FunctionChange::Registered, DEFAULT_NAMESPACE, SOURCE);
+    let heard = told(&mut socket);
+    assert_eq!(heard, [result("o-1", ObserverState::Active)]);
+    assert_eq!(routed(&engine), 1);
+}
+
+/// The engine hears that its own observer was refused, whenever that is.
+#[tokio::test]
+async fn an_engine_observer_refused_during_its_creation_is_an_error() {
+    let private = FunctionOptions::private();
+    let unobservable = FunctionOptions {
+        observable: false,
+        ..FunctionOptions::default()
+    };
+    let cases = [
+        (SOURCE, unobservable, observe_codes::NOT_OBSERVABLE),
+        (TARGET, private, observe_codes::FORBIDDEN),
+    ];
+    for (changes, options, code) in cases {
+        let engine = Arc::new(Engine::new());
+        for id in [SOURCE, TARGET] {
+            let _ = test_support::capture(&engine, id);
+        }
+        let changing = engine.clone();
+        let format = json!({ "type": "object" });
+        let change = move || register(&changing, changes, options, format, json!({}));
+        at_point(1, Box::new(change));
+        let key = |id: &str| (DEFAULT_NAMESPACE.to_string(), id.to_string());
+        let request = EngineObserver {
+            id: "e-1".into(),
+            function: key(SOURCE),
+            args: no_args(),
+            filters: None,
+            target: key(TARGET),
+            deliver: Deliver::Payload,
+            metadata: None,
+        };
+        let refused = engine.observers.observe_as_engine(request);
+        assert_eq!(refused.unwrap_err().code, code, "{changes}");
+        assert_eq!(routed(&engine), 0, "{changes}");
     }
 }

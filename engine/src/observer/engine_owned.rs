@@ -237,6 +237,11 @@ impl ObserverRegistry {
             ));
         }
         self.catch_up(&observer);
+        if observer.state() == ObserverState::Error
+            && let Some(error) = observer.reason()
+        {
+            return Err(error);
+        }
         tracing::debug!(
             observer_id = %observer.id,
             function_id = %observer.function.1,

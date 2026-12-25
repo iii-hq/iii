@@ -2430,7 +2430,7 @@ impl ObserverRegistry {
     /// Every registration is checked afresh: the new registration may come
     /// from another worker, with other formats, under RBAC that sees it
     /// differently (an `expose_functions` rule on its metadata).
-    fn check_on_registration(
+    pub(super) fn check_on_registration(
         &self,
         observer: &Arc<Observer>,
         options: Option<&FunctionOptions>,

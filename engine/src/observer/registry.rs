@@ -797,22 +797,36 @@ impl ObserverRegistry {
     }
 
     /// Reads again whether the function and the target of `observer`, just
-    /// published, are registered: an event between the checks of its `observe`
-    /// and its publication did not reach it. Read under its status lock, that
-    /// is newer than every event before it, and a change after it has an event
-    /// that finds the observer.
+    /// published, are registered, and makes the checks of a registration: an
+    /// event between the checks of its `observe` and its publication did not
+    /// reach it. Read under its status lock, that is newer than every event
+    /// before it, and a change after it has an event that finds the observer.
     pub(super) fn catch_up(&self, observer: &Arc<Observer>) {
         let handler = |key: &FnKey| self.deps.get()?.functions.get_handler(&key.0, &key.1);
         #[cfg(test)]
         super::interleave::point();
         let function = handler(&observer.function);
+        let target = handler(&observer.target);
+        #[cfg(test)]
+        super::interleave::point();
+        let function_refused = function.as_ref().and_then(|_| {
+            let entry = self.function_entry(&observer.function);
+            let options = entry.and_then(|entry| entry.options());
+            self.check_on_registration(observer, options.as_ref()).err()
+        });
+        let target_refused = target.as_ref().and_then(|_| {
+            self.check_session_allows(observer, &observer.target)
+                .and_then(|()| self.check_target_invocable(&observer.target))
+                .err()
+        });
         // After the read: a worker claims a function before it registers it.
         let acked = self.acked_by_default(&observer.function);
         #[cfg(test)]
         super::interleave::point();
         self.update_with_fx(observer, |flags| {
-            // `acked` is about the function that was read. Another one there
-            // now has an event of its own.
+            // The checks and `acked` are about the functions that were read.
+            // Another one there now has an event, and checks, of its own.
+            let mut refused = None;
             if same_registration(&handler(&observer.function), &function) {
                 // It joined the function before the claim. Once announced to
                 // the worker that claimed it, only the ack counts.
@@ -820,8 +834,15 @@ impl ObserverRegistry {
                     flags.owner_acked = acked;
                 }
                 flags.function_available = function.is_some();
+                refused = function_refused;
             }
-            flags.target_available = handler(&observer.target).is_some();
+            if same_registration(&handler(&observer.target), &target) {
+                flags.target_available = target.is_some();
+                refused = refused.or(target_refused);
+            }
+            if flags.failed.is_none() {
+                flags.failed = refused.map(Arc::new);
+            }
         });
     }
 
