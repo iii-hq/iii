@@ -1000,8 +1000,10 @@ impl ObserverRegistry {
         // An `observe` handled after an earlier grace period ended closes the
         // connection again: what that period recorded waits with the rest. It
         // stays in the expired record too, until a `Reattach` succeeds, for
-        // one that looked for this record just before it was filed.
-        if let Some(expired) = self.expired.get(&connection)
+        // one that looked for this record just before it was filed. A record
+        // still waiting took it when it was filed.
+        if matches!(entry, Entry::Vacant(_))
+            && let Some(expired) = self.expired.get(&connection)
             && expired.until > Instant::now()
         {
             disposed.extend(expired.disposed.iter().cloned());
@@ -1187,8 +1189,6 @@ impl ObserverRegistry {
         if let Some(timer) = &departed.timer {
             timer.abort();
         }
-        // The claimed record holds what an earlier grace period recorded.
-        self.expired.remove(&previous);
         #[cfg(test)]
         super::interleave::point();
         // `Held` hashes and compares the observer's address, which never
@@ -1276,6 +1276,8 @@ impl ObserverRegistry {
                 .remember(connection, id, record.reason, record.until, false);
         }
         self.restore_disposals(connection, departed.disposed);
+        #[cfg(test)]
+        super::interleave::point();
         // Another close since the claim may have saved some of them in a
         // record of its own before they were taken. That record stays: its
         // grace period ends the observers it was filed for.
@@ -1284,6 +1286,14 @@ impl ObserverRegistry {
             .get(&previous)
             .map(|later| later.disposed.clone());
         self.restore_disposals(connection, since.unwrap_or_default());
+        // If that grace period has ended too, they are in the expired record,
+        // filed before the other one went. What an earlier grace period
+        // recorded is in the claimed record as well.
+        if let Some((_, expired)) = self.expired.remove(&previous)
+            && expired.until > Instant::now()
+        {
+            self.restore_disposals(connection, expired.disposed);
+        }
         let hook = new_connection.session.as_ref().and_then(|session| {
             let hook = session
                 .config
@@ -2051,14 +2061,15 @@ mod tests {
         ExpiredRecord,
         EndingGrace,
         EndingGraceUnclosed,
+        SecondGrace,
     }
 
     /// Closes a connection a second time, as an `observe` handled late does,
     /// while another thread reattaches it or ends its first grace period; or
-    /// ends that period while another thread reattaches the connection. The
-    /// next connection must hear the disposal, and an observer it took over
-    /// must not stay suspended. Threads pause at random where one hands the
-    /// disposals to the other.
+    /// ends that period, or the second close's, while another thread
+    /// reattaches the connection. The next connection must hear the disposal,
+    /// and an observer it took over must not stay suspended. Threads pause at
+    /// random where one hands the disposals to the other.
     fn race_a_second_close(disposal: DisposalIn) {
         use std::sync::Barrier;
 
@@ -2090,7 +2101,7 @@ mod tests {
                     "the observer fired 1 times, its max_fires",
                 );
             };
-            if disposal == DisposalIn::Tombstone {
+            if matches!(disposal, DisposalIn::Tombstone | DisposalIn::SecondGrace) {
                 registry.connection_closed(first.id, first.reattach_token);
                 dispose();
             } else {
@@ -2121,6 +2132,9 @@ mod tests {
                         registry.grace_elapsed(first.id);
                     } else {
                         registry.connection_closed(first.id, first.reattach_token);
+                    }
+                    if disposal == DisposalIn::SecondGrace {
+                        registry.grace_elapsed(first.id);
                     }
                 });
                 scope.spawn(|| {
@@ -2186,6 +2200,44 @@ mod tests {
     #[test]
     fn a_reattach_racing_the_end_of_the_grace_period_keeps_its_disposals() {
         race_a_second_close(DisposalIn::EndingGraceUnclosed);
+    }
+
+    #[test]
+    fn a_reattach_racing_the_end_of_a_second_grace_period_keeps_its_disposals() {
+        race_a_second_close(DisposalIn::SecondGrace);
+    }
+
+    /// Each `observe` handled after its connection's teardown closes the
+    /// connection again. The disposals of an earlier grace period wait in the
+    /// record once, however many follow.
+    #[tokio::test]
+    async fn repeated_closes_keep_each_expired_disposal_once() {
+        let engine = engine_with_functions();
+        let registry = engine.observers.clone();
+        let (first, _socket) = test_support::worker(&engine);
+        let gone = test_support::request("gone", "test::src", "test::dst", None);
+        test_support::observe_request(&engine, &first, gone).await;
+        registry.dispose(
+            &registry.get("gone").unwrap(),
+            observe_codes::MAX_FIRES,
+            "the observer fired 1 times, its max_fires",
+        );
+        first.cleanup_claimed.store(true, Ordering::SeqCst);
+        registry.connection_closed(first.id, first.reattach_token);
+        registry.grace_elapsed(first.id);
+        for n in 0..5 {
+            let late = test_support::request(&format!("late-{n}"), "test::src", "test::dst", None);
+            registry.observe(&engine, &first, late).await;
+        }
+        let kept: Vec<String> = registry
+            .departed
+            .get(&first.id)
+            .unwrap()
+            .disposed
+            .iter()
+            .map(|(id, _)| id.to_string())
+            .collect();
+        assert_eq!(kept, ["gone"]);
     }
 
     /// A `Reattach` can move an observer before the second close withdrew it
