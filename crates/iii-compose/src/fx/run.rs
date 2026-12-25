@@ -49,7 +49,7 @@ use super::judge::{
     Found, Handlers, Project, Ran as RanLines, Scanned, Thing, covers, does, explain_in_doubt,
     judge, judge_in_doubt, kind_of, project_of, seen_of, with_no_count,
 };
-use super::list::{Checked, Fault, build_list, called, interface_of, own_items};
+use super::list::{Checked, Fault, build_list, called, interface_of, own_items, some_of};
 use super::places::{Given, resolve_addresses, resolve_paths};
 use super::refusals::{self, Reasons, Refusals};
 use super::repeat::Repeat;
@@ -795,7 +795,7 @@ fn not_shown(scan: &Scan) -> Vec<String> {
             limit.file,
             limit.line,
             limit.why,
-            functions.join(", ")
+            some_of(&functions)
         )
     });
     let doubts = doubts.chain(limits);

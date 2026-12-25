@@ -1169,7 +1169,7 @@ pub(super) fn numbers_of(spans: &str) -> BTreeSet<u32> {
 }
 
 /// At most five texts, joined: `a, b, c, d, e and 2 more`.
-fn some_of(texts: &[String]) -> String {
+pub(super) fn some_of(texts: &[String]) -> String {
     let shown = texts.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
     match texts.len().saturating_sub(5) {
         0 => shown,

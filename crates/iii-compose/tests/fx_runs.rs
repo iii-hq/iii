@@ -5223,6 +5223,78 @@ fn a_private_function_whose_code_the_scan_does_not_find() {
     assert!(not_seen.iter().any(|text| text == why), "{not_seen:?}");
 }
 
+/// `add` keeps `save` in a list, and the scan does not know which code runs it. `w::a` calls the
+/// private `w::p`, which reads the list.
+#[test]
+fn a_function_that_the_code_keeps_in_a_list() {
+    let source = |read: &str| {
+        Source::new(&format!(
+            "const all = []\n\
+             async function save(input) {{\n\
+             \x20 await keep(input) // save\n\
+             }}\n\
+             function add(put) {{\n\
+             \x20 all.push(put) // kept\n\
+             }}\n\
+             add(save)\n\
+             iii.registerFunction('w::p', async (input) => {read}, {{ private: true }})\n\
+             iii.onObserverAdded('w::p', async (observer) => {{\n\
+             \x20 await keep(observer) // added\n\
+             }})\n\
+             iii.registerFunction('w::a', async (input) => {{\n\
+             \x20 await iii.trigger({{ function_id: 'w::p', payload: input }})\n\
+             }})\n\
+             iii.registerFunction('w::b', async (input) => {read}) // own\n"
+        ))
+    };
+    let with = |read| {
+        let a = did("w::a", &["w::p"]).sends("w::p");
+        let one = run(FIRST, vec![a, did("w::b", &["own"]), refused("w::p")]);
+        check(&source(read), &[one.private(&["w::p"])])
+    };
+    let of = |checked: &Checked| ["w::a", "w::p", "w::b"].map(|id| grade_and_not_seen(checked, id));
+    let kept = "w.ts:10: the code gets a function for the parameter `put`, and the scan does not \
+                follow what runs it";
+
+    // No reader runs `save`. `w::p` is `declared` for the line of its hook, and `w::a` is not.
+    let checked = with("all.length");
+    let [a, p, b] = of(&checked);
+    assert_eq!(
+        [&*a.0, &*p.0, &*b.0],
+        ["confirmed", "declared", "confirmed"]
+    );
+    assert!(!checked.warnings.iter().any(|text| text.contains(kept)));
+
+    // Each reader can run it, and so can the function that calls one.
+    let checked = with("all[0](input)");
+    let [a, p, b] = of(&checked);
+    assert_eq!([&*a.0, &*p.0, &*b.0], ["declared"; 3]);
+    let why = "it calls w::p, a private function, and the scan does not follow each function that \
+               that one can run";
+    assert_eq!(a.1, [why]);
+    for of in [p, b] {
+        assert!(of.1.iter().any(|text| text == kept), "{of:?}");
+    }
+    has_warning(&checked, &[kept, ": at most `declared`: `w::b`, `w::p`."]);
+    assert_eq!(checked.error_texts(), [""; 0]);
+}
+
+/// The warning has at most five of the functions that read the list.
+#[test]
+fn many_functions_that_read_a_list() {
+    let mut source = "const all = []\n\
+                      function save(input) { return input }\n\
+                      function add(put) { all.push(put) }\n\
+                      add(save)\n"
+        .to_string();
+    for at in 0..7 {
+        source += &format!("iii.registerFunction('w::r{at}', async (input) => all[{at}](input))\n");
+    }
+    let checked = check(&Source::new(&source), &[run(FIRST, vec![])]);
+    let functions = "`w::r0`, `w::r1`, `w::r2`, `w::r3`, `w::r4` and 2 more.";
+    has_warning(&checked, &["w.ts:7: ", functions]);
+}
+
 /// `w::a` does not wait: `w::p` goes on in the step of the next case, and writes there.
 #[test]
 fn a_private_function_that_goes_on_after_the_answer() {
