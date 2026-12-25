@@ -1988,9 +1988,6 @@ impl ObserverRegistry {
             if self.function_entry(key).is_none() {
                 continue;
             }
-            for observer in &withdrawn {
-                observer.cancel_ack_timer();
-            }
             self.with_owner_sync(key, |entry, sync, owner| {
                 let acked = !owner.is_some_and(|owner| owner.speaks_observe);
                 for observer in withdrawn {
@@ -2002,6 +1999,7 @@ impl ObserverRegistry {
                     if !away {
                         continue;
                     }
+                    observer.cancel_ack_timer();
                     self.tell_owner_removed(entry, sync, observer);
                     self.update(observer, |flags| {
                         if !flags.observing_connected {
@@ -2061,6 +2059,12 @@ impl ObserverRegistry {
 
     fn announce_on_return(self: &Arc<Self>, observer: &Arc<Observer>) {
         self.with_owner_sync(&observer.function, |_entry, sync, _owner| {
+            // Moved by a `Reattach` before its connection's close withdrew it:
+            // its owner still has it, and no later one waits behind it.
+            if observer.with_flags(|flags| flags.returning && flags.announced.is_some()) {
+                self.update(observer, |flags| flags.returning = false);
+                return;
+            }
             let returning = observer.with_flags(|flags| {
                 flags.returning
                     && flags.observing_connected

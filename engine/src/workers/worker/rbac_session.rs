@@ -112,6 +112,12 @@ fn warn_removed_fields(result: &Value, warned: &std::sync::atomic::AtomicBool) {
 const PAGE_PREFIX: &str = "page:";
 
 impl Session {
+    /// Whether this session may declare `namespace`: any namespace when the
+    /// auth result has no `namespaces`, otherwise only one of its keys.
+    pub(crate) fn may_declare_namespace(&self, namespace: &str) -> bool {
+        self.namespaces.is_empty() || self.namespaces.contains_key(namespace)
+    }
+
     /// Both lists constrain the stored name. A page name needs an explicit
     /// grant: either the exact name or a prefix starting with `page:`.
     pub(crate) fn may_hold_worker_name(&self, name: &str) -> bool {
@@ -146,7 +152,7 @@ impl Session {
             .get("namespace")
             .and_then(Value::as_str)
             .unwrap_or(DEFAULT_NAMESPACE);
-        if !self.namespaces.is_empty() && !self.namespaces.contains_key(namespace) {
+        if !self.may_declare_namespace(namespace) {
             let mut permitted: Vec<&str> = self.namespaces.keys().map(String::as_str).collect();
             permitted.sort_unstable();
             return Some((

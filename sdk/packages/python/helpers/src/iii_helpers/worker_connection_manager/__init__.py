@@ -53,10 +53,10 @@ class AuthResult(BaseModel):
         worker_names: Worker names the session may register under on
             ``engine::workers::register``, matched exactly. ``None`` skips this check.
             Names that start with ``page:`` still need a grant here or in
-            ``worker_name_prefixes``. An empty list allows no name: a registration that names a worker is refused with
-            ``WORKER_NAME_FORBIDDEN``. Engines without this field ignore it and allow any
-            name: every release and prerelease published so far, 0.28.1 included.
-            Enforcement starts with the first release that includes it.
+            ``worker_name_prefixes``. An empty list allows no name: a registration that
+            names a worker is refused with ``WORKER_NAME_FORBIDDEN``. Engines without this
+            field ignore it and allow any name: every release and prerelease published so
+            far, 0.28.1 included. Enforcement starts with the first release that includes it.
         worker_name_prefixes: Literal, case-sensitive prefixes. The worker name must start
             with one of them. ``None`` skips this check. An empty list allows no name, and an
             empty prefix matches nothing. If ``worker_names`` is also set, the name must match

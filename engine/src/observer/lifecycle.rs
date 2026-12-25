@@ -483,8 +483,8 @@ pub(crate) struct Expired {
 #[derive(Default)]
 pub(crate) struct ExpiredOrder {
     pub queue: std::collections::VecDeque<(Instant, Uuid, usize)>,
-    /// Observers counted in `queue`; a record a reattach or another close
-    /// consumed still counts until its entry is dropped.
+    /// Observers counted in `queue`; a record a reattach consumed or a
+    /// later grace period replaced still counts until its entry is dropped.
     pub held: usize,
 }
 
@@ -1321,6 +1321,18 @@ impl ObserverRegistry {
         self.transition_locked(observer, &mut status, change, tell)
     }
 
+    /// Suspends `observer` because `connection` closed, telling nobody: the
+    /// connection that would hear it is gone. Does nothing once a `Reattach`
+    /// moved the observer to another connection, read under the same lock.
+    pub(super) fn suspend(&self, observer: &Arc<Observer>, connection: Uuid) -> Option<Transition> {
+        let mut status = observer.status.write();
+        if status.observing.connection != connection {
+            return None;
+        }
+        let change = |flags: &mut Flags| flags.observing_connected = false;
+        self.transition_locked(observer, &mut status, change, false)
+    }
+
     /// [`Self::transition_telling`] under the status lock the caller holds.
     fn transition_locked(
         &self,
@@ -1441,6 +1453,33 @@ impl ObserverRegistry {
                 flags.disposed = Some(reason);
             }
         });
+    }
+
+    /// [`Self::dispose`] at the end of `connection`'s grace period, if
+    /// `observer` still waits for it. A `Reattach` may have moved it to
+    /// another connection meanwhile, read under the same lock.
+    pub(super) fn dispose_suspended(
+        &self,
+        observer: &Arc<Observer>,
+        connection: Uuid,
+        code: &str,
+        message: &str,
+    ) {
+        let transition = {
+            let mut status = observer.status.write();
+            if status.observing.connection != connection
+                || status.flags.observing_connected
+                || status.flags.disposed.is_some()
+            {
+                return;
+            }
+            let reason = Arc::new(ErrorBody::new(code, message));
+            let change = |flags: &mut Flags| flags.disposed = Some(reason);
+            self.transition_locked(observer, &mut status, change, true)
+        };
+        if let Some(transition) = transition {
+            self.settle(observer, transition);
+        }
     }
 
     /// Disposes `observer` at the request of whoever observes with it (its

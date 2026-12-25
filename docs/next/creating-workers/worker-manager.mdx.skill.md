@@ -355,8 +355,9 @@ Omitting a list or returning `null` skips that list's check. With neither list, 
 use any unreserved name. Neither check applies if the worker declares no name or the sanitized
 name is empty.
 
-If a reconnecting session cannot hold its previous name, the engine releases the
-name when it retires the old connection. When the engine applies `Reattach`, it disposes any of
+If a reconnecting session cannot hold its previous name, or its `namespaces` exclude the namespace
+that name is held in, the engine releases the name when it retires the old connection. For a name
+the session cannot hold, when the engine applies `Reattach`, it also disposes any of
 the previous connection's remaining observers under that name with `FORBIDDEN`, even before
 registration. If an authorized restart already
 [replaced a suspended observer](../using-iii/observers#observer-states), the old observer keeps

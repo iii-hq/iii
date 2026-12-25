@@ -212,15 +212,15 @@ func TestWorkerNamesVectors(t *testing.T) {
 }
 
 func TestAuthResultWorkerNames(t *testing.T) {
-	var nilSlice []string
+	var found WorkerNames // a lookup that appended nothing
 	for _, tc := range []struct {
-		names *[]string
+		names *WorkerNames
 		want  string
 	}{
 		{nil, `{}`},
-		{&nilSlice, `{"worker_names":null}`},
-		{&[]string{}, `{"worker_names":[]}`},
-		{&[]string{"billing"}, `{"worker_names":["billing"]}`},
+		{&found, `{"worker_names":[]}`},
+		{&WorkerNames{}, `{"worker_names":[]}`},
+		{&WorkerNames{"billing"}, `{"worker_names":["billing"]}`},
 	} {
 		out, err := json.Marshal(AuthResult{WorkerNames: tc.names})
 		if err != nil {
@@ -240,15 +240,15 @@ func TestAuthResultWorkerNames(t *testing.T) {
 }
 
 func TestAuthResultWorkerNamePrefixes(t *testing.T) {
-	var nilSlice []string
+	var found WorkerNamePrefixes // a lookup that appended nothing
 	for _, tc := range []struct {
-		prefixes *[]string
+		prefixes *WorkerNamePrefixes
 		want     string
 	}{
 		{nil, `{}`},
-		{&nilSlice, `{"worker_name_prefixes":null}`},
-		{&[]string{}, `{"worker_name_prefixes":[]}`},
-		{&[]string{"page:todos:"}, `{"worker_name_prefixes":["page:todos:"]}`},
+		{&found, `{"worker_name_prefixes":[]}`},
+		{&WorkerNamePrefixes{}, `{"worker_name_prefixes":[]}`},
+		{&WorkerNamePrefixes{"page:todos:"}, `{"worker_name_prefixes":["page:todos:"]}`},
 	} {
 		out, err := json.Marshal(AuthResult{WorkerNamePrefixes: tc.prefixes})
 		if err != nil {

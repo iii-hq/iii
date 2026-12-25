@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -305,6 +306,51 @@ func TestRegistrationRejectedErrorSaysWhy(t *testing.T) {
 		if err.Error() != want {
 			t.Errorf("Error() = %s, want %s", err, want)
 		}
+	}
+}
+
+// TestRegistrationRejectedVectors runs the vectors every SDK shares.
+func TestRegistrationRejectedVectors(t *testing.T) {
+	raw, err := os.ReadFile("../../../fixtures/protocol/registration-rejected/vectors.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vectors struct {
+		Cases []struct {
+			Name    string                      `json:"name"`
+			Frame   RegistrationRejectedMessage `json:"frame"`
+			Fatal   bool                        `json:"fatal"`
+			Refusal *string                     `json:"refusal"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(raw, &vectors); err != nil {
+		t.Fatal(err)
+	}
+	if len(vectors.Cases) == 0 {
+		t.Fatal("no cases")
+	}
+	for _, tc := range vectors.Cases {
+		t.Run(tc.Name, func(t *testing.T) {
+			c := New("ws://127.0.0.1:0", WithName("state"), WithNamespace("orders"))
+			c.handleRegistrationRejected(&tc.Frame)
+			err := c.FatalError()
+			if (err != nil) != tc.Fatal {
+				t.Fatalf("FatalError = %v, want fatal: %t", err, tc.Fatal)
+			}
+			if err == nil {
+				return
+			}
+			want := tc.Frame.OwnerWorkerID
+			if tc.Refusal != nil {
+				want = "this session may not " + *tc.Refusal
+			}
+			text := err.Error()
+			if !strings.Contains(text, want) ||
+				strings.Contains(text, "owned by") != (tc.Frame.OwnerWorkerID != "") ||
+				strings.Contains(text, "this session may not") != (tc.Refusal != nil) {
+				t.Errorf("Error() = %s, want it to say %q", text, want)
+			}
+		})
 	}
 }
 
