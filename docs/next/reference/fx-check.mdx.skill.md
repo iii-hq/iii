@@ -454,14 +454,17 @@ function: its types, its calls, and its grade.
   `Store(*all)` or `new Store(...all)`, each function that `all` names counts. A parameter with the
   type of data (`name: string`, `name: str`) reaches only a function that the call names:
   Python does not check a type. Two objects of one class reach the functions of both.
-- JavaScript, TypeScript, and Python: when the code gives a function for a parameter, and keeps it in
-  a list, a `Map`, or a dictionary (`items.push(put)`, `items[name] = put`), or gets it with other
-  ones (`...puts`, `*puts`), the scan does not know which code runs it. A decorator that keeps its
-  function does the same: `@register` with `TABLE[call.__name__] = call`. Each function whose code
-  reads this place, and does not reach the function that the caller gives, is at most `declared`:
-  `not_seen` says why, and a warning names the file, the line, and the functions. Code that only
-  counts, or that reads only the names, has no such limit: `len(TABLE)`, `name in TABLE`,
-  `Object.keys(table)`. Keep the function in a field with its own name: `self.put = put`.
+- JavaScript, TypeScript, and Python: when the code gets a function for a parameter, and keeps it in a
+  list, a `Set`, a `Map`, a dictionary, or an event emitter (`items.push(put)`, `items[name] = put`,
+  `bus.on(name, put)`), or gets it with other ones (`...puts`, `*puts`), the scan does not know which
+  code runs it. A decorator that keeps its function does the same: `@register` with
+  `TABLE[call.__name__] = call`. A function whose code reads this place by its name, and does not
+  reach the function that the caller gives, is at most `declared`: `not_seen` says why, and a warning
+  names the file, the line, and at most five of the functions. The place is a field (`this.items`) or
+  a variable, also of another file that the code imports. For the other places, see
+  [Limits of the detection](./fx-known-limits#limits-of-the-detection). Code that only counts, or that
+  reads only the names, has no such limit: `len(TABLE)`, `name in TABLE`, `Object.keys(table)`. Keep
+  the function in a field with its own name: `self.put = put`.
 - JavaScript, TypeScript, and Python: a function that the code writes in a condition or as a default
   has the name of the variable, the field, the key, or the parameter: `const save = other ?? ((x) =>
   ..)`, `on ? (x) => .. : noop`, `self.put = put or (lambda x: ..)`, `constructor(private put = (x) =>
@@ -763,7 +766,8 @@ lists. A line of `notes::log` that no case of `notes::list` ran, and that ran in
 lines of its hooks `onObservationMatch` and `onObservationDeliver` are lines of the callers too: give
 the case a run with `observe`. The lines of `onObserverAdded` and `onObserverRemoved` are lines of the
 private function only, because no call runs them. When the check cannot read the code of a private
-function, or when that function calls an id that the check does not know (it can then call each other
+function, when that function can run a function that the scan does not follow (`items[0](x)` after
+`items.push(put)`), or when it calls an id that the check does not know (it can then call each other
 private function), its callers are at most `declared`.
 
 In a Rust, JavaScript, or TypeScript worker, each call on the line counts by the same rule. A case with a

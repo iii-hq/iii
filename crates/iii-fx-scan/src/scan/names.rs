@@ -282,7 +282,10 @@ impl<'a> Scanner<'a> {
             let keys = self.held(file, current).into_iter();
             held.extend(keys.filter(|key| seen.insert(key.clone())));
             let scopes = &self.scopes[file];
-            if lang.can_run(scopes, current) && !lang.is_checked(scopes, current) {
+            if current.is(&["identifier", "shorthand_property_identifier"])
+                && lang.can_run(scopes, current)
+                && !lang.is_checked(scopes, current)
+            {
                 captured.extend(self.captured_by(file, node, current));
             }
             let keys = lang.reference_keys(current, file, &self.shapes);

@@ -332,6 +332,17 @@ impl<'a> Scanner<'a> {
                     if registrations.contains(&span_of(file, call)) || self.is_handler(file, call) {
                         return Goes::Known;
                     }
+                    let callee = called(call).or(call.field("constructor"));
+                    let (object, name) = match callee.and_then(|of| lang.member(of)) {
+                        Some((object, name)) => (Some(object), name),
+                        None => (None, callee.map(N::text).unwrap_or_default()),
+                    };
+                    let holder = object.and_then(|object| self.holder((file, owner), object));
+                    // Also when the worker has a method with the name: `this.items.add(put)`.
+                    let is_other = object.is_some_and(|object| !self.is_object(file, object));
+                    if is_other && KEEPS.contains(&name.as_str()) {
+                        return Goes::Lost(holder);
+                    }
                     // `add(...calls)` gives each one to a parameter.
                     let is_spread = node.is(&["spread_element", "list_splat"]);
                     let is_own = |(callee, _): &(N<'a>, usize)| self.is_own(file, *callee);
@@ -341,15 +352,9 @@ impl<'a> Scanner<'a> {
                             false => Goes::Known,
                         };
                     }
-                    let callee = called(call).or(call.field("constructor"));
-                    let (object, name) = match callee.and_then(|of| lang.member(of)) {
-                        Some((object, name)) => (Some(object), name),
-                        None => (None, callee.map(N::text).unwrap_or_default()),
-                    };
                     if RUNS.contains(&name.as_str()) && !is_list {
                         return Goes::Known;
                     }
-                    let holder = object.and_then(|object| self.holder((file, owner), object));
                     if KEEPS.contains(&name.as_str()) && object.is_some() {
                         return Goes::Lost(holder);
                     }
@@ -450,15 +455,29 @@ impl<'a> Scanner<'a> {
             || !self.classes_made(file, callee).0.is_empty()
     }
 
+    /// The object is one of a class of the worker: `this`, `self`, and `store` of
+    /// `const store = new Store()`.
+    fn is_object(&self, file: usize, object: N<'a>) -> bool {
+        let made = match self.langs[file].bound(&self.scopes[file], object) {
+            Some(Bound::Value(value, _)) => called(value).or(value.field("constructor")),
+            _ => None,
+        };
+        ["cls", "self", "super", "super()", "this"].contains(&object.text().as_str())
+            || made.is_some_and(|of| !self.classes_made(file, of).0.is_empty())
+    }
+
     /// The place that has `object`: `items` of `items[0]`, and `subs` of `this.subs.get(name)`, also
     /// through a variable of `owner`.
-    fn holder(&self, (file, owner): At<'a>, mut object: N<'a>) -> Option<Holder> {
+    fn holder(&self, (file, owner): At<'a>, object: N<'a>) -> Option<Holder> {
         let (lang, scopes) = (self.langs[file], &self.scopes[file]);
+        let mut todo = vec![object];
         for _ in 0..MOST_STEPS {
+            let object = todo.pop()?;
             if let Some((_, name)) = lang.member(object) {
                 return Some(Holder { scope: None, name });
             }
-            object = match object.kind() {
+            let first = |of: N<'a>| of.named_without(&["comment"]).first().copied();
+            let next = match object.kind() {
                 "identifier" if !["self", "cls"].contains(&object.text().as_str()) => {
                     let scope = lang.scope_of(scopes, object)?;
                     if !within(scope, owner) {
@@ -467,27 +486,44 @@ impl<'a> Scanner<'a> {
                             name: object.text(),
                         });
                     }
-                    let Some(Bound::Value(value, _)) = lang.bound(scopes, object) else {
-                        return None;
-                    };
-                    value
+                    match lang.bound(scopes, object) {
+                        Some(Bound::Value(value, _)) => Some(value),
+                        // `let list = all.get(name)`, and then `if (!list) { list = []; .. }`
+                        Some(Bound::Other) => {
+                            let name = object.text();
+                            let is_it = |of: &N<'a>| {
+                                let to = of.field("left").or(of.field("name"));
+                                to.is_some_and(|to| to.text() == name)
+                            };
+                            let values = owner.walk().filter(is_it);
+                            let value = |of: N<'a>| of.field("right").or(of.field("value"));
+                            let mut values: Vec<_> = values.filter_map(value).collect();
+                            values.reverse();
+                            todo.extend(values);
+                            None
+                        }
+                        _ => None,
+                    }
                 }
                 "property_identifier" | "private_property_identifier" => {
                     let (scope, name) = (None, object.text());
                     return Some(Holder { scope, name });
                 }
-                "subscript_expression" => object.field("object")?,
-                "subscript" => object.field("value")?,
+                "subscript_expression" => object.field("object"),
+                "subscript" => object.field("value"),
                 "call" | "call_expression" => {
-                    let (list, name) = lang.member(called(object)?)?;
-                    PARTS.contains(&name.as_str()).then_some(list)?
+                    let list = called(object).and_then(|of| lang.member(of));
+                    let list = list.filter(|(_, name)| PARTS.contains(&name.as_str()));
+                    list.map(|(list, _)| list)
                 }
-                "augmented_assignment_expression" | "binary_expression" => object.field("left")?,
-                "boolean_operator" | "parenthesized_expression" => {
-                    *object.named_without(&["comment"]).first()?
-                }
-                _ => return None,
+                "assignment"
+                | "assignment_expression"
+                | "augmented_assignment_expression"
+                | "binary_expression" => object.field("left"),
+                "boolean_operator" | "parenthesized_expression" => first(object),
+                _ => None,
             };
+            todo.extend(next);
         }
         None
     }
@@ -531,24 +567,55 @@ impl<'a> Scanner<'a> {
             return out;
         }
         let names: HashSet<String> = holders.iter().map(|of| of.name.clone()).collect();
+        // A name at the top of a file is the same place in a file that imports it.
+        let is_top =
+            |of: &&Holder| (of.scope).is_some_and(|at| at == span_of(at.0, self.roots[at.0]));
+        let mut tops: BTreeMap<&str, Vec<&Holder>> = BTreeMap::new();
+        for holder in holders.iter().filter(is_top) {
+            tops.entry(&holder.name).or_default().push(holder);
+        }
         for (file, root) in self.roots.iter().enumerate() {
             let lang = self.langs[file];
             if !matches!(lang, Lang::JavaScript | Lang::Python) {
                 continue;
             }
+            let scopes = &self.scopes[file];
+            let imported = |of: N<'a>| {
+                let from = lang.imported(scopes, &of.text());
+                from.filter(|_| of.kind() == "identifier" && lang.is_import(scopes, of))
+            };
             for node in root.walk() {
-                let holder = match lang.member(node) {
-                    Some((_, name)) => Holder { scope: None, name },
-                    None if node.kind() == "identifier" && names.contains(&node.text()) => {
-                        let scope = lang.scope_of(&self.scopes[file], node);
-                        Holder {
-                            scope: scope.map(|scope| span_of(file, scope)),
-                            name: node.text(),
+                let mut places: Vec<Holder> = Vec::new();
+                let mut add = |name: &str| {
+                    let of = tops.get(name).into_iter().flatten();
+                    places.extend(of.map(|of| (*of).clone()));
+                };
+                match lang.member(node) {
+                    // `import * as registry from './registry'`
+                    Some((object, name)) => {
+                        if tops.contains_key(name.as_str()) && imported(object).is_some() {
+                            add(&name);
+                        }
+                        places.push(Holder { scope: None, name });
+                    }
+                    None if node.kind() == "identifier" => {
+                        let own = node.text();
+                        // `import { items as all } from './items'`
+                        for (_, name) in imported(node).into_iter().flatten() {
+                            add(if name == "*" { &own } else { name });
+                        }
+                        if names.contains(&own) {
+                            let scope = lang.scope_of(scopes, node);
+                            places.push(Holder {
+                                scope: scope.map(|scope| span_of(file, scope)),
+                                name: own,
+                            });
                         }
                     }
                     None => continue,
-                };
-                if !holders.contains(&holder) {
+                }
+                places.retain(|holder| holders.contains(holder));
+                if places.is_empty() {
                     continue;
                 }
                 let up = node.parent();
@@ -556,8 +623,14 @@ impl<'a> Scanner<'a> {
                     let is = |field: &str| up.field(field).is_some_and(|of| of.same(node));
                     is("left") || is("name")
                 });
-                if !is_written && !self.is_count(file, node) {
-                    out.entry(holder).or_default().push((file, node));
+                // `rows.map(..)` does not read a list with the name `map`.
+                let is_called = up.is_some_and(|up| {
+                    up.is(lang.call_types()) && called(up).is_some_and(|of| of.same(node))
+                });
+                if !is_written && !is_called && !self.is_count(file, node) {
+                    for holder in places {
+                        out.entry(holder).or_default().push((file, node));
+                    }
                 }
             }
         }

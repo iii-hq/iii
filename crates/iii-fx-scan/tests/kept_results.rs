@@ -1340,3 +1340,124 @@ fn a_decorator_that_keeps_its_function() {
     assert_eq!(wrong_doubt("a.py", &programs, true), [""; 0]);
     assert_eq!(wrong_doubt("a.py", &[(list, "len(ALL)")], false), [""; 0]);
 }
+
+/// The place that keeps the function, in the forms that hide it from a look at one name.
+#[test]
+fn the_place_that_keeps_a_function() {
+    // The method of the worker has the name of the one of the list.
+    let bus = "class Bus {\n  subs = new Set<any>()\n  add(put: any) {\n    this.subs.add(put)\n  }\n  emit(x: any) {\n    for (const sub of this.subs) sub(x)\n  }\n}\nconst bus = new Bus()\nbus.add(bad)";
+    let cache = "class Cache {\n  set(key: any, value: any) {}\n}\nclass Bus {\n  subs = new Map<any, any>()\n  on(name: any, put: any) {\n    this.subs.set(name, put)\n  }\n  emit(x: any) {\n    this.subs.get(x.name)(x)\n  }\n}\nconst bus = new Bus()\nbus.on('a', bad)";
+    // The caller gives another name.
+    let named = "const handlers = { save: bad }\nconst all: any[] = []\nfunction on(put: any) {\n  all.push(put)\n}\non(handlers.save)";
+    // The code gets the list, or makes it.
+    let made = "const subs = new Map<any, any>()\nfunction on(name: any, put: any) {\n  let list = subs.get(name)\n  if (!list) {\n    list = []\n    subs.set(name, list)\n  }\n  list.push(put)\n}\non('a', bad)";
+    let typescript = [
+        (bus, "bus.emit(x)"),
+        (cache, "bus.emit(x)"),
+        (named, "all[0](x)"),
+        (made, "subs.get(x.name)[0](x)"),
+    ];
+    let typescript = typescript.map(|(code, call)| (format!("{BAD_TS}{code}"), call));
+    let typescript: Vec<_> = (typescript.iter())
+        .map(|(code, call)| (&**code, *call))
+        .collect();
+    assert_eq!(wrong_doubt("a.ts", &typescript, true), [""; 0]);
+    let python = [
+        (
+            "class Bus:\n    def __init__(self):\n        self.subs = []\n    def append(self, put):\n        self.subs.append(put)\n    def emit(self, x):\n        for sub in self.subs:\n            sub(x)\nbus = Bus()\nbus.append(bad)",
+            "bus.emit(x)",
+        ),
+        (
+            "class Bus:\n    def __init__(self):\n        self.subs = {}\n    def on(self, name, put):\n        subs = self.subs.get(name)\n        if subs is None:\n            subs = self.subs[name] = []\n        subs.append(put)\n    def emit(self, x):\n        for sub in self.subs[x['name']]:\n            sub(x)\nbus = Bus()\nbus.on('a', bad)",
+            "bus.emit(x)",
+        ),
+    ];
+    let python = python.map(|(code, call)| (format!("{BAD_PY}{code}"), call));
+    let python: Vec<_> = (python.iter())
+        .map(|(code, call)| (&**code, *call))
+        .collect();
+    assert_eq!(wrong_doubt("a.py", &python, true), [""; 0]);
+    // A method with the name of the field, and an object of the worker.
+    let map = "class Registry {\n  map = new Map()\n  on(id: string, put: any) {\n    this.map.set(id, put)\n  }\n}\nconst registry = new Registry()\nregistry.on('a', bad)";
+    let store = "class Store {\n  put: any\n  use(put: any) {\n    this.put = put\n  }\n  size() {\n    return 1\n  }\n}\nconst store = new Store()\nfunction wire(put: any) {\n  store.use(put)\n}\nwire(bad)";
+    let typescript = [
+        (map, "x.rows.map((row: any) => row.id)"),
+        (store, "store.size()"),
+    ];
+    let typescript = typescript.map(|(code, call)| (format!("{BAD_TS}{code}"), call));
+    let typescript: Vec<_> = (typescript.iter())
+        .map(|(code, call)| (&**code, *call))
+        .collect();
+    assert_eq!(wrong_doubt("a.ts", &typescript, false), [""; 0]);
+}
+
+/// One file keeps the function, and another one reads the place.
+#[test]
+fn a_place_of_another_file() {
+    let has = |files: &[(&str, &str)]| {
+        let scan = scanned(files);
+        let of = "w::f".to_string();
+        (scan.limits.iter()).any(|limit| limit.functions.contains(&of))
+    };
+    let registry = "export const handlers: any = {}\nexport function register(name: string, put: any) {\n  handlers[name] = put\n}\n";
+    for (import, call, wanted) in [
+        (
+            "import { handlers, register } from './registry'",
+            "handlers[x.name](x)",
+            true,
+        ),
+        (
+            "import { handlers as all, register } from './registry'",
+            "all[x.name](x)",
+            true,
+        ),
+        (
+            "import { register } from './registry'\nimport * as registry from './registry'",
+            "registry.handlers[x.name](x)",
+            true,
+        ),
+        (
+            "import { handlers, register } from './registry'",
+            "Object.keys(handlers)",
+            false,
+        ),
+        (
+            "import { register } from './registry'",
+            "x.handlers.length",
+            false,
+        ),
+    ] {
+        let code = whole(
+            "a.ts",
+            &format!("{import}\n{BAD_TS}register('a', bad)"),
+            call,
+        );
+        assert_eq!(
+            has(&[("registry.ts", registry), ("a.ts", &code)]),
+            wanted,
+            "{import} {call}"
+        );
+    }
+    let registry = "HANDLERS = {}\ndef register(name, put):\n    HANDLERS[name] = put\n";
+    for (import, call) in [
+        (
+            "from registry import HANDLERS, register",
+            "HANDLERS[x['name']](x)",
+        ),
+        ("from registry import *", "HANDLERS[x['name']](x)"),
+        (
+            "import registry\nfrom registry import register",
+            "registry.HANDLERS[x['name']](x)",
+        ),
+    ] {
+        let code = whole(
+            "a.py",
+            &format!("{import}\n{BAD_PY}register('a', bad)"),
+            call,
+        );
+        assert!(
+            has(&[("registry.py", registry), ("a.py", &code)]),
+            "{import} {call}"
+        );
+    }
+}

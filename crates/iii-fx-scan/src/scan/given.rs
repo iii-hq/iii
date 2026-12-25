@@ -176,7 +176,7 @@ impl<'a> Scanner<'a> {
                     for key in &given.value.keys {
                         let is_sure = !place.is_typed || matches!(key, Key::Name(_));
                         if is_sure && !self.is_data_property(key) {
-                            self.definitions_of(file, key, By::Name, &mut visited, &mut out);
+                            self.definitions_of(file, key, By::Held, &mut visited, &mut out);
                         }
                     }
                     for &maker in &given.value.makers {
