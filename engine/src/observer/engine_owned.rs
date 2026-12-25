@@ -184,8 +184,6 @@ impl ObserverRegistry {
                 "replaced by the engine",
             );
         }
-        // A worker's tombstone under the id: the engine's observer takes it.
-        self.tombstones.remove(id.as_str());
 
         let target_available = self.is_registered(&target);
         let observer = Arc::new(Observer::new(NewObserver {

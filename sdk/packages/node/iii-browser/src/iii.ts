@@ -115,6 +115,7 @@ import {
   stripCaller,
 } from './observe-wire'
 import { ObserverHandleImpl, toObserverState } from './observer-handle'
+import { sessionRefusal } from './registration-rejection'
 import { Reporter, type ReporterLimits } from './reporter'
 import type { IStream } from './stream'
 import {
@@ -2726,10 +2727,9 @@ class Sdk implements ISdk {
       return
     }
 
-    if (init.code === WORKER_NAMESPACE_CONFLICT) {
-      this.logError(
-        `Registration rejected (${init.code}): worker "${init.worker_name}" in namespace "${init.namespace}" is already owned by ${init.owner_worker_id}. Not reconnecting.`,
-      )
+    const error = new RegistrationRejectedError(init)
+    if (init.code === WORKER_NAMESPACE_CONFLICT || sessionRefusal(init.code)) {
+      this.logError(`Registration rejected by engine: ${error.message}. Not reconnecting.`)
     } else {
       this.logError(
         `Registration rejected by engine with unknown code "${init.code}"; treating as fatal. Not reconnecting.`,
@@ -2741,7 +2741,6 @@ class Sdk implements ISdk {
     this.clearReconnectTimeout()
 
     // Reject every in-flight invocation now rather than leaving them to time out.
-    const error = new RegistrationRejectedError(init)
     this.fatalError = error
     for (const [, invocation] of this.invocations) {
       if (invocation.timeout) {

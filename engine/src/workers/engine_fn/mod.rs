@@ -40,7 +40,7 @@ fn is_unsafe_display_char(c: char) -> bool {
         || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{2028}' | '\u{2029}')
 }
 
-fn sanitize_worker_text(raw: String) -> Option<String> {
+pub(crate) fn sanitize_worker_text(raw: String) -> Option<String> {
     let cleaned: String = raw
         .chars()
         .filter(|c| !is_unsafe_display_char(*c))
@@ -381,7 +381,7 @@ pub struct RegisterWorkerResult {
     pub success: bool,
 }
 
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct RegisterWorkerInput {
     /// Caller-supplied identifier of the connecting worker.
     #[serde(rename = "_caller_worker_id")]
@@ -418,6 +418,25 @@ pub struct RegisterWorkerInput {
     /// of failing the registration.
     #[serde(default, deserialize_with = "crate::protocol::deserialize_features")]
     pub features: Vec<String>,
+}
+
+impl RegisterWorkerInput {
+    /// `data` of an `engine::workers::register` call as an object, when it
+    /// came as a positional array.
+    ///
+    /// The input's decoder also takes an array (the fields in declaration
+    /// order, so the name is at index 3). The engine reads the call as the
+    /// object from the moment it arrives, so the session's grant check, the
+    /// caller id stamp and this handler all read the same fields, whichever
+    /// form the worker sent. `None` leaves `data` as it is: an object
+    /// already, or an input the decoder refuses, which registers nothing.
+    pub(crate) fn object_form(data: &Value) -> Option<Value> {
+        if !data.is_array() {
+            return None;
+        }
+        let input: Self = serde_json::from_value(data.clone()).ok()?;
+        serde_json::to_value(input).ok()
+    }
 }
 
 // ── Worker ──────────────────────────────────────────────────────────────
@@ -1740,6 +1759,36 @@ mod tests {
         assert_eq!(telemetry.language.as_deref(), Some("en-US"));
         assert_eq!(telemetry.project_name.as_deref(), Some("my-project"));
         assert_eq!(telemetry.framework.as_deref(), Some("express"));
+    }
+
+    /// A positional register reads as the object with the same fields; an
+    /// object, or an array the decoder refuses, is left as it is.
+    #[test]
+    fn register_worker_input_object_form_reads_a_positional_array() {
+        let id = "550e8400-e29b-41d4-a716-446655440000";
+        let object = RegisterWorkerInput::object_form(&serde_json::json!([
+            id,
+            "node",
+            "1.0.0",
+            "ops",
+            null,
+            null,
+            null,
+            null,
+            null,
+            "orders",
+            ["observe.v1"]
+        ]))
+        .expect("an array the decoder takes");
+        assert_eq!(object["_caller_worker_id"], id);
+        assert_eq!(object["name"], "ops");
+        assert_eq!(object["namespace"], "orders");
+        assert_eq!(object["features"], serde_json::json!(["observe.v1"]));
+        let input: RegisterWorkerInput = serde_json::from_value(object).expect("round trip");
+        assert_eq!(input.name.as_deref(), Some("ops"));
+
+        assert!(RegisterWorkerInput::object_form(&serde_json::json!({ "name": "ops" })).is_none());
+        assert!(RegisterWorkerInput::object_form(&serde_json::json!(["only", 1])).is_none());
     }
 
     #[test]
