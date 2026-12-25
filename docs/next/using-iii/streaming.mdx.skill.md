@@ -133,9 +133,10 @@ result of a call. These are the operations of an `OutputStream`:
 | Use a native API    | `out.toWritable()` for a Node `Writable`, `out.toWebStream()` for the Web |
 
 <Note>
-  The operation tables on this page show the TypeScript API. The SDK reference gives the same
-  operations for each SDK: [Node](../reference/sdk-node), [Python](../reference/sdk-python),
-  [Rust](../reference/sdk-rust), [Go](../reference/sdk-go), and [Browser](../reference/sdk-browser).
+  The tables show the TypeScript API. For each language's stream types and operations, see
+  [Node](../reference/sdk-node), [Python](../reference/sdk-python), [Rust](../reference/sdk-rust),
+  [Go](../reference/sdk-go), [Browser](../reference/sdk-browser), [Swift](../reference/sdk-swift)
+  and [Kotlin](../reference/sdk-kotlin).
 </Note>
 
 ## Read a stream from a result

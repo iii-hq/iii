@@ -78,7 +78,7 @@ const order = await worker.call({ function_id: 'orders::create', payload: { item
 console.log(order)
 ```
 
-The same API is in every SDK. See [sdk/README.md](sdk/README.md).
+Each SDK can register, call and observe functions. Registration options vary by language. See [sdk/README.md](sdk/README.md).
 
 ## Built for C.O.D.E.R.
 
@@ -139,13 +139,15 @@ The engine listens on `ws://localhost:49134`. The console serves at http://127.0
 | Python | [`iii-sdk`](https://pypi.org/project/iii-sdk/) | `pip install iii-sdk` |
 | Rust | [`iii-sdk`](https://crates.io/crates/iii-sdk) | `cargo add iii-sdk` |
 | Go | [`iii`](https://pkg.go.dev/github.com/iii-hq/iii/sdk/packages/go/iii) | `go get github.com/iii-hq/iii/sdk/packages/go/iii` |
+| Swift (macOS, iOS) | [`III`](sdk/packages/swift) | Swift package, built from source: [sdk/packages/swift](sdk/packages/swift/README.md) |
+| Kotlin (Android) | [`dev.iii:iii-sdk-android`](sdk/packages/kotlin) | Android library, built from source: [sdk/packages/kotlin](sdk/packages/kotlin/README.md) |
 
 ## Repository structure
 
 | Path | Contents |
 | --- | --- |
 | [`engine/`](engine/README.md) | Rust engine and `iii` CLI |
-| [`sdk/`](sdk/README.md) | SDKs for TypeScript, Python, Rust, and Go |
+| [`sdk/`](sdk/README.md) | SDKs for TypeScript, Python, Rust, Go, Swift, and Kotlin |
 | [`docs/`](docs/README.md) | Documentation source for [iii.dev/docs](https://iii.dev/docs) (Mintlify) |
 | [`website/`](website/README.md) | Source for [iii.dev](https://iii.dev) |
 | [`skills/`](skills/) | Agent skills for coding agents |

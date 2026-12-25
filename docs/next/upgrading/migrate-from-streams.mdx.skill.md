@@ -83,7 +83,9 @@ Deprecated with `pubsub` (the registry worker `pubsub`, formerly `iii-pubsub`):
 
 Not deprecated, keep using them:
 
-- Function registration, observer hooks, and `observe` in every SDK.
+- Function registration and `observe` in every SDK.
+- Host-side observer hooks in SDKs that expose them. Swift and Kotlin support subscriptions
+  without exposing those hooks.
 - [Streams](../using-iii/streaming) (`InputStream`, `OutputStream`, `iii.pipe()`) and
   `StreamChannelRef`.
 - `StreamRequest` and `StreamResponse` used for request/response streaming.
@@ -142,7 +144,7 @@ later: a lifecycle change, a status flip, a "work is done" signal.
 
 The worker that produces the event hosts a function whose handler returns the event, and calls it
 when the event happens. Consumers observe that function, with filters for the events they want. See
-[Observable functions](../creating-workers/observable-functions) for the full API in every SDK.
+[Observable functions](../creating-workers/observable-functions) for examples.
 
 Producer:
 
