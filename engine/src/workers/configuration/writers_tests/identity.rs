@@ -4,7 +4,9 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
+use super::super::writers::WriteCaller;
 use super::*;
+use crate::{observer::InvocationCtx, protocol::Activation};
 
 #[tokio::test]
 async fn the_same_name_in_another_namespace_is_another_worker() {
@@ -52,6 +54,32 @@ async fn a_connection_with_no_name_is_never_a_writer() {
         .expect_err("self needs a name");
     assert_eq!(err.code, "INVALID_WRITERS");
     assert!(f.worker.store.get("fresh").await.is_none());
+}
+
+#[tokio::test]
+async fn a_call_through_an_observer_is_no_workers_write() {
+    let f = fixture().await;
+    let mut billing = f.connect(None, Some("billing"));
+    owned_entry(&f, &mut billing).await;
+    let entry = f.worker.store.get("billing").await.unwrap();
+    let workers = &f.engine.worker_registry;
+    let direct = InvocationCtx::from_connection(billing.worker.id, workers.clone(), None, None);
+    let observed = InvocationCtx::observer_call(
+        billing.worker.id,
+        workers.clone(),
+        None,
+        1,
+        Activation {
+            observer_id: "observer".into(),
+            activation_id: Some("activation".into()),
+        },
+    );
+    for (ctx, allowed) in [(direct, true), (observed, false)] {
+        let caller =
+            InvocationCtx::scope(Arc::new(ctx), async { WriteCaller::current(&f.engine) }).await;
+        assert_eq!(caller.check(&entry).is_ok(), allowed, "{caller:?}");
+        assert_eq!(caller.writer_name().is_some(), allowed, "{caller:?}");
+    }
 }
 
 #[tokio::test]

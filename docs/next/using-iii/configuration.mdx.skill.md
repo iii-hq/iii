@@ -198,6 +198,10 @@ sees the worker that hosts the middleware, not the one that made the call. A lis
 refused there, and `self` stores the middleware worker's name. Listing the middleware worker lets
 through every write it forwards, so don't list it.
 
+A write made through an [observer](./observers) counts as no listed worker's, because the observing
+worker chooses the function and the host of the observed function chooses the payload. To write a
+listed entry, a listed worker calls the function directly.
+
 A worker can set the list when it creates an entry. In a call, `self` stands for the calling
 worker. The engine stores the worker's name, including the namespace when needed. In `default`,
 it qualifies names containing `/` and the literal name `self` (stored as `default/self`).

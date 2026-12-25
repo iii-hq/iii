@@ -38,8 +38,8 @@ pub enum WriteCaller {
     Engine,
     /// A worker connection under the name it registered.
     Worker { namespace: String, name: String },
-    /// A caller is present but has no connection with a leased name.
-    /// Never a writer on a listed entry.
+    /// A caller is present but has no connection with a leased name, or the
+    /// call came through an observer. Never a writer on a listed entry.
     Unnamed,
     /// A connection that has not finished registering, so its name is not
     /// known yet. The same call can succeed later.
@@ -54,6 +54,11 @@ impl WriteCaller {
         let Some(ctx) = InvocationCtx::current() else {
             return Self::Engine;
         };
+        // The observing worker chose this function and the host the payload.
+        // Neither decided on the write alone, so it counts as neither's.
+        if ctx.activation.is_some() {
+            return Self::Unnamed;
+        }
         let Some(caller) = ctx.caller() else {
             return Self::Engine;
         };
@@ -119,7 +124,7 @@ impl WriteCaller {
             id: entry.id.clone(),
             caller: self
                 .writer_name()
-                .unwrap_or_else(|| "a caller without a representable leased name".to_string()),
+                .unwrap_or_else(|| "a caller that counts as no named worker".to_string()),
         })
     }
 
@@ -161,7 +166,8 @@ impl WriteCaller {
             .map(|writer| {
                 if writer != SELF && writer_parts(&writer).is_none() {
                     return Err(StoreError::InvalidWriters(
-                        "a writer must name a worker with a nonempty namespace and name".to_string(),
+                        "a writer must name a worker with a nonempty namespace and name"
+                            .to_string(),
                     ));
                 }
                 if writer != SELF {
@@ -172,7 +178,7 @@ impl WriteCaller {
                 }
                 self.writer_name().ok_or_else(|| {
                     StoreError::InvalidWriters(
-                        "`self` names the calling worker, and this caller has no representable leased name"
+                        "`self` names the calling worker, and this call counts as no named worker's"
                             .to_string(),
                     )
                 })
