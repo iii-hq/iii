@@ -257,6 +257,11 @@ await worker.call({
 - A legacy source file can already contain the destination ID. If there is no separate source
   entry, the legacy file keeps priority only if its writer list matches the accepted destination
   list, including when both lists are absent.
+- In the `default` namespace, Compose can move two older entries of a container to the same
+  destination: the one with the hashed id, then the one named after the container key. If only one
+  of them has `writers`, the second move can be refused after the first has finished, and the worker
+  does not start. Before you restart, give both of them, and the destination if it exists, a list,
+  or none of them.
 
 `configuration::list` and `configuration::schema` show an entry's `writers` when it has them.
 On a delegated engine, `register` and `ensure` discard a supplied list without validating it
