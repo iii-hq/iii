@@ -1453,11 +1453,12 @@ way after a reconnect, or when `engine::on-functions-changed` runs. A caller tha
 names, or filters by `worker` or `workers`, also observes `engine::on-workers-changed`: a worker can
 take its name after it registered its functions.
 
-Events are not replayed, so ask again after every reconnect. The engine can also
-[drop one](#error-codes) under load, and a few rare changes come without any, such as a reload of a
-worker inside the engine that gives its functions another `worker_name`. The next answer shows them.
-Observe both events with `capture: []`: they only say that it is time to ask, and a small event is
-less likely to be dropped.
+Events are not replayed, so ask again after every reconnect. The engine can also drop an event under
+load (see [Error codes](#error-codes)), and a few rare changes come without any, such as a reload of
+a worker inside the engine that gives its functions another `worker_name`. The next answer shows
+them, so a caller that must be up to date also asks right before it uses the list. While nothing
+changed, that answer is tiny. Observe both events with `capture: []`: they only say that it is time
+to ask, and a small event is less likely to be dropped.
 
 - The version is computed from the answer the caller gets: its filters, its `fields`, and the
   functions its session may see. It stays the same when a worker or the engine restarts with the
@@ -1465,7 +1466,8 @@ less likely to be dropped.
   one each time (`hostname:pid`, or a random one in the browser): name it with `III_WORKER_NAME` or
   the SDK's worker name option, or leave `worker_name` out of `fields`.
 - It leaves out `observer_count`, which changes while no function does. A caller that shows the
-  counts must fetch the list without `known_version`.
+  counts also observes `engine::on-observers-changed`, and must fetch the list without
+  `known_version`.
 - Compare it for equality only. An engine that does not support it ignores both fields and answers
   with every row and no `version`.
 
