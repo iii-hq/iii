@@ -223,7 +223,8 @@ pub struct WorkerManagerConfig {
     /// from [`MIN_MAX_MESSAGE_BYTES`] to the default, 64 MiB. A larger one is
     /// dropped as it arrives, never buffered, and its call answered with
     /// `payload_too_large`. A listener open to callers that are not trusted
-    /// sets it to what they need: it bounds the memory each connection holds.
+    /// sets it to what they need: it bounds what one message takes, not how
+    /// many are in flight.
     #[serde(default = "default_max_message_bytes")]
     pub max_message_bytes: usize,
 }

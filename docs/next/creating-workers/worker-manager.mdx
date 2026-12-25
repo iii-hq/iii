@@ -369,7 +369,7 @@ Every listener, trusted or RBAC, accepts three more keys:
 - `max_message_bytes`: the largest JSON message a worker may send on this listener. The engine drops a
   larger one as it arrives, without buffering it, and answers its call with `payload_too_large`. On a
   listener open to the internet, set it to what your callers need: it bounds the memory that one
-  connection can use, before any function of yours runs. See
+  message can take before any function of yours runs, not how many messages a caller sends. See
   [Messages over the limit](streaming#messages-over-the-limit).
 
 ## Intercept calls with middleware
