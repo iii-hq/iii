@@ -815,7 +815,7 @@ impl ActiveSet {
     }
 
     /// This set without `observer`, filed under `seq`.
-    fn without(&self, observer: &Arc<Observer>, seq: u64) -> Self {
+    pub(super) fn without(&self, observer: &Arc<Observer>, seq: u64) -> Self {
         let Some(observers) = self.observers.removed(seq) else {
             return self.copy();
         };
@@ -962,7 +962,7 @@ impl ObserverRegistry {
             self.naming.write().remove(&key);
         }
         if options.is_default() {
-            if let Some(entry) = self.by_function.get(&key) {
+            if let Some(entry) = self.function_entry(&key) {
                 *entry.options.write() = None;
                 *entry.args_plan.write() = None;
             }
@@ -1304,18 +1304,31 @@ impl ObserverRegistry {
         key: &K,
         f: impl FnOnce(&Arc<FunctionEntry>, &mut OwnerSync, Option<Owner>) -> R,
     ) -> R {
+        let nothing = || Some(());
+        self.with_owner_sync_and(key, nothing, |entry, sync, owner, ()| f(entry, sync, owner))
+    }
+
+    /// As [`Self::with_owner_sync`], with one answer more that needs
+    /// `function_owners`: `try_read` waits for no lock, and gives `None` when
+    /// one it needs is held.
+    fn with_owner_sync_and<R, T, K: EntryKey + ?Sized>(
+        &self,
+        key: &K,
+        try_read: impl Fn() -> Option<T>,
+        f: impl FnOnce(&Arc<FunctionEntry>, &mut OwnerSync, Option<Owner>, T) -> R,
+    ) -> R {
         loop {
             let entry = self.entry_for(key);
             let Some(mut sync) = lock_if_live(&entry) else {
                 continue;
             };
-            match self.try_owner_of(key.key()) {
-                Some(owner) => return f(&entry, &mut sync, owner),
-                None => {
-                    drop(sync);
-                    std::thread::yield_now();
-                }
+            if let Some(owner) = self.try_owner_of(key.key())
+                && let Some(read) = try_read()
+            {
+                return f(&entry, &mut sync, owner, read);
             }
+            drop(sync);
+            std::thread::yield_now();
         }
     }
 
@@ -1617,6 +1630,8 @@ impl ObserverRegistry {
         namespace: &str,
         function_id: &str,
     ) {
+        #[cfg(test)]
+        super::interleave::point();
         let key = (namespace.to_string(), function_id.to_string());
         let registered = change == FunctionChange::Registered;
 
@@ -1638,6 +1653,7 @@ impl ObserverRegistry {
             }
             let options = entry.options();
             let mut disposed = Vec::new();
+            let mut joining = Vec::new();
             for observer in entry.observers() {
                 observer.cancel_ack_timer();
                 if registered
@@ -1658,16 +1674,20 @@ impl ObserverRegistry {
                 } else {
                     self.transition(&observer, update)
                 };
-                if let Some(transition) = transition
-                    && self
-                        .settle_deferring_refresh(&observer, transition)
-                        .disposed
-                {
-                    disposed.push(observer);
+                if let Some(transition) = transition {
+                    let settled = self.settle_deferring_refresh(&observer, transition);
+                    if settled.disposed {
+                        disposed.push(observer);
+                    } else if settled.untold.is_some() {
+                        joining.push((observer, settled.untold));
+                    }
                 }
             }
             // Activeness may have changed with the new registration.
             self.refresh_active(&key);
+            for (observer, untold) in &joining {
+                self.tell_joined(observer, *untold);
+            }
             for observer in &disposed {
                 self.forget(observer);
             }
@@ -1680,6 +1700,7 @@ impl ObserverRegistry {
             .map(|held| held.iter().map(|held| held.0.clone()).collect())
             .unwrap_or_default();
         let mut changed = Vec::new();
+        let mut untold = Vec::new();
         let mut disposed = Vec::new();
         for observer in &targeting {
             // A different worker may now host the target: it gets the
@@ -1704,6 +1725,7 @@ impl ObserverRegistry {
                 let settled = self.settle_deferring_refresh(observer, transition);
                 if settled.refresh {
                     changed.push(observer.clone());
+                    untold.push(settled.untold);
                 }
                 if settled.disposed {
                     disposed.push(observer);
@@ -1712,6 +1734,9 @@ impl ObserverRegistry {
         }
         // Their functions' sets change once each.
         self.refresh_observers(&changed);
+        for (observer, untold) in changed.iter().zip(untold) {
+            self.tell_joined(observer, untold);
+        }
         if registered {
             for observer in &targeting {
                 self.settle_withheld(observer);
@@ -1886,7 +1911,20 @@ impl ObserverRegistry {
         }
         self.remember_runtime();
         let key: FnKey = (namespace.to_string(), function_id.to_string());
-        let announced = self.with_owner_sync(&key, |entry, sync, owner| {
+        let local = self.config().local_dispatch;
+        // Whether the seal of the host opens the function. Read under `sync`,
+        // as the owner is.
+        let seal_allows = || {
+            #[cfg(test)]
+            super::interleave::point();
+            let session = worker.session.as_ref();
+            match session.and_then(|session| session.fx_seal.as_ref()) {
+                Some(bond) if local => engine.try_sealed_allows(bond, Some(namespace), function_id),
+                Some(_) => Some(false),
+                None => Some(true),
+            }
+        };
+        let announced = self.with_owner_sync_and(&key, seal_allows, |entry, sync, owner, open| {
             // Under `sync`: a teardown that releases the function clears the
             // announcement under it too, so it cannot land between this check
             // and the announcement and leave one for a dead connection.
@@ -1933,17 +1971,17 @@ impl ObserverRegistry {
             // Late feature catch-up can race a same-owner replacement. Do
             // not sample permission before taking the announcement lock,
             // or grant it for a handler replaced during the policy/RBAC checks.
-            let checked = if self.config().local_dispatch {
+            let checked = if local {
                 engine.functions.get_handler(namespace, function_id)
             } else {
                 None
             };
             let local_dispatch = checked.is_some_and(|checked| {
-                !engine.function_has_policy(namespace, function_id)
+                open && !engine.function_has_policy(namespace, function_id)
                     && worker.session.as_ref().is_none_or(|session| {
                         (session.config.middleware_function_id.is_none()
                             || self.hosts_privately(namespace, function_id, worker.id))
-                            && engine.is_function_allowed(session, Some(namespace), function_id)
+                            && engine.rules_allow(session, Some(namespace), function_id)
                     })
                     && engine
                         .functions
@@ -2418,7 +2456,7 @@ impl ObserverRegistry {
     /// Every registration is checked afresh: the new registration may come
     /// from another worker, with other formats, under RBAC that sees it
     /// differently (an `expose_functions` rule on its metadata).
-    fn check_on_registration(
+    pub(super) fn check_on_registration(
         &self,
         observer: &Arc<Observer>,
         options: Option<&FunctionOptions>,
@@ -2866,6 +2904,40 @@ mod tests {
         assert!(Arc::ptr_eq(&targeting, &a.target), "the target index's key");
         assert!(Arc::ptr_eq(&registry.get("b").unwrap(), &b));
         assert!(registry.get("d").is_none());
+    }
+
+    /// A list of the functions that waits for a lock of the observers holds
+    /// none of the registry: a thread that holds one may read the registry.
+    #[tokio::test]
+    async fn a_function_list_that_waits_for_the_observers_locks_no_function() {
+        use crate::{
+            observer::events::test_support, protocol::DEFAULT_NAMESPACE,
+            workers::engine_fn::EngineFunctionsWorker,
+        };
+        let engine = Arc::new(Engine::new());
+        for id in ["test::src", "test::dst"] {
+            let _ = test_support::capture(&engine, id);
+        }
+        let observer = engine_observer("a", "test::dst");
+        engine.observers.observe_as_engine(observer).unwrap();
+        let key = (DEFAULT_NAMESPACE.to_string(), "test::src".to_string());
+        let entry = engine.observers.function_entry(&key).unwrap();
+        let members = entry.observers.write();
+        let held = Arc::strong_count(&entry);
+        let list = EngineFunctionsWorker::new(engine.clone());
+        let handle = tokio::runtime::Handle::current();
+        let listing = std::thread::spawn(move || handle.block_on(list.list_function_summaries()));
+        // It has the entry, and waits for its members.
+        while Arc::strong_count(&entry) == held {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        let locked = engine.functions.functions.try_get_mut(&key).is_locked();
+        drop(members);
+        let rows = listing.join().unwrap();
+        assert!(!locked);
+        let row = rows.iter().find(|row| row.function_id == key.1).unwrap();
+        assert_eq!(row.observe.observer_count, 1);
     }
 
     /// Sets that count no field share one empty map; the first field

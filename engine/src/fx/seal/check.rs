@@ -30,7 +30,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::listener::bearer;
-use super::{COMPOSE_PREFIX, SealBond, SealRegistry};
+use super::{COMPOSE_PREFIX, ReadOwner, SealBond, SealRegistry};
 use crate::engine::{Engine, InvocationKind};
 use crate::protocol::DEFAULT_NAMESPACE;
 use crate::worker_connections::WorkerConnection;
@@ -125,27 +125,33 @@ impl Engine {
     ///   `function_not_found`, as on any engine.
     ///
     /// Everything else that the engine hosts is closed.
-    pub(super) fn check_allows(&self, bond: &SealBond, namespace: &str, function_id: &str) -> bool {
+    pub(super) fn check_allows(
+        &self,
+        bond: &SealBond,
+        namespace: &str,
+        function_id: &str,
+        owner_of: ReadOwner<'_>,
+    ) -> Option<bool> {
         if CHECK_ENGINE_FUNCTIONS.contains(&function_id) {
-            return namespace == DEFAULT_NAMESPACE;
+            return Some(namespace == DEFAULT_NAMESPACE);
         }
         if function_id.starts_with(COMPOSE_PREFIX) {
-            return false;
+            return Some(false);
         }
-        let key = (namespace.to_owned(), function_id.to_owned());
-        let owner = self.function_owners.get(&key).map(|owner| *owner.value());
-        match owner {
-            Some((owner, kind)) => {
-                namespace == bond.namespace
-                    && kind == InvocationKind::Regular
-                    && self
-                        .worker_registry
-                        .get_worker(&owner)
-                        .and_then(|owner| owner.fx_seal)
-                        .is_some_and(|owner| owner.check)
-            }
-            None => self.functions.get_handler(namespace, function_id).is_none(),
-        }
+        Some(
+            match owner_of(&(namespace.to_owned(), function_id.to_owned()))? {
+                Some((owner, kind)) => {
+                    namespace == bond.namespace
+                        && kind == InvocationKind::Regular
+                        && self
+                            .worker_registry
+                            .get_worker(&owner)
+                            .and_then(|owner| owner.fx_seal)
+                            .is_some_and(|owner| owner.check)
+                }
+                None => self.functions.get_handler(namespace, function_id).is_none(),
+            },
+        )
     }
 
     /// Whether `function_id` is of the check: no worker of it registers the id. The engine hosts
