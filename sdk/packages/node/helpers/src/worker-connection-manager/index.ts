@@ -39,6 +39,24 @@ export type AuthResult = {
   context?: Record<string, unknown>
   /** Optional prefix applied to all function IDs registered by this worker. */
   function_registration_prefix?: string
+  /**
+   * Worker names the session may register under on `engine::workers::register`,
+   * matched exactly. Omit the field or return `null` to skip this check. Names
+   * that start with `page:` still need a grant here or in `worker_name_prefixes`.
+   * An empty list rejects every named registration with `WORKER_NAME_FORBIDDEN`.
+   * Engines without this field ignore it and allow any name: every release and
+   * prerelease published so far, 0.28.1 included. Enforcement starts with the
+   * first release that includes it.
+   */
+  worker_names?: string[] | null
+  /**
+   * Literal, case-sensitive prefixes. The worker name must start with one of
+   * them. Omit the field or return `null` to skip this check. An empty list
+   * allows no name, and an empty prefix matches nothing. If `worker_names` is
+   * also set, the name must match both. A name that starts with `page:` needs a
+   * prefix that also starts with `page:`. Engines through 0.28.1 ignore this field.
+   */
+  worker_name_prefixes?: string[] | null
 }
 
 /**

@@ -56,6 +56,24 @@ pub struct AuthResult {
     /// Optional prefix applied to all function IDs registered by this worker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub function_registration_prefix: Option<String>,
+    /// Worker names the session may register under on
+    /// `engine::workers::register`, matched exactly. `None` skips this check.
+    /// Names that start with `page:` still need a grant here or in
+    /// [`AuthResult::worker_name_prefixes`]. An empty list allows no name: a
+    /// registration that names a worker is refused with
+    /// `WORKER_NAME_FORBIDDEN`. Engines without this field ignore it and allow
+    /// any name: every release and prerelease published so far, 0.28.1
+    /// included. Enforcement starts with the first release that includes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_names: Option<Vec<String>>,
+    /// Literal, case-sensitive prefixes. The worker name must start with one of
+    /// them. `None` skips this check. An empty list allows no name, and an
+    /// empty prefix matches nothing. If [`AuthResult::worker_names`] is also
+    /// set, the name must match both. A name that starts with `page:` needs a
+    /// prefix that also starts with `page:`. Engines through 0.28.1 ignore
+    /// this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_name_prefixes: Option<Vec<String>>,
 }
 
 fn default_true() -> bool {
@@ -143,6 +161,24 @@ mod tests {
         assert!(result.allow_function_registration);
         assert_eq!(result.context, Value::Object(Default::default()));
         assert_eq!(result.function_registration_prefix, None);
+        assert_eq!(result.worker_names, None);
+        assert_eq!(result.worker_name_prefixes, None);
+    }
+
+    // An empty list allows no name, so it must reach the engine as `[]`,
+    // while `None` is left out.
+    #[test]
+    fn auth_result_sends_an_empty_worker_names_list() {
+        let result: AuthResult = serde_json::from_str(r#"{"worker_names": []}"#).unwrap();
+        assert_eq!(result.worker_names, Some(vec![]));
+        let sent = serde_json::to_value(&result).unwrap();
+        assert_eq!(sent["worker_names"], serde_json::json!([]));
+        let sent = serde_json::to_value(AuthResult {
+            worker_names: None,
+            ..result
+        })
+        .unwrap();
+        assert!(sent.get("worker_names").is_none(), "{sent}");
     }
 
     #[test]

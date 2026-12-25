@@ -1,3 +1,5 @@
+import { rejectionReason } from './registration-rejection'
+
 /**
  * Typed error surfaced when an invocation dispatched over the SDK fails, RBAC
  * rejection (FORBIDDEN), handler-level failure, or a timeout waiting for the
@@ -66,11 +68,12 @@ export type RegistrationRejectedInit = {
 
 /**
  * Fatal error surfaced when the engine rejects this worker's identity because
- * another live worker owns the same `(namespace, worker_name)`, or when an
- * unknown rejection code is received. The SDK stops and does not reconnect.
+ * another live worker owns the same `(namespace, worker_name)`, when the
+ * session may not use the name or namespace, or when an unknown rejection code
+ * is received. The SDK stops and does not reconnect.
  * A `FUNCTION_NAMESPACE_CONFLICT` is non-fatal and is logged instead of being
- * surfaced through this class. The wire fields identify the contested
- * registration and its current owner.
+ * surfaced through this class. The wire fields identify the refused
+ * registration and, on a conflict, its current owner.
  */
 export class RegistrationRejectedError extends Error {
   public readonly code: string
@@ -81,7 +84,7 @@ export class RegistrationRejectedError extends Error {
 
   constructor(init: RegistrationRejectedInit) {
     super(
-      `${init.code}: registration rejected for ${init.function_id !== undefined ? `function "${init.function_id}"` : `worker "${init.worker_name ?? '<unknown>'}"`} in namespace "${init.namespace}" (already owned by worker ${init.owner_worker_id})`,
+      `${init.code}: registration rejected for ${init.function_id !== undefined ? `function "${init.function_id}"` : `worker "${init.worker_name ?? '<unknown>'}"`} in namespace "${init.namespace}"${rejectionReason(init.code, init.owner_worker_id)}`,
     )
     this.name = 'RegistrationRejectedError'
     this.code = init.code

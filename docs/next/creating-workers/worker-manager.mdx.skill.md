@@ -285,6 +285,8 @@ The returned object is an `AuthResult`:
 | `allow_function_registration`  | Whether the session may register functions (defaults to `true`).                                                                                                         |
 | `context`                      | Arbitrary object forwarded to the middleware on every call.                                                                                                              |
 | `function_registration_prefix` | Optional prefix applied to every function the session registers, and to the target function of each observer it creates.                                                 |
+| `worker_names`                 | Optional list of the worker names the session may register under. See below.                                                                                             |
+| `worker_name_prefixes`         | Optional list of literal prefixes for the stored worker name.                                                                                                            |
 
 ### Scope a session to namespaces
 
@@ -310,6 +312,74 @@ and reaches only what `expose_functions` exposes.
 
 Return an empty `namespaces` (or omit it) to leave the session unscoped: it declares any namespace,
 and only `allowed_functions` and `expose_functions` apply.
+
+### Bind worker names to a session
+
+`worker_names` lists the worker names the session may register under, matched exactly:
+
+```json
+{
+  "namespaces": { "browser": ["link::*"] },
+  "worker_names": ["link-ui"]
+}
+```
+
+A session holding this result registers as `link-ui` and under no other name.
+`engine::workers::register` checks the name before it grants it: any other name is refused with
+`RegistrationRejected` code `WORKER_NAME_FORBIDDEN`, and the engine closes the connection. With
+`worker_name_conflict: wait` the check still comes first, so a name the session may not hold is
+refused at once instead of waited for.
+
+Name grants hold in every namespace the session may declare, and the namespace is checked first.
+`function_registration_prefix` does not apply to worker names.
+
+The engine removes Unicode control characters (U+0000–U+001F and U+007F–U+009F), line and paragraph
+separators (U+2028 and U+2029), and bidirectional formatting characters in U+202A–U+202E and
+U+2066–U+2069. It then keeps the first 280 remaining Unicode scalar values and trims leading and
+trailing Unicode whitespace. In `worker_names`, list each sanitized name exactly as the engine stores
+it. For example, if a worker declares `" billing "`, list `"billing"`.
+
+For names with a variable suffix, return `worker_name_prefixes` from the auth function.
+For example, `{"worker_name_prefixes": ["page:todos:"]}` allows `page:todos:1` and
+`page:todos:2`. It excludes `page:billing:1` and `todos`. Prefixes are literal and case-sensitive.
+An empty string matches nothing. Include the final colon to delimit the worker name.
+
+The engine reserves `page:` on every worker listener. Grant a specific page name in
+`worker_names` or a matching prefix that starts with `page:` in `worker_name_prefixes`.
+A listener without an auth function grants no page names. Existing workers using `page:`
+must rename themselves or obtain a grant before upgrading. The browser SDK's default
+`browser:` prefix stays unreserved.
+
+If you return both lists, the stored name must match both. An empty list (`[]`) allows no name.
+Omitting a list or returning `null` skips that list's check. With neither list, the session can
+use any unreserved name. Neither check applies if the worker declares no name or the sanitized
+name is empty.
+
+If a reconnecting session cannot hold its previous name, or its `namespaces` exclude the namespace
+that name is held in, the engine releases the name when it retires the old connection. For a name
+the session cannot hold, when the engine applies `Reattach`, it also disposes any of
+the previous connection's remaining observers under that name with `FORBIDDEN`, even before
+registration. If an authorized restart already
+[replaced a suspended observer](../using-iii/observers#observer-states), the old observer keeps
+its `OBSERVER_DISCONNECTED` reason. The replacement starts with fresh counters and expiry.
+Reattaching the previous connection leaves the replacement unaffected.
+
+If the new session may hold the previous name, its observers keep that name even when the worker
+registers under another permitted name.
+
+`engine::workers::register` claims the name of the calling connection. The engine refuses it as
+an `Observe` target and rejects an `InvokeFunction` that requests the `enqueue` action for it
+with `FORBIDDEN`.
+
+The engine checks both lists on its own `rbac` listeners. All releases and prereleases through
+0.28.1 ignore both fields and leave `page:` unreserved. See the [changelog](/changelog) for the
+first release with support.
+
+For a `page:` name, connect directly to an engine listener whose auth function grants it.
+The [documented proxy setup](https://github.com/iii-hq/workers/blob/main/rbac-proxy/README.md)
+uses an upstream listener without an `rbac` block. That listener refuses a `page:` name even
+when the proxy forwards it unchanged. For other names, verify the proxy's own naming rules
+before relying on a grant.
 
 ## Admit browser pages
 
@@ -539,9 +609,10 @@ session may observe a function only when its grants (`expose_functions`, `namesp
 the observed function and the target.
 
 A worker that reconnects and reattaches keeps its observers only as far as its new session allows:
-the engine checks the grants again and calls the hook again for each observer, with the registration
-as the worker asked for it and the new session's `context`. An observer either check refuses is
-disposed with `FORBIDDEN`. An object answer keeps the observer, with the fields it names rewritten
+the engine checks the grants again, checks that the new session may hold the observer's
+worker name, and calls the hook again for each observer, with the registration as the
+worker asked for it and the new session's `context`. An observer these checks refuse is disposed
+with `FORBIDDEN`. An object answer keeps the observer, with the fields it names rewritten
 and the others left as the worker asked for them. Any other answer, or an error, disposes the
 observer with `FORBIDDEN`.
 

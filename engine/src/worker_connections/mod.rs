@@ -400,10 +400,14 @@ pub struct WorkerConnection {
     pub receive_sdk_version: Arc<StdRwLock<Option<String>>>,
     pub session: Option<Arc<Session>>,
     /// Signaled when a reconnecting successor of this worker reattaches
-    /// (`Message::Reattach`): the connection's read loop must exit (its exit
+    /// (`Message::Reattach`), or the engine ends the session or refuses the
+    /// connection: the connection's read loop must exit (its exit
     /// path runs the connection's cleanup). Shared across clones so the
     /// registry's copy can wake the socket task.
     pub evict: Arc<Notify>,
+    /// Set before `evict` when the engine refused this connection: its read
+    /// loop then lets the writer send the refusal before the socket goes.
+    pub(crate) refused: Arc<AtomicBool>,
     /// The connection's socket writer task, set by `handle_worker`, so
     /// [`Self::end_session`] can stop it even while it is stuck on a peer
     /// that stopped reading.
@@ -500,6 +504,7 @@ impl WorkerConnection {
             receive_sdk_version: Arc::new(StdRwLock::new(None)),
             session: None,
             evict: Arc::new(Notify::new()),
+            refused: Arc::default(),
             writer: Arc::default(),
             has_reader: Arc::new(AtomicBool::new(false)),
             cleanup_claimed: Arc::new(AtomicBool::new(false)),
@@ -538,6 +543,7 @@ impl WorkerConnection {
             handshake_namespace: None,
             session: Some(Arc::new(session)),
             evict: Arc::new(Notify::new()),
+            refused: Arc::default(),
             writer: Arc::default(),
             has_reader: Arc::new(AtomicBool::new(false)),
             cleanup_claimed: Arc::new(AtomicBool::new(false)),
@@ -885,6 +891,8 @@ mod tests {
             allow_function_registration: false,
             context: serde_json::json!({}),
             function_registration_prefix: None,
+            worker_names: None,
+            worker_name_prefixes: None,
         };
         let worker = WorkerConnection::with_session(tx, session);
         assert_eq!(

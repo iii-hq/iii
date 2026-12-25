@@ -390,6 +390,8 @@ async fn rbac_metadata_filters_see_the_function_from_the_requested_namespace() {
         allow_function_registration: true,
         context: json!({}),
         function_registration_prefix: None,
+        worker_names: None,
+        worker_name_prefixes: None,
     }));
 
     let invoke = |namespace: Option<&str>| Message::InvokeFunction {

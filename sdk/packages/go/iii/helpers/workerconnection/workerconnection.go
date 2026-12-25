@@ -39,7 +39,8 @@ type AuthInput struct {
 //
 // Every field is optional; the zero value of a field means "use the engine default":
 // no namespace-scoped grants, no extra allowed or forbidden functions, function
-// registration allowed, an empty context and no function ID prefix.
+// registration allowed, an empty context, no function ID prefix and any worker
+// name that does not start with page:.
 type AuthResult struct {
 	// Namespaces grants functions scoped to one namespace each, for example
 	// {"orders": ["svc::*"]}. A value is an exact function ID or a wildcard, in either
@@ -67,6 +68,45 @@ type AuthResult struct {
 	// FunctionRegistrationPrefix is an optional prefix applied to every function ID this
 	// worker registers (the engine registers prefix::id). Empty means no prefix.
 	FunctionRegistrationPrefix string `json:"function_registration_prefix,omitempty"`
+	// WorkerNames lists the worker names the session may register under on
+	// engine::workers::register, matched exactly. A nil pointer omits the field and
+	// skips this check. Names that start with page: still need a grant here or in
+	// WorkerNamePrefixes. A pointer to an empty list, nil or not, sends [] and allows no
+	// name, so a lookup that finds nothing refuses every name. The engine rejects every
+	// named registration in that case with WORKER_NAME_FORBIDDEN. Engines without this
+	// field ignore it and allow any name: every release and prerelease published so
+	// far, 0.28.1 included. Enforcement starts with the first release that includes it.
+	WorkerNames *WorkerNames `json:"worker_names,omitzero"`
+	// WorkerNamePrefixes lists literal, case-sensitive prefixes. The worker name must
+	// start with one of them. A nil pointer omits the field and skips this check. A
+	// pointer to an empty list, nil or not, sends [] and allows no name. An empty prefix
+	// matches nothing. If WorkerNames is also set, the name must match both. A name that
+	// starts with page: needs a prefix that also starts with page:. Engines through
+	// 0.28.1 ignore this field.
+	WorkerNamePrefixes *WorkerNamePrefixes `json:"worker_name_prefixes,omitzero"`
+}
+
+// WorkerNames is a list of worker names for [AuthResult].WorkerNames.
+type WorkerNames []string
+
+// MarshalJSON sends a nil list as [], because the engine reads null as no limit.
+func (n WorkerNames) MarshalJSON() ([]byte, error) {
+	return marshalList(n)
+}
+
+// WorkerNamePrefixes is a list of prefixes for [AuthResult].WorkerNamePrefixes.
+type WorkerNamePrefixes []string
+
+// MarshalJSON sends a nil list as [], because the engine reads null as no limit.
+func (p WorkerNamePrefixes) MarshalJSON() ([]byte, error) {
+	return marshalList(p)
+}
+
+func marshalList(list []string) ([]byte, error) {
+	if list == nil {
+		return []byte("[]"), nil
+	}
+	return json.Marshal(list)
 }
 
 // OnFunctionRegistrationInput is the input passed to the

@@ -4018,8 +4018,9 @@ impl IIIClient {
     /// that names a function (`FUNCTION_NAMESPACE_CONFLICT`,
     /// `INVALID_ARGS_FORMAT`, `UNSUPPORTED`, or a code this SDK does not know)
     /// refuses that one registration: the connection stays open and every
-    /// other export keeps serving. A rejection of an unknown code that names
-    /// no function is fatal, the safe default.
+    /// other export keeps serving. A refusal by the session's permissions
+    /// (`WORKER_NAME_FORBIDDEN`, `NAMESPACE_FORBIDDEN`, `FORBIDDEN`) is fatal,
+    /// and so is an unknown code that names no function, the safe default.
     fn handle_registration_rejected(
         &self,
         code: String,
@@ -4070,10 +4071,12 @@ impl IIIClient {
                 }
             }
             (_, None) => {
-                tracing::error!(
-                    code = %code,
-                    "registration rejected with a code that names no function; treating as fatal"
-                );
+                if crate::error::session_refusal(&code).is_none() {
+                    tracing::error!(
+                        code = %code,
+                        "registration rejected with a code that names no function; treating as fatal"
+                    );
+                }
                 self.fail_registration_fatal(
                     code,
                     namespace,
@@ -6299,6 +6302,89 @@ mod tests {
             }
             Ok(())
         });
+    }
+
+    /// The vectors every SDK runs.
+    #[test]
+    fn registration_rejected_vectors() {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../fixtures/protocol/registration-rejected/vectors.json");
+        let vectors: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let cases = vectors["cases"].as_array().unwrap();
+        assert!(!cases.is_empty());
+        for case in cases {
+            let iii = IIIClient::new("ws://localhost:1234");
+            iii.inner.running.store(true, Ordering::SeqCst);
+            iii.handle_message(&case["frame"].to_string()).unwrap();
+            let fatal = case["fatal"].as_bool().unwrap();
+            assert_eq!(iii.inner.running.load(Ordering::SeqCst), !fatal, "{case}");
+            let error = iii.fatal_error().map(|error| error.to_string());
+            assert_eq!(error.is_some(), fatal, "{case}");
+            let Some(error) = error else { continue };
+            let owner = case["frame"]["owner_worker_id"].as_str().unwrap();
+            let refusal = case["refusal"].as_str();
+            assert_eq!(error.contains("by worker"), !owner.is_empty(), "{error}");
+            assert_eq!(
+                error.contains("this session may not"),
+                refusal.is_some(),
+                "{error}"
+            );
+            let said = refusal.map_or(owner.to_string(), |refusal| {
+                format!("this session may not {refusal}")
+            });
+            assert!(error.contains(&said), "{error}");
+        }
+    }
+
+    /// Only a conflict names an owner. A refusal by the session's permissions
+    /// is fatal and says what the session may not do.
+    #[test]
+    #[tracing_test::traced_test]
+    fn a_session_refusal_says_what_it_may_not_do_and_names_no_owner() {
+        for (code, worker_name, reason) in [
+            (
+                "WORKER_NAME_FORBIDDEN",
+                Some("ops"),
+                " for worker 'ops': this session may not use this worker name",
+            ),
+            (
+                "NAMESPACE_FORBIDDEN",
+                None,
+                ": this session may not use this namespace",
+            ),
+            (
+                "FORBIDDEN",
+                None,
+                ": this session may not register a worker",
+            ),
+        ] {
+            let iii = IIIClient::new("ws://localhost:1234");
+            iii.inner.running.store(true, Ordering::SeqCst);
+            let mut rejection = json!({ "type": "registrationrejected", "code": code,
+                                        "namespace": "orders", "owner_worker_id": "" });
+            if let Some(name) = worker_name {
+                rejection["worker_name"] = json!(name);
+            }
+            iii.handle_message(&rejection.to_string()).unwrap();
+            assert_eq!(iii.get_connection_state(), IIIConnectionState::Failed);
+            assert_eq!(
+                iii.fatal_error().unwrap().to_string(),
+                format!("registration rejected ({code}) in namespace 'orders'{reason}")
+            );
+        }
+        assert!(!logs_contain("a code that names no function"));
+        let conflict = Error::RegistrationRejected {
+            code: WORKER_NAMESPACE_CONFLICT.to_string(),
+            namespace: "orders".to_string(),
+            worker_name: Some("ops".to_string()),
+            function_id: None,
+            owner_worker_id: "w-1".to_string(),
+        };
+        assert_eq!(
+            conflict.to_string(),
+            "registration rejected (WORKER_NAMESPACE_CONFLICT) in namespace 'orders' by worker 'w-1'"
+        );
     }
 
     /// A rejection that names no function, with a code this SDK does not
