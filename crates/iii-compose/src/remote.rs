@@ -528,6 +528,7 @@ enum Operation {
     Remove,
     Restart,
     Update,
+    UpdateCheck,
     Build,
     Schema,
     Snapshot,
@@ -664,6 +665,7 @@ const REGISTERED_OPERATIONS: &[(&str, Operation)] = &[
     ("remove", Operation::Remove),
     ("restart", Operation::Restart),
     ("update", Operation::Update),
+    ("update-check", Operation::UpdateCheck),
     ("build", Operation::Build),
     ("schema", Operation::Schema),
     ("operation", Operation::Snapshot),
@@ -897,16 +899,15 @@ async fn dispatch(
                 Err(err) => Err(compose_error(&err)),
             }
         }
-        Operation::Update => {
-            if request.workers.as_ref().is_some_and(Vec::is_empty) {
-                return Err(compose_error(&ComposeError::InvalidWorkerSpec {
-                    spec: String::new(),
-                    reason:
-                        "workers cannot be empty. Omit worker and workers to update all packages"
-                            .to_string(),
-                }));
+        Operation::UpdateCheck => {
+            let workers = update_specs(request.workers, request.worker)?;
+            match daemon.update_check(file.as_deref(), &workers).await {
+                Ok(plan) => Ok(to_value(&plan)),
+                Err(err) => Err(compose_error(&err)),
             }
-            let workers = requested_specs(request.workers, request.worker)?;
+        }
+        Operation::Update => {
+            let workers = update_specs(request.workers, request.worker)?;
             let requested = workers.len();
             let selection = if workers.is_empty() {
                 "all declared package workers".to_string()
@@ -1950,6 +1951,22 @@ fn engine_update_workers(workers: Option<Vec<WorkerInput>>) -> Result<Option<Vec
         .transpose()
 }
 
+/// The specs of `compose::update` and `compose::update-check`: none means every package, but an
+/// explicit empty list is a mistake.
+fn update_specs(
+    workers: Option<Vec<WorkerInput>>,
+    worker: Option<String>,
+) -> Result<Vec<String>, Error> {
+    if workers.as_ref().is_some_and(Vec::is_empty) {
+        return Err(compose_error(&ComposeError::InvalidWorkerSpec {
+            spec: String::new(),
+            reason: "workers cannot be empty. Omit worker and workers to update all packages"
+                .to_string(),
+        }));
+    }
+    requested_specs(workers, worker)
+}
+
 /// Resolve legacy worker inputs and reject container objects for update and remove.
 fn requested_specs(
     workers: Option<Vec<WorkerInput>>,
@@ -2022,6 +2039,26 @@ fn update_worker_options_schema() -> Option<Value> {
     schema.as_object_mut()?.remove("anyOf");
     schema["description"] = json!(
         "Omit worker and workers to update all declared package workers to latest. Path workers are skipped."
+    );
+    Some(schema)
+}
+
+/// `compose::update-check` takes what `compose::update` takes, except an operation id: it runs
+/// none.
+fn update_check_options_schema() -> Option<Value> {
+    let mut schema = update_worker_options_schema()?;
+    schema
+        .pointer_mut("/properties")?
+        .as_object_mut()?
+        .remove("operation_id");
+    schema["description"] = json!(
+        "Omit worker and workers to preview the same selection as compose::update without arguments."
+    );
+    schema["properties"]["worker"]["description"] =
+        json!("Preview one worker by `name` or `name@version`.");
+    schema["properties"]["workers"]["description"] = json!(
+        "The specs compose::update would be given: `name` or `name@version`. Takes precedence \
+         over worker."
     );
     Some(schema)
 }
@@ -2218,6 +2255,12 @@ fn op_description(function_id: &str) -> &'static str {
              project restarts only when runtime content or topology changes. With a `stderr` \
              stream, draws the progress into it and answers once the operation finished."
         }
+        "compose::update-check" => {
+            "Answer what compose::update with the same file, worker and workers would do, without \
+             doing it: for each worker the version it has, the version it would get, and why it \
+             stays. Resolves the way the update does, then writes, downloads and restarts \
+             nothing."
+        }
         "compose::schema" => {
             "Return request and response JSON Schemas for compose::* functions. \
              Optional function_id filters one entry. The worker-compose.yaml \
@@ -2267,6 +2310,7 @@ fn op_metadata(function_id: &str) -> (u64, bool) {
         "compose::remove" => (600_000, true),
         "compose::restart" => (600_000, false),
         "compose::update" => (600_000, false),
+        "compose::update-check" => (600_000, true),
         "compose::build" => (10_000, false),
         "compose::schema" | "worker-compose.yaml" => (10_000, true),
         "compose::operation" | "compose::cancel" => (10_000, true),
@@ -2342,6 +2386,11 @@ fn schema_table() -> &'static [SchemaTriple] {
                 "compose::update",
                 with_progress(update_worker_options_schema()),
                 schema_for_value::<OperationAcceptedOutcome>(),
+            ),
+            (
+                "compose::update-check",
+                update_check_options_schema(),
+                schema_for_value::<crate::update_plan::UpdatePlan>(),
             ),
             (
                 "compose::build",
@@ -2737,20 +2786,28 @@ mod tests {
             None,
             crate::daemon::EnginePolicy::External,
         );
-        for worker in [None, Some("state".to_string())] {
-            let error = dispatch(
-                Arc::clone(&daemon),
-                Operation::Update,
-                "update".to_string(),
-                ComposeRequest {
-                    workers: Some(Vec::new()),
-                    worker,
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap_err();
-            assert!(matches!(error, Error::Remote { code, .. } if code == "INVALID_WORKER_SPEC"));
+        for (operation, function) in [
+            (Operation::Update, "update"),
+            (Operation::UpdateCheck, "update-check"),
+        ] {
+            for worker in [None, Some("state".to_string())] {
+                let error = dispatch(
+                    Arc::clone(&daemon),
+                    operation,
+                    function.to_string(),
+                    ComposeRequest {
+                        workers: Some(Vec::new()),
+                        worker,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap_err();
+                assert!(
+                    matches!(error, Error::Remote { code, .. } if code == "INVALID_WORKER_SPEC"),
+                    "{function}"
+                );
+            }
         }
     }
 
@@ -3324,6 +3381,29 @@ mod tests {
                 .get("prune")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn update_check_takes_what_update_takes_and_answers_a_plan() {
+        let (_, request, response) = schema_entry("compose::update-check");
+        let request = jsonschema::validator_for(request.as_ref().unwrap()).unwrap();
+        for payload in [
+            json!({}),
+            json!({"file": "worker-compose.yaml"}),
+            json!({"worker": "state"}),
+            json!({"workers": ["state", "queue@latest"]}),
+        ] {
+            assert!(request.is_valid(&payload), "{payload}");
+        }
+        for invalid in [json!({"workers": []}), json!({"worker": " "})] {
+            assert!(!request.is_valid(&invalid), "accepted {invalid}");
+        }
+        let response = jsonschema::validator_for(response.as_ref().unwrap()).unwrap();
+        assert!(response.is_valid(&json!({
+            "changed": false, "file_changed": false, "lock_changed": false, "restart": false,
+            "workers": [{"worker": "app", "change": "none", "reason": "path"}],
+        })));
+        assert_eq!(op_metadata("compose::update-check"), (600_000, true));
     }
 
     #[test]
