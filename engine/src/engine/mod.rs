@@ -4,6 +4,8 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
+pub mod handover;
+
 use std::{borrow::Cow, collections::VecDeque, net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{
@@ -499,6 +501,10 @@ pub struct Engine {
     /// Woken whenever a worker-name lease is released, for the connections
     /// waiting for a name (`worker_name_conflict: wait`).
     worker_names_released: Arc<tokio::sync::Notify>,
+    /// The worker names being handed to a replacement (`engine::workers::handover`).
+    handovers: Arc<DashMap<(String, String), handover::Handover>>,
+    /// The handovers that moved their name, so that a lost answer can be told apart.
+    completed_handovers: Arc<dashmap::DashSet<String>>,
     /// Namespace resolution state per WS connection, seeded by
     /// `begin_namespace_resolution` when the connection is accepted and dropped
     /// by `cleanup_worker`. A connection with no entry here (in-process
@@ -575,6 +581,8 @@ impl Engine {
             pause_after_claim: None,
             worker_name_owners: Arc::new(DashMap::new()),
             worker_names_released: Arc::new(tokio::sync::Notify::new()),
+            handovers: Arc::new(DashMap::new()),
+            completed_handovers: Default::default(),
             namespace_states: Arc::new(DashMap::new()),
             namespace_grace_tasks: Arc::new(DashMap::new()),
             active_scope,
@@ -2784,6 +2792,11 @@ impl Engine {
                 {
                     *owner = worker.id;
                     drop(owner);
+                    if let Some(mut handover) = self.handovers.get_mut(&key)
+                        && handover.holder == prev
+                    {
+                        handover.holder = worker.id;
+                    }
                     *worker.moved_lease.lock().expect("moved lease poisoned") = Some(key);
                 }
                 // Evict FIRST: the old read loop exits at its next poll
@@ -3663,6 +3676,54 @@ impl Engine {
         self.observers
             .connection_closed(worker.id, worker.reattach_token);
 
+        self.release_functions(worker).await;
+
+        {
+            let mut worker_invocations = worker.invocations.write().await;
+            tracing::debug!(worker_id = %worker.id, invocations = ?worker_invocations, "Worker invocations");
+            for invocation_id in worker_invocations.drain() {
+                tracing::debug!(invocation_id = %invocation_id, "Halting invocation");
+                self.invocations.halt_invocation(&invocation_id);
+            }
+        }
+
+        self.channel_manager
+            .remove_channels_by_worker(&worker.id)
+            .await;
+        // Release every worker-name lease this connection holds, a lease a
+        // `Reattach` moved to it but it never claimed included. By owner, so
+        // a restart that already reclaimed a name is not clobbered.
+        self.release_worker_names(worker.id, None);
+        self.worker_registry.unregister_worker(&worker.id);
+        // Cancel the grace timer task (a no-op if it already fired) so its
+        // `engine`/`worker` clones drop now instead of at the grace deadline.
+        // (The connection state was already flipped to `Aborted` above, which is
+        // what stops a still-running drain; this frees the idle sleep task.)
+        self.cancel_namespace_grace_timer(&worker.id);
+
+        // Dropped last: every teardown step above resolves the connection's
+        // namespace through `connection_namespace`, which reads this entry.
+        // Any registration still buffered here dies with the connection — its
+        // worker is gone, so there is nothing to register.
+        self.namespace_states.remove(&worker.id);
+
+        self.observers.emit(
+            DEFAULT_NAMESPACE,
+            crate::observer::events::ON_WORKERS_CHANGED,
+            || {
+                Some(serde_json::json!({
+                    "event": "worker_disconnected",
+                    "worker_id": worker.id.to_string(),
+                }))
+            },
+        );
+
+        worker.cleanup_done.send_replace(true);
+        tracing::debug!(worker_id = %worker.id, "Worker cleaned up");
+    }
+
+    /// Removes the functions `worker` registered and still owns.
+    async fn release_functions(&self, worker: &WorkerConnection) {
         let regular_functions = worker.get_regular_function_ids().await;
         let external_functions = worker.get_external_function_ids().await;
 
@@ -3722,49 +3783,6 @@ impl Engine {
                     .remove_if(&owner_key, |_, (owner, _kind)| *owner == worker.id);
             }
         }
-
-        {
-            let mut worker_invocations = worker.invocations.write().await;
-            tracing::debug!(worker_id = %worker.id, invocations = ?worker_invocations, "Worker invocations");
-            for invocation_id in worker_invocations.drain() {
-                tracing::debug!(invocation_id = %invocation_id, "Halting invocation");
-                self.invocations.halt_invocation(&invocation_id);
-            }
-        }
-
-        self.channel_manager
-            .remove_channels_by_worker(&worker.id)
-            .await;
-        // Release every worker-name lease this connection holds, a lease a
-        // `Reattach` moved to it but it never claimed included. By owner, so
-        // a restart that already reclaimed a name is not clobbered.
-        self.release_worker_names(worker.id, None);
-        self.worker_registry.unregister_worker(&worker.id);
-        // Cancel the grace timer task (a no-op if it already fired) so its
-        // `engine`/`worker` clones drop now instead of at the grace deadline.
-        // (The connection state was already flipped to `Aborted` above, which is
-        // what stops a still-running drain; this frees the idle sleep task.)
-        self.cancel_namespace_grace_timer(&worker.id);
-
-        // Dropped last: every teardown step above resolves the connection's
-        // namespace through `connection_namespace`, which reads this entry.
-        // Any registration still buffered here dies with the connection — its
-        // worker is gone, so there is nothing to register.
-        self.namespace_states.remove(&worker.id);
-
-        self.observers.emit(
-            DEFAULT_NAMESPACE,
-            crate::observer::events::ON_WORKERS_CHANGED,
-            || {
-                Some(serde_json::json!({
-                    "event": "worker_disconnected",
-                    "worker_id": worker.id.to_string(),
-                }))
-            },
-        );
-
-        worker.cleanup_done.send_replace(true);
-        tracing::debug!(worker_id = %worker.id, "Worker cleaned up");
     }
 
     /// Takes the ownership lease on `(namespace, function_id)` for `worker_id`.
@@ -3853,8 +3871,10 @@ impl Engine {
 
     /// [`Self::claim_worker_name`], except that on a listener with
     /// `worker_name_conflict: wait` a held name is waited for: claimed again
-    /// each time a lease is released, until the claim succeeds. The wait ends
-    /// with the conflict when the waiting connection itself goes away first.
+    /// each time a lease is released, until the claim succeeds. So does the
+    /// replacement of an open handover ([`handover`]), on any listener. The
+    /// wait ends with the conflict when the waiting connection itself goes
+    /// away first, or when its handover closes.
     /// Its registrations stay queued meanwhile, since its namespace is not
     /// resolved yet.
     pub(crate) async fn claim_worker_name_or_wait(
@@ -3862,7 +3882,16 @@ impl Engine {
         namespace: &str,
         worker_id: Uuid,
         worker_name: &str,
+        isolation: Option<&str>,
     ) -> Result<(), NamespaceConflict> {
+        let key = (namespace.to_string(), worker_name.to_string());
+        let token = isolation.and_then(|value| value.strip_prefix(handover::REPLACEMENT_PREFIX));
+        let refused = |owner: String| NamespaceConflict {
+            namespace: namespace.to_string(),
+            name: worker_name.to_string(),
+            owner_worker_id: owner,
+        };
+        let mut replacing = false;
         let mut logged = false;
         loop {
             // Listening before the claim: a release between the two still
@@ -3870,7 +3899,30 @@ impl Engine {
             let released = self.worker_names_released.notified();
             tokio::pin!(released);
             released.as_mut().enable();
-            let conflict = match self.claim_worker_name(namespace, worker_id, worker_name) {
+            if !replacing
+                && let Some(token) = token
+                && self.awaits_replacement(&key, token)
+            {
+                // Another has its place: it never takes the name by being first to a free one.
+                if !self.joins_handover(&key, worker_id, Some(token)) {
+                    return Err(refused(String::new()));
+                }
+                replacing = true;
+            }
+            // A replacement is given the name by `complete`, and by nothing else. Asked before
+            // the owner is read: `complete` sets the owner before it ends the handover.
+            let open = replacing && self.is_replacement(&key, worker_id);
+            let owner = self.worker_name_owners.get(&key).map(|owner| *owner);
+            let claimed = if !replacing || owner == Some(worker_id) {
+                self.claim_worker_name(namespace, worker_id, worker_name)
+            } else {
+                let conflict = refused(owner.map(|id| id.to_string()).unwrap_or_default());
+                if !open {
+                    return Err(conflict);
+                }
+                Err(conflict)
+            };
+            let conflict = match claimed {
                 Ok(()) => {
                     // A connection whose cleanup began may already have
                     // released its leases: one claimed now would outlive it.
@@ -3885,20 +3937,20 @@ impl Engine {
                     if !tearing_down {
                         return Ok(());
                     }
-                    let key = (namespace.to_string(), worker_name.to_string());
                     self.release_worker_names(worker_id, Some(&key));
-                    return Err(NamespaceConflict {
-                        namespace: key.0,
-                        name: key.1,
-                        owner_worker_id: String::new(),
-                    });
+                    return Err(refused(String::new()));
                 }
                 Err(conflict) => conflict,
             };
             let Some(waiter) = self.worker_registry.get_worker(&worker_id) else {
                 return Err(conflict);
             };
-            if !waits_for_its_name(&waiter) {
+            // Asked first: on a `wait` listener too, a handover with no token has to know
+            // which connection is the replacement.
+            if !replacing
+                && !self.joins_handover(&key, worker_id, None)
+                && !waits_for_its_name(&waiter)
+            {
                 return Err(conflict);
             }
             // The register cancelled the grace timer before it came here. If
@@ -3915,7 +3967,7 @@ impl Engine {
                     holder = %conflict.owner_worker_id,
                     namespace = %namespace,
                     worker_name = %worker_name,
-                    "Worker name held by a live worker; waiting for it to disconnect (worker_name_conflict: wait)"
+                    "Worker name held by a live worker; waiting for it"
                 );
             }
             let mut waiter_done = waiter.cleanup_done.subscribe();
@@ -4931,7 +4983,7 @@ mod tests {
             let (engine, id) = (engine.clone(), worker.id);
             tokio::spawn(async move {
                 engine
-                    .claim_worker_name_or_wait("orders", id, "state")
+                    .claim_worker_name_or_wait("orders", id, "state", None)
                     .await
             })
         };
@@ -5015,7 +5067,7 @@ mod tests {
             let (engine, id) = (engine.clone(), waiter.id);
             tokio::spawn(async move {
                 engine
-                    .claim_worker_name_or_wait("orders", id, "state")
+                    .claim_worker_name_or_wait("orders", id, "state", None)
                     .await
             })
         };

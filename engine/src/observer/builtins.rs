@@ -119,7 +119,7 @@ impl ObserverRegistry {
         let (state, reason) = observer.snapshot_state();
         let observing = observer.observing();
         ObserverInfo {
-            id: observer.id.clone(),
+            id: observer.id_for_worker(),
             function_id: observer.function.1.clone(),
             namespace: observer.function.0.clone(),
             args: observer.args.clone(),

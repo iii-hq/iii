@@ -1,0 +1,489 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+//! Replacing a live worker without a gap (`engine::workers::handover`).
+//!
+//! A supervisor opens a handover for a worker name, starts the replacement
+//! beside the worker that holds the name, and completes the handover:
+//!
+//! 1. While it is open, the replacement registers the name and waits for it,
+//!    on any listener. What it registers is queued. It has to be the same
+//!    principal as the holder. Opened with a `replacement` token, only the
+//!    newcomer that says it in its `isolation` (`handover:<token>`, what
+//!    `III_ISOLATION` sets in every SDK) is the replacement, and only
+//!    completing gives it the name, even one that came free; any other is the
+//!    worker itself come back, and claims the name as ever.
+//! 2. Completing moves the name, and the replacement takes over each function
+//!    and each observer as its own registration of it is applied: a call or an
+//!    event finds one of the two workers, never both and never none. An
+//!    observer it takes over is the same one, so the worker that hosts the
+//!    observed function hears nothing. What the replacement did not register
+//!    again leaves last.
+//! 3. The old connection stays open and routes nothing new. The call returns
+//!    once the calls it was running are answered, and the supervisor can stop
+//!    its process.
+//!
+//! Nothing changes until step 2: a replacement that never arrives, or fails,
+//! leaves the worker as it was.
+
+use std::{
+    collections::{HashSet, VecDeque},
+    time::Duration,
+};
+
+use tokio::time::Instant;
+use uuid::Uuid;
+
+use super::{Engine, NamespaceState};
+use crate::{
+    protocol::{ErrorBody, Message},
+    worker_connections::WorkerConnection,
+    workers::worker::rbac_session::same_principal,
+};
+
+/// The name has no live holder to hand over from.
+pub const HANDOVER_NO_HOLDER: &str = "HANDOVER_NO_HOLDER";
+/// Another handover of the name is open.
+pub const HANDOVER_IN_PROGRESS: &str = "HANDOVER_IN_PROGRESS";
+/// The handover expired, was cancelled, or never existed.
+pub const HANDOVER_NOT_FOUND: &str = "HANDOVER_NOT_FOUND";
+/// No replacement was ready to take the name in time.
+pub const HANDOVER_TIMEOUT: &str = "HANDOVER_TIMEOUT";
+/// The replacement left after taking the name and before all it registers applied.
+pub const HANDOVER_REPLACEMENT_LOST: &str = "HANDOVER_REPLACEMENT_LOST";
+
+/// What precedes the replacement's token in its `isolation`.
+pub(crate) const REPLACEMENT_PREFIX: &str = "handover:";
+
+/// How long a completed handover is still told apart from one that never moved.
+const REMEMBERED_FOR: Duration = Duration::from_secs(3600);
+
+/// How often a completing handover looks again.
+const POLL: Duration = Duration::from_millis(20);
+/// How long the replacement's queue must stay unchanged once it holds all the
+/// old worker serves: its last frames may still be on their way.
+const SETTLED: Duration = Duration::from_millis(100);
+/// The same for a replacement that queued less than the old worker serves,
+/// which is a version that dropped a function or one still starting.
+const SETTLED_WITH_LESS: Duration = Duration::from_secs(2);
+
+/// An open handover, keyed by the `(namespace, worker_name)` it moves.
+pub(super) struct Handover {
+    id: String,
+    /// What the replacement says it is, in its `isolation`. With none, it is
+    /// the first newcomer, and it takes a name that comes free.
+    token: Option<String>,
+    /// The connection being replaced; the worker's new one when it reattaches.
+    pub(super) holder: Uuid,
+    /// The connection waiting for the name. The first to ask is the one.
+    replacement: Option<Uuid>,
+}
+
+/// What [`Engine::complete_handover`] did.
+pub(crate) struct HandedOver {
+    pub previous: Uuid,
+    pub current: Uuid,
+    /// Calls the previous connection had not answered when the drain ended.
+    pub unfinished: usize,
+}
+
+impl Engine {
+    /// Lets the connection that says it replaces `(namespace, name)` with
+    /// `token` wait for it, for at most `ttl`. Returns the handover's id and the holder's.
+    pub(crate) fn open_handover(
+        &self,
+        namespace: &str,
+        name: &str,
+        token: Option<&str>,
+        ttl: Duration,
+    ) -> Result<(String, Uuid), ErrorBody> {
+        let key = (namespace.to_string(), name.to_string());
+        let Some(holder) = self.live_name_holder(&key) else {
+            return Err(ErrorBody::new(
+                HANDOVER_NO_HOLDER,
+                format!("no worker named '{name}' is connected in namespace '{namespace}'"),
+            ));
+        };
+        let id = Uuid::new_v4().to_string();
+        match self.handovers.entry(key.clone()) {
+            // One whose replacement never came, or is gone, was left behind by a supervisor that
+            // died: it gives way.
+            dashmap::mapref::entry::Entry::Occupied(mut occupied)
+                if !occupied
+                    .get()
+                    .replacement
+                    .is_some_and(|replacement| self.is_live(&replacement)) =>
+            {
+                occupied.insert(Handover {
+                    id: id.clone(),
+                    token: token.map(str::to_string),
+                    holder: holder.id,
+                    replacement: None,
+                });
+            }
+            dashmap::mapref::entry::Entry::Occupied(_) => {
+                return Err(ErrorBody::new(
+                    HANDOVER_IN_PROGRESS,
+                    format!("worker '{name}' in namespace '{namespace}' is already being replaced"),
+                ));
+            }
+            dashmap::mapref::entry::Entry::Vacant(vacant) => {
+                vacant.insert(Handover {
+                    id: id.clone(),
+                    token: token.map(str::to_string),
+                    holder: holder.id,
+                    replacement: None,
+                });
+            }
+        }
+        let engine = self.clone();
+        let expiring = id.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(ttl).await;
+            engine.close_handover(&expiring);
+        });
+        Ok((id, holder.id))
+    }
+
+    /// Ends handover `id` with nothing moved. A replacement waiting only
+    /// because of it is refused the name. `false` when it was not open.
+    pub(crate) fn close_handover(&self, id: &str) -> bool {
+        let mut closed = false;
+        self.handovers.retain(|_, handover| {
+            let close = handover.id == id;
+            closed |= close;
+            !close
+        });
+        if closed {
+            self.worker_names_released.notify_waiters();
+        }
+        closed
+    }
+
+    /// Whether an open handover of `key` is for the replacement `token`.
+    pub(super) fn awaits_replacement(&self, key: &(String, String), token: &str) -> bool {
+        self.handovers
+            .get(key)
+            .is_some_and(|open| open.token.as_deref() == Some(token))
+    }
+
+    /// Makes `worker_id` the replacement of the open handover of `key`, if it
+    /// is for `token` or has none: one live connection, of the holder's
+    /// principal.
+    pub(super) fn joins_handover(
+        &self,
+        key: &(String, String),
+        worker_id: Uuid,
+        token: Option<&str>,
+    ) -> bool {
+        let Some(mut handover) = self.handovers.get_mut(key) else {
+            return false;
+        };
+        let session = |id| {
+            let worker = self.worker_registry.get_worker(id)?;
+            Some(worker.session)
+        };
+        // A holder already gone leaves nothing to compare with.
+        if handover
+            .token
+            .as_deref()
+            .is_some_and(|open| Some(open) != token)
+            || matches!(
+                (session(&handover.holder), session(&worker_id)),
+                (Some(before), Some(now)) if !same_principal(before.as_deref(), now.as_deref())
+            )
+        {
+            return false;
+        }
+        match handover.replacement {
+            Some(current) if current != worker_id && self.is_live(&current) => false,
+            _ => {
+                handover.replacement = Some(worker_id);
+                true
+            }
+        }
+    }
+
+    /// Whether `worker_id` is the replacement an open handover of `key` waits for.
+    pub(super) fn is_replacement(&self, key: &(String, String), worker_id: Uuid) -> bool {
+        self.handovers
+            .get(key)
+            .is_some_and(|open| open.replacement == Some(worker_id))
+    }
+
+    /// Whether handover `id` moved its name, in the last hour.
+    pub(crate) fn handover_completed(&self, id: &str) -> bool {
+        self.completed_handovers.contains(id)
+    }
+
+    /// Moves the name to the replacement once it has queued what it registers
+    /// (within `wait`), then lets the previous connection finish the calls it
+    /// is running (within `drain`).
+    pub(crate) async fn complete_handover(
+        &self,
+        id: &str,
+        wait: Duration,
+        drain: Duration,
+    ) -> Result<HandedOver, ErrorBody> {
+        let (key, replacement) = self.replacement_ready(id, wait).await?;
+        let Some(previous) = self.move_name(&key, id, &replacement)? else {
+            // It went away on its own: the name is the replacement's.
+            self.worker_names_released.notify_waiters();
+            self.registrations_applied(&key, &replacement).await?;
+            return Ok(HandedOver {
+                previous: replacement.id,
+                current: replacement.id,
+                unfinished: 0,
+            });
+        };
+
+        tracing::info!(
+            namespace = %key.0,
+            worker_name = %key.1,
+            previous = %previous.id,
+            replacement = %replacement.id,
+            "Handing the worker name to its replacement"
+        );
+        self.worker_names_released.notify_waiters();
+        self.registrations_applied(&key, &replacement).await?;
+        // What the replacement no longer registers.
+        self.observers
+            .handed_over(previous.id, previous.reattach_token, replacement.id);
+        self.release_functions(&previous).await;
+
+        let deadline = Instant::now() + drain;
+        let unfinished = loop {
+            let unfinished = self.running_on(&previous).await;
+            if unfinished == 0 || Instant::now() >= deadline {
+                break unfinished;
+            }
+            tokio::time::sleep(POLL).await;
+        };
+        Ok(HandedOver {
+            previous: previous.id,
+            current: replacement.id,
+            unfinished,
+        })
+    }
+
+    /// Closes handover `id` and gives its name to `replacement`, in one step
+    /// for whoever asks for the name: the replacement finds the handover open
+    /// or the name its own. Returns the connection that held the name, if one
+    /// still did. A handover that closed meanwhile moves nothing.
+    ///
+    /// From here the previous connection registers nothing more, and each
+    /// function and observer it has is taken over by the registration that
+    /// replaces it: a call or an event always finds one of the two.
+    fn move_name(
+        &self,
+        key: &(String, String),
+        id: &str,
+        replacement: &WorkerConnection,
+    ) -> Result<Option<WorkerConnection>, ErrorBody> {
+        let dashmap::mapref::entry::Entry::Occupied(open) = self.handovers.entry(key.clone())
+        else {
+            return Err(not_found(id));
+        };
+        if open.get().id != id {
+            return Err(not_found(id));
+        }
+        // One entry for the read and the write: nobody claims the name in between.
+        let mut owner = self
+            .worker_name_owners
+            .entry(key.clone())
+            .or_insert(replacement.id);
+        let previous = (*owner != replacement.id && !self.is_connection_tearing_down(&owner))
+            .then(|| self.worker_registry.get_worker(&owner))
+            .flatten();
+        *owner = replacement.id;
+        drop(owner);
+        if let Some(previous) = &previous {
+            self.abort_namespace_resolution(previous);
+            self.observers.hand_over(previous.id, replacement.id);
+        }
+        open.remove();
+        let (completed, id) = (self.completed_handovers.clone(), id.to_string());
+        completed.insert(id.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(REMEMBERED_FOR).await;
+            completed.remove(&id);
+        });
+        Ok(previous)
+    }
+
+    /// Waits for the replacement of handover `id` to have queued its
+    /// registrations. The handover stays open when it does not in `wait`: its
+    /// supervisor cancels it, and learns from that that nothing moved.
+    async fn replacement_ready(
+        &self,
+        id: &str,
+        wait: Duration,
+    ) -> Result<((String, String), WorkerConnection), ErrorBody> {
+        let deadline = Instant::now() + wait;
+        let mut seen = (Uuid::nil(), 0, Instant::now());
+        loop {
+            let Some((key, replaced, replacement, untold)) = self
+                .handovers
+                .iter()
+                .find(|entry| entry.id == id)
+                .map(|entry| {
+                    let key = entry.key().clone();
+                    (key, entry.holder, entry.replacement, entry.token.is_none())
+                })
+            else {
+                return Err(not_found(id));
+            };
+            let holder = self.live_name_holder(&key);
+            // With no token, the newcomer that took a name come free is the replacement, whether
+            // it was waiting for it or found it so.
+            if let Some(holder) = &holder
+                && (replacement == Some(holder.id)
+                    || (untold && replacement.is_none() && holder.id != replaced))
+            {
+                return Ok((key, holder.clone()));
+            }
+            // The worker went away and came back, or was restarted: that one is the holder now.
+            if let Some(holder) = &holder
+                && holder.id != replaced
+                && let Some(mut open) = self.handovers.get_mut(&key)
+                && open.id == id
+            {
+                open.holder = holder.id;
+            }
+            if let Some(replacement) =
+                replacement.and_then(|worker| self.worker_registry.get_worker(&worker))
+            {
+                let (functions, queued) = self.queued_registrations(&replacement);
+                if (seen.0, seen.1) != (replacement.id, queued) {
+                    seen = (replacement.id, queued, Instant::now());
+                }
+                let settled = match holder {
+                    Some(holder) => self.settles_after(&holder, &functions, queued).await,
+                    None => Some(SETTLED),
+                };
+                if settled.is_some_and(|settled| seen.2.elapsed() >= settled) {
+                    return Ok((key, replacement));
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(ErrorBody::new(
+                    HANDOVER_TIMEOUT,
+                    format!(
+                        "no replacement for worker '{}' in namespace '{}' was ready within {} s",
+                        key.1,
+                        key.0,
+                        wait.as_secs()
+                    ),
+                ));
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    }
+
+    /// The functions a connection waiting for its name has queued, and how
+    /// many registrations it queued in all.
+    fn queued_registrations(&self, worker: &WorkerConnection) -> (HashSet<String>, usize) {
+        match self.namespace_states.get(&worker.id).as_deref() {
+            Some(NamespaceState::Pending(queue, _)) => (queued_functions(queue), queue.len()),
+            _ => Default::default(),
+        }
+    }
+
+    /// How long the queue of `holder`'s replacement, `queued` registrations of
+    /// which `functions` are functions, must stay unchanged to be all it
+    /// registers. `None` while it is empty and `holder` serves something: the
+    /// replacement is still starting, however long that takes.
+    async fn settles_after(
+        &self,
+        holder: &WorkerConnection,
+        functions: &HashSet<String>,
+        queued: usize,
+    ) -> Option<Duration> {
+        let mut served = holder.get_regular_function_ids().await;
+        served.extend(holder.get_external_function_ids().await);
+        let observed = self.observers.created_by(holder.id).len();
+        if queued == 0 && served.len() + observed > 0 {
+            return None;
+        }
+        let as_much = served.iter().all(|id| functions.contains(id))
+            && queued.saturating_sub(functions.len()) >= observed;
+        Some(if as_much { SETTLED } else { SETTLED_WITH_LESS })
+    }
+
+    /// Waits until what `worker` had queued is registered. An error when it left first:
+    /// what it did not register is still the previous worker's to serve. With no
+    /// deadline: what has not applied still has only the previous worker to serve it,
+    /// and a caller that gives up stops the replacement, which ends the wait.
+    async fn registrations_applied(
+        &self,
+        key: &(String, String),
+        worker: &WorkerConnection,
+    ) -> Result<(), ErrorBody> {
+        while matches!(
+            self.namespace_states.get(&worker.id).as_deref(),
+            Some(NamespaceState::Pending(..) | NamespaceState::Draining(..))
+        ) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        // Teardown leaves those states too, having applied nothing more.
+        if self.is_live(&worker.id) {
+            return Ok(());
+        }
+        Err(ErrorBody::new(
+            HANDOVER_REPLACEMENT_LOST,
+            format!(
+                "the replacement for worker '{}' in namespace '{}' left while it registered",
+                key.1, key.0
+            ),
+        ))
+    }
+
+    fn is_live(&self, worker_id: &Uuid) -> bool {
+        self.worker_registry.workers.contains_key(worker_id)
+            && !self.is_connection_tearing_down(worker_id)
+    }
+
+    /// The live connection that holds the name `key`.
+    fn live_name_holder(&self, key: &(String, String)) -> Option<WorkerConnection> {
+        let holder = *self.worker_name_owners.get(key)?;
+        self.worker_registry
+            .get_worker(&holder)
+            .filter(|_| !self.is_connection_tearing_down(&holder))
+    }
+
+    /// How many calls `worker` was sent and has not answered. The calls it
+    /// made itself are in the same set and do not count, those to its own
+    /// functions included: one of them may be what asked for this handover,
+    /// which would then wait on itself.
+    async fn running_on(&self, worker: &WorkerConnection) -> usize {
+        let calls = worker.invocations.read().await;
+        calls
+            .iter()
+            .filter(|call| {
+                self.invocations
+                    .caller_of(call)
+                    .is_some_and(|caller| caller != Some(worker.id))
+            })
+            .count()
+    }
+}
+
+fn queued_functions(queue: &VecDeque<Message>) -> HashSet<String> {
+    queue
+        .iter()
+        .filter_map(|message| match message {
+            Message::RegisterFunction { id, .. } => Some(id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+pub(crate) fn not_found(id: &str) -> ErrorBody {
+    ErrorBody::new(
+        HANDOVER_NOT_FOUND,
+        format!("handover {id} is not open: it expired, was cancelled, or already completed"),
+    )
+}

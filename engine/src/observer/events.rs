@@ -84,7 +84,7 @@ impl ObserverRegistry {
             || {
                 payload_built();
                 let mut event = json!({
-                    "observer_id": observer.id,
+                    "observer_id": observer.id_for_worker(),
                     "function_id": observer.function.1,
                     "target": observer.target.1,
                     "state": state.as_str(),

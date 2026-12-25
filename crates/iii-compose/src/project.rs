@@ -1927,7 +1927,8 @@ impl Project {
     /// The containers of `file` that run here on another build than their current one: one made
     /// from a package other than the one locked now (a rebuild an add or update left undone), or
     /// one an add or update rebuilt and did not restart, cancelled or failed
-    /// ([`crate::build_step::rebuilt_unrestarted`]). A retried add or update finishes them (spec
+    /// ([`crate::build_step::rebuilt_unrestarted`]). So is one that still runs because its
+    /// replacement failed ([`Self::kept_running`]). A retried add or update finishes them (spec
     /// 5.3). A build made by `compose::build` or `iii call sandbox::build` is not one: its restart is the
     /// user's (spec 3.3).
     ///
@@ -1939,13 +1940,27 @@ impl Project {
         for (key, container) in &file.containers {
             let reachable = self.is_running(key).await || self.went_down_failing(key).await;
             if reachable
-                && (crate::build_step::rebuilt_unrestarted(&file.path, key)
+                && (self.kept_running(key).await
+                    || crate::build_step::rebuilt_unrestarted(&file.path, key)
                     || crate::build_step::package_changed(&file.path, key, container).await)
             {
                 pending.push(key.clone());
             }
         }
         pending
+    }
+
+    /// Whether container `key` runs as it was because the replacement started beside it failed.
+    async fn kept_running(&self, key: &str) -> bool {
+        self.inner
+            .lock()
+            .await
+            .state
+            .containers
+            .get(key)
+            .is_some_and(|record| {
+                record.status == ChildStatus::Ready && record.last_error.is_some()
+            })
     }
 
     /// Whether container `key` is recorded `Failed`: down, and not because the operator stopped

@@ -318,6 +318,9 @@ pub(crate) struct Flags {
     /// not speak observe (an older SDK, engine-hosted, HTTP-invoked), so there
     /// is nothing to wait for. `active` needs it (protocol.md §3.3).
     pub owner_acked: bool,
+    /// `owner_acked` is the previous host's: the worker that replaces it was
+    /// told about the observer and has yet to ack it.
+    pub ack_kept: bool,
     /// Reattached and waiting for its target before its owner hears about it
     /// again. Returning observers of one function are announced in creation
     /// order, so a later one waits behind an earlier unavailable target.
@@ -342,6 +345,11 @@ pub(crate) struct Flags {
 }
 
 impl Flags {
+    /// Whether the announced owner has still to answer.
+    pub(crate) fn awaits_ack(&self) -> bool {
+        !self.owner_acked || self.ack_kept
+    }
+
     /// The state these facts give, and why. Nothing is allocated: the
     /// reason is built from [`Why`] when it is read.
     fn state(&self) -> (ObserverState, Why) {
@@ -814,6 +822,10 @@ pub struct Observer {
     /// Filter paths that could not be verified at creation.
     pub(crate) warnings: Vec<String>,
     status: Lock<Status>,
+    /// The id its observing worker gave it, when that worker took it over
+    /// from the one it replaced (see [`ObserverRegistry::take_over`]). Set
+    /// under the status lock.
+    known_as: arc_swap::ArcSwapOption<String>,
     /// `status.state` is `active`: set with it, under the status lock, and
     /// read without the lock (the routed hook reads it on every activation).
     active: AtomicBool,
@@ -896,6 +908,7 @@ impl Observer {
                 why: Why::Nothing,
                 observing: new.observing,
             }),
+            known_as: arc_swap::ArcSwapOption::empty(),
             active: AtomicBool::new(false),
             fires: AtomicU64::new(0),
             counters: std::sync::OnceLock::new(),
@@ -925,6 +938,21 @@ impl Observer {
             status.why = why;
         }
         observer
+    }
+
+    /// The id its observing worker knows it by: its own, unless that worker
+    /// took it over (see [`ObserverRegistry::take_over`]). Everything the
+    /// engine says of the observer has this id, but what it says to the
+    /// function's host, which knows only the first.
+    pub(crate) fn id_for_worker(&self) -> String {
+        self.with_id_for_worker(str::to_string)
+    }
+
+    pub(crate) fn with_id_for_worker<R>(&self, read: impl FnOnce(&str) -> R) -> R {
+        match &*self.known_as.load() {
+            Some(id) => read(id),
+            None => read(&self.id),
+        }
     }
 
     /// The spec its observing worker asked for, when a registration hook or
@@ -1194,7 +1222,7 @@ impl Observer {
         let flags = &status.flags;
         flags
             .announced
-            .filter(|_| !flags.owner_acked && flags.failed.is_none() && flags.disposed.is_none())
+            .filter(|_| flags.awaits_ack() && flags.failed.is_none() && flags.disposed.is_none())
     }
 
     /// Clears the owner announcement (no state depends on it) and returns
@@ -1209,7 +1237,7 @@ impl Observer {
             .failed
             .as_ref()
             .is_some_and(|error| error.code == observe_codes::OWNER_TIMEOUT);
-        (announced, rejected, flags.owner_acked, timed_out)
+        (announced, rejected, !flags.awaits_ack(), timed_out)
     }
 }
 
@@ -1336,23 +1364,12 @@ impl ObserverRegistry {
         observer: &Arc<Observer>,
         change: impl FnOnce(&mut Flags),
     ) -> Option<Transition> {
-        self.transition_telling(observer, change, true)
-    }
-
-    /// [`Self::transition`], telling the observing worker only when `tell`:
-    /// not when its connection is gone (it learns its observers' states
-    /// again when it reattaches or replays them).
-    pub(super) fn transition_telling(
-        &self,
-        observer: &Arc<Observer>,
-        change: impl FnOnce(&mut Flags),
-        tell: bool,
-    ) -> Option<Transition> {
         let mut status = observer.status.write();
-        self.transition_locked(observer, &mut status, change, tell)
+        self.transition_locked(observer, &mut status, change, true)
     }
 
-    /// [`Self::transition_telling`] under the status lock the caller holds.
+    /// [`Self::transition`] under the status lock the caller holds, telling
+    /// the observing worker only when `tell`.
     fn transition_locked(
         &self,
         observer: &Arc<Observer>,
@@ -1382,7 +1399,7 @@ impl ObserverRegistry {
             self.notify(
                 status.observing.connection,
                 Message::ObserverStateChanged {
-                    id: observer.id.clone(),
+                    id: observer.id_for_worker(),
                     state: state.clone(),
                     reason: status.reason(observer),
                     fires: observer.fires(),
@@ -1549,13 +1566,89 @@ impl ObserverRegistry {
         self.notify(
             connection,
             Message::ObserveResult {
-                id: observer.id.clone(),
+                id: observer.id_for_worker(),
                 state,
                 error,
                 warnings: observer.warnings.clone(),
             },
         );
         Ok(())
+    }
+
+    /// Suspends `observer`, whose observing worker `connection` is gone and
+    /// is not told: it learns its observers' states again when it reattaches
+    /// or replays them. Nothing when another connection observes with it by
+    /// now ([`Self::take_over`]).
+    pub(super) fn suspend(&self, observer: &Arc<Observer>, connection: Uuid) -> Option<Transition> {
+        let mut status = observer.status.write();
+        if status.observing.connection != connection {
+            return None;
+        }
+        self.transition_locked(
+            observer,
+            &mut status,
+            |flags| flags.observing_connected = false,
+            false,
+        )
+    }
+
+    /// Gives `observer`, which `previous` observes with, to the connection of
+    /// `observing`, answered there under `id` with its current state. It is
+    /// the same observer: its function's host hears nothing, and its queue,
+    /// its in-flight calls and its counters stay. `false` when `previous`
+    /// has it no more, or it is in `error`.
+    pub(super) fn take_over(
+        &self,
+        observer: &Arc<Observer>,
+        previous: Uuid,
+        id: &str,
+        observing: Observing,
+    ) -> bool {
+        let mut status = observer.status.write();
+        let flags = &status.flags;
+        if status.observing.connection != previous
+            || !flags.observing_connected
+            || flags.failed.is_some()
+            || flags.disposed.is_some()
+        {
+            return false;
+        }
+        let connection = observing.connection;
+        status.observing = Observing {
+            answered: true,
+            ..observing
+        };
+        let known_as = (id != observer.id).then(|| Arc::new(id.to_string()));
+        // The new id before the old one goes: it is always found.
+        if known_as.is_some() {
+            self.known_as
+                .insert(Arc::from(id), Arc::from(observer.id.as_str()));
+        }
+        if let Some(left) = observer.known_as.swap(known_as)
+            && *left != id
+        {
+            self.known_as.remove(left.as_str());
+        }
+        // Under the status lock, as [`Self::index`] is called.
+        let held = Held(observer.clone());
+        self.by_connection
+            .entry(connection)
+            .or_default()
+            .insert(held.clone());
+        self.by_connection.remove_if_mut(&previous, |_, observing| {
+            observing.remove(&held);
+            observing.is_empty()
+        });
+        self.notify(
+            connection,
+            Message::ObserveResult {
+                id: id.to_string(),
+                state: status.state.clone(),
+                error: None,
+                warnings: observer.warnings.clone(),
+            },
+        );
+        true
     }
 
     /// Moves `observer` to `error`: a rejection that arrived after creation.
@@ -1617,9 +1710,10 @@ impl ObserverRegistry {
         self.by_id.remove_if(observer.id.as_str(), |current, _| {
             Arc::ptr_eq(&current.0, observer)
         });
-        let (connection, connected, answered, tombstone, reason) = {
+        let (id, connection, connected, answered, tombstone, reason) = {
             let status = observer.status.read();
             (
+                observer.id_for_worker(),
                 status.observing.connection,
                 status.flags.observing_connected,
                 status.observing.answered,
@@ -1627,8 +1721,10 @@ impl ObserverRegistry {
                 status.flags.disposed.clone(),
             )
         };
+        self.known_as
+            .remove_if(id.as_str(), |_, own| **own == *observer.id);
         if tombstone && !observer.is_engine_owned() {
-            let id: Arc<str> = Arc::from(observer.id.as_str());
+            let id: Arc<str> = Arc::from(id);
             let until = Instant::now()
                 + std::time::Duration::from_millis(self.config.load().observer_grace_ms);
             self.remember_tombstone(

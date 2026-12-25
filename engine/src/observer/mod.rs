@@ -290,6 +290,18 @@ pub struct ObserverRegistry {
     this: OnceLock<Weak<ObserverRegistry>>,
     runtime: OnceLock<tokio::runtime::Handle>,
     by_id: DashMap<ById, ()>,
+    /// The observers whose worker knows them by another id (see
+    /// [`Observer::id_for_worker`]): that id, and the observer's own.
+    known_as: DashMap<Arc<str>, Arc<str>>,
+    /// The workers taking over from another one, by connection, with the
+    /// connection each replaces (see [`Self::hand_over`]).
+    successors: DashMap<Uuid, Uuid>,
+    /// The connections that were replaced and are still open, with the one
+    /// that replaced each and the functions it hosted then.
+    replaced: DashMap<Uuid, (Uuid, HashSet<FnKey>)>,
+    /// Held while the links of `replaced` are rewritten, so that two
+    /// connections closing at once leave none pointing at either.
+    relinking: std::sync::Mutex<()>,
     /// Each live observer under its observing connection, and under its
     /// target, by identity. An observer is filed in both in the same step
     /// that gives it its id in `by_id`, under its status lock, so whoever
@@ -393,6 +405,10 @@ impl ObserverRegistry {
             this: OnceLock::new(),
             runtime: OnceLock::new(),
             by_id: DashMap::new(),
+            known_as: DashMap::new(),
+            successors: DashMap::new(),
+            replaced: DashMap::new(),
+            relinking: Default::default(),
             by_connection: ByConnection::default(),
             by_function: DashMap::new(),
             by_target: DashMap::new(),
@@ -557,8 +573,13 @@ impl ObserverRegistry {
         self.state_counts.record();
     }
 
+    /// The observer under `id`: its own, or the one its worker knows it by.
     pub fn get(&self, id: &str) -> Option<Arc<Observer>> {
-        self.by_id.get(id).map(|o| o.key().0.clone())
+        if let Some(observer) = self.by_id.get(id) {
+            return Some(observer.key().0.clone());
+        }
+        let own = self.known_as.get(id)?.clone();
+        self.by_id.get(&*own).map(|o| o.key().0.clone())
     }
 
     pub fn observers(&self) -> Vec<Arc<Observer>> {
