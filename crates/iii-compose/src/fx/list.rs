@@ -278,7 +278,11 @@ fn outside_coverage(
     // With a file of the source of the same kind in the coverage, the start runs the
     // source: nothing loaded the file of the type. A built `.js` file that the scan
     // reads too does not say so for a `.ts` file.
-    let kind = |file: &str| file.rsplit('.').next().map(str::to_string);
+    // `.ts`, `.mts`, `.cts` and `.tsx` are one kind.
+    let kind = |file: &str| match file.rsplit('.').next() {
+        Some("ts" | "mts" | "cts" | "tsx") => "ts".to_string(),
+        other => other.unwrap_or_default().to_string(),
+    };
     let mut source = plan.source.iter().flat_map(|files| files.keys());
     let built = [".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".jsx", ".tsx"];
     let built = match built.iter().any(|end| file.ends_with(end))
@@ -2529,6 +2533,8 @@ mod tests {
             text,
             format!("{first}. src/lazy.ts has an effect type for it and is not in the coverage")
         );
+        let (_, text) = judged("src/lazy.ts", "src/index.mts");
+        assert!(text.ends_with("is not in the coverage"), "{text}");
         let (_, text) = judged("src/a.py", "src/b.py");
         assert_eq!(
             text,
