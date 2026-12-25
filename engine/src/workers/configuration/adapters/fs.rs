@@ -358,20 +358,38 @@ impl FsAdapter {
         Ok(entry)
     }
 
-    /// None means there is no file. An existing file can omit `writers`.
-    async fn file_writers(&self, id: &str) -> anyhow::Result<Option<FileWriters>> {
-        let path = self.entry_path(id);
-        match tokio::fs::read(&path).await {
-            Ok(bytes) => serde_yaml::from_slice::<FileEntry>(&bytes)
-                .map(|file| Some(file.writers))
-                .map_err(|e| anyhow::anyhow!("failed to parse {id}.{FILE_EXTENSION}: {e}")),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(anyhow::anyhow!("failed to read {id}.{FILE_EXTENSION}: {e}")),
+    /// The list a save has to preserve. Without a file named for the id, that
+    /// is the one in `source`, the file the entry was scanned from. None means
+    /// neither file holds the entry. An existing file can omit `writers`.
+    async fn file_writers(
+        &self,
+        id: &str,
+        source: Option<&PathBuf>,
+    ) -> anyhow::Result<Option<FileWriters>> {
+        let named = self.entry_path(id);
+        for path in std::iter::once(&named).chain(source.filter(|source| **source != named)) {
+            let filename = path.file_name().unwrap_or_default().to_string_lossy();
+            let bytes = match tokio::fs::read(path).await {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => anyhow::bail!("failed to read {filename} for '{id}': {e}"),
+            };
+            let file: FileEntry = serde_yaml::from_slice(&bytes)
+                .map_err(|e| anyhow::anyhow!("failed to parse {filename} for '{id}': {e}"))?;
+            // The other file may have been given a different id since the scan.
+            if *path == named || file.id == id {
+                return Ok(Some(file.writers));
+            }
         }
+        Ok(None)
     }
 
-    async fn write_entry(&self, entry: &ConfigurationEntry) -> anyhow::Result<()> {
-        let disk = self.file_writers(&entry.id).await?;
+    async fn write_entry(
+        &self,
+        entry: &ConfigurationEntry,
+        source: Option<&PathBuf>,
+    ) -> anyhow::Result<()> {
+        let disk = self.file_writers(&entry.id, source).await?;
         self.write_from(entry, entry.writers.as_deref(), disk).await
     }
 
@@ -706,10 +724,12 @@ impl ConfigurationAdapter for FsAdapter {
         } else {
             RegisterKind::Created
         };
-        let disk = self.file_writers(&entry.id).await?;
+        let disk = self
+            .file_writers(&entry.id, cache.sources.get(&entry.id))
+            .await?;
         if previous_writers.is_none() {
-            // The watcher indexes legacy files by their declared id, which
-            // can differ from the filename checked by file_writers.
+            // An entry last scanned or saved without a list stays open,
+            // whatever its file says now.
             if cached.is_some_and(|prior| prior.writers.is_none())
                 || matches!(disk, Some(FileWriters::Absent))
             {
@@ -775,13 +795,16 @@ impl ConfigurationAdapter for FsAdapter {
         if let Some(accepted) = accepted {
             entry.writers.clone_from(&accepted.writers);
         }
-        self.write_entry(&entry).await?;
+        self.write_entry(&entry, cache.sources.get(id)).await?;
         cache.record(self.entry_path(id), entry.clone());
         Ok(SetOutcome { entry, old_value })
     }
 
     async fn check_readable(&self, id: &str) -> anyhow::Result<()> {
-        self.file_writers(id).await.map(|_| ())
+        let cache = self.cache.read().await;
+        self.file_writers(id, cache.sources.get(id))
+            .await
+            .map(|_| ())
     }
 
     async fn get(&self, id: &str) -> anyhow::Result<Option<ConfigurationEntry>> {
@@ -1640,12 +1663,12 @@ mod tests {
         // internal write updates both disk and cache.
         let mut cache = adapter.cache.write().await;
         let current = cache.entries.get("race").unwrap().clone();
-        adapter.write_entry(&current).await.unwrap();
+        adapter.write_entry(&current, None).await.unwrap();
         tokio::time::sleep(Duration::from_millis(750)).await;
 
         let mut updated = current;
         updated.value = json!({ "port": 4242 });
-        adapter.write_entry(&updated).await.unwrap();
+        adapter.write_entry(&updated, None).await.unwrap();
         cache.record(adapter.entry_path(&updated.id), updated);
         drop(cache);
 

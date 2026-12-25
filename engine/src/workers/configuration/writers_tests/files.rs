@@ -104,6 +104,64 @@ async fn saves_preserve_an_unscanned_replacement_or_removal() {
     }
 }
 
+/// The entry was loaded from `legacy.yaml`, so its first save creates
+/// `billing.yaml`, which wins from then on.
+async fn first_save_preserves_an_unscanned_edit(function: &str, input: Value) {
+    for writers in [Some("next"), None] {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join("legacy.yaml");
+        write_billing_file(dir.path(), "legacy.yaml", 1, "billing");
+        // `set` needs the schema.
+        let mut loaded = std::fs::read_to_string(&legacy).unwrap();
+        loaded.push_str("schema: {type: object}\n");
+        std::fs::write(&legacy, loaded).unwrap();
+        let f = fixture_in(dir).await;
+        f.worker.store.prime_from_adapter().await.unwrap();
+        let mut billing = f.connect(None, Some("billing"));
+
+        // The save cannot tell what a broken edit did to the list.
+        std::fs::write(&legacy, "value: [unclosed\n").unwrap();
+        refused(
+            f.call(&mut billing, function, input.clone()).await,
+            "ADAPTER_ERROR",
+            "legacy.yaml",
+        );
+        assert!(!f.dir.path().join("billing.yaml").exists());
+
+        if let Some(writer) = writers {
+            write_billing_file(f.dir.path(), "legacy.yaml", 1, writer);
+        } else {
+            let open = "id: billing\nname: billing\ndescription: test\nvalue: {n: 1}\n";
+            std::fs::write(&legacy, open).unwrap();
+        }
+        f.call(&mut billing, function, input.clone()).await.unwrap();
+        assert!(f.dir.path().join("billing.yaml").exists());
+        assert_eq!(f.writers("billing").await, Some(vec!["billing".into()]));
+
+        let Fixture { dir, .. } = f;
+        let f = fixture_in(dir).await;
+        f.worker.store.prime_from_adapter().await.unwrap();
+        let expected = writers.map(|writer| vec![writer.to_string()]);
+        assert_eq!(f.writers("billing").await, expected);
+    }
+}
+
+#[tokio::test]
+async fn first_register_preserves_an_unscanned_edit_in_a_file_with_another_name() {
+    first_save_preserves_an_unscanned_edit("configuration::register", register("billing", 2, None))
+        .await;
+}
+
+#[tokio::test]
+async fn first_ensure_preserves_an_unscanned_edit_in_a_file_with_another_name() {
+    first_save_preserves_an_unscanned_edit("configuration::ensure", ensure("billing", None)).await;
+}
+
+#[tokio::test]
+async fn first_set_preserves_an_unscanned_edit_in_a_file_with_another_name() {
+    first_save_preserves_an_unscanned_edit("configuration::set", set("billing", 2, true)).await;
+}
+
 #[tokio::test]
 async fn migration_cannot_overwrite_a_pending_destination_list() {
     let f = fixture().await;

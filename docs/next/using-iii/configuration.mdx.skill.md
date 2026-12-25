@@ -79,9 +79,11 @@ The adapter logs a warning and skips the broken file. If no other file declares 
 for, writes to that id fail until you fix or remove the file, memory-only ones included. A broken
 file under another name protects nothing after a restart.
 
-Saves go to the file named for the entry's id. If another file declares the same id, the file
-named for the id wins. The other file's settings and `writers` apply if you remove the named file,
-or if it is broken at startup, so keep one file per id.
+Saves go to the file named for the entry's id. If the entry was loaded from a file with another
+name, the first save creates the named file and leaves the other one in place. From then on, edit
+the named file. If two files declare the same id, the one named for the id wins. The other file's
+settings and `writers` apply if you remove the named file, or if it is broken at startup, so keep
+one file per id.
 
 ### Use the console
 
@@ -244,6 +246,9 @@ await worker.call({
   checks that both have `writers` or both omit it, even if the store has yet to accept one
   file. Either refusal returns `ADAPTER_ERROR` without moving files or refreshing the store.
   Changes to values, metadata or schemas alone do not block migration.
+- If the engine writes the destination but cannot archive the source, `configuration::migrate`
+  returns `ADAPTER_ERROR`. The destination then already has the source's settings and `writers`,
+  and both files remain. Check both entries before you retry.
 - A legacy source file can already contain the destination ID. If there is no separate source
   entry, the legacy file keeps priority only if its writer list matches the accepted destination
   list, including when both lists are absent.
