@@ -188,6 +188,11 @@ tokio-tungstenite = "0.28"
 # Used by bin_resolve::find_existing_binary to locate helper binaries on $PATH.
 which = "7"
 
+# The musl build's allocator (src/main.rs). `no_thp`: it does not ask for huge pages, which held
+# twice the memory at the same speed.
+[target.'cfg(all(target_os = "linux", target_env = "musl"))'.dependencies]
+mimalloc = { version = "0.1", default-features = false, features = ["no_thp"] }
+
 [dev-dependencies]
 # Self-dependency trick: turns on `test-adapters` for this crate's own test
 # targets (the trace archive's test controls) without enabling it for a
