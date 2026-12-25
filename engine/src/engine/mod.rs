@@ -3059,6 +3059,7 @@ impl Engine {
         // its session, name and functions would live forever.
         let idle =
             (config.idle_timeout_ms > 0).then(|| Duration::from_millis(config.idle_timeout_ms));
+        let max_message_bytes = config.max_message_bytes;
 
         use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
         let query = url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes());
@@ -3223,8 +3224,14 @@ impl Engine {
                     let frame = match frame {
                         Some(Ok(Inbound::Message(message))) => Some(Ok(message)),
                         Some(Ok(Inbound::Oversized(message))) => {
-                            self.answer_oversized(&worker, peer, message, &mut oversized_warnings)
-                                .await;
+                            self.answer_oversized(
+                                &worker,
+                                peer,
+                                message,
+                                max_message_bytes,
+                                &mut oversized_warnings,
+                            )
+                            .await;
                             continue;
                         }
                         Some(Err(error)) => Some(Err(error)),
@@ -3358,7 +3365,7 @@ impl Engine {
         })
     }
 
-    /// Answers a message the worker sent over the inbound limit, which the
+    /// Answers a message the worker sent over its listener's `limit`, which the
     /// reader dropped without buffering it: the sender of an `invokefunction`
     /// gets a `payload_too_large` result, and the caller waiting on an
     /// `invocationresult` gets `payload_too_large` in place of the result, as
@@ -3369,9 +3376,9 @@ impl Engine {
         worker: &WorkerConnection,
         peer: SocketAddr,
         message: Oversized,
+        limit: usize,
         warnings: &mut OversizedWarnings,
     ) {
-        let limit = crate::workers::worker::MAX_JSON_MESSAGE_BYTES;
         let envelope = message.envelope();
         let function_id = envelope.function_id.clone().unwrap_or_default();
         let error = inbound_payload_too_large_error(message.size, limit);

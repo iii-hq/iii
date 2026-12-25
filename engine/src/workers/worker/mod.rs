@@ -53,7 +53,8 @@ use crate::{
 
 /// Main worker JSON frame: 16 MiB (16,777,216 bytes), not channel transport.
 /// The receive limit of browsers and older SDKs (see [`receive_message_limit`]).
-/// The engine itself reads frames up to [`MAX_JSON_MESSAGE_BYTES`].
+/// The engine itself reads frames up to the listener's
+/// [`WorkerManagerConfig::max_message_bytes`].
 pub(crate) const MAX_JSON_FRAME_BYTES: usize = 16 * 1024 * 1024;
 /// Main worker JSON message: 64 MiB (67,108,864 bytes), not channel transport.
 pub(crate) const MAX_JSON_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
@@ -169,6 +170,9 @@ pub const DEFAULT_IDLE_TIMEOUT_MS: u64 = 60_000;
 /// The shortest [`WorkerManagerConfig::idle_timeout_ms`] accepted, `0` aside.
 pub const MIN_IDLE_TIMEOUT_MS: u64 = 1_000;
 
+/// The smallest [`WorkerManagerConfig::max_message_bytes`] accepted.
+pub const MIN_MAX_MESSAGE_BYTES: usize = 64 * 1024;
+
 #[derive(Debug, Clone, Deserialize, Serialize, Default, JsonSchema)]
 pub struct CreateChannelInput {
     /// Maximum number of pending messages buffered between writer and reader.
@@ -215,6 +219,13 @@ pub struct WorkerManagerConfig {
     /// [`origin`].
     #[serde(default)]
     pub allowed_origins: Option<Vec<origin::AllowedOrigin>>,
+    /// Largest JSON message, in bytes, a worker may send on this listener,
+    /// from [`MIN_MAX_MESSAGE_BYTES`] to the default, 64 MiB. A larger one is
+    /// dropped as it arrives, never buffered, and its call answered with
+    /// `payload_too_large`. A listener open to callers that are not trusted
+    /// sets it to what they need: it bounds the memory each connection holds.
+    #[serde(default = "default_max_message_bytes")]
+    pub max_message_bytes: usize,
 }
 
 /// See [`WorkerManagerConfig::worker_name_conflict`].
@@ -248,6 +259,10 @@ fn default_idle_timeout_ms() -> u64 {
     DEFAULT_IDLE_TIMEOUT_MS
 }
 
+fn default_max_message_bytes() -> usize {
+    MAX_JSON_MESSAGE_BYTES
+}
+
 impl Default for WorkerManagerConfig {
     fn default() -> Self {
         Self {
@@ -259,6 +274,7 @@ impl Default for WorkerManagerConfig {
             idle_timeout_ms: default_idle_timeout_ms(),
             worker_name_conflict: WorkerNameConflict::default(),
             allowed_origins: None,
+            max_message_bytes: default_max_message_bytes(),
         }
     }
 }
@@ -290,6 +306,12 @@ impl Worker for WorkerManager {
             anyhow::bail!(
                 "iii-worker-manager idle_timeout_ms is {}: use 0 (off) or at least {MIN_IDLE_TIMEOUT_MS}",
                 config.idle_timeout_ms
+            );
+        }
+        if !(MIN_MAX_MESSAGE_BYTES..=MAX_JSON_MESSAGE_BYTES).contains(&config.max_message_bytes) {
+            anyhow::bail!(
+                "iii-worker-manager max_message_bytes is {}: use {MIN_MAX_MESSAGE_BYTES} to {MAX_JSON_MESSAGE_BYTES}",
+                config.max_message_bytes
             );
         }
 
@@ -551,7 +573,7 @@ async fn ws_handler(
     let engine = state.engine.clone();
     let config = state.config.clone();
 
-    ws.max_message_size(MAX_JSON_MESSAGE_BYTES)
+    ws.max_message_size(config.max_message_bytes)
         .on_upgrade(move |socket| async move {
             if let Err(err) = engine
                 .handle_worker(socket, addr, uri, headers, config, state.shutdown_rx)
@@ -804,6 +826,86 @@ mod tests {
         assert!(config.middleware_function_id.is_none());
         assert!(config.rbac.is_none());
         assert_eq!(config.handshake_timeout_ms, DEFAULT_HANDSHAKE_TIMEOUT_MS);
+        assert_eq!(config.max_message_bytes, MAX_JSON_MESSAGE_BYTES);
+    }
+
+    #[tokio::test]
+    async fn max_message_bytes_outside_its_range_fails_creation() {
+        crate::workers::observability::metrics::ensure_default_meter();
+        let create = |bytes: usize| {
+            WorkerManager::create(
+                Arc::new(Engine::new()),
+                Some(json!({ "max_message_bytes": bytes })),
+            )
+        };
+        for bytes in [0, MIN_MAX_MESSAGE_BYTES - 1, MAX_JSON_MESSAGE_BYTES + 1] {
+            let Err(err) = create(bytes).await else {
+                panic!("{bytes} must fail");
+            };
+            assert!(err.to_string().contains("max_message_bytes"), "{err}");
+        }
+        for bytes in [MIN_MAX_MESSAGE_BYTES, MAX_JSON_MESSAGE_BYTES] {
+            assert!(create(bytes).await.is_ok(), "{bytes}");
+        }
+    }
+
+    /// The listener's own limit: a call over it is answered with
+    /// `payload_too_large` naming that limit, the connection goes on, and a
+    /// listener that sets none takes the same call.
+    #[tokio::test]
+    async fn a_listeners_max_message_bytes_bounds_what_its_workers_send() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as Ws;
+
+        let limited: WorkerManagerConfig =
+            serde_json::from_value(json!({ "max_message_bytes": MIN_MAX_MESSAGE_BYTES })).unwrap();
+        for (config, over_is_refused) in [(limited, true), (WorkerManagerConfig::default(), false)]
+        {
+            let address = serve_worker_router_with(config).await;
+            let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{address}/"))
+                .await
+                .unwrap();
+            let mut codes = Vec::new();
+            for size in [MIN_MAX_MESSAGE_BYTES, 1024] {
+                let id = uuid::Uuid::new_v4().to_string();
+                let call = json!({
+                    "type": "invokefunction", "invocation_id": id, "function_id": "test::absent",
+                    "data": { "blob": "x".repeat(size) },
+                });
+                socket
+                    .send(Ws::Text(call.to_string().into()))
+                    .await
+                    .unwrap();
+                let answer = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    loop {
+                        let Ws::Text(text) = socket.next().await.unwrap().unwrap() else {
+                            continue;
+                        };
+                        let answer: Value = serde_json::from_str(&text).unwrap();
+                        if answer["invocation_id"] == id.as_str() {
+                            break answer;
+                        }
+                    }
+                })
+                .await
+                .expect("an answer");
+                codes.push(answer["error"].clone());
+            }
+            let too_large = |error: &Value| error["code"] == "payload_too_large";
+            assert_eq!(too_large(&codes[0]), over_is_refused, "{}", codes[0]);
+            assert!(
+                !too_large(&codes[1]),
+                "the connection goes on: {}",
+                codes[1]
+            );
+            if over_is_refused {
+                let message = codes[0]["message"].as_str().unwrap();
+                assert!(
+                    message.contains(&MIN_MAX_MESSAGE_BYTES.to_string()),
+                    "{message}"
+                );
+            }
+        }
     }
 
     #[test]
