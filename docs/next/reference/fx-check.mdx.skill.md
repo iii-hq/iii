@@ -72,8 +72,9 @@ check ended.
 
 In `list`, a function also has `not_counted`: the lines of its `not_reached` that ran in a case and do not
 count for it, in the same form. It is absent when there is none. It also has `lines`: the lines that
-ran in its own cases, in the same form. It is absent when no line ran in them, as when the engine
-refused each of these cases. Then the cases of the functions that call it are the proof.
+ran in its own cases, in the same form. The text of a file is empty when none of its lines ran in them,
+as when the engine refused each of these cases. Then the cases of the functions that call it are the
+proof.
 
 `grade` and `not_reached` read the coverage of each whole run of the worker: its start and each case.
 A line of the function that ran only at the start counts as run when it is code of the registration,
