@@ -19,7 +19,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use super::{Bound, Lang, Scopes, go, javascript, python, rust};
+use super::{Bound, Lang, Scopes, go, javascript, names, python, rust};
 use crate::tree::{N, called, object_of, text, unquote, within};
 
 /// The name of the option.
@@ -438,8 +438,8 @@ const PLAIN: &[&str] = &[
     "usize",
 ];
 
-/// The file can give the name `String` or `Option` to another type: it declares or imports it, a type
-/// parameter has it, or a `use kit::*` can bring it.
+/// The file gives the name `String` or `Option` to another type: it declares or imports it, or a type
+/// parameter has it.
 fn has_own_text(root: N) -> bool {
     let is_new = |node: N| {
         let up = node.parent();
@@ -455,15 +455,21 @@ fn has_own_text(root: N) -> bool {
         node.is(&["identifier", "type_identifier"])
             && ["Option", "String"].contains(&node.text().as_str())
     };
+    root.walk().filter(is_text).any(is_new)
+}
+
+/// A `use kit::*` next to `function` can bring a type with the name `String` or `Option`.
+fn can_import_text(function: N) -> bool {
     // The crates with no such type, and the modules of the worker.
     const KNOWN: [&str; 7] = ["alloc", "core", "crate", "iii_sdk", "self", "std", "super"];
-    let is_unknown = |node: N| {
-        let written = node.text();
-        let first = written.trim_start_matches("::").split("::").next();
-        node.kind() == "use_wildcard" && first.is_none_or(|first| !KNOWN.contains(&first.trim()))
-    };
-    root.walk()
-        .any(|node| is_unknown(node) || is_text(&node) && is_new(node))
+    let around = function.parent().map(N::named).unwrap_or_default();
+    let uses = around.iter().filter(|of| of.kind() == "use_declaration");
+    let mut globs = uses.flat_map(|of| names::used(*of).1);
+    globs.any(|path| {
+        // `use Kind::*` has the variants of an enum.
+        path.first()
+            .is_some_and(|of| !KNOWN.contains(&of.as_str()) && !of.starts_with(char::is_uppercase))
+    })
 }
 
 /// The functions of the file that the predicate `tokens` of an attribute calls: the name of one, or a
@@ -515,7 +521,7 @@ pub(crate) fn functions_of_tokens<'a>(scopes: &Scopes<'a>, tokens: &[N<'a>]) -> 
                 let is_plain = |gives: String| PLAIN.contains(&&*LIFETIME.replace_all(&gives, ""));
                 let is_own = |gives: &String| {
                     ["Option", "String"].iter().any(|of| gives.contains(of))
-                        && has_own_text(scopes.root)
+                        && (has_own_text(scopes.root) || can_import_text(called))
                 };
                 if gives.as_ref().is_some_and(is_own) || !gives.is_none_or(is_plain) {
                     return None;
