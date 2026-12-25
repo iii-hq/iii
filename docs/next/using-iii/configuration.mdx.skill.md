@@ -238,8 +238,9 @@ await worker.call({
   read or parse an existing file, even for entries without `writers`. Fix or remove that file,
   then save again. Avoid editing the file during a save.
 - `configuration::migrate` needs a caller that is a writer of each entry that has `writers`. The
-  destination takes the source's list. If both entries are in the store, a move that would
-  add or remove `writers` on the destination returns `WRITERS_MISMATCH`.
+  destination takes the source's list, so that list must also name the worker that registers the
+  destination. If both entries are in the store, a move that would add or remove `writers` on the
+  destination returns `WRITERS_MISMATCH`.
 - After the store checks the caller and the accepted entries, the file adapter compares
   `writers` on disk with the accepted lists. If either list differs, even for the same ID
   or a missing source, the adapter refuses the migration. When both files exist, it also

@@ -21,6 +21,36 @@ type: "reference"
   In Rust, add `worker_names: None` to existing `AuthResult` struct literals to preserve their
   previous behavior.
 
+  ## Choose which workers may write a configuration entry
+
+  A configuration entry can have a `writers` list. The engine then refuses
+  `configuration::register`, `ensure`, `set`, and `migrate` from any worker outside the list with
+  `NOT_A_WRITER`. An empty list allows no worker. Entries without a list accept every caller, as
+  before. To restrict an existing entry, add `writers` to its file. If Compose manages the entry,
+  list its daemon too, for example `laptop/compose`. The list relies on worker names, so limit who
+  can use them with `worker_names`. See
+  [Who may write an entry](/next/using-iii/configuration#who-may-write-an-entry).
+
+  Three changes also affect entries without a list:
+
+  - A save no longer overwrites a file that the engine cannot read or parse. It returns
+    `ADAPTER_ERROR` until you fix or remove the file. If the file is already broken when the engine
+    starts, this can stop a worker that Compose starts with an explicit `config_name`.
+  - If a file breaks while the engine runs, its entry keeps the last settings that loaded. Before,
+    the engine removed the entry.
+  - If two files declare the same id, the file named for the id wins.
+
+  <Callout type="warning">
+    Releases and prereleases through 0.28.1 ignore `writers` and drop it when they save an entry.
+    Before you downgrade, copy the lists. After you upgrade again, put them back before you start
+    the engine. See
+    [Downgrade and upgrade again](/next/using-iii/configuration#downgrade-and-upgrade-again).
+  </Callout>
+
+  In Rust, add `writers: None` to existing `ConfigurationEntry`, `ConfigurationSchemaView`,
+  `ConfigurationRegisterInput`, and `ConfigurationEnsureInput` struct literals to preserve their
+  previous behavior. Replace `ExternalChange::value()` with `entry()`, which returns the whole entry.
+
   ## `compose::update-check` shows what an update would move
 
   `compose::update-check` takes the `file`, `worker`, and `workers` of `compose::update` and answers
