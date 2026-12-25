@@ -35,7 +35,7 @@ pub const MAX_REDIRECTS: usize = 10;
 /// it out among them: one that never answers (a network that drops what goes to it) is given up
 /// in time for the next. Without it the first address holds the connection until the system
 /// gives up, over a minute later, and every caller has timed out by then.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 15 });
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 15 });
 
 /// The token one registry may receive, and the only origin it may be sent to.
 #[derive(Debug, Default)]
@@ -499,6 +499,12 @@ fn describe_hop(url: &url::Url, first: &url::Url) -> String {
 impl SendError {
     pub fn is_timeout(&self) -> bool {
         matches!(self, Self::Timeout(_)) || matches!(self, Self::Http(error) if error.is_timeout())
+    }
+
+    /// Whether no connection was made, [`CONNECT_TIMEOUT`] running out included: nothing was
+    /// asked of the server yet, and the next attempt may get through.
+    pub fn is_connect(&self) -> bool {
+        matches!(self, Self::Http(error) if error.is_connect())
     }
 }
 
@@ -1173,7 +1179,8 @@ mod tests {
             .respond_with(ResponseTemplate::new(200))
             .mount(&server)
             .await;
-        // TEST-NET-1 (RFC 5737): nobody has this address.
+        // TEST-NET-1 (RFC 5737): nobody has this address. A network that refuses it at once, rather
+        // than dropping what goes to it, passes too, without waiting for the timeout.
         let silent = std::net::SocketAddr::from(([192, 0, 2, 1], server.address().port()));
         let client = ClientBuilder {
             resolves: Some(("cdn.example", vec![silent, *server.address()])),
