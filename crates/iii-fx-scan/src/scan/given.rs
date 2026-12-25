@@ -114,11 +114,16 @@ impl<'a> Scanner<'a> {
         let has_makers = !place.is_typed || self.langs[file] == Lang::Python;
         let groups = self.given.groups.get_or_init(|| self.groups());
         let of_owner = groups.of.get(&span_of(owner.0, owner.1));
+        let mut all = Vec::new();
+        if visited.defaults.insert(span_of(file, name)) {
+            all.extend(self.default_of(owner, name).map(|of| Rc::new(vec![of])));
+        }
         for &group in of_owner.into_iter().flatten() {
-            if !visited.places.insert((group, place.clone())) {
-                continue;
+            if visited.places.insert((group, place.clone())) {
+                all.push(self.values_at(&groups.calls[group], group, &place));
             }
-            let values = self.values_at(&groups.calls[group], group, &place);
+        }
+        for values in all {
             self.scopes[file].step(1 + values.len());
             for given in values.iter() {
                 let file = given.file;
@@ -299,6 +304,21 @@ impl<'a> Scanner<'a> {
             }
         };
         Some(((file, owner), place))
+    }
+
+    /// The default of the parameter `name`: `put = lambda x: ..`.
+    fn default_of(&self, (file, function): At<'a>, name: N<'a>) -> Option<Given<'a>> {
+        let is_it = |of: &N<'a>| {
+            let own = of
+                .field("pattern")
+                .or(of.field("name"))
+                .or(of.field("left"));
+            own.is_some_and(|own| own.text() == name.text())
+        };
+        let params = function.field("parameters").map(N::named)?;
+        let param = params.into_iter().find(is_it)?;
+        let default = param.field("value").or(param.field("right"))?;
+        Some(self.argument(file, default))
     }
 
     /// The type of a parameter or a field says that it has no function: `name: string`.

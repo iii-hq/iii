@@ -1096,16 +1096,38 @@ pub(super) fn constants<'a>(root: N<'a>) -> Vec<(N<'a>, String, String)> {
 }
 
 pub(super) fn function_name(node: N) -> Option<String> {
-    let left = node.parent().filter(|p| p.kind() == "assignment")?;
+    let parent = node.parent()?;
+    // `{"send": lambda x: ..}`
+    if parent.kind() == "pair" && parent.field("value").is_some_and(|value| value.same(node)) {
+        return unquote(parent.field("key"));
+    }
+    let left = Some(parent).filter(|p| p.kind() == "assignment")?;
     let left = left.field("left")?;
     // `self.send = lambda x: ..` is a method of the object.
     Some(text(left.field("attribute").or(Some(left))))
 }
 
-/// The `lambda` is the value of an attribute: `self.send = lambda x: ..`.
+/// The condition with the `lambda` as one of its values: `other or (lambda x: ..)`. Without one,
+/// the node.
+pub(super) fn value_with(node: N) -> N {
+    let mut out = node;
+    while let Some(up) = out.parent() {
+        let is_test = |of: &N| of.same(out);
+        match up.kind() {
+            "boolean_operator" | "parenthesized_expression" => {}
+            "conditional_expression" if !up.named().get(1).is_some_and(is_test) => {}
+            _ => break,
+        }
+        out = up;
+    }
+    out
+}
+
+/// The `lambda` is the value of an attribute or of a key: `self.send = lambda x: ..`.
 pub(super) fn of_attribute(node: N) -> bool {
     let left = node.parent().and_then(|p| p.field("left"));
     left.is_some_and(|left| left.kind() == "attribute")
+        || node.parent().is_some_and(|p| p.kind() == "pair")
 }
 
 /// The function, lambda or class around a node, or None at the top of the module.

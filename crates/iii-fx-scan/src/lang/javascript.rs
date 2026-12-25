@@ -1102,19 +1102,34 @@ pub(super) fn is_module(value: N) -> bool {
     awaited
 }
 
+/// The value of `around` can be the one of `node`, its child: `(r)`, `r!`, `p ? r : q`, `r ?? q`.
+fn has_value_of(around: N, node: N) -> bool {
+    around.is(&WRAPPERS)
+        || around.kind() == "ternary_expression"
+            && !around.field("condition").is_some_and(|c| c.same(node))
+        || around.kind() == "binary_expression"
+            && ["&&", "||", "??"].contains(&text(around.field("operator")).as_str())
+}
+
+/// The condition with the function `node` as one of its values: `other ?? ((x) => ..)`. Without
+/// one, the node.
+pub(super) fn value_with(node: N) -> N {
+    let (mut out, mut part) = (node, node);
+    while let Some(up) = part.parent().filter(|up| has_value_of(*up, part)) {
+        part = up;
+        if !up.is(&WRAPPERS) {
+            out = up;
+        }
+    }
+    out
+}
+
 /// The largest expression around `node` whose value can be the one of `node`, as
 /// `(r)`, `r!`, `p ? r : q` and `r ?? q`, and the nodes around it.
 fn whole_value<'a>(scopes: &Scopes<'a>, mut node: N<'a>) -> (N<'a>, Vec<N<'a>>) {
     let mut around = scopes.around(node);
-    let part_of = |p: N, node: N| {
-        p.is(&WRAPPERS)
-            || p.kind() == "ternary_expression"
-                && !p.field("condition").is_some_and(|c| c.same(node))
-            || p.kind() == "binary_expression"
-                && ["&&", "||", "??"].contains(&text(p.field("operator")).as_str())
-    };
     let mut parts = 0;
-    while let Some(&p) = around.get(parts).filter(|p| part_of(**p, node)) {
+    while let Some(&p) = around.get(parts).filter(|p| has_value_of(**p, node)) {
         node = p;
         parts += 1;
     }
@@ -1238,6 +1253,14 @@ pub(super) fn function_name(node: N) -> Option<String> {
                 "identifier" => Some(left.text()),
                 _ => member(left),
             }
+        }
+        // `const { save = (x) => .. } = deps`, `{ save: put = (x) => .. }`
+        "object_assignment_pattern" if is("right") => Some(text(parent.field("left"))),
+        "assignment_pattern" if is("right") => {
+            let pair = parent
+                .parent()
+                .filter(|pair| pair.kind() == "pair_pattern")?;
+            key_name(pair.field("key")?)
         }
         _ => None,
     }

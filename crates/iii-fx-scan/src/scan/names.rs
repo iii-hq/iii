@@ -64,6 +64,8 @@ pub(super) struct Visited<'a> {
     pub(super) givers: HashSet<(usize, usize)>,
     /// The parameters whose callers the reach read, by a group of calls.
     pub(super) places: HashSet<(usize, Place)>,
+    /// The parameters whose default the reach read.
+    pub(super) defaults: HashSet<Span>,
     /// The parameters and the functions of calls that the reach reads next.
     pub(super) passed: Vec<Passed<'a>>,
     makers: Vec<At<'a>>,

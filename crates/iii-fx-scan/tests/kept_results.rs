@@ -1166,3 +1166,97 @@ fn a_parameter_with_no_doubt() {
         .collect();
     assert_eq!(wrong_doubt("a.py", &python, false), [""; 0]);
 }
+
+/// The code writes the function in a condition, or as a default.
+#[test]
+fn a_function_in_a_condition() {
+    const STORE: &str =
+        "\n  run(x: any) {\n    return this.put(x)\n  }\n}\nconst store = new Store()";
+    let typescript = [
+        ("const load = on ? (x: any) => gone() : save", "load(x)"),
+        ("const load = on ? save : (x: any) => gone()", "load(x)"),
+        ("const load = over ?? ((x: any) => gone())", "load(x)"),
+        (
+            "const load = (over || ((x: any) => gone())) as any",
+            "load(x)",
+        ),
+        (
+            "const store = { load: on ? (x: any) => gone() : save }",
+            "store.load(x)",
+        ),
+        (
+            "class Store {\n  load: any\n  constructor(over?: any) {\n    this.load = over ?? ((x: any) => gone())\n  }\n}\nconst store = new Store()",
+            "store.load(x)",
+        ),
+        (
+            "class Store {\n  load = over || ((x: any) => gone())\n}\nconst store = new Store()",
+            "store.load(x)",
+        ),
+        (
+            &*format!(
+                "class Store {{\n  constructor(private put: any = (x: any) => gone()) {{}}{STORE}"
+            ),
+            "store.run(x)",
+        ),
+        (
+            &*format!(
+                "class Store {{\n  put: any\n  constructor({{ put = (x: any) => gone() }}: any = {{}}) {{\n    this.put = put\n  }}{STORE}"
+            ),
+            "store.run(x)",
+        ),
+        (
+            &*format!(
+                "class Store {{\n  put: any\n  constructor({{ load: put = (x: any) => gone() }}: any = {{}}) {{\n    this.put = put\n  }}{STORE}"
+            ),
+            "store.run(x)",
+        ),
+        (
+            "function make(put: any = (x: any) => gone()) {\n  return { run: (x: any) => put(x) }\n}\nconst store = make()",
+            "store.run(x)",
+        ),
+        // The two functions of one condition.
+        (
+            "const load = on ? (x: any) => save(x) : (x: any) => gone()",
+            "load(x)",
+        ),
+        (
+            "const load = on ? (x: any) => gone() : (x: any) => save(x)",
+            "load(x)",
+        ),
+    ];
+    assert_eq!(wrong("a.ts", &typescript, true), [""; 0]);
+    let python = [
+        ("load = (lambda x: gone()) if on else save", "load(x)"),
+        ("load = save if on else (lambda x: gone())", "load(x)"),
+        ("load = over or (lambda x: gone())", "load(x)"),
+        (
+            "class Store:\n    def __init__(self, put=None):\n        self.put = put or (lambda x: gone())\nstore = Store()",
+            "store.put(x)",
+        ),
+        (
+            "class Store:\n    def __init__(self, put=lambda x: gone()):\n        self.put = put\nstore = Store()",
+            "store.put(x)",
+        ),
+        (
+            "store = {'put': (lambda x: gone()) if on else save}",
+            "store['put'](x)",
+        ),
+        ("store = {'put': lambda x: gone()}", "store['put'](x)"),
+        (
+            "load = (lambda x: gone()) if on else (lambda x: save(x))",
+            "load(x)",
+        ),
+    ];
+    assert_eq!(wrong("a.py", &python, true), [""; 0]);
+    // A default that does nothing.
+    let default = "class Store {\n  log: any\n  constructor(opts: any = {}) {\n    this.log = opts.log ?? (() => {})\n  }\n}\nconst store = new Store()";
+    let default = [(default, "store.log(x)")];
+    assert_eq!(wrong("a.ts", &default, false), [""; 0]);
+    assert_eq!(wrong_doubt("a.ts", &default, false), [""; 0]);
+    // The test of the condition is no value of it.
+    let test = [(
+        "const load = [1].some((x: any) => gone()) ? save : save",
+        "load(x)",
+    )];
+    assert_eq!(wrong("a.ts", &test, false), [""; 0]);
+}

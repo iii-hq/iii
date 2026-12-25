@@ -626,6 +626,12 @@ impl Lang {
             return rust::definition_keys(node);
         }
         let default = self == Lang::JavaScript && javascript::is_default(node);
+        // `const save = other ?? ((x) => ..)`
+        let node = match (self, node.field("name")) {
+            (Lang::JavaScript, None) => javascript::value_with(node),
+            (Lang::Python, None) => python::value_with(node),
+            _ => node,
+        };
         let name = match self.function_name(node) {
             Some(name) if !name.is_empty() => name,
             // `export default (x) => ..`
