@@ -203,7 +203,7 @@ struct Departed {
     /// the connection. A `Reattach` gives each a tombstone on the new
     /// connection; at the end of the grace period they join the
     /// connection's [`lifecycle::Expired`] record. A close after an earlier
-    /// grace period ended takes that record's disposals over too.
+    /// grace period ended copies that record's disposals too.
     disposed: Vec<(Arc<str>, Arc<crate::protocol::ErrorBody>)>,
 }
 
