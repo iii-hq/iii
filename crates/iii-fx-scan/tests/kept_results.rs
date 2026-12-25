@@ -73,35 +73,43 @@ function save(x: any) {
 }
 ";
 
-/// The code of `w::f` has a line with `gone()`. The folder has `files`: (name, code).
-fn has_gone(files: &[(&str, &str)]) -> bool {
+fn scanned(files: &[(&str, &str)]) -> iii_fx_scan::Scan {
     let folder = tempfile::tempdir().expect("a folder");
     let package = r#"{ "name": "w", "dependencies": { "iii-sdk": "1" } }"#;
     std::fs::write(folder.path().join("package.json"), package).expect("write");
     for (name, code) in files {
         std::fs::write(folder.path().join(name), code).expect("write");
     }
-    let scan = scan(folder.path(), None).expect("the scan");
-    scan.functions["w::f"].iter().any(|(file, first, last)| {
-        let (_, code) = files.iter().find(|(name, _)| name == file).expect("a file");
-        let mut lines = code.lines().skip(first - 1).take(last + 1 - first);
-        lines.any(|line| line.contains("gone()"))
-    })
+    scan(folder.path(), None).expect("the scan")
+}
+
+/// The code of `w::f` has a line with `gone()`. The folder has `files`: (name, code).
+fn has_gone(files: &[(&str, &str)]) -> bool {
+    scanned(files).functions["w::f"]
+        .iter()
+        .any(|(file, first, last)| {
+            let (_, code) = files.iter().find(|(name, _)| name == file).expect("a file");
+            let mut lines = code.lines().skip(first - 1).take(last + 1 - first);
+            lines.any(|line| line.contains("gone()"))
+        })
+}
+
+/// The worker with `code`, whose function `w::f` gives back `call`.
+fn whole(name: &str, code: &str, call: &str) -> String {
+    match name {
+        "a.py" => format!(
+            "{PYTHON}{code}\n\ndef f(x):\n    return {call}\nworker.register_function('w::f', f)\n"
+        ),
+        _ => format!(
+            "{TYPESCRIPT}{code}\niii.registerFunction('w::f', async (x: any) => {{\n  return {call}\n}})\n"
+        ),
+    }
 }
 
 /// The programs where [`has_gone`] is not `wanted`. `call`: what `w::f` does.
 fn wrong<'t>(name: &str, programs: &[(&'t str, &str)], wanted: bool) -> Vec<&'t str> {
-    let is_wrong = |(code, call): &&(&str, &str)| {
-        let whole = match name {
-            "a.py" => format!(
-                "{PYTHON}{code}\n\ndef f(x):\n    return {call}\nworker.register_function('w::f', f)\n"
-            ),
-            _ => format!(
-                "{TYPESCRIPT}{code}\niii.registerFunction('w::f', async (x: any) => {{\n  return {call}\n}})\n"
-            ),
-        };
-        has_gone(&[(name, &whole)]) != wanted
-    };
+    let is_wrong =
+        |(code, call): &&(&str, &str)| has_gone(&[(name, &whole(name, code, call))]) != wanted;
     (programs.iter().filter(is_wrong))
         .map(|(code, _)| *code)
         .collect()
@@ -714,10 +722,71 @@ fn a_member_of_python_that_keeps_a_parameter() {
             "{BAD}class Store:\n    def __init__(self, put):\n        self.run = lambda x: put(x)\nstore = Store(bad)"
         ),
     ];
-    let programs: Vec<_> = (programs.iter())
+    let mut programs: Vec<_> = (programs.iter())
         .map(|code| (code.as_str(), "store.run(x)"))
         .collect();
+    let made_of_own = "def callable(one):\n    return one('x')\nclass Store:\n    def __init__(self):\n        self.put = logged(save)\nstore = Store()";
+    let typed = |stated: &str| {
+        format!(
+            "{BAD}class Store:\n    def __init__(self, put: {stated}):\n        self.put = put\n    def run(self, x):\n        return save(self.put)\nstore = Store(bad)"
+        )
+    };
+    let functions = ["Any", "object", "Callable[[str], str]", "str | Any", "Put"].map(typed);
+    programs.extend(functions.iter().map(|code| (code.as_str(), "store.run(x)")));
     assert_eq!(wrong("a.py", &programs, true), [""; 0]);
+    let data = [
+        "str",
+        "int | None",
+        "Optional[str]",
+        "dict[str, Any]",
+        "'str'",
+    ]
+    .map(typed);
+    let data: Vec<_> = data.iter().map(String::as_str).collect();
+    // Python does not check a type: a function that the call names counts.
+    let given = ["bad", "lambda x: gone()", "logged(save)"];
+    for value in given {
+        let of = format!("store = Store({value})");
+        let programs = data
+            .iter()
+            .map(|code| code.replace("store = Store(bad)", &of));
+        let programs: Vec<_> = programs.collect();
+        let programs: Vec<_> = (programs.iter())
+            .map(|code| (code.as_str(), "store.run(x)"))
+            .collect();
+        assert_eq!(wrong("a.py", &programs, true), [""; 0]);
+    }
+    let spread = of("def two(x):\n    gone()\n    return float(x), 1.0\nstore = Store(*two(1))");
+    assert_eq!(
+        wrong("a.py", &[(&*spread, "store.put + 1")], false),
+        [""; 0]
+    );
+    let spread = of("def two(x):\n    return bad, 1.0\nstore = Store(*two(1))");
+    assert_eq!(wrong("a.py", &[(&*spread, "store.put(1)")], true), [""; 0]);
+    // The property ran where the code read it: at the start.
+    let property = "class Settings:\n    @property\n    def url(self):\n        gone()\n        return 'a'\nsettings = Settings()\nstore = Store(settings.url)";
+    let property = [(&*of(property), "store.put + 'a'")];
+    assert_eq!(wrong("a.py", &property, false), [""; 0]);
+    let property = "class Settings:\n    @property\n    def url(self):\n        return bad\nsettings = Settings()\nstore = Store(settings.url)";
+    let property = [(&*of(property), "store.put('a')")];
+    assert_eq!(wrong("a.py", &property, true), [""; 0]);
+    for value in ["'bad'", "row.bad", "row['bad']"] {
+        let of = format!("row = connect\nstore = Store({value})");
+        let programs = data
+            .iter()
+            .map(|code| code.replace("store = Store(bad)", &of));
+        let programs: Vec<_> = programs.collect();
+        let programs: Vec<_> = (programs.iter())
+            .map(|code| (code.as_str(), "store.run(x)"))
+            .collect();
+        assert_eq!(wrong("a.py", &programs, false), [""; 0]);
+    }
+    let own = of("def callable(one):\n    return one('x')\nstore = Store(bad)");
+    let own = [
+        (own.as_str(), "callable(store.put)"),
+        (made_of_own, "callable(store.put)"),
+    ];
+    assert_eq!(wrong("a.py", &own, true), [""; 0]);
     let made = "def make(call):\n    def run(x):\n        return call(x)\n    return run\nrun = make(logged(save))";
     assert_eq!(wrong("a.py", &[(made, "run(x)")], true), [""; 0]);
 
@@ -805,7 +874,40 @@ fn a_member_of_typescript_that_keeps_a_parameter() {
         "function go(put: any, x: any) {\n  return new Store(put).run(x)\n}\nconst run = go.bind(null, bad)",
     );
     programs.push((&go, "run(x)"));
+    // The stated type: the code gives the value to other code.
+    let typed = |stated: &str| {
+        format!(
+            "{BAD}type Put = (x: any) => any\ntype Open = any\ninterface Row {{ name: string }}\nclass Store {{\n  constructor(private put: {stated}) {{}}\n  run(x: any) {{\n    return save(this.put)\n  }}\n}}\nconst store = new Store(bad as any)"
+        )
+    };
+    let functions = [
+        "any",
+        "Put",
+        "Put | null",
+        "(x: any) => any",
+        "Function",
+        "Put[]",
+        "Record<string, Put>",
+        "Open[] | Open",
+        "Missing",
+    ]
+    .map(typed);
+    programs.extend(functions.iter().map(|code| (code.as_str(), "store.run(x)")));
     assert_eq!(wrong("a.ts", &programs, true), [""; 0]);
+    let data = [
+        "string",
+        "string | null",
+        "Row",
+        "Row[]",
+        "Record<string, unknown>",
+        "'a' | 'b'",
+    ]
+    .map(typed);
+    let data = data.map(|code| code.replace("bad as any", "logged(save) as any"));
+    let data: Vec<_> = (data.iter())
+        .map(|code| (code.as_str(), "store.run(x)"))
+        .collect();
+    assert_eq!(wrong("a.ts", &data, false), [""; 0]);
 
     let clean = [
         second.clone(),
@@ -843,4 +945,224 @@ fn a_handler_that_calls_a_parameter_of_the_function_around_it() {
         "{PYTHON}def bad(x):\n    gone()\ndef add(put):\n    def run(x):\n        return put(x)\n    worker.register_function('w::f', run)\nadd(bad)\n"
     );
     assert!(has_gone(&[("a.py", &python)]));
+}
+
+/// The programs where the scan says, or does not say, that it does not follow a function that `w::f`
+/// can run.
+fn wrong_doubt<'t>(name: &str, programs: &[(&'t str, &str)], wanted: bool) -> Vec<&'t str> {
+    let is_wrong = |(code, call): &&(&str, &str)| {
+        let scan = scanned(&[(name, &whole(name, code, call))]);
+        let of = "w::f".to_string();
+        assert!(scan.unread.is_empty(), "{:?}", scan.unread);
+        (scan.limits.iter()).any(|limit| limit.functions.contains(&of)) != wanted
+    };
+    (programs.iter().filter(is_wrong))
+        .map(|(code, _)| *code)
+        .collect()
+}
+
+const BAD_TS: &str =
+    "function bad(x: any) {\n  gone()\n  return x\n}\nconst noop = (x: any) => x\n";
+const BAD_PY: &str = "def bad(x):\n    gone()\n    return x\n";
+
+/// An inner function runs the parameter through a name or through another inner function.
+#[test]
+fn a_parameter_that_an_inner_function_runs() {
+    let typescript = [
+        "function make(put: any) {\n  const write = put ?? noop\n  return { run: (x: any) => write(x) }\n}",
+        "function make(put: any) {\n  put(0)\n  return { run: (x: any) => put(x) }\n}",
+        "function make(put: any) {\n  const write = (x: any) => put(x)\n  return { run: (x: any) => write(x) }\n}",
+        "function make(put: any) {\n  return Object.freeze({ run: (x: any) => put(x) })\n}",
+        "class Store {\n  constructor(public run: any) {}\n}\nfunction make(put: any) {\n  return new Store((x: any) => put(x))\n}",
+        "const store_1 = { make: (put: any) => ({ run: (x: any) => put(x) }) }\nconst make = (put: any) => (0, store_1.make)(put)",
+    ];
+    let typescript = typescript.map(|code| format!("{BAD_TS}{code}\nconst store: any = make(bad)"));
+    let typescript: Vec<_> = (typescript.iter())
+        .map(|code| (code.as_str(), "store.run(x)"))
+        .collect();
+    assert_eq!(wrong("a.ts", &typescript, true), [""; 0]);
+    let python = [
+        "class Store:\n    pass\ndef make(put):\n    write = put or save\n    one = Store()\n    one.run = lambda x: write(x)\n    return one\nstore = make(bad)",
+        "class Store:\n    pass\ndef make(put):\n    def write(x):\n        return put(x)\n    one = Store()\n    one.run = lambda x: write(x)\n    return one\nstore = make(bad)",
+        "class Store:\n    def __init__(self, put):\n        self._put = put\n    def run(self, x):\n        return self._put(x)\ndeps = {'put': bad}\nstore = Store(**deps)",
+        "class Store:\n    def __init__(self, put, get):\n        self.put, self.get = (put, get)\n    def run(self, x):\n        return self.put(x)\nstore = Store(bad, save)",
+    ];
+    let python = python.map(|code| format!("{BAD_PY}{code}"));
+    let python: Vec<_> = (python.iter())
+        .map(|code| (code.as_str(), "store.run(x)"))
+        .collect();
+    assert_eq!(wrong("a.py", &python, true), [""; 0]);
+}
+
+/// Two functions register a handler, and the two handlers have the name `run`.
+#[test]
+fn two_handlers_with_one_name() {
+    let python = format!(
+        "{PYTHON}{BAD_PY}def add_bad(put):\n    def run(x):\n        return put(x)\n    worker.register_function('w::f', run)\ndef add_save(get):\n    def run(x):\n        return get(x)\n    worker.register_function('w::g', run)\nadd_bad(bad)\nadd_save(save)\n"
+    );
+    assert!(has_gone(&[("a.py", &python)]));
+    let typescript = format!(
+        "{TYPESCRIPT}{BAD_TS}function add(put: any) {{\n  const write = (x: any) => put(x)\n  iii.registerFunction('w::f', async (x: any) => write(x))\n}}\nadd(bad)\n"
+    );
+    assert!(has_gone(&[("a.ts", &typescript)]));
+    // Each caller gives its own id and its own function.
+    let each = format!(
+        "{TYPESCRIPT}{BAD_TS}function add(id: string, put: any) {{\n  const write = (x: any) => put(x)\n  iii.registerFunction(id, async (x: any) => write(x))\n}}\nadd('w::f', save)\nadd('w::g', bad)\n"
+    );
+    assert!(!has_gone(&[("a.ts", &each)]));
+    assert!(scanned(&[("a.ts", &each)]).limits.is_empty());
+}
+
+/// The place of a field of a `@dataclass`.
+#[test]
+fn the_fields_that_the_constructor_gets() {
+    let fields = [
+        "    table: ClassVar[str] = 'rows'\n    put: object",
+        "    table: str = field(default='rows', init=False)\n    put: object",
+        "    put: object\n    _: KW_ONLY\n    table: str = 'rows'",
+    ];
+    let of = |fields: &str| {
+        format!(
+            "from dataclasses import KW_ONLY, dataclass, field\nfrom typing import ClassVar\n{BAD_PY}class Plain:\n    name: str\n@dataclass\nclass Store:\n{fields}\n    def run(self, x):\n        return self.put(x)\nstore = Store(bad)"
+        )
+    };
+    let mut programs = fields.map(of).to_vec();
+    programs.push(of("    put: object").replace("class Store:", "class Store(Plain):"));
+    let programs: Vec<_> = (programs.iter())
+        .map(|code| (code.as_str(), "store.run(x)"))
+        .collect();
+    assert_eq!(wrong("a.py", &programs, true), [""; 0]);
+}
+
+/// The code keeps the function where the scan does not follow it.
+#[test]
+fn a_parameter_that_the_scan_does_not_follow() {
+    let typescript = [
+        (
+            "const items: any[] = []\nfunction add(put: any) {\n  items.push(put)\n}\nadd(bad)",
+            "items.map((one) => one(x))",
+        ),
+        (
+            "const items = new Map()\nfunction add(put: any) {\n  items.set('a', put)\n}\nadd(bad)",
+            "items.get('a')(x)",
+        ),
+        (
+            "const items: any = {}\nfunction add(name: string, put: any) {\n  items[name] = put\n}\nadd('a', bad)",
+            "items[x.name](x)",
+        ),
+        (
+            "class Bus {\n  subs: any[] = []\n  on(put: any) {\n    this.subs.push(put)\n  }\n  emit(x: any) {\n    for (const sub of this.subs) sub(x)\n  }\n}\nconst bus = new Bus()\nbus.on(bad)",
+            "bus.emit(x)",
+        ),
+        (
+            "function make(...puts: any[]) {\n  return { run: (x: any) => puts[0](x) }\n}\nconst store = make(bad)",
+            "store.run(x)",
+        ),
+        (
+            "function make(put: any) {\n  const all = [noop, put]\n  return { run: (x: any) => all.map((one) => one(x)) }\n}\nconst store = make(bad)",
+            "store.run(x)",
+        ),
+        (
+            "function bus() {\n  const subs: any[] = []\n  return { on: (put: any) => { subs.push(put) }, emit: (x: any) => subs.map((one) => one(x)) }\n}\nconst one = bus()\none.on(bad)",
+            "one.emit(x)",
+        ),
+        (
+            "const subs = new Map()\nfunction on(name: string, put: any) {\n  const list = subs.get(name) || []\n  list.push(put)\n  subs.set(name, list)\n}\non('a', bad)",
+            "subs.get('a')[0](x)",
+        ),
+    ];
+    let typescript = typescript.map(|(code, call)| (format!("{BAD_TS}{code}"), call));
+    let typescript: Vec<_> = (typescript.iter())
+        .map(|(code, call)| (code.as_str(), *call))
+        .collect();
+    assert_eq!(wrong_doubt("a.ts", &typescript, true), [""; 0]);
+    let python = [
+        (
+            "items = []\ndef add(put):\n    items.append(put)\nadd(bad)",
+            "[one(x) for one in items]",
+        ),
+        (
+            "items = {}\ndef add(name, put):\n    items[name] = put\nadd('a', bad)",
+            "items[x['name']](x)",
+        ),
+        (
+            "class Bus:\n    def __init__(self, *puts):\n        self.puts = puts\n    def emit(self, x):\n        for put in self.puts:\n            put(x)\nbus = Bus(bad)",
+            "bus.emit(x)",
+        ),
+    ];
+    let python = python.map(|(code, call)| (format!("{BAD_PY}{code}"), call));
+    let python: Vec<_> = (python.iter())
+        .map(|(code, call)| (code.as_str(), *call))
+        .collect();
+    assert_eq!(wrong_doubt("a.py", &python, true), [""; 0]);
+}
+
+/// The scan follows the function to its end, or `w::f` does not run it.
+#[test]
+fn a_parameter_with_no_doubt() {
+    let typescript = [
+        (
+            "class Store {\n  constructor(private put: any) {}\n  run(x: any) {\n    return this.put(x)\n  }\n}\nconst store = new Store(bad)",
+            "store.run(x)",
+        ),
+        (
+            "function make(put: any) {\n  const write = put ?? noop\n  return { run: (x: any) => write(x) }\n}\nconst store = make(bad)",
+            "store.run(x)",
+        ),
+        (
+            "const items: any[] = []\nfunction add(put: any) {\n  items.push(put)\n}\nadd(bad)",
+            "save(x)",
+        ),
+        (
+            "const items: any[] = []\nfunction add(put: any) {\n  items.push(put)\n}\nadd(bad)",
+            "items.length",
+        ),
+        (
+            "function each(rows: any[], one: any) {\n  return rows.map(one)\n}\neach([1], bad)",
+            "each([x], save)",
+        ),
+        (
+            "const rows: any[] = []\nfunction add(row: any) {\n  rows.push(row)\n}\nadd('a')",
+            "rows.map((row) => row.name)",
+        ),
+        // Another variable with the name of a local one.
+        (
+            "function start(put: any) {\n  const timer: any[] = [put]\n  return timer.length\n}\nstart(bad)\nconst timer: any[] = []",
+            "timer.map((one) => one(x))",
+        ),
+        // The inner function gives it to a library.
+        (
+            "function filter(put: any) {\n  return logged(async (x: any) => { await library.wait(put, x) })\n}\nconst other = filter(bad)",
+            "filter(save)(x)",
+        ),
+    ];
+    let typescript = typescript.map(|(code, call)| (format!("{BAD_TS}{code}"), call));
+    let typescript: Vec<_> = (typescript.iter())
+        .map(|(code, call)| (code.as_str(), *call))
+        .collect();
+    assert_eq!(wrong_doubt("a.ts", &typescript, false), [""; 0]);
+    let python = [
+        (
+            "class Store:\n    def __init__(self, put):\n        self.put = put\n    def run(self, x):\n        return self.put(x)\nstore = Store(bad)",
+            "store.run(x)",
+        ),
+        (
+            "rows = []\ndef add(row):\n    rows.append(row)\nadd('a')",
+            "[row for row in rows]",
+        ),
+        // The scan does not know what a library gives: that is no function that the call names.
+        (
+            "rows = []\ndef add(row):\n    rows.append(row)\nadd(functools.reduce(max, [1]))",
+            "[row for row in rows]",
+        ),
+        (
+            "rows = []\ndef add(row):\n    rows.append(row)\nadd(connect('a'))",
+            "[row for row in rows]",
+        ),
+    ];
+    let python = python.map(|(code, call)| (format!("{BAD_PY}{code}"), call));
+    let python: Vec<_> = (python.iter())
+        .map(|(code, call)| (code.as_str(), *call))
+        .collect();
+    assert_eq!(wrong_doubt("a.py", &python, false), [""; 0]);
 }

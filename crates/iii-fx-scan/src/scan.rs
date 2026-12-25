@@ -15,6 +15,7 @@ mod given;
 mod held;
 mod hooks;
 mod left_out;
+mod lost;
 mod makers;
 mod names;
 mod predicates;
@@ -48,8 +49,8 @@ use crate::source::{
 use crate::tree::{N, last_part, object_of, squeeze, starts_upper, text, unquote, within};
 use crate::value::{Defined, Definition, read_laws, read_type, statement};
 use crate::{
-    Bindings, Call, Echo, HELPER_STEPS, HookLines, Inferred, NODE_STEPS, OTHER_ID, Observer, START,
-    Scan, Type, Unread,
+    Bindings, Call, Echo, HELPER_STEPS, HookLines, Inferred, Limit, NODE_STEPS, OTHER_ID, Observer,
+    START, Scan, Type, Unread,
 };
 use classes::Classes;
 use held::{Around, Registration};
@@ -1347,7 +1348,13 @@ impl<'a> Scanner<'a> {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         let mut todo = roots.to_vec();
-        while let Some((file, node)) = todo.pop() {
+        loop {
+            if todo.is_empty() {
+                self.follow_captured(&mut visited, &mut todo);
+            }
+            let Some((file, node)) = todo.pop() else {
+                break;
+            };
             if !seen.insert(span_of(file, node)) {
                 continue;
             }
@@ -2294,6 +2301,30 @@ fn scan_files(
             });
         }
     }
+    // A function that a caller gives and that the code keeps in a list: the scan does not know
+    // what runs it.
+    let of_registrations = registrations.iter();
+    let of_registrations = of_registrations.map(|(file, call, _)| span_of(*file, *call));
+    let mut limits: Vec<Limit> = Vec::new();
+    for lost in s.lost(&of_registrations.collect()) {
+        let is_class = |(file, node): At| s.langs[file].is_class(node);
+        let functions = s.function_reach.iter();
+        let functions = functions.filter(|(_, reached)| lost.is_in(reached, is_class));
+        let functions: Vec<String> = functions.map(|(id, _)| id.clone()).collect();
+        if !functions.is_empty() {
+            let (file, at) = lost.at;
+            limits.push(Limit {
+                file: s.name(file).to_string(),
+                line: at.first_line(),
+                why: format!(
+                    "the code gets a function for the parameter `{}`, and the scan does not follow \
+                     what runs it",
+                    lost.name
+                ),
+                functions,
+            });
+        }
+    }
     // A local dependency that the scan cannot read can run in each function:
     // none of them is read in full.
     if let Some(first) = refused.iter().min() {
@@ -2591,6 +2622,7 @@ fn scan_files(
         laws,
         inferred: inferred_ids,
         doubts,
+        limits,
         tasks,
         risks,
         values,

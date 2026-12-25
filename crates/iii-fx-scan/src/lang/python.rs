@@ -280,13 +280,18 @@ pub(super) fn is_data<'a>(scopes: &Scopes<'a>, name: N<'a>) -> bool {
     }
 }
 
-/// `isinstance(x, kind)` calls no function of its arguments.
-pub(super) fn is_checked(name: N) -> bool {
+/// `isinstance(x, kind)` calls no function of its arguments. A file can have its own `callable`.
+pub(super) fn is_checked<'a>(scopes: &Scopes<'a>, name: N<'a>) -> bool {
     let call = name.parent().filter(|list| list.kind() == "argument_list");
-    let function = call
-        .and_then(N::parent)
-        .and_then(|call| call.field("function"));
-    ["callable", "isinstance", "issubclass"].contains(&text(function).as_str())
+    let function = call.and_then(N::parent);
+    let function = function.and_then(|call| call.field("function"));
+    let Some(function) = function else {
+        return false;
+    };
+    let written = function.text();
+    ["callable", "isinstance", "issubclass"].contains(&written.as_str())
+        && matches!(bound_to(scopes, function, &written), Bound::Outside)
+        && imported(scopes, &written).is_none()
 }
 
 /// Each import that gives `name`, in the nearest scope that binds it, is of a module of
@@ -529,14 +534,14 @@ pub(super) fn fields(root: N) -> Vec<(String, N)> {
 
 /// The members of `self.put, self.get = put, get`, each one with its value.
 fn unpacked(assignment: N) -> Vec<(String, N)> {
-    let parts = |side: &str, kind: &str| {
-        let side = assignment.field(side).filter(|side| side.kind() == kind);
+    let parts = |side: &str, kinds: [&str; 2]| {
+        let side = assignment.field(side).filter(|side| side.is(&kinds));
         side.map(|side| side.named_without(&["comment"]))
             .unwrap_or_default()
     };
     let (names, values) = (
-        parts("left", "pattern_list"),
-        parts("right", "expression_list"),
+        parts("left", ["pattern_list", "tuple_pattern"]),
+        parts("right", ["expression_list", "tuple"]),
     );
     if names.len() != values.len() {
         return vec![];
@@ -552,7 +557,15 @@ fn unpacked(assignment: N) -> Vec<(String, N)> {
 pub(super) fn typed_fields(node: N) -> Vec<(String, N)> {
     let is_typed = |of: &N| of.kind() == "assignment" && of.field("type").is_some();
     let fields = node.walk().filter(is_typed);
-    let names = fields.filter_map(|of| of.field("left"));
+    // Not the ones that the constructor does not get.
+    let is_given = |of: &N| {
+        !text(of.field("type")).contains("ClassVar")
+            && !text(of.field("type")).ends_with("KW_ONLY")
+            && !text(of.field("right"))
+                .replace(' ', "")
+                .contains("init=False")
+    };
+    let names = fields.filter(is_given).filter_map(|of| of.field("left"));
     let names = names.filter(|left| left.kind() == "identifier" && in_class_body(*left));
     names.map(|name| (nfkc(&name.text()), name)).collect()
 }

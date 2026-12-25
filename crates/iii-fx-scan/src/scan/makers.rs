@@ -205,6 +205,11 @@ impl<'a> Scanner<'a> {
         makers.map(|maker| (file, maker)).collect()
     }
 
+    /// The function gives data: no call of its result can run code of the worker.
+    pub(super) fn gives_only_data(&self, function: At<'a>) -> bool {
+        self.gives(function, &mut Look::default()) == Gives::Data
+    }
+
     fn gives(&self, (file, maker): At<'a>, look: &mut Look<'a>) -> Gives {
         let span = span_of(file, maker);
         if let Some(&known) = self.names.gives.borrow().get(&span) {
@@ -415,7 +420,8 @@ impl<'a> Scanner<'a> {
         self.is_data_type(stated, false)
     }
 
-    /// The type of TypeScript is the one of no function. `with_parts`: and of no list of functions.
+    /// The type of TypeScript is the one of no function. `with_parts`: and it does not name a
+    /// function for its parts, as `Put[]` and `Record<string, Put>` do. `any[]` is no such type.
     pub(super) fn is_data_type(&self, stated: N<'a>, with_parts: bool) -> bool {
         const HOLDERS: [&str; 7] = [
             "Array",
@@ -427,14 +433,18 @@ impl<'a> Scanner<'a> {
             "z.infer",
         ];
         let mut names = HashSet::new();
-        let mut todo = vec![stated];
-        while let Some(stated) = todo.pop() {
+        // Each type, and if it is the one of a part.
+        let mut todo = vec![(stated, false)];
+        while let Some((stated, is_part)) = todo.pop() {
             let parts = stated.named_without(&["comment"]);
+            let given = stated.field("type_arguments");
+            let given = given.map(|given| given.named_without(&["comment"]));
+            let of = |parts: Vec<N<'a>>, is_part| parts.into_iter().map(move |of| (of, is_part));
             match stated.kind() {
-                "array_type" | "tuple_type" if with_parts => todo.extend(parts),
+                "array_type" | "tuple_type" if with_parts => todo.extend(of(parts, true)),
                 "array_type" | "literal_type" | "template_literal_type" | "tuple_type" => {}
                 "predefined_type" => {
-                    if ["any", "object", "unknown"].contains(&stated.text().as_str()) {
+                    if !is_part && ["any", "object", "unknown"].contains(&stated.text().as_str()) {
                         return false;
                     }
                 }
@@ -442,34 +452,36 @@ impl<'a> Scanner<'a> {
                 | "intersection_type"
                 | "parenthesized_type"
                 | "type_annotation"
-                | "type_arguments"
-                | "union_type" => todo.extend(parts),
+                | "union_type" => todo.extend(of(parts, is_part)),
                 "interface_body" | "object_type" => {
                     if parts.iter().any(|part| part.kind() == "call_signature") {
                         return false;
                     }
                 }
                 "generic_type" => match text(stated.field("name")).as_str() {
-                    "Promise" => todo.extend(stated.field("type_arguments")),
-                    name if HOLDERS.contains(&name) && with_parts => {
-                        todo.extend(stated.field("type_arguments"));
+                    "Promise" => todo.extend(of(given.unwrap_or_default(), is_part)),
+                    "z.infer" => {}
+                    name if HOLDERS.contains(&name) => {
+                        let given = given.filter(|_| with_parts).unwrap_or_default();
+                        todo.extend(of(given, true));
                     }
-                    name if HOLDERS.contains(&name) => {}
                     _ => return false,
                 },
                 "type_identifier" => {
                     let name = stated.text();
                     let declared = self.declared_types().get(&name);
-                    if HOLDERS.contains(&name.as_str()) || !names.insert(name) {
+                    if HOLDERS.contains(&name.as_str()) || !names.insert((name, is_part)) {
                         continue;
                     }
                     let Some(declared) = declared else {
                         return false;
                     };
-                    for of in declared {
-                        todo.extend(of.field("body").or(of.field("value")));
-                        let parts = of.named_without(&["comment"]).into_iter();
-                        todo.extend(parts.filter(|part| part.kind() == "extends_type_clause"));
+                    for named in declared {
+                        let body = named.field("body").or(named.field("value"));
+                        let mut parts = named.named_without(&["comment"]);
+                        parts.retain(|part| part.kind() == "extends_type_clause");
+                        parts.extend(body);
+                        todo.extend(of(parts, is_part));
                     }
                 }
                 _ => return false,

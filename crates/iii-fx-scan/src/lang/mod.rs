@@ -715,9 +715,14 @@ impl Lang {
     pub(crate) fn can_run<'a>(self, scopes: &Scopes<'a>, node: N<'a>) -> bool {
         match self {
             Lang::JavaScript => !javascript::is_data(scopes, node),
-            Lang::Python => !python::is_data(scopes, node) && !python::is_checked(node),
+            Lang::Python => !python::is_data(scopes, node),
             Lang::Go | Lang::Rust => false,
         }
+    }
+
+    /// The code asks only for the kind of the value of `node`: `isinstance(x, self.kind)`.
+    pub(crate) fn is_checked<'a>(self, scopes: &Scopes<'a>, node: N<'a>) -> bool {
+        self == Lang::Python && python::is_checked(scopes, node)
     }
 
     /// The keys of the functions that the parts of a value can be, without the ones of the
@@ -780,6 +785,24 @@ impl Lang {
             _ => None,
         };
         origins.iter().filter_map(passed).collect()
+    }
+
+    /// The name that the code writes for a member: of `x.put` and `x['put']`, not of `x[name]`.
+    pub(crate) fn member_key(self, member: N) -> Option<String> {
+        match self {
+            Lang::JavaScript => javascript::member(member),
+            Lang::Python => python::member(member),
+            Lang::Go | Lang::Rust => None,
+        }
+    }
+
+    /// The name that the code writes for the key of an object or a dictionary: not of `[name]`.
+    pub(crate) fn key_of(self, key: N) -> Option<String> {
+        match self {
+            Lang::JavaScript => javascript::key_name(key),
+            Lang::Python => crate::tree::unquote(Some(key)),
+            Lang::Go | Lang::Rust => None,
+        }
     }
 
     /// The function that has the parameter or the variable `name`.

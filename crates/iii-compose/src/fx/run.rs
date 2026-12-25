@@ -775,6 +775,8 @@ pub struct Plan {
     pub echoes: BTreeMap<String, Echo>,
     /// Why no function of the target is `confirmed` (see `Doubt::limits`).
     pub limits: Vec<String>,
+    /// Why a function is not `confirmed`, by its id (see `Scan::limits`).
+    pub limits_of: BTreeMap<String, Vec<String>>,
 }
 
 /// The code of which `interface.json` can say too much or nothing: a hook that each function
@@ -786,6 +788,17 @@ fn not_shown(scan: &Scan) -> Vec<String> {
         } = doubt;
         format!("{file}:{line}: {why}.")
     });
+    let limits = scan.limits.iter().map(|limit| {
+        let functions: Vec<String> = limit.functions.iter().map(|id| format!("`{id}`")).collect();
+        format!(
+            "{}:{}: {}: at most `declared`: {}.",
+            limit.file,
+            limit.line,
+            limit.why,
+            functions.join(", ")
+        )
+    });
+    let doubts = doubts.chain(limits);
     let calls = scan.calls.iter().filter(|call| call.functions.is_empty());
     let calls = calls.map(|call| {
         let what = match &call.target {
@@ -893,6 +906,13 @@ impl Plan {
                  }| format!("{file}:{line}: {why}"),
             );
             plan.limits = limits.collect();
+            for limit in &scan.limits {
+                let why = format!("{}:{}: {}", limit.file, limit.line, limit.why);
+                for id in &limit.functions {
+                    let of = plan.limits_of.entry(id.clone()).or_default();
+                    of.push(why.clone());
+                }
+            }
             plan.laws = scan.laws.clone();
             plan.inferred = scan.inferred.clone();
             plan.schemas = scan.schemas.clone();

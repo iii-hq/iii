@@ -14,7 +14,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
-use super::given::Place;
+use super::given::{Captured, Passed, Place};
 use super::makers::{Givers, Gives, Made};
 use super::{At, Scanner, span_of};
 use crate::lang::{Kept, Key, Lang, Span, Use};
@@ -30,8 +30,8 @@ struct Unit<'a> {
     classes: Vec<At<'a>>,
     /// The functions in it, which are units too.
     inner: Vec<N<'a>>,
-    /// The parameters of a function around it that it can run (see [`super::given`]).
-    passed: Vec<N<'a>>,
+    /// The parameters of other functions that it can run (see [`super::given`]).
+    captured: Vec<Captured<'a>>,
 }
 
 /// How the code has the key of a function.
@@ -42,8 +42,11 @@ pub(super) enum By {
     /// A name or a member that can hold it, also under another name.
     Held,
     /// The same, and the code can run what it holds: the functions that made it can run too
-    /// (see [`Lang::can_run`]).
+    /// (see [`Lang::can_run`]), and the ones that a caller gave (see [`super::given`]).
     Run,
+    /// The same as [`By::Run`] without the ones of a caller: the code asks only for the kind of the
+    /// value, `isinstance(x, self.kind)`.
+    Checked,
 }
 
 /// What a reach visited.
@@ -62,8 +65,10 @@ pub(super) struct Visited<'a> {
     /// The parameters whose callers the reach read, by a group of calls.
     pub(super) places: HashSet<(usize, Place)>,
     /// The parameters and the functions of calls that the reach reads next.
-    pub(super) passed: Vec<At<'a>>,
+    pub(super) passed: Vec<Passed<'a>>,
     makers: Vec<At<'a>>,
+    /// The parameters that it reads at its end, when it does not have their function.
+    captured: Vec<Captured<'a>>,
     is_open: bool,
 }
 
@@ -245,7 +250,7 @@ impl<'a> Scanner<'a> {
         }
         let lang = self.langs[file];
         let (mut named, mut held) = (Vec::new(), Vec::new());
-        let (mut classes, mut inner, mut passed) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut classes, mut inner, mut captured) = (Vec::new(), Vec::new(), Vec::new());
         let mut seen = HashSet::new();
         let mut walk = node.walk();
         while let Some(current) = walk.next() {
@@ -274,8 +279,9 @@ impl<'a> Scanner<'a> {
             );
             let keys = self.held(file, current).into_iter();
             held.extend(keys.filter(|key| seen.insert(key.clone())));
-            if lang.can_run(&self.scopes[file], current) {
-                passed.extend(self.captured_places(file, node, current));
+            let scopes = &self.scopes[file];
+            if lang.can_run(scopes, current) && !lang.is_checked(scopes, current) {
+                captured.extend(self.captured_by(file, node, current));
             }
             let keys = lang.reference_keys(current, file, &self.shapes);
             named.extend(
@@ -288,7 +294,7 @@ impl<'a> Scanner<'a> {
             held,
             classes,
             inner,
-            passed,
+            captured,
         });
         self.names.units.borrow_mut().insert(id, unit.clone());
         unit
@@ -302,6 +308,7 @@ impl<'a> Scanner<'a> {
             return vec![];
         }
         let by = match lang.can_run(scopes, node) {
+            true if lang.is_checked(scopes, node) => By::Checked,
             true => By::Run,
             false => By::Held,
         };
@@ -328,9 +335,10 @@ impl<'a> Scanner<'a> {
             for (key, by) in named.chain(unit.held.iter().map(|(key, by)| (key, *by))) {
                 self.definitions_of(file, key, by, visited, todo);
             }
-            visited
-                .passed
-                .extend(unit.passed.iter().map(|name| (file, *name)));
+            let (now, later): (Vec<Captured>, Vec<Captured>) =
+                unit.captured.iter().partition(|of| of.is_kept);
+            visited.passed.extend(now.iter().map(|of| of.passed));
+            visited.captured.extend(later);
             self.follow_values(visited, todo);
             todo.extend(&unit.classes);
             parts.extend(unit.inner.iter().filter(|inner| !stop(file, **inner)));
@@ -364,14 +372,14 @@ impl<'a> Scanner<'a> {
             if by != By::Name {
                 keys.extend(self.shapes.others.get(&member).into_iter().flatten());
             }
+            let kept = &self.names.members;
+            if by == By::Run || by == By::Checked {
+                let makers = kept.makers.get(&member).into_iter().flatten();
+                visited.makers.extend(makers);
+            }
             if by == By::Run {
-                let kept = &self.names.members;
-                visited
-                    .makers
-                    .extend(kept.makers.get(&member).into_iter().flatten());
-                visited
-                    .passed
-                    .extend(kept.passed.get(&member).into_iter().flatten());
+                let passed = kept.passed.get(&member).into_iter().flatten();
+                visited.passed.extend(passed.map(|&at| Passed::new(at)));
             }
         }
         self.follow_values(visited, todo);
@@ -387,13 +395,26 @@ impl<'a> Scanner<'a> {
         loop {
             if let Some(maker) = visited.makers.pop() {
                 self.result_of(maker, visited, todo);
-            } else if let Some((file, name)) = visited.passed.pop() {
-                self.given_to(file, name, visited, todo);
+            } else if let Some(passed) = visited.passed.pop() {
+                self.given_to(passed, visited, todo);
             } else {
                 break;
             }
         }
         visited.is_open = false;
+    }
+
+    /// The code that the callers give for the parameters of functions that the reach does not have,
+    /// into `todo`: `put` of `return { run: (x) => put(x) }`. The code that calls a function of the
+    /// reach names what it gives.
+    pub(super) fn follow_captured(&self, visited: &mut Visited<'a>, todo: &mut Vec<At<'a>>) {
+        for of in std::mem::take(&mut visited.captured) {
+            let (file, owner) = of.owner;
+            if !visited.units.contains(&(file, owner.node.id())) {
+                visited.passed.push(of.passed);
+            }
+        }
+        self.follow_values(visited, todo);
     }
 }
 

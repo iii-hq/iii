@@ -1568,6 +1568,13 @@ pub fn build_list(runs: &Runs) -> (Obj, Vec<Fault>, Vec<String>) {
                 .chain(needs_case.then(|| NEEDS_CASE.to_string()))
                 .chain(needs_answer.then(|| NEEDS_ANSWER.to_string()))
                 .chain(plan.limits.iter().cloned())
+                .chain(
+                    plan.limits_of
+                        .get(function_id)
+                        .into_iter()
+                        .flatten()
+                        .cloned(),
+                )
                 .chain(runs.not_told(function_id))
                 .chain(not_clear)
                 .chain(runs.not_shown(function_id))
@@ -2514,12 +2521,15 @@ mod tests {
     fn code_of_no_known_function_holds_each_function() {
         use iii_fx_coverage::{FileTotal, Tool};
         let why = "src/a.ts:9: the scan does not know which code this option runs";
-        let entry = |limits: &[&str]| {
+        let entry = |limits: &[&str], limits_of: &[&str]| {
             let spans = vec![("src/a.ts".to_string(), 1, 3)];
             let plan = Plan {
                 name: "w".into(),
                 handlers: Some([("w::b".to_string(), spans)].into()),
                 limits: limits.iter().map(|why| why.to_string()).collect(),
+                limits_of: (limits_of.iter())
+                    .map(|id| (id.to_string(), vec![why.to_string()]))
+                    .collect(),
                 ..Plan::default()
             };
             let function = super::super::run::Function {
@@ -2545,10 +2555,14 @@ mod tests {
             let not_seen = entry.get("not_seen").map(|texts| format!("{texts:?}"));
             (entry["grade"].as_str().map(str::to_string), not_seen)
         };
-        assert_eq!(entry(&[]), (Some("confirmed".to_string()), None));
-        let (grade, not_seen) = entry(&[why]);
-        assert_eq!(grade.as_deref(), Some("declared"));
-        assert!(not_seen.expect("a reason").contains(why));
+        let confirmed = (Some("confirmed".to_string()), None);
+        assert_eq!(entry(&[], &[]), confirmed);
+        // The limit of another function.
+        assert_eq!(entry(&[], &["w::c"]), confirmed);
+        for (grade, not_seen) in [entry(&[why], &[]), entry(&[], &["w::b"])] {
+            assert_eq!(grade.as_deref(), Some("declared"));
+            assert!(not_seen.expect("a reason").contains(why));
+        }
     }
 
     /// A function with no case is not `confirmed`, also when the run holds calls of

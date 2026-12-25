@@ -34,6 +34,32 @@ pub(super) struct Place {
     is_rest: bool,
     /// Python: a caller can give it by this name.
     name: Option<String>,
+    /// Its type says that it has no function: `name: str`.
+    is_typed: bool,
+}
+
+/// A parameter whose callers a reach reads.
+#[derive(Clone, Copy)]
+pub(super) struct Passed<'a> {
+    at: At<'a>,
+    /// Only the values that surely are functions: its type says that it is none.
+    is_typed: bool,
+}
+
+impl<'a> Passed<'a> {
+    pub(super) fn new(at: At<'a>) -> Self {
+        let is_typed = false;
+        Self { at, is_typed }
+    }
+}
+
+/// A parameter of another function that the code of a function can run.
+#[derive(Clone, Copy)]
+pub(super) struct Captured<'a> {
+    pub(super) owner: At<'a>,
+    pub(super) passed: Passed<'a>,
+    /// An object, or the handler of one function only, has the code: each caller of the owner counts.
+    pub(super) is_kept: bool,
 }
 
 /// What a call gives for a parameter.
@@ -43,6 +69,8 @@ pub(super) struct Given<'a> {
     /// The functions that the code writes there.
     functions: Vec<N<'a>>,
     classes: Vec<At<'a>>,
+    /// It is a new object of a class: `Store(name)`.
+    is_object: bool,
 }
 
 /// The calls of the worker, in groups: the calls of a group have the same functions.
@@ -53,6 +81,8 @@ struct Groups<'a> {
     calls: Vec<Vec<(usize, N<'a>, usize)>>,
     /// The groups of a function, or of a Python class with no constructor.
     of: HashMap<Span, Vec<usize>>,
+    /// The functions of the groups, in the order of the source.
+    functions: Vec<At<'a>>,
 }
 
 type Values<'a> = HashMap<(usize, Place), Rc<Vec<Given<'a>>>>;
@@ -63,20 +93,25 @@ pub(super) struct Calls<'a> {
     values: RefCell<Values<'a>>,
     /// The handlers of one function only.
     of_one: OnceCell<HashSet<Span>>,
+    /// The functions that make an object with a function (see [`Scanner::makes_object`]).
+    makes_object: RefCell<HashMap<Span, bool>>,
 }
 
 impl<'a> Scanner<'a> {
-    /// The code that the callers give for the parameter that the code uses at `name`, into `todo`.
+    /// The code that the callers give for the parameter, into `todo`.
     pub(super) fn given_to(
         &self,
-        file: usize,
-        name: N<'a>,
+        passed: Passed<'a>,
         visited: &mut Visited<'a>,
         todo: &mut Vec<At<'a>>,
     ) {
-        let Some((owner, place)) = self.place_of(file, name) else {
+        let (file, name) = passed.at;
+        let Some((owner, mut place)) = self.place_of(file, name) else {
             return;
         };
+        place.is_typed |= passed.is_typed;
+        // The compiler of TypeScript checks a type. Python does not.
+        let has_makers = !place.is_typed || self.langs[file] == Lang::Python;
         let groups = self.given.groups.get_or_init(|| self.groups());
         let of_owner = groups.of.get(&span_of(owner.0, owner.1));
         for &group in of_owner.into_iter().flatten() {
@@ -90,16 +125,124 @@ impl<'a> Scanner<'a> {
                 todo.extend(given.functions.iter().map(|of| (file, *of)));
                 todo.extend(&given.classes);
                 for key in &given.value.keys {
-                    self.definitions_of(file, key, By::Run, visited, todo);
+                    let is_sure = !place.is_typed || matches!(key, Key::Name(_));
+                    if is_sure && !self.is_data_property(key) {
+                        self.definitions_of(file, key, By::Run, visited, todo);
+                    }
                 }
-                for maker in &given.value.makers {
+                for maker in given.value.makers.iter().filter(|_| has_makers) {
                     self.result_of((file, *maker), visited, todo);
                 }
-                for passed in &given.value.passed {
-                    visited.passed.push((file, *passed));
+                visited
+                    .passed
+                    .extend(given.value.passed.iter().map(|name| Passed {
+                        at: (file, *name),
+                        is_typed: place.is_typed,
+                    }));
+            }
+        }
+    }
+
+    /// The functions and the classes that the callers surely give for the parameter: not the code of
+    /// a call when the scan cannot tell what it gives.
+    pub(super) fn functions_for(&self, at: At<'a>) -> Vec<At<'a>> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let mut visited = Visited::default();
+        let mut todo = vec![Passed::new(at)];
+        while let Some(passed) = todo.pop() {
+            let (file, name) = passed.at;
+            let Some((owner, mut place)) = self.place_of(file, name) else {
+                continue;
+            };
+            place.is_typed |= passed.is_typed;
+            let groups = self.given.groups.get_or_init(|| self.groups());
+            let of_owner = groups.of.get(&span_of(owner.0, owner.1));
+            for &group in of_owner.into_iter().flatten() {
+                if !seen.insert((group, place.clone())) {
+                    continue;
+                }
+                let values = self.values_at(&groups.calls[group], group, &place);
+                self.scopes[file].step(1 + values.len());
+                for given in values.iter().filter(|given| !given.is_object) {
+                    let file = given.file;
+                    out.extend(given.functions.iter().map(|of| (file, *of)));
+                    out.extend(&given.classes);
+                    for key in &given.value.keys {
+                        let is_sure = !place.is_typed || matches!(key, Key::Name(_));
+                        if is_sure && !self.is_data_property(key) {
+                            self.definitions_of(file, key, By::Name, &mut visited, &mut out);
+                        }
+                    }
+                    for &maker in &given.value.makers {
+                        let named = self.functions_named(file, maker);
+                        let made = named.functions.iter().flat_map(|of| self.made_in(*of));
+                        out.extend(made);
+                    }
+                    todo.extend(given.value.passed.iter().map(|name| Passed {
+                        at: (file, *name),
+                        is_typed: place.is_typed,
+                    }));
                 }
             }
         }
+        out
+    }
+
+    /// The functions in `function` that it gives back: `inner` of `def logged(call)`.
+    fn made_in(&self, (file, function): At<'a>) -> Vec<At<'a>> {
+        let lang = self.langs[file];
+        let inner = self.inner(file, function);
+        let mut out = Vec::new();
+        for value in lang.returned(function) {
+            let name = value.text();
+            out.extend(value.is(lang.function_types()).then_some((file, value)));
+            let named = |of: &&N<'a>| lang.function_name(**of).is_some_and(|of| of == name);
+            out.extend(inner.iter().filter(named).map(|of| (file, *of)));
+        }
+        out
+    }
+
+    /// `store.url` of a Python `@property` that gives data: the property ran where the code read it,
+    /// and the value has no function.
+    fn is_data_property(&self, key: &Key) -> bool {
+        const PROPERTIES: [&str; 3] = [
+            "@property",
+            "@cached_property",
+            "@functools.cached_property",
+        ];
+        let is_it = |&(file, function): &At<'a>| {
+            self.langs[file] == Lang::Python
+                && (self.langs[file].decorators(function).iter())
+                    .any(|of| PROPERTIES.contains(&of.text().as_str()))
+                && self.gives_only_data((file, function))
+        };
+        let named = self.definitions.get(key);
+        named.is_some_and(|named| !named.is_empty() && named.iter().all(is_it))
+    }
+
+    /// The functions that the code calls with arguments, and the constructors.
+    pub(super) fn called_functions(&self) -> Vec<At<'a>> {
+        let groups = self.given.groups.get_or_init(|| self.groups());
+        let functions = groups.functions.iter().copied();
+        functions
+            .filter(|&(file, of)| !self.langs[file].is_class(of))
+            .collect()
+    }
+
+    /// The parameters of the function, each one with: it gets all the arguments from there.
+    pub(super) fn given_names(&self, file: usize, function: N<'a>) -> Vec<(String, bool)> {
+        let params = self.langs[file].params(function).into_iter();
+        let names = params.map(|param| match param.name.strip_prefix("...") {
+            Some(name) => (name.to_string(), true),
+            None => (param.name, false),
+        });
+        // `*calls` of Python
+        let parameters = function.field("parameters").map(N::walk);
+        let rest = parameters.into_iter().flatten();
+        let rest = rest.filter(|of| of.kind() == "list_splat_pattern");
+        let rest = rest.filter_map(|of| Some((of.named().first()?.text(), true)));
+        names.chain(rest).collect()
     }
 
     /// The function of the parameter `name`, and its place. For the field of a class with no
@@ -109,16 +252,14 @@ impl<'a> Scanner<'a> {
         let Some(owner) = lang.function_of(&self.scopes[file], name) else {
             let around = self.scopes[file].around(name).into_iter();
             let class = around.into_iter().find(|of| lang.is_class(*of))?;
-            let fields = self.typed_fields((file, class));
-            let at = fields.iter().position(|field| *field == name.text())?;
+            let (fields, is_sure) = self.typed_fields((file, class));
+            let at = fields.iter().position(|field| *field == name.text());
             let stated = name.parent().and_then(|field| field.field("type"));
-            if stated.is_some_and(|stated| self.is_data(lang, stated)) {
-                return None;
-            }
             let place = Place {
-                at: Some(at),
-                is_rest: false,
+                at: at.filter(|_| is_sure).or((!is_sure).then_some(0)),
+                is_rest: !is_sure,
                 name: Some(name.text()),
+                is_typed: stated.is_some_and(|stated| self.is_data(lang, stated)),
             };
             return Some(((file, class), place));
         };
@@ -132,14 +273,13 @@ impl<'a> Scanner<'a> {
         };
         let nodes = owner.field("parameters").map(N::named).unwrap_or_default();
         let stated = nodes.iter().find_map(stated).flatten();
-        if stated.is_some_and(|stated| self.is_data(lang, stated)) {
-            return None;
-        }
+        let is_typed = stated.is_some_and(|stated| self.is_data(lang, stated));
         let place = match params.iter().find(|param| is_it(&param.name)) {
             Some(param) => Place {
                 at: param.at,
                 is_rest: param.name.starts_with("..."),
                 name: param.by_name.then(|| param.name.clone()),
+                is_typed,
             },
             // `*calls` of Python
             None => {
@@ -154,6 +294,7 @@ impl<'a> Scanner<'a> {
                     at: Some(params.iter().filter(|param| param.at.is_some()).count()),
                     is_rest: true,
                     name: None,
+                    is_typed,
                 }
             }
         };
@@ -165,17 +306,25 @@ impl<'a> Scanner<'a> {
         const HOLDERS: [&str; 7] = [
             "Optional", "Union", "dict", "list", "set", "tuple", "typing",
         ];
+        const LISTS: [&str; 4] = ["dict[", "list[", "set[", "tuple["];
         if lang != Lang::Python {
             return self.is_data_type(stated, true);
         }
         let stated = stated.text();
+        // `dict[str, Any]`
+        let whole = stated.strip_suffix(" | None").unwrap_or(&stated);
+        let is_list = whole.ends_with(']') && LISTS.iter().any(|list| whole.starts_with(list));
         let words = stated.split(|c: char| !c.is_alphanumeric() && c != '_');
         let mut words = words.filter(|word| !word.is_empty());
-        words.all(|word| PYTHON_DATA.contains(&word) || HOLDERS.contains(&word))
+        words.all(|word| {
+            let is_open = is_list && ["Any", "object"].contains(&word);
+            is_open || PYTHON_DATA.contains(&word) || HOLDERS.contains(&word)
+        })
     }
 
-    /// The fields with a type of a Python class, first the ones of the classes that it extends.
-    fn typed_fields(&self, class: At<'a>) -> Vec<String> {
+    /// The fields with a type of a Python class, first the ones of the classes that it extends. And
+    /// if the scan is sure of their order: a class of them with no decorator can have other rules.
+    fn typed_fields(&self, class: At<'a>) -> (Vec<String>, bool) {
         let mut out: Vec<String> = Vec::new();
         let mut classes = vec![class];
         let mut at = 0;
@@ -186,14 +335,20 @@ impl<'a> Scanner<'a> {
             }
         }
         classes.truncate(MOST_CLASSES);
+        let mut decorated = HashSet::new();
         for (file, class) in classes.into_iter().rev() {
-            for (name, _) in self.langs[file].typed_fields(class) {
+            let fields = self.langs[file].typed_fields(class);
+            if !fields.is_empty() {
+                let is_decorated = |up: &N| up.kind() == "decorated_definition";
+                decorated.insert(class.parent().as_ref().is_some_and(is_decorated));
+            }
+            for (name, _) in fields {
                 if !out.contains(&name) {
                     out.push(name);
                 }
             }
         }
-        out
+        (out, decorated.len() < 2)
     }
 
     /// It asks only for the functions and the classes that a name has, and never for what a value
@@ -245,7 +400,7 @@ impl<'a> Scanner<'a> {
 
     /// The classes that the call of `callee` makes an object of, and how many arguments come
     /// before the ones of the constructor.
-    fn classes_made(&self, file: usize, callee: N<'a>) -> (Vec<At<'a>>, usize) {
+    pub(super) fn classes_made(&self, file: usize, callee: N<'a>) -> (Vec<At<'a>>, usize) {
         let lang = self.langs[file];
         let bases = || {
             let around = self.scopes[file].around(callee).into_iter();
@@ -322,7 +477,17 @@ impl<'a> Scanner<'a> {
                             out.extend(argument.field("value").map(|of| self.argument(file, of)));
                         }
                     }
-                    "dictionary_splat" => {}
+                    // `Store(**deps)`: the code gives the value to `put` of `deps`.
+                    "dictionary_splat" => out.extend(place.name.iter().map(|name| Given {
+                        file,
+                        value: ValueOf {
+                            keys: vec![Key::Member(Lang::Python, name.clone())],
+                            ..ValueOf::default()
+                        },
+                        functions: vec![],
+                        classes: vec![],
+                        is_object: false,
+                    })),
                     // `new Store(...deps)`: each argument after it can be at each place.
                     "list_splat" | "spread_element" => {
                         is_open = true;
@@ -360,7 +525,13 @@ impl<'a> Scanner<'a> {
             }
         }
         let is_name = value.is(&["identifier", "attribute", "member_expression"]);
+        let bound = match lang.bound(&self.scopes[file], value) {
+            Some(Bound::Value(of, _)) => of,
+            _ => value,
+        };
+        let makes = |of: N<'a>| !self.classes_made(file, of).0.is_empty();
         Given {
+            is_object: bound.kind() == "new_expression" || called(bound).is_some_and(makes),
             file,
             value: lang.value_of(&self.scopes[file], value),
             functions,
@@ -382,8 +553,11 @@ impl<'a> Scanner<'a> {
             }
         }
         for value in values {
-            for part in value.walk() {
-                if part.is(lang.function_types()) {
+            let mut walk = value.walk();
+            while let Some(part) = walk.next() {
+                if part.is(lang.call_types()) && self.gives_list_of_data(file, part) {
+                    walk.pass();
+                } else if part.is(lang.function_types()) {
                     out.functions.push(part);
                 } else if part.is(&["identifier", "attribute", "member_expression"]) {
                     // `super(...calls)` in a function with `...calls`
@@ -401,33 +575,81 @@ impl<'a> Scanner<'a> {
         out
     }
 
-    /// The parameters of a function around `unit` that the name `name` of its code has, when the
-    /// code can run the value, and an object that the function gives has the code:
-    /// `function makeStore(put) { return { run: () => put() } }`.
-    pub(super) fn captured_places(&self, file: usize, unit: N<'a>, name: N<'a>) -> Vec<N<'a>> {
+    /// Each function of the worker that the call can call gives a list that it writes with data:
+    /// `return float(x), 1.0`.
+    fn gives_list_of_data(&self, file: usize, call: N<'a>) -> bool {
+        let Some(function) = called(call) else {
+            return false;
+        };
+        let is_data = |file: usize, value: N<'a>| {
+            let given = self.argument(file, value);
+            let of = given.value;
+            called(value).is_some_and(|of| gives_data(of, self.langs[file]))
+                || given.functions.is_empty()
+                    && given.classes.is_empty()
+                    && of.keys.is_empty()
+                    && of.makers.is_empty()
+                    && of.passed.is_empty()
+        };
+        let gives_data = |&(file, function): &At<'a>| {
+            let values = self.langs[file].returned(function);
+            let is_list = |value: &N| value.is(&["array", "expression_list", "list", "tuple"]);
+            !values.is_empty()
+                && values.iter().all(is_list)
+                && (values
+                    .iter()
+                    .flat_map(|value| value.named_without(&["comment"])))
+                .all(|value| is_data(file, value))
+        };
+        let named = self.functions_named(file, function);
+        !named.functions.is_empty() && named.functions.iter().all(gives_data)
+    }
+
+    /// The parameters of other functions than `unit` that the name `name` of its code has, when the
+    /// code can run the value: `function makeStore(put) { return { run: () => put() } }`.
+    pub(super) fn captured_by(&self, file: usize, unit: N<'a>, name: N<'a>) -> Vec<Captured<'a>> {
         let (lang, scopes) = (self.langs[file], &self.scopes[file]);
-        let mut out = lang.passed_to_name(scopes, name);
-        out.retain(|name| {
-            let Some(owner) = lang.function_of(scopes, *name).filter(|of| !of.same(unit)) else {
-                return false;
-            };
-            let mut around = scopes.around(*name);
+        let passed = lang.passed_to_name(scopes, name);
+        if passed.is_empty() {
+            return vec![];
+        }
+        let around = scopes.around(name);
+        let captured = |param: N<'a>| {
+            let owner = lang.function_of(scopes, param)?;
+            if owner.same(unit) {
+                return None;
+            }
+            // `current = put` in another function: the owner is not around the code.
             let end = around.iter().position(|part| part.same(owner));
-            around.truncate(end.unwrap_or(0));
-            if around.iter().any(|part| self.is_of_one(file, *part)) {
-                return true;
+            let mut inner = around.iter().take(end.unwrap_or(0));
+            Some(Captured {
+                owner: (file, owner),
+                passed: Passed::new((file, param)),
+                is_kept: inner.any(|part| self.is_of_one(file, *part))
+                    || end.is_some() && self.makes_object(file, owner),
+            })
+        };
+        passed.into_iter().filter_map(captured).collect()
+    }
+
+    /// The function makes an object with a function in it: `return { run: (x) => put(x) }`. An
+    /// object that it writes as an argument is the one of the call: `add(id, { run: (x) => put(x) })`.
+    fn makes_object(&self, file: usize, function: N<'a>) -> bool {
+        let span = span_of(file, function);
+        if let Some(known) = self.given.makes_object.borrow().get(&span) {
+            return *known;
+        }
+        let types = self.langs[file].function_types();
+        let mut found = false;
+        let mut walk = function.walk();
+        while let Some(node) = walk.next().filter(|_| !found) {
+            if node.is(&["arguments", "argument_list"]) {
+                walk.pass();
             }
-            for part in around.into_iter().rev() {
-                if part.is(&["arguments", "argument_list"]) {
-                    return false;
-                }
-                if part.is(lang.function_types()) && self.is_in_object(file, part) {
-                    return true;
-                }
-            }
-            false
-        });
-        out
+            found = node.is(types) && !node.same(function) && self.is_in_object(file, node);
+        }
+        self.given.makes_object.borrow_mut().insert(span, found);
+        found
     }
 
     /// The node is the handler of one function only: `(x) => put(x)` of
@@ -495,6 +717,9 @@ impl<'a> Groups<'a> {
         self.calls.push(vec![]);
         for (file, function) in functions {
             let of = self.of.entry(span_of(file, function)).or_default();
+            if of.is_empty() {
+                self.functions.push((file, function));
+            }
             if of.last() != Some(&group) {
                 of.push(group);
             }
@@ -505,16 +730,25 @@ impl<'a> Groups<'a> {
 
 /// The functions that get the arguments of the call, each one with the number of arguments that it
 /// does not get: `Store` and 1 for `partial(Store, put)` and for `Store.bind(null, put)`.
-fn callees<'a>(lang: Lang, call: N<'a>) -> Vec<(N<'a>, usize)> {
+pub(super) fn callees<'a>(lang: Lang, call: N<'a>) -> Vec<(N<'a>, usize)> {
     let Some(mut callee) = called(call).or(call.field("constructor")) else {
         return vec![];
     };
-    // `new (Store as any)(put)`
-    while callee.is(&["as_expression", "parenthesized_expression"]) {
-        let Some(inner) = callee.named_without(&["comment"]).first().copied() else {
+    // `new (Store as any)(put)`, `(0, store.make)(put)`
+    while callee.is(&[
+        "as_expression",
+        "parenthesized_expression",
+        "sequence_expression",
+    ]) {
+        let parts = callee.named_without(&["comment"]);
+        let inner = match callee.kind() {
+            "sequence_expression" => parts.last(),
+            _ => parts.first(),
+        };
+        let Some(inner) = inner else {
             break;
         };
-        callee = inner;
+        callee = *inner;
     }
     let mut out = vec![(callee, 0)];
     let (object, name) = match lang.member(callee) {
