@@ -873,6 +873,13 @@ In the browser:
   socket has sent all the data.
 - Reads have no backpressure. A page cannot pause its socket, so the frames that arrive before the
   page reads them stay in memory. Read a stream as it arrives, or cancel it.
+- React Native (and Expo) is an exception to the two points above when the socket has no finite
+  `bufferedAmount`: the SDK cannot tell when it drains. A writer then sends at most **1 MiB or 1,024
+  frames** in total, also when you await each write. A write over a limit fails with `STREAM_CLOSED`
+  and aborts the stream. The same limits apply to the unread frames of a reader. Over a limit, its
+  reads fail with `STREAM_ABORTED` after the frames that it already holds. See the
+  [Expo example](https://github.com/iii-hq/iii/blob/main/sdk/packages/node/iii-browser/examples/expo/README.md)
+  for larger transfers.
 - The URL of a stream's socket keeps the query string of the engine URL, such as `?token=`.
 
 Workers on different SDKs can send streams to each other. For workers on different SDK versions, see
