@@ -325,6 +325,15 @@ pub struct WorkerSummary {
     pub active_invocations: usize,
     pub isolation: Option<String>,
     pub ip_address: Option<String>,
+    /// A handover gave its name to another worker: it stays only to be stopped.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replaced: bool,
+    /// A handover moved its name to it from another worker.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub took_over: bool,
+    /// Functions it registered and was refused, because another worker serves them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub refused_functions: Vec<ContestedFunction>,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -454,6 +463,14 @@ pub enum WorkerHandoverInput {
         #[serde(default = "default_handover_timeout_ms")]
         timeout_ms: u64,
     },
+    /// Once it has started: waits until it has queued all it registers, and moves nothing.
+    Ready {
+        /// The id `open` answered.
+        handover_id: String,
+        /// How long to wait for the replacement, in milliseconds.
+        #[serde(default = "default_handover_timeout_ms")]
+        timeout_ms: u64,
+    },
     /// Once it has started: waits for its registrations, moves the name, the functions and the
     /// observers to it, and answers when the previous worker finished the calls it was running.
     Complete {
@@ -466,7 +483,8 @@ pub enum WorkerHandoverInput {
         #[serde(default = "default_handover_drain_ms")]
         drain_timeout_ms: u64,
     },
-    /// Gives up: the worker keeps its name, and a waiting replacement is refused it.
+    /// Gives up: the worker keeps its name, and a waiting replacement is refused it. One that
+    /// completed answers `completed`: nothing is left to give up.
     Cancel {
         /// The id `open` answered.
         handover_id: String,
@@ -476,17 +494,42 @@ pub enum WorkerHandoverInput {
 #[derive(Debug, Clone, Default, Serialize, JsonSchema)]
 pub struct WorkerHandoverResult {
     pub handover_id: String,
-    /// `open`, `completed` or `cancelled`.
+    /// `open`, `ready`, `completed` or `cancelled`.
     pub status: String,
     /// Connection id of the worker that held the name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub previous_worker_id: Option<String>,
-    /// Connection id of the worker that holds it now.
+    /// Connection id of the worker that holds it now; after `ready`, of the one that will.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worker_id: Option<String>,
     /// Calls the previous worker had not answered when `drain_timeout_ms` ended.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unfinished_calls: Option<usize>,
+    /// After `ready`: the functions the replacement registers.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub functions: Vec<String>,
+    /// After `ready`: functions the replacement registers that a third worker serves. It would
+    /// be refused them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub contested_functions: Vec<ContestedFunction>,
+}
+
+/// A function a worker may not take, because another serves it.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct ContestedFunction {
+    pub function_id: String,
+    /// The worker that serves it, when it has a name.
+    pub worker_name: Option<String>,
+}
+
+fn contested(functions: Vec<(String, Option<String>)>) -> Vec<ContestedFunction> {
+    functions
+        .into_iter()
+        .map(|(function_id, worker_name)| ContestedFunction {
+            function_id,
+            worker_name,
+        })
+        .collect()
 }
 
 // ── Worker ──────────────────────────────────────────────────────────────
@@ -834,6 +877,14 @@ impl EngineFunctionsWorker {
                 active_invocations,
                 isolation: w.isolation.clone(),
                 ip_address,
+                replaced: w.replaced.load(std::sync::atomic::Ordering::SeqCst),
+                took_over: w.took_over.load(std::sync::atomic::Ordering::SeqCst),
+                refused_functions: contested(
+                    w.refused_functions
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone(),
+                ),
             });
         }
 
@@ -861,6 +912,9 @@ impl EngineFunctionsWorker {
                 active_invocations: 0,
                 isolation: Some("in-process".to_string()),
                 ip_address: None,
+                replaced: false,
+                took_over: false,
+                refused_functions: Vec::new(),
             });
         }
 
@@ -1706,7 +1760,7 @@ impl EngineFunctionsWorker {
 
     #[function(
         id = "engine::workers::handover",
-        description = "Replace a connected worker with one started beside it, without a gap: open, start the replacement, complete."
+        description = "Replace a connected worker with one started beside it, without a gap: open, start the replacement, complete. `ready` waits for the replacement and moves nothing."
     )]
     pub async fn worker_handover(
         &self,
@@ -1747,6 +1801,21 @@ impl EngineFunctionsWorker {
                         ..Default::default()
                     })
             }
+            WorkerHandoverInput::Ready {
+                handover_id,
+                timeout_ms,
+            } => self
+                .engine
+                .handover_ready(&handover_id, millis(timeout_ms))
+                .await
+                .map(|(replacement, functions)| WorkerHandoverResult {
+                    functions,
+                    contested_functions: contested(self.engine.contested_functions(&handover_id)),
+                    handover_id,
+                    status: "ready".into(),
+                    worker_id: Some(replacement.to_string()),
+                    ..Default::default()
+                }),
             WorkerHandoverInput::Complete {
                 handover_id,
                 timeout_ms,
@@ -1761,6 +1830,7 @@ impl EngineFunctionsWorker {
                     previous_worker_id: Some(moved.previous.to_string()),
                     worker_id: Some(moved.current.to_string()),
                     unfinished_calls: Some(moved.unfinished),
+                    ..Default::default()
                 }),
             WorkerHandoverInput::Cancel { handover_id } => {
                 if self.engine.close_handover(&handover_id) {
@@ -2596,6 +2666,9 @@ mod tests {
             active_invocations: 0,
             isolation: None,
             ip_address: None,
+            replaced: false,
+            took_over: false,
+            refused_functions: Vec::new(),
         };
         let json = serde_json::to_value(&summary).expect("serialize");
         assert!(json.get("description").is_some());

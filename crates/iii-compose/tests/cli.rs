@@ -133,6 +133,9 @@ fn a_programmatic_file_without_up_is_refused() {
         ns: None,
         up: false,
         frozen: false,
+        take_over: false,
+        leave_running: vec![],
+        config_function: None,
         file: Some("other.yaml".into()),
         command: None,
     }
@@ -233,6 +236,9 @@ fn build_conflicts_with_daemon_options() {
         ns: None,
         up: true,
         frozen: false,
+        take_over: false,
+        leave_running: vec![],
+        config_function: None,
         file: None,
         command: Some(ComposeSubcommand::Build(BuildCli {
             file: "worker-compose.yaml".into(),
@@ -556,4 +562,48 @@ fn the_namespace_reads_the_same_on_either_side_of_the_up_flag() {
         assert_eq!(explicit_daemon_namespace.as_deref(), Some("orders"));
         assert!(start, "{args:?} should still enable --up");
     }
+}
+
+#[test]
+fn take_over_requires_up_and_reaches_the_plan() {
+    assert!(Wrapper::try_parse_from(["iii", "compose", "--take-over"]).is_err());
+    let ComposeCommand::Serve { take_over, .. } = parse(&["iii", "compose", "--up", "--take-over"])
+        .plan()
+        .unwrap()
+    else {
+        panic!("expected to serve");
+    };
+    assert!(take_over);
+}
+
+#[test]
+fn the_config_function_reaches_the_plan() {
+    let ComposeCommand::Serve {
+        config_function, ..
+    } = parse(&[
+        "iii",
+        "compose",
+        "--up",
+        "--config-function",
+        "host::config",
+    ])
+    .plan()
+    .unwrap()
+    else {
+        panic!("expected to serve");
+    };
+    assert_eq!(config_function.as_deref(), Some("host::config"));
+}
+
+#[test]
+fn leave_running_requires_take_over_and_may_be_repeated() {
+    assert!(Wrapper::try_parse_from(["iii", "compose", "--up", "--leave-running", "a"]).is_err());
+    let args = ["iii", "compose", "--up", "--take-over"];
+    let more = ["--leave-running", "http", "--leave-running", "api"];
+    let ComposeCommand::Serve { leave_running, .. } =
+        parse(&[&args[..], &more[..]].concat()).plan().unwrap()
+    else {
+        panic!("expected to serve");
+    };
+    assert_eq!(leave_running, ["http", "api"]);
 }

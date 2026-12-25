@@ -215,12 +215,18 @@ pub async fn run(cli: ComposeCli) -> i32 {
             file,
             start,
             frozen,
+            take_over,
+            leave_running,
+            config_function,
         } => match serve(
             explicit_engine_url,
             explicit_daemon_namespace,
             file,
             start,
             frozen,
+            take_over,
+            leave_running,
+            config_function,
         )
         .await
         {
@@ -454,12 +460,19 @@ fn print_worker_logs(
 /// may be the new binary on trial, or the old one back after a rollback. When
 /// the daemon stops, a restart the update asked for `exec`s the next binary
 /// instead of returning.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The parsed command line, as it arrived"
+)]
 async fn serve(
     explicit_engine_url: Option<String>,
     explicit_daemon_namespace: Option<String>,
     file: std::path::PathBuf,
     start: bool,
     frozen: bool,
+    take_over: bool,
+    leave_running: Vec<String>,
+    config_function: Option<String>,
 ) -> Result<()> {
     // An engine update checking this binary before it swaps it in: read what a start reads,
     // say so, and touch nothing.
@@ -470,6 +483,9 @@ async fn serve(
             file,
             start,
             frozen,
+            take_over,
+            leave_running,
+            config_function,
             None,
             None,
         )
@@ -491,6 +507,9 @@ async fn serve(
         file,
         start,
         frozen,
+        take_over,
+        leave_running,
+        config_function,
         resume.as_ref(),
         Some(shutdown),
     )
@@ -498,12 +517,19 @@ async fn serve(
     engine_update::after_serve(resume.as_ref(), result)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The parsed command line, as it arrived"
+)]
 async fn serve_project(
     explicit_engine_url: Option<String>,
     explicit_daemon_namespace: Option<String>,
     file: std::path::PathBuf,
     start: bool,
     frozen: bool,
+    take_over: bool,
+    leave_running: Vec<String>,
+    config_function: Option<String>,
     resume: Option<&engine_update::Resume>,
     shutdown: Option<shutdown::ShutdownSignal>,
 ) -> Result<()> {
@@ -519,6 +545,15 @@ async fn serve_project(
     {
         lockfile::preflight_frozen(initial_file)?;
     }
+    if let Some(container) = leave_running.iter().find(|name| {
+        !initial_file
+            .as_ref()
+            .is_some_and(|file| file.containers.contains_key(*name))
+    }) {
+        return Err(ComposeError::UnknownContainer {
+            container: container.clone(),
+        });
+    }
     let daemon_namespace =
         resolve_daemon_namespace(explicit_daemon_namespace.clone(), initial_file.as_ref());
     let environment_engine_url = std::env::var("III_URL")
@@ -530,6 +565,10 @@ async fn serve_project(
         explicit_engine_url.as_deref(),
         environment_engine_url.as_deref(),
     );
+    // A second engine would share nothing with the copy to take over.
+    if take_over && matches!(engine_mode, EngineMode::Managed { .. }) {
+        return Err(ComposeError::TakeOverNeedsEngine);
+    }
     let engine_url = match &engine_mode {
         EngineMode::Managed { url } | EngineMode::External { url } => url.clone(),
     };
@@ -581,6 +620,18 @@ async fn serve_project(
     let mut start_project = start.then(|| InitialProject {
         file: file.clone(),
         frozen,
+        // An engine update's restart is this same copy coming back.
+        take_over: (take_over && resume.is_none()).then(|| leave_running.into_iter().collect()),
+        // How long the copy being taken over may take to leave, when it cannot hand over.
+        startup_timeout: initial_file
+            .as_ref()
+            .and_then(|file| {
+                file.containers
+                    .values()
+                    .map(|container| container.startup_timeout)
+                    .max()
+            })
+            .unwrap_or_default(),
         progress: report::StartupProgress::start(
             matches!(engine_mode, EngineMode::Managed { .. }),
             &file,
@@ -650,6 +701,7 @@ async fn serve_project(
             daemon_namespace,
             explicit_daemon_namespace,
             start_project,
+            config_function,
             managed_engine.as_ref(),
             engine_policy,
             shutdown,
@@ -740,6 +792,9 @@ fn load_invocation_file(file: &std::path::Path, required: bool) -> Result<Option
 struct InitialProject {
     file: std::path::PathBuf,
     frozen: bool,
+    /// `--take-over`, with the containers `--leave-running` names.
+    take_over: Option<std::collections::BTreeSet<String>>,
+    startup_timeout: std::time::Duration,
     progress: report::StartupProgress,
     /// Counted from the file before anything starts, so a startup that fails
     /// on its first container still reports what the project declared.
@@ -748,11 +803,13 @@ struct InitialProject {
     resume: Option<engine_update::Resume>,
 }
 
+#[expect(clippy::too_many_arguments, reason = "What `serve_project` resolved")]
 async fn serve_daemon(
     engine_url: String,
     daemon_namespace: String,
     project_namespace_override: Option<String>,
     mut start: Option<InitialProject>,
+    config_function: Option<String>,
     managed_engine: Option<&managed_engine::ManagedEngine>,
     engine_policy: daemon::EnginePolicy,
     shutdown: shutdown::ShutdownSignal,
@@ -765,13 +822,48 @@ async fn serve_daemon(
     // Times the whole foreground startup, connection included: what an
     // operator waits through is the number worth reporting.
     let started = std::time::Instant::now();
+    // Before the daemon connects: its own name is held by the copy it takes over.
+    let token = start
+        .as_ref()
+        .is_some_and(|project| project.take_over.is_some())
+        .then(|| uuid::Uuid::new_v4().simple().to_string());
+    let own_handover = match start.as_ref().zip(token.as_deref()) {
+        Some((project, token)) => {
+            let wait = project.startup_timeout;
+            match shutdown
+                .clone()
+                .run(daemon::open_own_handover(
+                    &engine_url,
+                    &daemon_namespace,
+                    wait,
+                    token,
+                ))
+                .await
+            {
+                Some(handover) => handover.map(|handover| (handover, token.to_string())),
+                None => return Ok(()),
+            }
+        }
+        None => None,
+    };
     let daemon = daemon::Daemon::start_with_shutdown(
         engine_url.clone(),
         daemon_namespace,
         project_namespace_override,
         engine_policy,
         shutdown::ShutdownController::with_parent(shutdown.clone()),
+        token.as_deref(),
     );
+    if let Some(function) = config_function {
+        daemon.engine().use_config_function(function);
+    }
+    // From here on: an engine restarted while this copy prepares would give it the name.
+    if token.is_some() {
+        if own_handover.is_some() {
+            daemon.engine().mark_handover();
+        }
+        daemon.engine().watch_for_loss();
+    }
 
     // Announce only once the engine has accepted this daemon. A rejection
     // arrives within a round trip, and printing "serving" before hearing it
@@ -896,6 +988,15 @@ async fn serve_daemon(
     // The workers the initial up saw register with the engine: on a new engine, those the
     // update's verification takes for connected even if they have exited cleanly since.
     let mut ready_in_up = std::collections::BTreeSet::new();
+    if let Some(leave_running) = start.as_ref().and_then(|project| project.take_over.clone()) {
+        daemon.set_take_over(own_handover, leave_running);
+    }
+    // Set when a take-over ends with workers still with the other copy: this one keeps what it
+    // took, and its exit says so.
+    let mut incomplete = None;
+    // Whether this copy runs workers it took from another: it does not drop them because the
+    // engine, restarted, gave that copy the daemon's name.
+    let mut took_over = false;
     // A failed initial project still ends the command. Cancellation rolls its
     // partial startup back but leaves the daemon available for later calls.
     if let (Some(project), Some(operation)) = (&mut start, startup_operation) {
@@ -903,9 +1004,12 @@ async fn serve_daemon(
         report::line("");
         project.progress.downloads_starting();
         let operation_id = operation.id().to_string();
-        let startup_shutdown = shutdown.clone().or(shutdown::ShutdownSignal::from_receiver(
+        let mut startup_shutdown = shutdown.clone().or(shutdown::ShutdownSignal::from_receiver(
             operation.cancellation(),
         ));
+        if project.take_over.is_some() {
+            startup_shutdown = startup_shutdown.or(daemon.engine().lost_signal());
+        }
         let up = daemon.up_until_shutdown(
             Some(file),
             None,
@@ -979,6 +1083,25 @@ async fn serve_daemon(
             daemon.shutdown().await;
             return Err(error);
         }
+        if daemon.engine().is_lost() {
+            project.progress.finish(false, "Failed");
+            let error = ComposeError::TakeOverEngineLost;
+            report_up(
+                project,
+                telemetry::UpOutcome::Failed,
+                &daemon,
+                started,
+                None,
+                Some(error.code()),
+                true,
+            )
+            .await;
+            operation
+                .finish(operation::OperationStatus::Failed, error.to_string())
+                .await;
+            daemon.shutdown().await;
+            return Err(error);
+        }
         match result {
             Ok(None) => {
                 project.progress.finish(false, "Cancelled");
@@ -1004,6 +1127,11 @@ async fn serve_daemon(
                         "{}",
                         "startup interrupted; stopping every project...".dimmed()
                     );
+                    daemon.shutdown().await;
+                    return Ok(());
+                }
+                if project.take_over.is_some() {
+                    // Nothing moved: the other copy is the project's daemon still.
                     daemon.shutdown().await;
                     return Ok(());
                 }
@@ -1045,6 +1173,42 @@ async fn serve_daemon(
                     )
                     .await;
             }
+            Ok(Some(result))
+                if result
+                    .primary_error
+                    .as_ref()
+                    .is_some_and(|error| error.code == "TAKE_OVER_INCOMPLETE") =>
+            {
+                project.progress.finish(false, "Incomplete");
+                took_over = true;
+                let message = result
+                    .primary_error
+                    .as_ref()
+                    .map(|error| error.message.clone())
+                    .unwrap_or_default();
+                report_up(
+                    project,
+                    telemetry::UpOutcome::Failed,
+                    &daemon,
+                    started,
+                    Some(&result),
+                    Some("TAKE_OVER_INCOMPLETE"),
+                    true,
+                )
+                .await;
+                operation
+                    .finish(operation::OperationStatus::Failed, message)
+                    .await;
+                incomplete = Some(
+                    result
+                        .containers
+                        .iter()
+                        .filter(|container| container.state == state::ChildStatus::Failed)
+                        .map(|container| container.container.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                );
+            }
             Ok(Some(result)) if result.status == lifecycle::OpStatus::Failed => {
                 project.progress.finish(false, "Failed");
                 let error = ComposeError::ProjectDidNotStart { path: file.clone() };
@@ -1070,6 +1234,7 @@ async fn serve_daemon(
                 return Err(error);
             }
             Ok(Some(result)) => {
+                took_over = project.take_over.is_some();
                 ready_in_up = engine_update::ready_in(&result);
                 project.progress.finish(true, "Ready");
                 report_up(
@@ -1117,9 +1282,12 @@ async fn serve_daemon(
     // remote mutation during initial --up would replace that block and interleave
     // two operations' cursor movement.
     remote::register_mutations(&daemon);
+    // The last name to move, so `compose::*` answers from the copy running the project.
+    daemon.take_own_name_over().await;
 
     // Serve until asked to stop, or until the engine refuses this identity.
     //
+    let mut refused = false;
     loop {
         let mut interrupted = shutdown.clone();
         let stop = tokio::select! {
@@ -1145,6 +1313,19 @@ async fn serve_daemon(
         }
 
         if let Some(error) = daemon.fatal_error() {
+            if took_over {
+                if !refused {
+                    refused = true;
+                    report::daemon_line(
+                        &format!(
+                            "the engine gave compose::* to the other copy: what this one runs \
+                             stays, unsupervised, until it is stopped: {error}"
+                        ),
+                        true,
+                    );
+                }
+                continue;
+            }
             // Not `shutdown`: children recorded under these ids may belong to
             // the daemon that already holds them.
             daemon.abandon().await;
@@ -1154,7 +1335,10 @@ async fn serve_daemon(
 
     println!("{}", "stopping every project...".dimmed());
     daemon.shutdown().await;
-    Ok(())
+    match incomplete {
+        Some(containers) => Err(ComposeError::TakeOverIncomplete { containers }),
+        None => Ok(()),
+    }
 }
 
 async fn engine_exited(
@@ -1259,6 +1443,50 @@ mod tests {
         assert!(loaded.is_none());
     }
 
+    /// A second engine would share nothing with the copy to take over.
+    #[tokio::test]
+    async fn take_over_refuses_a_file_that_starts_its_own_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker-compose.yaml");
+        std::fs::write(&path, "engine: { workers: {} }\ncontainers: {}\n").unwrap();
+
+        let error = super::serve_project(
+            None,
+            None,
+            path,
+            true,
+            false,
+            true,
+            vec![],
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(error.code(), "TAKE_OVER_NEEDS_ENGINE");
+    }
+
+    #[tokio::test]
+    async fn take_over_refuses_to_leave_running_a_container_the_file_does_not_have() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker-compose.yaml");
+        std::fs::write(
+            &path,
+            "containers: { api: { worker: package://api, version: next } }\n",
+        )
+        .unwrap();
+
+        let leave = vec!["htpp".to_string()];
+        let error =
+            super::serve_project(None, None, path, true, false, true, leave, None, None, None)
+                .await
+                .unwrap_err();
+
+        assert_eq!(error.code(), "UNKNOWN_CONTAINER");
+    }
+
     #[tokio::test]
     async fn frozen_start_checks_the_lock_before_starting_a_managed_engine() {
         let dir = tempfile::tempdir().unwrap();
@@ -1274,7 +1502,9 @@ mod tests {
         let compose_path = path.canonicalize().unwrap();
         let state = crate::state::StateStore::for_project(&namespace, &compose_path).unwrap();
 
-        let error = serve(None, None, path, true, true).await.unwrap_err();
+        let error = serve(None, None, path, true, true, false, vec![], None)
+            .await
+            .unwrap_err();
 
         assert_eq!(error.code(), "COMPOSE_LOCK_REQUIRED");
         assert!(!state.dir().exists());

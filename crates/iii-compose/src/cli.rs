@@ -72,6 +72,25 @@ pub struct ComposeCli {
     #[arg(long, requires = "up")]
     pub frozen: bool,
 
+    /// Start beside a running copy of this project on the same engine
+    /// (another directory, machine or pod) and take its workers over without a
+    /// gap. All of them move or none does, and the running copy is asked to
+    /// stop what was replaced. With nothing running, a plain `--up`.
+    #[arg(long, requires = "up")]
+    pub take_over: bool,
+
+    /// With `--take-over`: replace this container but do not stop it in the
+    /// running copy, which goes on running it until that copy is stopped. For
+    /// one that something outside still sends requests to. May be repeated.
+    #[arg(long, value_name = "CONTAINER", requires = "take_over")]
+    pub leave_running: Vec<String>,
+
+    /// Call this function (in the `default` namespace) with `{id, value}` before writing a
+    /// worker's configuration, and write the `value` it answers. For a host that runs the project
+    /// and sets some of it itself, such as the address a worker listens on.
+    #[arg(long, value_name = "FUNCTION_ID")]
+    pub config_function: Option<String>,
+
     /// The compose file. Only valid with `--up`. Defaults to
     /// `./worker-compose.yaml`, the same fallback `compose::up` uses when a
     /// call names no file.
@@ -170,6 +189,12 @@ pub enum ComposeCommand {
         start: bool,
         /// Whether initial startup must use an existing, current lock.
         frozen: bool,
+        /// Whether initial startup takes over a running copy of the project.
+        take_over: bool,
+        /// The containers the taken-over copy is left running.
+        leave_running: Vec<String>,
+        /// The function with the last word on each configuration written.
+        config_function: Option<String>,
     },
     /// Read process output through the already-running daemon.
     Logs {
@@ -193,6 +218,9 @@ impl ComposeCli {
                         || self.ns.is_some()
                         || self.up
                         || self.frozen
+                        || self.take_over
+                        || !self.leave_running.is_empty()
+                        || self.config_function.is_some()
                         || self.file.is_some()
                     {
                         return Err(ComposeError::BuildConflictsWithServeOptions);
@@ -220,6 +248,12 @@ impl ComposeCli {
         if !self.up && self.frozen {
             return Err(ComposeError::FrozenRequiresUp);
         }
+        if !self.up && self.take_over {
+            return Err(ComposeError::TakeOverRequiresUp);
+        }
+        if !self.take_over && !self.leave_running.is_empty() {
+            return Err(ComposeError::LeaveRunningRequiresTakeOver);
+        }
 
         let explicit_daemon_namespace = self.validated_namespace()?;
 
@@ -238,6 +272,9 @@ impl ComposeCli {
             file,
             start: self.up,
             frozen: self.frozen,
+            take_over: self.take_over,
+            leave_running: self.leave_running.clone(),
+            config_function: self.config_function.clone(),
         })
     }
 

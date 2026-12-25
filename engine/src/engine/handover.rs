@@ -16,21 +16,24 @@
 //!    `III_ISOLATION` sets in every SDK) is the replacement, and only
 //!    completing gives it the name, even one that came free; any other is the
 //!    worker itself come back, and claims the name as ever.
-//! 2. Completing moves the name, and the replacement takes over each function
+//! 2. `ready` waits until it has queued them and moves nothing, for a supervisor
+//!    that moves several workers only once every replacement is there.
+//! 3. Completing moves the name, and the replacement takes over each function
 //!    and each observer as its own registration of it is applied: a call or an
 //!    event finds one of the two workers, never both and never none. An
 //!    observer it takes over is the same one, so the worker that hosts the
 //!    observed function hears nothing. What the replacement did not register
 //!    again leaves last.
-//! 3. The old connection stays open and routes nothing new. The call returns
+//! 4. The old connection stays open and routes nothing new. The call returns
 //!    once the calls it was running are answered, and the supervisor can stop
 //!    its process.
 //!
-//! Nothing changes until step 2: a replacement that never arrives, or fails,
+//! Nothing changes until step 3: a replacement that never arrives, or fails,
 //! leaves the worker as it was.
 
 use std::{
     collections::{HashSet, VecDeque},
+    sync::atomic::Ordering,
     time::Duration,
 };
 
@@ -61,6 +64,9 @@ pub(crate) const REPLACEMENT_PREFIX: &str = "handover:";
 /// How long a completed handover is still told apart from one that never moved.
 const REMEMBERED_FOR: Duration = Duration::from_secs(3600);
 
+/// How many replaced connections are told apart from new workers.
+const REPLACED_REMEMBERED: usize = 1024;
+
 /// How often a completing handover looks again.
 const POLL: Duration = Duration::from_millis(20);
 /// How long the replacement's queue must stay unchanged once it holds all the
@@ -80,6 +86,9 @@ pub(super) struct Handover {
     pub(super) holder: Uuid,
     /// The connection waiting for the name. The first to ask is the one.
     replacement: Option<Uuid>,
+    /// The replacement and how much it had queued when `ready` found it
+    /// complete: completing does not wait for it to settle again.
+    ready: Option<(Uuid, usize)>,
 }
 
 /// What [`Engine::complete_handover`] did.
@@ -92,7 +101,9 @@ pub(crate) struct HandedOver {
 
 impl Engine {
     /// Lets the connection that says it replaces `(namespace, name)` with
-    /// `token` wait for it, for at most `ttl`. Returns the handover's id and the holder's.
+    /// `token` wait for it, for at most `ttl`. Opening again with the same
+    /// token renews the handover, its holder gone or not. Returns the
+    /// handover's id and the holder's.
     pub(crate) fn open_handover(
         &self,
         namespace: &str,
@@ -101,14 +112,29 @@ impl Engine {
         ttl: Duration,
     ) -> Result<(String, Uuid), ErrorBody> {
         let key = (namespace.to_string(), name.to_string());
-        let Some(holder) = self.live_name_holder(&key) else {
-            return Err(ErrorBody::new(
+        let holder = self.live_name_holder(&key).map(|holder| holder.id);
+        let id = Uuid::new_v4().to_string();
+        let fresh = |holder| Handover {
+            id: id.clone(),
+            token: token.map(str::to_string),
+            holder,
+            replacement: None,
+            ready: None,
+        };
+        let no_holder = || {
+            ErrorBody::new(
                 HANDOVER_NO_HOLDER,
                 format!("no worker named '{name}' is connected in namespace '{namespace}'"),
-            ));
+            )
         };
-        let id = Uuid::new_v4().to_string();
-        match self.handovers.entry(key.clone()) {
+        let holder = match self.handovers.entry(key.clone()) {
+            dashmap::mapref::entry::Entry::Occupied(mut occupied)
+                if token.is_some() && occupied.get().token.as_deref() == token =>
+            {
+                let open = occupied.get_mut();
+                open.id = id.clone();
+                open.holder
+            }
             // One whose replacement never came, or is gone, was left behind by a supervisor that
             // died: it gives way.
             dashmap::mapref::entry::Entry::Occupied(mut occupied)
@@ -117,12 +143,9 @@ impl Engine {
                     .replacement
                     .is_some_and(|replacement| self.is_live(&replacement)) =>
             {
-                occupied.insert(Handover {
-                    id: id.clone(),
-                    token: token.map(str::to_string),
-                    holder: holder.id,
-                    replacement: None,
-                });
+                let holder = holder.ok_or_else(no_holder)?;
+                occupied.insert(fresh(holder));
+                holder
             }
             dashmap::mapref::entry::Entry::Occupied(_) => {
                 return Err(ErrorBody::new(
@@ -131,21 +154,18 @@ impl Engine {
                 ));
             }
             dashmap::mapref::entry::Entry::Vacant(vacant) => {
-                vacant.insert(Handover {
-                    id: id.clone(),
-                    token: token.map(str::to_string),
-                    holder: holder.id,
-                    replacement: None,
-                });
+                let holder = holder.ok_or_else(no_holder)?;
+                vacant.insert(fresh(holder));
+                holder
             }
-        }
+        };
         let engine = self.clone();
         let expiring = id.clone();
         tokio::spawn(async move {
             tokio::time::sleep(ttl).await;
             engine.close_handover(&expiring);
         });
-        Ok((id, holder.id))
+        Ok((id, holder))
     }
 
     /// Ends handover `id` with nothing moved. A replacement waiting only
@@ -214,9 +234,80 @@ impl Engine {
             .is_some_and(|open| open.replacement == Some(worker_id))
     }
 
+    /// Whether the connection `worker_id` had its name taken by a replacement.
+    pub(super) fn was_replaced(&self, worker_id: &Uuid) -> bool {
+        self.replaced().contains(worker_id)
+    }
+
+    /// Ids of replaced connections, the oldest forgotten: nothing says a worker is gone for good.
+    pub(super) fn remember_replaced(&self, worker_id: Uuid) {
+        let mut replaced = self.replaced();
+        if replaced.len() >= REPLACED_REMEMBERED {
+            replaced.pop_front();
+        }
+        replaced.push_back(worker_id);
+    }
+
+    fn replaced(&self) -> std::sync::MutexGuard<'_, VecDeque<Uuid>> {
+        self.replaced_workers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Whether handover `id` moved its name, in the last hour.
     pub(crate) fn handover_completed(&self, id: &str) -> bool {
         self.completed_handovers.contains(id)
+    }
+
+    /// The functions that the replacement of handover `id`, not moved yet, registers and that a
+    /// third worker serves: `(function, worker)`.
+    pub(crate) fn contested_functions(&self, id: &str) -> Vec<(String, Option<String>)> {
+        let Some((namespace, holder, replacement)) = self
+            .handovers
+            .iter()
+            .find(|entry| entry.id == id)
+            .map(|entry| (entry.key().0.clone(), entry.holder, entry.replacement))
+        else {
+            return Vec::new();
+        };
+        let Some(replacement) =
+            replacement.and_then(|worker| self.worker_registry.get_worker(&worker))
+        else {
+            return Vec::new();
+        };
+        let mut contested: Vec<_> = self
+            .queued_registrations(&replacement)
+            .0
+            .into_iter()
+            .filter_map(|function| {
+                let key = (namespace.clone(), function.clone());
+                let owner = self.function_owners.get(&key)?.0;
+                (owner != holder && owner != replacement.id && self.is_live(&owner))
+                    .then(|| (function, self.worker_registry.get_worker_name(&owner)))
+            })
+            .collect();
+        contested.sort();
+        contested
+    }
+
+    /// Waits, within `wait`, until the replacement of handover `id` has queued
+    /// what it registers. Nothing moves. Returns the replacement's id and the
+    /// functions it queued.
+    pub(crate) async fn handover_ready(
+        &self,
+        id: &str,
+        wait: Duration,
+    ) -> Result<(Uuid, Vec<String>), ErrorBody> {
+        let (key, replacement) = self.replacement_ready(id, wait).await?;
+        let (functions, queued) = self.queued_registrations(&replacement);
+        if let Some(mut handover) = self.handovers.get_mut(&key)
+            && handover.id == id
+        {
+            handover.ready = Some((replacement.id, queued));
+        }
+        let mut functions: Vec<_> = functions.into_iter().collect();
+        functions.sort();
+        Ok((replacement.id, functions))
     }
 
     /// Moves the name to the replacement once it has queued what it registers
@@ -247,6 +338,9 @@ impl Engine {
             replacement = %replacement.id,
             "Handing the worker name to its replacement"
         );
+        previous.replaced.store(true, Ordering::SeqCst);
+        self.remember_replaced(previous.id);
+        replacement.took_over.store(true, Ordering::SeqCst);
         self.worker_names_released.notify_waiters();
         self.registrations_applied(&key, &replacement).await?;
         // What the replacement no longer registers.
@@ -325,13 +419,14 @@ impl Engine {
         let deadline = Instant::now() + wait;
         let mut seen = (Uuid::nil(), 0, Instant::now());
         loop {
-            let Some((key, replaced, replacement, untold)) = self
+            let Some((key, replaced, replacement, ready, untold)) = self
                 .handovers
                 .iter()
                 .find(|entry| entry.id == id)
                 .map(|entry| {
                     let key = entry.key().clone();
-                    (key, entry.holder, entry.replacement, entry.token.is_none())
+                    let (holder, untold) = (entry.holder, entry.token.is_none());
+                    (key, holder, entry.replacement, entry.ready, untold)
                 })
             else {
                 return Err(not_found(id));
@@ -364,7 +459,9 @@ impl Engine {
                     Some(holder) => self.settles_after(&holder, &functions, queued).await,
                     None => Some(SETTLED),
                 };
-                if settled.is_some_and(|settled| seen.2.elapsed() >= settled) {
+                if ready == Some((replacement.id, queued))
+                    || settled.is_some_and(|settled| seen.2.elapsed() >= settled)
+                {
                     return Ok((key, replacement));
                 }
             }

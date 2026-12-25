@@ -44,7 +44,10 @@ async fn open(supervisor: &mut Client, name: &str, timeout_ms: u64) -> Value {
     let call = supervisor
         .call(
             HANDOVER,
-            json!({ "action": "open", "name": name, "timeout_ms": timeout_ms }),
+            json!({
+                "action": "open", "name": name,
+                "replacement": "next", "timeout_ms": timeout_ms,
+            }),
         )
         .await;
     supervisor.result(call).await
@@ -76,7 +79,11 @@ async fn announce_replacement(port: u16, name: &str) -> Client {
     replaces(next, name).await
 }
 
-async fn replaces(mut next: Client, name: &str) -> Client {
+async fn replaces(next: Client, name: &str) -> Client {
+    replaces_with(next, name, observe_support::OBSERVE_V1).await
+}
+
+async fn replaces_with(mut next: Client, name: &str, features: &[&str]) -> Client {
     next.send(json!({
         "type": "invokefunction",
         "function_id": "engine::workers::register",
@@ -84,7 +91,7 @@ async fn replaces(mut next: Client, name: &str) -> Client {
             "runtime": "test", "version": "0.25.0", "name": name,
             // Only a worker with a process is listed.
             "pid": std::process::id(), "isolation": "handover:next",
-            "features": observe_support::OBSERVE_V1,
+            "features": features,
         },
         "action": { "type": "void" },
     }))
@@ -92,20 +99,9 @@ async fn replaces(mut next: Client, name: &str) -> Client {
     next
 }
 
-/// Opens the handover of `svc` for the worker that says it is `next`.
-async fn opened_for_next(supervisor: &mut Client) -> String {
-    let open = json!({ "action": "open", "name": "svc", "replacement": "next" });
-    let asked = supervisor.call(HANDOVER, open).await;
-    let answer = supervisor.result(asked).await;
-    answer["result"]["handover_id"]
-        .as_str()
-        .unwrap_or_else(|| panic!("open answered {answer}"))
-        .to_string()
-}
-
 /// A second `svc`, waiting for the name with `functions` queued.
 async fn replacement(t: &TestEngine, functions: &[&str]) -> Client {
-    let mut next = Client::connect_with(t.port, "svc", true, None).await;
+    let mut next = announce_replacement(t.port, "svc").await;
     for id in functions {
         next.register_function(id).await;
     }
@@ -401,16 +397,15 @@ async fn a_handover_that_does_not_complete_changes_nothing() {
 
     let mut id = opened(&mut supervisor, "svc").await;
     let mut next = replacement(&t, &["svc::run"]).await;
-    let mut second = json!(null);
-    for _ in 0..100 {
-        // Until its replacement is waiting, an open handover gives way to a new one.
-        second = open(&mut supervisor, "svc", 30_000).await;
-        match second["result"]["handover_id"].as_str() {
-            Some(newer) => id = newer.to_string(),
-            None => break,
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    // Once its replacement is waiting, nobody else opens one.
+    let ready = json!({ "action": "ready", "handover_id": id, "timeout_ms": 2_000 });
+    let asked = supervisor.call(HANDOVER, ready).await;
+    supervisor.result(asked).await;
+    let other = json!({ "action": "open", "name": "svc", "replacement": "other" });
+    let asked = supervisor.call(HANDOVER, other).await;
+    let second = supervisor.result(asked).await;
+    // Its own supervisor renews it.
+    id = opened(&mut supervisor, "svc").await;
     assert_eq!(second["error"]["code"], "HANDOVER_IN_PROGRESS", "{second}");
     let cancel = supervisor
         .call(HANDOVER, json!({ "action": "cancel", "handover_id": id }))
@@ -447,8 +442,45 @@ async fn a_handover_that_does_not_complete_changes_nothing() {
     assert_eq!(caller.result(call).await["result"]["by"], "old");
 }
 
-/// The worker dies while its replacement is starting: the replacement has the
-/// name already, and completing says so.
+/// `ready` waits for the replacement and moves nothing; completing then does not wait for it
+/// again, even for one that registers less than the worker it replaces.
+#[tokio::test]
+async fn ready_waits_for_the_replacement_and_moves_nothing() {
+    let t = engine().await;
+    let mut supervisor = connect(&t, "supervisor", true).await;
+    let mut old = connect(&t, "svc", true).await;
+    old.register_function("svc::run").await;
+    old.register_function("svc::dropped").await;
+    registered(&t.engine, "default", "svc::dropped").await;
+    let id = opened(&mut supervisor, "svc").await;
+    let ready = json!({ "action": "ready", "handover_id": id, "timeout_ms": 200 });
+    let nobody = supervisor.call(HANDOVER, ready).await;
+    let nobody = supervisor.result(nobody).await;
+    assert_eq!(nobody["error"]["code"], "HANDOVER_TIMEOUT", "{nobody}");
+
+    let next = replacement(&t, &["svc::run"]).await;
+    let ready = json!({ "action": "ready", "handover_id": id, "timeout_ms": 5_000 });
+    let call = supervisor.call(HANDOVER, ready).await;
+    let answer = supervisor.result(call).await;
+    assert_eq!(answer["result"]["status"], "ready", "{answer}");
+    assert_eq!(answer["result"]["worker_id"], next.worker_id.to_string());
+    assert!(holds_name(&t, &old));
+    let call = supervisor.call("svc::run", json!({})).await;
+    let invoke = old.invoked("svc::run").await;
+    old.reply(&invoke, json!({ "by": "old" })).await;
+    assert_eq!(supervisor.result(call).await["result"]["by"], "old");
+
+    let started = std::time::Instant::now();
+    let completing = complete(&mut supervisor, &id, 0).await;
+    let done = supervisor.result(completing).await;
+    assert_eq!(done["result"]["status"], "completed", "{done}");
+    // Without the answer `ready` got, a smaller worker is watched for 2 s.
+    assert!(started.elapsed() < Duration::from_secs(1), "{started:?}");
+    assert!(holds_name(&t, &next));
+}
+
+/// The worker dies while its replacement is starting: the name stays free
+/// until completing gives it to the replacement.
 #[tokio::test]
 async fn a_worker_that_dies_during_the_handover_is_replaced_all_the_same() {
     let t = engine().await;
@@ -460,12 +492,120 @@ async fn a_worker_that_dies_during_the_handover_is_replaced_all_the_same() {
     let id = opened(&mut supervisor, "svc").await;
     let next = replacement(&t, &["svc::run"]).await;
     old.disconnect().await;
-    assert!(eventually(|| holds_name(&t, &next)).await);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!holds_name(&t, &next));
     let completing = complete(&mut supervisor, &id, 0).await;
     let done = supervisor.result(completing).await;
     assert_eq!(done["result"]["status"], "completed", "{done}");
     assert_eq!(done["result"]["worker_id"], next.worker_id.to_string());
     assert!(holds_name(&t, &next));
+}
+
+/// The worker comes back, or its supervisor starts it again, while the
+/// replacement waits: it has the name as ever, and it is the one replaced.
+#[tokio::test]
+async fn a_worker_that_comes_back_during_the_handover_is_still_the_one_replaced() {
+    let t = engine().await;
+    let mut supervisor = connect(&t, "supervisor", true).await;
+    let old = connect(&t, "svc", true).await;
+    let id = opened(&mut supervisor, "svc").await;
+    let next = replacement(&t, &["svc::run"]).await;
+    let ready = json!({ "action": "ready", "handover_id": id, "timeout_ms": 2_000 });
+    let asked = supervisor.call(HANDOVER, ready).await;
+    let answer = supervisor.result(asked).await;
+    assert_eq!(answer["result"]["status"], "ready", "{answer}");
+
+    old.disconnect().await;
+    let back = connect(&t, "svc", true).await;
+    assert!(eventually(|| holds_name(&t, &back)).await);
+    let completing = complete(&mut supervisor, &id, 0).await;
+    let done = supervisor.result(completing).await;
+    assert_eq!(done["result"]["worker_id"], next.worker_id.to_string());
+    assert_eq!(
+        done["result"]["previous_worker_id"],
+        back.worker_id.to_string()
+    );
+    assert!(holds_name(&t, &next));
+
+    // Told apart from a handover that never moved.
+    let cancel = json!({ "action": "cancel", "handover_id": id });
+    let asked = supervisor.call(HANDOVER, cancel).await;
+    let answer = supervisor.result(asked).await;
+    assert_eq!(answer["result"]["status"], "completed", "{answer}");
+}
+
+/// With no token, as a `start-first` restart opens it, the next worker of the name is the
+/// replacement, on a listener that refuses a second worker.
+#[tokio::test]
+async fn a_handover_with_no_token_takes_the_next_worker_of_the_name() {
+    let t = engine().await;
+    let mut supervisor = connect(&t, "supervisor", true).await;
+    let old = connect(&t, "svc", true).await;
+    assert!(eventually(|| holds_name(&t, &old)).await);
+    let open = json!({ "action": "open", "name": "svc", "timeout_ms": 30_000 });
+    let asked = supervisor.call(HANDOVER, open).await;
+    let answer = supervisor.result(asked).await;
+    let id = answer["result"]["handover_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Its `register` is answered only once the name is its own.
+    let mut next = Client::open(t.port, "svc").await;
+    next.announce(true).await;
+    let completing = complete(&mut supervisor, &id, 0).await;
+    let done = supervisor.result(completing).await;
+    assert_eq!(done["result"]["worker_id"], next.worker_id.to_string());
+    assert!(holds_name(&t, &next));
+}
+
+/// The token is for the engine alone: the worker is listed as it would be without it.
+#[tokio::test]
+async fn a_replacement_is_not_listed_with_its_token() {
+    let t = engine().await;
+    let mut supervisor = connect(&t, "supervisor", true).await;
+    let old = connect(&t, "svc", true).await;
+    assert!(eventually(|| holds_name(&t, &old)).await);
+    let id = opened(&mut supervisor, "svc").await;
+    let next = replacement(&t, &[]).await;
+    let completing = complete(&mut supervisor, &id, 0).await;
+    supervisor.result(completing).await;
+    let listed = supervisor.call("engine::workers::list", json!({})).await;
+    let listed = supervisor.result(listed).await;
+    let worker = listed["result"]["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|worker| worker["id"] == next.worker_id.to_string())
+        .unwrap_or_else(|| panic!("{listed}"));
+    assert_eq!(worker["isolation"], Value::Null, "{worker}");
+}
+
+/// A replaced worker that reconnects stays replaced: it does not take the name back while its
+/// replacement is away.
+#[tokio::test]
+async fn a_replaced_worker_that_reconnects_does_not_take_the_name_back() {
+    let t = engine().await;
+    let mut supervisor = connect(&t, "supervisor", true).await;
+    let old = connect(&t, "svc", true).await;
+    assert!(eventually(|| holds_name(&t, &old)).await);
+    let id = opened(&mut supervisor, "svc").await;
+    let next = replacement(&t, &[]).await;
+    let completing = complete(&mut supervisor, &id, 0).await;
+    supervisor.result(completing).await;
+
+    next.disconnect().await;
+    let previous = (old.worker_id, old.reattach_token.clone());
+    old.disconnect().await;
+    let mut back = Client::connect_with(t.port, "svc", true, Some(previous)).await;
+    back.expect("the refusal", rejected).await;
+    assert!(!holds_name(&t, &back));
+
+    // Nor on the next connection.
+    let previous = (back.worker_id, back.reattach_token.clone());
+    back.disconnect().await;
+    let mut again = Client::connect_with(t.port, "svc", true, Some(previous)).await;
+    again.expect("the refusal", rejected).await;
+    assert!(!holds_name(&t, &again));
 }
 
 /// The replacement drops and comes back: it reattaches, and replays the
@@ -573,9 +713,9 @@ async fn calls_of_a_replaced_worker_reach_the_observers_of_its_function() {
     let running = caller.call("svc::run", json!({ "n": 1 })).await;
     let invoke = old.invoked("svc::run").await;
     let id = opened(&mut supervisor, "svc").await;
-    let mut next = Client::open(t.port, "svc").await;
+    let next = Client::open(t.port, "svc").await;
     next.manual_acks();
-    next.announce_with(&["observe.v1", "observe.v2"]).await;
+    let mut next = replaces_with(next, "svc", &["observe.v1", "observe.v2"]).await;
     next.register_function("svc::run").await;
     let completing = complete(&mut supervisor, &id, 5_000).await;
     assert!(eventually(|| holds_name(&t, &next)).await);
@@ -649,18 +789,18 @@ async fn only_the_same_principal_replaces_a_worker() {
     assert!(eventually(|| holds_name(&t, &old)).await);
 
     let id = opened(&mut supervisor, "svc").await;
-    let mut mallory = Client::open_query(t.port, "svc", "user=mallory").await;
-    mallory.announce(true).await;
+    let mallory = Client::open_query(t.port, "svc", "user=mallory").await;
+    let mut mallory = replaces(mallory, "svc").await;
     mallory.expect("the refusal", rejected).await;
-    let next = Client::connect(trusted, "svc", true).await;
+    let next = announce_replacement(trusted, "svc").await;
     let completing = complete(&mut supervisor, &id, 0).await;
     let done = supervisor.result(completing).await;
     assert_eq!(done["result"]["worker_id"], next.worker_id.to_string());
 
     let alice = connect_query(&t, "hers", true, "user=alice").await;
     let id = opened(&mut supervisor, "hers").await;
-    let mut hers = Client::open_query(t.port, "hers", "user=alice").await;
-    hers.announce(true).await;
+    let hers = Client::open_query(t.port, "hers", "user=alice").await;
+    let hers = replaces(hers, "hers").await;
     let completing = complete(&mut supervisor, &id, 0).await;
     let done = supervisor.result(completing).await;
     assert_eq!(done["result"]["worker_id"], hers.worker_id.to_string());
@@ -679,7 +819,7 @@ async fn a_worker_that_comes_back_is_not_taken_for_its_replacement() {
     let mut supervisor = connect(&t, "supervisor", true).await;
     let old = connect(&t, "svc", true).await;
     assert!(eventually(|| holds_name(&t, &old)).await);
-    let id = opened_for_next(&mut supervisor).await;
+    let id = opened(&mut supervisor, "svc").await;
     old.disconnect().await;
     let back = connect(&t, "svc", true).await;
     assert!(eventually(|| holds_name(&t, &back)).await);
@@ -713,7 +853,7 @@ async fn a_waiting_replacement_does_not_take_a_name_that_comes_free() {
     let mut supervisor = connect(&t, "supervisor", true).await;
     let old = connect(&t, "svc", true).await;
     assert!(eventually(|| holds_name(&t, &old)).await);
-    let id = opened_for_next(&mut supervisor).await;
+    let id = opened(&mut supervisor, "svc").await;
     let mut next = announce_replacement(t.port, "svc").await;
     next.register_function("svc::run").await;
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -736,28 +876,6 @@ async fn a_waiting_replacement_does_not_take_a_name_that_comes_free() {
         back.worker_id.to_string()
     );
     assert!(holds_name(&t, &next));
-}
-
-/// The token is for the engine alone: the worker is listed as it would be without it.
-#[tokio::test]
-async fn a_replacement_is_not_listed_with_its_token() {
-    let t = engine().await;
-    let mut supervisor = connect(&t, "supervisor", true).await;
-    let old = connect(&t, "svc", true).await;
-    assert!(eventually(|| holds_name(&t, &old)).await);
-    let id = opened_for_next(&mut supervisor).await;
-    let next = announce_replacement(t.port, "svc").await;
-    let completing = complete(&mut supervisor, &id, 0).await;
-    supervisor.result(completing).await;
-    let listed = supervisor.call("engine::workers::list", json!({})).await;
-    let listed = supervisor.result(listed).await;
-    let worker = listed["result"]["workers"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|worker| worker["id"] == next.worker_id.to_string())
-        .unwrap_or_else(|| panic!("{listed}"));
-    assert_eq!(worker["isolation"], Value::Null, "{worker}");
 }
 
 /// A registration hook that holds the registration of one function until told to go on.
@@ -912,9 +1030,9 @@ async fn an_observer_the_successor_never_acks_does_not_stay_active() {
         .await;
 
     let id = opened(&mut supervisor, "svc").await;
-    let mut next = Client::open(t.port, "svc").await;
+    let next = Client::open(t.port, "svc").await;
     next.manual_acks();
-    next.announce_with(&["observe.v1", "observe.v2"]).await;
+    let mut next = replaces_with(next, "svc", &["observe.v1", "observe.v2"]).await;
     next.register_function("svc::run").await;
     let completing = complete(&mut supervisor, &id, 0).await;
     let done = supervisor.result(completing).await;

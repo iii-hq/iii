@@ -50,6 +50,15 @@ const HANDOVER: &str = "engine::workers::handover";
 /// it gives up, so this only ends one left by a daemon that died.
 const HANDOVER_OPEN_FOR: Duration = Duration::from_secs(3600);
 
+/// A replacement that has registered all it will, as `ready` found it.
+#[derive(Default)]
+pub(crate) struct Replacement {
+    /// The functions it registers.
+    pub(crate) functions: Vec<String>,
+    /// Those of them a third worker serves, with that worker.
+    pub(crate) contested: Vec<(String, Option<String>)>,
+}
+
 pub struct EngineClient {
     client: IIIClient,
     /// Namespace this daemon registered in — the same one `compose::*` lands
@@ -57,6 +66,22 @@ pub struct EngineClient {
     namespace: String,
     /// The managed engine has exited: no call over this bus can be answered.
     exited: std::sync::atomic::AtomicBool,
+    /// What `engine::workers::list` shows as this connection's description, unique so it finds
+    /// itself among daemons of one name.
+    description: String,
+    /// When the daemon that took this one over connected: it has this one's name. Zero until then.
+    successor_since: std::sync::atomic::AtomicU64,
+    /// `(namespace, name)` of the workers the successor had taken when it showed.
+    taken: std::sync::Mutex<std::collections::BTreeSet<(String, String)>>,
+    /// The engine was lost while a take-over had nothing moved yet: what was started for it
+    /// is stopped at once.
+    lost: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    lost_signal: std::sync::Arc<crate::shutdown::ShutdownController>,
+    /// Whether a take-over has opened a handover: from then on a lost engine ends it.
+    handed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    watch: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// `--config-function`: what has the last word on a configuration before it is written.
+    config_function: std::sync::OnceLock<String>,
 }
 
 /// The last few lines a container printed, for an error that would otherwise
@@ -93,6 +118,15 @@ fn log_tail(log_dir: &std::path::Path, container: &str) -> Option<String> {
     )
 }
 
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Whether a handover was refused because no worker holds the name.
+pub(crate) fn nobody_holds_it(error: &iii_sdk::Error) -> bool {
+    matches!(error, iii_sdk::Error::Remote { code, .. } if code == "HANDOVER_NO_HOLDER")
+}
+
 /// Whether a call failure is the configuration worker reporting an
 /// unregistered id, as opposed to anything that went wrong reaching it.
 ///
@@ -126,6 +160,14 @@ impl EngineClient {
             client: IIIClient::new("ws://127.0.0.1:1/ws"),
             namespace: "status-test".to_string(),
             exited: Default::default(),
+            description: String::new(),
+            successor_since: Default::default(),
+            taken: Default::default(),
+            lost: Default::default(),
+            lost_signal: Default::default(),
+            handed: Default::default(),
+            watch: Default::default(),
+            config_function: Default::default(),
         }
     }
 
@@ -136,12 +178,27 @@ impl EngineClient {
     /// and the engine rejects it fatally — see [`EngineClient::fatal_error`].
     /// Two copies of one project are a duplicate, not two projects.
     pub fn connect(address: &str, daemon_id: &str, namespace: &str) -> Self {
+        Self::connect_replacing(address, daemon_id, namespace, None)
+    }
+
+    /// As [`Self::connect`]; with `token`, for the handover of `daemon_id` opened with it.
+    pub(crate) fn connect_replacing(
+        address: &str,
+        daemon_id: &str,
+        namespace: &str,
+        token: Option<&str>,
+    ) -> Self {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let description = format!("compose daemon {}", &id[..8]);
         let mut metadata = iii_sdk::iii::WorkerMetadata {
             name: daemon_id.to_string(),
-            description: Some("compose daemon".to_string()),
+            description: Some(description.clone()),
             ..Default::default()
         };
         metadata.namespace = Some(namespace.to_string());
+        if let Some(token) = token {
+            metadata.isolation = Some(replacement_isolation(token));
+        }
 
         let client = register_worker(
             address,
@@ -156,11 +213,328 @@ impl EngineClient {
             client,
             namespace: namespace.to_string(),
             exited: Default::default(),
+            description,
+            successor_since: Default::default(),
+            taken: Default::default(),
+            lost: Default::default(),
+            lost_signal: Default::default(),
+            handed: Default::default(),
+            watch: Default::default(),
+            config_function: Default::default(),
         }
+    }
+
+    /// From now on `function` answers [`Self::last_word`].
+    pub(crate) fn use_config_function(&self, function: String) {
+        let _ = self.config_function.set(function);
+    }
+
+    /// Whether `iii compose --up --take-over` moved this daemon's name to a later one. Sticky:
+    /// the workers it left behind stay left behind when that one goes.
+    pub(crate) fn is_taken_over(&self) -> bool {
+        self.successor_since
+            .load(std::sync::atomic::Ordering::SeqCst)
+            != 0
+    }
+
+    /// Asks the engine, and says so once. The replaced connection stays listed beside its
+    /// replacement, which connected after it; a daemon still waiting for the name is not listed.
+    pub(crate) async fn check_taken_over(&self, daemon_name: &str) -> bool {
+        if self.is_taken_over() {
+            return true;
+        }
+        let Ok(workers) = self.worker_entries().await else {
+            return false;
+        };
+        let daemons = || {
+            workers.iter().filter(|worker| {
+                worker["name"] == daemon_name && worker["namespace"] == self.namespace.as_str()
+            })
+        };
+        let since = |worker: &Value| worker["connected_at_ms"].as_u64().unwrap_or_default();
+        let Some(own) = daemons().find(|worker| worker["description"] == self.description.as_str())
+        else {
+            return false;
+        };
+        let successor = daemons()
+            .map(since)
+            .filter(|connected| *connected > since(own))
+            .min();
+        let Some(successor) = successor else {
+            return false;
+        };
+        if self
+            .successor_since
+            .swap(successor, std::sync::atomic::Ordering::SeqCst)
+            == 0
+        {
+            let taken = workers
+                .iter()
+                .filter(|worker| worker["replaced"] == true)
+                .filter_map(|worker| {
+                    let namespace = worker["namespace"].as_str()?;
+                    Some((namespace.to_string(), worker["name"].as_str()?.to_string()))
+                });
+            self.taken().extend(taken);
+            crate::report::daemon_line(
+                "another copy of compose took this one over; it stops here the workers it \
+                 replaced, and what it did not replace stays supervised",
+                false,
+            );
+        }
+        true
+    }
+
+    /// Whether `container`'s name is the successor's: its workers connected after it did. `None`
+    /// when the engine does not say.
+    pub(crate) async fn successor_holds(
+        &self,
+        daemon_name: &str,
+        namespace: &str,
+        container: &str,
+    ) -> Option<bool> {
+        if !self.check_taken_over(daemon_name).await {
+            return Some(false);
+        }
+        let since = self
+            .successor_since
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let workers = self.worker_entries().await.ok()?;
+        Some(workers.iter().any(|worker| {
+            worker["name"] == container
+                && worker["namespace"] == namespace
+                && worker["connected_at_ms"].as_u64().unwrap_or_default() > since
+        }))
+    }
+
+    fn taken(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeSet<(String, String)>> {
+        self.taken
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether the successor had taken `container`'s name when it showed.
+    pub(crate) fn was_taken(&self, namespace: &str, container: &str) -> bool {
+        self.taken()
+            .contains(&(namespace.to_string(), container.to_string()))
+    }
+
+    /// Whether a handover gave `container`'s name to a worker that is connected. Looked at twice,
+    /// apart: a process that has just exited may still be listed.
+    pub(crate) async fn name_was_handed_on(&self, namespace: &str, container: &str) -> bool {
+        let listed = async || {
+            self.worker_entries().await.is_ok_and(|workers| {
+                workers.iter().any(|worker| {
+                    worker["name"] == container
+                        && worker["namespace"] == namespace
+                        && worker["took_over"] == true
+                        && worker["replaced"] != true
+                })
+            })
+        };
+        if !listed().await {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        listed().await
+    }
+
+    /// The functions the worker `container` was refused, with the worker that serves each.
+    pub(crate) async fn refused_functions(
+        &self,
+        namespace: &str,
+        container: &str,
+    ) -> Vec<(String, Option<String>)> {
+        let workers = self.worker_entries().await.unwrap_or_default();
+        workers
+            .iter()
+            .filter(|worker| {
+                worker["name"] == container
+                    && worker["namespace"] == namespace
+                    && worker["replaced"] != true
+            })
+            .flat_map(|worker| contested_functions(&worker["refused_functions"]))
+            .collect()
+    }
+
+    /// Waits, within `within`, until the workers `container`'s name was taken from have answered
+    /// the calls they are running.
+    pub(crate) async fn wait_for_replaced(
+        &self,
+        namespace: &str,
+        container: &str,
+        within: Duration,
+    ) {
+        let deadline = tokio::time::Instant::now() + within;
+        while tokio::time::Instant::now() < deadline {
+            let busy = self.worker_entries().await.is_ok_and(|workers| {
+                workers.iter().any(|worker| {
+                    worker["name"] == container
+                        && worker["namespace"] == namespace
+                        && worker["replaced"] == true
+                        && worker["active_invocations"].as_u64().unwrap_or_default() > 0
+                })
+            });
+            if !busy {
+                return;
+            }
+            tokio::time::sleep(READINESS_POLL_INTERVAL).await;
+        }
+    }
+
+    /// The project of `namespace` as the daemon that answers `compose::list` has it.
+    async fn peer_project(&self, namespace: &str) -> Result<Option<Value>> {
+        let listed = self
+            .call_daemon(
+                "compose::list",
+                json!({}),
+                Duration::from_millis(CALL_TIMEOUT_MS),
+            )
+            .await?;
+        Ok(listed["projects"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|project| project["namespace"] == namespace)
+            .cloned())
+    }
+
+    /// The compose file the daemon being taken over has for the project of `namespace`.
+    pub(crate) async fn peer_project_file(&self, namespace: &str) -> Option<String> {
+        let project = self.peer_project(namespace).await.ok()??;
+        Some(project["file"].as_str()?.to_string())
+    }
+
+    /// The containers that daemon declares for the project of `namespace`.
+    pub(crate) async fn peer_containers(&self, namespace: &str) -> Result<Vec<String>> {
+        let project = self.peer_project(namespace).await?;
+        let containers = project
+            .as_ref()
+            .and_then(|project| project["containers"].as_array());
+        Ok(containers
+            .into_iter()
+            .flatten()
+            .filter_map(|container| Some(container["container"].as_str()?.to_string()))
+            .collect())
+    }
+
+    /// `compose::down-alone`, on the daemon that holds the name `compose` here.
+    pub(crate) async fn stop_peer_container(
+        &self,
+        container: &str,
+        file: Option<String>,
+        within: Duration,
+    ) -> Result<()> {
+        let mut payload = json!({ "container": container });
+        if let Some(file) = file {
+            payload["file"] = json!(file);
+        }
+        self.call_daemon("compose::down-alone", payload, within)
+            .await
+            .map(drop)
     }
 
     pub fn client(&self) -> &IIIClient {
         &self.client
+    }
+
+    /// Another connection opened a handover for the take-over this one runs.
+    pub(crate) fn mark_handover(&self) {
+        self.handed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn holds_handover(&self) -> bool {
+        self.handed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Until [`Self::disarm_watch`], losing the engine with a handover open drops this
+    /// connection for good: whatever comes back would take names before the copy that holds
+    /// them does. With none open, it reconnects as ever.
+    pub(crate) fn watch_for_loss(&self) {
+        use std::sync::atomic::Ordering;
+        let (client, lost, handed, signal) = (
+            self.client.clone(),
+            self.lost.clone(),
+            self.handed.clone(),
+            self.lost_signal.clone(),
+        );
+        let task = tokio::spawn(async move {
+            let connected = || {
+                matches!(
+                    client.get_connection_state(),
+                    iii_sdk::runtime::IIIConnectionState::Connected
+                )
+            };
+            loop {
+                while !connected() {
+                    tokio::time::sleep(WATCH_INTERVAL).await;
+                }
+                while connected() {
+                    tokio::time::sleep(WATCH_INTERVAL).await;
+                }
+                if handed.load(Ordering::SeqCst) {
+                    break;
+                }
+            }
+            drop_lost(&client, &lost, &signal).await;
+        });
+        *self.watch() = Some(task);
+    }
+
+    /// Ends the watch: what follows handles a lost engine itself.
+    pub(crate) fn disarm_watch(&self) {
+        // A watch that has fired is let finish dropping the connection.
+        if let Some(task) = self.watch().take()
+            && !self.is_lost()
+        {
+            task.abort();
+        }
+    }
+
+    fn watch(&self) -> std::sync::MutexGuard<'_, Option<tokio::task::JoinHandle<()>>> {
+        self.watch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Fires when the watch has found the engine lost.
+    pub(crate) fn lost_signal(&self) -> crate::shutdown::ShutdownSignal {
+        self.lost_signal.signal()
+    }
+
+    /// Waits, a moment past the reconnect, for the engine to be back and to say whether it
+    /// still takes this daemon.
+    async fn reconnected(&self) {
+        let deadline = tokio::time::Instant::now() + RECONNECT_WITHIN;
+        while !self.is_connected()
+            && !self.is_lost()
+            && self.fatal_error().is_none()
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(READINESS_POLL_INTERVAL).await;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+
+    /// Whether this connection holds the daemon name it registered.
+    pub(crate) async fn holds_name(&self, daemon_name: &str) -> bool {
+        self.worker_entries().await.is_ok_and(|workers| {
+            workers.iter().any(|worker| {
+                worker["name"] == daemon_name
+                    && worker["namespace"] == self.namespace.as_str()
+                    && worker["description"] == self.description.as_str()
+                    && worker["replaced"] != true
+            })
+        })
+    }
+
+    /// Ends a take-over that lost the engine: the connection does not come back.
+    pub(crate) async fn drop_lost(&self) {
+        drop_lost(&self.client, &self.lost, &self.lost_signal).await;
+    }
+
+    pub(crate) fn is_lost(&self) -> bool {
+        self.lost.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Records that the managed engine exited, so teardown stops asking it.
@@ -241,6 +615,42 @@ impl EngineClient {
                 name: name.to_string(),
                 message: err.to_string(),
             })
+    }
+
+    /// What a worker about to start is configured with: what the `--config-function` answers for
+    /// `value`, or `value` without one. Asked before the write, because a running copy reads the
+    /// same entry and would apply the value without it.
+    pub(crate) async fn last_word(
+        &self,
+        name: &str,
+        value: serde_yaml::Value,
+    ) -> Result<serde_yaml::Value> {
+        let Some(function) = self.config_function.get() else {
+            return Ok(value);
+        };
+        let failed = |message: String| ComposeError::ConfigFetchFailed {
+            name: name.into(),
+            message: format!("the --config-function {function} {message}"),
+        };
+        let value = serde_json::to_value(value).map_err(|err| failed(format!("failed: {err}")))?;
+        let mut answer = self
+            .client
+            .call(
+                CallRequest {
+                    function_id: function.clone(),
+                    payload: json!({"id": name, "value": value}),
+                    action: None,
+                    timeout_ms: Some(CALL_TIMEOUT_MS),
+                }
+                .namespace(DEFAULT_NAMESPACE),
+            )
+            .await
+            .map_err(|err| failed(format!("failed: {err}")))?;
+        let value = answer
+            .get_mut("value")
+            .map(Value::take)
+            .ok_or_else(|| failed("answered no `value`".into()))?;
+        serde_yaml::to_value(value).map_err(|err| failed(format!("answered: {err}")))
     }
 
     /// Update active configuration before spawn without touching persistent storage.
@@ -479,6 +889,30 @@ impl EngineClient {
         }
     }
 
+    /// A `compose::*` function, on whichever daemon holds the name in this namespace.
+    async fn call_daemon(
+        &self,
+        function_id: &str,
+        payload: Value,
+        timeout: Duration,
+    ) -> Result<Value> {
+        self.client
+            .call(
+                CallRequest {
+                    function_id: function_id.to_string(),
+                    payload,
+                    action: None,
+                    timeout_ms: Some(millis(timeout)),
+                }
+                .namespace(&self.namespace),
+            )
+            .await
+            .map_err(|source| ComposeError::EngineCallFailed {
+                function: function_id.to_string(),
+                message: source.to_string(),
+            })
+    }
+
     async fn handover(
         &self,
         payload: Value,
@@ -498,15 +932,16 @@ impl EngineClient {
     }
 
     /// Lets a second worker named `container`, the one that says `token`
-    /// ([`replacement_isolation`]), start and wait for the name. Returns the handover's
-    /// id, or why this engine cannot do it: it is older, it does not let this daemon, or no worker
-    /// of that name is connected.
-    pub(crate) async fn open_handover(
+    /// ([`replacement_isolation`]), start and wait for the name, or why this engine cannot do it:
+    /// it is older, it does not let this daemon, or no worker of that name is connected
+    /// ([`nobody_holds_it`]). Opening again with the same token keeps the handover open longer.
+    /// Returns its id.
+    pub(crate) async fn open_handover_as(
         &self,
         namespace: &str,
         container: &str,
         token: &str,
-    ) -> std::result::Result<String, String> {
+    ) -> std::result::Result<String, iii_sdk::Error> {
         let answer = self
             .handover(
                 json!({
@@ -518,39 +953,105 @@ impl EngineClient {
                 }),
                 Duration::from_millis(CALL_TIMEOUT_MS),
             )
-            .await
-            .map_err(|error| error.to_string())?;
+            .await?;
+        self.mark_handover();
         answer
             .get("handover_id")
             .and_then(Value::as_str)
             .map(str::to_string)
-            .ok_or_else(|| format!("{HANDOVER} answered without a handover_id"))
+            .ok_or_else(|| {
+                iii_sdk::Error::Handler(format!("{HANDOVER} answered without a handover_id"))
+            })
     }
 
-    /// Moves the name to `child` once it has registered, within `wait`, and gives the worker it
-    /// replaces `drain` to answer the calls it is running. Returns how many it did not.
-    pub(crate) async fn complete_handover(
+    /// Waits, within `wait`, until `child` has registered all it will. Nothing moves.
+    pub(crate) async fn handover_ready(
         &self,
         id: &str,
         container: &str,
         child: &Child,
         wait: Duration,
+        log_dir: &std::path::Path,
+    ) -> Result<Replacement> {
+        let payload = json!({ "action": "ready", "handover_id": id, "timeout_ms": millis(wait) });
+        let answer = self
+            .wait_for_replacement(payload, container, Some(child), wait, wait, log_dir)
+            .await?;
+        Ok(Replacement {
+            functions: answer["functions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|function| Some(function.as_str()?.to_string()))
+                .collect(),
+            contested: contested_functions(&answer["contested_functions"]),
+        })
+    }
+
+    /// Moves the name to `child` once it has registered, within `wait`, and gives the worker it
+    /// replaces `drain` to answer the calls it is running. Returns how many it did not. Without a
+    /// `child`, the replacement is this connection.
+    pub(crate) async fn complete_handover(
+        &self,
+        id: &str,
+        container: &str,
+        child: Option<&Child>,
+        wait: Duration,
         drain: Duration,
         log_dir: &std::path::Path,
     ) -> Result<u64> {
-        let millis = |duration: Duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
-        let moved = self.handover(
-            json!({
-                "action": "complete",
-                "handover_id": id,
-                "timeout_ms": millis(wait),
-                "drain_timeout_ms": millis(drain),
-            }),
-            // The engine keeps both deadlines; this one is for an engine that does not answer.
-            wait.saturating_add(drain)
-                .saturating_add(Duration::from_secs(30)),
+        let payload = json!({
+            "action": "complete",
+            "handover_id": id,
+            "timeout_ms": millis(wait),
+            "drain_timeout_ms": millis(drain),
+        });
+        let answer = self
+            .wait_for_replacement(
+                payload,
+                container,
+                child,
+                wait,
+                wait.saturating_add(drain),
+                log_dir,
+            )
+            .await?;
+        Ok(answer
+            .get("unfinished_calls")
+            .and_then(Value::as_u64)
+            .unwrap_or_default())
+    }
+
+    /// A handover action that waits for the replacement, given up when `child` exits.
+    async fn wait_for_replacement(
+        &self,
+        payload: Value,
+        container: &str,
+        child: Option<&Child>,
+        wait: Duration,
+        answered_within: Duration,
+        log_dir: &std::path::Path,
+    ) -> Result<Value> {
+        // Nothing is asked for a process already gone: the engine could move its name before the
+        // exit is noticed here.
+        if let Some(child) = child
+            && let crate::process::Outcome::Exited(status) = child.poll()
+        {
+            return Err(ComposeError::ChildExitedBeforeReady {
+                container: container.to_string(),
+                code: status.code().unwrap_or(-1),
+                tail: log_tail(log_dir, container),
+            });
+        }
+        // The engine keeps the deadlines; this one is for an engine that does not answer.
+        let answer = self.handover(
+            payload,
+            answered_within.saturating_add(Duration::from_secs(30)),
         );
         let exited = async {
+            let Some(child) = child else {
+                return std::future::pending().await;
+            };
             loop {
                 if let crate::process::Outcome::Exited(status) = child.poll() {
                     return status;
@@ -558,12 +1059,20 @@ impl EngineClient {
                 tokio::time::sleep(READINESS_POLL_INTERVAL).await;
             }
         };
+        // Nor does one come for a call in flight when the engine restarts.
+        let dropped = async {
+            while self.is_connected() {
+                tokio::time::sleep(READINESS_POLL_INTERVAL).await;
+            }
+            self.reconnected().await;
+        };
         tokio::select! {
-            moved = moved => match moved {
-                Ok(answer) => Ok(answer
-                    .get("unfinished_calls")
-                    .and_then(Value::as_u64)
-                    .unwrap_or_default()),
+            () = dropped => Err(ComposeError::EngineCallFailed {
+                function: HANDOVER.to_string(),
+                message: "lost the engine".to_string(),
+            }),
+            answer = answer => match answer {
+                Ok(answer) => Ok(answer),
                 Err(iii_sdk::Error::Remote { code, .. }) if code == "HANDOVER_TIMEOUT" => {
                     Err(ComposeError::ReadinessTimeout {
                         container: container.to_string(),
@@ -629,7 +1138,7 @@ impl EngineClient {
     /// `engine::workers::list` has no namespace filter, so the grouping happens
     /// here. One call answers both questions readiness asks — is it here yet,
     /// and did it land somewhere else — so polling costs no more than before.
-    async fn registered_namespaces(&self, container: &str) -> Result<Vec<String>> {
+    pub(crate) async fn registered_namespaces(&self, container: &str) -> Result<Vec<String>> {
         Ok(self
             .list_workers()
             .await?
@@ -696,7 +1205,26 @@ impl EngineClient {
 
     /// Every `(worker name, namespace)` the engine currently holds.
     async fn list_workers(&self) -> Result<Vec<(String, String)>> {
-        let response = self
+        Ok(self
+            .worker_entries()
+            .await?
+            .iter()
+            // One whose name a handover moved on is there only to be stopped.
+            .filter(|worker| worker["replaced"] != true)
+            .filter_map(|worker| {
+                let name = worker.get("name").and_then(|n| n.as_str())?;
+                let namespace = worker
+                    .get("namespace")
+                    .and_then(|n| n.as_str())
+                    .unwrap_or(DEFAULT_NAMESPACE);
+                Some((name.to_string(), namespace.to_string()))
+            })
+            .collect())
+    }
+
+    /// The entries of `engine::workers::list`.
+    async fn worker_entries(&self) -> Result<Vec<Value>> {
+        let mut response = self
             .client
             .call(
                 CallRequest {
@@ -713,26 +1241,89 @@ impl EngineClient {
                 message: source.to_string(),
             })?;
 
-        let Some(workers) = response.get("workers").and_then(|w| w.as_array()) else {
-            return Ok(Vec::new());
-        };
-
-        Ok(workers
-            .iter()
-            .filter_map(|worker| {
-                let name = worker.get("name").and_then(|n| n.as_str())?;
-                let namespace = worker
-                    .get("namespace")
-                    .and_then(|n| n.as_str())
-                    .unwrap_or(DEFAULT_NAMESPACE);
-                Some((name.to_string(), namespace.to_string()))
-            })
-            .collect())
+        Ok(match response.get_mut("workers").map(Value::take) {
+            Some(Value::Array(workers)) => workers,
+            _ => Vec::new(),
+        })
     }
 
     pub async fn shutdown(&self) {
         self.client.shutdown_async().await;
     }
+}
+
+const WATCH_INTERVAL: Duration = Duration::from_millis(20);
+/// How long a call to an engine that was lost waits for it.
+const RECONNECT_WITHIN: Duration = Duration::from_secs(30);
+
+/// An open `engine::workers::handover`.
+pub(crate) struct Handover {
+    pub(crate) id: String,
+    /// What its replacement says it is: the running worker that drops and comes back meanwhile
+    /// is not taken for it.
+    pub(crate) token: String,
+    /// What giving it up found, once the engine has said.
+    pub(crate) cancelled: std::sync::OnceLock<Cancelled>,
+}
+
+impl Handover {
+    /// Gives it up. What the engine first says for certain stays the answer: asked again, it no
+    /// longer knows a handover it gave up.
+    pub(crate) async fn cancel(&self, engine: &EngineClient) -> Cancelled {
+        if let Some(found) = self.cancelled.get() {
+            return *found;
+        }
+        let found = engine.cancel_handover(&self.id).await;
+        if matches!(found, Cancelled::NothingMoved | Cancelled::Moved) {
+            let _ = self.cancelled.set(found);
+        }
+        found
+    }
+}
+
+/// What a worker declares as its `isolation` (`III_ISOLATION` in its environment) to be the
+/// replacement of the handover opened with `token`.
+pub(crate) fn replacement_isolation(token: &str) -> String {
+    format!("handover:{token}")
+}
+
+/// What giving up a handover found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Cancelled {
+    NothingMoved,
+    /// The engine does not know the handover: it restarted, or the handover ran out. Who holds
+    /// the name now is not known.
+    NotFound,
+    /// The name is the replacement's: `complete` went through and its answer was lost, or the
+    /// replacement died before the old worker had answered its calls.
+    Moved,
+    /// The engine did not answer.
+    Unknown,
+}
+
+async fn drop_lost(
+    client: &IIIClient,
+    lost: &std::sync::atomic::AtomicBool,
+    signal: &crate::shutdown::ShutdownController,
+) {
+    lost.store(true, std::sync::atomic::Ordering::SeqCst);
+    signal.cancel();
+    // Well inside the SDK's wait before it dials again.
+    client.shutdown_async().await;
+}
+
+fn contested_functions(listed: &Value) -> Vec<(String, Option<String>)> {
+    listed
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|function| {
+            Some((
+                function["function_id"].as_str()?.to_string(),
+                function["worker_name"].as_str().map(str::to_string),
+            ))
+        })
+        .collect()
 }
 
 /// First function that appeared outside `expected` while this container was
@@ -766,26 +1357,6 @@ fn first_misplaced(
                 && !before.contains(entry)
         })
         .cloned()
-}
-
-/// What giving up a handover found.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Cancelled {
-    NothingMoved,
-    /// The engine does not know the handover: it restarted, or the handover ran out. Who holds
-    /// the name now is not known.
-    NotFound,
-    /// The name is the replacement's: `complete` went through and its answer was lost, or the
-    /// replacement died before the old worker had answered its calls.
-    Moved,
-    /// The engine did not answer.
-    Unknown,
-}
-
-/// What a worker declares as its `isolation` (`III_ISOLATION` in its environment) to be the
-/// replacement of the handover opened with `token`.
-pub(crate) fn replacement_isolation(token: &str) -> String {
-    format!("handover:{token}")
 }
 
 #[cfg(test)]

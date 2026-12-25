@@ -1644,6 +1644,8 @@ port: 60123
             progress: crate::report::StartupProgress::start(true, &file),
             file,
             frozen: false,
+            take_over: None,
+            startup_timeout: Duration::ZERO,
             shape: Default::default(),
             resume: None,
         };
@@ -1656,6 +1658,7 @@ port: 60123
                 format!("engine-exit-{}", uuid::Uuid::new_v4()),
                 None,
                 Some(project),
+                None,
                 Some(&engine),
                 crate::daemon::EnginePolicy::External,
                 crate::shutdown::ShutdownSignal::from_receiver(receiver),
