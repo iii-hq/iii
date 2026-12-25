@@ -262,8 +262,10 @@ await worker.call({
 On a delegated engine, `register` and `ensure` discard a supplied list without validating it
 and log one warning per call. The bridge keeps no local list. Set `writers` on the engine
 that stores the entry. To allow forwarded writes, include `iii-configuration-bridge` in the
-remote list. The bridge registers in `default`. The remote engine checks this name even when
-Compose requests a migration through the bridge. A refusal returns as `ADAPTER_ERROR`.
+remote list. The bridge registers in `default`. The remote engine checks this name, not the original
+caller's, even when Compose requests a migration through the bridge. Listing the bridge therefore
+allows writes from every caller that may call these functions on the delegated engine. A refusal
+returns as `ADAPTER_ERROR`.
 Memory-only writes stay local to the delegated engine, where the remote list does not apply.
 
 ### Downgrade and upgrade again
