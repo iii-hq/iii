@@ -260,12 +260,20 @@ if [ -n "$failed" ]; then echo "{FAILED}: ${{failed#; }}" >&2; exit 3; fi
     )
 }
 
+/// The summary of Node ran out of memory: it reads each file that Node ran.
+const V8_HEAP: &str = "the V8 summary failed: it ran out of memory. Node ran a file that is too \
+     large to read, for example a bundle with an inline source map. Start the worker from its \
+     source, or build with no inline source map";
+
 fn archive_command(tool: Tool, state: &str, root: &str, program: Option<&str>) -> String {
     let q = |text: String| shell_quote(&text);
     let pack = match tool {
         // The summary writes its archive, then commits its state.
         Tool::V8 => format!(
-            "node {} {} {} {} \"$out/$seq.json\" || fail \"the V8 summary failed\"\n",
+            "err=$(node {} {} {} {} \"$out/$seq.json\" 2>&1); rc=$?\n\
+             [ -z \"$err\" ] || printf '%s\\n' \"$err\" >&2\n\
+             case $rc:$err in 0:*) ;; 134:*heap*) fail \"{V8_HEAP}\";; \
+             *) fail \"the V8 summary failed\";; esac\n",
             q(format!("{state}/coverage-summary.cjs")),
             q(format!("{state}/{DATA}")),
             q(root.to_string()),
@@ -1296,6 +1304,34 @@ mod tests {
             let mut expected = words.join("\n");
             expected.push_str(&format!("\n{}\n", archive.path));
             assert_eq!(text, expected, "{tool}");
+        }
+    }
+
+    /// A summary that ran out of memory says so; each other failure keeps its text.
+    #[cfg(unix)]
+    #[test]
+    fn a_v8_summary_out_of_memory_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, bin) = (dir.path().join("state"), dir.path().join("bin"));
+        let state = state.display().to_string();
+        let (code, _, err) = run_sh(&prepare_command(&state));
+        assert_eq!(code, Some(0), "{err}");
+        std::fs::create_dir_all(&bin).unwrap();
+        for (node, why) in [
+            (
+                "echo 'FATAL ERROR: JavaScript heap out of memory' >&2; exit 134",
+                V8_HEAP,
+            ),
+            ("echo 'Aborted' >&2; exit 134", "the V8 summary failed"),
+            ("echo 'no heap here' >&2; exit 1", "the V8 summary failed"),
+        ] {
+            script(&bin.join("node"), node);
+            let (code, _, err) = run_sh_with(
+                &snapshot_command(Tool::V8, &state, "/work", None),
+                Some(&bin),
+            );
+            assert_eq!(code, Some(3), "{node}: {err}");
+            assert_eq!(snapshot_failure(&err), Some(&*format!("{FAILED}: {why}")));
         }
     }
 
