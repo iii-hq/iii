@@ -1400,6 +1400,12 @@ fn the_place_that_keeps_a_function() {
         .map(|(code, call)| (&**code, *call))
         .collect();
     assert_eq!(wrong_doubt("a.ts", &typescript, false), [""; 0]);
+    // A keyword and a parameter with the name of the list.
+    let names = format!(
+        "{BAD_PY}items = []\ndef add(put):\n    items.append(put)\ndef count(items, more=None):\n    return more\nadd(bad)"
+    );
+    let python = [(&*names, "dict(items=[x])"), (&*names, "count(x)")];
+    assert_eq!(wrong_doubt("a.py", &python, false), [""; 0]);
 }
 
 /// A function with no statement keeps its parameter: an arrow function or a `lambda`, also as a
@@ -1427,6 +1433,8 @@ fn a_function_with_no_statement_that_keeps_a_function() {
             "pick()",
         ),
     ];
+    let again = "class Bus {\n  on(put) {\n    ;(this.subs = this.subs || []).push(put)\n  }\n  emit(x) {\n    ;(this.subs = this.subs || []).forEach((sub) => sub(x))\n  }\n}\nconst bus = new Bus()\nbus.on(bad)";
+    let javascript = javascript.into_iter().chain([(again, "bus.emit(x)")]);
     for (code, call) in javascript {
         let code = format!(
             "import {{ registerWorker }} from 'iii-sdk'\nconst iii = registerWorker('x')\nconst all = []\n\

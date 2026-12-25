@@ -604,7 +604,10 @@ impl<'a> Scanner<'a> {
         let mut is_part = false;
         let mut node = place;
         while let Some(up) = node.parent() {
-            if self.is_count(file, node) {
+            // `items.get(name)` gives a part, and `items.push(put)` gives no function.
+            let part = lang.member(up).filter(|(object, _)| object.same(node));
+            let part = part.filter(|(_, name)| PARTS.contains(&name.as_str()));
+            if part.is_none() && self.is_count(file, node) {
                 return true;
             }
             let is = |field: &str| up.field(field).is_some_and(|of| of.same(node));
@@ -628,7 +631,17 @@ impl<'a> Scanner<'a> {
                 | "variable_declarator" => {
                     let to = up.field("left").or(up.field("name"));
                     let is_own = |to: N| !is_part && to.text() == place.text();
-                    return to.is_some_and(|to| to.same(node) || is_own(to));
+                    if to.is_some_and(|to| to.same(node)) {
+                        return true;
+                    }
+                    if !to.is_some_and(is_own) {
+                        return false;
+                    }
+                    if up.kind() == "variable_declarator" {
+                        return true;
+                    }
+                    // `(items = items || []).map(run)` reads it.
+                    up
                 }
                 "array"
                 | "binary_expression"
@@ -645,8 +658,6 @@ impl<'a> Scanner<'a> {
                     up
                 }
                 _ => {
-                    let part = lang.member(up).filter(|(object, _)| object.same(node));
-                    let part = part.filter(|(_, name)| PARTS.contains(&name.as_str()));
                     let call = part.and_then(|_| up.parent());
                     let call = call.filter(|call| {
                         call.is(lang.call_types()) && called(*call).is_some_and(|of| of.same(up))
@@ -728,7 +739,16 @@ impl<'a> Scanner<'a> {
                 let is_called = up.is_some_and(|up| {
                     up.is(lang.call_types()) && called(up).is_some_and(|of| of.same(node))
                 });
-                if !is_called && !self.is_only_written(file, node) {
+                // `save(items=1)`, `def save(items)` and `global items` have only the name.
+                let is_name = up.is_some_and(|up| match up.kind() {
+                    "keyword_argument" | "default_parameter" | "typed_default_parameter" => {
+                        up.field("name").is_some_and(|of| of.same(node))
+                    }
+                    "global_statement" | "lambda_parameters" | "nonlocal_statement"
+                    | "parameters" | "typed_parameter" => true,
+                    _ => false,
+                });
+                if !is_called && !is_name && !self.is_only_written(file, node) {
                     for holder in places {
                         out.entry(holder).or_default().push((file, node));
                     }
