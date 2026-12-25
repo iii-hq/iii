@@ -1120,6 +1120,46 @@ fn rust() {
                 LIMITS,
             ),
             (
+                "an import of all names of a library, and a function that gives a `String`",
+                "#[iii_sdk::function(function_id = \"w::a\", trace_payloads_when = |input: &Value| name(input) == true)]\n\
+                 async fn a(e: Value) -> Result<Value, Error> { Ok(e) }\n\
+                 use kit::*;\n\
+                 fn name(input: &Value) -> String { log(); rule(input) }\n\
+                 fn register(iii: &IIIClient) {}",
+                &[],
+                LIMITS,
+            ),
+            (
+                "an import of all names of a library in a list, and a function that gives an `Option`",
+                "#[iii_sdk::function(function_id = \"w::a\", trace_payloads_when = |input: &Value| name(input) == true)]\n\
+                 async fn a(e: Value) -> Result<Value, Error> { Ok(e) }\n\
+                 use {kit::types::*, std::fmt};\n\
+                 fn name(input: &Value) -> Option<&str> { rule(input) }\n\
+                 fn register(iii: &IIIClient) {}",
+                &[],
+                LIMITS,
+            ),
+            (
+                "an import of all names of a library, and a function that gives a `bool`",
+                "#[iii_sdk::function(function_id = \"w::a\", trace_payloads_when = |input: &Value| is_public(input))]\n\
+                 async fn a(e: Value) -> Result<Value, Error> { Ok(e) }\n\
+                 use kit::*;\n\
+                 fn other() {}\n\
+                 fn register(iii: &IIIClient) {}",
+                &[],
+                A,
+            ),
+            (
+                "an import of all names of the module around it",
+                "#[iii_sdk::function(function_id = \"w::a\", trace_payloads_when = |input: &Value| name(input).is_empty())]\n\
+                 async fn a(e: Value) -> Result<Value, Error> { Ok(e) }\n\
+                 mod tests { use super::*; use std::collections::*; }\n\
+                 fn name(input: &Value) -> String { log(); rule(input) }\n\
+                 fn register(iii: &IIIClient) {}",
+                &[],
+                A,
+            ),
+            (
                 "an import with the name `String`",
                 "#[iii_sdk::function(function_id = \"w::a\", trace_payloads_when = |input| make(input).get())]\n\
                  async fn a(e: Value) -> Result<Value, Error> { Ok(e) }\n\

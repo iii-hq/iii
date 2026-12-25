@@ -438,8 +438,8 @@ const PLAIN: &[&str] = &[
     "usize",
 ];
 
-/// The file gives the name `String` or `Option` to another type: it declares or imports it, or a type
-/// parameter has it.
+/// The file can give the name `String` or `Option` to another type: it declares or imports it, a type
+/// parameter has it, or a `use kit::*` can bring it.
 fn has_own_text(root: N) -> bool {
     let is_new = |node: N| {
         let up = node.parent();
@@ -455,7 +455,15 @@ fn has_own_text(root: N) -> bool {
         node.is(&["identifier", "type_identifier"])
             && ["Option", "String"].contains(&node.text().as_str())
     };
-    root.walk().filter(is_text).any(is_new)
+    // The crates with no such type, and the modules of the worker.
+    const KNOWN: [&str; 7] = ["alloc", "core", "crate", "iii_sdk", "self", "std", "super"];
+    let is_unknown = |node: N| {
+        let written = node.text();
+        let first = written.trim_start_matches("::").split("::").next();
+        node.kind() == "use_wildcard" && first.is_none_or(|first| !KNOWN.contains(&first.trim()))
+    };
+    root.walk()
+        .any(|node| is_unknown(node) || is_text(&node) && is_new(node))
 }
 
 /// The functions of the file that the predicate `tokens` of an attribute calls: the name of one, or a
