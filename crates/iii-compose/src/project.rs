@@ -3530,7 +3530,8 @@ mod sealed_tests {
         sealed_project_with(extra, "", fake).await
     }
 
-    /// [`sealed_project`] with the entries of `more` after `api`, none of them started.
+    /// [`sealed_project`] with `more` after `api`: entries, none of them started, or a key of the
+    /// file.
     async fn sealed_project_with(
         extra: &str,
         more: &str,
@@ -3581,28 +3582,29 @@ mod sealed_tests {
     #[tokio::test]
     async fn a_permanent_sealed_refusal_is_not_retried_by_the_supervisor() {
         use crate::fx::seal::run::tests::Fake;
-        let fake = Fake::new();
-        let (_dir, project) = sealed_project(", restart: always", &fake).await;
-        end_sealed_run(&project).await;
-        project.reap_unexpected_exits().await;
-        let inner = project.inner.lock().await;
-        let record = &inner.state.containers["api"];
-        assert_eq!(record.status, ChildStatus::Failed, "{record:?}");
-        assert!(
-            record
-                .last_error
-                .as_deref()
-                .is_some_and(|error| error.contains(crate::fx::seal::checks::NEEDS_MANAGED_ENGINE)),
-            "{record:?}"
-        );
-        assert!(
-            inner
-                .restarts
-                .attempts
-                .get("api")
-                .is_none_or(|attempt| attempt.due.is_none()),
-            "a retry is due"
-        );
+        for (own, file) in [(", restart: always", ""), ("", "restart_default: always\n")] {
+            let fake = Fake::new();
+            let (_dir, project) = sealed_project_with(own, file, &fake).await;
+            end_sealed_run(&project).await;
+            project.reap_unexpected_exits().await;
+            let inner = project.inner.lock().await;
+            let record = &inner.state.containers["api"];
+            assert_eq!(record.status, ChildStatus::Failed, "{record:?}");
+            assert!(
+                record.last_error.as_deref().is_some_and(
+                    |error| error.contains(crate::fx::seal::checks::NEEDS_MANAGED_ENGINE)
+                ),
+                "{record:?}"
+            );
+            assert!(
+                inner
+                    .restarts
+                    .attempts
+                    .get("api")
+                    .is_none_or(|attempt| attempt.due.is_none()),
+                "a retry is due"
+            );
+        }
     }
 
     /// iii fx: a sealed boot that may still run stays held while the supervisor waits for the
@@ -3744,28 +3746,40 @@ mod sealed_tests {
         );
     }
 
-    /// iii fx: `restart: on-failure` starts a sealed workload that exited by itself again, as
-    /// any exit that is not 0. Here the new start finds no adapter, so a retry is due.
+    /// iii fx: `restart: on-failure`, of the worker or of the file's `restart_default`, starts a
+    /// sealed workload that exited by itself again, as any exit that is not 0. Here the new start
+    /// finds no adapter, so a retry is due. The worker's own `restart: no` wins over the file's.
     #[tokio::test]
     async fn a_sealed_workload_that_exits_by_itself_is_restarted() {
-        let fake = exits_by_itself();
-        let (dir, project) = sealed_project(", restart: on-failure", &fake).await;
-        project
-            .engine
-            .set_seal_control(crate::managed_engine::SealControl::for_tests(dir.path()));
-        until_ended(&project).await;
-        project.reap_unexpected_exits().await;
-        let inner = project.inner.lock().await;
-        let record = &inner.state.containers["api"];
-        assert_eq!(record.status, ChildStatus::Restarting, "{record:?}");
-        assert!(
-            inner
-                .restarts
-                .attempts
-                .get("api")
-                .is_some_and(|attempt| attempt.due.is_some()),
-            "no retry is due"
-        );
+        for (own, file, status) in [
+            (", restart: on-failure", "", ChildStatus::Restarting),
+            ("", "restart_default: on-failure\n", ChildStatus::Restarting),
+            (
+                ", restart: 'no'",
+                "restart_default: on-failure\n",
+                ChildStatus::Failed,
+            ),
+        ] {
+            let fake = exits_by_itself();
+            let (dir, project) = sealed_project_with(own, file, &fake).await;
+            project
+                .engine
+                .set_seal_control(crate::managed_engine::SealControl::for_tests(dir.path()));
+            until_ended(&project).await;
+            project.reap_unexpected_exits().await;
+            let inner = project.inner.lock().await;
+            let record = &inner.state.containers["api"];
+            assert_eq!(record.status, status, "{own} {file}: {record:?}");
+            assert_eq!(
+                inner
+                    .restarts
+                    .attempts
+                    .get("api")
+                    .is_some_and(|attempt| attempt.due.is_some()),
+                status == ChildStatus::Restarting,
+                "{own} {file}: a retry is due"
+            );
+        }
     }
 
     pub(super) type Seen = BTreeMap<String, Vec<(ChildStatus, Option<String>)>>;

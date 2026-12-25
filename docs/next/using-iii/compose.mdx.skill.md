@@ -561,9 +561,9 @@ a container running, and removes it only with `--remove-orphans`. To keep a work
 in the file.
 
 - A changed declaration is a change of any key of the worker's entry, or of a file-level value
-  that the worker takes: `startup_timeout`, `required_default`, `fx.stale`, `fx.tiers`, and the
-  grade ceiling that `fx.trust.authors` gives the worker. A changed `stop_timeout` restarts no
-  worker: it applies to the next stop.
+  that the worker takes: `startup_timeout`, `required_default`, `restart_default`, `fx.stale`,
+  `fx.tiers`, and the grade ceiling that `fx.trust.authors` gives the worker. A changed
+  `stop_timeout` restarts no worker: it applies to the next stop.
 - A new value in an `env_file`, and a change in the worker's own files, such as its code or its
   `interface.json`, are not a change of the declaration. They apply at the worker's next start, such
   as `compose::restart worker=<key>`.
