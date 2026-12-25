@@ -2799,13 +2799,14 @@ impl Engine {
                         .clone(),
                 };
                 // A name this connection's session may not hold (its auth
-                // result's `worker_names`) is not moved: it is released with
-                // the old connection, as this one's register would be refused.
+                // result's `namespaces` and `worker_names`) is not moved: it
+                // is released with the old connection, as this one's register
+                // would be refused.
                 if let Some(key) = key
-                    && worker
-                        .session
-                        .as_ref()
-                        .is_none_or(|session| session.may_hold_worker_name(&key.1))
+                    && worker.session.as_ref().is_none_or(|session| {
+                        session.may_declare_namespace(&key.0)
+                            && session.may_hold_worker_name(&key.1)
+                    })
                     && let Some(mut owner) = self.worker_name_owners.get_mut(&key)
                     && *owner == prev
                 {

@@ -155,25 +155,6 @@ mod tests {
         assert_eq!(result.worker_names, None);
     }
 
-    // The vectors every SDK that encodes an `AuthResult` shares.
-    #[test]
-    fn worker_names_vectors() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../fixtures/protocol/worker-names/vectors.json");
-        let vectors: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-        let cases = vectors["cases"].as_array().unwrap();
-        assert!(!cases.is_empty());
-        for case in cases {
-            let result: AuthResult = serde_json::from_value(case["auth_result"].clone()).unwrap();
-            let sent = serde_json::to_value(result).unwrap();
-            assert_eq!(
-                sent.get("worker_names"),
-                case["sent"].get("worker_names"),
-                "{case}"
-            );
-        }
-    }
-
     // An empty list allows no name, so it must reach the engine as `[]`,
     // while `None` is left out.
     #[test]

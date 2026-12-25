@@ -686,8 +686,9 @@ the worker and processes its held messages. A name the session's `worker_names` 
 still refused with `WORKER_NAME_FORBIDDEN`, before any wait. A worker refused its name, or still
 waiting for it, gets no observers back from a pending `Reattach`.
 
-If a reconnecting session's `worker_names` excludes the old name, the engine releases that name
-when the previous connection retires. Observer reattachment can happen later. When it runs, the
+If a reconnecting session's `worker_names` excludes the old name, or its `namespaces` exclude the
+namespace that name is held in, the engine releases that name when the previous connection retires.
+Observer reattachment can happen later. When it runs and `worker_names` excludes the name, the
 engine disposes any of the previous connection's remaining observers under the excluded name
 with `FORBIDDEN`, even if the worker has yet to register. If a restart already replaced a suspended
 observer, the old observer keeps its `OBSERVER_DISCONNECTED` reason and the replacement is

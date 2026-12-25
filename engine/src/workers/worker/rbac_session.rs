@@ -106,6 +106,12 @@ fn warn_removed_fields(result: &Value, warned: &std::sync::atomic::AtomicBool) {
 }
 
 impl Session {
+    /// Whether this session may declare `namespace`: any namespace when the
+    /// auth result has no `namespaces`, otherwise only one of its keys.
+    pub(crate) fn may_declare_namespace(&self, namespace: &str) -> bool {
+        self.namespaces.is_empty() || self.namespaces.contains_key(namespace)
+    }
+
     /// Whether this session may hold the worker name `name`: any name when the
     /// auth result has no `worker_names`, otherwise only a name the list holds.
     pub(crate) fn may_hold_worker_name(&self, name: &str) -> bool {
@@ -129,7 +135,7 @@ impl Session {
             .get("namespace")
             .and_then(Value::as_str)
             .unwrap_or(DEFAULT_NAMESPACE);
-        if !self.namespaces.is_empty() && !self.namespaces.contains_key(namespace) {
+        if !self.may_declare_namespace(namespace) {
             let mut permitted: Vec<&str> = self.namespaces.keys().map(String::as_str).collect();
             permitted.sort_unstable();
             return Some((
