@@ -195,7 +195,7 @@ impl<'a> Scanner<'a> {
     }
 
     /// The functions in `function` that it gives back: `inner` of `def logged(call)`.
-    fn made_in(&self, (file, function): At<'a>) -> Vec<At<'a>> {
+    pub(super) fn made_in(&self, (file, function): At<'a>) -> Vec<At<'a>> {
         let lang = self.langs[file];
         let inner = self.inner(file, function);
         let mut out = Vec::new();

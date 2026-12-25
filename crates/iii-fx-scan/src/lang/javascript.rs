@@ -1247,7 +1247,8 @@ pub(super) fn function_name(node: N) -> Option<String> {
         "public_field_definition" | "field_definition" if is("value") => {
             key_name(parent.field("name").or(parent.field("property"))?)
         }
-        "assignment_expression" if is("right") => {
+        // `save = (x) => ..`, `save ??= (x) => ..`
+        "assignment_expression" | "augmented_assignment_expression" if is("right") => {
             let left = parent.field("left")?;
             match left.kind() {
                 "identifier" => Some(left.text()),
@@ -1362,7 +1363,7 @@ pub(super) fn of_member(node: N) -> bool {
         parent = p.parent();
     }
     parent.is_some_and(|p| {
-        p.kind() == "assignment_expression"
+        p.is(&["assignment_expression", "augmented_assignment_expression"])
             && p.field("left").is_some_and(|left| member(left).is_some())
     })
 }
@@ -1374,13 +1375,14 @@ pub(super) fn is_default(node: N) -> bool {
     })
 }
 
-/// A function declaration, or the value of a `const`, `let` or `var`: a free
-/// function. Another one with a name is a method, or a value that an object
+/// A function declaration, or the value of a `const`, `let` or `var`, or the default of
+/// `const { save = (x) => .. } = deps`: a free function. Another one with a name is a method, or a value that an object
 /// can hold (`Store.prototype.save = function save() {}`).
 pub(super) fn is_declaration(node: N) -> bool {
     node.is(&["function_declaration", "generator_function_declaration"])
         || node.parent().is_some_and(|p| {
             p.kind() == "variable_declarator" && p.field("value").is_some_and(|v| v.same(node))
+                || p.kind() == "object_assignment_pattern"
         })
 }
 

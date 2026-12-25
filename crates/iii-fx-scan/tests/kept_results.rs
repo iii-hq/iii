@@ -1231,6 +1231,19 @@ fn a_function_in_a_condition() {
             "function make(put: any = (x: any) => gone()) {\n  return { run: (x: any) => put(x) }\n}\nconst store = make()",
             "store.run(x)",
         ),
+        ("let load: any\nload ??= (x: any) => gone()", "load(x)"),
+        (
+            "let load: any\nfunction start() {\n  load ||= (x: any) => gone()\n}\nstart()",
+            "load(x)",
+        ),
+        (
+            "let load: any = save\nload &&= (x: any) => gone()",
+            "load(x)",
+        ),
+        (
+            "const store: any = {}\nstore.load ??= (x: any) => gone()",
+            "store.load(x)",
+        ),
         // The two functions of one condition.
         (
             "const load = on ? (x: any) => save(x) : (x: any) => gone()",
@@ -1270,10 +1283,60 @@ fn a_function_in_a_condition() {
     let default = [(default, "store.log(x)")];
     assert_eq!(wrong("a.ts", &default, false), [""; 0]);
     assert_eq!(wrong_doubt("a.ts", &default, false), [""; 0]);
+    // The default is only of its parameter.
+    let pattern =
+        "function run(x: any, { put = (y: any) => gone() }: any = {}) {\n  return put(x)\n}";
+    assert_eq!(wrong("a.ts", &[(pattern, "x.put + 1")], false), [""; 0]);
+    assert_eq!(wrong("a.ts", &[(pattern, "run(x)")], true), [""; 0]);
     // The test of the condition is no value of it.
     let test = [(
         "const load = [1].some((x: any) => gone()) ? save : save",
         "load(x)",
     )];
     assert_eq!(wrong("a.ts", &test, false), [""; 0]);
+}
+
+/// A decorator keeps its function in a list or a dictionary.
+#[test]
+fn a_decorator_that_keeps_its_function() {
+    const TABLE: &str = "TABLE = {}\ndef register(call):\n    TABLE[call.__name__] = call\n    return call\ndef named(name):\n    def wrap(call):\n        TABLE[name] = call\n        return call\n    return wrap\n";
+    const APP: &str = "class App:\n    def __init__(self):\n        self.routes = {}\n    def route(self, path):\n        def wrap(call):\n            self.routes[path] = call\n            return call\n        return wrap\n    def handle(self, path, x):\n        return self.routes[path](x)\napp = App()\n";
+    let with =
+        |code: &str, use_: &'static str| (format!("{code}def work(x):\n    return gone()\n"), use_);
+    let programs = [
+        with(&format!("{TABLE}@register\n"), "TABLE[x['name']](x)"),
+        with(&format!("{TABLE}@named('a')\n"), "TABLE.get(x['name'])(x)"),
+        with(&format!("{APP}@app.route('/a')\n"), "app.handle('/a', x)"),
+        with("ALL = []\ndef hook(call):\n    ALL.append(call)\n    return call\n@hook\n", "[call(x) for call in ALL]"),
+        ("KINDS = {}\ndef kind(of):\n    KINDS[of.name] = of\n    return of\n@kind\nclass Work:\n    name = 'a'\n    def __init__(self, x):\n        gone()\n".to_string(), "KINDS[x['kind']](x)"),
+    ];
+    let programs: Vec<_> = programs
+        .iter()
+        .map(|(code, use_)| (&**code, *use_))
+        .collect();
+    assert_eq!(wrong_doubt("a.py", &programs, true), [""; 0]);
+    // The code gets no function of the table.
+    let names = [
+        "len(TABLE)",
+        "list(TABLE)",
+        "sorted(TABLE)",
+        "x['name'] in TABLE",
+        "x['name'] not in TABLE",
+        "list(TABLE.keys())",
+        "[name for name in TABLE]",
+    ];
+    let code = with(&format!("{TABLE}@register\n"), "").0;
+    let programs = names.map(|use_| (&*code, use_));
+    assert_eq!(wrong_doubt("a.py", &programs, false), [""; 0]);
+    let table = "const table: any = {}\nfunction register(name: string, call: any) {\n  table[name] = call\n}\nfunction work(x: any) {\n  return gone()\n}\nregister('a', work)";
+    let programs = ["Object.keys(table)", "x.name in table"].map(|use_| (table, use_));
+    assert_eq!(wrong_doubt("a.ts", &programs, false), [""; 0]);
+    let programs = ["Object.values(table)", "table[x.name](x)"].map(|use_| (table, use_));
+    assert_eq!(wrong_doubt("a.ts", &programs, true), [""; 0]);
+    // A list gives its functions.
+    let list = "ALL = []\ndef add(call):\n    ALL.append(call)\nadd(bad)";
+    let list = &*format!("{BAD_PY}{list}");
+    let programs = ["[call(x) for call in ALL]", "list(ALL)[0](x)"].map(|use_| (list, use_));
+    assert_eq!(wrong_doubt("a.py", &programs, true), [""; 0]);
+    assert_eq!(wrong_doubt("a.py", &[(list, "len(ALL)")], false), [""; 0]);
 }

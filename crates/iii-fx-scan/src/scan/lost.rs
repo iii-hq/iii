@@ -29,6 +29,8 @@ pub(super) struct Lost<'a> {
     owner: N<'a>,
     /// What the callers give.
     given: Vec<At<'a>>,
+    /// What the decorators give: see [`Scanner::kept_by_decorators`].
+    decorated: Vec<At<'a>>,
     /// The code that reads the place that has the value.
     readers: Vec<At<'a>>,
 }
@@ -132,12 +134,22 @@ impl<'a> Scanner<'a> {
     pub(super) fn lost(&self, registrations: &HashSet<Span>) -> Vec<Lost<'a>> {
         let mut out: Vec<Lost> = Vec::new();
         let mut holders: Vec<Option<Holder>> = Vec::new();
-        for (file, owner) in self.called_functions() {
+        let by_decorators = self.kept_by_decorators();
+        let mut owners = self.called_functions();
+        let known: HashSet<Span> = owners.iter().map(|of| span_of(of.0, of.1)).collect();
+        let more = by_decorators.iter().filter(|(of, _)| !known.contains(of));
+        owners.extend(more.map(|(_, (owner, _))| *owner));
+        for (file, owner) in owners {
             let lang = self.langs[file];
             if self.scopes[file].over() {
                 break;
             }
+            let mut by_decorator = by_decorators.get(&span_of(file, owner));
             for (name, is_rest) in self.given_names(file, owner) {
+                let decorated = match ["self", "cls"].contains(&name.as_str()) {
+                    true => None,
+                    false => by_decorator.take(),
+                };
                 let mut seen = HashSet::new();
                 let mut names = vec![(name.clone(), None, is_rest)];
                 let mut found = Vec::new();
@@ -167,7 +179,8 @@ impl<'a> Scanner<'a> {
                 });
                 let given = first.map(|first| self.functions_for((file, first)));
                 let given = given.unwrap_or_default();
-                if given.is_empty() {
+                let decorated = decorated.map(|(_, of)| of.clone()).unwrap_or_default();
+                if given.is_empty() && decorated.is_empty() {
                     continue;
                 }
                 for (at, holder) in found {
@@ -176,6 +189,7 @@ impl<'a> Scanner<'a> {
                         name: name.clone(),
                         owner,
                         given: given.clone(),
+                        decorated: decorated.clone(),
                         readers: vec![],
                     });
                     holders.push(holder);
@@ -187,6 +201,41 @@ impl<'a> Scanner<'a> {
             let of = holder.and_then(|holder| readers.get(&holder));
             let own = |at: &&At<'a>| !(at.0 == lost.at.0 && within(at.1, lost.statement()));
             lost.readers = of.into_iter().flatten().filter(own).copied().collect();
+        }
+        out
+    }
+
+    /// The functions and the classes that each function gets as a decorator, for its first
+    /// parameter: `save` of `@register def save(x)`, and of `@register('save')` for the function
+    /// that `register` gives back.
+    fn kept_by_decorators(&self) -> BTreeMap<Span, (At<'a>, Vec<At<'a>>)> {
+        let mut out: BTreeMap<Span, (At, Vec<At>)> = BTreeMap::new();
+        for (file, root) in self.roots.iter().enumerate() {
+            let lang = self.langs[file];
+            // A decorator of a method in TypeScript gets the class first.
+            let is_kept = |of: &N| match lang {
+                Lang::Python => lang.is_class(*of) || of.is(lang.function_types()),
+                Lang::JavaScript => lang.is_class(*of),
+                _ => false,
+            };
+            for node in root.walk().filter(is_kept) {
+                for decorator in lang.decorators(node) {
+                    if (self.held.registered).contains(&span_of(file, decorator)) {
+                        continue;
+                    }
+                    let Some((function, calls)) = lang.decorator(decorator) else {
+                        continue;
+                    };
+                    let mut owners = self.functions_named(file, function).functions.clone();
+                    for _ in calls {
+                        owners = owners.iter().flat_map(|of| self.made_in(*of)).collect();
+                    }
+                    for owner in owners {
+                        let of = out.entry(span_of(owner.0, owner.1));
+                        of.or_insert((owner, vec![])).1.push((file, node));
+                    }
+                }
+            }
         }
         out
     }
@@ -360,7 +409,7 @@ impl<'a> Scanner<'a> {
                             node = call;
                             continue;
                         }
-                        _ if is_list && !self.is_count(file, up) => return Goes::Lost(None),
+                        _ if is_list && !self.is_count(file, node) => return Goes::Lost(None),
                         _ => return Goes::Known,
                     }
                 }
@@ -443,10 +492,36 @@ impl<'a> Scanner<'a> {
         None
     }
 
-    /// `items.length`, `items.clear()`, and `items.push`: they run no function of the list.
-    fn is_count(&self, file: usize, member: N<'a>) -> bool {
-        let name = self.langs[file].member(member).map(|(_, name)| name);
-        name.is_some_and(|name| COUNTS.contains(&name.as_str()) || KEEPS.contains(&name.as_str()))
+    /// `items.length`, `items.push`, `len(items)`, `name in items`, `Object.keys(items)`: the code
+    /// gets no function of `node`.
+    fn is_count(&self, file: usize, node: N<'a>) -> bool {
+        let (lang, scopes) = (self.langs[file], &self.scopes[file]);
+        let Some(up) = node.parent() else {
+            return false;
+        };
+        if let Some((_, name)) = lang.member(up) {
+            let name = name.as_str();
+            let is_keys = lang == Lang::Python && name == "keys";
+            return is_keys || COUNTS.contains(&name) || KEEPS.contains(&name);
+        }
+        // A list gives its functions there, and a dictionary gives its names.
+        let is_dictionary = || {
+            let value = lang.bound(scopes, node);
+            matches!(value, Some(Bound::Value(value, _)) if value.kind() == "dictionary")
+        };
+        let parts = up.children();
+        let before = parts.iter().take_while(|of| !of.same(node)).last();
+        if before.is_some_and(|of| of.is(&["in", "not in"])) {
+            return !up.is(&["for_statement", "for_in_clause"]) || is_dictionary();
+        }
+        let call = up.parent().filter(|call| call.is(lang.call_types()));
+        let callee = call.and_then(called).filter(|_| !lang.is_class(up));
+        let callee = callee.filter(|of| !of.same(up) && !self.is_own(file, *of));
+        match callee.map(N::text).as_deref() {
+            Some("len" | "Object.keys") => true,
+            Some("list" | "set" | "sorted" | "tuple") => is_dictionary(),
+            _ => false,
+        }
     }
 
     /// The code that reads each of these places.
@@ -481,7 +556,7 @@ impl<'a> Scanner<'a> {
                     let is = |field: &str| up.field(field).is_some_and(|of| of.same(node));
                     is("left") || is("name")
                 });
-                if !is_written && !up.is_some_and(|up| self.is_count(file, up)) {
+                if !is_written && !self.is_count(file, node) {
                     out.entry(holder).or_default().push((file, node));
                 }
             }
@@ -512,7 +587,8 @@ impl<'a> Lost<'a> {
             false => !has(given),
         };
         let is_inner = |of: &At<'a>| of.0 == file && !of.1.same(owner) && within(of.1, owner);
-        (reached.iter().any(is_inner) || self.readers.iter().any(has))
-            && self.given.iter().any(is_new)
+        let is_read = self.readers.iter().any(has);
+        let is_kept = is_read || reached.iter().any(is_inner);
+        is_kept && self.given.iter().any(is_new) || is_read && self.decorated.iter().any(is_new)
     }
 }
