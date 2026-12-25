@@ -307,12 +307,26 @@ enum JSON {
 
     static func decode<T: Decodable>(_: T.Type, from text: String) throws -> T {
         let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
+        decoder.dateDecodingStrategy = .custom(date)
         do {
             return try decoder.decode(T.self, from: Data(text.utf8))
         } catch {
             throw IiiError.Json(detail: String(describing: error))
         }
+    }
+
+    /// An ISO 8601 date with or without fractional seconds. JavaScript's
+    /// `toISOString()` always writes them, and the `.iso8601` strategy
+    /// refuses them on macOS 14 and iOS 17.
+    @Sendable private static func date(from decoder: any Decoder) throws -> Date {
+        let container = try decoder.singleValueContainer()
+        let text = try container.decode(String.self)
+        for fractions in [true, false] {
+            let style = Date.ISO8601FormatStyle(includingFractionalSeconds: fractions)
+            if let date = try? style.parse(text) { return date }
+        }
+        throw DecodingError.dataCorruptedError(
+            in: container, debugDescription: "Expected a date in ISO 8601 format")
     }
 }
 
