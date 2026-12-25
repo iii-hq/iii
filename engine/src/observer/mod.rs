@@ -202,7 +202,8 @@ struct Departed {
     /// `observers.observer_grace_ms`. Its `disposed` may have been lost with
     /// the connection. A `Reattach` gives each a tombstone on the new
     /// connection; at the end of the grace period they join the
-    /// connection's [`lifecycle::Expired`] record.
+    /// connection's [`lifecycle::Expired`] record. A close after an earlier
+    /// grace period ended takes that record's disposals over too.
     disposed: Vec<(Arc<str>, Arc<crate::protocol::ErrorBody>)>,
 }
 
@@ -346,7 +347,8 @@ pub struct ObserverRegistry {
     /// connection has reused the observer id.
     tombstones: tombstones::Tombstones,
     /// Observing connections whose grace period ended, by connection: a
-    /// late `Reattach` learns their observers are disposed.
+    /// late `Reattach`, or an `observe` of the old connection still buffered,
+    /// learns their observers are disposed.
     expired: DashMap<Uuid, lifecycle::Expired>,
     /// `expired` by expiry, oldest first.
     expired_order: Mutex<lifecycle::ExpiredOrder>,

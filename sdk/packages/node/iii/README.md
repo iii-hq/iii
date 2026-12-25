@@ -26,6 +26,8 @@ iii.registerFunction('hello::greet', async (input) => {
 const result = await iii.call({ function_id: 'hello::greet', payload: { name: 'world' } })
 ```
 
+For an Electron app, see the [desktop palette example](../iii-example/src/electron/README.md). It keeps the SDK in main and exposes typed app methods through an isolated preload.
+
 ## API
 
 | Operation                | Signature                                                                     | Description                                                     |
@@ -53,6 +55,26 @@ iii.registerFunction('orders::create', async (input) => {
 
 The handler's return value is what the function's observers observe.
 
+A function whose input or output is a person's own data can keep it off its
+own `execute` span. By default the SDK records every call's input and output as
+events on the call's `execute` span (`III_DISABLE_TRACE_PAYLOADS=1` turns that
+off for the whole process). `tracePayloads: false` turns it off for one
+function, and a predicate as `tracePayloads` decides per call from its input,
+before the handler runs:
+
+```javascript
+iii.registerFunction('notes::read', readNote, { tracePayloads: false })
+iii.registerFunction('store::query', query, {
+  tracePayloads: (input) => input?.db === 'public',
+})
+```
+
+This covers the function's own span. Observers that capture its calls and
+callers that pass its result on record what they receive under their own
+settings (`observable: false` refuses observers), and a failed call's error
+message, which can quote the input, is still recorded. The option stays on the
+worker: it is not sent to the engine.
+
 ### Calling Functions
 
 ```javascript
@@ -69,6 +91,32 @@ A call to a function this worker registered itself runs in-process once the
 engine confirmed it (no frames on the wire unless someone observes it). Pass
 `dispatch: 'remote'` to go through the engine anyway, or register the function
 with `localDispatch: false`.
+
+### Continuing an app trace
+
+A Node app can call `iii.call` inside an active OpenTelemetry span. A
+[browser app](../iii-browser/README.md) can pass the action's W3C
+`traceparent` on each call. Capture it per action before awaiting other work.
+
+By default a Node worker starts an `execute` span under the incoming parent.
+With SDK tracing disabled, the Node SDK carries a valid version `00` parent
+into local handlers and includes it in outgoing calls to the engine, even
+after `await`. An active span injected by the app's propagator takes
+precedence. The fallback forwards only `traceparent`, without baggage.
+
+Downstream continuity depends on the route. If `iii-worker-manager`
+intercepts the call with `middleware_function_id`, the engine invokes the
+middleware without the incoming parent. A trace header on the response
+does not show that the target received it.
+
+The engine can still record spans when SDK tracing is off. With
+[parent-based sampling](../../../../engine/src/workers/observability/README.md#advanced-sampling),
+the engine follows the forwarded sampling decision for child spans.
+`max_traces_per_second` limits root sampling decisions, so it does not cap
+the total number of spans recorded downstream.
+
+Keep private data out of baggage. Set `III_DISABLE_TRACE_PAYLOADS=1` on Node
+workers to omit input and output events from their handler spans.
 
 ### Observing Functions
 

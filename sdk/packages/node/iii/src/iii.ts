@@ -1,6 +1,7 @@
 import { createRequire } from 'node:module'
 import * as os from 'node:os'
-import { context, trace } from '@opentelemetry/api'
+import { context, TraceFlags, trace } from '@opentelemetry/api'
+import { isTracingSuppressed, parseTraceParent } from '@opentelemetry/core'
 import { type Data, WebSocket } from 'ws'
 import {
   abortInput,
@@ -52,6 +53,7 @@ const MAX_JSON_MESSAGE_BYTES = 64 * 1024 * 1024
 
 import type { HttpInvocationConfig } from '@iii-dev/helpers/http'
 import {
+  currentSpanIsRecording,
   extractContext,
   getLogger,
   initOtel,
@@ -136,6 +138,7 @@ import {
   stripCaller,
 } from './observe-wire'
 import { ObserverHandleImpl, toObserverState } from './observer-handle'
+import { sessionRefusal } from './registration-rejection'
 import { Reporter, type ReporterLimits } from './reporter'
 import type { IStream } from './stream'
 import {
@@ -147,6 +150,7 @@ import {
   mapStreams,
   wireRef,
 } from './stream-walk'
+import { recordsPayloads, tracePayloadsEnabled, tracePayloadsRule } from './trace-payloads'
 import type {
   FunctionRef,
   HandlerOutcome,
@@ -187,6 +191,16 @@ const FUNCTION_REJECTIONS: ReadonlySet<string> = new Set(['INVALID_ARGS_FORMAT',
 /** Why `call` refuses a call through an observer that names metadata (v2 §4.6, decision 53); the same in every SDK. */
 const OBSERVER_CALL_METADATA =
   "a call through an observer takes no metadata; its target receives the observer's metadata"
+
+function outgoingTraceparent(): string | undefined {
+  const injected = injectTraceparent()
+  if (injected !== undefined) return injected
+  const parent = currentContext()?.traceParent
+  if (!parent || isTracingSuppressed(context.active())) return undefined
+  // Never restore a parent the application cleared or replaced.
+  if (parent.span !== trace.getActiveSpan()) return undefined
+  return parent.header
+}
 
 function getOsInfo(): string {
   return `${os.platform()} ${os.release()} (${os.arch()})`
@@ -601,9 +615,9 @@ class Sdk implements IIIClient {
       throw new Error(`function id already registered: ${functionId}`)
     }
 
-    // `localDispatch` is this SDK's alone; `private: false` and
-    // `observable: true` are the defaults and are not sent.
-    const { localDispatch, private: isPrivate, observable, ...wireOptions } = options ?? {}
+    // `localDispatch` and `tracePayloads` are this SDK's alone; `private: false`
+    // and `observable: true` are the defaults and are not sent.
+    const { localDispatch, tracePayloads, private: isPrivate, observable, ...wireOptions } = options ?? {}
     const registration = {
       ...wireOptions,
       ...(isPrivate === true ? { private: true } : {}),
@@ -634,7 +648,7 @@ class Sdk implements IIIClient {
     const observe = new FunctionObservers(functionId, localDispatch !== false, isHandler, this.observeHost)
     const fn: RemoteFunctionData = { message: fullMessage, observe }
     if (isHandler) {
-      fn.handler = this.wrapHandler(functionId, handlerOrInvocation as RemoteFunctionHandler)
+      fn.handler = this.wrapHandler(functionId, handlerOrInvocation as RemoteFunctionHandler, tracePayloads)
     }
     this.functions.set(functionId, fn)
     if (this.mayRegister(functionId, fn)) {
@@ -684,17 +698,20 @@ class Sdk implements IIIClient {
 
   /**
    * The user handler wrapped for the SDK: its `execute <fn>` span, the payload
-   * events, and `settle`, which runs inside them (the call's delivery).
+   * events, and `settle`, which runs inside them (the call's delivery). The
+   * call's input and output are recorded on the span unless the process or the
+   * function's `tracePayloads` says no.
    */
-  private wrapHandler(functionId: string, handler: RemoteFunctionHandler): RemoteFunctionData['handler'] {
+  private wrapHandler(
+    functionId: string,
+    handler: RemoteFunctionHandler,
+    tracePayloadsOption: RegisterFunctionOptions['tracePayloads'],
+  ): RemoteFunctionData['handler'] {
+    const rule = tracePayloadsRule(tracePayloadsOption)
     return async (input, metadata, traceparent, baggage, settle) => {
-      const tracePayloads = !(
-        process.env.III_DISABLE_TRACE_PAYLOADS === '1' ||
-        process.env.III_DISABLE_TRACE_PAYLOADS?.toLowerCase() === 'true'
-      )
-      const payloadMaxBytes = resolveMaxBytesFromEnv()
-
       const runHandler = async () => {
+        const tracePayloads = recordsPayloads(currentSpanIsRecording(), tracePayloadsEnabled(), rule, input)
+        const payloadMaxBytes = tracePayloads ? resolveMaxBytesFromEnv() : 0
         if (tracePayloads) {
           const { json, truncated } = redactAndTruncate(input, payloadMaxBytes)
           recordSpanEvent('iii.invocation.input', {
@@ -744,6 +761,25 @@ class Sdk implements IIIClient {
         return context.with(parentContext, () =>
           withSpan(`execute ${functionId}`, { kind: SpanKind.INTERNAL }, async () => await runHandler()),
         )
+      }
+
+      // No SDK tracer. Keep the caller's span as the parent without recording a new one.
+      // AsyncLocalStorage also carries it when the app has no OTel context manager.
+      if (traceparent?.length === 55 && traceparent.startsWith('00-')) {
+        const parent = parseTraceParent(traceparent)
+        if (parent) {
+          // The W3C propagator prefixes a zero, so reserved bits can produce three hex digits.
+          const remote = trace.setSpanContext(context.active(), {
+            ...parent,
+            traceFlags: parent.traceFlags & TraceFlags.SAMPLED,
+            isRemote: true,
+          })
+          return context.with(remote, () => {
+            const invocation = currentContext()
+            if (invocation) invocation.traceParent = { header: traceparent, span: trace.getActiveSpan() }
+            return runHandler()
+          })
+        }
       }
 
       const traceId = crypto.randomUUID().replace(/-/g, '')
@@ -1704,10 +1740,11 @@ class Sdk implements IIIClient {
     const effectiveTimeout = timeoutMs ?? this.invocationTimeoutMs
     const observeFields = this.outgoingObserveFields()
 
+    const traceparent = outgoingTraceparent()
+    const baggage = injectBaggage()
+
     // Void is fire-and-forget, no invocation_id, no response
     if (action?.type === 'void') {
-      const traceparent = injectTraceparent()
-      const baggage = injectBaggage()
       this.sendMessage(
         MessageType.InvokeFunction,
         buildInvokeFunction({
@@ -1728,8 +1765,6 @@ class Sdk implements IIIClient {
 
     // Enqueue and default: send invocation_id, await response
     const invocation_id = crypto.randomUUID()
-    const traceparent = injectTraceparent()
-    const baggage = injectBaggage()
 
     return new Promise<TOutput>((resolve, reject) => {
       const timeout = setTimeout(() => {
@@ -1801,7 +1836,7 @@ class Sdk implements IIIClient {
       const grandparent = stripCaller(parent.caller)
       if (grandparent && Object.keys(grandparent).length > 0) caller.parent = grandparent
     }
-    const traceparent = injectTraceparent()
+    const traceparent = outgoingTraceparent()
     const baggage = injectBaggage()
     const ctx: ActiveInvocation = {
       function_id,
@@ -2512,6 +2547,8 @@ class Sdk implements IIIClient {
    *   other functions. Non-fatal -- log a warning and continue.
    * - {@link FUNCTION_REJECTIONS} on one function: only that function is
    *   refused. Non-fatal -- log an error and continue.
+   * - A code of {@link sessionRefusal}: the session may not use this name or
+   *   namespace. The engine closes the connection -- fatal, as a conflict is.
    * - Any other code: treated as fatal (safe default).
    */
   private onRegistrationRejected(init: {
@@ -2542,7 +2579,7 @@ class Sdk implements IIIClient {
     // Record it so callers can poll for the terminal cause (parity with the
     // Python/Rust SDKs); the connection also transitions to `failed` below.
     this.fatalError = error
-    if (init.code === WORKER_NAMESPACE_CONFLICT) {
+    if (init.code === WORKER_NAMESPACE_CONFLICT || sessionRefusal(init.code)) {
       this.logError('Registration rejected by engine', error)
     } else {
       this.logError(`Registration rejected by engine with unknown code "${init.code}"; treating as fatal`, error)

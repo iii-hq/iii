@@ -831,6 +831,89 @@ containers:
 }
 
 #[test]
+fn containers_inherit_restart_default_unless_they_override_it() {
+    let file = parse(
+        r#"
+namespace: orders
+restart_default:
+  condition: on-failure
+  max_attempts: 8
+containers:
+  api:
+    worker: path://./workers/api
+  clock:
+    worker: path://./workers/clock
+    restart: always
+  batch:
+    worker: path://./workers/batch
+    restart: no
+"#,
+    )
+    .expect("restart_default is part of the compose schema");
+
+    let restart = |key: &str| {
+        let restart = &file.containers[key].restart;
+        (restart.condition, restart.max_attempts)
+    };
+    assert_eq!(restart("api"), (RestartPolicy::OnFailure, 8));
+    assert_eq!(
+        restart("clock"),
+        (RestartPolicy::Always, 5),
+        "a container's own policy replaces the fallback, limits included"
+    );
+    assert_eq!(restart("batch").0, RestartPolicy::No);
+}
+
+#[test]
+fn restart_default_accepts_the_short_form() {
+    let file = parse(
+        r#"
+namespace: orders
+restart_default: on-failure
+containers:
+  api:
+    worker: path://./workers/api
+"#,
+    )
+    .expect("restart_default accepts a policy");
+
+    assert_eq!(
+        file.containers["api"].restart.condition,
+        RestartPolicy::OnFailure
+    );
+}
+
+#[test]
+fn rejects_a_null_restart_and_an_invalid_restart_default() {
+    assert_eq!(
+        code(
+            r#"
+namespace: orders
+containers:
+  api:
+    worker: path://./workers/api
+    restart: null
+"#
+        ),
+        "INVALID_COMPOSE_FILE"
+    );
+    assert_eq!(
+        code(
+            r#"
+namespace: orders
+restart_default:
+  condition: on-failure
+  delay: soon
+containers:
+  api:
+    worker: path://./workers/api
+"#
+        ),
+        "INVALID_DURATION"
+    );
+}
+
+#[test]
 fn restart_object_configures_backoff_attempts_and_window() {
     let file = parse(
         r#"
@@ -1431,4 +1514,153 @@ fn unsupported_engine_worker_points_to_engine_sandbox() {
         !message.contains("iii-sandbox") && message.contains("engine.sandbox"),
         "{message}"
     );
+}
+
+/// Cargo sets `CARGO_PKG_NAME` for the test process, so no test here changes the environment.
+const EXPANDED: &str = "iii-compose";
+
+#[test]
+fn a_refusal_names_the_field_and_never_an_expanded_value() {
+    let api =
+        |fields: &str| format!("containers:\n  api:\n    worker: path://./api\n    {fields}\n");
+    let mut quoted = Vec::new();
+    for (text, code, field) in [
+        (
+            "containers: ${CARGO_PKG_NAME}\n".to_string(),
+            "INVALID_COMPOSE_FILE",
+            "containers: invalid type: string, expected",
+        ),
+        (
+            "containers: \"\\x24{CARGO_PKG_NAME}\"\n".to_string(),
+            "INVALID_COMPOSE_FILE",
+            "containers: invalid type: string, expected",
+        ),
+        (
+            "engine: ${CARGO_PKG_NAME}\n".to_string(),
+            "INVALID_COMPOSE_FILE",
+            "engine: invalid type: string, expected",
+        ),
+        (
+            api("required: ${CARGO_PKG_NAME}"),
+            "INVALID_COMPOSE_FILE",
+            "required: invalid type: string, expected",
+        ),
+        (
+            format!("namespace: \"a ${{CARGO_PKG_NAME}}\"\n{}", api("")),
+            "INVALID_NAMESPACE",
+            "namespace",
+        ),
+        (
+            format!("stop_timeout: ${{CARGO_PKG_NAME}}\n{}", api("")),
+            "INVALID_DURATION",
+            "stop_timeout",
+        ),
+        (
+            api("startup_timeout: ${CARGO_PKG_NAME}"),
+            "INVALID_DURATION",
+            "startup_timeout",
+        ),
+        (
+            api("scripts: {pre_run: ./prepare, pre_run_timeout: \"${CARGO_PKG_NAME}\"}"),
+            "INVALID_DURATION",
+            "scripts.pre_run_timeout",
+        ),
+        (
+            api("scripts: {build_timeout: \"${CARGO_PKG_NAME}\"}"),
+            "INVALID_DURATION",
+            "scripts.build_timeout",
+        ),
+        (
+            api("restart: {condition: always, delay: \"${CARGO_PKG_NAME}\"}"),
+            "INVALID_DURATION",
+            "restart.delay",
+        ),
+        (
+            api("restart: {condition: always, max_delay: \"${CARGO_PKG_NAME}\"}"),
+            "INVALID_DURATION",
+            "restart.max_delay",
+        ),
+        (
+            api("restart: {condition: always, window: \"${CARGO_PKG_NAME}\"}"),
+            "INVALID_DURATION",
+            "restart.window",
+        ),
+        (
+            api("restart: ${CARGO_PKG_NAME}"),
+            "INVALID_COMPOSE_FILE",
+            "RawRestart",
+        ),
+        (
+            "containers:\n  api:\n    worker: ${CARGO_PKG_NAME}\n".to_string(),
+            "UNSUPPORTED_WORKER_SOURCE",
+            "worker",
+        ),
+        (
+            api("runtime: {base_image: \"a ${CARGO_PKG_NAME}\"}"),
+            "INVALID_BASE_IMAGE",
+            "runtime.base_image",
+        ),
+        (
+            api(
+                "runtime: {base_image: alpine}\n    scripts: {run: \"./tool --token ${CARGO_PKG_NAME}\"}",
+            ),
+            "BASE_IMAGE_WITHOUT_VM",
+            "scripts.run",
+        ),
+    ] {
+        let error = parse(&text).unwrap_err();
+        assert_eq!(error.code(), code, "{text}");
+        let message = error.to_string();
+        if !message.contains(field) || message.contains(EXPANDED) {
+            quoted.push(message);
+        }
+    }
+    assert!(quoted.is_empty(), "{quoted:#?}");
+}
+
+/// The value may hold serde's own words, escaped or not: none of it survives.
+#[test]
+fn a_refused_string_is_cut_whole() {
+    let message = parse("containers: \"secret \\\" one\\nsecret\\\", expected two\"\n")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        message.contains("containers: invalid type: string, expected"),
+        "{message}"
+    );
+    for part in ["secret", "one", "two"] {
+        assert!(!message.contains(part), "{message}");
+    }
+}
+
+#[test]
+fn the_engine_section_alone_never_quotes_an_expanded_value() {
+    for text in [
+        "engine: ${CARGO_PKG_NAME}\n",
+        "engine: {registration_namespace_grace_ms: \"${CARGO_PKG_NAME}\"}\n",
+    ] {
+        let message = iii_compose::config::parse_engine_section(
+            text,
+            std::path::Path::new("/srv/app/worker-compose.yaml"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            message.contains("invalid type: string, expected"),
+            "{message}"
+        );
+        assert!(!message.contains(EXPANDED), "{message}");
+    }
+}
+
+/// Why the shape is read after expansion: these fields are valid only once expanded.
+#[test]
+fn a_variable_can_fill_restart_and_a_duration() {
+    let file = parse(
+        "containers:\n  api:\n    worker: path://./api\n    restart: ${III_COMPOSE_TEST_UNSET:-always}\n    startup_timeout: ${III_COMPOSE_TEST_UNSET:-5s}\n",
+    )
+    .unwrap();
+    let api = &file.containers["api"];
+    assert_eq!(api.restart.condition, RestartPolicy::Always);
+    assert_eq!(api.startup_timeout, Duration::from_secs(5));
 }

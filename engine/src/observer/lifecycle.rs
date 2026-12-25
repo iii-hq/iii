@@ -470,7 +470,8 @@ pub(crate) const MAX_EXPIRED_OBSERVERS: usize = 10_000;
 /// An observing connection whose grace period ended, remembered for
 /// `observers.disposed_retention_ms`: a worker that reattaches later,
 /// presenting `token`, has its replayed observers answered with their
-/// disposal instead of creating them again with fresh counters.
+/// disposal instead of creating them again with fresh counters. So is an
+/// `observe` of the old connection handled only after its grace period.
 pub(crate) struct Expired {
     pub token: Uuid,
     /// Each observer the connection owned, with why it was disposed.
@@ -482,8 +483,8 @@ pub(crate) struct Expired {
 #[derive(Default)]
 pub(crate) struct ExpiredOrder {
     pub queue: std::collections::VecDeque<(Instant, Uuid, usize)>,
-    /// Observers counted in `queue`; a record a reattach consumed still
-    /// counts until its entry is dropped.
+    /// Observers counted in `queue`; a record a reattach or another close
+    /// consumed still counts until its entry is dropped.
     pub held: usize,
 }
 

@@ -175,6 +175,33 @@ describe('RegistrationRejected handling', () => {
     ).rejects.toThrow(/WORKER_NAMESPACE_CONFLICT/)
   })
 
+  it.each([
+    ['WORKER_NAME_FORBIDDEN', 'use this worker name'],
+    ['NAMESPACE_FORBIDDEN', 'use this namespace'],
+    ['FORBIDDEN', 'register a worker'],
+  ])('%s says what the session may not do and names no owner', async (code, refusal) => {
+    await engine.waitForOpen()
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+
+    engine.socket.simulateMessage(
+      JSON.stringify({
+        type: 'registrationrejected',
+        code,
+        namespace: 'orders',
+        worker_name: 'w1',
+        owner_worker_id: '',
+      }),
+    )
+
+    expect(sdk.getFatalError()?.message).toBe(
+      `${code}: registration rejected for worker "w1" in namespace "orders": this session may not ${refusal}`,
+    )
+    const logged = errors.mock.calls.map((call) => call.join(' ')).join('\n')
+    expect(logged).toContain(`this session may not ${refusal}`)
+    expect(logged).not.toMatch(/unknown code|owned by/)
+    errors.mockRestore()
+  })
+
   it('an unknown rejection code is fatal, like WORKER_NAMESPACE_CONFLICT', async () => {
     const states: IIIConnectionState[] = []
     sdk.addConnectionStateListener((s) => states.push(s))

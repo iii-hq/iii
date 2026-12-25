@@ -290,6 +290,24 @@ func TestRegistrationRejectedIsFatal(t *testing.T) {
 	}
 }
 
+// TestRegistrationRejectedErrorSaysWhy verifies that only a conflict names an owner,
+// and that a refusal by the session's permissions says what it may not do.
+func TestRegistrationRejectedErrorSaysWhy(t *testing.T) {
+	for _, tc := range []struct{ code, owner, want string }{
+		{"WORKER_NAMESPACE_CONFLICT", "w-1", ` already owned by worker w-1`},
+		{"WORKER_NAME_FORBIDDEN", "", `: this session may not use this worker name`},
+		{"NAMESPACE_FORBIDDEN", "", `: this session may not use this namespace`},
+		{"FORBIDDEN", "", `: this session may not register a worker`},
+		{"SOMETHING_NEW", "", ``},
+	} {
+		err := &RegistrationRejectedError{Code: tc.code, Namespace: "orders", WorkerName: "state", OwnerWorkerID: tc.owner}
+		want := `iii: registration rejected (` + tc.code + `): worker "state" in namespace "orders"` + tc.want
+		if err.Error() != want {
+			t.Errorf("Error() = %s, want %s", err, want)
+		}
+	}
+}
+
 // TestCallAfterFatalRejectionFailsAtOnce pins down that a call made after a fatal
 // rejection (two clients in one process with the same name) fails with it at once,
 // rather than waiting out its timeout for an engine that will never answer.
