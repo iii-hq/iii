@@ -750,9 +750,11 @@ do nothing.
   The lines after it in that branch need the type too:
 
   ```ts
-  const answer = await fetch('http://backup.internal/notes') satisfies Fx<Connect<Host<'backup.internal', 80>>>
+  type Backup = Host<'backup.internal', 80>
+
+  const answer = await fetch('http://backup.internal/notes') satisfies Fx<Connect<Backup>>
   // With `return answer.json()` alone, the function is `declared`. With the type, it can be `confirmed`.
-  return answer.json() satisfies Fx<Connect<Host<'backup.internal', 80>>>
+  return answer.json() satisfies Fx<Connect<Backup>>
   ```
 - A line that ran only in steps where nobody had a function that the worker called counts in the same
   way, when it has only what [A line behind a fault](#a-line-behind-a-fault) says: the worker got an
@@ -2909,6 +2911,10 @@ The check makes the run two times, first with the service up in each case: see [
   and the socket and the cache of tsx in `/tmp/tsx-*`. Each one is an ERROR of the start, and each
   function is `unknown`. For code that Node cannot run itself (an `enum`, an import of `./a.js` for
   the file `a.ts`), `TSX_DISABLE_CACHE=1 node --import tsx src/index.ts` writes no file.
+- A start that runs built files, as the output of `tsc` or a bundle, gives no coverage of the source,
+  with a source map or with none: no effect type is proved. Start the worker from its source, as
+  `node src/index.ts`. To keep the manifest, set this start in `scripts.run` of the compose container
+  (see [The compose run](#the-compose-run)).
 - The coverage of a Python worker has each line of its files. The settings of the worker for
   coverage.py (`omit`, `exclude_also`, a plugin) have no effect in a check, and a line with
   `# pragma: no cover` is a line of code like each other. In the same way, `/* c8 ignore next */` and
