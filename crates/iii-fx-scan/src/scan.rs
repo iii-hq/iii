@@ -2567,6 +2567,7 @@ fn scan_files(
 
     let mut doubts = hooks.doubts;
     doubts.extend(predicates.doubt);
+    doubts.extend(s.cut_makers());
 
     if let Some(over) = s.over() {
         return Ok(Err(over));

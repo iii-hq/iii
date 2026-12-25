@@ -614,13 +614,19 @@ impl<'a> Scanner<'a> {
             if known.len() > 64 {
                 return false;
             }
+            let (used, is_call) = match lang.form(part) {
+                Form::Call(Some(function)) => (function, true),
+                _ => (part, false),
+            };
             // `call` and `use(call)`: also what `call = logged(call)` gives the name.
-            let first = lang.root_of(match lang.form(part) {
-                Form::Call(Some(function)) => function,
-                _ => part,
-            });
+            let first = lang.root_of(used);
             if let Some(of) = self.rewriter((file, maker), &first.text(), is_own(&first)) {
                 todo.push((file, of));
+                return false;
+            }
+            // `return kept.get(key)!`, with `kept.set(key, logged(run))` in the code of `maker`. The
+            // caller of this function has the values of `descriptor.value = ..`.
+            if (is_call || !is_own(&first)) && !self.put_into(file, maker, used).is_empty() {
                 return false;
             }
             if is_own(&first) {

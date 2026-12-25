@@ -358,6 +358,13 @@ fn a_member_keeps_a_function_that_the_maker_takes() {
         "function make(call: any) { return [save, logged(call)].at(-1) }\nconst store: any = { put: make(save) }",
         "function make(call: any) { return [logged(call)].find((one) => one) }\nconst store: any = { put: make(save) }",
         "function make(call: any) { const all = [logged(call)]; return all.shift() }\nconst store: any = { put: make(save) }",
+        "function make(call: any) { let all = [logged(call)]; all = all.filter(Boolean); return all.pop() }\nconst store: any = { put: make(save) }",
+        "function make(call: any) { let all: any[] = [logged(call)]; if (!call) all = []; return all.pop() }\nconst store: any = { put: make(save) }",
+        "function make(call: any) { var all = [logged(call)]; var all = all.slice(); return all.pop() }\nconst store: any = { put: make(save) }",
+        "function make(call: any) { return ([logged(call)]).pop() }\nconst store: any = { put: make(save) }",
+        "function make(call: any) { return ([logged(call)] as any[]).at(0) }\nconst store: any = { put: make(save) }",
+        "function make(call: any) { const all = ([logged(call)] as any[]); return (all).shift() }\nconst store: any = { put: make(save) }",
+        "function make(call: any) { return (call ? [logged(call)] : [save]).pop() }\nconst store: any = { put: make(save) }",
     ];
     let typescript: Vec<_> = typescript.map(|code| (code, "store.put(x)")).into();
     assert_eq!(wrong("a.ts", &typescript, true), Vec::<&str>::new());
@@ -377,7 +384,280 @@ fn a_member_keeps_data_that_the_maker_takes() {
         "const store: any = { put: (() => { gone(); return { url: 'x' } })() }",
         "function first(url: any) { gone(); return [url, 'x'].pop() }\nconst store: any = { put: first('y') }",
         "function first(url: any) { gone(); const rows = [{ url }]; return rows.find((row) => row.url) }\nconst store: any = { put: first('y') }",
+        "function make(call: any) { const all = ['x'], other = [logged(call)]; other.pop(); return all.pop() }\nconst store: any = { put: make(save) }",
+        "function first() { gone(); return [/* the first */ 'x'].pop() }\nconst store: any = { put: first() }",
     ];
     let typescript: Vec<_> = typescript.map(|code| (code, "store.put(x)")).into();
     assert_eq!(wrong("a.ts", &typescript, false), Vec::<&str>::new());
+}
+
+/// The worker has a method of its own with the name `get` or `pop`: a `Map`, a dictionary or a list
+/// keeps the function also then.
+#[test]
+fn a_method_of_the_worker_has_the_name_of_the_one_of_a_list() {
+    let maker = |method: &str, body: &str| {
+        format!(
+            "class Api {{ {method} }}\nconst kept = new Map()\n\
+             function make(call: any): any {{ {body} }}\nconst store: any = {{ put: make(save) }}"
+        )
+    };
+    let get = "kept.set(call, logged(call)); return kept.get(call)";
+    let pop = "return [logged(call)].pop()";
+    let of_call = "const kept = call.kept; kept.set(call, logged(call)); return kept.get(call)";
+    let all_of_call = "const all = call.all; all.push(logged(call)); return all.pop()";
+    let typescript = [
+        maker("get(path: string) { return 'x' }", get),
+        maker("get(path: string) { return fetch(path) }", get),
+        maker("get(run: any) { return run() }", get),
+        maker("pop(path: string) { return 'x' }", pop),
+        maker("pop(path: string) { return fetch(path) }", pop),
+        maker("pop(run: any) { return run() }", pop),
+        maker("get(path: string) { return 'x' }", of_call),
+        maker("get(path: string) { return fetch(path) }", of_call),
+        maker("get(path: string) { return library(path) }", of_call),
+        maker("get(run: any) { return run() }", of_call),
+        maker("pop(path: string) { return library(path) }", all_of_call),
+        maker("pop(run: any) { return run() }", all_of_call),
+    ];
+    let typescript: Vec<_> = (typescript.iter())
+        .map(|code| (code.as_str(), "store.put(x)"))
+        .collect();
+    assert_eq!(wrong("a.ts", &typescript, true), [""; 0]);
+    let python = [
+        "def get(self, name) -> str:\n        return os.getenv(name)",
+        "def get(self, name):\n        return os.getenv(name)",
+        "def get(self, name):\n        return 'x'",
+        "def get(self, run):\n        return run()",
+        "def pop(self, name):\n        return 'x'",
+        "def pop(self, name):\n        return os.getenv(name)",
+        "def pop(self, run):\n        return run()",
+    ]
+    .map(|method| {
+        let body = match method.starts_with("def get") {
+            true => "kept[topic] = logged(topic)\n    return kept.get(topic)",
+            false => "return [logged(topic)].pop()",
+        };
+        format!(
+            "import os\nclass Config:\n    {method}\nkept = {{}}\ndef sender(topic):\n    {body}\n\
+             class Store:\n    def __init__(self):\n        self.put = sender('a')\nstore = Store()"
+        )
+    });
+    let python: Vec<_> = (python.iter())
+        .map(|code| (code.as_str(), "store.put(x)"))
+        .collect();
+    assert_eq!(wrong("a.py", &python, true), [""; 0]);
+}
+
+/// The maker gives back what it put into an object, in each form of `return`.
+#[test]
+fn a_maker_gives_back_what_it_put_into_an_object() {
+    let typescript = [
+        "return kept.get(topic)",
+        "return kept.get(topic)!",
+        "return kept.get(topic) as any",
+        "return kept.get(topic) ?? null",
+        "return (kept.get(topic))",
+        "const found = kept.get(topic); return found",
+        "const found = kept.get(topic); if (found) return found; return null",
+    ];
+    let makers = [
+        (
+            "const kept = new Map<string, any>()",
+            "kept.set(topic, logged(topic))",
+        ),
+        (
+            "const kept = new library.Cache()",
+            "kept.set(topic, logged(topic))",
+        ),
+        (
+            "class Api { get(path: string) { return 'x' } }\nconst kept: any = {}",
+            "kept.set(topic, logged(topic))",
+        ),
+    ];
+    let mut programs = Vec::new();
+    for (kept, put) in makers {
+        for back in typescript {
+            programs.push(format!(
+                "{kept}\nfunction sender(topic: any): any {{ {put}; {back} }}\n\
+                 const store: any = {{ put: sender('a') }}"
+            ));
+        }
+    }
+    programs.push(
+        "const kept = library.cache\n\
+         function sender(topic: any): any { kept[topic] = logged(topic); return kept[topic]! }\n\
+         const store: any = { put: sender('a') }"
+            .to_string(),
+    );
+    programs.push(
+        "class Api { get(path: string) { return 'x' } }\n\
+         function sender(kept: any, topic: any): any { kept.set(topic, logged(topic)); \
+         return kept.get(topic)! }\n\
+         const store: any = { put: sender(new Map(), 'a') }"
+            .to_string(),
+    );
+    programs.push(
+        "class Api { get(path: string) { return 'x' } }\n\
+         class Kit {\n  kept: any = new Map()\n  sender(topic: any): any {\n    \
+         this.kept.set(topic, logged(topic))\n    return this.kept.get(topic)!\n  }\n}\n\
+         const kit = new Kit()\nconst store: any = { put: kit.sender('a') }"
+            .to_string(),
+    );
+    let programs: Vec<_> = (programs.iter())
+        .map(|code| (code.as_str(), "store.put(x)"))
+        .collect();
+    assert_eq!(wrong("a.ts", &programs, true), [""; 0]);
+    let python = [
+        "return kept.get(topic)",
+        "found = kept.get(topic)\n    return found",
+        "return kept.get(topic) or None",
+        "return (kept.get(topic))",
+    ];
+    let mut programs = Vec::new();
+    for class in [
+        "",
+        "class Api:\n    def get(self, path):\n        return 'x'\n",
+    ] {
+        for back in python {
+            programs.push(format!(
+                "{class}kept = {{}}\ndef sender(topic):\n    kept[topic] = logged(topic)\n    {back}\n\
+                 class Store:\n    def __init__(self):\n        self.put = sender('a')\nstore = Store()"
+            ));
+        }
+    }
+    let programs: Vec<_> = (programs.iter())
+        .map(|code| (code.as_str(), "store.put(x)"))
+        .collect();
+    assert_eq!(wrong("a.py", &programs, true), [""; 0]);
+}
+
+/// The worker has a method `wrap` or `compose` that gives data. The one of an object that the scan
+/// does not know can give a function.
+#[test]
+fn a_method_of_another_object_has_the_name_of_one_of_the_worker() {
+    let own = "class Page { wrap(text: any) { return '<p>' + text } catch(error: any) {} compose(to: any) { return { to } } }";
+    let forms = [
+        "function make(kit: any, call: any) { return kit.wrap(logged(call)) }\nconst store: any = { put: make(library, save) }",
+        "function make(kit: any, call: any) { return kit.open().catch(() => logged(call)) }\nconst store: any = { put: make(library, save) }",
+        "class Store { put: any; constructor(kit: any) { this.put = kit.compose(logged)(save) } }\nconst store = new Store(library)",
+    ];
+    let programs: Vec<_> = (forms.iter())
+        .flat_map(|form| [form.to_string(), format!("{own}\n{form}")])
+        .collect();
+    let programs: Vec<_> = (programs.iter())
+        .map(|code| (code.as_str(), "store.put(x)"))
+        .collect();
+    assert_eq!(wrong("a.ts", &programs, true), [""; 0]);
+    // The method of the worker is the one that gives a function.
+    let given = "class Kit { map(run: any) { return run } }\n\
+         function make(kit: any, call: any) { return kit.map(logged(call)) }\n\
+         const store: any = { put: make(new Kit(), save) }";
+    assert_eq!(wrong("a.ts", &[(given, "store.put(x)")], true), [""; 0]);
+    // The method of the same object gives data.
+    let data = "class Page {\n  put: any\n  constructor() { this.put = this.text() }\n  \
+         text() { return this.each((x: any) => { gone(); return x }) }\n  \
+         each(of: any) { return '<p>' + of('x') }\n}\nconst store = new Page()";
+    assert_eq!(wrong("a.ts", &[(data, "store.put(x)")], false), [""; 0]);
+    let own = "class Page:\n    def wrap(self, text):\n        return '<p>'\n    def compose(self, to):\n        return {}\n";
+    let forms = [
+        "def make(kit, call):\n    return kit.wrap(logged(call))\nclass Store:\n    def __init__(self, kit):\n        self.put = make(kit, save)\nstore = Store(library)",
+        "class Store:\n    def __init__(self, kit):\n        self.put = kit.compose(logged)(save)\nstore = Store(library)",
+    ];
+    let programs: Vec<_> = (forms.iter())
+        .flat_map(|form| [form.to_string(), format!("{own}{form}")])
+        .collect();
+    let programs: Vec<_> = (programs.iter())
+        .map(|code| (code.as_str(), "store.put(x)"))
+        .collect();
+    assert_eq!(wrong("a.py", &programs, true), [""; 0]);
+}
+
+/// A list with more things than the scan reads: all the code of the maker counts.
+#[test]
+fn a_maker_that_takes_from_a_long_list() {
+    for count in [1, 63, 64, 65, 200] {
+        let things = "'x', ".repeat(count);
+        let code = format!(
+            "function make(call: any) {{ return [{things}logged(call)].pop() }}\n\
+             const store: any = {{ put: make(save) }}"
+        );
+        let found = wrong("a.ts", &[(&code, "store.put(x)")], true);
+        assert_eq!(found, [""; 0], "{count}");
+    }
+}
+
+/// Python does not check the type that a function states: what it gives decides.
+#[test]
+fn a_maker_of_python_with_a_stated_type() {
+    let store = |maker: &str| {
+        format!(
+            "{maker}\nclass Store:\n    def __init__(self):\n        self.put = make(save)\nstore = Store()"
+        )
+    };
+    let functions = [
+        "def make(call) -> str:\n    return logged(call)",
+        "def make(call) -> None:\n    return [logged(call)].pop()",
+        "def make(call) -> int:\n    inner = logged(call)\n    return inner",
+        "def make(call) -> bool:\n    def inner(x):\n        gone()\n    return inner",
+        "ready = logged(save)\ndef make(call) -> str:\n    return ready",
+        "def make(call) -> str:\n    return logged(call) if call else ''",
+    ]
+    .map(store);
+    let functions: Vec<_> = (functions.iter())
+        .map(|code| (code.as_str(), "store.put(x)"))
+        .collect();
+    assert_eq!(wrong("a.py", &functions, true), [""; 0]);
+    let data = [
+        "def make(call) -> str:\n    gone()\n    return 'x'",
+        "def make(call) -> str:\n    gone()\n    return f'{call}'.strip()",
+        "def make(call) -> int:\n    gone()\n    return len(str(call)) + 1",
+        "def make(call) -> None:\n    gone()",
+        "def make(call) -> bool:\n    gone()\n    return call is not None and bool(call)",
+    ]
+    .map(store);
+    let data: Vec<_> = (data.iter())
+        .map(|code| (code.as_str(), "store.put(x)"))
+        .collect();
+    assert_eq!(wrong("a.py", &data, false), [""; 0]);
+}
+
+/// A name of more members than the scan reads: it says so, and no function is `confirmed`.
+#[test]
+fn a_member_with_many_makers() {
+    let limits = |count: usize| {
+        let many: String = (0..count)
+            .map(|n| {
+                format!(
+                    "function plain{n}() {{ return (call: any) => (x: any) => call(x) }}\n\
+                     const kit{n}: any = {{ wrap: plain{n}() }}\n"
+                )
+            })
+            .collect();
+        let code = format!(
+            "{TYPESCRIPT}{many}const kit: any = {{ wrap: retry(3) }}\n\
+             const store: any = {{ put: kit.wrap(save) }}\n\
+             iii.registerFunction('w::f', async (x: any) => {{ return store.put(x) }})\n"
+        );
+        let folder = tempfile::tempdir().expect("a folder");
+        std::fs::write(folder.path().join("a.ts"), &code).expect("write");
+        let doubts = scan(folder.path(), None).expect("the scan").doubts;
+        let limits = doubts.iter().any(|doubt| doubt.limits);
+        limits || has_gone(&[("a.ts", &code)])
+    };
+    assert_eq!([3, 60, 70, 300].map(limits), [true; 4]);
+    // Each one is a call of the same name, so the scan finds all of them again from each one.
+    let has_doubt = |count: usize| {
+        let many: String = (0..count)
+            .map(|n| format!("const kit{n}: any = {{ wrap: kit0.wrap({n}) }}\n"))
+            .collect();
+        let code = format!(
+            "{TYPESCRIPT}{many}const store: any = {{ put: kit0.wrap(save) }}\n\
+             iii.registerFunction('w::f', async (x: any) => {{ return store.put(x) }})\n"
+        );
+        let folder = tempfile::tempdir().expect("a folder");
+        std::fs::write(folder.path().join("a.ts"), &code).expect("write");
+        let doubts = scan(folder.path(), None).expect("the scan").doubts;
+        doubts.iter().any(|doubt| doubt.limits)
+    };
+    assert_eq!([2, 63, 64].map(has_doubt), [false, false, true]);
 }

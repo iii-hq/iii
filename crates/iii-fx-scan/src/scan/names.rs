@@ -93,6 +93,8 @@ pub(super) struct Names<'a> {
     pub(super) named: RefCell<HashMap<Keys, Rc<Named<'a>>>>,
     /// The functions of the worker of each one of `makers`, by its code.
     pub(super) made_by: RefCell<HashMap<Span, Rc<Made<'a>>>>,
+    /// The file and the line of each call with more makers than the scan reads.
+    pub(super) cut: RefCell<BTreeSet<(usize, usize)>>,
     /// The interfaces and the types of TypeScript, by name.
     pub(super) types: OnceCell<HashMap<String, Vec<N<'a>>>>,
     /// What a function can give back (see [`super::makers`]).

@@ -1044,6 +1044,164 @@ fn rust() {
                 A,
             ),
             (
+                "a type for the input of a closure of the attribute",
+                "#[iii_sdk::function(function_id = \"w::a\", trace_payloads_when = |input: &Value| -> bool { is_public(input) })]\n\
+                 async fn a(e: Value) -> Result<Value, Error> { Ok(e) }\n\
+                 fn other() {}\n\
+                 fn register(iii: &IIIClient) {}",
+                &[],
+                A,
+            ),
+            (
+                "the path of the type for the input of a closure of the attribute",
+                "#[iii_sdk::function(function_id = \"w::a\", trace_payloads_when = move |input: &serde_json::Value| is_public(input))]\n\
+                 async fn a(e: Value) -> Result<Value, Error> { Ok(e) }\n\
+                 fn other() {}\n\
+                 fn register(iii: &IIIClient) {}",
+                &[],
+                A,
+            ),
+            (
+                "a type for the input, and a closure that only reads",
+                "#[iii_sdk::function(function_id = \"w::a\", trace_payloads_when = |input: &Value| input[\"db\"] == \"public\")]\n\
+                 async fn a(e: Value) -> Result<Value, Error> { Ok(e) }\n\
+                 fn other() {}\n\
+                 fn register(iii: &IIIClient) {}",
+                &[],
+                NONE,
+            ),
+            (
+                "a type for the input, and a function of a library",
+                "#[iii_sdk::function(function_id = \"w::a\", trace_payloads_when = |input: &Value| kit::admits(input))]\n\
+                 async fn a(e: Value) -> Result<Value, Error> { Ok(e) }\n\
+                 fn other() {}\n\
+                 fn register(iii: &IIIClient) {}",
+                &[],
+                LIMITS,
+            ),
+            (
+                "a type for the input, and a type of the worker",
+                "#[iii_sdk::function(function_id = \"w::a\", trace_payloads_when = |input: &Value| make(input).get())]\n\
+                 async fn a(e: Value) -> Result<Value, Error> { Ok(e) }\n\
+                 struct Rule;\n\
+                 impl Rule { fn get(&self) -> bool { log(); true } }\n\
+                 fn make(input: &Value) -> Rule { Rule }\n\
+                 fn register(iii: &IIIClient) {}",
+                &[],
+                LIMITS,
+            ),
+            (
+                "a closure of the attribute with a pattern for its input",
+                "#[iii_sdk::function(function_id = \"w::a\", trace_payloads_when = |(_)| is_on())]\n\
+                 async fn a(e: Value) -> Result<Value, Error> { Ok(e) }\n\
+                 fn is_on() -> bool { log(); true }\n\
+                 fn register(iii: &IIIClient) {}",
+                &[],
+                LIMITS,
+            ),
+            (
+                "a closure of the attribute with no name for its input",
+                "#[iii_sdk::function(function_id = \"w::a\", trace_payloads_when = |_| is_on())]\n\
+                 async fn a(e: Value) -> Result<Value, Error> { Ok(e) }\n\
+                 fn is_on() -> bool { log(); true }\n\
+                 fn register(iii: &IIIClient) {}",
+                &[],
+                A,
+            ),
+            (
+                "a type of the worker with the name `String`",
+                "#[iii_sdk::function(function_id = \"w::a\", trace_payloads_when = |input| make(input).get())]\n\
+                 async fn a(e: Value) -> Result<Value, Error> { Ok(e) }\n\
+                 struct String;\n\
+                 impl String { fn get(&self) -> bool { log(); true } }\n\
+                 fn make(input: &Value) -> String { String }\n\
+                 fn register(iii: &IIIClient) {}",
+                &[],
+                LIMITS,
+            ),
+            (
+                "an import with the name `String`",
+                "#[iii_sdk::function(function_id = \"w::a\", trace_payloads_when = |input| make(input).get())]\n\
+                 async fn a(e: Value) -> Result<Value, Error> { Ok(e) }\n\
+                 use kit::{Rule as String, Other};\n\
+                 fn make(input: &Value) -> String { String::new() }\n\
+                 fn register(iii: &IIIClient) {}",
+                &[],
+                LIMITS,
+            ),
+            (
+                "a type parameter with the name `String`",
+                "#[iii_sdk::function(function_id = \"w::a\", trace_payloads_when = |input| is_public(input) && make(input).is_empty())]\n\
+                 async fn a(e: Value) -> Result<Value, Error> { Ok(e) }\n\
+                 fn make<String: Default>(input: &Value) -> String { String::default() }\n\
+                 fn register(iii: &IIIClient) {}",
+                &[],
+                LIMITS,
+            ),
+            (
+                "an enum of the worker with the name `String`",
+                "#[iii_sdk::function(function_id = \"w::a\", trace_payloads_when = |input| make(input).get())]\n\
+                 async fn a(e: Value) -> Result<Value, Error> { Ok(e) }\n\
+                 enum String { Kept }\n\
+                 impl String { fn get(&self) -> bool { log(); true } }\n\
+                 fn make(input: &Value) -> String { String::Kept }\n\
+                 fn register(iii: &IIIClient) {}",
+                &[],
+                LIMITS,
+            ),
+            (
+                "a union of the worker with the name `String`",
+                "#[iii_sdk::function(function_id = \"w::a\", trace_payloads_when = |input| make(input).get())]\n\
+                 async fn a(e: Value) -> Result<Value, Error> { Ok(e) }\n\
+                 union String { kept: u8 }\n\
+                 impl String { fn get(&self) -> bool { log(); true } }\n\
+                 fn make(input: &Value) -> String { String { kept: 0 } }\n\
+                 fn register(iii: &IIIClient) {}",
+                &[],
+                LIMITS,
+            ),
+            (
+                "another type with the name `String`",
+                "#[iii_sdk::function(function_id = \"w::a\", trace_payloads_when = |input| make(input).get())]\n\
+                 async fn a(e: Value) -> Result<Value, Error> { Ok(e) }\n\
+                 type String = kit::Rule;\n\
+                 fn make(input: &Value) -> String { kit::rule() }\n\
+                 fn register(iii: &IIIClient) {}",
+                &[],
+                LIMITS,
+            ),
+            (
+                "an enum of the worker with the name `Option`",
+                "#[iii_sdk::function(function_id = \"w::a\", trace_payloads_when = |input| make(input).get())]\n\
+                 async fn a(e: Value) -> Result<Value, Error> { Ok(e) }\n\
+                 enum Option<T> { Kept(T) }\n\
+                 impl Option<&str> { fn get(&self) -> bool { log(); true } }\n\
+                 fn make(input: &Value) -> Option<&str> { Option::Kept(\"x\") }\n\
+                 fn register(iii: &IIIClient) {}",
+                &[],
+                LIMITS,
+            ),
+            (
+                "another name for `String`, and a field with it",
+                "#[iii_sdk::function(function_id = \"w::a\", trace_payloads_when = |input| is_public(input) && name(input).is_empty())]\n\
+                 async fn a(e: Value) -> Result<Value, Error> { Ok(e) }\n\
+                 type Name = String;\n\
+                 struct Row { name: String, other: Option<String> }\n\
+                 fn name(input: &Value) -> String { String::new() }\n\
+                 fn register(iii: &IIIClient) {}",
+                &[],
+                A,
+            ),
+            (
+                "a function that gives a `String`",
+                "#[iii_sdk::function(function_id = \"w::a\", trace_payloads_when = |input| is_public(input) && name(input).is_empty())]\n\
+                 async fn a(e: Value) -> Result<Value, Error> { Ok(e) }\n\
+                 fn name(input: &Value) -> String { String::new() }\n\
+                 fn register(iii: &IIIClient) {}",
+                &[],
+                A,
+            ),
+            (
                 "functions that give plain values to a closure of the attribute",
                 "#[iii_sdk::function(function_id = \"w::a\", trace_payloads_when = |input| db_of(input).len() > 1 && is_public(input) && kind(input) == \"db\" && input[\"db\"].is_string())]\n\
                  async fn a(e: Value) -> Result<Value, Error> { Ok(e) }\n\
@@ -1182,4 +1340,38 @@ fn rust() {
             ),
         ],
     );
+}
+
+/// The forms in the README of each SDK: the predicate only reads, so there is nothing to say.
+#[test]
+fn the_documented_forms() {
+    let ts = "iii.registerFunction('w::b', b, { tracePayloads: false })\n\
+        iii.registerFunction('w::a', a, {\n  tracePayloads: (input) => input?.db === 'public',\n})";
+    check("a.js", TS, &[("Node", ts, &[], NONE)]);
+    let python = "iii.register_function(\"w::b\", b, trace_payloads=False)\n\
+        iii.register_function(\n    \"w::a\", a, trace_payloads=lambda data: data.get(\"db\") == \"public\"\n)";
+    check("w.py", PY, &[("Python", python, &[], NONE)]);
+    let predicate = "TracePayloadsWhen: func(input json.RawMessage) bool {\n\
+        \t\tvar in struct {\n\t\t\tDB string `json:\"db\"`\n\t\t}\n\
+        \t\treturn json.Unmarshal(input, &in) == nil && in.DB == \"public\"\n\t},";
+    let go = format!(
+        "\toff := false\n\
+         \tc.RegisterFunction(\"w::b\", b, iii.RegisterFunctionOptions{{TracePayloads: &off}})\n\
+         \tc.RegisterFunction(\"w::a\", a, iii.RegisterFunctionOptions{{\n\t{predicate}\n\t}})"
+    );
+    let module = format!(
+        "var _ = iii.Fn(a, iii.RegisterFunctionOptions{{FunctionID: \"w::a\", {predicate}\n}})"
+    );
+    check(
+        "main.go",
+        GO,
+        &[("Go", &go, &[], NONE), ("Go `Fn`", &module, &[], NONE)],
+    );
+    let rust = "fn register(iii: &IIIClient) {\n\
+        \x20   iii.register_function(\"w::b\", RegisterFunction::new_async(b).trace_payloads(false));\n\
+        \x20   iii.register_function(\n        \"w::a\",\n        RegisterFunction::new_async(a)\n\
+        \x20           .trace_payloads_when(|input| input[\"db\"] == \"public\"),\n    );\n}\n\
+        async fn a(e: Value) -> Result<Value, Error> { Ok(e) }\n\
+        async fn b(e: Value) -> Result<Value, Error> { Ok(e) }";
+    check("src/main.rs", RUST, &[("Rust", rust, &[], NONE)]);
 }

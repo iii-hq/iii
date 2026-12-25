@@ -17,6 +17,7 @@ use std::rc::Rc;
 use super::names::{Named, Visited};
 use super::risks::gives_data;
 use super::{At, Scanner, span_of};
+use crate::Doubt;
 use crate::lang::{Bound, Form, Lang};
 use crate::tree::{N, called, text, within};
 
@@ -109,7 +110,7 @@ impl<'a> Scanner<'a> {
             }
             let named = self.functions_named(file, first);
             // `logged` of `compose(logged)(save)`, and of `wrap = compose(logged)`, `wrap(save)`
-            if !self.givers(&named).is_data {
+            if !self.givers(&named).is_data || self.is_of_other(file, first) {
                 let is_call = |of: &N| of.is(&CALLS);
                 let around = std::iter::successors(function.parent(), |of| of.parent());
                 let around = around.filter(|_| !is_first).find(is_call);
@@ -122,14 +123,35 @@ impl<'a> Scanner<'a> {
             // `wrap(save)`, for a `wrap = retry(3)` or a `self.wrap = retry(3)`
             for of in self.makers_named(file, first) {
                 let is_known = |known: &(At<'a>, usize)| known.0.0 == of.0 && known.0.1.same(of.1);
-                if todo.len() < MOST_VALUES && !todo.iter().any(is_known) {
-                    todo.push((of, calls + 1));
+                if todo.iter().any(is_known) {
+                    continue;
                 }
+                if todo.len() == MOST_VALUES {
+                    let line = first.first_line();
+                    self.names.cut.borrow_mut().insert((file, line));
+                    break;
+                }
+                todo.push((of, calls + 1));
             }
         }
         let out = Rc::new(out);
         self.names.made_by.borrow_mut().insert(span, out.clone());
         out
+    }
+
+    /// The first call with more makers than the scan reads: the code of the others is in no function.
+    pub(super) fn cut_makers(&self) -> Option<Doubt> {
+        let &(file, line) = self.names.cut.borrow().first()?;
+        Some(Doubt {
+            file: self.name(file).to_string(),
+            line,
+            why: format!(
+                "more than {MOST_VALUES} calls can give the function that this call uses, and the \
+                 scan does not read all of them, so no function of the worker is `confirmed`. Give \
+                 the member with the function a name that no other member has"
+            ),
+            limits: true,
+        })
     }
 
     /// The functions of `named` that give a function.
@@ -232,39 +254,41 @@ impl<'a> Scanner<'a> {
                     }
                 }
                 Form::Parts(parts) => parts,
-                Form::Call(Some(function)) => match self.given_by(file, function, look) {
-                    _ if is_data => continue,
-                    Gives::Function => return Gives::Function,
-                    Gives::Argument => {
-                        let mut more = self.passed_on(file, value, function);
-                        more.extend(self.taken_from(file, maker, function));
-                        more
+                Form::Call(Some(function)) => {
+                    let given = self.given_by(file, function, look);
+                    if is_data {
+                        continue;
                     }
-                    Gives::Result => {
-                        let mut more = Vec::new();
-                        for given in lang.call_args(value) {
-                            if given.is(lang.function_types()) {
-                                more.extend(lang.returned(given));
-                                continue;
+                    let mut more = match given {
+                        Gives::Function => return Gives::Function,
+                        Gives::Data => vec![],
+                        Gives::Argument => self.passed_on(file, value, function),
+                        Gives::Result => {
+                            let mut more = Vec::new();
+                            for given in lang.call_args(value) {
+                                if given.is(lang.function_types()) {
+                                    more.extend(lang.returned(given));
+                                    continue;
+                                }
+                                match self.given_by(file, given, look) {
+                                    Gives::Function => return Gives::Function,
+                                    Gives::Result => gives = gives.max(Gives::Result),
+                                    Gives::Argument | Gives::Data => {}
+                                }
                             }
-                            match self.given_by(file, given, look) {
-                                Gives::Function => return Gives::Function,
-                                Gives::Result => gives = gives.max(Gives::Result),
-                                Gives::Argument | Gives::Data => {}
+                            let method = method_of(function);
+                            if method.is_some_and(|method| method != "then") {
+                                more.extend(function.field("object"));
                             }
+                            more
                         }
-                        let method = method_of(function);
-                        if method.is_some_and(|method| method != "then") {
-                            more.extend(function.field("object"));
-                        }
-                        more
-                    }
-                    Gives::Data => {
-                        let mut more = self.put_into(file, maker, function);
-                        more.extend(self.taken_from(file, maker, function));
-                        more
-                    }
-                },
+                    };
+                    // `cache.get(key)`, also when the worker has a method `get`: the name does not
+                    // say which one runs.
+                    more.extend(self.put_into(file, maker, function));
+                    more.extend(self.taken_from(file, maker, function));
+                    more
+                }
                 Form::Other if value.kind() == "identifier" => {
                     let written = value.text();
                     let mut names = inner.iter().filter_map(|of| lang.function_name(*of));
@@ -319,27 +343,43 @@ impl<'a> Scanner<'a> {
 
     /// What a call of `function` gives.
     fn given_by(&self, file: usize, function: N<'a>, look: &mut Look<'a>) -> Gives {
-        let (lang, scopes) = (self.langs[file], &self.scopes[file]);
+        let lang = self.langs[file];
         let (function, calls) = first_of(function);
         if function.is(lang.function_types()) {
             // `(() => { .. })()`
             return self.gives((file, function), look);
         }
         let named = self.functions_named(file, function);
-        if !named.functions.is_empty() {
-            let mut gives = Gives::Data;
-            for &of in &named.functions {
-                gives = gives.max(self.gives(of, look));
-                if gives == Gives::Function {
-                    break;
-                }
+        let mut own = Gives::Data;
+        for &of in &named.functions {
+            own = own.max(self.gives(of, look));
+            if own == Gives::Function {
+                break;
             }
-            return match gives {
-                // `retry(3)(run)`, when `retry(3)` gives no function of the worker
-                Gives::Argument | Gives::Result if calls > 0 => Gives::Function,
-                gives => gives,
-            };
         }
+        // `retry(3)(run)`, when `retry(3)` gives no function of the worker
+        if calls > 0 && [Gives::Argument, Gives::Result].contains(&own) {
+            own = Gives::Function;
+        }
+        if own == Gives::Function
+            || !named.functions.is_empty() && !self.is_of_other(file, function)
+        {
+            return own;
+        }
+        own.max(self.given_by_other(file, function))
+    }
+
+    /// The member can be of an object that has no code in the worker, also when the worker has a
+    /// method with its name: `limiter.wrap`, and not `this.wrap`.
+    fn is_of_other(&self, file: usize, member: N<'a>) -> bool {
+        const OWN: [&str; 4] = ["cls", "self", "super", "this"];
+        let member = self.langs[file].member(member);
+        member.is_some_and(|(object, _)| !OWN.contains(&object.text().as_str()))
+    }
+
+    /// What a call of `function` gives, when no function of the worker is known for it.
+    fn given_by_other(&self, file: usize, function: N<'a>) -> Gives {
+        let (lang, scopes) = (self.langs[file], &self.scopes[file]);
         if !self.classes_named(file, function).is_empty() || gives_data(function, lang) {
             return Gives::Data;
         }
@@ -356,10 +396,10 @@ impl<'a> Scanner<'a> {
         }
     }
 
-    /// The function has a type that says that it gives no function: `: string`, `-> str`,
-    /// `: Promise<Row[]>`, `: Config` for an `interface Config { .. }` of the worker.
+    /// The function has a type that says that it gives no function: `: string`, `: Promise<Row[]>`,
+    /// `: Config` for an `interface Config { .. }` of the worker. Not the `-> str` of Python: no
+    /// compiler checks it.
     fn states_data(&self, file: usize, function: N<'a>) -> bool {
-        const PYTHON: [&str; 6] = ["None", "bool", "bytes", "float", "int", "str"];
         const HOLDERS: [&str; 7] = [
             "Array",
             "Date",
@@ -373,9 +413,6 @@ impl<'a> Scanner<'a> {
         let Some(stated) = function.field("return_type") else {
             return false;
         };
-        if lang == Lang::Python {
-            return PYTHON.contains(&stated.text().as_str());
-        }
         // `return logged(run) as any`
         let returned = lang.returned(function);
         if lang != Lang::JavaScript || returned.iter().any(|of| of.kind() == "as_expression") {
@@ -446,7 +483,7 @@ impl<'a> Scanner<'a> {
 
     /// The values that the code of `maker` puts into the object of `member`, for `cache[key]` and
     /// `cache.get`: `cache[key] = logged(run)`, `cache.set(key, logged(run))`.
-    fn put_into(&self, file: usize, maker: N<'a>, member: N<'a>) -> Vec<N<'a>> {
+    pub(super) fn put_into(&self, file: usize, maker: N<'a>, member: N<'a>) -> Vec<N<'a>> {
         const PUTS: [&str; 6] = ["add", "append", "push", "set", "setdefault", "unshift"];
         let lang = self.langs[file];
         let root = lang.root_of(member);
@@ -478,16 +515,36 @@ impl<'a> Scanner<'a> {
         let Some(list) = list.filter(|_| TAKES.contains(&text(method).as_str())) else {
             return vec![];
         };
-        let mut lists = lang.assigned(maker, &|name| name.text() == list.text(), false);
-        if let Some(Bound::Value(first, scope)) = lang.bound(&self.scopes[file], list)
-            && within(scope, maker)
-        {
-            lists.push(first);
+        // `let all = [logged(run)]`, also when the code writes `all` again.
+        let is_let = |of: &N| of.kind() == "variable_declarator";
+        let lets: Vec<_> = (lang.own_nodes(maker).into_iter().filter(is_let))
+            .filter_map(|of| Some((of.field("name")?.text(), of.field("value")?)))
+            .collect();
+        let mut lists = vec![list];
+        let mut out = Vec::new();
+        let mut at = 0;
+        while let Some(&list) = lists.get(at) {
+            at += 1;
+            if list.is(&["array", "list", "tuple"]) {
+                out.extend(list.named_without(&["comment"]));
+            }
+            // `([logged(run)] as any[])`, `all ?? [logged(run)]`
+            let mut more = match lang.form(list) {
+                Form::Parts(parts) => parts,
+                Form::Other => {
+                    let name = list.text();
+                    let mut more = lang.assigned(maker, &|of| of.text() == name, false);
+                    let declared = lets.iter().filter(|(of, _)| *of == name);
+                    more.extend(declared.map(|(_, value)| *value));
+                    more
+                }
+                _ => vec![],
+            };
+            more.retain(|of| !lists.iter().any(|known| known.same(*of)));
+            lists.extend(more);
         }
-        lists.push(list);
-        lists.retain(|of| of.is(&["array", "list", "tuple"]));
-        let things = lists.iter().flat_map(|of| of.named_without(&["comment"]));
-        things.take(MOST_VALUES + 1).collect()
+        out.truncate(MOST_VALUES + 1);
+        out
     }
 
     /// The arguments of the call `call` of `function` that its result can be.

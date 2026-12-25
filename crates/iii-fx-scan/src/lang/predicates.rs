@@ -438,6 +438,26 @@ const PLAIN: &[&str] = &[
     "usize",
 ];
 
+/// The file gives the name `String` or `Option` to another type: it declares or imports it, or a type
+/// parameter has it.
+fn has_own_text(root: N) -> bool {
+    let is_new = |node: N| {
+        let up = node.parent();
+        let is_name = up.is_some_and(|up| {
+            let of_item = ["enum_item", "struct_item", "type_item", "union_item"];
+            up.is(&["type_parameter", "type_parameters"])
+                || up.is(&of_item) && up.field("name").is_some_and(|name| name.same(node))
+        });
+        let mut around = std::iter::successors(up, |of| of.parent());
+        is_name || around.any(|of| of.kind() == "use_declaration")
+    };
+    let is_text = |node: &N| {
+        node.is(&["identifier", "type_identifier"])
+            && ["Option", "String"].contains(&node.text().as_str())
+    };
+    root.walk().filter(is_text).any(is_new)
+}
+
 /// The functions of the file that the predicate `tokens` of an attribute calls: the name of one, or a
 /// closure. `None` for a closure that can call another function than these and the ones that only
 /// read: the scan does not read its tokens as code. So each of these functions gives a plain value.
@@ -455,13 +475,15 @@ pub(crate) fn functions_of_tokens<'a>(scopes: &Scopes<'a>, tokens: &[N<'a>]) -> 
         at.and_then(|at| written.get(at))
             .is_some_and(|one| all.contains(&one.as_str()))
     };
-    // `|input|` or `move |input|`: one name.
+    // `|input|`, `|input: &Value|` or `move |input|`: one name, and the SDK gives it a `&Value`.
     let start = usize::from(is(Some(0), &["move"]));
-    if !is(Some(start), &["|"]) || !is(Some(start + 2), &["|"]) {
+    let end = (start + 2..written.len()).find(|&at| is(Some(at), &["|"]))?;
+    let has_type = is(Some(start + 2), &[":"]);
+    if !is(Some(start), &["|"]) || end != start + 2 && !has_type {
         return None;
     }
     let mut out = Vec::new();
-    for (at, leaf) in leaves.iter().enumerate().skip(start + 3) {
+    for (at, leaf) in leaves.iter().enumerate().skip(end + 1) {
         let before = |all| is(at.checked_sub(1), all);
         // For the grammar, a function `fn default(..)` or `fn str(..)` has no name here.
         let is_word = leaf.is(&["default", "gen", "union"])
@@ -483,7 +505,11 @@ pub(crate) fn functions_of_tokens<'a>(scopes: &Scopes<'a>, tokens: &[N<'a>]) -> 
                 let called = function(Lang::Rust, scopes, *leaf)?;
                 let gives = called.field("return_type").map(N::text);
                 let is_plain = |gives: String| PLAIN.contains(&&*LIFETIME.replace_all(&gives, ""));
-                if !gives.is_none_or(is_plain) {
+                let is_own = |gives: &String| {
+                    ["Option", "String"].iter().any(|of| gives.contains(of))
+                        && has_own_text(scopes.root)
+                };
+                if gives.as_ref().is_some_and(is_own) || !gives.is_none_or(is_plain) {
                     return None;
                 }
                 out.push(called);
