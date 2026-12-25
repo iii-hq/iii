@@ -68,14 +68,24 @@ type AuthResult struct {
 	// worker registers (the engine registers prefix::id). Empty means no prefix.
 	FunctionRegistrationPrefix string `json:"function_registration_prefix,omitempty"`
 	// WorkerNames lists the worker names the session may register under on
-	// engine::workers::register, matched exactly. A nil pointer omits the field.
-	// A pointer to a nil slice sends null. Both allow any name. A pointer to a
-	// non-nil empty slice sends [] and allows no name. The engine rejects every
-	// named registration in that case with WORKER_NAME_FORBIDDEN. Engines
-	// without this field ignore it and allow any name: every release and
-	// prerelease published so far, 0.28.1 included. Enforcement starts with
-	// the first release that includes it.
-	WorkerNames *[]string `json:"worker_names,omitempty"`
+	// engine::workers::register, matched exactly. A nil pointer omits the field and
+	// allows any name. A pointer to an empty list, nil or not, sends [] and allows no
+	// name, so a lookup that finds nothing refuses every name. The engine rejects every
+	// named registration in that case with WORKER_NAME_FORBIDDEN. Engines without this
+	// field ignore it and allow any name: every release and prerelease published so
+	// far, 0.28.1 included. Enforcement starts with the first release that includes it.
+	WorkerNames *WorkerNames `json:"worker_names,omitempty"`
+}
+
+// WorkerNames is a list of worker names for [AuthResult].WorkerNames.
+type WorkerNames []string
+
+// MarshalJSON sends a nil list as [], because the engine reads null as "any name".
+func (n WorkerNames) MarshalJSON() ([]byte, error) {
+	if n == nil {
+		return []byte("[]"), nil
+	}
+	return json.Marshal([]string(n))
 }
 
 // OnFunctionRegistrationInput is the input passed to the
