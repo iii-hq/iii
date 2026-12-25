@@ -6304,6 +6304,39 @@ mod tests {
         });
     }
 
+    /// The vectors every SDK runs.
+    #[test]
+    fn registration_rejected_vectors() {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../fixtures/protocol/registration-rejected/vectors.json");
+        let vectors: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let cases = vectors["cases"].as_array().unwrap();
+        assert!(!cases.is_empty());
+        for case in cases {
+            let iii = IIIClient::new("ws://localhost:1234");
+            iii.inner.running.store(true, Ordering::SeqCst);
+            iii.handle_message(&case["frame"].to_string()).unwrap();
+            let fatal = case["fatal"].as_bool().unwrap();
+            assert_eq!(iii.inner.running.load(Ordering::SeqCst), !fatal, "{case}");
+            let error = iii.fatal_error().map(|error| error.to_string());
+            assert_eq!(error.is_some(), fatal, "{case}");
+            let Some(error) = error else { continue };
+            let owner = case["frame"]["owner_worker_id"].as_str().unwrap();
+            let refusal = case["refusal"].as_str();
+            assert_eq!(error.contains("by worker"), !owner.is_empty(), "{error}");
+            assert_eq!(
+                error.contains("this session may not"),
+                refusal.is_some(),
+                "{error}"
+            );
+            let said = refusal.map_or(owner.to_string(), |refusal| {
+                format!("this session may not {refusal}")
+            });
+            assert!(error.contains(&said), "{error}");
+        }
+    }
+
     /// Only a conflict names an owner. A refusal by the session's permissions
     /// is fatal and says what the session may not do.
     #[test]

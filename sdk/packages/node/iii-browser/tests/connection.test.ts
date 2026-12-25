@@ -1,8 +1,20 @@
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { registerWorker } from '../src/iii'
 import { EngineFunctions, type IIIConnectionState } from '../src/iii-constants'
 import type { ISdk } from '../src/types'
 import { MockEngine, MockWebSocket } from './mock-websocket'
+
+type RejectionVector = {
+  name: string
+  frame: { owner_worker_id: string }
+  fatal: boolean
+  refusal: string | null
+}
+const REJECTIONS: RejectionVector[] = JSON.parse(
+  readFileSync(resolve(__dirname, '../../../../fixtures/protocol/registration-rejected/vectors.json'), 'utf8'),
+).cases
 
 it.each([
   undefined,
@@ -200,6 +212,23 @@ describe('RegistrationRejected handling', () => {
     expect(logged).toContain(`this session may not ${refusal}`)
     expect(logged).not.toMatch(/unknown code|owned by/)
     errors.mockRestore()
+  })
+
+  // The vectors every SDK runs (`sdk/fixtures/protocol/registration-rejected`).
+  it.each(REJECTIONS)('vector: $name', async ({ frame, fatal, refusal }) => {
+    await engine.waitForOpen()
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const warnings = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    engine.socket.simulateMessage(JSON.stringify(frame))
+    errors.mockRestore()
+    warnings.mockRestore()
+
+    const message = sdk.getFatalError()?.message
+    expect(message !== undefined).toBe(fatal)
+    if (message === undefined) return
+    expect(message.includes('owned by')).toBe(frame.owner_worker_id !== '')
+    expect(message.includes('this session may not')).toBe(refusal !== null)
+    expect(message).toContain(refusal === null ? frame.owner_worker_id : `this session may not ${refusal}`)
   })
 
   it('an unknown rejection code is fatal, like WORKER_NAMESPACE_CONFLICT', async () => {
