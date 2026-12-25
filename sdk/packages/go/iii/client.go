@@ -167,6 +167,8 @@ type Client struct {
 	// observe state, guarded by mu. epoch counts connections: functionregistered
 	// confirms a function on one, and acks / reports are only sent on it.
 	epoch uint64
+	// connectedAt is when the current connection opened.
+	connectedAt time.Time
 	// engineFeatures are the last WorkerRegistered's features, kept across a
 	// disconnect until the next WorkerRegistered replaces them.
 	engineFeatures map[string]bool
@@ -211,6 +213,9 @@ type Client struct {
 	telemetry TelemetryOptions
 	// started is set once the supervisor runs (Connect or RegisterWorker).
 	started atomic.Bool
+	// localSignal is closed, and replaced, when what localTarget reads has changed, to
+	// wake the calls that wait for it. Guarded by mu.
+	localSignal chan struct{}
 	// registeredSignal is closed, and replaced, each time WorkerRegistered arrives, to
 	// wake WaitUntilRegistered. Guarded by mu.
 	registeredSignal chan struct{}
@@ -458,6 +463,7 @@ func New(url string, opts ...Option) *Client {
 
 		invocationTimeout: DefaultInvocationTimeout,
 		shutDone:          make(chan struct{}),
+		localSignal:       make(chan struct{}),
 		registeredSignal:  make(chan struct{}),
 	}
 	c.setupCtx, c.stopSetup = context.WithCancel(context.Background())
@@ -762,6 +768,7 @@ func (c *Client) reconsiderRegistration(functionID string) {
 			logUnsupported(functionID)
 		}
 		fn.observe.release()
+		c.wakeLocalCalls()
 		c.reporter.discardFunction(functionID)
 		c.sendUnregistration(&UnregisterFunctionMessage{ID: functionID})
 	case !needsV2 && unsupportedHere:
@@ -913,7 +920,21 @@ func (c *Client) Call(ctx context.Context, req CallRequest) (json.RawMessage, er
 	namespace := invocationNamespace(req.FunctionID, req.Namespace, c.namespace)
 	if req.Dispatch != DispatchRemote && (req.Action == nil || req.Action.Type != "enqueue") {
 		if parent := invocationFrom(ctx); parent == nil || parent.localDepth < maxLocalDepth {
-			if fn, st, ok := c.localTarget(req.FunctionID, namespace); ok {
+			fn, st, wait, ok := c.localTarget(req.FunctionID, namespace)
+			// A call with streams does not wait, it goes to the engine: they are its
+			// handler's to close once it returned.
+			if wait != nil && !containsStream(req.payload()) {
+				if req.Action != nil && req.Action.Type == "void" {
+					c.callOnceDecided(ctx, req, namespace, deadline)
+					return nil, nil
+				}
+				var err error
+				if fn, st, ok, err = c.decideLocal(ctx, req.FunctionID, namespace, deadline); err != nil {
+					return nil, err
+				}
+				req.Timeout = max(time.Until(deadline), time.Nanosecond)
+			}
+			if ok {
 				return c.invokeLocal(ctx, fn, st, req, deadline)
 			}
 		}
@@ -1301,6 +1322,7 @@ func (c *Client) runConnection() (bool, error) {
 		return false, nil
 	}
 	c.epoch++
+	c.connectedAt = time.Now()
 	epoch := c.epoch
 	c.registeredOnConnection = false
 	c.observeSent = nil
@@ -1353,6 +1375,7 @@ func (c *Client) runConnection() (bool, error) {
 	// connection is replayed on the next one, except a refused observe.
 	c.registeredOnConnection = false
 	c.observeSent = nil
+	c.wakeLocalCallsLocked()
 	if c.state == StateConnected {
 		c.setStateLocked(StateDisconnected)
 	}
@@ -1736,6 +1759,7 @@ func (c *Client) rejectFunction(msg *RegistrationRejectedMessage) {
 	c.mu.Unlock()
 	if ok {
 		fn.observe.onRegistrationRejected(epoch)
+		c.wakeLocalCalls()
 		c.reporter.discardFunction(msg.FunctionID)
 	}
 	if msg.Code == "FUNCTION_NAMESPACE_CONFLICT" {

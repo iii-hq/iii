@@ -256,13 +256,15 @@ function with `observable: false` unregistered (dec. 18).
   the batch is applied.
 - **Caller on report items (dec. 38).** An SDK sends an item's `caller`
   with the `function_id`, `invocation_id` and `parent` of the call's context,
-  never `caller.worker_id` or `caller.worker_name` (a `parent` keeps its own,
-  as the context received them), and sends no `caller` for a call made
+  never `caller.worker_id`, `caller.worker_name` or `caller.context` (a
+  `parent` keeps its own ids, as the context received them, and never has a
+  `context`), and sends no `caller` for a call made
   outside any handler. Every item reports a local call of the reporting host,
   whose worker made the call: the engine stamps `caller.worker_id` and
   `caller.worker_name` from the reporting connection on every item it
   applies, overwriting any that were sent, and creates `caller` when it is
-  absent. An item whose `invocation_id` is a call the engine routed to the
+  absent. It drops a `caller.context`: a connection that has one runs no
+  call in-process. An item whose `invocation_id` is a call the engine routed to the
   reporting connection is dropped as `INVALID_REPORT`, before that call's
   answer or after it. Items an SDK loses to a closed connection count in
   `localinvocationstats.dropped_reports` as `DISCONNECTED`.

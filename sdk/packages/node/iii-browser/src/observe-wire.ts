@@ -117,6 +117,7 @@ export function decodeCaller(v: unknown, depth = 0): CallerWire | undefined {
     if (value !== undefined) caller[key] = value
   }
   if (depth === 0) {
+    if (isRecord(v.context)) caller.context = v.context
     const parent = decodeCaller(v.parent, 1)
     if (parent) caller.parent = parent
   }
@@ -260,10 +261,10 @@ export function decodeRegistrationRejected(v: Raw): Omit<RegistrationRejectedMes
   return msg
 }
 
-/** Drops `parent` (one level only). */
-export function stripCaller(caller: CallerWire | undefined): Omit<CallerWire, 'parent'> | undefined {
+/** Drops `parent` (one level only) and `context`, which only the engine may state. */
+export function stripCaller(caller: CallerWire | undefined): Omit<CallerWire, 'parent' | 'context'> | undefined {
   if (!caller) return undefined
-  const { parent: _, ...rest } = caller
+  const { parent: _, context: __, ...rest } = caller
   return rest
 }
 

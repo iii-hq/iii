@@ -8,6 +8,7 @@ import copy
 import inspect
 import json
 import logging
+import math
 import os
 import platform
 import random
@@ -206,6 +207,10 @@ _REMOVED_SOURCE_FIELDS = ("on", "deliver")
 #: Rejections of one function's registration: the connection stays open.
 _FUNCTION_REJECTIONS = frozenset({"FUNCTION_NAMESPACE_CONFLICT", "INVALID_ARGS_FORMAT", "UNSUPPORTED"})
 
+#: How long after it opened a connection has to confirm a function: that long
+#: its worker's own calls of the function wait (or for half their timeout).
+_LOCAL_WAIT_S = 5.0
+
 #: The second argument of a hook method that was not passed (``on_observer_added("id")``).
 _MISSING: Any = object()
 
@@ -348,8 +353,12 @@ class _Request:
     #: The local function when the call runs in-process.
     local: RemoteFunctionData | None = None
     state: FunctionObservers | None = None
+    #: It may run in-process, but this connection has not confirmed the function yet.
+    waits: bool = False
     #: The payload holds stream values (``InputStream``, ``OutputStream``, raw sources).
     streams: bool = False
+    #: It holds stream values, or refs of streams passed on.
+    carries_streams: bool = False
 
 
 @dataclass
@@ -729,6 +738,10 @@ class III:
         self._registered_on_connection = False
         # Bumped on every connection: `functionregistered` confirms a function on one.
         self._connection_epoch = 0
+        #: Calls waiting for ``_choose_path`` to answer (SDK loop); each asks again when woken.
+        self._local_waiters: set[asyncio.Future[None]] = set()
+        #: When the connection opened (``time.monotonic()``).
+        self._connected_at = 0.0
         # Observe-family frames queued while disconnected, held until the new
         # connection's `WorkerRegistered` says whether the engine supports them.
         self._held_observe_frames: list[dict[str, Any]] = []
@@ -917,7 +930,8 @@ class III:
         if sends:
             await asyncio.wait(sends, timeout=2)
 
-        # Reject all pending invocations
+        # Reject all pending invocations, and the calls still waiting for their path
+        self._wake_local_calls()
         for invocation_id, pending in list(self._pending.items()):
             if not pending.future.done():
                 pending.future.set_exception(
@@ -1001,6 +1015,7 @@ class III:
                 # the same zombie as iii-hq/iii#2180.
                 if self._ws is ws:
                     self._ws = None
+                self._wake_local_calls()
                 if self._fatal_error is None:
                     self._set_connection_state("disconnected")
                 try:
@@ -1065,6 +1080,7 @@ class III:
 
     async def _on_connected(self, ws: ClientConnection, metadata: dict[str, Any]) -> None:
         self._connection_epoch += 1
+        self._connected_at = time.monotonic()
         self._registered_on_connection = False
         # The engine answers the observes of this connection only.
         self._observe_sent.clear()
@@ -1158,6 +1174,7 @@ class III:
         # Local dispatch and the active observer sets survive; what was sent on
         # this connection is replayed on the next one.
         self._registered_on_connection = False
+        self._wake_local_calls()
         # INFO with the close code: a proxy-initiated close (e.g. 1001 on a
         # reload) followed by a reconnect should be visible without debug logs.
         log.info(
@@ -1346,6 +1363,7 @@ class III:
                     registered.observers,
                     self._connection_epoch,
                 )
+                self._wake_local_calls()
             # Reports held for this function across a reconnect can go now.
             self._reporter.flush()
         elif msg_type == MessageType.OBSERVER_ADDED.value:
@@ -1399,6 +1417,7 @@ class III:
         """
         rejected = RegistrationRejectedMessage.model_validate(data)
         code = rejected.code
+        self._wake_local_calls()
 
         if code in _FUNCTION_REJECTIONS and rejected.function_id:
             function_id = rejected.function_id
@@ -1490,6 +1509,7 @@ class III:
         self._registered_on_connection = True
         for function_id in list(self._functions):
             self._sync_registration(function_id)
+        self._wake_local_calls()
         self._schedule_hook_id_check()
         held, self._held_observe_frames = self._held_observe_frames, []
         if FEATURE_OBSERVE_V1 in self._engine_features:
@@ -1612,6 +1632,7 @@ class III:
             # Unregistered on this connection: no local dispatch, no observers,
             # also when an earlier engine had registered it.
             state.on_registration_rejected(epoch)
+            self._wake_local_calls()
 
     def _on_observe_result(self, observer_id: str, wire_state: str, error: dict[str, Any] | None) -> None:
         """SDK loop: an ``observeresult`` answers the oldest ``observe`` of the
@@ -2724,6 +2745,7 @@ class III:
                 del self._functions[func_id]
             self._send_if_connected(UnregisterFunctionMessage(id=func_id))
             observe_state.dispose()
+            self._loop.call_soon_threadsafe(self._wake_local_calls)
 
         return FunctionRef(self, func_id, unregister)
 
@@ -3117,6 +3139,12 @@ class III:
         req = self._prepare_call(request, sync=True)
         if req.streams:
             self._check_not_blocking_a_stream(req)
+        if req.waits:
+            self._hold(req)
+            if isinstance(req.action, CallActionVoid):
+                self._schedule_on_loop(self._call_once_decided(req))
+                return None
+            self._run_on_loop(self._wait_for_path(req))
         if req.local is not None:
             return self._invoke_local_sync(req)
         return self._run_on_loop(self._invoke_remote_call(req))
@@ -3175,6 +3203,13 @@ class III:
             ... )
         """
         req = self._prepare_call(request)
+        if req.waits:
+            self._hold(req)
+            if isinstance(req.action, CallActionVoid):
+                # On the SDK loop: the caller's may end before the call is made.
+                self._schedule_on_loop(self._call_once_decided(req))
+                return None
+            await self._on_sdk_loop(self._wait_for_path(req))
         if req.local is not None:
             return await self._invoke_local_async(req)
         return await self._on_sdk_loop(self._invoke_remote_call(req))
@@ -3291,27 +3326,100 @@ class III:
             namespace=namespace,
             timeout_ms=timeout_ms,
             streams=scan.streams,
+            carries_streams=bool(scan.streams or scan.refs),
         )
         # Local dispatch: a function this worker hosts, confirmed by the engine
         # for in-process calls, in the namespace it registered in. `enqueue`
         # expects a queue receipt, so it always goes to the engine.
         if dispatch != "remote" and not isinstance(action, CallActionEnqueue):
-            fn = self._functions.get(function_id)
-            state = fn.observe if fn is not None else None
-            if (
-                fn is not None
-                and fn.handler is not None
-                and isinstance(state, FunctionObservers)
-                and state.local_dispatch
-                and (namespace is None or namespace == state.namespace)
-            ):
-                parent = current_context()
-                # Re-entrancy guard: a deeper chain of local calls goes through
-                # the engine, so recursive self-calls cannot overflow the stack.
-                if parent is None or parent.local_depth < _MAX_LOCAL_DEPTH:
-                    call.local = fn
-                    call.state = state
+            parent = current_context()
+            # Re-entrancy guard: a deeper chain of local calls goes through
+            # the engine, so recursive self-calls cannot overflow the stack.
+            if parent is None or parent.local_depth < _MAX_LOCAL_DEPTH:
+                self._choose_path(call)
         return call
+
+    def _choose_path(self, call: _Request) -> None:
+        """Whether ``call`` runs in-process (``local``), goes to the engine, or
+        ``waits`` to know. While disconnected the last answer holds, so a
+        worker keeps serving itself. Every connection signs in anew, though:
+        this one may have a ``caller_context``, which only the engine states,
+        or fewer grants. So on a new connection the calls wait for its
+        ``functionregistered``. An engine says nothing when it does not allow
+        a registration: a function it has not confirmed in ``_LOCAL_WAIT_S``
+        is left to it, unless the confirmation still arrives. A call with
+        streams does not wait: they are its handler's to close once it
+        returned."""
+        call.waits = False
+        fn = self._functions.get(call.function_id)
+        state = fn.observe if fn is not None else None
+        if fn is None or fn.handler is None or not isinstance(state, FunctionObservers):
+            return
+        epoch = self._connection_epoch
+        # Read before `local_dispatch`, which is written first.
+        decided = state.local_dispatch_epoch == epoch
+        if not state.local_dispatch or call.namespace not in (None, state.namespace):
+            return
+        if self._is_open() and not decided:
+            # An engine without observe.v1 confirms nothing: it takes the call itself.
+            confirms = not self._registered_on_connection or FEATURE_OBSERVE_V1 in self._engine_features
+            in_time = time.monotonic() - self._connected_at < _LOCAL_WAIT_S
+            call.waits = confirms and in_time and not call.carries_streams
+            return
+        call.local = fn
+        call.state = state
+
+    def _hold(self, call: _Request) -> None:
+        """A call that waits works on its payload and metadata as the caller
+        passed them, whatever it makes of them meanwhile."""
+        fn = self._functions.get(call.function_id)
+        if fn is None or not cast(FunctionObservers, fn.observe).private:
+            call.payload = _clone_value(call.payload)
+            call.metadata = _clone_value(call.metadata)
+
+    async def _wait_for_path(self, call: _Request) -> None:
+        """SDK loop: waits until ``call`` has a path, for half its timeout at
+        most; then it goes to the engine."""
+        started = time.monotonic()
+        timeout = call.timeout_ms / 1000.0
+        while True:
+            if self._fatal_error is not None:
+                raise self._fatal_error
+            if not self._running:
+                raise InvocationError(code="SHUTDOWN", message="iii is shutting down", function_id=call.function_id)
+            self._choose_path(call)
+            until = min(started + timeout / 2, self._connected_at + _LOCAL_WAIT_S)
+            left = until - time.monotonic()
+            if not call.waits or left <= 0:
+                break
+            woken: asyncio.Future[None] = self._loop.create_future()
+            self._local_waiters.add(woken)
+            try:
+                await asyncio.wait_for(woken, left)
+            except asyncio.TimeoutError:
+                pass
+            finally:
+                self._local_waiters.discard(woken)
+        call.waits = False
+        call.timeout_ms = max(1, math.ceil((started + timeout - time.monotonic()) * 1000))
+
+    async def _call_once_decided(self, call: _Request) -> None:
+        """SDK loop: a void call that waits for its path, in the background."""
+        try:
+            await self._wait_for_path(call)
+            if call.local is not None:
+                await self._invoke_local_async(call)
+            else:
+                await self._invoke_remote_call(call)
+        except Exception as error:
+            log.error("Error invoking function %s: %r", call.function_id, error)
+
+    def _wake_local_calls(self) -> None:
+        """SDK loop: something ``_choose_path`` reads changes in this step of
+        the loop; the waiting calls ask again after it."""
+        for woken in self._local_waiters:
+            if not woken.done():
+                woken.set_result(None)
 
     async def _invoke_remote_call(self, call: _Request) -> Any:
         """A call through the engine (SDK loop). Each stream value in the payload gets

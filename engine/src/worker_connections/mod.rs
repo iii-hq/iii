@@ -23,6 +23,7 @@ use uuid::Uuid;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::{
     engine::Outbound,
@@ -459,6 +460,15 @@ pub struct WorkerConnection {
 pub type PendingReattach = (Uuid, Option<String>);
 
 impl WorkerConnection {
+    /// What the auth function said about this connection, as the functions it
+    /// calls see it in `caller.context`; `None` when it said nothing, or when
+    /// the connection never signed in.
+    pub(crate) fn caller_context(&self) -> Option<Arc<Value>> {
+        self.session
+            .as_ref()
+            .and_then(|session| session.caller_context.clone())
+    }
+
     /// Ends the session at once: aborts the writer, which fails the read
     /// loop's pending sends to it, and evicts the connection, so the read loop
     /// exits and runs the cleanup. A loop waiting on another connection's
@@ -884,6 +894,7 @@ mod tests {
             forbidden_functions: vec![],
             allow_function_registration: false,
             context: serde_json::json!({}),
+            caller_context: None,
             function_registration_prefix: None,
         };
         let worker = WorkerConnection::with_session(tx, session);

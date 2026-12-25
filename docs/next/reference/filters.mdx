@@ -42,6 +42,7 @@ A filter reads one document per call, with five roots:
   "caller": {
     "worker_id": "3f1c...",
     "worker_name": "billing",
+    "context": { "session_id": "chat-42" }, // only when the auth function returned one
     "function_id": "billing::close-invoice", // absent for top-level calls
     "invocation_id": "c3f...",
     "parent": { "worker_name": "api", "function_id": "api::checkout", "invocation_id": "77..." },

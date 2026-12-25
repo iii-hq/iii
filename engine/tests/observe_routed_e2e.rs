@@ -2578,14 +2578,17 @@ async fn only_the_same_principal_takes_over_a_suspended_observer() {
     });
     let t = spawn_engine_with(ObserversConfig::default(), Some(rbac)).await;
     let trusted = unrestricted_listener(&t).await;
-    in_process(
-        &t.engine,
-        "test::auth",
-        |input| match input["query_params"]["user"].as_array() {
-            Some(user) => json!({ "context": { "user": user } }),
-            None => json!({}),
-        },
-    );
+    in_process(&t.engine, "test::auth", |input| {
+        let query = &input["query_params"];
+        let mut answer = json!({});
+        if query["user"].is_array() {
+            answer["context"] = json!({ "user": query["user"] });
+        }
+        if query["chat"].is_array() {
+            answer["caller_context"] = json!({ "chat": query["chat"] });
+        }
+        answer
+    });
     let _host = host(&t, "host", true, &["api::orders", "api::sink"]).await;
     let spec = |id: &str| observer(id, json!({ "function_id": "api::orders" }), "api::sink");
     async fn leave(t: &TestEngine, client: Client) {
@@ -2622,6 +2625,23 @@ async fn only_the_same_principal_takes_over_a_suspended_observer() {
 
     let mut alice = connect_query(&t, "watcher", true, "user=alice").await;
     alice.observe_active(spec("users")).await;
+
+    // Two chats of one user are two principals. A `caller_context` alone
+    // makes none: it is for the functions called, not a grant.
+    let mut chat = connect_query(&t, "agent", true, "user=eve&chat=1").await;
+    chat.observe_active(spec("chat")).await;
+    leave(&t, chat).await;
+    let other = connect_query(&t, "agent", true, "user=eve&chat=2").await;
+    refused(&t, other, "chat", spec("chat")).await;
+    let mut back = connect_query(&t, "agent", true, "user=eve&chat=1").await;
+    back.observe_active(spec("chat")).await;
+    leave(&t, back).await;
+
+    let mut chat = connect_query(&t, "lone", true, "chat=3").await;
+    chat.observe_active(spec("lone")).await;
+    leave(&t, chat).await;
+    let again = connect_query(&t, "lone", true, "chat=3").await;
+    refused(&t, again, "lone", spec("lone")).await;
 }
 
 /// A reattach runs `rbac.on_observer_registration_function_id` again for each

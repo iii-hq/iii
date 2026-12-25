@@ -61,6 +61,15 @@ export const MAX_RUNNING_INVOCATION_MS = 10 * 60 * 1000
  */
 let current: ActiveInvocation | undefined
 
+/**
+ * What a call belongs to: the answers of {@link callContext},
+ * {@link callDepth} and {@link callLocalDepth} when it was made.
+ */
+export type CallOrigin = { context: ActiveInvocation | undefined; depth: number; localDepth: number }
+
+/** Set while a call that had to wait is made (see {@link callFrom}). */
+let origin: CallOrigin | undefined
+
 /** The public views handed out, so `withInvocation(view, fn)` restores the invocation they were taken from. */
 const views = new WeakMap<object, ActiveInvocation>()
 
@@ -138,6 +147,7 @@ export function trackDelivering(ctx: ActiveInvocation): () => void {
  */
 export function callContext(): ActiveInvocation | undefined {
   if (current) return current
+  if (origin) return origin.context
   const all = live()
   return all.length === 1 && (all[0].activation || delivering.has(all[0])) ? all[0] : undefined
 }
@@ -151,6 +161,7 @@ export function callContext(): ActiveInvocation | undefined {
  */
 export function callDepth(): number {
   if (current) return current.observe_depth
+  if (origin) return origin.depth
   let depth = 0
   for (const ctx of live()) if (ctx.observe_depth > depth) depth = ctx.observe_depth
   return depth
@@ -173,6 +184,7 @@ let unscopedLocalDepth: number | undefined
  */
 export function callLocalDepth(): number {
   if (current) return current.localDepth ?? 0
+  if (origin) return origin.localDepth
   if (unscopedLocalDepth === undefined) {
     let depth = 0
     for (const ctx of live()) if ((ctx.localDepth ?? 0) > depth) depth = ctx.localDepth ?? 0
@@ -209,13 +221,31 @@ export function enterInvocation<T>(ctx: ActiveInvocation | undefined, fn: () => 
 
 /** Runs `fn` synchronously inside `ctx` (`undefined`: outside any invocation). */
 export function runInContext<T>(ctx: ActiveInvocation | undefined, fn: () => T): T {
-  const previous = current
+  const previous = { current, origin }
   current = ctx
+  origin = undefined
   try {
     return fn()
   } finally {
-    current = previous
+    current = previous.current
+    origin = previous.origin
   }
+}
+
+/** What a call made now belongs to, for {@link callFrom}. */
+export function callOrigin(): CallOrigin {
+  return { context: callContext(), depth: callDepth(), localDepth: callLocalDepth() }
+}
+
+/**
+ * Makes a call that had to wait (`fn`, synchronously) as one from `from`,
+ * whatever runs on the page by now.
+ */
+export function callFrom<T>(from: CallOrigin, fn: () => T): T {
+  return runInContext(undefined, () => {
+    origin = from
+    return fn()
+  })
 }
 
 /** The public view of the current invocation. */

@@ -210,6 +210,7 @@ fn session_exposing_metadata(
         forbidden_functions: vec![],
         allow_function_registration: true,
         context: json!({}),
+        caller_context: None,
         function_registration_prefix: None,
     })
 }
