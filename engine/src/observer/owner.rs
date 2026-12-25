@@ -1304,18 +1304,31 @@ impl ObserverRegistry {
         key: &K,
         f: impl FnOnce(&Arc<FunctionEntry>, &mut OwnerSync, Option<Owner>) -> R,
     ) -> R {
+        let nothing = || Some(());
+        self.with_owner_sync_and(key, nothing, |entry, sync, owner, ()| f(entry, sync, owner))
+    }
+
+    /// As [`Self::with_owner_sync`], with one answer more that needs
+    /// `function_owners`: `try_read` waits for no lock, and gives `None` when
+    /// one it needs is held.
+    fn with_owner_sync_and<R, T, K: EntryKey + ?Sized>(
+        &self,
+        key: &K,
+        try_read: impl Fn() -> Option<T>,
+        f: impl FnOnce(&Arc<FunctionEntry>, &mut OwnerSync, Option<Owner>, T) -> R,
+    ) -> R {
         loop {
             let entry = self.entry_for(key);
             let Some(mut sync) = lock_if_live(&entry) else {
                 continue;
             };
-            match self.try_owner_of(key.key()) {
-                Some(owner) => return f(&entry, &mut sync, owner),
-                None => {
-                    drop(sync);
-                    std::thread::yield_now();
-                }
+            if let Some(owner) = self.try_owner_of(key.key())
+                && let Some(read) = try_read()
+            {
+                return f(&entry, &mut sync, owner, read);
             }
+            drop(sync);
+            std::thread::yield_now();
         }
     }
 
@@ -1898,7 +1911,20 @@ impl ObserverRegistry {
         }
         self.remember_runtime();
         let key: FnKey = (namespace.to_string(), function_id.to_string());
-        let announced = self.with_owner_sync(&key, |entry, sync, owner| {
+        let local = self.config().local_dispatch;
+        // Whether the seal of the host opens the function. Read under `sync`,
+        // as the owner is.
+        let seal_allows = || {
+            #[cfg(test)]
+            super::interleave::point();
+            let session = worker.session.as_ref();
+            match session.and_then(|session| session.fx_seal.as_ref()) {
+                Some(bond) if local => engine.try_sealed_allows(bond, Some(namespace), function_id),
+                Some(_) => Some(false),
+                None => Some(true),
+            }
+        };
+        let announced = self.with_owner_sync_and(&key, seal_allows, |entry, sync, owner, open| {
             // Under `sync`: a teardown that releases the function clears the
             // announcement under it too, so it cannot land between this check
             // and the announcement and leave one for a dead connection.
@@ -1945,17 +1971,17 @@ impl ObserverRegistry {
             // Late feature catch-up can race a same-owner replacement. Do
             // not sample permission before taking the announcement lock,
             // or grant it for a handler replaced during the policy/RBAC checks.
-            let checked = if self.config().local_dispatch {
+            let checked = if local {
                 engine.functions.get_handler(namespace, function_id)
             } else {
                 None
             };
             let local_dispatch = checked.is_some_and(|checked| {
-                !engine.function_has_policy(namespace, function_id)
+                open && !engine.function_has_policy(namespace, function_id)
                     && worker.session.as_ref().is_none_or(|session| {
                         (session.config.middleware_function_id.is_none()
                             || self.hosts_privately(namespace, function_id, worker.id))
-                            && engine.is_function_allowed(session, Some(namespace), function_id)
+                            && engine.rules_allow(session, Some(namespace), function_id)
                     })
                     && engine
                         .functions
