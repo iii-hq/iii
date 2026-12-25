@@ -275,12 +275,14 @@ fn outside_coverage(
     let Some(file) = file else {
         return String::new();
     };
-    // With a file of the source in the coverage, the start runs the source: nothing
-    // loaded the file of the type.
+    // With a file of the source of the same kind in the coverage, the start runs the
+    // source: nothing loaded the file of the type. A built `.js` file that the scan
+    // reads too does not say so for a `.ts` file.
+    let kind = |file: &str| file.rsplit('.').next().map(str::to_string);
     let mut source = plan.source.iter().flat_map(|files| files.keys());
     let built = [".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".jsx", ".tsx"];
     let built = match built.iter().any(|end| file.ends_with(end))
-        && !source.any(|file| coverage.files.contains_key(file))
+        && !source.any(|one| coverage.files.contains_key(one) && kind(one) == kind(file))
     {
         true => {
             ". A start that runs built files, as `tsc` output or a bundle, gives no coverage \
@@ -2465,7 +2467,7 @@ mod tests {
             functions: vec!["w::a".into()],
         };
         let judged = |source: &str, covered: &str| {
-            let hashes = [source, "src/index.ts"].map(|file| (file.into(), "sha".into()));
+            let hashes = [source, "src/index.ts", covered].map(|file| (file.into(), "sha".into()));
             let plan = Plan {
                 name: "w".into(),
                 source: Some(hashes.into_iter().collect()),
@@ -2515,6 +2517,9 @@ mod tests {
                  the source: start the worker from its source in the check"
             )
         );
+        // Built files in a folder that the scan reads are no start from the source.
+        let (_, other) = judged("src/a.ts", "build/index.js");
+        assert_eq!(other, text);
         let (plain_grade, plain) = judged("src/a.ts", "src/a.ts");
         assert_eq!(plain, first);
         assert_eq!(grade, plain_grade);
