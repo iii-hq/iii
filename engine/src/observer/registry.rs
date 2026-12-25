@@ -684,7 +684,7 @@ impl ObserverRegistry {
                 max_in_flight: max_in_flight.unwrap_or(config.default_max_in_flight).max(1),
                 max_queue: config.max_queue_per_observer,
             },
-            warnings: warnings.clone(),
+            warnings,
             observing: {
                 let (worker_name, namespace) = self.worker_identity(worker.id);
                 Observing {
@@ -721,7 +721,7 @@ impl ObserverRegistry {
         if let Some(hook) = hook {
             hook.await;
         }
-        let inserted = self.publish(&observer, worker.id, warnings, replacing.as_ref());
+        let inserted = self.publish(&observer, worker.id, replacing.as_ref());
         if !inserted {
             // The suspended observer's connection came back meanwhile, or
             // another `observe` created the id first.
@@ -773,7 +773,8 @@ impl ObserverRegistry {
 
     /// Makes `observer` visible to every index, queues its `observeresult`
     /// and calls `engine::on-observers-changed` with the state it was created
-    /// in, before any transition can be reported.
+    /// in, before any transition can be reported: at once, or, when it is
+    /// `active`, once it is in its function's active set.
     ///
     /// With `replacing`, a suspended observer of the same worker under the
     /// same id (decision 51), the id passes from that observer to this one
@@ -785,7 +786,6 @@ impl ObserverRegistry {
         self: &Arc<Self>,
         observer: &Arc<Observer>,
         connection: Uuid,
-        warnings: Vec<String>,
         replacing: Option<&Arc<Observer>>,
     ) -> bool {
         let replaced = replacing.and_then(|previous| {
@@ -795,48 +795,29 @@ impl ObserverRegistry {
         // Under the status lock, which a transition takes: it is reported
         // after these, and a disposal, which finds the observer by its id,
         // finds its index entries too.
-        let published = observer.with_initial_state(
-            self,
-            || {
-                let took_id = match self.by_id.entry(ById(observer.clone())) {
-                    dashmap::mapref::entry::Entry::Occupied(held) => {
-                        // The observer just disposed stays in `by_id` until it
-                        // is settled below.
-                        let took = replaced
-                            .as_ref()
-                            .is_some_and(|(previous, _)| Arc::ptr_eq(&held.key().0, previous));
-                        if took {
-                            held.replace_entry(());
-                        }
-                        took
+        let published = observer.with_initial_state(self, connection, || {
+            let took_id = match self.by_id.entry(ById(observer.clone())) {
+                dashmap::mapref::entry::Entry::Occupied(held) => {
+                    // The observer just disposed stays in `by_id` until it
+                    // is settled below.
+                    let took = replaced
+                        .as_ref()
+                        .is_some_and(|(previous, _)| Arc::ptr_eq(&held.key().0, previous));
+                    if took {
+                        held.replace_entry(());
                     }
-                    dashmap::mapref::entry::Entry::Vacant(vacant) => {
-                        vacant.insert(());
-                        true
-                    }
-                };
-                if took_id {
-                    self.index(observer, connection);
+                    took
                 }
-                took_id
-            },
-            |state, reason| {
-                self.state_counts.enter(state);
-                // The engine hears nothing about the observers it owns.
-                if !observer.is_engine_owned() {
-                    self.notify(
-                        connection,
-                        Message::ObserveResult {
-                            id: observer.id.clone(),
-                            state: state.clone(),
-                            error: None,
-                            warnings,
-                        },
-                    );
+                dashmap::mapref::entry::Entry::Vacant(vacant) => {
+                    vacant.insert(());
+                    true
                 }
-                self.observer_changed(observer, state, reason)
-            },
-        );
+            };
+            if took_id {
+                self.index(observer, connection);
+            }
+            took_id
+        });
         if let Some((previous, transition)) = replaced {
             self.settle(previous, transition);
         }
@@ -851,7 +832,9 @@ impl ObserverRegistry {
         self.attach_to_function(observer);
         // Whatever state it reached since its creation: a transition made
         // before it joined its function found it in no active set.
+        let untold = observer.untold();
         self.refresh_observer(observer);
+        self.tell_joined(observer, untold);
         true
     }
 

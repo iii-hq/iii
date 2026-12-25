@@ -22,6 +22,8 @@
 //!   `configuration::on-updated`, ...).
 //! - `engine_owned`: observers the engine creates for its own modules.
 
+#[cfg(test)]
+mod activation_race_tests;
 pub mod builtins;
 mod config;
 mod context;

@@ -1108,6 +1108,15 @@ impl Evaluation {
             .iter()
             .filter(|observer| self.matching.concerns(observer))
     }
+
+    /// Takes `observer` out of the ones it may activate, if it is one.
+    pub(super) fn leave_out(&mut self, observer: &Arc<Observer>) {
+        if *self.set.function == *observer.function
+            && let Some(seq) = observer.seq()
+        {
+            self.set = Arc::new(self.set.without(observer, seq));
+        }
+    }
 }
 
 /// An observer's in-flight slot. Released on drop unless handed on, so a

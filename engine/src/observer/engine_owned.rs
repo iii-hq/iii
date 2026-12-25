@@ -230,7 +230,7 @@ impl ObserverRegistry {
             },
             function: self.function_key(function),
         }));
-        if !self.publish(&observer, ENGINE_CONNECTION, Vec::new(), None) {
+        if !self.publish(&observer, ENGINE_CONNECTION, None) {
             return Err(ErrorBody::new(
                 observe_codes::OBSERVER_ID_CONFLICT,
                 format!("observer `{}` was created concurrently", observer.id),

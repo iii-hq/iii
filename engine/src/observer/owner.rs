@@ -815,7 +815,7 @@ impl ActiveSet {
     }
 
     /// This set without `observer`, filed under `seq`.
-    fn without(&self, observer: &Arc<Observer>, seq: u64) -> Self {
+    pub(super) fn without(&self, observer: &Arc<Observer>, seq: u64) -> Self {
         let Some(observers) = self.observers.removed(seq) else {
             return self.copy();
         };
@@ -1638,6 +1638,7 @@ impl ObserverRegistry {
             }
             let options = entry.options();
             let mut disposed = Vec::new();
+            let mut joining = Vec::new();
             for observer in entry.observers() {
                 observer.cancel_ack_timer();
                 if registered
@@ -1658,16 +1659,20 @@ impl ObserverRegistry {
                 } else {
                     self.transition(&observer, update)
                 };
-                if let Some(transition) = transition
-                    && self
-                        .settle_deferring_refresh(&observer, transition)
-                        .disposed
-                {
-                    disposed.push(observer);
+                if let Some(transition) = transition {
+                    let settled = self.settle_deferring_refresh(&observer, transition);
+                    if settled.disposed {
+                        disposed.push(observer);
+                    } else if settled.untold.is_some() {
+                        joining.push((observer, settled.untold));
+                    }
                 }
             }
             // Activeness may have changed with the new registration.
             self.refresh_active(&key);
+            for (observer, untold) in &joining {
+                self.tell_joined(observer, *untold);
+            }
             for observer in &disposed {
                 self.forget(observer);
             }
@@ -1680,6 +1685,7 @@ impl ObserverRegistry {
             .map(|held| held.iter().map(|held| held.0.clone()).collect())
             .unwrap_or_default();
         let mut changed = Vec::new();
+        let mut untold = Vec::new();
         let mut disposed = Vec::new();
         for observer in &targeting {
             // A different worker may now host the target: it gets the
@@ -1704,6 +1710,7 @@ impl ObserverRegistry {
                 let settled = self.settle_deferring_refresh(observer, transition);
                 if settled.refresh {
                     changed.push(observer.clone());
+                    untold.push(settled.untold);
                 }
                 if settled.disposed {
                     disposed.push(observer);
@@ -1712,6 +1719,9 @@ impl ObserverRegistry {
         }
         // Their functions' sets change once each.
         self.refresh_observers(&changed);
+        for (observer, untold) in changed.iter().zip(untold) {
+            self.tell_joined(observer, untold);
+        }
         if registered {
             for observer in &targeting {
                 self.settle_withheld(observer);
