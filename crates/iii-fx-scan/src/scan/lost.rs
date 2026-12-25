@@ -13,12 +13,23 @@
 //! for (const item of items)    the code of another function can run `save`
 //! ```
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::given::callees;
 use super::{At, Scanner, span_of};
 use crate::lang::{Bound, Lang, Span};
 use crate::tree::{N, called, within};
+
+/// The parameters with a function that the scan does not follow to its end.
+#[derive(Default)]
+pub(super) struct AllLost<'a> {
+    pub(super) all: Vec<Lost<'a>>,
+    /// The code that reads each place that has a value.
+    readers: Vec<Vec<At<'a>>>,
+    /// What a parameter gets: from the callers, and from the decorators (see
+    /// [`Scanner::kept_by_decorators`]).
+    given: Vec<[Vec<Given<'a>>; 2]>,
+}
 
 /// A parameter with a function that the scan does not follow to its end.
 pub(super) struct Lost<'a> {
@@ -27,16 +38,30 @@ pub(super) struct Lost<'a> {
     /// The parameter.
     pub(super) name: String,
     owner: N<'a>,
-    /// What the callers give.
-    given: Vec<At<'a>>,
-    /// What the decorators give: see [`Scanner::kept_by_decorators`].
-    decorated: Vec<At<'a>>,
-    /// The code that reads the place that has the value.
-    readers: Vec<At<'a>>,
+    /// See [`AllLost::given`].
+    given: usize,
+    /// See [`AllLost::readers`].
+    place: Option<usize>,
+}
+
+/// A function or a class that a parameter gets.
+struct Given<'a> {
+    at: At<'a>,
+    is_class: bool,
+}
+
+/// A function with a parameter, and the names in its code.
+struct Inside<'a> {
+    at: At<'a>,
+    uses: HashMap<String, Vec<N<'a>>>,
+    /// The values that the code gives a name.
+    values: HashMap<String, Vec<N<'a>>>,
+    /// How many parts the code has.
+    size: usize,
 }
 
 /// The place that has a value: a variable of a scope, or a member.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct Holder {
     scope: Option<Span>,
     name: String,
@@ -97,8 +122,14 @@ const PARTS: [&str; 5] = ["concat", "get", "setdefault", "slice", "values"];
 /// How far the scan looks for the place that has a value.
 const MOST_STEPS: usize = 16;
 
+/// The most reasons that a function has: more of them do not change its grade.
+const MOST_REASONS: usize = 5;
+
 /// The members of a list that say nothing about the functions in it.
 const COUNTS: [&str; 6] = ["clear", "delete", "discard", "has", "length", "size"];
+/// The ones of one language only: `routes.index` in JavaScript can be a function of the worker.
+const COUNTS_JS: [&str; 2] = ["includes", "indexOf"];
+const COUNTS_PY: [&str; 3] = ["count", "index", "remove"];
 
 /// Each of these reads its value as data, or runs it now.
 const READS: [&str; 24] = [
@@ -131,8 +162,8 @@ const READS: [&str; 24] = [
 impl<'a> Scanner<'a> {
     /// The parameters that get a function and that the scan does not follow to their end.
     /// `registrations`: the calls that register a function.
-    pub(super) fn lost(&self, registrations: &HashSet<Span>) -> Vec<Lost<'a>> {
-        let mut out: Vec<Lost> = Vec::new();
+    pub(super) fn lost(&self, registrations: &HashSet<Span>) -> AllLost<'a> {
+        let mut out = AllLost::default();
         let mut holders: Vec<Option<Holder>> = Vec::new();
         let by_decorators = self.kept_by_decorators();
         let mut owners = self.called_functions();
@@ -145,7 +176,13 @@ impl<'a> Scanner<'a> {
                 break;
             }
             let mut by_decorator = by_decorators.get(&span_of(file, owner));
-            for (name, is_rest) in self.given_names(file, owner) {
+            let params = self.given_names(file, owner);
+            if params.is_empty() {
+                continue;
+            }
+            let inside = Inside::new((file, owner));
+            self.scopes[file].step(inside.size);
+            for (name, is_rest) in params {
                 let decorated = match ["self", "cls"].contains(&name.as_str()) {
                     true => None,
                     false => by_decorator.take(),
@@ -157,8 +194,8 @@ impl<'a> Scanner<'a> {
                     if !seen.insert((text.clone(), is_rest)) {
                         continue;
                     }
-                    for at in self.uses_of(file, owner, &text, scope) {
-                        match self.goes((file, owner), at, is_rest, registrations) {
+                    for at in self.uses_of(&inside, &text, scope) {
+                        match self.goes(&inside, at, is_rest, registrations) {
                             Goes::Known => {}
                             // An inner function gives it to other code, and a reach with that
                             // function has the value (see `Scanner::captured_by`).
@@ -174,7 +211,7 @@ impl<'a> Scanner<'a> {
                     }
                 }
                 let first = found.first().and_then(|_| {
-                    let uses = self.uses_of(file, owner, &name, None);
+                    let uses = self.uses_of(&inside, &name, None);
                     uses.first().copied()
                 });
                 let given = first.map(|first| self.functions_for((file, first)));
@@ -184,24 +221,33 @@ impl<'a> Scanner<'a> {
                     continue;
                 }
                 for (at, holder) in found {
-                    out.push(Lost {
+                    out.all.push(Lost {
                         at: (file, at),
                         name: name.clone(),
                         owner,
-                        given: given.clone(),
-                        decorated: decorated.clone(),
-                        readers: vec![],
+                        given: out.given.len(),
+                        place: None,
                     });
                     holders.push(holder);
                 }
+                let is_class = |at: At<'a>| self.langs[at.0].is_class(at.1);
+                let with_kind = |at: At<'a>| Given {
+                    at,
+                    is_class: is_class(at),
+                };
+                self.scopes[file].step(given.len() + decorated.len());
+                let given = [given, decorated].map(|of| of.into_iter().map(with_kind).collect());
+                out.given.push(given);
             }
         }
         let readers = self.readers(holders.iter().flatten().cloned().collect());
-        for (lost, holder) in out.iter_mut().zip(holders) {
-            let of = holder.and_then(|holder| readers.get(&holder));
-            let own = |at: &&At<'a>| !(at.0 == lost.at.0 && within(at.1, lost.statement()));
-            lost.readers = of.into_iter().flatten().filter(own).copied().collect();
+        let places: HashMap<&Holder, usize> = (readers.keys().enumerate())
+            .map(|(at, of)| (of, at))
+            .collect();
+        for (lost, holder) in out.all.iter_mut().zip(&holders) {
+            lost.place = holder.as_ref().and_then(|of| places.get(of).copied());
         }
+        out.readers = readers.into_values().collect();
         out
     }
 
@@ -240,24 +286,22 @@ impl<'a> Scanner<'a> {
         out
     }
 
-    /// The uses of the name `name` in `owner`: the ones of its parameter, or of a variable of
+    /// The uses of the name `name` in the function: the ones of its parameter, or of a variable of
     /// `scope`.
-    fn uses_of(&self, file: usize, owner: N<'a>, name: &str, scope: Option<N<'a>>) -> Vec<N<'a>> {
+    fn uses_of(&self, inside: &Inside<'a>, name: &str, scope: Option<N<'a>>) -> Vec<N<'a>> {
+        let (file, owner) = inside.at;
         let (lang, scopes) = (self.langs[file], &self.scopes[file]);
-        let is_it = |node: &N<'a>| {
-            node.is(&["identifier", "shorthand_property_identifier"])
-                && node.text() == name
-                && match scope {
-                    None => lang
-                        .function_of(scopes, *node)
-                        .is_some_and(|of| of.same(owner)),
-                    Some(scope) => {
-                        let of = lang.scope_of(scopes, *node);
-                        of.is_none_or(|of| of.same(scope))
-                    }
-                }
+        let is_it = |node: &&N<'a>| match scope {
+            None => lang
+                .function_of(scopes, **node)
+                .is_some_and(|of| of.same(owner)),
+            Some(scope) => {
+                let of = lang.scope_of(scopes, **node);
+                of.is_none_or(|of| of.same(scope))
+            }
         };
-        owner.walk().filter(is_it).collect()
+        let uses = inside.uses.get(name).into_iter().flatten();
+        uses.filter(is_it).copied().collect()
     }
 
     /// The code is in `function`, and in no function in it.
@@ -266,15 +310,16 @@ impl<'a> Scanner<'a> {
         around.is_none_or(|around| around.same(function))
     }
 
-    /// Where the code of `owner` gives the value of `node`. `is_list`: the function is in a list
-    /// there.
+    /// Where the code of the function gives the value of `node`. `is_list`: the function is in a
+    /// list there.
     fn goes(
         &self,
-        (file, owner): At<'a>,
+        inside: &Inside<'a>,
         mut node: N<'a>,
         mut is_list: bool,
         registrations: &HashSet<Span>,
     ) -> Goes<'a> {
+        let file = inside.at.0;
         let lang = self.langs[file];
         if !is_list && !lang.can_run(&self.scopes[file], node) {
             return Goes::Known;
@@ -290,13 +335,7 @@ impl<'a> Scanner<'a> {
                 "conditional_expression" if up.named().get(1).is_some_and(|of| of.same(node)) => {
                     return Goes::Known;
                 }
-                "binary_expression"
-                    if ["??", "||", "&&"].contains(
-                        &up.field("operator")
-                            .map(N::text)
-                            .unwrap_or_default()
-                            .as_str(),
-                    ) => {}
+                "binary_expression" if ["??", "||", "&&"].contains(&operator(up).as_str()) => {}
                 "as_expression"
                 | "await"
                 | "await_expression"
@@ -320,7 +359,7 @@ impl<'a> Scanner<'a> {
                     let at = values.iter().position(|of| of.same(node));
                     match at.and_then(|at| names.get(at)) {
                         Some(name) if names.len() == values.len() && !is_list => {
-                            return self.goes_to((file, owner), *name, false);
+                            return self.goes_to(inside, *name, false);
                         }
                         _ => is_list = true,
                     }
@@ -337,7 +376,7 @@ impl<'a> Scanner<'a> {
                         Some((object, name)) => (Some(object), name),
                         None => (None, callee.map(N::text).unwrap_or_default()),
                     };
-                    let holder = object.and_then(|object| self.holder((file, owner), object));
+                    let holder = object.and_then(|object| self.holder(inside, object));
                     // Also when the worker has a method with the name: `this.items.add(put)`.
                     let is_other = object.is_some_and(|object| !self.is_object(file, object));
                     if is_other && KEEPS.contains(&name.as_str()) {
@@ -391,9 +430,7 @@ impl<'a> Scanner<'a> {
                         Some(name) if is_of_library && !is_list && name.kind() == "identifier" => {
                             Goes::Known
                         }
-                        Some(name) if !name.same(node) => {
-                            self.goes_to((file, owner), name, is_list)
-                        }
+                        Some(name) if !name.same(node) => self.goes_to(inside, name, is_list),
                         _ => Goes::Known,
                     };
                 }
@@ -436,15 +473,15 @@ impl<'a> Scanner<'a> {
     }
 
     /// The code gives the value to `to`: a name, a member or a pattern.
-    fn goes_to(&self, owner: At<'a>, to: N<'a>, is_list: bool) -> Goes<'a> {
+    fn goes_to(&self, inside: &Inside<'a>, to: N<'a>, is_list: bool) -> Goes<'a> {
         let is_name = to.is(&["private_property_identifier", "property_identifier"]);
         match to.kind() {
-            _ if is_list => Goes::Lost(self.holder(owner, to)),
+            _ if is_list => Goes::Lost(self.holder(inside, to)),
             "identifier" => Goes::Variable(to),
             // `const { put } = deps`
             "object_pattern" => Goes::Known,
-            _ if is_name || self.langs[owner.0].member_key(to).is_some() => Goes::Known,
-            _ => Goes::Lost(self.holder(owner, to)),
+            _ if is_name || self.langs[inside.at.0].member_key(to).is_some() => Goes::Known,
+            _ => Goes::Lost(self.holder(inside, to)),
         }
     }
 
@@ -467,8 +504,9 @@ impl<'a> Scanner<'a> {
     }
 
     /// The place that has `object`: `items` of `items[0]`, and `subs` of `this.subs.get(name)`, also
-    /// through a variable of `owner`.
-    fn holder(&self, (file, owner): At<'a>, object: N<'a>) -> Option<Holder> {
+    /// through a variable of the function.
+    fn holder(&self, inside: &Inside<'a>, object: N<'a>) -> Option<Holder> {
+        let (file, owner) = inside.at;
         let (lang, scopes) = (self.langs[file], &self.scopes[file]);
         let mut todo = vec![object];
         for _ in 0..MOST_STEPS {
@@ -490,14 +528,9 @@ impl<'a> Scanner<'a> {
                         Some(Bound::Value(value, _)) => Some(value),
                         // `let list = all.get(name)`, and then `if (!list) { list = []; .. }`
                         Some(Bound::Other) => {
-                            let name = object.text();
-                            let is_it = |of: &N<'a>| {
-                                let to = of.field("left").or(of.field("name"));
-                                to.is_some_and(|to| to.text() == name)
-                            };
-                            let values = owner.walk().filter(is_it);
-                            let value = |of: N<'a>| of.field("right").or(of.field("value"));
-                            let mut values: Vec<_> = values.filter_map(value).collect();
+                            let values = inside.values.get(&object.text());
+                            let values = values.into_iter().flatten().take(MOST_STEPS);
+                            let mut values: Vec<_> = values.copied().collect();
                             values.reverse();
                             todo.extend(values);
                             None
@@ -537,8 +570,11 @@ impl<'a> Scanner<'a> {
         };
         if let Some((_, name)) = lang.member(up) {
             let name = name.as_str();
-            let is_keys = lang == Lang::Python && name == "keys";
-            return is_keys || COUNTS.contains(&name) || KEEPS.contains(&name);
+            let is_of_lang = match lang {
+                Lang::Python => name == "keys" || COUNTS_PY.contains(&name),
+                _ => COUNTS_JS.contains(&name),
+            };
+            return is_of_lang || COUNTS.contains(&name) || KEEPS.contains(&name);
         }
         // A list gives its functions there, and a dictionary gives its names.
         let is_dictionary = || {
@@ -558,6 +594,74 @@ impl<'a> Scanner<'a> {
             Some("list" | "set" | "sorted" | "tuple") => is_dictionary(),
             _ => false,
         }
+    }
+
+    /// The code only writes the place, or gets no function of it: `items.push(put)`,
+    /// `items[name] = put`, `items.get(name).push(put)`, `items = [...items, put]`.
+    fn is_only_written(&self, file: usize, place: N<'a>) -> bool {
+        let lang = self.langs[file];
+        // The code uses a part of the place: `items = items[0]` reads it.
+        let mut is_part = false;
+        let mut node = place;
+        while let Some(up) = node.parent() {
+            if self.is_count(file, node) {
+                return true;
+            }
+            let is = |field: &str| up.field(field).is_some_and(|of| of.same(node));
+            node = match up.kind() {
+                "binary_expression" if !["??", "||", "&&"].contains(&operator(up).as_str()) => {
+                    return true;
+                }
+                "comparison_operator"
+                | "delete_statement"
+                | "expression_statement"
+                | "if_statement"
+                | "not_operator"
+                | "unary_expression"
+                | "while_statement" => {
+                    return true;
+                }
+                "augmented_assignment_expression" if is("left") => up,
+                "assignment"
+                | "assignment_expression"
+                | "augmented_assignment"
+                | "variable_declarator" => {
+                    let to = up.field("left").or(up.field("name"));
+                    let is_own = |to: N| !is_part && to.text() == place.text();
+                    return to.is_some_and(|to| to.same(node) || is_own(to));
+                }
+                "array"
+                | "binary_expression"
+                | "list"
+                | "list_splat"
+                | "parenthesized_expression"
+                | "spread_element" => up,
+                "subscript" if is("value") => {
+                    is_part = true;
+                    up
+                }
+                "subscript_expression" if is("object") => {
+                    is_part = true;
+                    up
+                }
+                _ => {
+                    let part = lang.member(up).filter(|(object, _)| object.same(node));
+                    let part = part.filter(|(_, name)| PARTS.contains(&name.as_str()));
+                    let call = part.and_then(|_| up.parent());
+                    let call = call.filter(|call| {
+                        call.is(lang.call_types()) && called(*call).is_some_and(|of| of.same(up))
+                    });
+                    match call {
+                        Some(call) => {
+                            is_part = true;
+                            call
+                        }
+                        None => return false,
+                    }
+                }
+            };
+        }
+        false
     }
 
     /// The code that reads each of these places.
@@ -614,20 +718,17 @@ impl<'a> Scanner<'a> {
                     }
                     None => continue,
                 }
+                scopes.step(places.len());
                 places.retain(|holder| holders.contains(holder));
                 if places.is_empty() {
                     continue;
                 }
                 let up = node.parent();
-                let is_written = up.is_some_and(|up| {
-                    let is = |field: &str| up.field(field).is_some_and(|of| of.same(node));
-                    is("left") || is("name")
-                });
                 // `rows.map(..)` does not read a list with the name `map`.
                 let is_called = up.is_some_and(|up| {
                     up.is(lang.call_types()) && called(up).is_some_and(|of| of.same(node))
                 });
-                if !is_written && !is_called && !self.is_count(file, node) {
+                if !is_called && !self.is_only_written(file, node) {
                     for holder in places {
                         out.entry(holder).or_default().push((file, node));
                     }
@@ -638,30 +739,121 @@ impl<'a> Scanner<'a> {
     }
 }
 
-impl<'a> Lost<'a> {
-    /// The statement that keeps the value.
-    fn statement(&self) -> N<'a> {
-        let mut node = self.at.1;
-        while let Some(up) = node
-            .parent()
-            .filter(|_| !node.kind().ends_with("_statement"))
-        {
-            node = up;
+/// `??` of `a ?? b`
+fn operator(node: N) -> String {
+    node.field("operator").map(N::text).unwrap_or_default()
+}
+
+impl<'a> Inside<'a> {
+    fn new((file, function): At<'a>) -> Self {
+        let (mut uses, mut values, mut size) = (HashMap::new(), HashMap::new(), 0);
+        let add = |to: &mut HashMap<String, Vec<N<'a>>>, name: N<'a>, node: N<'a>| {
+            to.entry(name.text()).or_default().push(node);
+        };
+        for node in function.walk() {
+            size += 1;
+            if node.is(&["identifier", "shorthand_property_identifier"]) {
+                add(&mut uses, node, node);
+            }
+            let to = node.field("left").or(node.field("name"));
+            let value = node.field("right").or(node.field("value"));
+            if let (Some(to), Some(value)) = (to.filter(|to| to.kind() == "identifier"), value) {
+                add(&mut values, to, value);
+            }
         }
-        node
+        Inside {
+            at: (file, function),
+            uses,
+            values,
+            size,
+        }
+    }
+}
+
+impl<'a> AllLost<'a> {
+    /// The work of [`Self::of`] for one function.
+    pub(super) fn size(&self) -> usize {
+        let readers = self.readers.iter().map(Vec::len);
+        let given = self.given.iter().flatten().map(Vec::len);
+        self.all.len() + readers.chain(given).sum::<usize>()
     }
 
-    /// A function with the code of `reached` can run the value, and the scan does not say so.
-    pub(super) fn is_in(&self, reached: &[At<'a>], is_class: impl Fn(At<'a>) -> bool) -> bool {
-        let (file, owner) = (self.at.0, self.owner);
-        let has = |at: &At<'a>| reached.iter().any(|of| of.0 == at.0 && within(at.1, of.1));
-        let is_new = |given: &At<'a>| match is_class(*given) {
-            true => !(reached.iter()).any(|of| of.0 == given.0 && within(of.1, given.1)),
-            false => !has(given),
+    /// The first ones of `all` that a function with the code of `reached` can run, when the scan
+    /// does not say so.
+    pub(super) fn of(&self, reached: &[At<'a>]) -> Vec<usize> {
+        if self.all.is_empty() {
+            return vec![];
+        }
+        let reached = Reached::new(reached);
+        let is_new = |given: &Given<'a>| match given.is_class {
+            true => !reached.has_part_of(given.at, false),
+            false => !reached.has(given.at),
         };
-        let is_inner = |of: &At<'a>| of.0 == file && !of.1.same(owner) && within(of.1, owner);
-        let is_read = self.readers.iter().any(has);
-        let is_kept = is_read || reached.iter().any(is_inner);
-        is_kept && self.given.iter().any(is_new) || is_read && self.decorated.iter().any(is_new)
+        let is_read = |readers: &Vec<At<'a>>| readers.iter().any(|at| reached.has(*at));
+        let read: Vec<bool> = self.readers.iter().map(is_read).collect();
+        let new = self.given.iter();
+        let new: Vec<[bool; 2]> = new
+            .map(|of| [0, 1].map(|by| of[by].iter().any(is_new)))
+            .collect();
+        let is_lost = |lost: &Lost<'a>| {
+            let is_read = lost.place.is_some_and(|place| read[place]);
+            let [by_caller, by_decorator] = new[lost.given];
+            by_caller && (is_read || reached.has_part_of((lost.at.0, lost.owner), true))
+                || by_decorator && is_read
+        };
+        let all = self.all.iter().enumerate();
+        let lost = all.filter(|(_, lost)| is_lost(lost)).map(|(at, _)| at);
+        lost.take(MOST_REASONS).collect()
+    }
+}
+
+/// The code that a function reaches, for a fast look at one place. Two parts of a file have no part
+/// in common, or one is in the other one.
+struct Reached {
+    /// The parts in each file, from the first one to the last one.
+    parts: HashMap<usize, Vec<(usize, usize)>>,
+    /// The ones that are in no other part.
+    outer: HashMap<usize, Vec<(usize, usize)>>,
+}
+
+impl Reached {
+    fn new(reached: &[At]) -> Self {
+        let mut parts: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+        for (file, node) in reached {
+            let of = parts.entry(*file).or_default();
+            of.push((node.start(), node.end()));
+        }
+        let mut outer: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+        for (file, parts) in &mut parts {
+            parts.sort_unstable();
+            parts.dedup();
+            let outer = outer.entry(*file).or_default();
+            for part in parts {
+                match outer.last_mut() {
+                    Some(last) if part.0 == last.0 => last.1 = last.1.max(part.1),
+                    Some(last) if part.0 < last.1 => {}
+                    _ => outer.push(*part),
+                }
+            }
+        }
+        Reached { parts, outer }
+    }
+
+    /// The node is in a part.
+    fn has(&self, (file, node): At) -> bool {
+        self.outer.get(&file).is_some_and(|outer| {
+            let after = outer.partition_point(|part| part.0 <= node.start());
+            after > 0 && node.end() <= outer[after - 1].1
+        })
+    }
+
+    /// A part is in the node. `is_other`: and is not the node itself.
+    fn has_part_of(&self, (file, node): At, is_other: bool) -> bool {
+        let of = (node.start(), node.end());
+        self.parts.get(&file).is_some_and(|parts| {
+            let first = parts.partition_point(|part| part.0 < of.0);
+            let mut parts = parts[first..].iter().take_while(|part| part.0 < of.1);
+            parts.any(|part| part.1 <= of.1 && !(is_other && *part == of))
+        })
     }
 }

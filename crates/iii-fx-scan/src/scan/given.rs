@@ -277,6 +277,7 @@ impl<'a> Scanner<'a> {
                 .then(|| of.field("type"))
         };
         let nodes = owner.field("parameters").map(N::named).unwrap_or_default();
+        self.scopes[file].step(params.len() + nodes.len());
         let stated = nodes.iter().find_map(stated).flatten();
         let is_typed = stated.is_some_and(|stated| self.is_data(lang, stated));
         let place = match params.iter().find(|param| is_it(&param.name)) {
@@ -487,9 +488,11 @@ impl<'a> Scanner<'a> {
         for &(file, call, skip) in calls {
             let arguments = call.field("arguments");
             let arguments = arguments.map(|of| of.named_without(&["comment"]));
+            let arguments = arguments.unwrap_or_default();
+            self.scopes[file].step(arguments.len());
             let mut at = 0;
             let mut is_open = false;
-            for argument in arguments.unwrap_or_default().into_iter().skip(skip) {
+            for argument in arguments.into_iter().skip(skip) {
                 match argument.kind() {
                     "keyword_argument" => {
                         let name = argument.field("name").map(N::text);

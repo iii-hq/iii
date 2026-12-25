@@ -71,7 +71,9 @@ check ended.
 | `not_seen`    | array   | What the check did not see, one text for each table or file (see below). For the calls that did not run: at most 20 lines, and then the number of the others. Not empty: at most `declared`. |
 
 In `list`, a function also has `not_counted`: the lines of its `not_reached` that ran in a case and do not
-count for it, in the same form. It is absent when there is none.
+count for it, in the same form. It is absent when there is none. It also has `lines`: the lines that
+ran in its own cases, in the same form. It is absent when no line ran in them, as when the engine
+refused each of these cases. Then the cases of the functions that call it are the proof.
 
 `grade` and `not_reached` read the coverage of each whole run of the worker: its start and each case.
 A line of the function that ran only at the start counts as run when it is code of the registration,
@@ -2427,7 +2429,7 @@ store::on-secret  ────────────────────�
 | `http`     | `host`, `port` | Optional match: `method`, `path`, `query` (object), `body`. An object or array `body` matches when the request JSON has its keys. | `status` (default `200`), `headers`, `body` (text as is, other values as JSON). `Content-Type` defaults to `text/plain` or `application/json`.                                 |
 | `tcp`      | `host`, `port` | `data` (text) or `base64`: the bytes the connection starts with.                                                                  | `data` or `base64`: the bytes sent back.                                                                                                                                       |
 | `function` | `function`     | Optional `payload`: the payload to match.                                                                                         | `result`, or `error` with `code` and `message` (default `MOCK` and `an error of a mock`). `caller_id`: see below.                                                              |
-| `file`     | `path`         | None.                                                                                                                             | `content`: text as is, other values as JSON. The file is in the VM for the run with mocks only: the check removes it before the run without mocks and after the run with them. |
+| `file`     | `path`         | None.                                                                                                                             | `content`: text as is, other values as JSON. The file is in the VM for the run with mocks only: the check removes it before the run without mocks and after the run with them. The folders that it makes for the file stay: the later cases of the same [run](#runs) see them. Put a case for a missing folder before the case with the mock, or in a run of its own. |
 
 - `request` and `response` are objects when present.
 - `port` is an integer or its text, from 1 to 65535.

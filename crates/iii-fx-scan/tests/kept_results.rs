@@ -1347,6 +1347,9 @@ fn the_place_that_keeps_a_function() {
     // The method of the worker has the name of the one of the list.
     let bus = "class Bus {\n  subs = new Set<any>()\n  add(put: any) {\n    this.subs.add(put)\n  }\n  emit(x: any) {\n    for (const sub of this.subs) sub(x)\n  }\n}\nconst bus = new Bus()\nbus.add(bad)";
     let cache = "class Cache {\n  set(key: any, value: any) {}\n}\nclass Bus {\n  subs = new Map<any, any>()\n  on(name: any, put: any) {\n    this.subs.set(name, put)\n  }\n  emit(x: any) {\n    this.subs.get(x.name)(x)\n  }\n}\nconst bus = new Bus()\nbus.on('a', bad)";
+    // A function with no statement.
+    let arrow = "const all: any[] = []\nconst on = (put: any) => all.push(put)\non(bad)";
+    let field = "class Bus {\n  subs: any[] = []\n  on = (put: any) => this.subs.push(put)\n  emit(x: any) {\n    this.subs[0](x)\n  }\n}\nconst bus = new Bus()\nbus.on(bad)";
     // The caller gives another name.
     let named = "const handlers = { save: bad }\nconst all: any[] = []\nfunction on(put: any) {\n  all.push(put)\n}\non(handlers.save)";
     // The code gets the list, or makes it.
@@ -1354,6 +1357,8 @@ fn the_place_that_keeps_a_function() {
     let typescript = [
         (bus, "bus.emit(x)"),
         (cache, "bus.emit(x)"),
+        (arrow, "all[0](x)"),
+        (field, "bus.emit(x)"),
         (named, "all[0](x)"),
         (made, "subs.get(x.name)[0](x)"),
     ];
@@ -1377,18 +1382,71 @@ fn the_place_that_keeps_a_function() {
         .map(|(code, call)| (&**code, *call))
         .collect();
     assert_eq!(wrong_doubt("a.py", &python, true), [""; 0]);
+    // Code that only writes the place.
+    let table = "let table: any = {}\nlet all: any[] = []\nfunction one(put: any) {\n  table[id] = put\n  all.push(put)\n}\nfunction two(put: any) {\n  table[id] = put\n}\nfunction three(put: any) {\n  all = [...all, put]\n}\nfunction four(put: any) {\n  ;(table[id] ??= []).push(put)\n}\nfunction five(put: any) {\n  if (table[id] === put) delete table[id]\n  if (!all.includes(put)) all ??= []\n}\none(bad)";
     // A method with the name of the field, and an object of the worker.
     let map = "class Registry {\n  map = new Map()\n  on(id: string, put: any) {\n    this.map.set(id, put)\n  }\n}\nconst registry = new Registry()\nregistry.on('a', bad)";
     let store = "class Store {\n  put: any\n  use(put: any) {\n    this.put = put\n  }\n  size() {\n    return 1\n  }\n}\nconst store = new Store()\nfunction wire(put: any) {\n  store.use(put)\n}\nwire(bad)";
     let typescript = [
         (map, "x.rows.map((row: any) => row.id)"),
         (store, "store.size()"),
+        (table, "two(noop)"),
+        (table, "three(noop)"),
+        (table, "four(noop)"),
+        (table, "five(noop)"),
     ];
     let typescript = typescript.map(|(code, call)| (format!("{BAD_TS}{code}"), call));
     let typescript: Vec<_> = (typescript.iter())
         .map(|(code, call)| (&**code, *call))
         .collect();
     assert_eq!(wrong_doubt("a.ts", &typescript, false), [""; 0]);
+}
+
+/// A function with no statement keeps its parameter: an arrow function or a `lambda`, also as a
+/// field of a class.
+#[test]
+fn a_function_with_no_statement_that_keeps_a_function() {
+    let has = |name: &str, code: &str| {
+        let scan = scanned(&[(name, code)]);
+        let of = "w::f".to_string();
+        (scan.limits.iter()).any(|limit| limit.functions.contains(&of))
+    };
+    let javascript = [
+        ("const on = (put) => all.push(put)\non(bad)", "all[0](x)"),
+        ("const on = (put) => (all[1] = put)\non(bad)", "all[1](x)"),
+        (
+            "class Bus {\n  subs = []\n  on = (put) => this.subs.push(put)\n  emit(x) {\n    this.subs[0](x)\n  }\n}\nconst bus = new Bus()\nbus.on(bad)",
+            "bus.emit(x)",
+        ),
+        (
+            "let table = {}\nfunction on(put) {\n  table[id] = put\n}\non(bad)",
+            "table.index(x)",
+        ),
+        (
+            "let table = {}\nfunction on(put) {\n  table[id] = put\n}\nfunction pick() {\n  table = table[id]\n}\non(bad)",
+            "pick()",
+        ),
+    ];
+    for (code, call) in javascript {
+        let code = format!(
+            "import {{ registerWorker }} from 'iii-sdk'\nconst iii = registerWorker('x')\nconst all = []\n\
+             function bad(x) {{\n  return x\n}}\n{code}\n\
+             iii.registerFunction('w::f', async (x) => {{\n  return {call}\n}})\n"
+        );
+        assert!(has("a.js", &code), "{code}");
+        assert!(has("a.ts", &code), "{code}");
+    }
+    let python = [
+        ("on = lambda put: ALL.append(put)\non(bad)", "ALL[0](x)"),
+        (
+            "class Bus:\n    on = lambda self, put: self.subs.append(put)\n    def __init__(self):\n        self.subs = []\n    def emit(self, x):\n        self.subs[0](x)\nbus = Bus()\nbus.on(bad)",
+            "bus.emit(x)",
+        ),
+    ];
+    for (code, call) in python {
+        let code = whole("a.py", &format!("{BAD_PY}ALL = []\n{code}"), call);
+        assert!(has("a.py", &code), "{code}");
+    }
 }
 
 /// One file keeps the function, and another one reads the place.

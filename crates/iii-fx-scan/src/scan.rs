@@ -2306,11 +2306,21 @@ fn scan_files(
     let of_registrations = registrations.iter();
     let of_registrations = of_registrations.map(|(file, call, _)| span_of(*file, *call));
     let mut limits: Vec<Limit> = Vec::new();
-    for lost in s.lost(&of_registrations.collect()) {
-        let is_class = |(file, node): At| s.langs[file].is_class(node);
-        let functions = s.function_reach.iter();
-        let functions = functions.filter(|(_, reached)| lost.is_in(reached, is_class));
-        let functions: Vec<String> = functions.map(|(id, _)| id.clone()).collect();
+    let lost = s.lost(&of_registrations.collect());
+    let mut held: Vec<Vec<String>> = vec![vec![]; lost.all.len()];
+    let (size, first) = (lost.size(), lost.all.first().map(|lost| lost.at.0));
+    for (id, reached) in &s.function_reach {
+        if let Some(first) = first {
+            s.scopes[first].step(size + reached.len());
+        }
+        if s.over().is_some() {
+            break;
+        }
+        for at in lost.of(reached) {
+            held[at].push(id.clone());
+        }
+    }
+    for (lost, functions) in lost.all.iter().zip(held) {
         if !functions.is_empty() {
             let (file, at) = lost.at;
             limits.push(Limit {
