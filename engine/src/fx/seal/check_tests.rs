@@ -233,6 +233,7 @@ async fn a_worker_of_a_check_calls_the_functions_of_the_workers_of_the_check() {
     assert!(allowed("shipping::quote"), "nothing has it");
     assert!(!allowed("some-adapter::exec"));
     assert!(!allowed("compose::update"));
+    assert!(!allowed("compose::update-check"));
     assert!(
         !engine.is_function_allowed(session, Some("other"), "some::id") || {
             engine.functions.get_handler("other", "some::id").is_none()

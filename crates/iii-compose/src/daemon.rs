@@ -6167,6 +6167,97 @@ containers:
         assert!(requests.iter().all(|request| request.method == "POST"));
     }
 
+    /// iii fx: an update that would only record the author of a package says so: the lock changes
+    /// and no worker moves. With the author in the lock, the check answers that nothing changes.
+    #[tokio::test]
+    async fn update_check_tells_that_an_update_would_record_the_author() {
+        use crate::update_plan::{StayReason, WorkerChange};
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
+        let registry = |author: Option<&'static str>| async move {
+            let server = MockServer::start().await;
+            let mut node = serde_json::json!({
+                "name": "tool", "version": "1.1.0", "type": "binary",
+                "binaries": { (crate::registry::host_target()): {
+                    "sha256": "a".repeat(64), "url": "https://example.test/tool"
+                }},
+            });
+            if let Some(handle) = author {
+                node["author"] = serde_json::json!({ "handle": handle });
+            }
+            Mock::given(matchers::method("POST"))
+                .and(matchers::path("/resolve"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({ "graph": [node], "edges": [] })),
+                )
+                .mount(&server)
+                .await;
+            server
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker-compose.yaml");
+        let text = "containers:\n  tool: {worker: package://tool, version: 1.1.0}\n";
+        std::fs::write(&path, text).unwrap();
+        let locked = |author: Option<&'static str>| {
+            let path = path.clone();
+            async move {
+                let _ = std::fs::remove_file(crate::lockfile::lock_path(&path));
+                let server = registry(author).await;
+                crate::registry::TEST_REGISTRY
+                    .scope(server.uri(), async {
+                        let mut compose = crate::ComposeFile::parse(text, &path).unwrap();
+                        let mut prepared =
+                            crate::lockfile::prepare_metadata(&mut compose, &BTreeSet::new())
+                                .await
+                                .unwrap();
+                        // As an add or an update leaves it: only the author can differ.
+                        prepared.replace_graph("tool", BTreeSet::from(["tool".to_string()]));
+                        prepared.write_if_changed().unwrap();
+                    })
+                    .await;
+            }
+        };
+        let daemon = Daemon::start(
+            "ws://127.0.0.1:1/ws".into(),
+            format!("update-check-author-{}", uuid::Uuid::new_v4()),
+            None,
+            EnginePolicy::External,
+        );
+        let released = registry(Some("acme")).await;
+        for (before, records) in [(None, true), (Some("acme"), false)] {
+            locked(before).await;
+            let lock = std::fs::read(crate::lockfile::lock_path(&path)).unwrap();
+            let plan = crate::registry::TEST_REGISTRY
+                .scope(
+                    released.uri(),
+                    daemon.update_check(Some(&path), &["tool".into()]),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                (
+                    plan.changed,
+                    plan.lock_changed,
+                    plan.file_changed,
+                    plan.restart
+                ),
+                (records, records, false, false),
+                "{before:?}: {plan:?}"
+            );
+            let tool = &plan.workers[0];
+            assert_eq!(
+                (tool.change, tool.reason),
+                (WorkerChange::None, Some(StayReason::Pinned)),
+                "{before:?}: {plan:?}"
+            );
+            assert_eq!(
+                std::fs::read(crate::lockfile::lock_path(&path)).unwrap(),
+                lock
+            );
+        }
+        daemon.shutdown().await;
+    }
+
     #[test]
     fn update_without_a_selector_keeps_an_exact_version() {
         assert_eq!(update_selector(None, "0.22.8"), "0.22.8");

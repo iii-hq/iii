@@ -676,6 +676,11 @@ Each entry has `worker`, the container key, and `change`, what happens to its pa
 update would lock. An `update` can show the same `from` and `to` when the package of that release
 changed.
 
+An update that would only record the [`author`](#package-lock) of a worker moves nothing: the answer
+has `lock_changed: true`, `restart: false`, and `change: none` for that worker. The first update of a
+file that no `compose::add` or `compose::update` wrote can give the same answer, because it records
+the dependency graph of the worker in the lock.
+
 For a package that would remain or be added, `selector` gives the registry selector after the
 update. A removed dependency or a `path://` worker has no resulting selector. `selector_from`
 appears when the update would replace a selector. Without named workers, `compose::update` selects
