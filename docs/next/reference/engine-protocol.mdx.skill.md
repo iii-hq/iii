@@ -1645,8 +1645,10 @@ named or unnamed connections without granting the separate `io` effect:
 
 A read grant covers the operation on the resource. The tier does not classify the result.
 For example, a function can read a support ticket that includes internal notes. Check that the
-caller may see those notes before including them in the result. If only the caller may receive
-the result, also disable observation with `observable: false`.
+caller may see those notes before including them in the result.
+
+If only the caller may receive the result, set `observable: false` to refuse observers. Also set
+`III_DISABLE_TRACE_PAYLOADS=1` in the worker process, or restrict access to `engine::traces::*`.
 
 Each tier has `name`, `grade`, and `effects`, with optional `unknown` (function IDs or `"all"`).
 An entry under `unknown` is for a direct call only: a call of a function whose effects are not known,
