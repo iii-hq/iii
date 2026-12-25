@@ -5,6 +5,7 @@ members = [
   "engine/function-macros",
   "sdk/packages/rust/iii",
   "sdk/packages/rust/iii-example",
+  "sdk/packages/rust/ffi",
   "sdk/packages/rust/observability",
   "sdk/packages/rust/helpers",
   "crates/iii-clap-docs",
