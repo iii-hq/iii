@@ -25,6 +25,22 @@ import Testing
     #expect(throws: IiiError.self) { try JSON.decode(Int.self, from: "{") }
 }
 
+@Test(arguments: [
+    ("2026-01-02T03:04:05Z", 1_767_323_045.0),
+    ("2026-01-02T03:04:05.678Z", 1_767_323_045.678),  // JavaScript's toISOString()
+    ("2026-01-02T04:04:05+01:00", 1_767_323_045.0),
+    ("2026-01-02T04:04:05.678+01:00", 1_767_323_045.678),
+])
+func datesDecodeWithAndWithoutFractionalSeconds(text: String, seconds: Double) throws {
+    struct Event: Decodable { let at: Date }
+    let event = try JSON.decode(Event.self, from: #"{"at":"\#(text)"}"#)
+    #expect(abs(event.at.timeIntervalSince1970 - seconds) < 0.0005)
+}
+
+@Test func aDateThatIsNotISO8601IsAnIiiError() {
+    #expect(throws: IiiError.self) { try JSON.decode([Date].self, from: #"["2 January 2026"]"#) }
+}
+
 @Test func errorsKeepTheirWireCode() {
     #expect(IiiError.Remote(code: "TIMEOUT", detail: "", stacktrace: nil).code == "TIMEOUT")
     #expect(IiiError.Stream(code: "STREAM_CLOSED", detail: "").code == "STREAM_CLOSED")
