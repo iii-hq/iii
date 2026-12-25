@@ -195,11 +195,18 @@ impl Session {
             }
             (None, None) => {}
         }
-        if self.worker_names.is_none() && name.starts_with(PAGE_PREFIX) {
-            message.push_str(
-                "; a name starting with 'page:' needs a grant from the auth function: the exact \
-                 name in worker_names, or a prefix starting with 'page:' in worker_name_prefixes",
-            );
+        if name.starts_with(PAGE_PREFIX) {
+            if self.worker_name_prefixes.is_some() {
+                message.push_str(
+                    "; a name starting with 'page:' needs a prefix that also starts with 'page:'",
+                );
+            } else if self.worker_names.is_none() {
+                message.push_str(
+                    "; a name starting with 'page:' needs a grant from the auth function: the \
+                     exact name in worker_names, or a prefix starting with 'page:' in \
+                     worker_name_prefixes",
+                );
+            }
         }
         Some((WORKER_NAME_FORBIDDEN, message))
     }
@@ -391,10 +398,11 @@ mod tests {
         let list = |items: &[&str]| -> Option<Vec<String>> {
             Some(items.iter().map(|i| i.to_string()).collect())
         };
-        let hint = "; a name starting with 'page:' needs a grant from the auth function: the exact \
-                    name in worker_names, or a prefix starting with 'page:' in worker_name_prefixes";
+        let grant = "; a name starting with 'page:' needs a grant from the auth function: the exact \
+                     name in worker_names, or a prefix starting with 'page:' in worker_name_prefixes";
+        let prefix = "; a name starting with 'page:' needs a prefix that also starts with 'page:'";
         for (names, prefixes, name, end) in [
-            (None, None, "page:x", hint.to_string()),
+            (None, None, "page:x", grant.to_string()),
             (list(&["b", "a"]), None, "c", " (permitted: a, b)".into()),
             (list(&[]), None, "page:x", " (permitted: none)".into()),
             (
@@ -407,13 +415,19 @@ mod tests {
                 None,
                 list(&["p", ""]),
                 "page:x",
-                format!(" (permitted prefixes: p){hint}"),
+                format!(" (permitted prefixes: p){prefix}"),
             ),
             (
                 list(&["page:x"]),
-                list(&["job:"]),
+                list(&["page"]),
                 "page:x",
-                " (permitted: page:x; it must also start with one of: job:)".into(),
+                format!(" (permitted: page:x; it must also start with one of: page){prefix}"),
+            ),
+            (
+                list(&["billing"]),
+                list(&["job:"]),
+                "billing",
+                " (permitted: billing; it must also start with one of: job:)".into(),
             ),
         ] {
             let mut s = session(&[], None);
