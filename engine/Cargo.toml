@@ -25,6 +25,10 @@ name = "core_runtime_bench"
 harness = false
 
 [[bench]]
+name = "functions_list_bench"
+harness = false
+
+[[bench]]
 name = "invoke_function_payload_sizes_bench"
 harness = false
 

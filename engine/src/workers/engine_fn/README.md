@@ -48,6 +48,8 @@ For exact request/response JSON Schemas, call `engine::functions::info { functio
 | `search` | string | Case-insensitive substring on `function_id` and `description`. |
 | `worker` | string | Exact worker-name match. |
 | `include_internal` | boolean | Include `engine::*` rows. Defaults to `false`. |
+| `fields` | string[] | What each row carries besides `function_id` and `namespace`: `worker_name`, `description`, `metadata`, `args_format`, `private`, `observable`, `observer_count`. `[]` for the ids alone. Defaults to all of them. |
+| `known_version` | string | The `version` of an earlier answer to the same input. While the rows are the same, `observer_count` aside, the answer is `{ version, unchanged: true }` without them. |
 
 ## Worker lifecycle — `compose::*`
 
