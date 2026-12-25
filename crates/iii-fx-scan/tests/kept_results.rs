@@ -556,6 +556,23 @@ fn a_method_of_another_object_has_the_name_of_one_of_the_worker() {
         .map(|code| (code.as_str(), "store.put(x)"))
         .collect();
     assert_eq!(wrong("a.ts", &programs, true), [""; 0]);
+    // The method of a result: with a method `timeout` of the worker, and with none.
+    let results = [
+        "class Flow { timeout(ms: any, run: any) { return run(ms) } }\n",
+        "class Flow { timeout(ms: any) { return 'x' } }\n",
+        "",
+    ]
+    .map(|own| {
+        format!(
+            "{own}async function open(call: any) {{ return logged(call) }}\n\
+             async function make(call: any) {{ return await open(call).timeout(100) }}\n\
+             const store: any = {{ put: await make(save) }}"
+        )
+    });
+    let results: Vec<_> = (results.iter())
+        .map(|code| (code.as_str(), "store.put(x)"))
+        .collect();
+    assert_eq!(wrong("a.ts", &results, true), [""; 0]);
     // The method of the worker is the one that gives a function.
     let given = "class Kit { map(run: any) { return run } }\n\
          function make(kit: any, call: any) { return kit.map(logged(call)) }\n\

@@ -270,7 +270,13 @@ impl<'a> Scanner<'a> {
                     let mut more = match given {
                         Gives::Function => return Gives::Function,
                         Gives::Data => vec![],
-                        Gives::Argument => self.passed_on(file, value, function),
+                        Gives::Argument => {
+                            let mut more = self.passed_on(file, value, function);
+                            // `open(run).timeout(100)`: what `open` gives, with a limit.
+                            let object = lang.member(function).map(|(object, _)| object);
+                            more.extend(object.filter(|of| of.is(lang.call_types())));
+                            more
+                        }
                         Gives::Result => {
                             let mut more = Vec::new();
                             for given in lang.call_args(value) {
