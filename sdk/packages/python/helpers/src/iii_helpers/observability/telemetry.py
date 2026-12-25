@@ -308,6 +308,10 @@ def _enable_fetch_instrumentation() -> None:
 
             carrier: dict[str, str] = {}
             otel_inject(carrier, context=otel_ctx.get_current())
+            # Baggage carries iii's own labels (message previews, session titles):
+            # outside hosts get the trace context only. A baggage header the
+            # caller set on the request itself is kept.
+            carrier.pop("baggage", None)
             for key, value in carrier.items():
                 fullurl.add_unredirected_header(key, value)
 

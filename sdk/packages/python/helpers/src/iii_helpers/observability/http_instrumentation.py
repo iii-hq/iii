@@ -86,6 +86,10 @@ async def execute_traced_request(
     with tracer.start_as_current_span(name, kind=SpanKind.CLIENT, attributes=attributes) as span:
         carrier: dict[str, str] = {}
         inject(carrier)
+        # Baggage carries iii's own labels (message previews, session titles):
+        # outside hosts get the trace context only. A baggage header the
+        # caller set on the request itself is kept.
+        carrier.pop("baggage", None)
         for k, v in carrier.items():
             request.headers[k] = v
 

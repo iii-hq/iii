@@ -103,6 +103,10 @@ export function patchGlobalFetch(tracer: Tracer): void {
         try {
           const carrier: Record<string, string> = {}
           propagation.inject(context.active(), carrier)
+          // Baggage is for the engine and its workers: callers put titles,
+          // message previews and ids in it. Outside hosts get the trace
+          // context only. A baggage header the caller set itself is kept.
+          delete carrier.baggage
 
           const headers = new Headers(
             init?.headers ?? (input instanceof Request ? input.headers : undefined),

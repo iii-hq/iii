@@ -7,6 +7,103 @@ type: "reference"
 
 <Visibility for="humans">
 
+<Update label="Unreleased" description="Next release">
+  ## `compose::update-check` shows what an update would move
+
+  `compose::update-check` takes the `file`, `worker`, and `workers` of `compose::update` and answers
+  what that update would do, without doing it: for each worker the version in the lock, the version
+  it would get, the selector the file would declare, and why a worker stays (`current`, `pinned`,
+  `path`, `not_requested`, `unreached`), and whether the update would write the file or the lock
+  and restart the project. It resolves through the same steps as the update, then writes,
+  downloads, and restarts nothing. See
+  [Checking an update](/next/using-iii/compose#checking-an-update).
+</Update>
+
+<Update label="0.28.1" description="December 22, 2026">
+  ## Browser pages need permission to connect to the engine
+
+  A worker listener without `rbac`, such as the default one on port `49134`, now refuses WebSocket
+  connections from browser pages with `403`. To admit a page, list its origin in the new
+  `allowed_origins` key of `iii-worker-manager`, or connect it through a listener with `rbac`.
+
+  When Compose starts the engine, set the key in the compose file:
+
+  ```yaml worker-compose.yaml
+  engine:
+    workers:
+      iii-worker-manager:
+        port: 49134
+        allowed_origins:
+          - http://localhost:5173
+  ```
+
+  When you start the engine yourself, set it in the engine config:
+
+  ```yaml config.yaml
+  workers:
+    - name: iii-worker-manager
+      config:
+        port: 49134
+        allowed_origins:
+          - http://localhost:5173
+  ```
+
+  - The native SDKs and the CLI send no `Origin` header and connect as before.
+  - A listener with `rbac` still admits every origin, and its auth function decides who connects. Set
+    `allowed_origins` there to narrow it.
+  - The engine logs a warning with the origin of each connection it refuses. See
+    [Admit browser pages](../creating-workers/worker-manager#admit-browser-pages).
+
+  <Callout type="warning">
+    A 0.28.0 engine refuses a config that sets `allowed_origins`. Remove the key before you roll the
+    engine back.
+  </Callout>
+
+  ## SDKs keep baggage out of outgoing HTTP requests
+
+  Traced HTTP requests no longer carry the OpenTelemetry `baggage` header, which can hold labels such
+  as a session title or the start of a message. They still carry `traceparent`. This covers `fetch` in
+  Node and `urllib` in Python, which are traced by default, and the traced request helpers of the Node,
+  Python, Rust, and Go SDKs. A `baggage` header that your code sets on a request is still sent. Calls
+  between workers keep their baggage.
+
+  Upgrade the SDK in each worker to get this change. Upgrading the engine alone does not apply it.
+
+  ## Handler errors keep their code
+
+  When a Node or Python handler throws an `InvocationError` with a string code and message, the caller
+  now receives that code. Before, it received `invocation_failed`. If a caller or an observer filter
+  matches `invocation_failed` for such an error, match the handler's code instead. Other errors still
+  arrive as `invocation_failed`.
+
+  ## Find logs by attribute and service
+
+  `engine::logs::list` filters by `attributes`, `exclude_attributes`, and `service_name`:
+
+  ```bash
+  iii call engine::logs::list --json '{"attributes":[["slug","abc"]]}'
+  ```
+
+  Each answer also reports what the in-memory log store has dropped: `evicted` counts the lines, and
+  `newest_evicted_unix_nano` is the newest timestamp among them. Use them to tell whether an answer may
+  be missing lines. See [Observability](../creating-workers/observability).
+
+  ## Build, Compose, and other fixes
+
+  - `iii build` compiles Rust and Go containers into binaries, for `x86_64-unknown-linux-gnu` by
+    default or for each `--target`. With `--publish`, it publishes them as private workers. Node and
+    Python containers are still packed as bundles.
+  - `iii compose --up` prints a worker's stdout line on the terminal when the line starts with
+    `[stdout]`. Set `III_COMPOSE_MUTE_STDOUT` to a list of containers to hide theirs. See
+    [Worker lines on the terminal](../using-iii/compose#worker-lines-on-the-terminal).
+  - When an edit to the compose file creates a dependency cycle, the error names where each
+    dependency in the cycle was declared.
+  - The event schema of `observability::on-log` now allows `null` in the trace, span, and
+    instrumentation scope fields, which the engine already sent for records without them.
+
+  [Compare 0.28.0 to 0.28.1](https://github.com/iii-hq/iii/compare/iii%2Fv0.28.0...iii%2Fv0.28.1).
+</Update>
+
 <Update label="0.28.0" description="December 11, 2026">
   ## Publish and deploy workers from CI
 

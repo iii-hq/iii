@@ -207,6 +207,7 @@ export function buildLlmsTxt(html: string, blogSection = ""): string {
 ## Optional
 
 - [Benchmarks](${SITE_ORIGIN}/benchmarks): engine performance, measured on every change
+- [Download](${SITE_ORIGIN}/download): the iii app for macOS, iPhone and Android
 - [Roadmap](${SITE_ORIGIN}/roadmap): technical specifications and what comes next
 - [GitHub](https://github.com/iii-hq/iii): engine, SDKs, docs, and website source
 - [Worker source](https://github.com/iii-hq/workers): source of the registry workers

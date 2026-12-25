@@ -276,6 +276,47 @@ type RegisterFunctionOptions struct {
 	// Observable false refuses every observer of the function (NOT_OBSERVABLE), for a
 	// function whose payloads carry credentials. nil means true.
 	Observable *bool
+	// TracePayloads false records no call's input or output on the function's own
+	// "execute" span (the iii.invocation.input and iii.invocation.output events), for a
+	// function whose payloads are a person's own data. nil means true, unless the
+	// process sets III_DISABLE_TRACE_PAYLOADS, which turns them off for every function;
+	// true does not override it.
+	//
+	// Only this function's span: an observer that captures the call, and a caller that
+	// passes the result on, record what they receive under their own settings. The span
+	// itself, its status and a failed call's exception event are still recorded, and an
+	// error's message can quote the input ([RegisterFunctionTyped]'s decoding error
+	// does). A function registered with [Client.RegisterHTTPFunction] runs no handler
+	// here, so it has no effect on one. It stays on the worker: the engine never sees
+	// it. Set at most one of TracePayloads and TracePayloadsWhen; registration refuses
+	// both.
+	TracePayloads *bool
+	// TracePayloadsWhen records a call's input and output on the function's own
+	// "execute" span only when it returns true for the call's input: a function that
+	// serves many callers can keep some calls out of the traces, by what the input
+	// names. It gets the raw input the handler gets, which it must not modify, and runs
+	// before the handler, only while payloads are recorded at all (a sampled span,
+	// without III_DISABLE_TRACE_PAYLOADS); the output follows the same decision. A panic
+	// in it records nothing, and the call proceeds. What is still recorded is as for
+	// TracePayloads. Admit what is known to be safe rather than exclude what is not, so
+	// an input that names nothing records nothing. It runs on the dispatch path of every
+	// recorded call, concurrently for concurrent calls: keep it cheap, with no I/O. Set
+	// at most one of TracePayloads and TracePayloadsWhen.
+	TracePayloadsWhen func(input json.RawMessage) bool
+}
+
+// tracePayloadsRule is the rule of cfg's TracePayloads or TracePayloadsWhen: which
+// calls' payloads the function records on its span; nil records all of them.
+func tracePayloadsRule(name, id string, cfg RegisterFunctionOptions) (func(json.RawMessage) bool, error) {
+	switch {
+	case cfg.TracePayloads != nil && cfg.TracePayloadsWhen != nil:
+		return nil, fmt.Errorf("iii: %s(%q): set at most one of TracePayloads and TracePayloadsWhen", name, id)
+	case cfg.TracePayloadsWhen != nil:
+		return cfg.TracePayloadsWhen, nil
+	case cfg.TracePayloads != nil && !*cfg.TracePayloads:
+		return func(json.RawMessage) bool { return false }, nil
+	}
+	return nil, nil
 }
 
 func resolveRegisterFunctionOptions(name, id string, opts []RegisterFunctionOptions) (RegisterFunctionOptions, error) {
@@ -292,6 +333,9 @@ type registeredFunction struct {
 	message *RegisterFunctionMessage
 	handler Handler
 	observe *functionObservers
+	// tracePayloads decides from a call's input whether its payloads are recorded on
+	// the call's span (RegisterFunctionOptions.TracePayloads); nil: all of them.
+	tracePayloads func(json.RawMessage) bool
 }
 
 // invocationOutcome is delivered to a waiting Call when its InvocationResult arrives
@@ -519,7 +563,8 @@ func (c *Client) setState(s ConnectionState) {
 // empty id is refused ("id is required") and so is an id this client already registered
 // ("function id already registered"): to replace a function, unregister it first. Pass a
 // single [RegisterFunctionOptions] value for a description, request and response
-// formats, metadata, args_format, private, observable or the local dispatch setting.
+// formats, metadata, args_format, private, observable, the local dispatch setting or
+// which calls' payloads the function's span records (TracePayloads).
 //
 // The handler's return value is what observers observe. Every call of the function,
 // local or routed, runs the handler and is then delivered to the observers that want it
@@ -594,6 +639,10 @@ func (c *Client) storeFunction(name, id string, msg *RegisterFunctionMessage, ha
 	if strings.TrimSpace(id) == "" {
 		return nil, fmt.Errorf("iii: %s: id is required", name)
 	}
+	tracePayloads, err := tracePayloadsRule(name, id, cfg)
+	if err != nil {
+		return nil, err
+	}
 	if _, err := prepareJSON(msg); err != nil {
 		return nil, err
 	}
@@ -611,7 +660,7 @@ func (c *Client) storeFunction(name, id string, msg *RegisterFunctionMessage, ha
 		c.mu.Unlock()
 		return nil, fmt.Errorf("iii: %s(%q): function id already registered", name, id)
 	}
-	fn := registeredFunction{message: msg, handler: handler, observe: observe}
+	fn := registeredFunction{message: msg, handler: handler, observe: observe, tracePayloads: tracePayloads}
 	c.functions[id] = fn
 	c.observeByID.Store(id, observe)
 	if h := c.functionHooks[id]; h != nil {
@@ -1508,7 +1557,7 @@ type workerMetadata struct {
 
 // sdkVersion is reported in the worker metadata. Kept as a const for v1; a release
 // process can wire this to the module version later.
-const sdkVersion = "0.28.1-rc.1"
+const sdkVersion = "0.28.1"
 
 // writeLoop is the single writer for one connection. It drains the shared outbound
 // channel (connection-agnostic frames) and this connection's own reply channel
@@ -1806,7 +1855,7 @@ func (c *Client) handleInvoke(ctx context.Context, epoch uint64, msg *InvokeFunc
 	data, observed := rewriteObserved(msg.Data, msg.Activation)
 	sc := streamCall{answered: msg.InvocationID != nil, activation: msg.Activation != nil, observed: observed}
 	var routed routedAnswer
-	out := c.runInvocation(hctx, fn.handler, data, false, sc, func(ctx context.Context, handler outcome) outcome {
+	out := c.runInvocation(hctx, fn, data, false, sc, func(ctx context.Context, handler outcome) outcome {
 		if !runsHooks || !st.hooked() {
 			return handler
 		}
@@ -1846,7 +1895,7 @@ func outcomeOf(value any, err error, copyRaw bool) outcome {
 	return outcome{result: encoded}
 }
 
-// runInvocation runs handler h and then deliver, with the handler's outcome, inside the
+// runInvocation runs fn's handler and then deliver, with the handler's outcome, inside the
 // invocation's span; deliver's outcome is the call's. A handler panic is recovered into
 // an error, which the caller gets as the InvocationResult's error. copyRaw copies a
 // json.RawMessage the handler returns (any other value is marshaled into a buffer of its
@@ -1856,15 +1905,15 @@ func outcomeOf(value any, err error, copyRaw bool) outcome {
 // input (unless it is an Observed envelope) and settles them once the handler returned
 // (R2, R3), and the streams of the result get their pipes before the answer goes, or
 // are released when nobody reads it.
-func (c *Client) runInvocation(ctx context.Context, h Handler, data json.RawMessage, copyRaw bool, sc streamCall, deliver func(ctx context.Context, handler outcome) outcome) outcome {
-	ctx, endSpan := c.startInvocationSpan(ctx, data) // otel_client.go: "execute <fn>" span
+func (c *Client) runInvocation(ctx context.Context, fn registeredFunction, data json.RawMessage, copyRaw bool, sc streamCall, deliver func(ctx context.Context, handler outcome) outcome) outcome {
+	ctx, endSpan := c.startInvocationSpan(ctx, fn.tracePayloads, data) // otel_client.go: "execute <fn>" span
 	// Every stream the handler receives is its own, unmarshalled or not: the guard
 	// applies to it. An Observed envelope copies another call's.
 	guard := newStreamGuard(sc.activation)
 	if !sc.observed {
 		guard.trackInput(c, data)
 	}
-	value, err := callHandler(ctx, h, data)
+	value, err := callHandler(ctx, fn.handler, data)
 	// The streams in the result are sent: they get their pipes (and pumps) first, so the
 	// guard leaves them alone. Nobody reads a void call's.
 	handler := c.sendOutcome(outcomeOf(value, err, copyRaw), sc.answered)
