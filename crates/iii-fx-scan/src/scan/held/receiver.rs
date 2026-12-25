@@ -46,7 +46,7 @@ use super::kept::in_tokens;
 use super::*;
 
 /// The most steps from an expression to its written type.
-const MOST_STEPS: usize = 12;
+pub(super) const MOST_STEPS: usize = 12;
 
 /// The derives that add no `Deref`, and no method but the ones of a trait.
 const DERIVED: [&str; 24] = [
@@ -128,21 +128,30 @@ pub(crate) struct Receiver {
     traits: BTreeSet<String>,
 }
 
+impl Receiver {
+    /// The scan knows each type that the receiver is.
+    pub(in crate::scan) fn is_of_types_only(&self) -> bool {
+        self.traits.is_empty() && !self.types.is_empty()
+    }
+}
+
 /// The types of the worker by their names, and what can give a name another type.
 #[derive(Default)]
 pub(super) struct Items<'a> {
     /// Each struct, enum, union, trait and `type`.
-    by_name: HashMap<String, Vec<At<'a>>>,
+    pub(super) by_name: HashMap<String, Vec<At<'a>>>,
+    /// Each `impl` of a trait, by the name of its type.
+    pub(super) of_traits: HashMap<String, Vec<At<'a>>>,
     /// The types with a `Deref` of the worker, or with an `impl` that a macro can change.
     derefs: HashSet<String>,
     /// The names that a `use` of a module takes from a crate that the scan does not read,
     /// `*` for all of them: with its file, and whether it has a `pub`.
     of_other_crates: HashMap<String, Vec<(usize, bool)>>,
     /// The modules, and the files with a `mod x { .. }`.
-    modules: HashSet<String>,
+    pub(super) modules: HashSet<String>,
     with_modules: HashSet<usize>,
     /// The macros of the worker.
-    macros: HashSet<String>,
+    pub(super) macros: HashSet<String>,
     /// The names in the macros of the worker, in the tokens of each macro that can make an
     /// item, and in the attributes that can change one; and the trait and the type of an `impl`
     /// that has one of these.
@@ -176,6 +185,12 @@ impl<'a> Items<'a> {
             }
             "impl_item" => {
                 let of = [node.field("type"), node.field("trait")].map(type_name);
+                if let [Some(name), Some(_)] = &of
+                    && !in_test_code(node)
+                {
+                    let all = self.of_traits.entry(name.clone()).or_default();
+                    all.push((file, node));
+                }
                 let parts = node.field("body").map(N::named).unwrap_or_default();
                 // Also the one of a `use std::ops::Deref as Points`.
                 let is_deref = |part: &N| text(part.field("name")) == "deref";
@@ -235,7 +250,11 @@ impl<'a> Items<'a> {
                     && !in_test_code(node)
                 {
                     self.in_macros.extend(node.walk().map(N::text));
-                    if around.is_some_and(|p| p.kind() != "block") {
+                    // One in the body of an `impl` makes methods of its type.
+                    let is_part = around
+                        .and_then(N::parent)
+                        .is_some_and(|item| item.is(&["impl_item", "trait_item"]));
+                    if around.is_some_and(|p| p.kind() != "block") && !is_part {
                         self.of_modules.insert(called.to_string());
                     }
                 }
@@ -266,7 +285,7 @@ enum Is<'a> {
 }
 
 /// A type of `std`, `tokio`, `parking_lot` or `serde_json`, and its type arguments.
-struct Std<'a> {
+pub(super) struct Std<'a> {
     name: String,
     given: Vec<N<'a>>,
 }
@@ -560,7 +579,7 @@ impl<'a> Search<'_, 'a> {
     /// No code that the scan does not read well can have an item with the name `name`: a
     /// `use .. as`, a macro, generated code, code that the grammar does not know, a module
     /// that is not there.
-    fn is_clear(&self, name: &str) -> bool {
+    pub(super) fn is_clear(&self, name: &str) -> bool {
         let types = self.types;
         !self.scanner.shapes.renames.gives(name)
             && !types.includes
@@ -588,7 +607,7 @@ impl<'a> Search<'_, 'a> {
     }
 
     /// The methods `method` in an `impl` of the type `own`.
-    fn methods(&self, own: &str, method: &str) -> Vec<At<'a>> {
+    pub(super) fn methods(&self, own: &str, method: &str) -> Vec<At<'a>> {
         let key = Key::Method(method.to_string());
         let all = self.scanner.definitions.get(&key).into_iter().flatten();
         all.filter(|&&(file, found)| {
@@ -738,8 +757,14 @@ impl<'a> Search<'_, 'a> {
         None
     }
 
+    /// The type `written` is a pointer of `std` with a `*` to its type argument.
+    pub(super) fn is_pointer(&self, file: usize, written: N<'a>) -> bool {
+        let of = self.of_std(file, written);
+        of.is_some_and(|of| ["Arc", "Box", "Rc"].contains(&of.name.as_str()))
+    }
+
     /// The type `written` of `std`, or of a crate with the same ones.
-    fn of_std(&self, file: usize, written: N<'a>) -> Option<Std<'a>> {
+    pub(super) fn of_std(&self, file: usize, written: N<'a>) -> Option<Std<'a>> {
         let path = self.path(written)?;
         let name = path.last()?.clone();
         let is_known = match &path[..] {
@@ -761,7 +786,7 @@ impl<'a> Search<'_, 'a> {
 
     /// The name `name` at `node`, which no `use` there gives, is the one of the prelude
     /// of Rust.
-    fn is_of_prelude(&self, file: usize, node: N<'a>, name: &str) -> bool {
+    pub(super) fn is_of_prelude(&self, file: usize, node: N<'a>, name: &str) -> bool {
         let items = &self.types.items;
         // `use gone::*`, of a module that the scan does not read
         let hidden = || {
@@ -791,7 +816,7 @@ impl<'a> Search<'_, 'a> {
 
     /// The path of the type `written`, with the one of the `use` of its first
     /// name. None when a build can have another one, or a glob can give it.
-    fn path(&self, written: N<'a>) -> Option<Vec<String>> {
+    pub(super) fn path(&self, written: N<'a>) -> Option<Vec<String>> {
         let bare = match written.kind() {
             "generic_type" => written.field("type")?,
             _ => written,
@@ -837,6 +862,16 @@ impl<'a> Search<'_, 'a> {
     /// from another crate, when the scan does not read a module with the name, and
     /// when a macro gets it or an attribute can change it.
     pub(super) fn item_of(&self, file: usize, written: N<'a>) -> Option<At<'a>> {
+        let found = self.item_with_deref(file, written)?;
+        let all = &self.types.items;
+        let has_deref =
+            all.in_macros.contains("Deref") || all.derefs.contains(&text(found.1.field("name")));
+        (!has_deref).then_some(found)
+    }
+
+    /// The same, also for a type with a `Deref`: a method that the type does not have can be the one
+    /// of what it points to.
+    pub(super) fn item_with_deref(&self, file: usize, written: N<'a>) -> Option<At<'a>> {
         let path = self.path(written)?;
         let name = path.last()?;
         let items = self.types.items.by_name.get(name)?;
@@ -844,14 +879,11 @@ impl<'a> Search<'_, 'a> {
             return None;
         };
         let renames = &self.scanner.shapes.renames;
-        let all = &self.types.items;
         if !self.is_local(file, written, &path)
             || matches!(renames.named(written, &path[0]), Name::Item)
                 && path.len() == 1
                 && to != file
             || !self.is_clear(name)
-            || all.in_macros.contains("Deref")
-            || all.derefs.contains(name)
         {
             return None;
         }
@@ -861,7 +893,7 @@ impl<'a> Search<'_, 'a> {
 
     /// Whether `file` can get the name from a module of the worker that takes it from
     /// another crate. Not by a `use` of `file` itself: [`Self::path`] reads those.
-    fn is_of_other_crate(&self, file: usize, name: &str) -> bool {
+    pub(super) fn is_of_other_crate(&self, file: usize, name: &str) -> bool {
         let items = &self.types.items;
         let all = [name, "*"].into_iter();
         let mut all = all
@@ -886,7 +918,7 @@ impl<'a> Search<'_, 'a> {
 
     /// The name or the path `name` surely is no variable with a function that the scan
     /// does not know: it is an item, or `let name = |x| ..;`.
-    fn is_known_name(&self, name: N<'a>) -> bool {
+    pub(super) fn is_known_name(&self, name: N<'a>) -> bool {
         if name.kind() == "scoped_identifier" {
             return true;
         }
@@ -942,7 +974,7 @@ impl<'a> Search<'_, 'a> {
 
     /// The type of the expression `value`, where the code writes it: one of the forms of the
     /// list at the top of this file. None for each other form.
-    fn type_of(&self, file: usize, value: N<'a>, steps: usize) -> Option<At<'a>> {
+    pub(super) fn type_of(&self, file: usize, value: N<'a>, steps: usize) -> Option<At<'a>> {
         let steps = steps.checked_sub(1)?;
         match value.kind() {
             "self" => {
@@ -1041,7 +1073,7 @@ impl<'a> Search<'_, 'a> {
     }
 
     /// A macro gets the name, and can be a `let` of it: `open!(name)`.
-    fn changed_by_macro(&self, function: N<'a>, name: &str) -> bool {
+    pub(super) fn changed_by_macro(&self, function: N<'a>, name: &str) -> bool {
         function.walk().any(|n| {
             n.kind() == "macro_invocation" && {
                 let called = text(n.field("macro"));
@@ -1167,6 +1199,6 @@ fn is_plain_part(part: N) -> bool {
     ])
 }
 
-fn is_one_of(all: &str, name: &str) -> bool {
+pub(super) fn is_one_of(all: &str, name: &str) -> bool {
     all.split_whitespace().any(|one| one == name)
 }

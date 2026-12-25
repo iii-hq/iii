@@ -675,8 +675,8 @@ async fn build_one(
     }
     let program = vm.read(stack, &text(&executable)).await?;
     let binary = plan.build.join(bin);
-    write_program(&binary, &program).map_err(&failed)?;
-    build::is_program_for(&binary, guest).map_err(&failed)?;
+    write_program(&binary, &program).map_err(failed)?;
+    build::is_program_for(&binary, guest).map_err(failed)?;
     // Its VM reads the coverage with the LLVM tools of the Rust of the build.
     let coverage = plan.tool.map(|tool| Coverage {
         tool,

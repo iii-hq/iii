@@ -38,17 +38,19 @@ use crate::tree::{N, text};
 
 /// The calls of the SDK that take the handler, and the ones after them.
 const MAKES: [&str; 2] = ["RegisterFunction::new", "RegisterFunction::new_async"];
-const DESCRIBES: [&str; 10] = [
+const DESCRIBES: [&str; 12] = [
     "args_format",
     "args_format_value",
     "bound",
     "description",
     "fx",
+    "local_dispatch",
     "metadata",
     "observable",
     "private",
     "request_format",
     "response_format",
+    "trace_payloads",
 ];
 
 /// What can be on the line: names, texts, and the calls and the values around them. It has no

@@ -188,14 +188,48 @@ pub struct Manifest {
 ///   of the good ones, fails the snapshot: the raw profiles stay for the
 ///   next one. The total since the start is kept in the state folder when
 ///   the archive is out (the next snapshot keeps it when this one stopped
-///   before).
+///   before). After a [`mark_command`], `after.json` has the raw profiles
+///   that are not from before it.
 ///
 /// Last, it prints the [`Manifest`] of every archive there
 /// ([`read_manifest`]).
 pub fn snapshot_command(tool: Tool, state: &str, root: &str, program: Option<&str>) -> String {
-    let q = |text: String| shell_quote(&text);
-    let pids = q(format!("{state}/{PIDS}"));
-    let signal_and_wait = format!(
+    signal_and_wait(state) + &archive_command(tool, state, root, program)
+}
+
+/// The shell script, in the VM, that ends a part of a step: the next snapshot gives the lines that
+/// ran after it apart too ([`crate::HostCoverage::after`]). Its output is for
+/// [`crate::HostCoverage::mark`].
+///
+/// It is a snapshot whose archive waits in the VM. For LLVM it only keeps the raw profiles apart:
+/// the count of a line can be the difference of two counters. A function that blocks its thread has
+/// one of them in each part, and its `else` counts as run in the first one. So the `last` of the
+/// next snapshot comes from the raw profiles of both parts.
+pub fn mark_command(tool: Tool, state: &str, root: &str, program: Option<&str>) -> String {
+    if tool != Tool::Llvm {
+        return snapshot_command(tool, state, root, program);
+    }
+    let data = shell_quote(&format!("{state}/{DATA}"));
+    signal_and_wait(state)
+        + &format!(
+            r#"n=0
+for f in {data}/*.profraw; do
+  case "$f" in */{BEFORE}*) continue;; esac
+  [ -f "$f" ] || continue
+  while [ -e {data}/{BEFORE}$n.profraw ]; do n=$((n+1)); done
+  mv "$f" {data}/{BEFORE}$n.profraw || {{ echo "{FAILED}: cannot keep $f" >&2; exit 3; }}
+done
+"#
+        )
+}
+
+/// LLVM: the first part of the name of a raw profile that is from before the last mark.
+const BEFORE: &str = "before-mark-";
+
+/// Sends the signal to each process of the worker, and waits until its counters are on disk.
+fn signal_and_wait(state: &str) -> String {
+    let pids = shell_quote(&format!("{state}/{PIDS}"));
+    format!(
         r#"pids={pids}
 failed=''
 waiting=''
@@ -223,7 +257,11 @@ for p in $waiting; do
 done
 if [ -n "$failed" ]; then echo "{FAILED}: ${{failed#; }}" >&2; exit 3; fi
 "#
-    );
+    )
+}
+
+fn archive_command(tool: Tool, state: &str, root: &str, program: Option<&str>) -> String {
+    let q = |text: String| shell_quote(&text);
     let pack = match tool {
         // The summary writes its archive, then commits its state.
         Tool::V8 => format!(
@@ -257,11 +295,11 @@ if [ -n "$failed" ]; then echo "{FAILED}: ${{failed#; }}" >&2; exit 3; fi
                         q(program.unwrap_or_default().to_string()),
                         q(format!("{state}/{LLVM_TOTAL}")),
                     ),
-                    LLVM_PACK,
+                    LLVM_PACK.replace("BEFORE", BEFORE),
                     r#"[ ! -e "$stage/total.profdata" ] || mv "$stage/total.profdata" "$total" || fail "cannot keep the total of $stage"
 "#,
                 ),
-                _ => (String::new(), GO_PACK, ""),
+                _ => (String::new(), GO_PACK.to_string(), ""),
             };
             format!(
                 r#"data={data}
@@ -310,7 +348,7 @@ rm -rf "$stage.published" 2>/dev/null
     // closing quote.
     let prefix = serde_json::to_string(&format!("{state}/{OUT}/")).unwrap_or_default();
     let prefix = shell_quote(prefix.strip_suffix('"').unwrap_or_default());
-    let archive = format!(
+    format!(
         r#"fail() {{ echo "{FAILED}: $1" >&2; exit 3; }}
 out={out}
 mkdir -p "$out" || fail "cannot make $out"
@@ -330,8 +368,7 @@ for f in $(ls "$out" | grep -E '^[0-9]+\.(json|tar\.gz)$' | sort -n); do
 done
 printf '{{"archives":[%s]}}\n' "$list""#,
         out = q(format!("{state}/{OUT}")),
-    );
-    signal_and_wait + &archive
+    )
 }
 
 /// The Go part of a raw snapshot: the folder to archive is the stage folder,
@@ -354,13 +391,14 @@ rm -rf "$packed"; mkdir -p "$packed" || fail "cannot make $packed"
 why() { tr '\n' ' ' < "$stage/tool.err" | head -c 200; }
 # Each raw profile alone first. One that llvm-profdata rejects is left out,
 # with a note: every later total would fail with it.
-set --
+set --; marked=''
 for raw in "$stage"/*.profraw; do
   [ -f "$raw" ] || continue
   "$tools/llvm-profdata" merge -sparse "$raw" -o "$raw.profdata" 2> "$stage/tool.err"
   status=$?
   if [ $status -eq 0 ]; then
     set -- "$@" "$raw"
+    case "${raw##*/}" in *BEFORE*) marked=1;; esac
   elif [ $status -eq 126 ] || [ $status -eq 127 ] || [ $status -gt 128 ]; then
     fail "llvm-profdata did not run ($status): $(why)"
   else
@@ -387,6 +425,19 @@ if [ $# -gt 0 ]; then
     "$tools/llvm-cov" export -format=text -instr-profile="$stage/$part.profdata" "$program" > "$packed/$part.json" 2> "$stage/tool.err" \
       || fail "llvm-cov export failed: $(why)"
   done
+fi
+# after: the good raw profiles that are not from before the last mark. With none, it has no export.
+if [ -n "$marked" ]; then
+  for raw; do
+    shift
+    case "${raw##*/}" in *BEFORE*) ;; *) set -- "$@" "$raw";; esac
+  done
+  if [ $# -gt 0 ]; then
+    "$tools/llvm-profdata" merge -sparse "$@" -o "$stage/after.profdata" 2> "$stage/tool.err" \
+      || fail "llvm-profdata merge failed: $(why)"
+    "$tools/llvm-cov" export -format=text -instr-profile="$stage/after.profdata" "$program" > "$packed/after.json" 2> "$stage/tool.err" \
+      || fail "llvm-cov export failed: $(why)"
+  fi
 fi
 "#;
 
@@ -1540,6 +1591,76 @@ printf '{"profile":"%s","program":"%s"}\n' "$(tr '\n' ' ' < "$p")" "$program"
             "{third:?}"
         );
         assert_eq!(names(&dir.path().join(STAGE)), Vec::<String>::new());
+    }
+
+    /// The archive after a mark has one more export: the raw profiles that are not from before it. A
+    /// failed snapshot, or a second mark, changes nothing of it.
+    #[cfg(unix)]
+    #[test]
+    fn llvm_snapshot_after_a_mark_has_the_later_raws_apart() {
+        let (dir, pids, data) = llvm_state();
+        let state = dir.path().display().to_string();
+        let raw = |text: &str| std::fs::write(data.join("worker.profraw"), text).unwrap();
+        let mark = || {
+            let (code, _, err) = run_sh(&mark_command(Tool::Llvm, &state, "/work", None));
+            assert_eq!(code, Some(0), "{err}");
+        };
+        let after = |files: Vec<(String, String)>| -> Vec<String> {
+            let names = ["./after.json", "./last.json", "./total.json"];
+            let text = |name: &str| files.iter().find(|(of, _)| of == name);
+            let texts =
+                names.map(|name| text(name).map_or(String::new(), |(_, text)| text.clone()));
+            texts.to_vec()
+        };
+        let export = |lines: &str| export_of(&pids, lines);
+        raw("1\n");
+        mark();
+        raw("2\n");
+        assert_eq!(
+            after(newest_llvm(&pids, None)),
+            [export("2 "), export("1 2 "), export("1 2 ")]
+        );
+        // With no mark since then.
+        raw("3\n");
+        assert_eq!(
+            after(newest_llvm(&pids, None)),
+            [String::new(), export("3 "), export("1 2 3 ")]
+        );
+        // Two marks, and a snapshot that fails.
+        for text in ["4\n", "5\n"] {
+            raw(text);
+            mark();
+        }
+        raw("6\n");
+        let cov = dir.path().join(LLVM_TOOLS).join("llvm-cov");
+        script(&cov, "exit 1\n");
+        assert_eq!(llvm_snapshot_with(&pids, None).0, Some(3));
+        script(&cov, FAKE_COV);
+        raw("7\n");
+        let [after_marks, last, _] = after(newest_llvm(&pids, None)).try_into().unwrap();
+        assert_eq!((after_marks, last), (export("6 7 "), export("6 4 5 7 ")));
+        // Nothing ran after it, for what the check knows.
+        raw("8\n");
+        mark();
+        assert_eq!(
+            after(newest_llvm(&pids, None))[..2],
+            [String::new(), export("8 ")]
+        );
+    }
+
+    /// The mark of the other tools is a snapshot whose archive waits: the count of a line is one
+    /// counter there.
+    #[test]
+    fn the_mark_of_the_other_tools_is_a_snapshot() {
+        for tool in [Tool::V8, Tool::CoveragePy, Tool::GoCover] {
+            let snapshot = snapshot_command(tool, STATE, "/work", None);
+            assert_eq!(mark_command(tool, STATE, "/work", None), snapshot);
+        }
+        let mark = mark_command(Tool::Llvm, STATE, "/work", Some("/work/w"));
+        assert!(
+            !mark.contains("llvm-cov") && mark.contains("kill -USR2 $p"),
+            "{mark}"
+        );
     }
 
     /// A failed export fails the snapshot, with no archive and no change to

@@ -17,6 +17,10 @@
       "fails": [{ "op": "call", "function": "vault::key", "times": 1,
                   "error": { "code": "DENIED", "message": "no key" } }] },
     { "function": "teller::reset" },
+    { "function": "teller::read" },
+    { "function": "teller::read", "name": "a write comes while the read waits",
+      "during": [{ "op": "call", "function": "vault::key", "do": [{ "call": { "function": "teller::write" } }] }] },
+    { "function": "teller::write" },
     { "function": "teller::stay", "payload": { "ms": 1 } }
   ]
 }

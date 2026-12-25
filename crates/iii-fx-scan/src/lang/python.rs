@@ -10,13 +10,14 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Result, anyhow};
 
+use super::classes::Makes;
 use super::scopes::{Declared, Origins, Own, Scopes, Uses};
 use super::{
     Asked, Bound, Id, Lang, Param, Part, REQUEST_STEPS, Site, TypeDefinition, bound, is_field,
     walk_down,
 };
 use crate::Bindings;
-use crate::tree::{N, called, last_part, text, unquote, within};
+use crate::tree::{N, called, last_part, starts_upper, text, unquote, within};
 use crate::value::{dict_set, effect_field, effect_kind, value_of};
 
 /// The package of the library of `fx::generate`.
@@ -491,11 +492,36 @@ pub(super) fn fields(root: N) -> Vec<(String, N)> {
             }
             "keyword_argument" => (node.field("name").map(N::text), node.field("value")),
             "pair" => (unquote(node.field("key")), node.field("value")),
+            // `setattr(self, "put", save)`
+            "call" if text(node.field("function")) == "setattr" => {
+                let args = Lang::Python.call_args(node);
+                (unquote(args.get(1).copied()), args.get(2).copied())
+            }
             _ => continue,
         };
+        // `put = staticmethod(save)`
+        let is_plain = |call: &N| {
+            call.kind() == "call"
+                && ["classmethod", "staticmethod"].contains(&text(call.field("function")).as_str())
+        };
+        let value = value.map(|value| match is_plain(&value) {
+            true => Lang::Python
+                .call_args(value)
+                .first()
+                .copied()
+                .unwrap_or(value),
+            false => value,
+        });
         out.extend(name.map(|name| nfkc(&name)).zip(value));
     }
     out
+}
+
+/// The value is the one of a name of a function, and not of a class or of a module.
+pub(super) fn of_local(value: N) -> bool {
+    let assignment = value.parent().filter(|of| of.kind() == "assignment");
+    let left = assignment.and_then(|of| of.field("left"));
+    left.is_some_and(|left| left.kind() == "identifier") && !at_top(value) && !in_class_body(value)
 }
 
 /// The uses of each name of a file, its imports and its classes.
@@ -571,6 +597,20 @@ pub(crate) fn imports_name(scopes: &Scopes, name: N) -> bool {
 pub(crate) fn binds_once<'a>(scopes: &Scopes<'a>, class: N<'a>, name: &str) -> bool {
     let declared = scopes.of(class, declared_in);
     declared.bindings.get(&nfkc(name)).map_or(0, Vec::len) == 1
+}
+
+/// The function at the top of the file that `node` names: the only value of the name.
+pub(super) fn function_at_top<'a>(scopes: &Scopes<'a>, node: N<'a>) -> Option<N<'a>> {
+    let name = nfkc(&node.text());
+    let (_, scope) = bound_in(scopes, node, &name);
+    // `global rule` in a function can give the name another value.
+    let other = scopes.of(scope, declared_in).shared.contains(&name);
+    if !scope.same(scopes.root) || other || !binds_once(scopes, scope, &name) {
+        return None;
+    }
+    let is_it =
+        |item: &N| item.kind() == "function_definition" && nfkc(&text(item.field("name"))) == name;
+    scope.named().into_iter().find(is_it)
 }
 
 /// The name `node` is a class of the file: no parameter, variable or import has it there.
@@ -761,6 +801,27 @@ pub(super) fn bound_in<'a>(scopes: &Scopes<'a>, node: N<'a>, name: &str) -> (Bou
             _ => return (Bound::Other, scope),
         }
         nested |= !class;
+    }
+}
+
+/// The scope that has the name `name` of `node`. With `global name` or `nonlocal name` in a function,
+/// it is one around the function.
+pub(super) fn declaring<'a>(scopes: &Scopes<'a>, node: N<'a>, name: &str) -> N<'a> {
+    let name = nfkc(name);
+    let mut at = node;
+    loop {
+        let scope = bound_in(scopes, at, &name).1;
+        let names = |of: N| of.named().iter().any(|one| nfkc(&one.text()) == name);
+        let is_outer = |of: N| {
+            of.is(&["global_statement", "nonlocal_statement"])
+                && names(of)
+                && scope_around(of).is_some_and(|around| around.same(scope))
+        };
+        let is_shared = scopes.of(scope, declared_in).shared.contains(&name);
+        if scope.same(scopes.root) || !is_shared || !scope.walk().any(is_outer) {
+            return scope;
+        }
+        at = scope;
     }
 }
 
@@ -1015,6 +1076,99 @@ pub(super) fn in_class_body(node: N) -> bool {
     scope_around(node).is_some_and(|scope| scope.kind() == "class_definition")
 }
 
+/// What the node says about the class that it names (see [`Makes`]).
+pub(super) fn makes<'a>(scopes: &Scopes<'a>, node: N<'a>) -> Option<Makes> {
+    if !node.is(&["identifier", "attribute"]) {
+        return None;
+    }
+    let around = scopes.around(node);
+    let parent = *around.first()?;
+    let is = |field: &str| parent.field(field).is_some_and(|f| f.same(node));
+    let is_called = parent.kind() == "call" && is("function");
+    let written = node.text();
+    if written == "cls" || written == "self.__class__" {
+        let is_given = parent.kind() == "argument_list" && written == "cls";
+        return (is_called || is_given).then_some(Makes::Own);
+    }
+    if written == "type" && is_called {
+        // `type(self)()`
+        let call = around.get(1)?;
+        let is_made =
+            call.kind() == "call" && call.field("function").is_some_and(|f| f.same(parent));
+        return is_made.then_some(Makes::Own);
+    }
+    if is_called {
+        return Some(Makes::Object);
+    }
+    // `fx[Write[Notes]](x)` only gives its value.
+    if parent.kind() == "subscript" && is("value") && written == "fx" {
+        return None;
+    }
+    if parent.kind() == "attribute" && is("object") {
+        let call = around.get(1)?;
+        let is_called =
+            call.kind() == "call" && call.field("function").is_some_and(|f| f.same(parent));
+        return is_called.then_some(Makes::Member);
+    }
+    // `x: Store`, `except Store:`, `isinstance(x, Store)`, `type(x) is Store`.
+    let is_name = |part: &&N| {
+        part.is(&[
+            "case_pattern",
+            "class_pattern",
+            "comparison_operator",
+            "dotted_name",
+            "except_clause",
+            "global_statement",
+            "nonlocal_statement",
+            "parameters",
+            "type",
+        ])
+    };
+    let is_whole = |part: &&N| !part.is(&["as_pattern", "binary_operator", "list", "tuple"]);
+    if around.iter().find(is_whole).as_ref().is_some_and(is_name) {
+        return None;
+    }
+    let only_reads = around
+        .iter()
+        .find(|part| part.kind() == "call")
+        .is_some_and(|call| {
+            let name = text(call.field("function"));
+            around.iter().any(|part| part.kind() == "argument_list")
+                && [
+                    "cast",
+                    "getattr",
+                    "hasattr",
+                    "isinstance",
+                    "issubclass",
+                    "typing.cast",
+                ]
+                .contains(&name.as_str())
+        });
+    let is_new_name = (parent.is(&[
+        "class_definition",
+        "function_definition",
+        "keyword_argument",
+    ]) && is("name"))
+        || parent.is(&["assignment", "augmented_assignment", "for_statement"]) && is("left")
+        || parent.is(&["default_parameter", "typed_default_parameter"]) && is("name");
+    let is_data = node.kind() == "attribute" && !starts_upper(&member(node)?);
+    (!only_reads && !is_new_name && !is_data).then_some(Makes::Object)
+}
+
+/// See [`Lang::decorators`].
+pub(super) fn decorators(function: N) -> Vec<N> {
+    let mut out = Vec::new();
+    let mut up = Some(function);
+    while let Some(node) = up {
+        let of = node.parent().filter(|p| p.kind() == "decorated_definition");
+        out.extend((of.map(N::named).into_iter().flatten()).filter(|n| n.kind() == "decorator"));
+        // The class with the method.
+        let class = scope_around(node).filter(|scope| scope.kind() == "class_definition");
+        up = class.filter(|_| node.kind() != "lambda");
+    }
+    out
+}
+
 /// The `def` has a decorator, which gets the function as a value and can put
 /// it in an object; not the `fn` decorator of the SDK (`sdk`).
 pub(super) fn decorated(node: N, sdk: impl Fn(N) -> bool) -> bool {
@@ -1174,6 +1328,12 @@ pub(super) fn params(node: N) -> Vec<Param> {
         });
     }
     out
+}
+
+/// The parameter of a method that has its object or its class: `self` of `def tool(self, run)`.
+pub(super) fn receiver(function: N) -> Option<String> {
+    let first = function.field("parameters")?.named().first().copied()?;
+    in_class_body(function).then(|| parameter_name(first))
 }
 
 /// The value of the argument `key=value` of a call, or None.

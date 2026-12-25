@@ -54,8 +54,8 @@ pub struct Supervisor {
 /// What it answered.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Told {
-    /// The places in the plan of the ones that happened.
-    happened: Vec<usize>,
+    /// The places in the plan of the ones that happened, with how often.
+    happened: Vec<(usize, u64)>,
     tried: Vec<(usize, FileChange)>,
     notes: Vec<String>,
     /// The uses of the loopback.
@@ -70,8 +70,9 @@ impl Told {
             let place = |text: &str| text.parse::<usize>().ok();
             match parts.as_slice() {
                 ["fault", at, _, failed] => {
-                    if place(failed)? > 0 {
-                        told.happened.push(place(at)?);
+                    let times: u64 = failed.parse().ok()?;
+                    if times > 0 {
+                        told.happened.push((place(at)?, times));
                     }
                 }
                 ["hit", at, access, path] => told.tried.push((
@@ -319,7 +320,13 @@ impl Supervisor {
 
 pub(super) fn happened(told: Told, faults: &Faults) -> Happened {
     let tried = told.tried.into_iter().map(|(_, change)| change);
-    let fails: BTreeSet<usize> = told.happened.into_iter().collect();
+    let is_over = |&(at, times): &(usize, u64)| {
+        let of = faults.fails.get(at).and_then(|fail| fail.times);
+        of.is_some_and(|of| times >= of)
+    };
+    let ended = told.happened.iter().filter(|one| is_over(one));
+    let ended = ended.map(|(at, _)| *at).collect();
+    let fails: BTreeSet<usize> = told.happened.into_iter().map(|(at, _)| at).collect();
     let failed = fails.iter().filter_map(|&at| faults.fails.get(at));
     let tried_at = failed.filter_map(|fail| {
         let which = &fail.which;
@@ -334,6 +341,7 @@ pub(super) fn happened(told: Told, faults: &Faults) -> Happened {
     Happened {
         tried_at: tried_at.collect(),
         fails,
+        ended,
         tried: tried.filter(|change| change.access != "none").collect(),
         notes: told.notes,
         ..Happened::default()

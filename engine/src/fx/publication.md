@@ -29,12 +29,14 @@ replay: a peer must not reuse UUIDs.
 A missing feature or missing identity refuses only dependent work. HTTP targets
 cannot carry a function policy or accept a restricted continuation; ordinary
 HTTP success does not require a registration ACK. Queue admission checks the
-target and then the queue provider against the enqueuer's path. The provider's
-delivery names the publication that was checked: the engine does not select or
-check it again, and the SDK refuses the delivery if a newer registration took its
-place. That delivery carries no path but the one of the provider's own bound. The
-job persists neither the enqueuer's context nor a publication ID. The consumer
-selects the current publication and starts a new tree.
+target and then the queue provider against the enqueuer's path. So does a direct
+call of the provider, with the target that its input names (`fx::route`). For an
+`enqueue`, the provider's delivery names the publication that was checked: the
+engine does not select or check it again, and the SDK refuses the delivery if a
+newer registration took its place. That delivery carries no path but the one of
+the provider's own bound. The job persists neither the enqueuer's context nor a
+publication ID. The consumer selects the current publication and starts a new
+tree.
 
 For encoded observer input, the engine indexes an immutable payload once and
 queries only the paths in the selected plan. The index is size-limited and its

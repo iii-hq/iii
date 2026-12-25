@@ -57,6 +57,7 @@
 //! writes the file and answers with its `errors`. With `verify=true` it
 //! writes nothing: it compares its bytes with the file (see [`verify`]).
 
+pub mod acts;
 pub mod boundary;
 pub mod build;
 pub mod builder;
@@ -71,6 +72,7 @@ pub mod faults;
 pub mod fixtures;
 pub mod gate;
 pub mod generate;
+mod helpers;
 pub mod hide;
 mod includes;
 pub mod json;
@@ -116,11 +118,12 @@ use iii_sdk::{OutputStream, RegisterFunction};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::sync::oneshot;
 
 use crate::caller_report::{CallerReport, CallerTerminal, Ending};
 use crate::daemon::Daemon;
 use crate::error::ComposeError;
-use crate::operation::{Operation, OperationStatus};
+use crate::operation::{Operation, OperationStatus, Subscription};
 use boundary::{Boundary, SandboxChoice};
 use error::FxError;
 use json::{Json, py_str};
@@ -595,11 +598,17 @@ fn to_value(value: &Json) -> Value {
 
 /// Registers `fx::check` on the daemon's engine.
 pub fn register(daemon: &Arc<Daemon>) {
+    register_with(daemon, LiveBench::default());
+}
+
+/// [`register`] with another [`Bench`], for a test.
+pub fn register_with<B: Bench + Clone>(daemon: &Arc<Daemon>, bench: B) {
     let shared = Arc::clone(daemon);
     let mut registration = RegisterFunction::new_async(move |input: Value| {
         let daemon = Arc::clone(&shared);
         let request = decode_request::<CheckRequest>(FUNCTION_ID, input);
-        async move { handle(daemon, request?).await }
+        let bench = bench.clone();
+        async move { handle(daemon, request?, bench).await }
     })
     .description(DESCRIPTION)
     .metadata(json!({ "default_timeout_ms": TIMEOUT_MS, "idempotent": false }));
@@ -644,7 +653,11 @@ pub(crate) async fn place_of(daemon: &Daemon, file: Option<&str>) -> Result<Plac
     Ok(Place { compose, working })
 }
 
-async fn handle(daemon: Arc<Daemon>, mut request: CheckRequest) -> Result<Value, iii_sdk::Error> {
+async fn handle<B: Bench>(
+    daemon: Arc<Daemon>,
+    mut request: CheckRequest,
+    bench: B,
+) -> Result<Value, iii_sdk::Error> {
     let stderr = request.stderr.take();
     let terminal = request.terminal.take().unwrap_or_default();
     let operation = match request.operation_id.clone() {
@@ -663,17 +676,11 @@ async fn handle(daemon: Arc<Daemon>, mut request: CheckRequest) -> Result<Value,
     let events = stderr.is_some().then(|| operation.subscribe());
     let title = format!("checking the effects of {}", request.path);
     let place = place_of(&daemon, request.file.as_deref()).await;
-    let task = tokio::spawn(run_operation(
-        Arc::clone(&operation),
-        request,
-        place,
-        LiveBench::default(),
-    ));
+    let task = on_own_thread(run_operation(Arc::clone(&operation), request, place, bench));
     let result = match (stderr, events) {
         (Some(stderr), Some(events)) => {
             let mut report = CallerReport::start(stderr, terminal, title).await;
-            report.follow(&operation, events).await;
-            let result = joined(task, &operation).await;
+            let result = followed(&mut report, events, task, &operation).await;
             report.finish(&ending(&result)).await;
             result
         }
@@ -684,20 +691,69 @@ async fn handle(daemon: Arc<Daemon>, mut request: CheckRequest) -> Result<Value,
         .map_err(|error| error.to_remote())
 }
 
-async fn joined(
-    task: tokio::task::JoinHandle<Result<CheckResult, FxError>>,
+/// The stack of a main thread, as the thread of a client has.
+const STACK: usize = 8 * 1024 * 1024;
+
+/// `work` on a thread of its own, with a runtime of its own. A client has one thread for its
+/// connection and all its handlers. A check has long steps with no `await` (the judging of the
+/// records of a large worker, for example), and the engine drops a client that is silent too long.
+///
+/// A panic of `work` drops the sender. When the receiver goes, `work` is dropped.
+fn on_own_thread<T: Send + 'static>(
+    work: impl Future<Output = T> + Send + 'static,
+) -> std::io::Result<oneshot::Receiver<T>> {
+    let (mut done, result) = oneshot::channel();
+    std::thread::Builder::new()
+        .name("iii-fx-check".into())
+        .stack_size(STACK)
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("the runtime of a check");
+            let ended = runtime.block_on(async {
+                tokio::select! {
+                    ended = work => Some(ended),
+                    () = done.closed() => None,
+                }
+            });
+            if let Some(ended) = ended {
+                let _ = done.send(ended);
+            }
+            // A cancelled check can leave a scan that nobody waits for.
+            runtime.shutdown_background();
+        })?;
+    Ok(result)
+}
+
+/// The end of a check that [`on_own_thread`] started.
+type Task = std::io::Result<oneshot::Receiver<Result<CheckResult, FxError>>>;
+
+/// [`joined`], and the lines of the check in `report` until then. Both at one time: a check with no
+/// thread says its end only in [`joined`].
+async fn followed(
+    report: &mut CallerReport,
+    events: Subscription,
+    task: Task,
     operation: &Operation,
 ) -> Result<CheckResult, FxError> {
-    match task.await {
-        Ok(result) => result,
-        Err(error) => {
-            let message = format!("the check stopped: {error}");
-            operation
-                .finish(OperationStatus::Failed, message.clone())
-                .await;
-            Err(FxError::EngineFailed { message, log: None })
-        }
-    }
+    let follow = report.follow(operation, events);
+    tokio::join!(follow, joined(task, operation)).1
+}
+
+async fn joined(task: Task, operation: &Operation) -> Result<CheckResult, FxError> {
+    let why = match task {
+        Ok(task) => match task.await {
+            Ok(result) => return result,
+            Err(_) => "its thread ended".to_string(),
+        },
+        Err(error) => error.to_string(),
+    };
+    let message = format!("the check stopped: {why}");
+    operation
+        .finish(OperationStatus::Failed, message.clone())
+        .await;
+    Err(FxError::EngineFailed { message, log: None })
 }
 
 fn ending(result: &Result<CheckResult, FxError>) -> Ending {
@@ -849,6 +905,38 @@ mod tests {
                 other => panic!("{function_id}: {other:?}"),
             }
         }
+    }
+
+    /// A panic ends the wait with an error, and a client that goes ends the work.
+    #[tokio::test]
+    async fn the_thread_of_a_check_ends_with_its_work_or_its_client() {
+        let client = iii_sdk::IIIClient::new("ws://127.0.0.1:1/ws");
+        let operations = crate::operation::OperationManager::new(&client);
+        let operation = operations.create(1).await;
+        let task = on_own_thread(async { panic!("a test of a panic") });
+        let error = joined(task, &operation).await.expect_err("a panic");
+        assert_eq!(error.to_string(), "the check stopped: its thread ended");
+        let status = operation.snapshot().await.status;
+        assert_eq!(status, OperationStatus::Failed);
+
+        // Also for a caller that reads the lines of the check.
+        let operation = operations.create(1).await;
+        let stderr = OutputStream::to_writer(tokio::io::sink());
+        let mut report = CallerReport::start(stderr, CallerTerminal::default(), "a check").await;
+        let task = Err(std::io::Error::other("no thread"));
+        let followed = followed(&mut report, operation.subscribe(), task, &operation);
+        let limit = std::time::Duration::from_secs(30);
+        let ended = tokio::time::timeout(limit, followed).await.expect("an end");
+        let error = ended.expect_err("no thread");
+        assert_eq!(error.to_string(), "the check stopped: no thread");
+
+        let (held, dropped) = oneshot::channel::<()>();
+        let task = on_own_thread(async move {
+            let _held = held;
+            std::future::pending::<()>().await;
+        });
+        drop(task.expect("a thread"));
+        dropped.await.expect_err("the work is dropped");
     }
 
     #[test]

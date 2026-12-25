@@ -195,6 +195,7 @@ impl Run {
         Snapshot {
             total: total.collect(),
             last,
+            ..Snapshot::default()
         }
     }
 
@@ -1374,7 +1375,7 @@ fn a_service_that_is_down_can_be_in_use_with_no_record() {
 /// that calls one with it. Else a use there can have no record.
 #[test]
 fn a_line_that_ran_only_with_a_service_down_needs_its_type() {
-    let body = |line: &str| format!("{line}\n  if (!q) {{\n    alarm()\n  }}");
+    let body = |line: &str| format!("{line}\n  if (!q) {{\n    console.error('down')\n  }}");
     let check = |line: &str| {
         let up = Step {
             found: vec![],
@@ -1398,6 +1399,7 @@ fn a_line_that_ran_only_with_a_service_down_needs_its_type() {
         run.start.snapshot = Some(Snapshot {
             last: BTreeMap::new(),
             total: open.total.clone(),
+            ..Snapshot::default()
         });
         run.clean = vec![("w::f", vec![with(&open), with(&open)])];
         run.runs = vec![("w::f", vec![with(&open), with(&all)])];
@@ -1440,13 +1442,16 @@ fn a_type_that_ran_only_with_a_service_down_shows_nothing() {
         run.start.snapshot = Some(Snapshot {
             last: BTreeMap::new(),
             total: open.total.clone(),
+            ..Snapshot::default()
         });
         run.clean = vec![("w::f", vec![with(&open, step(vec![]))])];
         run.runs = vec![("w::f", vec![with(&all, was_down)])];
         run.down = vec![("w::f", 0)];
         let (grade, why) = grade(&run.check(), "w::f");
         assert_eq!(grade, "declared", "{why:?}");
-        assert!(why[0].contains("fail in each case that ran it"), "{why:?}");
+        // The client can also keep what broke, and do nothing on the line.
+        let hidden = "which can hide what these do: .query at worker.ts:";
+        assert!(why[0].contains(hidden), "{why:?}");
     }
 }
 
@@ -1629,8 +1634,8 @@ fn a_line_of_a_hook_that_did_not_run() {
         Some(line.to_string().as_str())
     );
     assert_eq!(grade(&checked, "w::private").0, "declared");
-    // The caller has each line of its own.
-    assert_eq!(grade(&checked, "w::f").0, "confirmed");
+    // A call of `w::f` runs the hook: the line is one of `w::f` too.
+    assert_eq!(grade(&checked, "w::f").0, "declared");
     assert_eq!(chain(&checked), (EarnedGrade::Declared, false));
     assert!(!chain_in(&checked, serde_json::json!([])).1);
 }

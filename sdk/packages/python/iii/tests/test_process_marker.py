@@ -43,3 +43,18 @@ def test_unwritable_directory_is_not_an_error(tmp_path: Path) -> None:
     blocker = tmp_path / "file"
     blocker.write_text("")
     announce_process("ws://x", "y", blocker / "run")()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="HOME is not read on Windows")
+@pytest.mark.parametrize("home", ["", "relative/home"])
+def test_a_home_that_is_not_an_absolute_path_is_no_home(
+    home: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    written: list[Path] = []
+    monkeypatch.setenv("HOME", home)
+    monkeypatch.chdir(tmp_path)
+    # An empty HOME reads as "/", where a test cannot look for the file.
+    monkeypatch.setattr(Path, "mkdir", lambda self, **_: None)
+    monkeypatch.setattr(Path, "write_text", lambda self, _text: written.append(self))
+    announce_process("ws://127.0.0.1:49134", "orders")()
+    assert written == []

@@ -30,6 +30,15 @@ const NODE: &str = "assert async_hooks buffer child_process cluster console cons
     perf_hooks process punycode querystring readline stream string_decoder timers tls tty url \
     util v8 vm worker_threads zlib";
 
+/// The modules of the packages of the SDK in Python, and its packages for JavaScript.
+const PYTHON_SDK: [&str; 3] = [super::python::SDK, "iii_helpers", "iii_observability"];
+const NODE_SDK: [&str; 4] = [
+    super::javascript::SDK,
+    "iii-browser-sdk",
+    "@iii-dev/helpers",
+    "@iii-dev/observability",
+];
+
 /// The most bytes of a setting.
 const MOST_BYTES: u64 = 1 << 20;
 
@@ -38,6 +47,8 @@ pub(crate) struct Packages {
     /// The names of the files and the folders of the code, and for JavaScript the words of
     /// the settings and the names of the local packages.
     own: HashSet<String>,
+    /// The names of the folder of each package, and of the folders above it in the repository.
+    above: HashSet<String>,
     /// JavaScript: what each `package.json` takes from a registry.
     registry: HashSet<String>,
     /// Python: a setting gives a folder the name of another module.
@@ -59,15 +70,23 @@ impl Packages {
             }
             let (real_file, real_folder) = (real(&file.path), real(folder));
             out.unsure |= !real_file.starts_with(&real_folder);
-            let bound = repository(&real_folder).unwrap_or(real_folder);
-            for (path, bound) in [(&real_file, &*bound), (&file.path, folder)] {
-                let around = path.ancestors().take_while(|part| part.starts_with(bound));
-                let names = around.filter_map(|part| part.file_name()?.to_str());
-                let short = names.flat_map(|name| {
+            let bound = repository(&real_folder).unwrap_or_else(|| real_folder.clone());
+            for (path, bound, package) in [
+                (&real_file, &*bound, &*real_folder),
+                (&file.path, folder, folder),
+            ] {
+                // The code imports the folder of the package by its name: `from store import db`.
+                let is_module = *path == package.join("__init__.py");
+                for part in path.ancestors().take_while(|part| part.starts_with(bound)) {
+                    let Some(name) = part.file_name().and_then(|name| name.to_str()) else {
+                        continue;
+                    };
                     let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
-                    [name, stem, name.split('.').next().unwrap_or_default()]
-                });
-                out.own.extend(short.map(str::to_string));
+                    let names = [name, stem, name.split('.').next().unwrap_or_default()];
+                    let is_own = part.starts_with(package) && (part != package || is_module);
+                    let names_of = if is_own { &mut out.own } else { &mut out.above };
+                    names_of.extend(names.map(str::to_string));
+                }
             }
             let inner = file.path.strip_prefix(folder).ok().and_then(Path::to_str);
             packages.entry(folder).or_default().extend(inner);
@@ -122,6 +141,12 @@ impl Packages {
         }
     }
 
+    /// A `package.json` takes the JavaScript module from a registry. Another setting can still
+    /// give its name to a file.
+    pub(super) fn registered(&self, module: &str) -> bool {
+        self.registry.contains(&package_of(module))
+    }
+
     /// The module `module` of an import is no code of the worker.
     pub(super) fn has(&self, lang: Lang, module: &str) -> bool {
         let relative = module.is_empty() || module.starts_with(['.', '/', '#', '~', '$']);
@@ -130,17 +155,29 @@ impl Packages {
         }
         if lang == Lang::Python {
             let first = module.split('.').next().unwrap_or_default();
-            return !self.renamed && !self.own.contains(first);
+            return !self.renamed && !self.names(first, PYTHON_SDK.contains(&first));
         }
         if module.starts_with("node:") {
             return true;
         }
-        let parts = if module.starts_with('@') { 2 } else { 1 };
-        let name = module.split('/').take(parts).collect::<Vec<_>>().join("/");
+        let name = package_of(module);
         // With no `package.json` in the worker, one above it can give the name to a file.
         let known = self.registry.contains(&name) || NODE.split(' ').any(|node| node == name);
-        !module.starts_with("@/") && !self.own.contains(&last_part(&name)) && known
+        let is_sdk = NODE_SDK.contains(&&*name);
+        !module.starts_with("@/") && !self.names(&last_part(&name), is_sdk) && known
     }
+
+    /// The name is one of the code of the worker, or of a folder above it. The name of such a
+    /// folder says nothing of a package of the SDK: a clone of a repository can have any name.
+    fn names(&self, name: &str, is_sdk: bool) -> bool {
+        self.own.contains(name) || !is_sdk && self.above.contains(name)
+    }
+}
+
+/// The package of a JavaScript module: `@iii-dev/helpers` of `@iii-dev/helpers/http`.
+fn package_of(module: &str) -> String {
+    let parts = if module.starts_with('@') { 2 } else { 1 };
+    module.split('/').take(parts).collect::<Vec<_>>().join("/")
 }
 
 /// Whether a file of this name can give a module another name.

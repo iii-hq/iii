@@ -158,8 +158,10 @@ fn remediation(denial: &Denial, origin: &str) -> String {
         Reason::UnknownFunction {
             function_id: unknown,
         } => format!(
-            "Make {unknown} readable to the checker so its effects are known, or list it under \
-             unknown in a tier of {origin} only if that trust is intended."
+            "Make {unknown} readable to the checker so its effects are known. An entry under \
+             unknown in a tier of {origin} is for a direct call only: it admits the call when the \
+             effects of {function_id} are not known, its chain has no known effect, and that tier \
+             allows all connections. Add one only if that trust is intended."
         ),
         // No grade of the chain meets it: raising the chain cannot help.
         Reason::Grade {
@@ -332,6 +334,22 @@ mod tests {
         assert_eq!(details["grade_required"], "enforced");
         names_no_backend(message);
         names_no_backend(change);
+    }
+
+    /// An entry of a function further down the chain opens nothing.
+    #[test]
+    fn unknown_refusal_says_that_an_entry_is_for_a_direct_call() {
+        let denial = Denial {
+            reason: Reason::UnknownFunction {
+                function_id: FunctionId::new("judge::evaluate").unwrap(),
+            },
+            ..grade_denial(EarnedGrade::Unknown)
+        };
+        let path = ["orders::create".to_owned()];
+        let details = denial_details(&denial, EarnedGrade::Unknown, &path, None);
+        let change = details["change"].as_str().unwrap();
+        assert!(change.contains("is for a direct call only"), "{change}");
+        assert!(change.contains("effects of orders::create"), "{change}");
     }
 
     #[test]

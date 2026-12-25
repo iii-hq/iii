@@ -27,13 +27,14 @@
 //! `llvm-cov export` of its binary.
 
 use std::collections::BTreeSet;
+use std::net::IpAddr;
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use iii_fx_coverage::{
-    HostCoverage, Snapshot, Tool, confirm_command, install_command, prepare_command, read_manifest,
-    snapshot_command, snapshot_failure, start_env, vm_files,
+    HostCoverage, Ran, Snapshot, Tool, confirm_command, install_command, mark_command,
+    prepare_command, read_manifest, snapshot_command, snapshot_failure, start_env, vm_files,
 };
 use iii_sandbox_contract::{NetworkForward, NetworkMode, NetworkPolicy, NetworkSetRequest};
 use iii_sdk::InputStream;
@@ -50,7 +51,9 @@ use super::gate::{Body, Payload, Token};
 use super::mocks::FileMock;
 use super::placed::Placed;
 use super::run::FileChange;
-use super::stack::{Flows, NetworkReader, Stack, flows_of};
+use super::stack::{
+    Flows, NetworkReader, OWN_ADDRESSES, Stack, addresses_in, answers_for, flows_of,
+};
 
 /// The folder of the check in the VM. The disk listing skips it.
 pub const STATE: &str = "/run/.iii-fx";
@@ -224,6 +227,10 @@ pub struct Vm {
     pub dials: Option<u16>,
     /// The host, as the guest sees it: its nameserver.
     gateway: String,
+    /// The name of the machine.
+    hostname: String,
+    /// The addresses of its interfaces, and the ones that the resolver gave for its name.
+    addresses: BTreeSet<IpAddr>,
     network: NetworkReader,
     /// In a run with `loopback`: what sees the connections on it.
     pub loopback: Option<Arc<Supervisor>>,
@@ -273,6 +280,8 @@ impl Vm {
                         id: id.to_string(),
                         dials: None,
                         gateway: String::new(),
+                        hostname: String::new(),
+                        addresses: BTreeSet::new(),
                         network: NetworkReader::new(id),
                         loopback: None,
                         python_sources: BTreeSet::new(),
@@ -428,6 +437,14 @@ impl Vm {
             )
             .await?;
         self.gateway = found.stdout.trim().to_string();
+        let hostname = self
+            .must(stack, "cat /proc/sys/kernel/hostname", "the name of the VM")
+            .await?;
+        self.hostname = hostname.stdout.trim().to_string();
+        let addresses = self
+            .must(stack, OWN_ADDRESSES, "the addresses of the VM")
+            .await?;
+        self.addresses = addresses_in(&addresses.stdout).collect();
         if self.gateway.is_empty() {
             return Err(sandbox_error(format!(
                 "the VM of `{}` has no nameserver in /etc/resolv.conf",
@@ -691,6 +708,8 @@ impl Vm {
         if let Some(loopback) = &self.loopback {
             flows.found.extend(loopback.uses(stack, self).await?);
         }
+        self.addresses.extend(answers_for(&events, &self.hostname));
+        flows.of_the_machine(&self.hostname, &self.addresses);
         Ok(flows)
     }
 
@@ -808,6 +827,20 @@ impl Measure {
     /// The env of the worker's start.
     pub fn env(&self) -> Vec<(String, String)> {
         start_env(self.tool, STATE, WORK)
+    }
+
+    /// The next snapshot has the lines that run from now on apart ([`Measure::after`]). False: it
+    /// does not, as a worker that blocks its main thread gives no answer now. No line is lost then.
+    pub async fn mark(&mut self, vm: &Vm, stack: &Stack) -> Result<bool, FxError> {
+        let command = mark_command(self.tool, STATE, WORK, self.program.as_deref());
+        let done = vm.exec(stack, &command, EXEC_TIMEOUT).await?;
+        let host = self.host.as_mut().filter(|_| done.ok());
+        Ok(host.is_some_and(|host| host.mark(&done.stdout)))
+    }
+
+    /// The lines of the last snapshot that ran after its last mark; None with no mark.
+    pub fn after(&self) -> Option<&Ran> {
+        self.host.as_ref()?.after()
     }
 
     /// The lines that ran since the last snapshot. With no good snapshot after

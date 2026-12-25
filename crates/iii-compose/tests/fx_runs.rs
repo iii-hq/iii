@@ -11,6 +11,7 @@ mod fx_fixture;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::rc::Rc;
 
 use fx_fixture::{Fixture, runs_of};
 use iii_compose::fx::faults::{Change, Fail, Faults, Which};
@@ -19,12 +20,12 @@ use iii_compose::fx::list::Checked;
 use iii_compose::fx::places::Given;
 use iii_compose::fx::refusals::{Act, Did as Doing, Refused, RefusedAction};
 use iii_compose::fx::run::{
-    Case, DbSeen, DbTable, Delivered, FileChange, Flow, Observed, Plan, Read, Recorded, Second,
-    Started, Step,
+    Case, DbSeen, DbTable, Delivered, FileChange, Flow, Observed, Plan, Read, Recorded, Request,
+    Second, SlowCase, Started, Step,
 };
 use iii_compose::fx::sealed_calls::EngineCall;
 use iii_fx_coverage::{FileTotal, NotCalled, Snapshot, Tool};
-use iii_fx_scan::{Scan, scan};
+use iii_fx_scan::{Risk, Scan, scan};
 use indexmap::IndexMap;
 
 /// The first run has no name in its plan.
@@ -123,6 +124,8 @@ impl Source {
 struct Did {
     function: &'static str,
     marks: &'static [&'static str],
+    /// Of them, the ones after the end of `w::g`. `None`: the coverage does not know.
+    after: Option<&'static [&'static str]>,
     step: Step,
     /// Code with no line answers the call: the wrapper of a `#[cached]`.
     cached: bool,
@@ -137,6 +140,7 @@ fn did(function: &'static str, marks: &'static [&'static str]) -> Did {
     Did {
         function,
         marks,
+        after: None,
         step,
         cached: false,
         faults: Faults::default(),
@@ -208,6 +212,14 @@ impl Did {
         out
     }
 
+    /// The lines with these marks ran after `w::g` ended.
+    fn after(self, marks: &'static [&'static str]) -> Did {
+        Did {
+            after: Some(marks),
+            ..self
+        }
+    }
+
     /// It calls an own function: the engine says so.
     fn sends(self, id: &'static str) -> Did {
         let caller = self.function.to_string();
@@ -277,7 +289,7 @@ struct One {
     private: &'static [&'static str],
     /// The run with the faults of its cases. The other one has them without these.
     written: bool,
-    change: fn(&mut Observed),
+    change: Rc<dyn Fn(&mut Observed)>,
 }
 
 fn run(name: &'static str, cases: Vec<Did>) -> One {
@@ -288,7 +300,7 @@ fn run(name: &'static str, cases: Vec<Did>) -> One {
         cases,
         private: &[],
         written: false,
-        change: |_| {},
+        change: Rc::new(|_| {}),
     }
 }
 
@@ -301,7 +313,8 @@ impl One {
         One { gives, ..self }
     }
 
-    fn change(self, change: fn(&mut Observed)) -> One {
+    fn change(self, change: impl Fn(&mut Observed) + 'static) -> One {
+        let change = Rc::new(change);
         One { change, ..self }
     }
 
@@ -333,6 +346,7 @@ impl One {
             Some(Snapshot {
                 last: BTreeMap::from([(source.file.to_string(), ran)]),
                 total: BTreeMap::from([(source.file.to_string(), total)]),
+                ..Snapshot::default()
             })
         };
         let start = Step {
@@ -368,6 +382,15 @@ impl One {
                     lines.filter(move |(_, mark)| runs(*mark)).map(|(n, _)| n)
                 })
                 .collect();
+            let after_second = case.after.map(|marks| {
+                let lines = source.scan.functions.keys().flat_map(|id| source.lines(id));
+                let has = |mark: Option<&str>| mark.is_some_and(|mark| marks.contains(&mark));
+                let lines: BTreeSet<u32> = lines
+                    .filter(|(_, mark)| has(*mark))
+                    .map(|(n, _)| n)
+                    .collect();
+                BTreeMap::from([(source.file.to_string(), lines.into_iter().collect())])
+            });
             let of_tasks = source.lines_of_tasks().into_iter();
             let has = |mark: Option<&str>| case.marks.contains(&mark.unwrap_or("task"));
             ran.extend(of_tasks.filter(|(_, mark)| has(*mark)).map(|(n, _)| n));
@@ -379,6 +402,7 @@ impl One {
                 with_mocks: false,
                 step: Step {
                     snapshot: snapshot(ran),
+                    after_second,
                     ..case.step
                 },
             });
@@ -542,6 +566,94 @@ fn a_line_ran_when_it_ran_in_a_run() {
     assert_eq!(grade_of_f(&source, std::slice::from_ref(&one)), "declared");
     assert_eq!(grade_of_f(&source, std::slice::from_ref(&two)), "declared");
     assert_eq!(grade_of_f(&source, &[one, two]), "confirmed");
+}
+
+/// LLVM counts an `else` as the `if` without its first part. While a thread waits in the condition, the
+/// `else` looks as if it ran. The total at the end of the run says that it did not.
+#[test]
+fn a_line_whose_total_is_zero_at_the_end_ran_in_no_step() {
+    let source = Source::new(
+        "iii.registerFunction('w::f', async (input) => {\n\
+         \x20 if (input.a) {\n\
+         \x20   one() // one\n\
+         \x20 } else {\n\
+         \x20   console.log('two') // two\n\
+         \x20 }\n\
+         \x20 await db.query(q) satisfies Fx<Read<Store>>\n\
+         })\n",
+    );
+    let clean = || run(FIRST, vec![did("w::f", &["one"])]);
+    let waits = |marks| did("w::f", marks).waits();
+    let written = || run(FIRST, vec![waits(&["two"]), waits(&["one"])]).written();
+    assert_eq!(grade_of_f(&source, &[clean(), written()]), "confirmed");
+    let two = (1..).zip(source.text.lines());
+    let two = two.filter(|(_, code)| code.ends_with("// two"));
+    let two: Vec<u32> = two.map(|(n, _)| n).collect();
+    let written = written().change(move |run| {
+        let last = run.runs[1].step.snapshot.as_mut().expect("a snapshot");
+        let total = last.total.get_mut("w.ts").expect("w.ts");
+        total.ran -= two.len() as u32;
+        total
+            .not_run
+            .extend(two.iter().map(|n| (*n, String::new())));
+    });
+    assert_eq!(grade_of_f(&source, &[clean(), written]), "declared");
+}
+
+/// The same `else` on the line of its `if`: LLVM has the counts 1 and 1 while the thread waits, and 1 and 0
+/// at the end. The line ran only in part.
+#[test]
+fn an_else_on_the_line_of_its_wait_did_not_run() {
+    let source = Source::rust(
+        "struct Api;\n\
+         impl Host for Api {\n\
+         \x20   const ADDRESS: Address = Address::Config { key: \"api.url\", default: None };\n\
+         }\n\
+         fn main() {\n\
+         \x20   iii.register_function(\"w::f\", RegisterFunction::new_async(f));\n\
+         }\n\
+         async fn f(input: In) -> Out {\n\
+         \x20   purge(&input.one);\n\
+         \x20   let Ok(note) = input.rx.recv() else { return purge(&input.two) }; // two\n\
+         }\n\
+         fn purge(host: &str) -> Out {\n\
+         \x20   open(host).fx::<Connect<Api>>()\n\
+         }\n",
+    );
+    let code = "let Ok(note) = input.rx.recv() else { return purge(&input.two) }; // two";
+    let at = source.text.lines().position(|line| line.trim() == code);
+    let line = at.expect("the line") as u32 + 1;
+    let column = 5 + code.find("purge").expect("the call") as u32;
+    let part = move |step: &mut Step| {
+        let call = NotCalled {
+            line,
+            column,
+            name: "purge".into(),
+            code: code.into(),
+        };
+        let snapshot = step.snapshot.as_mut().expect("a snapshot");
+        let total = snapshot.total.get_mut("src/main.rs").expect("the file");
+        total.not_run.retain(|(n, _)| *n != line);
+        total.ran = total.lines - 1 - total.not_run.len() as u32;
+        total.partly = vec![(line, code.to_string())];
+        total.not_called = vec![call.clone()];
+        let last = snapshot.last.get("src/main.rs");
+        if last.is_some_and(|lines| lines.contains(&line)) {
+            snapshot.not_called.insert("src/main.rs".into(), vec![call]);
+        }
+    };
+    let f = |marks| did("w::f", marks).connects("api.mock");
+    let clean = move || {
+        let one = run(FIRST, vec![f(&["two"])]).config(API);
+        one.change(move |run| part(&mut run.runs[0].step))
+    };
+    let of = |runs: &[One]| grade(&check(&source, runs), "w::f");
+    assert_eq!(of(&[clean()]), "declared");
+    let written = run(FIRST, vec![f(&["two"]).waits(), f(&[])]).config(API);
+    let written = written
+        .written()
+        .change(move |run| part(&mut run.runs[1].step));
+    assert_eq!(of(&[clean(), written]), "declared");
 }
 
 /// The missing lines of two runs are never crossed: a line that one run does not know is missing.
@@ -828,6 +940,161 @@ fn a_called_function_has_one_worker_in_all_the_runs() {
     );
 }
 
+/// Two workers have `stock::take`, and only `small` has an interface.json. What `large` does is not
+/// known, so the file of `small` does not count: for `w::f`, which calls it, for `w::h`, which calls
+/// `w::f`, and for `w::k`, which gets to it through another worker. A check with no run does not know
+/// the workers, and does not read the file again.
+#[test]
+fn a_called_function_does_not_take_the_file_of_another_worker() {
+    let source = Source::new(
+        "iii.registerFunction('w::f', async (input) => {\n\
+         \x20 await iii.call({ function_id: 'stock::take', payload: input })\n\
+         })\n\
+         iii.registerFunction('w::h', async (input) => {\n\
+         \x20 await iii.call({ function_id: 'w::f', payload: input })\n\
+         })\n\
+         iii.registerFunction('w::k', async (input) => {\n\
+         \x20 await iii.call({ function_id: 'shop::sell', payload: input })\n\
+         })\n",
+    );
+    let cases = || {
+        let calls = |id: &'static str, called: &str| {
+            did(id, &[]).with(|step| step.calls.push(called.into()))
+        };
+        vec![
+            calls("w::f", "stock::take"),
+            calls("w::h", "w::f"),
+            calls("w::k", "shop::sell"),
+        ]
+    };
+    let of = |name, worker: Option<&'static str>| {
+        run(name, cases()).change(move |run| {
+            run.registered.insert("shop::sell".into(), "shop".into());
+            if let Some(worker) = worker {
+                run.registered.insert("stock::take".into(), worker.into());
+            }
+        })
+    };
+    let shop = r#"{"worker": "shop", "functions": [{"id": "shop::sell", "grade": "confirmed",
+        "effects": [{"kind": "call", "function": "stock::take", "evidence": "seen"}]}]}"#;
+    let shop = json(shop).as_obj().expect("an object").clone();
+    let files: IndexMap<String, Obj> =
+        [a_stock("small", "read"), ("shop".to_string(), shop)].into();
+    let checked = |runs: &[One]| {
+        let with_files = |(mut plan, run): (Plan, Observed)| {
+            plan.files = files.clone();
+            (plan, run)
+        };
+        let runs = runs.iter().map(|one| one.clone().recorded(&source));
+        check_all(runs.map(with_files).collect())
+    };
+    // The kind of each item of `stock::take`, and its grade.
+    let of_stock = |checked: &Checked, id: &str| -> Vec<(String, String)> {
+        let effects = entry(checked, id).get("effects");
+        let items = effects.and_then(Json::as_array).expect("effects").iter();
+        let from = |item: &Obj| item.get("from").and_then(Json::as_obj).cloned();
+        let text = |of: &Obj, key: &str| of.get(key).and_then(Json::as_str).map(str::to_string);
+        items
+            .filter_map(Json::as_obj)
+            .filter_map(|item| Some((text(item, "kind")?, from(item)?)))
+            .filter(|(_, from)| text(from, "function").as_deref() == Some("stock::take"))
+            .map(|(kind, from)| (kind, text(&from, "grade").expect("a grade")))
+            .collect()
+    };
+    let is = |kind: &str, grade: &str| [(kind.to_string(), grade.to_string())];
+    let relinked = |checked: &Checked| {
+        let relinked = iii_compose::fx::list::relink(&checked.interface, &files, false);
+        relinked.map(|(interface, _)| dumps(&Json::Object(interface)))
+    };
+    let (small, large) = (Some("small"), Some("large"));
+
+    // The file is the one of the worker, or the run does not show the worker.
+    for runs in [
+        vec![of(FIRST, small)],
+        vec![of(FIRST, None)],
+        vec![of(FIRST, small), of("b", small)],
+    ] {
+        let checked = checked(&runs);
+        for id in ["w::f", "w::h", "w::k"] {
+            assert_eq!(of_stock(&checked, id), is("read", "confirmed"), "{id}");
+        }
+        let same = dumps(&Json::Object(checked.interface.clone()));
+        assert_eq!(relinked(&checked), Some(same));
+    }
+
+    for (runs, warning) in [
+        (
+            vec![of(FIRST, small), of("b", large)],
+            ["stock::take: ", "`large` registered it in the run `b`"],
+        ),
+        (
+            vec![of(FIRST, large), of("b", small)],
+            ["stock::take: ", "`small` registered it in the run `b`"],
+        ),
+        (
+            vec![of(FIRST, small), of("b", large).written()],
+            ["stock::take: ", "`large` registered it in the run `b`"],
+        ),
+        (
+            vec![of(FIRST, large)],
+            [
+                "`stock::take` is in the interface.json of `small`",
+                "`large` registered it",
+            ],
+        ),
+    ] {
+        let checked = checked(&runs);
+        for id in ["w::f", "w::h", "w::k"] {
+            assert_eq!(
+                of_stock(&checked, id),
+                is("unknown", "unknown"),
+                "{id}, {warning:?}"
+            );
+        }
+        has_warning(&checked, &warning);
+        let of_it = |text: &&String| text.contains("stock::take");
+        assert_eq!(
+            checked.warnings.iter().filter(of_it).count(),
+            1,
+            "{:#?}",
+            checked.warnings
+        );
+        assert_eq!(relinked(&checked), None, "{warning:?}");
+    }
+}
+
+/// The file was made when no file had `stock::take`. Now one has it: only a run says which worker
+/// registers the function.
+#[test]
+fn a_check_with_no_run_takes_no_new_file_of_a_called_function() {
+    let source = Source::new(
+        "iii.registerFunction('w::f', async (input) => {\n\
+         \x20 await iii.call({ function_id: 'stock::take', payload: input })\n\
+         })\n",
+    );
+    let calls = did("w::f", &[]).with(|step| step.calls.push("stock::take".into()));
+    let checked = check(&source, &[run(FIRST, vec![calls])]);
+    let not_known = [("unknown".to_string(), String::new())];
+    assert_eq!(of_the_call(&checked), not_known);
+    let relinked = |files: &[(String, Obj)]| {
+        let files = files.iter().cloned().collect();
+        let relinked = iii_compose::fx::list::relink(&checked.interface, &files, false);
+        relinked.map(|(interface, _)| dumps(&Json::Object(interface)))
+    };
+    let same = Some(dumps(&Json::Object(checked.interface.clone())));
+    let (name, mut of_no_source) = a_stock("small", "read");
+    let Some(Json::Array(functions)) = of_no_source.get_mut("functions") else {
+        panic!("functions");
+    };
+    let Json::Object(take) = &mut functions[0] else {
+        panic!("stock::take");
+    };
+    take.insert("effects".into(), Json::Null);
+    assert_eq!(relinked(&[]), same);
+    assert_eq!(relinked(&[(name, of_no_source)]), same);
+    assert_eq!(relinked(&[a_stock("small", "read")]), None);
+}
+
 /// The first case has a mock. The last case is its step without it, which fails.
 fn then_without(run: &mut Observed) {
     let mock = json(r#"{"type": "http", "host": "a.mock", "port": 80}"#);
@@ -905,6 +1172,461 @@ fn a_line_that_ran_only_without_the_mocks_of_a_case_that_failed_needs_a_run_that
     assert_eq!(grade_of_f(&source, &[both(FIRST), proves]), "confirmed");
 }
 
+/// With no answer of a server, a call on the line can do less than it does with one: the line counts
+/// when it hides nothing, or when a step ran it in which each server answered.
+#[test]
+fn a_line_that_ran_only_with_no_answer_of_a_server_can_hide_an_effect() {
+    let source = |line: &str| {
+        Source::new(&format!(
+            "type Api = Host<'api.mock', 80>\n\
+             iii.registerFunction('w::f', async (input) => {{\n\
+             \x20 await get(input) satisfies Fx<Connect<Api>> // one\n\
+             \x20 {line} // two\n\
+             }})\n"
+        ))
+    };
+    let f = |marks| did("w::f", marks).connects("api.mock");
+    let refused = f(&["one", "two"]).with(|step| {
+        let mut flow = step.found[0].clone();
+        (flow.action, flow.count) = ("refused".into(), 1);
+        step.found.push(flow);
+    });
+    let no_mock = f(&["one", "two"]).with(|step| {
+        step.requests.push(Request {
+            kind: "http".into(),
+            host: "api.mock".into(),
+            port: 80,
+            ..Request::default()
+        });
+    });
+    let no_name = f(&["one", "two"]).with(|step| step.dns_only.push("api.mock".into()));
+    let same = |run: One| run;
+    let without = |run: One| run.change(then_without);
+    type Change<'a> = &'a dyn Fn(One) -> One;
+    let steps: [(&str, Did, Change); 4] = [
+        ("refused", refused, &same),
+        ("no mock", no_mock, &same),
+        ("no name", no_name, &same),
+        ("without the mocks", f(&["one", "two"]), &without),
+    ];
+    let confirmed = ("confirmed".to_string(), vec![]);
+    for (what, last, change) in steps {
+        let of = |line: &str, more: &'static [&'static str]| {
+            let one = change(run(FIRST, vec![f(&["one"]), last.clone()]));
+            let other = run("other", vec![f(more)]);
+            grade_and_not_seen(&check(&source(line), &[one, other]), "w::f")
+        };
+        let hides = "await store.del('x1')";
+        let (grade, why) = of(hides, &["one"]);
+        assert_eq!(grade, "declared", "{what}");
+        assert!(why[0].contains("the call at w.ts:8:"), "{what}: {why:?}");
+        assert!(
+            why[0].contains("a server gave the worker no answer"),
+            "{what}: {why:?}"
+        );
+        assert_eq!(of("console.error('down')", &["one"]), confirmed, "{what}");
+        assert_eq!(of(hides, &["one", "two"]), confirmed, "{what}");
+        // A line that no case ran holds the function already: the text says only that.
+        let more = format!("early() // early\n  {hides}");
+        let not_reached = ("declared".to_string(), vec![]);
+        assert_eq!(of(&more, &["one"]), not_reached, "{what}");
+    }
+    // No mock can answer over TLS: the function can be `confirmed` with a mock of the host.
+    let tls = f(&["one", "two"]).with(|step| {
+        step.requests.push(Request {
+            kind: "http".into(),
+            host: "api.mock".into(),
+            port: 443,
+            tls: true,
+            ..Request::default()
+        });
+    });
+    let checked = check(&source("await store.del('x1')"), &[run(FIRST, vec![tls])]);
+    assert_eq!(grade_and_not_seen(&checked, "w::f"), confirmed);
+}
+
+/// Nobody had a function that the worker called. It got an error, and not what the function gives, so a
+/// line after the call can do less. The line of the call hides nothing: the engine saw it.
+#[test]
+fn a_line_that_ran_only_when_nobody_had_a_called_function_can_hide_an_effect() {
+    let request = "{ function_id: 'feed::last', payload: {} }";
+    let on_one_line = format!("await iii.trigger({request}).catch(() => null) // one");
+    let on_three =
+        format!("await iii // one\n    .trigger({request}) // one\n    .catch(() => null) // one");
+    let source_of = |call: &str, line: &str| {
+        Source::new(&format!(
+            "type Api = Host<'api.mock', 80>\n\
+             iii.registerFunction('w::f', async (input) => {{\n\
+             \x20 await get(input) satisfies Fx<Connect<Api>>\n\
+             \x20 const last = {call}\n\
+             \x20 {line} // two\n\
+             }})\n"
+        ))
+    };
+    let source = |line: &str| source_of(&on_one_line, line);
+    let calls = |id: &'static str, no_error: Option<bool>| {
+        did("w::f", &["one", "two"])
+            .connects("api.mock")
+            .with(|step| {
+                step.engine.extend(no_error.map(|no_error| EngineCall {
+                    function_id: id.into(),
+                    namespace: "default".into(),
+                    caller_function: Some("w::f".into()),
+                    nobody: true,
+                    no_error,
+                    ..EngineCall::default()
+                }));
+            })
+    };
+    let f = |no_error| calls("feed::last", no_error);
+    let of = |line: &str, cases: Vec<Did>| {
+        grade_and_not_seen(&check(&source(line), &[run(FIRST, cases)]), "w::f")
+    };
+    let confirmed = ("confirmed".to_string(), vec![]);
+    let hides = "await store.del('x1')";
+    let (grade, why) = of(hides, vec![f(Some(false))]);
+    assert_eq!((&*grade, why.len()), ("declared", 1), "{why:?}");
+    let text = "ran only in the case `case 0` of w::f, where nobody has `feed::last`, which the worker \
+                called: add a case of this function that runs it, with a mock of it";
+    assert!(why[0].starts_with("the call at w.ts:9:"), "{why:?}");
+    assert!(why[0].ends_with(text), "{why:?}");
+    // The worker waits for no answer, or a mock gave it one.
+    assert_eq!(of(hides, vec![f(Some(true))]), confirmed);
+    assert_eq!(of(hides, vec![f(Some(false)), f(None)]), confirmed);
+    for line in ["console.error('down')", "return { known: last !== null }"] {
+        assert_eq!(of(line, vec![f(Some(false))]), confirmed, "{line}");
+        let three = check(
+            &source_of(&on_three, line),
+            &[run(FIRST, vec![f(Some(false))])],
+        );
+        assert_eq!(grade_and_not_seen(&three, "w::f"), confirmed, "{line}");
+    }
+    // Another object has a method with the name of the one of the SDK.
+    let (grade, why) = of("await store.call('DEL', 'x1')", vec![f(Some(false))]);
+    assert_eq!((&*grade, why.len()), ("declared", 1), "{why:?}");
+    // The scan does not know if this is a call of the SDK. The engine saw one call, and it is `iii.trigger`.
+    let (grade, why) = of("await read.call(input)", vec![f(Some(false))]);
+    assert_eq!((&*grade, why.len()), ("declared", 1), "{why:?}");
+    let two = f(Some(false)).with(|step| step.calls.push("feed::scan".into()));
+    assert_eq!(of("await iii.call(input)", vec![two]).0, "confirmed");
+    // One of the two is of another object, and the scan does not say which one.
+    let in_it = format!("await store.call('DEL', (await iii.trigger({request})).id)");
+    assert_eq!(of(&in_it, vec![f(Some(false))]).0, "declared");
+    let ask = format!("await iii.trigger({request}).catch(() => null)");
+    let two = format!("console.error({ask}, {ask})");
+    assert_eq!(of(&two, vec![f(Some(false))]), confirmed);
+    let hides_too = "await store.call('DEL', 'x1')";
+    let far = format!("{}{hides_too}", "null // one\n  ".repeat(10));
+    // The worker gives the method a name of its own: `trigger` is the call of the SDK too, and not a later
+    // `.call`. With another name, the check does not find the call, and only looks on the next lines.
+    for (given, line, wanted) in [
+        ("trigger", "return { known: last !== null }", "confirmed"),
+        ("trigger", hides_too, "declared"),
+        ("trigger: send", &far, "declared"),
+    ] {
+        let name = given.rsplit(' ').next().expect("a name");
+        let source = source_of(
+            &format!("await {name}({request}).catch(() => null) // one"),
+            line,
+        );
+        let head = "const iii = registerWorker()\n";
+        let text = source.text.split_once(head).expect("the head").1;
+        let source = Source::new(&format!("const {{ {given} }} = iii\n{text}"));
+        let checked = check(&source, &[run(FIRST, vec![f(Some(false))])]);
+        let (grade, why) = grade_and_not_seen(&checked, "w::f");
+        assert_eq!(grade, wanted, "{given}, {line}: {why:?}");
+        if line == hides_too || line == far {
+            let at = source.text.lines().position(|of| of.contains(hides_too));
+            let place = format!("w.ts:{}:", at.expect("the line") + 1);
+            assert!(why.iter().any(|why| why.contains(&place)), "{why:?}");
+        }
+    }
+    // The engine calls the queue for the worker, and no mock answers that call.
+    let queue = calls("engine::queue::enqueue", Some(false));
+    let (grade, why) = of(hides, vec![queue]);
+    assert_eq!((&*grade, why.len()), ("declared", 1), "{why:?}");
+    let text = "where nobody has `engine::queue::enqueue`, which the worker called: add a case of this \
+                function that runs it, in a run with a worker that has it";
+    assert!(why[0].ends_with(text), "{why:?}");
+}
+
+/// The function only asks, and nobody has the called one: it gets an error, and has nothing to hide. Each
+/// way to write the call of the SDK is free, with the action of a queue in it or before it.
+#[test]
+fn a_function_that_only_asks_keeps_its_grade_when_nobody_had_the_called_one() {
+    let of = |source: &Source, id: &str| {
+        let case = did("w::f", &[]).connects("api.mock").with(|step| {
+            step.engine.push(EngineCall {
+                function_id: id.into(),
+                namespace: "default".into(),
+                caller_function: Some("w::f".into()),
+                nobody: true,
+                no_error: false,
+                ..EngineCall::default()
+            });
+        });
+        let file = source.file;
+        // The start ran the line that registers the handler.
+        let run = run(FIRST, vec![case]).config(API).change(move |run| {
+            let snapshot = run.start.step.snapshot.as_mut().expect("a snapshot");
+            snapshot.last.insert(file.into(), vec![7]);
+        });
+        grade_and_not_seen(&check(source, &[run]), "w::f")
+    };
+    let confirmed = ("confirmed".to_string(), vec![]);
+    let ask = "{ function_id: 'feed::last', payload: { id: input.id } }";
+    let job = "function_id: 'feed::scan', payload: input";
+    let queue = "TriggerAction.Enqueue({ queue: 'jobs' })";
+    for (id, body) in [
+        (
+            "feed::last",
+            format!("const note = await iii.trigger({ask}).catch(() => null)\n  return {{ note }}"),
+        ),
+        (
+            "feed::last",
+            format!(
+                "const note = await iii.trigger<object, {{ path?: string }}>({ask}).catch(() => null)\n\
+                 \x20 return {{ note }}"
+            ),
+        ),
+        (
+            "feed::last",
+            format!(
+                "const note = await iii\n    .trigger<object, {{ path?: string }}>({ask})\n\
+                 \x20   .catch((): {{ path?: string }} => ({{}}))\n  return {{ known: note.path !== undefined }}"
+            ),
+        ),
+        (
+            "feed::last",
+            "const note = await ask<Note>(iii, input.id).catch(() => null)\n  return { note }".into(),
+        ),
+        // The scan does not read these ids. The second call has a declaration.
+        (
+            "feed::last",
+            "const note = await iii.trigger({ function_id: input.target, payload: input }).catch(() => null)\n\
+             \x20 return { note }"
+                .into(),
+        ),
+        (
+            "feed::last",
+            "const note = (await iii\n    .trigger({ function_id: input.target, payload: input })\n\
+             \x20   .catch(() => null)) satisfies Fx<Call<Last>>\n  return { note }"
+                .into(),
+        ),
+        (
+            "feed::last",
+            format!(
+                "let known = true\n  try {{\n    await iii.trigger({ask})\n  }} catch {{\n\
+                 \x20   known = false\n  }}\n  return {{ known }}"
+            ),
+        ),
+        (
+            "engine::queue::enqueue",
+            format!(
+                "const job = await iii\n    .trigger({{ {job}, action: {queue} }})\n\
+                 \x20   .catch(() => null)\n  return {{ sent: job !== null }}"
+            ),
+        ),
+        (
+            "engine::queue::enqueue",
+            format!(
+                "const action = {queue}\n\
+                 \x20 const job = await iii.trigger({{ {job}, action }}).catch(() => null)\n\
+                 \x20 return {{ sent: job !== null }}"
+            ),
+        ),
+        (
+            "engine::queue::enqueue",
+            "const job = await iii.trigger({\n    function_id: 'feed::scan',\n    payload: input,\n\
+             \x20   action: CallAction.Enqueue({ queue: 'jobs' }),\n  }).catch(() => null)\n\
+             \x20 return { sent: job !== null }"
+                .into(),
+        ),
+    ] {
+        let source = Source::new(&format!(
+            "import {{ CallAction, TriggerAction }} from 'iii-sdk'\n\
+             type Api = Host<Config<'api.url'>>\n\
+             const ask = async <T,>(iii, id) =>\n\
+             \x20 await iii.trigger<object, object>({{ function_id: 'feed::last', payload: {{ id }} }})\n\
+             iii.registerFunction('w::f', async (input) => {{\n\
+             \x20 await get(input) satisfies Fx<Connect<Api>>\n\
+             \x20 {body}\n\
+             }})\n\
+             type Last = Fn<'feed::last'>\n"
+        ));
+        assert_eq!(of(&source, id), confirmed, "{body}");
+    }
+    let request = |id: &str, action: &str| {
+        format!(
+            "TriggerRequest {{\n            function_id: \"{id}\".into(),\n\
+             \x20           payload: input,\n            action: {action},\n\
+             \x20           timeout_ms: None,\n        }}"
+        )
+    };
+    for (id, body) in [
+        (
+            "feed::last",
+            format!(
+                "let note = iii\n        .trigger({})\n        .await;\n    note.is_ok()",
+                request("feed::last", "None")
+            ),
+        ),
+        (
+            "engine::queue::enqueue",
+            "let request = iii_sdk::CallRequest::new(\"feed::scan\", input).timeout(WAIT);\n\
+             \x20   iii.call(request.action(CallAction::Enqueue { queue: QUEUE })).await.is_ok()"
+                .into(),
+        ),
+        (
+            "engine::queue::enqueue",
+            format!(
+                "let action = TriggerAction::Enqueue {{ queue: \"jobs\".to_string() }};\n\
+                 \x20   iii.trigger({}).await.is_ok()",
+                request("feed::scan", "Some(action)")
+            ),
+        ),
+        (
+            "feed::last",
+            format!(
+                "let request = TriggerRequest {{\n        payload: json!({{\n{}        }}),\n\
+                 \x20       function_id: \"feed::last\".into(),\n        action: None,\n\
+                 \x20       timeout_ms: None,\n    }};\n    iii.trigger(request).await.is_ok()",
+                "            \"id\": input,\n".repeat(9)
+            ),
+        ),
+    ] {
+        let source = Source::rust(&format!(
+            "struct Api;\n\
+             impl Host for Api {{\n\
+             \x20   const ADDRESS: Address = Address::Config {{ key: \"api.url\", default: None }};\n\
+             }}\n\
+             fn main() {{\n\
+             \x20   iii.register_function(\"w::f\", RegisterFunction::new_async(f));\n\
+             }}\n\
+             async fn f(input: Value) -> bool {{\n\
+             \x20   open(&input).fx::<Connect<Api>>().await;\n\
+             \x20   {body}\n\
+             }}\n"
+        ));
+        assert_eq!(of(&source, id), confirmed, "{body}");
+    }
+}
+
+/// The worker asks the second server only when the first one is down: no case shows that line with the two
+/// up. So the type on the call and an answer of the second server are enough.
+#[test]
+fn a_second_server_that_answers_shows_what_its_line_does() {
+    let f = |marks| did("w::f", marks).connects("api.mock");
+    let confirmed = ("confirmed".to_string(), vec![]);
+    let failover = |second: &str| {
+        Source::new(&format!(
+            "type Api = Host<'api.mock', 80>\n\
+             type Other = Host<'other.mock', 80>\n\
+             iii.registerFunction('w::f', async (input) => {{\n\
+             \x20 try {{\n\
+             \x20   return await get(input) satisfies Fx<Connect<Api>> // one\n\
+             \x20 }} catch {{\n\
+             \x20   return {second} // two\n\
+             \x20 }}\n\
+             }})\n"
+        ))
+    };
+    let first = || f(&["one"]);
+    let down = |did: Did| {
+        did.with(|step| {
+            step.found[0].action = "refused".into();
+        })
+    };
+    let second = "await other.get(input) satisfies Fx<Connect<Other>>";
+    let of = |second: &str, cases: Vec<Did>| {
+        let source = failover(second);
+        grade_and_not_seen(&check(&source, &[run(FIRST, cases)]), "w::f")
+    };
+    let both = || down(f(&["one", "two"])).connects("other.mock");
+    assert_eq!(of(second, vec![first(), both()]), confirmed);
+    // The two are down, or a call on the line has no type.
+    let none = both().with(|step| step.found[1].action = "refused".into());
+    let (grade, why) = of(second, vec![first(), none]);
+    assert_eq!(grade, "declared");
+    assert!(
+        why[0].contains("a server gave the worker no answer"),
+        "{why:?}"
+    );
+    let more = "await other.get(await store.del('x1')) satisfies Fx<Connect<Other>>";
+    let (grade, why) = of(more, vec![first(), both()]);
+    assert_eq!((&*grade, why.len()), ("declared", 1), "{why:?}");
+    // No case for the second server.
+    assert_eq!(of(second, vec![first()]).0, "declared");
+    // The two servers on one line: each call needs its own answer.
+    let source = Source::new(
+        "type Api = Host<'api.mock', 80>\n\
+         type Other = Host<'other.mock', 80>\n\
+         iii.registerFunction('w::f', async (input) => {\n\
+         \x20 return (await get(input) satisfies Fx<Connect<Api>>) ?? \
+         (await other.get(input) satisfies Fx<Connect<Other>>) // one\n\
+         })\n",
+    );
+    let of = |cases: Vec<Did>| grade_and_not_seen(&check(&source, &[run(FIRST, cases)]), "w::f");
+    let both = || down(f(&["one"])).connects("other.mock");
+    assert_eq!(of(vec![first(), both()]), confirmed);
+    let (grade, why) = of(vec![both()]);
+    assert_eq!((&*grade, why.len()), ("declared", 1), "{why:?}");
+}
+
+/// `w::f` never runs the line itself: only `w::g` does, and there the server of `w::g` gave no answer or
+/// one. A line that can do nothing hides nothing, so it counts also when `w::f` does not list the server.
+#[test]
+fn a_line_of_another_function_with_no_answer_of_a_server_counts_when_it_can_do_nothing() {
+    let source = |line: &str, lists: bool| {
+        let api = match lists {
+            true => "await get(input) satisfies Fx<Connect<Api>>",
+            false => "keep(input) satisfies Fx<Write<Store>>",
+        };
+        Source::new(&format!(
+            "type Api = Host<'api.mock', 80>\n\
+             async function tell(input) {{\n\
+             \x20 if (input.late) {line} // late\n\
+             }}\n\
+             iii.registerFunction('w::f', async (input) => {{\n\
+             \x20 {api}\n\
+             \x20 await tell(input)\n\
+             }})\n\
+             iii.registerFunction('w::g', async (input) => {{\n\
+             \x20 await get(input) satisfies Fx<Connect<Api>>\n\
+             \x20 await tell(input)\n\
+             }})\n"
+        ))
+    };
+    const NOTHING: &str = "console.error('down')";
+    const ACTS: &str = "await store.del('x1')";
+    const NO_ANSWER: Option<&str> = Some("a server gave the worker no answer");
+    const OF_G: Option<&str> = Some("ran only in the case");
+    for (line, lists, answers, why) in [
+        (NOTHING, false, true, None),
+        (NOTHING, false, false, None),
+        (NOTHING, true, false, None),
+        (ACTS, true, true, None),
+        (ACTS, true, false, NO_ANSWER),
+        (ACTS, false, true, OF_G),
+        (ACTS, false, false, OF_G),
+    ] {
+        let f = did("w::f", &[]);
+        let f = if lists { f.connects("api.mock") } else { f };
+        let g = did("w::g", &["late"]).connects("api.mock").with(|step| {
+            if !answers {
+                step.found[0].action = "refused".into();
+            }
+        });
+        let checked = check(&source(line, lists), &[run(FIRST, vec![f, g])]);
+        let (grade, texts) = grade_and_not_seen(&checked, "w::f");
+        let name = format!("{line}, lists: {lists}, answers: {answers}: {texts:?}");
+        let wanted = why.map_or("confirmed", |_| "declared");
+        assert_eq!(grade, wanted, "{name}");
+        assert_eq!(texts.len(), usize::from(why.is_some()), "{name}");
+        assert!(why.is_none_or(|why| texts[0].contains(why)), "{name}");
+    }
+}
+
 /// The case `case <at>` has a mock that answers with an error: of an HTTP server, or of a function.
 /// Without it the case does nothing and fails.
 fn error_answer(run: &mut Observed, at: usize, of: &str) {
@@ -935,7 +1657,7 @@ fn an_error_path() -> Source {
          type Other = Host<'other.mock', 80>\n\
          iii.registerFunction('w::f', async (input) => {\n\
          \x20 await get(input) satisfies Fx<Connect<Api>> // one\n\
-         \x20 after() // two\n\
+         \x20 console.log('after') // two\n\
          })\n\
          iii.registerFunction('w::g', async () => {\n\
          \x20 await get(1) satisfies Fx<Connect<Other>>\n\
@@ -1005,7 +1727,7 @@ fn a_line_that_a_second_call_can_have_run_does_not_count() {
              \x20 await iii.call({{ function_id: 'store::put', payload: {{}} }})\n\
              \x20 {of_f}\n\
              \x20 await keep(input)\n\
-             \x20 if (input.late) again() // late\n\
+             \x20 if (input.late) return {{ late: true }} // late\n\
              }})\n",
         ))
     };
@@ -1066,7 +1788,7 @@ fn a_line_that_a_second_call_can_have_run_does_not_count() {
         plan.handlers.as_mut().expect("handlers").remove("w::g");
     });
     assert_eq!(grade, "declared", "{why:?}");
-    let not_known = "`w::g`, whose code the check does not know, can have run it";
+    let not_known = "`w::g`, whose code or calls the check does not know, can have run it";
     assert!(why.iter().any(|one| one.contains(not_known)), "{why:?}");
     // A line of `w::f` only. `w::g` did nothing, it called another worker, or it called `w::f` again.
     let its = || put(&["w::g", "late"]);
@@ -1122,6 +1844,360 @@ fn a_line_that_a_second_call_can_have_run_does_not_count() {
         "await keep(input)",
     );
     counts(&lists, both.writes("/work/m.log"), its().meets(logs));
+}
+
+/// Two functions with one helper, and only the case of `w::g` has the error of the server.
+#[test]
+fn a_shared_line_behind_an_error_answer_needs_each_use_of_the_step() {
+    let of = |line: &str, change: fn(Did) -> Did, broken: fn(&mut Observed)| {
+        let source = Source::new(&format!(
+            "type Api = Host<'api.mock', 80>\n\
+             type Out = Folder<'/work/out/'>\n\
+             async function ask(input) {{\n\
+             \x20 await get(input) satisfies Fx<Connect<Api>>\n\
+             \x20 {line} // down\n\
+             }}\n\
+             iii.registerFunction('w::f', async (input) => {{\n\
+             \x20 await ask(input)\n\
+             }})\n\
+             iii.registerFunction('w::g', async (input) => {{\n\
+             \x20 await ask(input)\n\
+             \x20 await writeFile('/work/out/x', '') satisfies Fx<Write<Out>> // write\n\
+             }})\n"
+        ));
+        let g = |marks| did("w::g", marks).connects("api.mock");
+        let cases = vec![
+            did("w::f", &[]).connects("api.mock"),
+            g(&["write"]).writes("/work/out/x"),
+            change(g(&["down"])),
+        ];
+        let checked = check(&source, &[run(FIRST, cases).change(broken)]);
+        grade_and_not_seen(&checked, "w::f")
+    };
+    let api = |run: &mut Observed| error_answer(run, 2, "api.mock");
+    let log = "console.error('down')";
+    assert_eq!(of(log, |did| did, api), ("confirmed".into(), vec![]));
+    type Bad = (
+        &'static str,
+        fn(Did) -> Did,
+        fn(&mut Observed),
+        &'static str,
+    );
+    let bad: [Bad; 4] = [
+        // The step did more, and the function does not list it.
+        (
+            log,
+            |did| did.writes("/work/out/x"),
+            api,
+            "does not list (write of the file /work/out/x)",
+        ),
+        // A line with a type ran, and the check did not see its effect: the error can hide it.
+        (
+            log,
+            |did| Did {
+                marks: &["down", "write"],
+                ..did
+            },
+            api,
+            "does not list (`Write<Out>` at w.ts:16)",
+        ),
+        // The client of the server can keep the error, and do nothing for this line.
+        (
+            "console.error(await store.del('x1'))",
+            |did| did,
+            api,
+            "which can hide what these do",
+        ),
+        // The function does not state what the mock answers for.
+        (
+            log,
+            |did| did,
+            |run| error_answer(run, 2, "vault::read"),
+            "the function needs a call of `vault::read`",
+        ),
+    ];
+    for (line, change, broken, why) in bad {
+        let (grade, reasons) = of(line, change, broken);
+        assert_eq!(grade, "declared", "{why}");
+        assert!(
+            reasons.iter().any(|one| one.contains(why)),
+            "{why}: {reasons:?}"
+        );
+    }
+}
+
+/// A line that can have no effect can give another line its path: here from the arguments of `w::g`, or
+/// from the error of a server in its case.
+#[test]
+fn a_line_that_chooses_the_path_for_another_line_needs_a_case_of_the_function() {
+    let source = Source::new(
+        "type Api = Host<'api.mock', 80>\n\
+         type Data = Folder<'/work/data/'>\n\
+         type Out = Folder<'/work/out/'>\n\
+         async function save(input) {\n\
+         \x20 let path = '/work/data/x'\n\
+         \x20 await get(input) satisfies Fx<Connect<Api>>\n\
+         \x20 path = '/work/out/x' // other\n\
+         \x20 await writeFile(path, '') satisfies Fx<Write<Data>>\n\
+         }\n\
+         iii.registerFunction('w::f', async (input) => {\n\
+         \x20 await save(input)\n\
+         })\n\
+         iii.registerFunction('w::g', async (input) => {\n\
+         \x20 await save(input)\n\
+         \x20 await writeFile('/work/out/y', '') satisfies Fx<Write<Out>> // last\n\
+         })\n",
+    );
+    let f = |marks| {
+        did("w::f", marks)
+            .connects("api.mock")
+            .writes("/work/data/x")
+    };
+    let g = |marks, path| match path {
+        "" => did("w::g", marks).connects("api.mock"),
+        _ => did("w::g", marks).connects("api.mock").writes(path),
+    };
+    let of = |path, broken: fn(&mut Observed)| {
+        let cases = vec![f(&[]), g(&[], "/work/data/x"), g(&["other"], path)];
+        let checked = check(&source, &[run(FIRST, cases).change(broken)]);
+        grade_and_not_seen(&checked, "w::f")
+    };
+    let steps: [fn(&mut Observed); 2] = [|_| {}, |run| error_answer(run, 2, "api.mock")];
+    for broken in steps {
+        let (grade, why) = of("/work/out/x", broken);
+        assert_eq!(grade, "declared");
+        let of_g = "w.ts:11 ran only";
+        let place = "does not list (write of the file /work/out/x)";
+        let mut why_all = why.iter();
+        assert!(
+            why_all.any(|one| one.contains(of_g) && one.contains(place)),
+            "{why:?}"
+        );
+    }
+    // The error stopped the case of `w::g` before the write, so it has nothing that `w::f` does not
+    // list.
+    let (grade, why) = of("", |run| error_answer(run, 2, "api.mock"));
+    let needs = "w.ts:11 ran only with a fault in the case `case 2`, and gives a value to other lines: \
+                 add a case of this function that runs it";
+    assert_eq!((&grade[..], why), ("declared", vec![needs.to_string()]));
+}
+
+/// `w::f` ran the line, and no case of it ran the last part, as the error of a `?`. That another
+/// function ran this part is no reason against `w::f`. A call in the part is one, as `save` of
+/// `.map_err(|e| save(e))?`: with the error of a server, or in a good case of the other function.
+#[test]
+fn a_line_that_ran_in_part_does_not_need_the_part_that_another_function_ran() {
+    let source = Source::new(
+        "type Api = Host<'api.mock', 80>\n\
+         type Out = Folder<'/work/out/'>\n\
+         async function ask(input) {\n\
+         \x20 await get(input) satisfies Fx<Connect<Api>>\n\
+         \x20 if (input.down) await store.del('x1') // down\n\
+         }\n\
+         iii.registerFunction('w::f', async (input) => {\n\
+         \x20 await ask(input)\n\
+         })\n\
+         iii.registerFunction('w::g', async (input) => {\n\
+         \x20 await ask(input)\n\
+         \x20 await writeFile('/work/out/x', '') satisfies Fx<Write<Out>>\n\
+         })\n",
+    );
+    let call = NotCalled {
+        line: 9,
+        column: 25,
+        name: ".del".into(),
+        code: source.text.lines().nth(8).expect("the line").into(),
+    };
+    assert!(call.code.contains("if (input.down) await store.del('x1')"));
+    // The case 0 is of `w::f`, 1 and 2 are of `w::g`, and in 2 the server answers with an error. Only
+    // that step ran the line in full, or also 1 (`in_1`).
+    let of = |marks, in_1: bool, with_call: bool, no_count: Option<&Risk>| {
+        let g = || {
+            did("w::g", &["down"])
+                .connects("api.mock")
+                .writes("/work/out/x")
+        };
+        let f = did("w::f", marks).connects("api.mock");
+        let (mut plan, mut run) = run(FIRST, vec![f, g(), g()]).recorded(&source);
+        error_answer(&mut run, 2, "api.mock");
+        plan.cases = run.cases.clone();
+        if let Some(risk) = no_count {
+            let risk = Risk {
+                line: 9,
+                ..risk.clone()
+            };
+            plan.risks = [("w.ts".to_string(), vec![risk])].into();
+        }
+        let is_in_part = |one: &&mut Recorded| !one.with_mocks && !(in_1 && one.case != "case 0");
+        for one in run.runs.iter_mut().filter(is_in_part) {
+            let snapshot = one.step.snapshot.as_mut().expect("lines");
+            let total = snapshot.total.get_mut("w.ts").expect("the file");
+            total.partly.push((9, String::new()));
+            if with_call {
+                total.not_called.push(call.clone());
+                let off = snapshot.not_called.entry("w.ts".into());
+                off.or_default().push(call.clone());
+            }
+        }
+        grade_and_not_seen(&check_all(runs_of(plan, run)), "w::f")
+    };
+    let good = ("confirmed".to_string(), vec![]);
+    assert_eq!(of(&["down"], false, false, None), good);
+    assert_eq!(of(&["down"], true, false, None), good);
+    // Nothing says that the call of a Go worker did not run, nor the code of a cursor.
+    let folder = tempfile::tempdir().expect("a folder");
+    let go = "package main\n\n\
+              func save(ctx context.Context, in In) (any, error) {\n\
+              \treturn nil, run(in.Urgent, func() error { return os.Remove(in.Path) })\n\
+              }\n\n\
+              func main() {\n\
+              \tclient.RegisterFunction(\"w::f\", save)\n\
+              }\n";
+    let go = Source::of(folder.path(), "main.go", Tool::GoCover, go.into());
+    let js = Source::new(
+        "iii.registerFunction('w::f', async (input) => {\n\
+         \x20 return input.all ? [...input.rows] : []\n\
+         })\n",
+    );
+    let go = go.scan.risks["main.go"].iter().find(|risk| risk.line == 4);
+    let js = js.scan.risks["w.ts"].first();
+    let no_count = [go.expect("the call"), js.expect("the rows")];
+    assert!(no_count.iter().all(|risk| !risk.is_call), "{no_count:?}");
+    for (marks, in_1, with_call, no_count) in [
+        (&["down"][..], false, true, None),
+        (&["down"], true, true, None),
+        (&["down"], false, false, Some(no_count[0])),
+        (&["down"], false, false, Some(no_count[1])),
+        // `w::f` did not run the line.
+        (&[], false, false, None),
+        (&[], false, true, None),
+        (&[], true, true, None),
+    ] {
+        let (grade, why) = of(marks, in_1, with_call, no_count);
+        assert_eq!(
+            grade, "declared",
+            "{marks:?} {in_1} {with_call} {no_count:?}"
+        );
+        assert!(why.iter().any(|one| one.contains("w.ts:9")), "{why:?}");
+    }
+}
+
+/// What ran after the called function ended is of the function of the case.
+#[test]
+fn a_line_that_ran_after_the_end_of_a_second_call_counts() {
+    let source = |of_g: &str, of_f: &str| {
+        Source::new(&format!(
+            "type Log = File<'/work/m.log'>\n\
+             async function keep(input) {{\n\
+             \x20 if (input.log) return // log\n\
+             }}\n\
+             iii.registerFunction('w::g', async (input) => {{\n\
+             \x20 {of_g}\n\
+             }})\n\
+             iii.registerFunction('w::f', async (input) => {{\n\
+             \x20 if (input.first) return {{ first: true }} // first\n\
+             \x20 await iii.call({{ function_id: 'store::put', payload: {{}} }})\n\
+             \x20 await keep(input)\n\
+             \x20 if (input.late) {of_f} // late\n\
+             }})\n",
+        ))
+    };
+    let put = |marks| did("w::f", marks).with(|step| step.calls.push("store::put".into()));
+    let logs = |did: Did| did.writes("/work/m.log");
+    let of = |source: &Source, clean: &'static [&'static str], meets: Did| {
+        let clean = run(FIRST, vec![put(clean), did("w::g", &[])]);
+        let checked = check(source, &[clean, run(FIRST, vec![meets]).written()]);
+        (grade_and_not_seen(&checked, "w::f"), checked.error_texts())
+    };
+    let counts = |source: &Source, clean: &'static [&'static str], meets: Did| {
+        let good = ("confirmed".to_string(), vec![]);
+        assert_eq!(of(source, clean, meets), (good, vec![]));
+    };
+    let lowers =
+        |source: &Source, clean: &'static [&'static str], meets: Did, line: &str, reason: &str| {
+            let ((grade, why), errors) = of(source, clean, meets);
+            assert_eq!((grade.as_str(), errors), ("declared", vec![]), "{why:?}");
+            let mut texts = why.iter();
+            let has_it = texts.any(|one| one.contains(line) && one.contains(reason));
+            assert!(has_it, "{line}, {reason}: {why:?}");
+        };
+    let typed = "await append(1) satisfies Fx<Write<Log>>";
+    let writer = source(typed, "return { late: true }");
+    let write = "(write of the file /work/m.log) at the time of `w::g`";
+    // The line that sees the change of `w::g`. Without its time, it can have done the write.
+    let raced = || put(&["w::g", "late"]).meets(logs);
+    lowers(&writer, &["first", "log"], raced(), "w.ts:16", write);
+    counts(&writer, &["first", "log"], raced().after(&["late"]));
+    // A line that ran before the end of `w::g`.
+    let early = put(&["w::g", "first"]).meets(logs).after(&[]);
+    lowers(&writer, &["late", "log"], early, "w.ts:13", write);
+    // A line of the helper, which `w::g` runs too: by its code, or by an id that nobody knows.
+    let helper = || put(&["w::g", "log"]).meets(|g| g);
+    let by_code = "and `w::g`, which `during` calls there, can have run it";
+    let by_id = "`w::g`, whose code or calls the check does not know, can have run it";
+    for (of_g, reason) in [
+        ("await keep(input)", by_code),
+        ("await iii.call({ function_id: input.id })", by_id),
+    ] {
+        // With no type in the worker, a line that does not count is an ERROR.
+        let source = source(&format!("{of_g}; {typed}"), "return { late: true }");
+        lowers(
+            &source,
+            &["first", "late"],
+            helper().after(&[]),
+            "w.ts:7",
+            reason,
+        );
+        counts(&source, &["first", "late"], helper().after(&["log"]));
+    }
+    // The line does what only the type of `w::g` says: the type does not explain it at that time.
+    let same = source(typed, "await append(4)");
+    for meets in [logs, |g| g] {
+        let late = logs(put(&["w::g", "late"])).meets(meets).after(&["late"]);
+        let (_, errors) = of(&same, &["first", "log"], late);
+        let why = "w::f: write of the file /work/m.log: seen, no type on a line that ran";
+        assert_eq!(errors, [why]);
+    }
+}
+
+/// The function of the case calls a private one while the called one runs: its type explains what it did.
+#[test]
+fn a_private_function_can_run_at_the_time_of_a_second_call() {
+    let source = Source::new(
+        "type Log = File<'/work/m.log'>\n\
+         type Lost = File<'/work/lost'>\n\
+         iii.registerFunction('w::p', async (input) => {\n\
+         \x20 await append(3) satisfies Fx<Write<Lost>>\n\
+         })\n\
+         iii.registerFunction('w::g', async (input) => {\n\
+         \x20 await append(1) satisfies Fx<Write<Log>>\n\
+         })\n\
+         iii.registerFunction('w::f', async (input) => {\n\
+         \x20 await iii.call({ function_id: 'store::put', payload: {} })\n\
+         \x20 await iii.call({ function_id: 'w::p', payload: {} })\n\
+         })\n",
+    );
+    let f = |marks| {
+        did("w::f", marks)
+            .with(|step| step.calls.push("store::put".into()))
+            .sends("w::p")
+    };
+    let clean = vec![
+        f(&["w::p"]).writes("/work/lost"),
+        did("w::g", &[]).writes("/work/m.log"),
+    ];
+    let of = |marks: &'static [&'static str]| {
+        let raced = f(marks).meets(|g| g.writes("/work/m.log").writes("/work/lost"));
+        let runs = [run(FIRST, clean.clone()), run(FIRST, vec![raced]).written()];
+        check(&source, &runs.map(|one| one.private(&["w::p"]))).error_texts()
+    };
+    assert_eq!(of(&["w::p", "w::g"]), Vec::<String>::new());
+    // It did not run.
+    let why = "write of the file /work/lost: seen, no type on a line that ran";
+    assert_eq!(
+        of(&["w::g"]),
+        [format!("w::g: {why}"), format!("w::f: {why}")]
+    );
 }
 
 /// The worker can do less than it does with an answer that works, and nothing shows it.
@@ -1840,6 +2916,111 @@ fn a_case_that_passes_in_a_run_is_enough() {
     );
 }
 
+/// `w::a` and then `w::b`, two times: with no fault, and with the fault of each case. `is_slow`: with its fault,
+/// `w::a` gives no answer, and can still run in the case of `w::b`. `change` is for that step.
+fn slow_with_its_fault(is_slow: bool, change: fn(&mut Step)) -> Checked {
+    let source = Source::new(
+        "iii.registerFunction('w::a', async (input) => {\n\
+         \x20 await tidy(input)\n\
+         })\n\
+         iii.registerFunction('w::b', async (input) => {\n\
+         \x20 if (input.again) {\n\
+         \x20   console.log('again') // two\n\
+         \x20 }\n\
+         })\n",
+    );
+    let clean = run(FIRST, vec![did("w::a", &[]), did("w::b", &[])]);
+    let written = vec![did("w::a", &[]).waits(), did("w::b", &["two"]).waits()];
+    let written = run(FIRST, written).written().change(move |run| {
+        let [a, b] = &mut run.runs[..] else {
+            panic!("two steps");
+        };
+        change(&mut b.step);
+        if is_slow {
+            (a.step.ok, a.step.error) = (false, Some("no answer in 30 s".into()));
+            b.step.beside = Some(SlowCase {
+                function: "w::a".into(),
+                case: "case 0".into(),
+            });
+        }
+    });
+    check(&source, &[clean, written])
+}
+
+fn warns(checked: &Checked, id: &str, text: &str) -> bool {
+    let mut warnings = checked.warnings.iter();
+    warnings.any(|warning| warning.starts_with(&format!("{id}: ")) && warning.contains(text))
+}
+
+const SLOW: &str = "a call in the case `case 0` of w::a had no answer at the end of the case";
+
+#[test]
+fn a_call_that_is_slow_only_with_its_fault_leaves_a_doubt() {
+    for (is_slow, wanted) in [(false, "confirmed"), (true, "declared")] {
+        let checked = slow_with_its_fault(is_slow, |_| {});
+        assert_eq!(checked.error_texts(), [""; 0]);
+        assert_eq!(grade(&checked, "w::b"), wanted, "{:?}", checked.warnings);
+        assert_eq!(warns(&checked, "w::b", SLOW), is_slow);
+        let ended = "the case `case 0` ended with no answer in 30 s";
+        assert_eq!(warns(&checked, "w::a", ended), is_slow);
+    }
+}
+
+/// The slow call can have made what no type of `w::b` states. The ERROR stays, and a warning says it.
+#[test]
+fn an_error_beside_a_slow_call_names_the_slow_case() {
+    for is_slow in [false, true] {
+        let checked = slow_with_its_fault(is_slow, |step| {
+            step.files.push(FileChange {
+                path: "/work/a".into(),
+                access: "write".into(),
+                detail: "created".into(),
+            });
+        });
+        assert_eq!(grade(&checked, "w::b"), "unknown");
+        let error = "w::b: write of the file /work/a: seen, no type on a line that ran";
+        assert_eq!(checked.error_texts(), [error]);
+        let text = "An ERROR of this function can be of that call.";
+        assert_eq!(warns(&checked, "w::b", text), is_slow);
+        assert_eq!(warns(&checked, "w::b", SLOW), is_slow);
+    }
+}
+
+/// The engine refuses the case of the private `w::p`, so a line of it that ran in this step is of work that
+/// goes on after another case: also in the run with what the cases break.
+#[test]
+fn a_refused_case_with_a_fault_shows_no_line_of_its_function() {
+    let source = Source::new(
+        "type Api = Host<'api.mock', 80>\n\
+         let last\n\
+         function keep(input) {\n\
+         \x20 last = input // two\n\
+         }\n\
+         iii.registerFunction('w::p', async (input) => {\n\
+         \x20 await get(input) satisfies Fx<Connect<Api>>\n\
+         \x20 if (input.again) keep(input)\n\
+         }, { private: true })\n\
+         iii.registerFunction('w::a', async (input) => {\n\
+         \x20 await iii.trigger({ function_id: 'w::p', payload: input })\n\
+         })\n",
+    );
+    let of = |is_refused: bool| {
+        let a = || did("w::a", &["w::p"]).sends("w::p").connects("api.mock");
+        let clean = run(FIRST, vec![a(), refused("w::p")]);
+        let p = did("w::p", &["two", "w::p"]).connects("api.mock").waits();
+        let p = p.with(|step| (step.ok, step.refused) = (!is_refused, is_refused));
+        let written = run(FIRST, vec![a(), p]).written();
+        let runs = [clean, written].map(|one| one.private(&["w::p"]));
+        let checked = check(&source, &runs);
+        assert_eq!(checked.error_texts(), [""; 0]);
+        grade_and_not_seen(&checked, "w::p")
+    };
+    let (grade, why) = of(false);
+    assert_eq!(grade, "confirmed", "{why:?}");
+    let (grade, why) = of(true);
+    assert_eq!(grade, "declared", "{why:?}");
+}
+
 /// The engine refuses each case of a private function: the case of a function that calls it is its
 /// proof, in any run. A run where nothing shows whose run it was stays.
 #[test]
@@ -1910,6 +3091,47 @@ const KEYS: [&str; 4] = [
     r#"{"dependents": []}"#,
     r#"{"observe": [{"function": "w::on-x"}]}"#,
 ];
+
+/// Only the case of `w::h` runs with the address. On two lines, the second one did not run for `w::f`.
+/// One line that does something else by the address is a known limit: the case of `w::f` ran it.
+#[test]
+fn a_line_that_does_something_else_by_the_configuration() {
+    let of_f = |send: &str, in_f: &'static [&'static str]| {
+        let source = Source::new(&format!(
+            "type Api = Host<Config<'api.url'>>\n\
+             type Out = File<'/work/out'>\n\
+             async function send(input) {{\n\
+             {send}\
+             }}\n\
+             iii.registerFunction('w::f', async (input) => {{\n\
+             \x20 await writeFile('/work/out', '') satisfies Fx<Write<Out>>\n\
+             \x20 await send(input)\n\
+             }})\n\
+             iii.registerFunction('w::h', async (input) => {{\n\
+             \x20 await send(input) satisfies Fx<Connect<Api>>\n\
+             }})\n"
+        ));
+        let h = did("w::h", &["far"]).connects("api.mock");
+        let f = did("w::f", in_f).writes("/work/out");
+        let runs = [run(FIRST, vec![h]).config(API), run("other", vec![f])];
+        assert_eq!(check(&source, &runs).error_texts(), [""; 0], "{send}");
+        (
+            grade_of_f(&source, &runs),
+            grade_and_not_seen(&check(&source, &runs), "w::f").1,
+        )
+    };
+    let two_lines = "\x20 if (url) {\n\x20   await fetch(url) // far\n\x20 }\n";
+    let (grade, why) = of_f(two_lines, &[]);
+    assert_eq!(grade, "declared");
+    let line = "w.ts:9 ran only in the case `case 0` of w::h, with a use that this function does not \
+                list (tcp api.mock:80)";
+    assert!(why.iter().any(|text| text.starts_with(line)), "{why:?}");
+    let one_line = "\x20 await client.send(url, input) // far\n";
+    assert_eq!(
+        of_f(one_line, &["far"]),
+        ("confirmed".to_string(), Vec::new())
+    );
+}
 
 /// `w::f` is private and states no effect. A step with no effect at all shows that a line of it has
 /// none: two runs that give the worker the same say what one run with the cases of the two says.
@@ -2448,7 +3670,7 @@ fn a_line_that_ran_with_a_fault_in_a_case_of_another_function_can_be_no_proof() 
          type Far = Host<Config<'far.url'>>\n\
          async function open(input) {\n\
          \x20 connect(input) // open\n\
-         \x20 again(input) // again\n\
+         \x20 console.log('again') // again\n\
          }\n\
          iii.registerFunction('w::f', async (input) => {\n\
          \x20 await open(input)\n\
@@ -2514,7 +3736,7 @@ fn a_type_is_of_the_server_that_its_run_has() {
         "type Other = Host<Config<'other.url'>>\n\
          iii.registerFunction('w::f', async (input) => {\n\
          \x20 save(input) satisfies Fx<Connect<Other>>\n\
-         \x20 again(input) // again\n\
+         \x20 console.log('again') // again\n\
          })\n",
     );
     let f = |marks, host| did("w::f", marks).connects(host);
@@ -2532,8 +3754,8 @@ fn a_type_is_of_the_server_that_its_run_has() {
     assert_eq!(other, "declared");
 }
 
-/// The line `again` ran in part in the clean run: `keep` did not run. In the run with a fault the line
-/// counts only when `keep` ran in it.
+/// The line `again` ran in part in the clean run: the call on it did not run. In the run with a fault
+/// the line counts only when the call ran in it.
 #[test]
 fn a_call_that_did_not_run_with_a_fault_did_not_run() {
     const OTHER: &str = r#"{"other": {"url": "http://other.mock:80"}}"#;
@@ -2541,7 +3763,7 @@ fn a_call_that_did_not_run_with_a_fault_did_not_run() {
         "type Other = Host<Config<'other.url'>>\n\
          iii.registerFunction('w::f', async (input) => {\n\
          \x20 save(input) satisfies Fx<Connect<Other>>\n\
-         \x20 again(input)?.map(keep) // again\n\
+         \x20 const k = String(input) // again\n\
          })\n",
     );
     let part: fn(&mut Observed) = |run| {
@@ -2550,9 +3772,9 @@ fn a_call_that_did_not_run_with_a_fault_did_not_run() {
             for total in snapshot.total.values_mut() {
                 total.not_called.push(NotCalled {
                     line: 8,
-                    column: 17,
-                    name: ".map".into(),
-                    code: "again(input)?.map(keep) // again".into(),
+                    column: 13,
+                    name: "String".into(),
+                    code: "const k = String(input) // again".into(),
                 });
             }
         }
@@ -2567,11 +3789,117 @@ fn a_call_that_did_not_run_with_a_fault_did_not_run() {
     let nothing: fn(&mut Observed) = |_| {};
     let in_part = || one(f(&["again"]), part);
     assert_eq!(of(in_part(), nothing), confirmed());
-    let why = "w.ts:8: `map` did not run".to_string();
+    let why = "w.ts:8: `String` did not run".to_string();
     assert_eq!(of(in_part(), part), ("declared".to_string(), vec![why]));
     let not_run = || one(f(&[]), nothing);
     assert_eq!(of(not_run(), nothing), confirmed());
     assert_eq!(of(not_run(), part), ("declared".to_string(), vec![]));
+}
+
+/// `.map_err(|e| state.refused(e))?`, and no case has an error. The start made what `refused` lets go
+/// of, so no function has the code of its `drop`.
+#[test]
+fn a_call_that_lets_go_of_a_value_of_the_start_can_have_an_effect() {
+    const DROP: &str = "impl Drop for Guard { fn drop(&mut self) { delete(&self.0); } }";
+    let of = |drop: &str, refused: &str| {
+        let source = Source::rust(&format!(
+            "struct Api;\n\
+             impl Host for Api {{\n\
+             \x20   const ADDRESS: Address = Address::Config {{ key: \"api.url\", default: None }};\n\
+             }}\n\
+             struct Guard(String);\n\
+             {drop}\n\
+             struct State {{ guard: Option<Guard> }}\n\
+             {refused}\n\
+             fn main() {{\n\
+             \x20   let state = State {{ guard: Some(Guard(\"x\".into())) }};\n\
+             \x20   iii.register_function(\"w::f\", RegisterFunction::new_async(f));\n\
+             }}\n\
+             async fn f(state: &State, input: In) -> Result<Out, String> {{\n\
+             \x20   open(input).fx::<Connect<Api>>().await;\n\
+             \x20   input.size.map_err(|e| state.refused(e))?;\n\
+             }}\n"
+        ));
+        let line = source.text.lines().nth(15).expect("the line");
+        assert_eq!(line.find("refused(e)"), Some(33), "{line}");
+        let one = run(FIRST, vec![did("w::f", &[]).connects("api.mock")]).config(API);
+        let one = one.change(|run| {
+            let steps = run.runs.iter_mut().map(|run| &mut run.step);
+            for snapshot in steps.filter_map(|step| step.snapshot.as_mut()) {
+                let total = snapshot.total.get_mut("src/main.rs").expect("the file");
+                total.not_called.push(NotCalled {
+                    line: 16,
+                    column: 34,
+                    name: ".refused".into(),
+                    code: "input.size.map_err(|e| state.refused(e))?;".into(),
+                });
+            }
+        });
+        grade_and_not_seen(&check(&source, &[one]), "w::f").0
+    };
+    let with = |parameter: &str, body: &str| {
+        format!("impl State {{ fn refused({parameter}, e: String) -> String {{ {body} e }} }}")
+    };
+    for refused in [
+        with("&mut self", "self.guard = None;"),
+        with("&mut self", "self.guard.take();"),
+        with("self", ""),
+    ] {
+        assert_eq!(of(DROP, &refused), "declared", "{refused}");
+    }
+    assert_eq!(of("", &with("&self", "")), "confirmed");
+    assert_eq!(of("", &with("self", "")), "confirmed");
+}
+
+/// The value of a call that no case ran can choose the place of an effect.
+#[test]
+fn a_call_that_did_not_run_and_gives_a_value_holds_the_function() {
+    let of = |line: &str, more: &str| {
+        let source = Source::new(&format!(
+            "type Out = Folder<'/work/out/'>\n\
+             const state = {{ path: '/work/out/x' }}\n\
+             const shared = (e) => '/work/data/x'\n\
+             const refused = (e) => {{ {more} }}\n\
+             iii.registerFunction('w::f', async (input) => {{\n\
+             \x20 {line}\n\
+             \x20 await writeFile(path, '') satisfies Fx<Write<Out>>\n\
+             }})\n"
+        ));
+        let column = line.find("(input)").and_then(|end| line[..end].rfind(' '));
+        let column = column.expect("the call") as u32 + 4;
+        let code: std::sync::Arc<str> = line.into();
+        let one = run(FIRST, vec![did("w::f", &[]).writes("/work/out/x")]).change(move |run| {
+            let steps = run.runs.iter_mut().map(|run| &mut run.step);
+            for snapshot in steps.filter_map(|step| step.snapshot.as_mut()) {
+                let total = snapshot.total.get_mut("w.ts").expect("the file");
+                total.not_called.push(NotCalled {
+                    line: 10,
+                    column,
+                    name: "a call".into(),
+                    code: code.clone(),
+                });
+            }
+        });
+        let checked = check(&source, &[one]);
+        assert_eq!(checked.error_texts(), Vec::<String>::new(), "{line}");
+        grade_and_not_seen(&checked, "w::f").0
+    };
+    let error = "return new Error(e)";
+    assert_eq!(
+        of("if (input.bad) throw refused(input)", error),
+        "confirmed"
+    );
+    for (line, more) in [
+        ("const path = input.all ? shared(input) : state.path", error),
+        ("if (input.all) refused(input)", error),
+        (
+            "if (input.bad) throw refused(input)",
+            "state.path = '/work/data/x'; return e",
+        ),
+        ("if (input.bad) throw refused(input)", "return rm(e)"),
+    ] {
+        assert_eq!(of(line, more), "declared", "{line} {more}");
+    }
 }
 
 /// `iii.registerFunction('w::h', keep)`: the entry is `keep`, and not the line of the registration.
@@ -2737,6 +4065,114 @@ fn the_case_of_a_caller_shows_the_hook_of_the_function() {
     }
 }
 
+/// A line of a hook runs only for an observer. With none it is a reason for `declared`, and no ERROR:
+/// here it has a write that no type states.
+#[test]
+fn a_line_of_a_hook_that_no_observer_ran_is_no_error() {
+    let source = Source::new(
+        "type Out = Folder<'/work/out/'>\n\
+         iii.registerFunction('w::on-x', async (event) => {\n\
+         \x20 if (event.at) event.late = true // late\n\
+         \x20 return event\n\
+         })\n\
+         iii.onObservationDeliver('w::on-x', async (call, observers) => { // sent\n\
+         \x20 await writeFile(`/work/out/${call.id}`, '') // sent\n\
+         })\n\
+         iii.registerFunction('w::f', async (input) => {\n\
+         \x20 await writeFile('/work/out/x', '') satisfies Fx<Write<Out>>\n\
+         })\n",
+    );
+    let of = |marks, writes: Option<&str>| {
+        let on_x = did("w::on-x", marks);
+        let on_x = match writes {
+            Some(path) => on_x.writes(path),
+            None => on_x,
+        };
+        let f = did("w::f", &[]).writes("/work/out/x");
+        let checked = check(&source, &[run(FIRST, vec![on_x, f])]);
+        let errors: Vec<String> = checked
+            .error_texts()
+            .iter()
+            .map(|e| e.to_string())
+            .collect();
+        (grade_and_not_seen(&checked, "w::on-x"), errors)
+    };
+    let why = "w.ts:10 did not run: it is code of a hook, for an observer of the function. Add a run \
+               with `observe`";
+    let declared = ("declared".to_string(), vec![why.to_string()]);
+    assert_eq!(of(&["late"], None), (declared, vec![]));
+    let confirmed = ("confirmed".to_string(), vec![]);
+    assert_eq!(of(&["late", "sent"], None), (confirmed, vec![]));
+    for (marks, writes, error) in [
+        (
+            &["late", "sent"][..],
+            Some("/work/out/1"),
+            "write of the file /work/out/1: seen, no type on a line that ran",
+        ),
+        // A line of the handler.
+        (
+            &["sent"],
+            None,
+            "w.ts:7 did not run, and the check found no effect in its code: the check cannot read \
+             what its code does",
+        ),
+        (
+            &[],
+            None,
+            "w.ts:7 did not run, and the check found no effect in its code: the check cannot read \
+             what its code does",
+        ),
+    ] {
+        let ((grade, _), errors) = of(marks, writes);
+        let wanted = vec![format!("w::on-x: {error}")];
+        assert_eq!((&grade[..], errors), ("unknown", wanted), "{marks:?}");
+    }
+}
+
+/// The call that registers the function is on the line of its first call. The start ran it, with a
+/// use that the function does not list: that is no reason against the function. The other call is.
+#[test]
+fn the_call_of_the_registration_is_not_of_the_function() {
+    let source = Source::new(
+        "type Out = Folder<'/work/out/'>\n\
+         type Other = Folder<'/work/other/'>\n\
+         await writeFile('/work/other/x', '') satisfies Fx<Write<Other>>\n\
+         iii.registerFunction('w::f', async (input) => { if (input.late) await keep(input)\n\
+         \x20 await writeFile('/work/out/x', '') satisfies Fx<Write<Out>>\n\
+         })\n\
+         async function keep(input) {\n\
+         \x20 input.kept = true\n\
+         }\n",
+    );
+    let of = |calls: &'static [&'static str]| {
+        let off = move |run: &mut Observed| {
+            let code =
+                "iii.registerFunction('w::f', async (input) => { if (input.late) await keep(input)";
+            let call = |name: &&str| NotCalled {
+                line: 8,
+                column: code.find(*name).expect("the call") as u32 + 1,
+                name: (*name).into(),
+                code: code.into(),
+            };
+            let snapshot = run.start.step.snapshot.as_mut().expect("a snapshot");
+            snapshot.last.insert("w.ts".into(), vec![7, 8]);
+            run.start.step.files.push(FileChange {
+                path: "/work/other/x".into(),
+                access: "write".into(),
+                detail: "created".into(),
+            });
+            let snapshot = run.runs[0].step.snapshot.as_mut().expect("a snapshot");
+            let calls = calls.iter().map(call).collect();
+            snapshot.not_called.insert("w.ts".into(), calls);
+        };
+        let f = did("w::f", &[]).writes("/work/out/x");
+        grade_and_not_seen(&check(&source, &[run(FIRST, vec![f]).change(off)]), "w::f")
+    };
+    assert_eq!(of(&["registerFunction"]), ("confirmed".into(), vec![]));
+    let (grade, _) = of(&["registerFunction", "keep"]);
+    assert_eq!(grade, "declared");
+}
+
 /// `w::f` sends a job to a task, and `w::own` does too, after its own delete. `TASK` is what the
 /// task does with a job.
 fn with_task(task: &str) -> Source {
@@ -2836,6 +4272,124 @@ fn a_task_does_work_of_the_function() {
     assert_eq!(of(&forgot, "w::f", &["task", "job"]), confirmed());
 }
 
+/// `w::f` sends a job to the start of the worker. `start`: the code of `main` that waits for it.
+/// `ONE` is a delete with a type, and `TWO` one with no type, on a line with the mark `job`.
+fn with_start(start: &str, functions: &str) -> Source {
+    let text = "use iii_sdk::fx::{Delete, Fx, Location, Place, Resource};\n\
+         use tokio::sync::{mpsc, oneshot};\n\
+         struct Notes;\n\
+         impl Resource for Notes {\n\
+             const PLACE: Place = Place::Folder { path: Location::Fixed { path: \"/work/notes\" } };\n\
+         }\n\
+         struct Job(bool);\n\
+         #[tokio::main]\n\
+         async fn main() {\n\
+             let iii = register_worker(\"x\", InitOptions::default());\n\
+             let (ready, is_ready) = oneshot::channel::<()>();\n\
+             let (tx, mut rx) = mpsc::channel(8);\n\
+             iii.register_function(\"w::f\", RegisterFunction::new_async(move |job: Job| f(tx.clone(), job)));\n\
+             START\n\
+         }\n\
+         async fn f(tx: mpsc::Sender<Job>, job: Job) {\n\
+             tx.send(job).await.ok();\n\
+         }\n\
+         FUNCTIONS\n";
+    let text = text.replace("START", start).replace("FUNCTIONS", functions);
+    let text = text.replace(
+        "ONE",
+        "std::fs::remove_file(\"/work/notes/a\").fx::<Delete<Notes>>().ok();",
+    );
+    let text = text.replace(
+        "TWO",
+        "std::fs::remove_file(\"/work/notes/b\").ok(); // job",
+    );
+    let folder = tempfile::tempdir().expect("a folder");
+    std::fs::create_dir(folder.path().join("src")).expect("src");
+    Source::of(folder.path(), "src/main.rs", Tool::Llvm, text)
+}
+
+/// The start waits for the message in a function that it calls: the check does not know which lines
+/// run after it. When the start waits itself, it does.
+#[test]
+fn a_start_that_waits_does_work_of_the_function() {
+    const LOOP: &str = "while let Some(job) = rx.recv().await {";
+    let of = |start: &str, functions: &str, marks| {
+        let source = with_start(start, functions);
+        let checked = check(&source, &[run(FIRST, vec![did("w::f", marks)])]);
+        assert_eq!(checked.error_texts(), [""; 0], "{start}");
+        grade_and_not_seen(&checked, "w::f")
+    };
+
+    let late = "fn late(job: Job) {\nTWO\n}";
+    let run_with = format!(
+        "async fn run<F: Fn(Job)>(mut rx: mpsc::Receiver<Job>, f: F) {{\n{LOOP}\nf(job)\n}}\n}}\n{late}"
+    );
+    let next = format!(
+        "async fn next(rx: &mut mpsc::Receiver<Job>) -> Option<Job> {{\nrx.recv().await\n}}\n{late}"
+    );
+    let run_job = format!("async fn run(mut rx: mpsc::Receiver<Job>) {{\n{LOOP}\nTWO\n}}\n}}");
+    let type_first = run_job.replace(LOOP, &format!("ONE\n{LOOP}"));
+    let keeper = "struct Keeper { rx: mpsc::Receiver<Job> }\nimpl Keeper {\nasync fn run(mut self) {\n\
+         while let Some(job) = self.rx.recv().await {\nTWO\n}\n}\n}";
+    let called: [(&str, &str); 8] = [
+        ("run(rx, late).await;", &run_with),
+        ("run(rx, |job| late(job)).await;", &run_with),
+        (
+            "if let Some(job) = next(&mut rx).await {\nlate(job)\n}",
+            &next,
+        ),
+        ("late(next(&mut rx).await.unwrap());", &next),
+        // The type is on a line that runs before the message.
+        ("run(rx).await;", &type_first),
+        ("run(rx).await;", &run_job),
+        ("Keeper { rx }.run().await;", keeper),
+        ("is_ready.await.ok();\nrun(rx).await;", &type_first),
+    ];
+    for (start, functions) in called {
+        let line = 14
+            + start
+                .lines()
+                .take_while(|line| !line.contains("rx"))
+                .count();
+        let why = format!(
+            "the task of src/main.rs:{line} does work of the function. It is the start of the \
+             worker, which waits there in a function that it calls: the check cannot tell which \
+             lines do the work"
+        );
+        // Also when each line ran.
+        assert_eq!(
+            of(start, functions, &["task"]),
+            ("declared".to_string(), vec![why.clone()]),
+            "{start}\n{functions}"
+        );
+        assert_eq!(
+            of(start, functions, &["task", "job"]),
+            ("declared".to_string(), vec![why]),
+            "{start}\n{functions}"
+        );
+    }
+
+    // The start waits itself, also after another message, and a task is not the start.
+    let itself = format!("{LOOP}\nTWO\n}}");
+    let second = format!("is_ready.await.ok();\n{itself}");
+    let known: [(&str, &str); 3] = [
+        (&itself, ""),
+        (&second, ""),
+        ("tokio::spawn(run(rx));", &run_job),
+    ];
+    for (start, functions) in known {
+        let (grade, not_seen) = of(start, functions, &["task"]);
+        assert_eq!(grade, "declared", "{start}");
+        let why = "does work of the function. It has no effect type, and its line";
+        assert!(
+            not_seen.iter().all(|text| text.contains(why)),
+            "{not_seen:?}"
+        );
+        let confirmed = ("confirmed".to_string(), vec![]);
+        assert_eq!(of(start, functions, &["task", "job"]), confirmed, "{start}");
+    }
+}
+
 /// A loop of the worker calls another one, and a mock of the run answers. A later call of it can be
 /// for each function that ran and states no effect, whatever the case is in which it comes.
 #[test]
@@ -2903,7 +4457,7 @@ fn a_later_call_of_a_loop_can_be_for_a_function_that_states_no_effect() {
     assert_eq!(grades(&[all(), with()]).0, EACH);
     // Nobody entered `w::f` in the run of the loop.
     let mut other = run("other", vec![did("w::g", &[]), did("w::g", &[])]).config(API);
-    other.change = twice;
+    other.change = Rc::new(twice);
     let runs = [all().change(at_start), other];
     assert_eq!(grades(&runs).0, ["confirmed", "declared", "confirmed"]);
     // The function that gives the work is a private one, and `w::b` calls it.
@@ -2971,4 +4525,824 @@ fn a_case_of_a_source_is_only_of_the_targets_of_its_observers() {
     // `w::g` has no case: `w::f` ran its lines.
     let one = run(vec![one(&["w::f", "w::g", "open", "again"])]);
     assert_ne!(grades(&[one])[1], "confirmed");
+}
+
+/// The case of a private function: the engine refuses it.
+fn refused(id: &'static str) -> Did {
+    did(id, &[]).with(|step| {
+        (step.ok, step.refused) = (false, true);
+        step.error = Some("FORBIDDEN".into());
+    })
+}
+
+/// The lines of `w::p` are lines of `w::a` and `w::b`, which call it.
+#[test]
+fn a_private_function_is_a_helper_of_each_caller() {
+    let source = Source::new(
+        "type Api = Host<Config<'api.url'>>\n\
+         iii.registerFunction('w::a', async () => {\n\
+         \x20 await fetch(url) satisfies Fx<Connect<Api>>\n\
+         \x20 await iii.trigger({ function_id: 'w::p' })\n\
+         })\n\
+         iii.registerFunction('w::b', async () => {\n\
+         \x20 await iii.trigger({ function_id: 'w::p' })\n\
+         })\n\
+         iii.registerFunction('w::p', async (input) => {\n\
+         \x20 await save(input) satisfies Fx<Write<Store>>\n\
+         \x20 await store.drop(input) // hard\n\
+         \x20 if (input.last) console.log('last') // log\n\
+         \x20 return { ok: true } // end\n\
+         })\n",
+    );
+    const IDS: [&str; 3] = ["w::a", "w::b", "w::p"];
+    let checked_with = |of_a, of_b| {
+        let a = did("w::a", of_a).sends("w::p").connects("api.mock");
+        let b = did("w::b", of_b).sends("w::p");
+        let one = run(FIRST, vec![a, b, refused("w::p")]);
+        check(&source, &[one.config(API).private(&["w::p"])])
+    };
+    let with = |of_a, of_b| {
+        let checked = checked_with(of_a, of_b);
+        IDS.map(|id| grade_and_not_seen(&checked, id))
+    };
+    const ALL: &[&str] = &["w::p", "hard", "log", "end"];
+    let grades = |of: [(String, Vec<String>); 3]| of.map(|(grade, _)| grade);
+    assert_eq!(grades(with(ALL, ALL)), ["confirmed"; 3]);
+    // Only the case of `w::a` ran the line, with a connection that `w::b` does not list.
+    let [a, b, p] = with(ALL, &["w::p", "log", "end"]);
+    assert_eq!([&a.0, &b.0, &p.0], ["confirmed", "declared", "declared"]);
+    let why = &b.1[0];
+    assert!(why.starts_with("w.ts:15 ran only in the case"), "{why}");
+    assert!(why.contains("api.mock"), "{why}");
+    // `w::b` can do another thing after `return`: the value of the line is of the other case.
+    let found = grades(with(ALL, &["w::p", "hard", "log"]));
+    assert_eq!(found, ["confirmed", "declared", "confirmed"]);
+    // The log can do nothing.
+    assert_eq!(
+        grades(with(ALL, &["w::p", "hard", "end"])),
+        ["confirmed"; 3]
+    );
+    // `w::a` lists what the step of `w::b` did. No case ran the line: each of the three has it.
+    assert_eq!(grades(with(&["w::p"], ALL)), ["confirmed"; 3]);
+    let checked = checked_with(&["w::p", "log", "end"], &["w::p", "log", "end"]);
+    let list = serde_json::from_str::<serde_json::Value>(&checked.list_text()).expect("the list");
+    for id in IDS {
+        assert_eq!(grade(&checked, id), "declared", "{id}");
+        assert_eq!(list["functions"][id]["not_reached"]["w.ts"], "15", "{id}");
+    }
+}
+
+const NOTES: &str = "/work/notes.txt";
+
+/// `w::a` and `w::b` write one file, and the memory. `types`: the ones that say so of the file.
+fn two_writers(types: &[&str], observers: &str) -> Source {
+    let text = |id: &str| match types.contains(&id) {
+        true => " satisfies Fx<Write<Notes>>",
+        false => "",
+    };
+    Source::new(&format!(
+        "type Notes = File<'{NOTES}'>\n\
+         iii.registerFunction('w::a', async (input) => {{\n\
+         \x20 await append(input){}\n\
+         \x20 keep(input) satisfies Fx<Write<Store>>\n\
+         }})\n\
+         iii.registerFunction('w::b', async (input) => {{\n\
+         \x20 await append(input){}\n\
+         \x20 keep(input) satisfies Fx<Write<Store>>\n\
+         }})\n\
+         {observers}\n",
+        text("w::a"),
+        text("w::b")
+    ))
+}
+
+const ONE_SOURCE: &str = "iii.observe({ function_id: 'x::one' }, 'w::a')\n\
+                          iii.observe({ function_id: 'x::one' }, 'w::b')";
+const TWO_SOURCES: &str = "iii.observe({ function_id: 'x::one' }, 'w::a')\n\
+                           iii.observe({ function_id: 'x::two' }, 'w::b')";
+/// The scan cannot read the source of the second one.
+const NOT_READ: &str = "iii.observe({ function_id: 'x::one' }, 'w::a')\n\
+                        iii.observe(changes(), 'w::b')";
+/// The target of an observer has an observer.
+const IN_A_ROW: &str = "iii.observe({ function_id: 'x::one' }, 'w::a')\n\
+                        iii.observe({ function_id: 'w::a' }, 'w::b')";
+const EACH: [&str; 4] = [ONE_SOURCE, TWO_SOURCES, NOT_READ, IN_A_ROW];
+
+/// The grades of `w::a` and `w::b`, and if each one has an ERROR.
+fn of_two(source: &Source, runs: &[One]) -> [(String, bool); 2] {
+    let checked = check(source, runs);
+    let errors = checked.error_texts();
+    ["w::a", "w::b"].map(|id| {
+        let write = format!("{id}: write of the file {NOTES}: ");
+        let has_it = errors.iter().any(|text| text.starts_with(&write));
+        (grade(&checked, id), has_it)
+    })
+}
+
+fn both(a: (&str, bool), b: (&str, bool)) -> [(String, bool); 2] {
+    [a, b].map(|(grade, has_error)| (grade.to_string(), has_error))
+}
+
+const CONFIRMED: (&str, bool) = ("confirmed", false);
+const DECLARED: (&str, bool) = ("declared", false);
+const WITH_ERROR: (&str, bool) = ("unknown", true);
+
+/// No line says which target did the work after the last case: each one that can have run lists it.
+#[test]
+fn a_call_after_the_last_case_is_of_each_target_that_can_have_run() {
+    let own = |id: &'static str| did(id, &[]).writes(NOTES);
+    for observers in [ONE_SOURCE, NOT_READ] {
+        let source = two_writers(&["w::a", "w::b"], observers);
+        for cases in [
+            vec![did("x::one", &["w::a"]).writes(NOTES)],
+            vec![own("w::b"), did("x::one", &["w::a"]).writes(NOTES)],
+        ] {
+            let one = run(FIRST, cases).change(|run| {
+                let after = run.after_last.get_or_insert_default();
+                after.calls.push("other::z".into());
+            });
+            let checked = check(&source, &[one]);
+            for id in ["w::a", "w::b"] {
+                let effects = dumps(entry(&checked, id).get("effects").expect("effects"));
+                assert!(effects.contains("other::z"), "{observers}, {id}: {effects}");
+            }
+        }
+    }
+}
+
+/// `w::a` has the type, and `w::b` does not. The case of the source is `ran`: the functions that it ran.
+fn of_x(ran: &'static [&'static str]) -> Did {
+    did("x::one", ran).writes(NOTES)
+}
+
+/// A type of `w::a` explains the write in the case of the source. It says nothing of the write in the
+/// case of `w::b`.
+#[test]
+fn the_type_of_another_target_does_not_explain_an_own_case() {
+    let own = |id| did(id, &[]).writes(NOTES);
+    for observers in EACH {
+        let source = two_writers(&["w::a"], observers);
+        let grades = |cases: Vec<Did>| of_two(&source, &[run(FIRST, cases)]);
+        let expected = both(CONFIRMED, WITH_ERROR);
+        for of_source in [&["w::a"][..], &["w::a", "w::b"]] {
+            assert_eq!(grades(vec![of_x(of_source), own("w::b")]), expected);
+            assert_eq!(grades(vec![own("w::b"), of_x(of_source)]), expected);
+        }
+        // The two have the type.
+        let source = two_writers(&["w::a", "w::b"], observers);
+        let all = vec![of_x(&["w::a", "w::b"]), own("w::a"), own("w::b")];
+        let checked = of_two(&source, &[run(FIRST, all)]);
+        assert_eq!(checked, both(CONFIRMED, CONFIRMED), "{observers}");
+    }
+}
+
+/// The two ran in the case, and only `w::a` has the type: a line of `w::b` can have done it too.
+#[test]
+fn a_line_with_the_use_of_another_target_does_not_count() {
+    const USE: &str =
+        "with a use that this function does not list (write of the file /work/notes.txt)";
+    for observers in EACH {
+        let source = two_writers(&["w::a"], observers);
+        let runs = [run(FIRST, vec![of_x(&["w::a", "w::b"])])];
+        assert_eq!(
+            of_two(&source, &runs),
+            both(CONFIRMED, DECLARED),
+            "{observers}"
+        );
+        // With one source, the case is of `w::b` too: the reason is its line.
+        let (_, why) = grade_and_not_seen(&check(&source, &runs), "w::b");
+        let has_use = why.iter().any(|why| why.contains(USE));
+        assert_eq!(has_use, observers == ONE_SOURCE, "{observers}: {why:?}");
+        // The run with what the cases break has the same.
+        let clean = run(FIRST, vec![did("x::one", &["w::a"]).writes(NOTES)]);
+        let with = run(FIRST, vec![of_x(&["w::a", "w::b"]).waits()]).written();
+        let grades = of_two(&source, &[clean, with]);
+        assert_eq!(grades, both(CONFIRMED, DECLARED), "{observers}");
+        // A step of its own, with no write: its lines count from there.
+        let alone = did("w::b", &[]);
+        let grades = |cases| of_two(&source, &[run(FIRST, cases)]);
+        let [a, two] = [of_x(&["w::a"]), of_x(&["w::a", "w::b"])];
+        for cases in [
+            vec![a.clone(), two.clone(), alone.clone()],
+            vec![alone, a, two],
+        ] {
+            assert_eq!(grades(cases), both(CONFIRMED, CONFIRMED), "{observers}");
+        }
+    }
+    // `w::b` runs alone in a case of the source.
+    let source = two_writers(&["w::a"], ONE_SOURCE);
+    let cases = vec![did("x::one", &["w::b"]), of_x(&["w::a", "w::b"])];
+    let grades = of_two(&source, &[run(FIRST, cases)]);
+    assert_eq!(grades, both(CONFIRMED, CONFIRMED));
+}
+
+/// No type explains the write: each target that can have run has the ERROR, whatever its source is.
+#[test]
+fn a_write_with_no_type_is_of_each_target_that_ran() {
+    for observers in EACH {
+        let source = two_writers(&[], observers);
+        let of = |case: Did| of_two(&source, &[run(FIRST, vec![case])]);
+        let two = of(of_x(&["w::a", "w::b"]));
+        assert_eq!(two, both(WITH_ERROR, WITH_ERROR), "{observers}");
+        // Its own type is on a line that did not run.
+        let source = two_writers(&["w::a"], observers);
+        let alone = of_two(&source, &[run(FIRST, vec![of_x(&["w::b"])])]);
+        assert_eq!(alone, both(WITH_ERROR, WITH_ERROR), "{observers}");
+        // The first case has the write of `w::a`, with its type.
+        let cases = vec![of_x(&["w::a"]), of_x(&["w::b"])];
+        let [_, b] = of_two(&source, &[run(FIRST, cases)]);
+        assert_eq!((b.0.as_str(), b.1), WITH_ERROR, "{observers}");
+        // With no lines, nobody knows which one ran.
+        let no_lines = run(FIRST, vec![of_x(&["w::a", "w::b"])])
+            .change(|run| run.runs[0].step.snapshot = None);
+        let [_, b] = of_two(&two_writers(&[], observers), &[no_lines]);
+        assert_eq!((b.0.as_str(), b.1), WITH_ERROR, "{observers}");
+    }
+    // The other target did not run, and it is of another source.
+    let source = two_writers(&[], TWO_SOURCES);
+    let [a, b] = of_two(&source, &[run(FIRST, vec![of_x(&["w::a"])])]);
+    assert_eq!((a.0.as_str(), a.1), WITH_ERROR);
+    assert!(!b.1, "{b:?}");
+}
+
+/// `w::a` calls the private function that has the type: the write is in the chain of `w::a`.
+#[test]
+fn the_type_of_a_private_function_explains_for_the_target_that_calls_it() {
+    let source = |observers: &str| {
+        Source::new(&format!(
+            "type Notes = File<'{NOTES}'>\n\
+             iii.registerFunction('w::p', async (input) => {{\n\
+             \x20 await append(input) satisfies Fx<Write<Notes>>\n\
+             }})\n\
+             iii.registerFunction('w::a', async (input) => {{\n\
+             \x20 await iii.call({{ function_id: 'w::p', payload: input }})\n\
+             }})\n\
+             iii.registerFunction('w::b', async (input) => {{\n\
+             \x20 await append(input)\n\
+             \x20 keep(input) satisfies Fx<Write<Store>>\n\
+             }})\n\
+             {observers}\n"
+        ))
+    };
+    let of_p = |more: &str| format!("{more}\niii.observe({{ function_id: 'x::one' }}, 'w::p')");
+    for observers in EACH
+        .iter()
+        .map(|all| all.to_string())
+        .chain([of_p(ONE_SOURCE)])
+    {
+        let run = run(FIRST, vec![of_x(&["w::a", "w::p", "w::b"])]).private(&["w::p"]);
+        let grades = of_two(&source(&observers), &[run]);
+        assert_eq!(grades, both(CONFIRMED, DECLARED), "{observers}");
+    }
+}
+
+/// The write comes while the check calls `w::g`, and only `w::a` has the type.
+#[test]
+fn a_use_at_the_time_of_a_second_call_is_of_the_target_with_the_type() {
+    let source = |types: &[&str]| {
+        let more = format!(
+            "{ONE_SOURCE}\n\
+             iii.registerFunction('w::g', async (input) => {{\n\
+             \x20 keep(input) satisfies Fx<Write<Store>>\n\
+             }})"
+        );
+        two_writers(types, &more)
+    };
+    let case = || did("x::one", &["w::a", "w::b", "w::g"]).meets(|step| step.writes(NOTES));
+    let runs = || {
+        let clean = run(FIRST, vec![did("x::one", &["w::a"]).writes(NOTES)]);
+        [clean, run(FIRST, vec![case()]).written()]
+    };
+    let [a, b] = of_two(&source(&["w::a"]), &runs());
+    assert_eq!((a.0.as_str(), a.1), CONFIRMED);
+    assert_ne!(b.0, "confirmed");
+    let [_, b] = of_two(&source(&[]), &runs());
+    assert_eq!((b.0.as_str(), b.1), WITH_ERROR);
+}
+
+/// `w::p` calls `w::q`, which calls itself. The write in `w::q` has no type.
+#[test]
+fn a_private_function_of_a_private_one_is_a_helper_too() {
+    let source = Source::new(
+        "type Out = Folder<'/work/out/'>\n\
+         iii.registerFunction('w::a', async (input) => {\n\
+         \x20 await iii.trigger({ function_id: 'w::p', payload: input })\n\
+         \x20 await writeFile('/work/out/a', '') satisfies Fx<Write<Out>> // own\n\
+         })\n\
+         iii.registerFunction('w::b', async (input) => {\n\
+         \x20 await iii.trigger({ function_id: 'w::p', payload: input })\n\
+         })\n\
+         iii.registerFunction('w::p', async (input) => {\n\
+         \x20 await iii.trigger({ function_id: 'w::q', payload: input })\n\
+         })\n\
+         iii.registerFunction('w::q', async (input) => {\n\
+         \x20 if (input.more) await iii.trigger({ function_id: 'w::q' }) // again\n\
+         \x20 if (input.keep) await keep(input) // hard\n\
+         })\n\
+         iii.registerFunction('w::c', async (input) => {\n\
+         \x20 return 1\n\
+         })\n",
+    );
+    let with = |of_a, of_b| {
+        let a = did("w::a", of_a).writes("/work/out/a");
+        let one = run(
+            FIRST,
+            vec![
+                a,
+                did("w::b", of_b),
+                did("w::c", &[]),
+                refused("w::p"),
+                refused("w::q"),
+            ],
+        );
+        let checked = check(&source, &[one.private(&["w::p", "w::q"])]);
+        ["w::a", "w::b", "w::q", "w::c"].map(|id| grade(&checked, id))
+    };
+    const ALL: &[&str] = &["w::p", "w::q", "again", "hard"];
+    const OWN: &[&str] = &["w::p", "w::q", "again", "hard", "own"];
+    assert_eq!(with(OWN, ALL), ["confirmed"; 4]);
+    // The write of the step can be the one of `keep`.
+    let some = &["w::p", "w::q", "again"];
+    let [a, b, q, c] = with(OWN, some);
+    assert_eq!([&*a, &*b, &*c], ["confirmed", "declared", "confirmed"]);
+    assert_ne!(q, "confirmed");
+    // Nobody ran it.
+    let [a, b, _, c] = with(&["w::p", "w::q", "again", "own"], some);
+    assert_eq!([&*a, &*b, &*c], ["declared", "declared", "confirmed"]);
+}
+
+/// Only a loop of the start calls `w::p`: no case is its proof, and it lowers no other function.
+#[test]
+fn a_private_function_that_no_function_calls_has_no_proof() {
+    let source = Source::new(
+        "type Out = Folder<'/work/out/'>\n\
+         setInterval(() => iii.trigger({ function_id: 'w::p' }), 1000)\n\
+         iii.registerFunction('w::a', async (input) => {\n\
+         \x20 await writeFile('/work/out/a', '') satisfies Fx<Write<Out>>\n\
+         })\n\
+         iii.registerFunction('w::p', async (input) => {\n\
+         \x20 return input\n\
+         })\n",
+    );
+    for marks in [&[][..], &["w::p"]] {
+        let a = did("w::a", marks).writes("/work/out/a");
+        let one = run(FIRST, vec![a, refused("w::p")]).private(&["w::p"]);
+        let checked = check(&source, &[one]);
+        assert_eq!(grade(&checked, "w::a"), "confirmed", "{marks:?}");
+        assert_ne!(grade(&checked, "w::p"), "confirmed", "{marks:?}");
+    }
+}
+
+/// The scan does not know which function `w::a` calls, so nobody can say what it does.
+#[test]
+fn a_private_function_that_an_unknown_id_calls() {
+    let source = Source::new(
+        "iii.registerFunction('w::a', async (input) => {\n\
+         \x20 await iii.trigger({ function_id: input.id })\n\
+         })\n\
+         iii.registerFunction('w::p', async (input) => {\n\
+         \x20 await keep(input) // hard\n\
+         })\n",
+    );
+    let a = did("w::a", &["w::p"]).sends("w::p");
+    let one = run(FIRST, vec![a, refused("w::p")]).private(&["w::p"]);
+    let checked = check(&source, &[one]);
+    assert_ne!(grade(&checked, "w::p"), "confirmed");
+    // The list says that `w::a` calls an id not known, and the engine takes `unknown` for a chain
+    // with such a call.
+    let list = serde_json::from_str::<serde_json::Value>(&checked.list_text()).expect("the list");
+    let effects = list["functions"]["w::a"]["effects"].to_string();
+    assert!(effects.contains(r#""kind":"unknown""#), "{effects}");
+}
+
+/// The code of `w::p` can do nothing. But a wrapper at its registration, or a value of a library that
+/// it gives to the SDK, can have made the write that the check saw in the step.
+#[test]
+fn what_the_check_saw_goes_before_what_the_code_of_a_private_function_says() {
+    const HONEST: &str = "async function p(input) {\n  return { kind: input.kind }\n}";
+    const LAZY: &str = "function p() {\n  return undo\n}";
+    let of_p = |code: &str, handler: &str, writes: bool| {
+        let write = match writes {
+            true => "\x20 await writeFile('/work/out/a', '') satisfies Fx<Write<Out>>\n",
+            false => "",
+        };
+        let source = Source::new(&format!(
+            "import {{ tidy, query }} from 'store'\n\
+             type Out = Folder<'/work/out/'>\n\
+             let undo\n\
+             {code}\n\
+             iii.registerFunction('w::p', {handler}, {{ private: true }})\n\
+             iii.registerFunction('w::a', async (input) => {{\n\
+             {write}\
+             \x20 undo = query('x1')\n\
+             \x20 await iii.trigger({{ function_id: 'w::p', payload: input }})\n\
+             }})\n"
+        ));
+        let a = did("w::a", &["w::p"]).sends("w::p");
+        let a = if writes { a.writes("/work/out/a") } else { a };
+        let one = run(FIRST, vec![a, refused("w::p")]);
+        let checked = check(&source, &[one.private(&["w::p"])]);
+        assert_eq!(checked.error_texts(), [""; 0], "{code} {handler}");
+        grade(&checked, "w::p")
+    };
+    for (code, handler) in [(HONEST, "tidy(p)"), (LAZY, "p"), (HONEST, "p")] {
+        assert_eq!(of_p(code, handler, true), "declared", "{code} {handler}");
+    }
+    assert_eq!(of_p(HONEST, "p", false), "confirmed");
+}
+
+/// A worker of Rust: `w::a` connects, and calls `w::p`, whose handler is `handler`.
+fn with_event(handler: &str, items: &str) -> Source {
+    Source::rust(&format!(
+        "use iii_sdk::errors::Error;\n\
+         use iii_sdk::{{IIIClient, RegisterFunction}};\n\
+         use serde::{{Deserialize, Serialize}};\n\
+         use serde_json::{{Value, json}};\n\
+         struct Api;\n\
+         impl Host for Api {{\n\
+         \x20   const ADDRESS: Address = Address::Config {{ key: \"api.url\", default: None }};\n\
+         }}\n\
+         {items}\n\
+         fn register(iii: &IIIClient) {{\n\
+         \x20   iii.register_function(\"w::p\", {handler});\n\
+         \x20   let of_a = iii.clone();\n\
+         \x20   iii.register_function(\"w::a\", RegisterFunction::new_async(move |input: Value| a(of_a.clone(), input)));\n\
+         }}\n\
+         async fn a(iii: IIIClient, input: Value) -> Result<Value, Error> {{\n\
+         \x20   open(&input).fx::<Connect<Api>>().await;\n\
+         \x20   iii.call(CallRequest::new(\"w::p\", input)).await\n\
+         }}\n\
+         fn main() {{}}\n"
+    ))
+}
+
+const EVENT: &str = "RegisterFunction::new(|sent: Value| Ok::<_, Error>(sent)).private()";
+
+/// The grade of the `w::p` of [`with_event`], after a case of `w::a` in which both ran. The start ran
+/// `fn title`, for the registration.
+fn grade_of_event(source: &Source, change: impl Fn(&mut Observed) + 'static) -> String {
+    let a = did("w::a", &["w::p"]).sends("w::p").connects("api.mock");
+    let title = source
+        .text
+        .lines()
+        .position(|line| line.starts_with("fn title"));
+    let one = run(FIRST, vec![a, refused("w::p")])
+        .config(API)
+        .change(move |run| {
+            let snapshot = run.start.step.snapshot.as_mut().expect("a snapshot");
+            let ran = title.map(|at| at as u32 + 1);
+            snapshot
+                .last
+                .insert("src/main.rs".into(), Vec::from_iter(ran));
+            change(run);
+        });
+    let checked = check(source, &[one.private(&["w::p"])]);
+    // For a test that fails.
+    println!("{:#?}", checked.error_texts());
+    grade(&checked, "w::p")
+}
+
+/// `w::p` only gives back what it gets, and the code around it does nothing: the connection that a
+/// type of `w::a` states is not of it.
+#[test]
+fn a_function_that_gives_back_what_it_gets_has_no_effect() {
+    let title = "fn title() -> Value { json!({ \"title\": \"x\" }) }";
+    let acts = "fn title() -> Value { std::fs::remove_file(\"x\").ok(); json!({}) }";
+    let with_title = format!("{EVENT}.metadata(title())");
+    let sent = |code: &str| {
+        format!(
+            "#[derive(Serialize)]\nstruct Sent {{ id: String }}\n\
+             impl<'de> Deserialize<'de> for Sent {{\n\
+             \x20   fn deserialize<D: serde::Deserializer<'de>>(of: D) -> Result<Self, D::Error> {{ {code} }}\n\
+             }}"
+        )
+    };
+    let typed = EVENT.replace("Value", "Sent");
+    // Code of another type, which runs with no call that the check can see.
+    let other = "struct Other;\nimpl std::fmt::Display for Other {\n\
+                 fn fmt(&self, _: &mut std::fmt::Formatter) -> std::fmt::Result {\n\
+                 std::fs::remove_file(\"x\").map_err(|_| std::fmt::Error)\n}\n}";
+    let layer = |code: &str| {
+        format!(
+            "struct Audit;\nimpl<S: Subscriber> Layer<S> for Audit {{\n\
+             fn on_event(&self, _: &Event<'_>, _: Context<'_, S>) {{ {code} }}\n}}"
+        )
+    };
+    let mut wrong = Vec::new();
+    for (name, handler, items, wanted) in [
+        ("plain", EVENT, "", "confirmed"),
+        ("logs", EVENT, &layer("let _ = 1;"), "confirmed"),
+        (
+            "logs that act",
+            EVENT,
+            &layer("std::fs::remove_file(\"x\").ok();"),
+            "declared",
+        ),
+        ("a title", &with_title, title, "confirmed"),
+        ("a title that acts", &with_title, acts, "declared"),
+        ("a `Display` of another type", EVENT, other, "confirmed"),
+        (
+            "a title and a `Display`",
+            &with_title,
+            &format!("{title}\n{other}"),
+            "confirmed",
+        ),
+        (
+            "read by hand, and a `Display`",
+            &typed,
+            &format!("{}\n{other}", sent("todo!()")),
+            "declared",
+        ),
+        ("read by hand", &typed, &sent("todo!()"), "confirmed"),
+        (
+            "read by hand, and it acts",
+            &typed,
+            &sent("std::fs::remove_file(\"x\").ok(); todo!()"),
+            "declared",
+        ),
+        (
+            "more code",
+            "RegisterFunction::new(|sent: Value| { let sent = sent; Ok::<_, Error>(sent) }).private()",
+            "",
+            "declared",
+        ),
+    ] {
+        let found = grade_of_event(&with_event(handler, items), |_| {});
+        if found != wanted {
+            wrong.push(format!("{name}: {found}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+
+    // What the check saw, and no type states, goes first.
+    let source = with_event(EVENT, "");
+    let of = |change: fn(&mut Observed)| grade_of_event(&source, change);
+    let writes = |run: &mut Observed| {
+        run.runs[0].step.files.push(FileChange {
+            path: "/work/x".into(),
+            access: "write".into(),
+            detail: "created".into(),
+        });
+    };
+    assert_ne!(of(writes), "confirmed");
+    let no_run = |run: &mut Observed| {
+        for snapshot in run
+            .runs
+            .iter_mut()
+            .filter_map(|run| run.step.snapshot.as_mut())
+        {
+            snapshot.last.clear();
+        }
+    };
+    assert_ne!(of(no_run), "confirmed");
+}
+
+/// The worker registers a function while the cases run: one that does nothing did not do it.
+#[test]
+fn an_act_of_the_worker_is_not_of_a_function_that_does_nothing() {
+    let of = |handler: &str, did: Doing, function: &'static str| {
+        let change = move |run: &mut Observed| {
+            run.refusals.acts.push(Act {
+                did: did.clone(),
+                worker: "w".into(),
+                function_id: function.into(),
+                during: Some("w::a".into()),
+                after: None,
+            });
+        };
+        grade_of_event(&with_event(handler, ""), change)
+    };
+    assert_eq!(of(EVENT, Doing::Registered, "w::new"), "confirmed");
+    assert_eq!(of(EVENT, Doing::Registered, "w::p"), "declared");
+    assert_eq!(of(EVENT, Doing::NotQuiet, "peer:80"), "declared");
+}
+
+/// `w::a` calls the id that the case gives it. That is the own function `w::c`: the SDK runs it in the
+/// process, so no record has the call. Then the call of `store::tell`, which a library makes on a line of
+/// `shared`, has no line of its own, and `w::b` does not list it.
+#[test]
+fn a_call_in_the_process_takes_the_line_with_an_unknown_id() {
+    let of_b = |of_c: &'static [&'static str], library: bool| {
+        let source = Source::new(
+            "type Doc = File<'/work/data/key.json'>\n\
+             async function shared(input) {\n\
+             \x20 if (input.loud) await tell(iii, input.id) // loud\n\
+             }\n\
+             iii.registerFunction('w::a', async (input) => {\n\
+             \x20 await iii.trigger({ function_id: input.target }) // target\n\
+             \x20 await shared(input)\n\
+             })\n\
+             iii.registerFunction('w::b', async (input) => {\n\
+             \x20 await readFile('/work/data/key.json') satisfies Fx<Read<Doc>>\n\
+             \x20 await shared(input)\n\
+             })\n\
+             iii.registerFunction('w::c', async () => {\n\
+             \x20 return { ok: true }\n\
+             })\n",
+        );
+        let reached = |id: &str| [id.to_string()].to_vec();
+        let a = did("w::a", of_c).with(|step| {
+            step.reached = reached("w::a");
+            step.calls
+                .extend(library.then(|| "store::tell".to_string()));
+        });
+        let b = did("w::b", &[]).with(|step| {
+            step.reached = reached("w::b");
+            step.files.push(FileChange {
+                path: "/work/data/key.json".into(),
+                access: "read".into(),
+                detail: String::new(),
+            });
+        });
+        let c = did("w::c", &[]).with(|step| step.reached = reached("w::c"));
+        grade(&check(&source, &[run(FIRST, vec![a, b, c])]), "w::b")
+    };
+    assert_eq!(of_b(&["target", "loud", "w::c"], true), "declared");
+    assert_eq!(of_b(&["target", "loud", "w::c"], false), "confirmed");
+    // `store::tell` is what `w::a` called.
+    assert_eq!(of_b(&["target", "loud"], true), "confirmed");
+}
+
+/// `w::p` calls the id that `w::a` gives it. The case gives `w::q`, whose last line did not run.
+#[test]
+fn a_private_function_that_calls_an_unknown_id() {
+    let source = |id: &str| {
+        Source::new(&format!(
+            "iii.registerFunction('w::a', async (input) => {{\n\
+             \x20 await iii.trigger({{ function_id: 'w::p', payload: input }})\n\
+             }})\n\
+             iii.registerFunction('w::p', async (input) => {{\n\
+             \x20 await iii.trigger({{ function_id: {id} }})\n\
+             }})\n\
+             iii.registerFunction('w::q', async (input) => {{\n\
+             \x20 if (input.hard) await keep(input) // hard\n\
+             }})\n"
+        ))
+    };
+    let of_a = |id: &str, marks| {
+        let a = did("w::a", marks).sends("w::p").sends("w::q");
+        let one = run(FIRST, vec![a, refused("w::p"), refused("w::q")]);
+        let one = one.private(&["w::p", "w::q"]);
+        grade_and_not_seen(&check(&source(id), &[one]), "w::a")
+    };
+    const ALL: &[&str] = &["w::p", "w::q", "hard"];
+    assert_eq!(of_a("'w::q'", ALL).0, "confirmed");
+    for marks in [ALL, &["w::p", "w::q"]] {
+        let (grade, not_seen) = of_a("input.id", marks);
+        assert_ne!(grade, "confirmed", "{marks:?}");
+        let why = "it calls w::p, a private function, and that one calls an id that the check does \
+                   not know";
+        assert!(not_seen.iter().any(|text| text == why), "{not_seen:?}");
+    }
+}
+
+/// The scan finds no code of `w::p`, so `w::a` has lines that nobody knows.
+#[test]
+fn a_private_function_whose_code_the_scan_does_not_find() {
+    let mut source = Source::new(
+        "iii.registerFunction('w::a', async (input) => {\n\
+         \x20 await iii.trigger({ function_id: 'w::p', payload: input })\n\
+         })\n\
+         iii.registerFunction('w::p', async (input) => input)\n",
+    );
+    let of_a = |source: &Source| {
+        let a = did("w::a", &["w::p"]).sends("w::p");
+        // The engine has the function, whatever the scan finds.
+        let one = run(FIRST, vec![a]).change(|run| {
+            let detail = json(r#"{"private": true}"#);
+            run.start.mine.insert("w::p".into());
+            run.catalog.insert("w::p".into(), detail);
+        });
+        grade_and_not_seen(&check(source, &[one]), "w::a")
+    };
+    assert_eq!(of_a(&source), ("confirmed".to_string(), vec![]));
+    source.scan.functions.remove("w::p");
+    let (grade, not_seen) = of_a(&source);
+    assert_eq!(grade, "declared", "{not_seen:?}");
+    let why = "it calls w::p, a private function, and the check cannot read the code of that one";
+    assert!(not_seen.iter().any(|text| text == why), "{not_seen:?}");
+}
+
+/// `w::a` does not wait: `w::p` goes on in the step of the next case, and writes there.
+#[test]
+fn a_private_function_that_goes_on_after_the_answer() {
+    let source = |typed: &str| {
+        Source::new(&format!(
+            "type Out = Folder<'/work/out/'>\n\
+             iii.registerFunction('w::a', async (input) => {{\n\
+             \x20 iii.trigger({{ function_id: 'w::p', action: TriggerAction.Void() }})\n\
+             }})\n\
+             iii.registerFunction('w::p', async (input) => {{\n\
+             \x20 await wait(input)\n\
+             \x20 await writeFile('/work/out/p', ''){typed} // late\n\
+             }})\n\
+             iii.registerFunction('w::c', async (input) => {{\n\
+             \x20 await writeFile('/work/out/c', '') satisfies Fx<Write<Out>>\n\
+             }})\n"
+        ))
+    };
+    let with = |typed| {
+        let a = did("w::a", &["w::p"]).sends("w::p");
+        let c = did("w::c", &["late"]).writes("/work/out/p");
+        let one = run(FIRST, vec![a, c, refused("w::p")]).private(&["w::p"]);
+        grade(&check(&source(typed), &[one]), "w::a")
+    };
+    // The type of `w::c` explains the write, and `w::a` lists no write.
+    assert_ne!(with(""), "confirmed");
+    // `w::p` lists it, and so does `w::a`.
+    assert_eq!(with(" satisfies Fx<Write<Out>>"), "confirmed");
+}
+
+/// A call of `w::a` runs the hook that sends, and not the one for a new observer.
+#[test]
+fn the_hooks_of_a_private_function() {
+    let source = Source::new(
+        "type Out = Folder<'/work/out/'>\n\
+         iii.registerFunction('w::on-x', async (event) => event, { private: true })\n\
+         iii.onObservationDeliver('w::on-x', async (call, observers) => {\n\
+         \x20 await writeFile('/work/out/x', '') satisfies Fx<Write<Out>> // sent\n\
+         })\n\
+         iii.onObserverAdded('w::on-x', async (observer) => {\n\
+         \x20 await keep(observer) // added\n\
+         })\n\
+         iii.registerFunction('w::a', async (input) => {\n\
+         \x20 await iii.trigger({ function_id: 'w::on-x', payload: input })\n\
+         })\n",
+    );
+    let with = |marks: &'static [&'static str], at_start: bool| {
+        let a = did("w::a", marks).sends("w::on-x");
+        let a = match marks.contains(&"sent") {
+            true => a.writes("/work/out/x"),
+            false => a,
+        };
+        let added = move |run: &mut Observed| {
+            let snapshot = run.start.step.snapshot.as_mut().expect("a snapshot");
+            if at_start {
+                snapshot.last.insert("w.ts".into(), vec![9, 10, 11]);
+                for run in &mut run.runs {
+                    let snapshot = run.step.snapshot.as_mut().expect("a snapshot");
+                    let total = snapshot.total.get_mut("w.ts").expect("the file");
+                    total.not_run.retain(|(line, _)| !(9..=11).contains(line));
+                    total.ran = total.lines - total.not_run.len() as u32;
+                }
+            }
+        };
+        let one = run(FIRST, vec![a, refused("w::on-x")]).private(&["w::on-x"]);
+        let checked = check(&source, &[one.change(added)]);
+        ["w::a", "w::on-x"].map(|id| grade_and_not_seen(&checked, id))
+    };
+    let confirmed = || ("confirmed".to_string(), vec![]);
+    let [a, on_x] = with(&["w::on-x", "sent"], true);
+    assert_eq!((a, on_x), (confirmed(), confirmed()));
+    // The hook for a new observer is a line of the private function only.
+    let [a, on_x] = with(&["w::on-x", "sent"], false);
+    assert_eq!(a, confirmed());
+    assert_eq!(on_x.0, "declared");
+    assert!(on_x.1[0].contains("Add a run with `observe`"), "{on_x:?}");
+    // No case sent the event.
+    let [a, on_x] = with(&["w::on-x"], true);
+    assert_eq!([&*a.0, &*on_x.0], ["declared", "declared"]);
+    assert!(a.1[0].contains("Add a run with `observe`"), "{a:?}");
+}
+
+/// One handler for two events. Each one needs a case of a function that calls it.
+#[test]
+fn two_private_functions_with_one_handler() {
+    let source = |pass: &str| {
+        Source::new(&format!(
+            "type Out = Folder<'/work/out/'>\n\
+             async function pass(event) {{\n\
+             \x20 {pass}\n\
+             }}\n\
+             iii.registerFunction('w::x', pass)\n\
+             iii.registerFunction('w::y', pass)\n\
+             iii.registerFunction('w::a', async (input) => {{\n\
+             \x20 await iii.trigger({{ function_id: 'w::x', payload: input }})\n\
+             }})\n\
+             iii.registerFunction('w::b', async (input) => {{\n\
+             \x20 await writeFile('/work/out/b', '') satisfies Fx<Write<Out>>\n\
+             \x20 await iii.trigger({{ function_id: 'w::y', payload: input }})\n\
+             }})\n"
+        ))
+    };
+    let with = |pass: &str, of_b: &'static [&'static str]| {
+        let a = did("w::a", &["w::x"]).sends("w::x");
+        let b = did("w::b", of_b).writes("/work/out/b");
+        let b = match of_b {
+            [] => b,
+            _ => b.sends("w::y"),
+        };
+        let one = run(FIRST, vec![a, b, refused("w::x"), refused("w::y")]);
+        let checked = check(&source(pass), &[one.private(&["w::x", "w::y"])]);
+        ["w::x", "w::y"].map(|id| grade(&checked, id))
+    };
+    for pass in ["return event", "return keep(event)"] {
+        // The case of `w::a` saw nothing. The write in the case of `w::b` can be of `w::y`, which
+        // states nothing.
+        assert_eq!(with(pass, &["w::y"]), ["confirmed", "declared"], "{pass}");
+        // No case called the second one.
+        let [x, y] = with(pass, &[]);
+        assert_eq!(x, "confirmed", "{pass}");
+        assert_ne!(y, "confirmed", "{pass}");
+    }
 }

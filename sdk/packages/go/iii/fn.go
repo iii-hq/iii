@@ -58,8 +58,9 @@ type FnDef struct {
 //
 // Fn panics when the handler is nil, when it gets more than one options value, when it
 // cannot infer the id and FunctionID is empty, when a format is not valid JSON, when a
-// type has no JSON Schema, and when the id is defined already or a live client
-// registered it already.
+// type has no JSON Schema, when the options set both TracePayloads and
+// TracePayloadsWhen, and when the id is defined already or a live client registered it
+// already.
 func Fn[Req any, Resp any](handler TypedHandler[Req, Resp], opts ...RegisterFunctionOptions) *FnDef {
 	return defineFn(handler, nil, opts)
 }
@@ -125,6 +126,14 @@ func newFnDef[Req any, Resp any](handler TypedHandler[Req, Resp], bound json.Raw
 	if cfg.Observable != nil {
 		observable := *cfg.Observable
 		cfg.Observable = &observable
+	}
+	if cfg.TracePayloads != nil {
+		tracePayloads := *cfg.TracePayloads
+		cfg.TracePayloads = &tracePayloads
+	}
+	// storeFunction refuses both options too, but there Fn can only log it.
+	if _, err := tracePayloadsRule("Fn", id, cfg); err != nil {
+		return nil, err
 	}
 	// Each client builds the message again; this one finds a bad format or size now.
 	msg, err := registerFunctionMessage("Fn", id, cfg)

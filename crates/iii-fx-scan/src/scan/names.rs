@@ -14,8 +14,9 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
+use super::makers::{Givers, Gives, Made};
 use super::{At, Scanner, span_of};
-use crate::lang::{Key, Lang, Span, Use};
+use crate::lang::{Key, Lang, Makers, Span, Use};
 use crate::tree::{N, called};
 
 /// The names in the code of a function, without the functions in it.
@@ -23,18 +24,49 @@ struct Unit<'a> {
     /// The functions that the code names (see [`Lang::reference_keys`]).
     named: Vec<Key>,
     /// The functions that its names can hold (see [`Lang::held_keys`]).
-    held: Vec<Key>,
+    held: Vec<(Key, By)>,
+    /// The classes that it can make an object of (see [`super::classes`]).
+    classes: Vec<At<'a>>,
     /// The functions in it, which are units too.
     inner: Vec<N<'a>>,
+}
+
+/// How the code has the key of a function.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum By {
+    /// Its name.
+    Name,
+    /// A name or a member that can hold it, also under another name.
+    Held,
+    /// The same, and the code can run what it holds: the functions that made it can run too
+    /// (see [`Lang::can_run`]).
+    Run,
 }
 
 /// What a reach visited.
 #[derive(Default)]
 pub(super) struct Visited {
     units: HashSet<(usize, usize)>,
-    /// The keys, for the code of a crate and a language. `true`: with the functions that
-    /// a member of another name holds.
-    keys: HashSet<(usize, Lang, Key, bool)>,
+    /// The keys, for the code of a crate and a language.
+    keys: HashSet<(usize, Lang, Key, By)>,
+    /// The reach has no code that only a new object runs.
+    pub(super) no_objects: bool,
+    /// The functions of the decorators, each one with the calls that give it.
+    pub(super) given: HashSet<(Span, usize)>,
+    /// The functions of a name, by [`Named::id`], and the ones of them that give a function.
+    pub(super) named: HashSet<usize>,
+    pub(super) givers: HashSet<(usize, usize)>,
+}
+
+/// The keys of a name, and the file with the name.
+type Keys = (usize, Vec<(Key, By)>);
+
+/// The functions that a name can be: many names of a built file have the same ones.
+#[derive(Default)]
+pub(super) struct Named<'a> {
+    pub(super) id: usize,
+    pub(super) functions: Vec<At<'a>>,
+    pub(super) givers: OnceCell<Givers<'a>>,
 }
 
 /// A call by a key of the name that it calls.
@@ -57,6 +89,16 @@ pub(super) struct Names<'a> {
     holders: OnceCell<HashMap<Key, Vec<Key>>>,
     /// Where the code keeps a function as a value, by its keys (see [`Lang::kept_keys`]).
     kept: OnceCell<HashMap<Key, Vec<At<'a>>>>,
+    pub(super) makers: Makers<'a>,
+    pub(super) named: RefCell<HashMap<Keys, Rc<Named<'a>>>>,
+    /// The functions of the worker of each one of `makers`, by its code.
+    pub(super) made_by: RefCell<HashMap<Span, Rc<Made<'a>>>>,
+    /// The file and the line of each call with more makers than the scan reads.
+    pub(super) cut: RefCell<BTreeSet<(usize, usize)>>,
+    /// The interfaces and the types of TypeScript, by name.
+    pub(super) types: OnceCell<HashMap<String, Vec<N<'a>>>>,
+    /// What a function can give back (see [`super::makers`]).
+    pub(super) gives: RefCell<HashMap<Span, Gives>>,
     /// The functions of each file.
     functions: RefCell<HashMap<usize, Rc<Functions<'a>>>>,
 }
@@ -181,6 +223,11 @@ impl<'a> Scanner<'a> {
         out
     }
 
+    /// The functions directly in `node`.
+    pub(super) fn inner(&self, file: usize, node: N<'a>) -> Vec<N<'a>> {
+        self.unit(file, node).inner.clone()
+    }
+
     /// The names in `node`, without the functions in it.
     fn unit(&self, file: usize, node: N<'a>) -> Rc<Unit<'a>> {
         let id = (file, node.node.id());
@@ -189,7 +236,7 @@ impl<'a> Scanner<'a> {
         }
         let lang = self.langs[file];
         let (mut named, mut held) = (Vec::new(), Vec::new());
-        let mut inner = Vec::new();
+        let (mut classes, mut inner) = (Vec::new(), Vec::new());
         let mut seen = HashSet::new();
         let mut walk = node.walk();
         while let Some(current) = walk.next() {
@@ -208,20 +255,44 @@ impl<'a> Scanner<'a> {
                     continue;
                 }
             }
-            let keys = lang.held_keys(&self.scopes[file], current, Use::Reach);
-            held.extend(
-                keys.into_iter()
-                    .filter(|key| seen.insert((key.clone(), true))),
+            if self.is_of_class(file, current) {
+                continue;
+            }
+            classes.extend(self.classes_of(file, current));
+            named.extend(
+                (self.implicit(file, current).into_iter())
+                    .filter(|key| seen.insert((key.clone(), By::Name))),
             );
+            let keys = self.held(file, current).into_iter();
+            held.extend(keys.filter(|key| seen.insert(key.clone())));
             let keys = lang.reference_keys(current, file, &self.shapes);
             named.extend(
                 keys.into_iter()
-                    .filter(|key| seen.insert((key.clone(), false))),
+                    .filter(|key| seen.insert((key.clone(), By::Name))),
             );
         }
-        let unit = Rc::new(Unit { named, held, inner });
+        let unit = Rc::new(Unit {
+            named,
+            held,
+            classes,
+            inner,
+        });
         self.names.units.borrow_mut().insert(id, unit.clone());
         unit
+    }
+
+    /// The keys of the functions that the name or the member `node` can hold.
+    pub(super) fn held(&self, file: usize, node: N<'a>) -> Vec<(Key, By)> {
+        let (lang, scopes) = (self.langs[file], &self.scopes[file]);
+        let keys = lang.held_keys(scopes, node, Use::Reach);
+        if keys.is_empty() {
+            return vec![];
+        }
+        let by = match lang.can_run(scopes, node) {
+            true => By::Run,
+            false => By::Held,
+        };
+        keys.into_iter().map(|key| (key, by)).collect()
     }
 
     /// The definitions that the code at `node` names, into `todo`.
@@ -240,21 +311,23 @@ impl<'a> Scanner<'a> {
             }
             let unit = self.unit(file, part);
             self.scopes[file].step(1 + unit.named.len() + unit.held.len());
-            let named = unit.named.iter().map(|key| (key, false));
-            for (key, held) in named.chain(unit.held.iter().map(|key| (key, true))) {
-                self.definitions_of(file, key, held, visited, todo);
+            let named = unit.named.iter().map(|key| (key, By::Name));
+            for (key, by) in named.chain(unit.held.iter().map(|(key, by)| (key, *by))) {
+                self.definitions_of(file, key, by, visited, todo);
             }
+            todo.extend(&unit.classes);
             parts.extend(unit.inner.iter().filter(|inner| !stop(file, **inner)));
         }
     }
 
-    /// The definitions of `key` for code in `file`, into `todo`. With `held`, also the
-    /// functions that the member holds under another name.
-    fn definitions_of(
+    /// The definitions of `key` for code in `file`, into `todo`. With [`By::Held`], also the
+    /// functions that the member holds under another name, and with [`By::Run`] the ones that made
+    /// its value.
+    pub(super) fn definitions_of(
         &self,
         file: usize,
         key: &Key,
-        held: bool,
+        by: By,
         visited: &mut Visited,
         todo: &mut Vec<At<'a>>,
     ) {
@@ -262,19 +335,22 @@ impl<'a> Scanner<'a> {
         let mut keys = vec![key];
         while let Some(key) = keys.pop() {
             self.scopes[file].step(1);
-            if !visited.keys.insert((from, lang, key.clone(), held)) {
+            if !visited.keys.insert((from, lang, key.clone(), by)) {
                 continue;
             }
             let named = self.definitions.get(key).into_iter().flatten();
             todo.extend(named.filter(|&&(to, node)| self.can_name(file, to, node)));
-            if let (Key::Member(lang, name), true) = (key, held) {
-                keys.extend(
-                    self.shapes
-                        .others
-                        .get(&(*lang, name.clone()))
-                        .into_iter()
-                        .flatten(),
-                );
+            let Key::Member(lang, name) = key else {
+                continue;
+            };
+            let member = (*lang, name.clone());
+            if by != By::Name {
+                keys.extend(self.shapes.others.get(&member).into_iter().flatten());
+            }
+            if by == By::Run {
+                for &(file, function) in self.names.makers.get(&member).into_iter().flatten() {
+                    self.result_of((file, function), visited, todo);
+                }
             }
         }
     }

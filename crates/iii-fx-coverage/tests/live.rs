@@ -30,6 +30,7 @@
 #[path = "../src/test_tools.rs"]
 mod test_tools;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -42,9 +43,10 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use iii_fx_coverage::shims::NO_COUNTS;
 use iii_fx_coverage::{
-    Archive, BuildAdditions, HostCoverage, READ_CHUNK, RustBuild, Snapshot, Tool, build_additions,
-    confirm_command, decode_read, install_command, prepare_command, read_commands, read_manifest,
-    snapshot_command, snapshot_failure, start_env, vm_files, without_fx,
+    Archive, BuildAdditions, HostCoverage, NotCalled, READ_CHUNK, Ran, RustBuild, Snapshot, Tool,
+    build_additions, confirm_command, decode_read, install_command, is_fx_file, mark_command,
+    prepare_command, read_commands, read_manifest, snapshot_command, snapshot_failure, start_env,
+    vm_files, without_fx,
 };
 use test_tools::{Tools, script};
 
@@ -310,6 +312,54 @@ impl Run {
         (outputs, snapshots, reads)
     }
 
+    /// A mark comes between the calls `a` and `b`, and one snapshot after them. It has the lines of
+    /// both, and the ones of `b` apart too: the fixtures have a snapshot for each call.
+    fn calls_with_a_mark(
+        &self,
+        tool: Tool,
+        worker: Command,
+        env: &[(String, String)],
+        host: &mut HostCoverage,
+    ) {
+        let mut worker = self.start(tool, worker, env);
+        let taken = |host: &mut HostCoverage| {
+            let (ok, output) = self.snapshot(tool, env);
+            assert!(ok, "{}: the snapshot failed: {output}", self.name);
+            let snapshot = self.take(host, &output, None).0;
+            without_fx_and_calls(snapshot).unwrap_or_else(|| panic!("{:?}", host.note()))
+        };
+        let of = |n: usize| -> Snapshot {
+            let file = fixtures().join(self.name).join(format!("s{n}.json"));
+            serde_json::from_str(&fs::read_to_string(file).unwrap()).unwrap()
+        };
+        assert_eq!(taken(host), of(1));
+        assert_eq!(host.after(), None);
+        worker.call("a");
+        self.mark(tool, env, host);
+        worker.call("b");
+        let snapshot = taken(host);
+        let (a, b) = (of(2), of(3));
+        let mut both: Lines = lines_of(&a.last);
+        for (file, lines) in lines_of(&b.last) {
+            both.entry(file).or_default().extend(lines);
+        }
+        assert_eq!(lines_of(&snapshot.last), both);
+        assert_eq!(snapshot.total, b.total);
+        let after = host.after().map(lines_of);
+        assert_eq!(after, Some(lines_of(&b.last)));
+        // The mark is of one snapshot.
+        worker.call("b");
+        taken(host);
+        assert_eq!(host.after(), None);
+    }
+
+    fn mark(&self, tool: Tool, env: &[(String, String)], host: &mut HostCoverage) {
+        let program = self.program.get().map(String::as_str);
+        let command = mark_command(tool, &self.state(), &self.root(), program);
+        let (ok, output) = self.shell(&command, env);
+        assert!(ok && host.mark(&output), "{}: no mark: {output}", self.name);
+    }
+
     /// Compares the snapshots with the fixtures, or records them.
     fn finish(self, outputs: &[String], snapshots: &[Option<Snapshot>], meta: serde_json::Value) {
         let texts: Vec<String> = snapshots
@@ -500,6 +550,17 @@ fn build_rust_log(run: &Run, bin: &str, link: &[String]) -> (RustBuild, String) 
     (rust, log)
 }
 
+type Lines = BTreeMap<String, BTreeSet<u32>>;
+
+/// The files with a line of `ran`.
+fn lines_of(ran: &Ran) -> Lines {
+    let files = ran.iter().filter(|(_, lines)| !lines.is_empty());
+    let files = files.filter(|(file, _)| !is_fx_file(file));
+    files
+        .map(|(file, lines)| (file.clone(), lines.iter().copied().collect()))
+        .collect()
+}
+
 /// The numbers of the lines of `file` that contain `text`.
 fn lines_with(file: &Path, text: &str) -> Vec<u32> {
     fs::read_to_string(file)
@@ -586,6 +647,137 @@ fn llvm_lines_of_each_call() {
     let meta = serde_json::json!({ "binary": rust.binary });
     run.finish(&outputs, &snapshots, meta);
 }
+
+#[test]
+#[ignore = "needs node on PATH"]
+fn v8_lines_after_a_mark() {
+    let run = Run::new("v8");
+    run.prepare(Tool::V8);
+    let mut node = Command::new("node");
+    node.arg("main.js");
+    let mut host = HostCoverage::new(Tool::V8, &run.path("work"), &run.path("host")).unwrap();
+    run.calls_with_a_mark(Tool::V8, node, &[], &mut host);
+}
+
+#[test]
+#[ignore = "needs python3 with venv and pip access to coverage (or a venv in III_FX_COVERAGE_VENV)"]
+fn coverage_py_lines_after_a_mark() {
+    let run = Run::new("coverage-py");
+    let (venv, env) = python_env(&run);
+    run.prepare(Tool::CoveragePy);
+    let mut python = Command::new(venv.join("bin/python"));
+    python.args(["-I", "-B", "main.py"]);
+    let mut host =
+        HostCoverage::new(Tool::CoveragePy, &run.path("work"), &run.path("host")).unwrap();
+    run.calls_with_a_mark(Tool::CoveragePy, python, &env, &mut host);
+}
+
+#[test]
+#[ignore = "needs go on PATH"]
+fn go_lines_after_a_mark() {
+    let run = Run::new("go");
+    let binary = build_go(&run);
+    run.prepare(Tool::GoCover);
+    let mut host = HostCoverage::new(Tool::GoCover, &run.path("work"), &run.path("host")).unwrap();
+    run.calls_with_a_mark(Tool::GoCover, Command::new(&binary), &[], &mut host);
+}
+
+#[test]
+#[ignore = "needs cargo, cc, and the llvm-tools of rustup"]
+fn llvm_lines_after_a_mark() {
+    let run = Run::new("llvm");
+    let rust = build_rust(&run, "fxrust", &[]);
+    run.prepare(Tool::Llvm);
+    let mut host = HostCoverage::new(Tool::Llvm, &run.path("work"), &run.path("host")).unwrap();
+    run.calls_with_a_mark(Tool::Llvm, Command::new(&rust.binary), &[], &mut host);
+}
+
+/// A function that blocks its thread at the time of the mark, after a run of its `else`. The count of
+/// `else` is the difference of two counters, and each part has only one of them: below zero in the later
+/// one. The last line has the counter of the first one, so the later part does not have it: nobody sees
+/// that it ran after the mark.
+#[test]
+#[ignore = "needs cargo, cc, and the llvm-tools of rustup"]
+fn llvm_lines_of_a_function_that_waits_at_the_mark() {
+    let run = Run::empty("llvm-waits");
+    let work = run.path("work");
+    fs::create_dir_all(work.join("src")).unwrap();
+    fs::write(
+        work.join("Cargo.toml"),
+        "[package]\nname = \"fxwaits\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\n\n[workspace]\n",
+    )
+    .unwrap();
+    fs::write(
+        work.join("Cargo.lock"),
+        "version = 3\n\n[[package]]\nname = \"fxwaits\"\nversion = \"0.0.0\"\n",
+    )
+    .unwrap();
+    let main = work.join("src/main.rs");
+    fs::write(&main, WAITING_WORKER).unwrap();
+    let rust = build_rust(&run, "fxwaits", &[]);
+    run.prepare(Tool::Llvm);
+    let mut host = HostCoverage::new(Tool::Llvm, &work, &run.path("host")).unwrap();
+    let mut worker = run.start(Tool::Llvm, Command::new(&rust.binary), &[]);
+    let line = |text: &str| lines_with(&main, text)[0];
+    worker.call("start");
+    worker.call("else");
+    worker.call("start");
+    run.mark(Tool::Llvm, &[], &mut host);
+    worker.call("then");
+    let (ok, output) = run.snapshot(Tool::Llvm, &[]);
+    assert!(ok, "{output}");
+    let snapshot = run.take(&mut host, &output, None).0.unwrap();
+    let ran = |line: u32| snapshot.last["src/main.rs"].contains(&line);
+    let after = |line: u32| host.after().unwrap()["src/main.rs"].contains(&line);
+    let (before, then, other, end) = (
+        line("// before"),
+        line("// then"),
+        line("// else"),
+        line("// end"),
+    );
+    assert_eq!(
+        [before, then, other, end].map(ran),
+        [true, true, true, true]
+    );
+    assert_eq!(
+        [before, then, other, end].map(after),
+        [false, true, false, false]
+    );
+}
+
+const WAITING_WORKER: &str = r#"use std::io::BufRead;
+use std::sync::mpsc::{channel, Receiver, Sender};
+
+fn waits(started: Sender<()>, go: Receiver<bool>) {
+    eprintln!("one"); // before
+    started.send(()).unwrap();
+    if go.recv().unwrap() {
+        eprintln!("two"); // then
+    } else {
+        eprintln!("three"); // else
+    }
+    eprintln!("four"); // end
+}
+
+fn main() {
+    println!("ready");
+    let mut running = None;
+    for line in std::io::stdin().lock().lines() {
+        let line = line.unwrap();
+        if line == "start" {
+            let (send, go) = channel();
+            let (started, has_started) = channel();
+            running = Some((send, std::thread::spawn(move || waits(started, go))));
+            has_started.recv().unwrap();
+        } else {
+            let (send, thread) = running.take().unwrap();
+            send.send(line == "then").unwrap();
+            thread.join().unwrap();
+        }
+        println!("done {line}");
+    }
+}
+"#;
 
 /// The worker writes its data to a file where its data folder was: the write
 /// fails, the snapshot fails, and the counters stay for the next snapshot.
@@ -1185,6 +1377,32 @@ fn v8_summary_commits_its_state_before_it_removes_a_report() {
     assert!(again.last.is_empty(), "{:?}", again.last);
     assert_eq!(again.total, first.total);
     assert!(!reports.join(v8_name(1)).exists());
+}
+
+/// A line that starts with `* ` is a comment in an open `/*`, and else the rest of a product.
+#[test]
+#[ignore = "needs node on PATH"]
+fn v8_summary_has_the_lines_of_a_product() {
+    let run = Run::empty("v8-product");
+    run.prepare(Tool::V8);
+    let source = run.path("work/x.js");
+    let text = "/**\n * a note\n */\nconst size = width\n  * (all ? save() : 1)\n";
+    fs::write(&source, text).unwrap();
+    let range = |start: usize, end: usize, count: u32| serde_json::json!({ "startOffset": start, "endOffset": end, "count": count });
+    let save = text.find("save()").unwrap();
+    let ranges = [range(0, text.len(), 1), range(save, save + 6, 0)];
+    let report = serde_json::json!({ "result": [{
+        "url": format!("file://{}", source.display()),
+        "text": text,
+        "functions": [{ "ranges": ranges }],
+    }]});
+    v8_put(&run.path("state/coverage"), 1, report);
+    let (ok, output) = v8_summary(&run);
+    assert!(ok, "{output}");
+    let total = &summary_json(&output).total["x.js"];
+    assert_eq!(total.lines, 2);
+    let partly = [(5, "* (all ? save() : 1)".to_string())];
+    assert_eq!(total.partly, partly, "{output}");
 }
 
 /// The V8 summary commits its state, then cannot remove the report: it still
@@ -1999,6 +2217,9 @@ fn no_proof(snapshot: &Snapshot) -> bool {
 /// The fixtures of validate.py have no calls.
 fn without_fx_and_calls(snapshot: Option<Snapshot>) -> Option<Snapshot> {
     let mut snapshot = without_fx(snapshot);
+    if let Some(snapshot) = &mut snapshot {
+        snapshot.not_called.clear();
+    }
     for total in snapshot.iter_mut().flat_map(|one| one.total.values_mut()) {
         total.not_called.clear();
     }
@@ -2104,6 +2325,18 @@ const SAVE: &str =
 /// The snapshot after the call `save(0)` of a Node worker that loads `save.js`
 /// after `head`. With `twice`, a first run of the worker ended before.
 fn v8_with(name: &'static str, head: &str, save: &str, twice: bool) -> (Snapshot, String) {
+    let (mut steps, lost) = v8_steps(name, head, save, twice, 1);
+    (steps.remove(0), lost)
+}
+
+/// The same, with a snapshot after each of `calls` calls.
+fn v8_steps(
+    name: &'static str,
+    head: &str,
+    save: &str,
+    twice: bool,
+    calls: usize,
+) -> (Vec<Snapshot>, String) {
     let run = Run::empty(name);
     run.prepare(Tool::V8);
     fs::write(run.path("work/save.js"), save).unwrap();
@@ -2121,11 +2354,14 @@ fn v8_with(name: &'static str, head: &str, save: &str, twice: bool) -> (Snapshot
     let mut node = Command::new("node");
     node.arg("main.js");
     let mut worker = run.start(Tool::V8, node, &[]);
-    worker.call("a");
-    let (ok, output) = run.snapshot(Tool::V8, &[]);
-    assert!(ok, "{output}");
-    let snapshot = run.take(&mut host, &output, None).0.unwrap();
-    (snapshot, host.lost().unwrap_or_default().to_string())
+    let steps = (0..calls).map(|n| {
+        worker.call(&format!("a{n}"));
+        let (ok, output) = run.snapshot(Tool::V8, &[]);
+        assert!(ok, "{output}");
+        run.take(&mut host, &output, None).0.unwrap()
+    });
+    let steps = steps.collect();
+    (steps, host.lost().unwrap_or_default().to_string())
 }
 
 /// V8 has no count for the blocks of a function that it takes from a compile
@@ -2193,6 +2429,23 @@ fn v8_has_the_calls_that_did_not_run() {
     // The lines are as before.
     assert_eq!(numbers(&total.partly), [4, 5, 6, 7, 8, 9, 10, 11]);
     assert_eq!(numbers(&total.not_run), [0; 0]);
+}
+
+/// Only the second call of the worker runs `keep(2)`.
+#[test]
+#[ignore = "needs node on PATH"]
+fn v8_has_the_calls_of_each_step_that_did_not_run() {
+    let save = "const keep = (x) => x\nlet n = 0\nmodule.exports = () => {\n  \
+                n++ === 1 && keep(2)\n  n === 9 && keep(9)\n}\n";
+    let (steps, lost) = v8_steps("v8-calls-of-steps", "", save, false, 3);
+    assert_eq!(lost, "");
+    let lines = |calls: &[NotCalled]| calls.iter().map(|call| call.line).collect::<Vec<_>>();
+    let last = steps.iter().map(|step| lines(&step.not_called["save.js"]));
+    assert_eq!(last.collect::<Vec<_>>(), [vec![4, 5], vec![5], vec![4, 5]]);
+    let total = steps
+        .iter()
+        .map(|step| lines(&step.total["save.js"].not_called));
+    assert_eq!(total.collect::<Vec<_>>(), [vec![4, 5], vec![5], vec![5]]);
 }
 
 /// The same with the text of a loader: the count after the `??` is no proof. A

@@ -6,16 +6,21 @@
 
 //! The shapes of each language in its tree-sitter grammar.
 
+mod classes;
 mod go;
 mod hooks;
 mod javascript;
 mod library;
 mod names;
 mod packages;
+pub(crate) mod predicates;
 mod python;
 mod scopes;
 
-pub(crate) use go::imports as go_imports;
+#[cfg(test)]
+pub(crate) use classes::READ;
+pub(crate) use classes::{Form, Makes, runs_for_object};
+pub(crate) use go::{held_by_vars, imports as go_imports};
 pub(crate) use hooks::{
     Hook, Of as HookOf, Use as HookUse, When, hook_name, object_of_hook as hook_object,
     uses as hook_uses,
@@ -41,7 +46,7 @@ use std::collections::{HashMap, HashSet};
 use anyhow::Result;
 
 use crate::source::elements;
-use crate::tree::{N, called, object_of, starts_upper, strip_chars, text, unquote};
+use crate::tree::{N, called, keyed, object_of, starts_upper, strip_chars, text, unquote};
 use crate::value::{Dict, Value};
 use crate::{Bindings, HELPER_STEPS};
 
@@ -117,6 +122,10 @@ pub(crate) struct Shapes {
     /// Rust: what each `use .. as ..` gives a new name to.
     pub(crate) renames: Renames,
 }
+
+/// JavaScript, Python: the function of each call whose result a member of a name can hold, with
+/// its file: `logged` for `put` of `self.put = logged(save)` and of `{ put: logged(save) }`.
+pub(crate) type Makers<'a> = HashMap<(Lang, String), Vec<(usize, N<'a>)>>;
 
 /// Each node under `root`, with its parent and the nearest node of the kinds
 /// `inside` that holds it (or None): one walk down, and no walk up from each node.
@@ -246,14 +255,37 @@ impl Lang {
         match self {
             Lang::JavaScript => &[
                 "function_declaration",
+                "generator_function_declaration",
                 "arrow_function",
                 "function_expression",
+                "generator_function",
                 "method_definition",
                 "function",
             ],
             Lang::Python => &["function_definition", "lambda"],
             Lang::Go => &["function_declaration", "method_declaration", "func_literal"],
             Lang::Rust => &["function_item", "closure_expression"],
+        }
+    }
+
+    /// Code that can go on for a long time after the lines before it ran: the loops, and in Rust the
+    /// `async` blocks, which a function gives to a task.
+    pub(crate) fn loop_types(self) -> &'static [&'static str] {
+        match self {
+            Lang::JavaScript => &[
+                "for_statement",
+                "for_in_statement",
+                "while_statement",
+                "do_statement",
+            ],
+            Lang::Python => &["for_statement", "while_statement"],
+            Lang::Go => &["for_statement"],
+            Lang::Rust => &[
+                "async_block",
+                "for_expression",
+                "loop_expression",
+                "while_expression",
+            ],
         }
     }
 
@@ -299,6 +331,21 @@ impl Lang {
             }
             _ => None,
         }
+    }
+
+    /// The scope of the nearest declaration of a name, or the file. JavaScript and Python only.
+    pub(crate) fn scope_of<'a>(self, scopes: &Scopes<'a>, name: N<'a>) -> Option<N<'a>> {
+        match self {
+            _ if name.kind() != "identifier" => None,
+            Lang::JavaScript => Some(javascript::declaring(scopes, name, &name.text())),
+            Lang::Python => Some(python::declaring(scopes, name, &name.text())),
+            _ => None,
+        }
+    }
+
+    /// The parameter of a Python method that has its object or its class (see [`python::receiver`]).
+    pub(crate) fn receiver(self, function: N) -> Option<String> {
+        (self == Lang::Python).then(|| python::receiver(function))?
     }
 
     /// What the top of a file declares `name` as. JavaScript and Python only.
@@ -426,6 +473,14 @@ impl Lang {
             Lang::Rust => rust::unwrap(node),
             _ => node,
         }
+    }
+
+    /// The id in a side of an observer, and its `args`: of an object, or of the builder of Rust.
+    /// `None`: the side is an id by itself.
+    pub(crate) fn side_of_observer<'a>(self, side: N<'a>) -> Option<(N<'a>, Option<N<'a>>)> {
+        let id = keyed(side, &["function_id", "FunctionID"]);
+        let of_object = id.map(|id| (id, keyed(side, &["args", "Args"])));
+        of_object.or_else(|| rust::side_of_observer(side).filter(|_| self == Lang::Rust))
     }
 
     /// The name a call calls: `save` in save(x), self.save(x), mod::save(x).
@@ -569,7 +624,9 @@ impl Lang {
             ),
             Lang::Go => (
                 node.kind() == "method_declaration",
-                exported && node.kind() == "function_declaration" && starts_upper(&name),
+                exported
+                    && (node.kind() == "function_declaration" || go::of_var(node).is_some())
+                    && starts_upper(&name),
             ),
             _ => (
                 !javascript::is_declaration(node),
@@ -633,6 +690,17 @@ impl Lang {
         self.keys_of(scopes, todo, by)
     }
 
+    /// The code can run the value of `node`, which [`Lang::held_keys`] has keys for: it calls it,
+    /// or gives it to other code. It does not only read a field of it, as `self.db` of
+    /// `self.db.query(x)`.
+    pub(crate) fn can_run<'a>(self, scopes: &Scopes<'a>, node: N<'a>) -> bool {
+        match self {
+            Lang::JavaScript => !javascript::is_data(scopes, node),
+            Lang::Python => !python::is_data(scopes, node),
+            Lang::Go | Lang::Rust => false,
+        }
+    }
+
     /// The keys of the functions that the parts of a value can be, without the ones of the
     /// names in them.
     fn keys_of<'a>(self, scopes: &Scopes<'a>, mut todo: Vec<Part<'a>>, by: Use) -> Vec<Key> {
@@ -678,6 +746,28 @@ impl Lang {
         }
         scopes.step(out.len());
         out
+    }
+
+    /// The parts of each value that the name `name` can have.
+    fn origins_of_name<'a>(self, scopes: &Scopes<'a>, name: N<'a>) -> scopes::Origins<'a> {
+        match self {
+            Lang::JavaScript => javascript::origins(scopes, name),
+            _ => python::origins(scopes, name),
+        }
+    }
+
+    /// The functions of the calls that make the value of the name `name`.
+    pub(crate) fn makers_of_name<'a>(self, scopes: &Scopes<'a>, name: N<'a>) -> Vec<N<'a>> {
+        let is_name = name.is(&["identifier", "shorthand_property_identifier"]);
+        if !is_name || !matches!(self, Lang::JavaScript | Lang::Python) {
+            return vec![];
+        }
+        let origins = self.origins_of_name(scopes, name);
+        let maker = |part: &Part<'a>| match part {
+            Part::Maker(function) => Some(*function),
+            _ => None,
+        };
+        origins.iter().filter_map(maker).collect()
     }
 
     /// The name can be the one of a function of the worker: not a parameter, or a variable
@@ -825,6 +915,9 @@ impl Lang {
     /// name (`save`) a free function (see [`Lang::definition_keys`]).
     pub(crate) fn reference_keys(self, node: N, file: usize, shapes: &Shapes) -> Vec<Key> {
         match self {
+            Lang::Go if node.kind() == "type_conversion_expression" => {
+                go::generic_call(node).into_iter().collect()
+            }
             Lang::Rust => {
                 let keys = rust::reference_keys(node, file, &shapes.renames);
                 keys.into_iter().map(|(key, _)| key).collect()
@@ -851,8 +944,15 @@ impl Lang {
         }
     }
 
-    /// The member names and the class-body names of a file, into `out` (see [`Shapes`]).
-    pub(crate) fn shapes(self, scopes: &Scopes, file: usize, out: &mut Shapes) {
+    /// The member names and the class-body names of a file, into `out` (see [`Shapes`]), and the
+    /// functions that make the value of a member, into `makers`.
+    pub(crate) fn shapes<'a>(
+        self,
+        scopes: &Scopes<'a>,
+        file: usize,
+        out: &mut Shapes,
+        makers: &mut Makers<'a>,
+    ) {
         let (access, field) = match self {
             Lang::JavaScript => ("member_expression", "property"),
             Lang::Python => ("attribute", "attribute"),
@@ -881,7 +981,19 @@ impl Lang {
             _ => vec![],
         };
         for (name, value) in fields {
-            let mut parts = self.origins_of(scopes, value);
+            // `{ put }`: the value has the name of the member.
+            let mut parts = match value.kind() {
+                "shorthand_property_identifier" => self.origins_of_name(scopes, value).to_vec(),
+                _ => self.origins_of(scopes, value),
+            };
+            // `put = logged(save)` in a function of Python is no member.
+            let is_local = self == Lang::Python && python::of_local(value);
+            for part in parts.iter().filter(|_| !is_local) {
+                if let Part::Maker(function) = part {
+                    let makers = makers.entry((self, name.clone())).or_default();
+                    makers.push((file, *function));
+                }
+            }
             parts.retain(|part| matches!(part, Part::Member(..) | Part::Name(_)));
             hold(name, self.keys_of(scopes, parts, Use::Keep));
         }

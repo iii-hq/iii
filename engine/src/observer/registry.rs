@@ -535,16 +535,31 @@ impl ObserverRegistry {
             if let Some(prefix) = &session.function_registration_prefix {
                 target_id = format!("{prefix}::{target_id}");
             }
-            for (namespace, function, observed) in [
-                (&function_namespace, &function_id, true),
-                (&target_namespace, &target_id, false),
-            ] {
+            let source = (function_namespace.clone(), function_id.clone());
+            let named = match &session.fx_seal {
+                Some(_) => {
+                    self.sealed_args
+                        .fetch_or(!super::owner::is_empty_args(&args), Ordering::SeqCst);
+                    self.named_functions(&source, &args)
+                }
+                None => Vec::new(),
+            };
+            let endpoints = [
+                (&function_namespace, &function_id, true, None),
+                (&target_namespace, &target_id, false, None),
+            ];
+            let named = named
+                .iter()
+                .map(|named| (&named.function.0, &named.function.1, false, Some(named)));
+            for (namespace, function, observed, named) in endpoints.into_iter().chain(named) {
                 let allowed = if observed {
                     engine.may_observe(session, namespace, function)
                 } else {
                     engine.is_function_allowed(session, Some(namespace), function)
                 };
-                if !allowed {
+                let on_host =
+                    named.and_then(|n| n.check_host(&source, observe_codes::FORBIDDEN).err());
+                if !allowed || on_host.is_some() {
                     if let Some(bond) = &session.fx_seal {
                         engine.log_sealed_refusal(
                             bond,
@@ -564,10 +579,14 @@ impl ObserverRegistry {
                             },
                         );
                     }
-                    return Err(reject(
+                    let error = ErrorBody::new(
                         observe_codes::FORBIDDEN,
                         format!("function '{function}' not allowed in namespace '{namespace}'"),
-                    ));
+                    );
+                    return Err(on_host.unwrap_or_else(|| match named {
+                        Some(named) => named.explain(&source, error),
+                        None => error,
+                    }));
                 }
             }
             // A sealed observer of its own configuration events gets those of its own
@@ -593,7 +612,7 @@ impl ObserverRegistry {
             ));
         }
         self.check_target_invocable(&target_key)?;
-        self.check_fx_creation(worker, &function, &target_key)?;
+        self.check_fx_creation(worker, &function, &target_key, &args)?;
 
         // `null` is absent, and absent matches every event.
         let filter = match &filters {
@@ -684,6 +703,8 @@ impl ObserverRegistry {
                 target_available,
                 owner_acked: self.acked_by_default(&function),
                 returning: false,
+                withheld: false,
+                was_withheld: false,
                 announced: None,
                 rejected_by_owner: false,
                 activated_once: false,
@@ -731,6 +752,7 @@ impl ObserverRegistry {
             && let Some(error) = [&*observer.function, &*observer.target]
                 .into_iter()
                 .find_map(|key| self.check_session_allows(&observer, key).err())
+                .or_else(|| self.check_sealed_names(&observer).err())
         {
             self.fail(&observer, error);
             return Ok(());

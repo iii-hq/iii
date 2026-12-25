@@ -12,9 +12,10 @@ use std::sync::Arc;
 use iii_fx_scan::START;
 
 use super::json::{Json, Obj, py_str};
-use super::list::{Checked, Fault, errors_of};
+use super::list::{Checked, Fault, errors_of, numbers_of};
 use super::places::given_by;
 use super::refusals::Reasons;
+use super::run::spans;
 use crate::operation::Operation;
 
 /// The progress of one check: the events and the lines of its operation. With
@@ -106,13 +107,26 @@ fn effects(data: &Obj) -> impl Iterator<Item = &Obj> {
         .filter_map(Json::as_obj)
 }
 
-fn spans(data: &Obj) -> Vec<(&String, String)> {
-    data.get("not_reached")
-        .and_then(Json::as_obj)
-        .into_iter()
-        .flatten()
-        .map(|(file, numbers)| (file, py_str(numbers)))
-        .collect()
+/// The lines of `not_reached`: the ones that no case ran, and the ones that a case ran and that do
+/// not count for the function. Its reasons say why.
+fn not_reached(data: &Obj) -> Vec<(&'static str, String)> {
+    let of = |key: &str| data.get(key).and_then(Json::as_obj);
+    let mut out = Vec::new();
+    for (file, all) in of("not_reached").into_iter().flatten() {
+        let all = numbers_of(&py_str(all));
+        let not_counted = of("not_counted").and_then(|files| files.get(file));
+        let not_counted = not_counted.map(|text| numbers_of(&py_str(text)));
+        let not_counted = not_counted.unwrap_or_default();
+        for (what, lines) in [
+            ("no case ran", &all - &not_counted),
+            ("ran in a case, and does not count", not_counted),
+        ] {
+            if !lines.is_empty() {
+                out.push((what, format!("{file}:{}", spans(&lines))));
+            }
+        }
+    }
+    out
 }
 
 /// One effect in one line: `write table orders on pg.orders.internal`.
@@ -174,7 +188,7 @@ pub fn list_lines(list: &Obj) -> Vec<String> {
         out.push("   (nothing)".into());
     }
     for (function_id, data) in functions(list) {
-        let not_reached = spans(data);
+        let not_reached = not_reached(data);
         if effects(data).next().is_none() && not_reached.is_empty() {
             continue;
         }
@@ -259,8 +273,8 @@ pub fn list_lines(list: &Obj) -> Vec<String> {
                 ));
             }
         }
-        for (file, numbers) in not_reached {
-            out.push(format!("   {:<8} no case ran: {file}:{numbers}", ""));
+        for (what, lines) in not_reached {
+            out.push(format!("   {:<8} {what}: {lines}", ""));
         }
     }
     out
@@ -309,9 +323,9 @@ pub fn grade_lines(list: &Obj, errors: &[Fault], reasons: &Reasons) -> Vec<Strin
             .map(|law| format!("states {}: not tested", py_str(law)))
             .collect();
         notes.extend(
-            spans(data)
+            not_reached(data)
                 .into_iter()
-                .map(|(file, numbers)| format!("no case ran {file}:{numbers}")),
+                .map(|(what, lines)| format!("{what} {lines}")),
         );
         let with_faults = data.get("with_faults").and_then(Json::as_array);
         for one in with_faults
@@ -438,6 +452,7 @@ mod tests {
                     "not_reached": {"main.go": "50,53-54"}},
                 "stock::count": {"grade": "declared", "laws": [], "effects": []},
                 "stock::list": {"grade": "declared", "laws": [], "cases": 1, "effects": [],
+                    "not_reached": {"main.go": "60-62,70"}, "not_counted": {"main.go": "61-62"},
                     "not_seen": ["its table t is on pg:5432: x"]},
                 "stock::add": {"grade": "declared", "laws": [], "cases": 1, "effects": []},
                 "stock::other": {"grade": "unknown", "laws": [], "effects": []}
@@ -461,12 +476,15 @@ mod tests {
             "   ran      call audit::log                          main.go:52",
             "   ERROR    write memory stock                       Stock",
             "            no case ran: main.go:50,53-54",
+            "stock::list",
+            "            no case ran: main.go:60,70",
+            "            ran in a case, and does not count: main.go:61-62",
             "",
             "== the grade of each function of `stock`",
             "   confirmed: the cases ran each line of the function. declared: a line did not run, or the check did not see what the function does to a table.",
             "   declared   stock::reserve           states idempotent: not tested · no case ran main.go:50,53-54",
             "   unknown    stock::count             an ERROR in the check below: interface.json says unknown",
-            "   declared   stock::list              its table t is on pg:5432: x",
+            "   declared   stock::list              no case ran main.go:60,70 · ran in a case, and does not count main.go:61-62 · its table t is on pg:5432: x",
             "   declared   stock::add               at most declared: one · at most declared: two",
             "   unknown    stock::other             no source: the test reads no type",
             "",

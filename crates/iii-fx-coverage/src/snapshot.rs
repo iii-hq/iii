@@ -16,9 +16,43 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot {
     /// The lines that ran since the last snapshot, sorted.
-    pub last: BTreeMap<String, Vec<u32>>,
+    pub last: Ran,
     /// The coverage since the start.
     pub total: BTreeMap<String, FileTotal>,
+    /// Rust, JavaScript and TypeScript: the calls on the lines of `last` that did not run since the
+    /// last snapshot, sorted.
+    #[serde(skip)]
+    pub not_called: NotRun,
+}
+
+/// The calls that did not run, of each file.
+pub type NotRun = BTreeMap<String, Vec<NotCalled>>;
+
+/// The lines that ran, sorted, by file.
+pub type Ran = BTreeMap<String, Vec<u32>>;
+
+/// Adds the lines of `more`.
+pub(crate) fn add_lines(all: &mut Ran, more: Ran) {
+    for (file, lines) in more {
+        let known = all.entry(file).or_default();
+        known.extend(lines);
+        known.sort_unstable();
+        known.dedup();
+    }
+}
+
+/// The lines with a count above zero.
+pub(crate) fn that_ran(lines: &Lines) -> Ran {
+    let ran = |lines: &BTreeMap<u32, Vec<u64>>| {
+        let ran = lines
+            .iter()
+            .filter(|(_, counts)| counts.iter().max().is_some_and(|&c| c > 0));
+        ran.map(|(&n, _)| n).collect()
+    };
+    let files = lines.iter();
+    files
+        .map(|(file, lines)| (file.clone(), ran(lines)))
+        .collect()
 }
 
 /// The coverage of one file since the start.
@@ -119,6 +153,31 @@ pub fn skip_line(code: &str) -> bool {
     code.is_empty() || SKIP_LINE.is_match(code)
 }
 
+/// For each line of a source file: it is no code (see [`skip_line`]). A line that starts with `* `
+/// is a comment only in a `/* .. */` that is open: `* (if all { save() } else { 1 })` is the rest
+/// of a product.
+pub fn no_code<S: AsRef<str>>(lines: &[S]) -> Vec<bool> {
+    let mut is_open = false;
+    let of_line = |line: &S| {
+        let code = py_strip(line.as_ref());
+        let is_star = code.trim_start_matches('*').starts_with(is_py_space);
+        let is_product = !is_open && is_star && code.starts_with('*');
+        let rest = match (is_open, code.find("*/")) {
+            (true, None) => "",
+            (true, Some(end)) => &code[end + 2..],
+            (false, _) => code,
+        };
+        let rest = py_strip(rest);
+        let after = &rest[COMMENTS.find(rest).map_or(0, |comments| comments.end())..];
+        is_open = match is_open && !code.contains("*/") {
+            true => true,
+            false => after.starts_with("/*"),
+        };
+        code.is_empty() || !is_product && skip_line(code)
+    };
+    lines.iter().map(of_line).collect()
+}
+
 /// True when a file is of the effect types or of the generated bindings.
 pub fn is_fx_file(file: &str) -> bool {
     FX_FILE.is_match(file)
@@ -150,26 +209,20 @@ pub fn result<F>(last: &Lines, total: &Lines, mut source_of: F) -> Snapshot
 where
     F: FnMut(&str) -> Vec<String>,
 {
-    let mut out = Snapshot::default();
-    for (file, lines) in last {
-        let ran = lines
-            .iter()
-            .filter(|(_, counts)| counts.iter().max().is_some_and(|&c| c > 0))
-            .map(|(&n, _)| n)
-            .collect();
-        out.last.insert(file.clone(), ran);
-    }
+    let mut out = Snapshot {
+        last: that_ran(last),
+        ..Snapshot::default()
+    };
     for (file, lines) in total {
         let text = source_of(file);
+        let no_code = no_code(&text);
         let mut file_total = FileTotal::default();
         for (&n, counts) in lines {
-            let code = match (n as usize).checked_sub(1).and_then(|i| text.get(i)) {
-                Some(line) => py_strip(line),
-                None => "",
-            };
-            if code.is_empty() || skip_line(code) {
+            let at = (n as usize).checked_sub(1);
+            let line = at.and_then(|at| text.get(at).filter(|_| !no_code[at]));
+            let Some(code) = line.map(|line| py_strip(line)) else {
                 continue;
-            }
+            };
             let low = counts.iter().copied().min().unwrap_or(0);
             let high = counts.iter().copied().max().unwrap_or(0);
             file_total.lines += 1;
@@ -421,6 +474,40 @@ mod tests {
     }
 
     #[test]
+    fn a_star_is_a_comment_only_in_an_open_comment() {
+        let lines = |text: &str| {
+            let lines = source_lines(text);
+            let no_code = no_code(&lines);
+            let code = lines.into_iter().zip(no_code).filter(|(_, no)| !no);
+            code.map(|(line, _)| line.trim().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            lines("let size = width\n    * (if all { save() } else { 1 })\n    * 2;\n"),
+            [
+                "let size = width",
+                "* (if all { save() } else { 1 })",
+                "* 2;"
+            ]
+        );
+        assert_eq!(
+            lines("/**\n * a note\n *\n * its end */\nlet a = b\n    * c;\n"),
+            ["let a = b", "* c;"]
+        );
+        assert_eq!(
+            lines("/* one */ /* two\n * three\n */ save()\n    * c\n"),
+            ["*/ save()", "* c"]
+        );
+        assert_eq!(
+            lines("let all = \"src/*\"\n    * c;\n// src/*\n    * d;\n"),
+            ["let all = \"src/*\"", "* c;", "* d;"]
+        );
+        assert_eq!(lines("/* one */\n    * c\n"), ["* c"]);
+        // Text in a comment with no star is as before.
+        assert_eq!(lines("/*\nsave()\n * a note\n */\n"), ["save()"]);
+    }
+
+    #[test]
     fn result_keeps_a_file_with_no_line_that_ran() {
         let mut lines = Lines::new();
         lines.insert("a.go".into(), BTreeMap::from([(1, vec![0])]));
@@ -446,6 +533,7 @@ mod tests {
                     ..FileTotal::default()
                 },
             )]),
+            ..Snapshot::default()
         };
         let text = serde_json::to_string(&snapshot).unwrap();
         assert_eq!(

@@ -1,7 +1,8 @@
 // teller: it calls another worker in a loop, from its start on, and in a function. Two functions
 // need one key, and the second one waits for the end of the first one.
+import { appendFile } from 'node:fs/promises'
 import { registerWorker } from 'iii-sdk'
-import type { Call, Fn, Fx } from 'iii-sdk/fx'
+import type { Call, File, Fn, Fx, Write } from 'iii-sdk/fx'
 
 type Key = Fn<'vault::key'>
 
@@ -43,6 +44,24 @@ iii.registerFunction('teller::reset', async () => {
   if ((await before) === false) {
     return { opened: 'by reset' }
   }
+  return {}
+})
+
+type Log = File<'/work/teller.log'>
+let version = 0
+
+iii.registerFunction('teller::read', async () => {
+  const before = version
+  await key()
+  if (version !== before) {
+    return { changed: true }
+  }
+  return {}
+})
+
+iii.registerFunction('teller::write', async () => {
+  version += 1
+  await appendFile('/work/teller.log', 'a line') satisfies Fx<Write<Log>>
   return {}
 })
 

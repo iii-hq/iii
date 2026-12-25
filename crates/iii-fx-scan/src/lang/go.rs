@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Result, anyhow};
 
-use super::{Lang, Site, TypeDefinition, bound, fn_id, is_field, walk_down};
+use super::{Key, Lang, Site, TypeDefinition, bound, fn_id, is_field, walk_down};
 use crate::Bindings;
 use crate::tree::{N, last_part, strip_chars, text, unquote};
 use crate::value::{dict_set, effect_field, value_of};
@@ -86,6 +86,9 @@ pub(super) fn constants<'a>(root: N<'a>) -> Vec<(N<'a>, String, String)> {
 }
 
 pub(super) fn function_name(node: N) -> Option<String> {
+    if let Some(name) = of_var(node) {
+        return Some(name.text());
+    }
     let mut parent = node.parent();
     while let Some(p) = parent.filter(|p| p.kind() == "expression_list") {
         parent = p.parent();
@@ -93,6 +96,97 @@ pub(super) fn function_name(node: N) -> Option<String> {
     let parent = parent.filter(|p| p.is(&["short_var_declaration", "assignment_statement"]))?;
     let left = parent.field("left")?;
     left.named().first().map(|first| first.text())
+}
+
+/// The key of `save` in `save[Note](x)`, which the grammar reads as a conversion to a type. Not
+/// of `fx.Do[..](x)`, which only gives its value.
+pub(super) fn generic_call(node: N) -> Option<Key> {
+    let of = node
+        .field("type")
+        .filter(|_| node.kind() == "type_conversion_expression")?;
+    let name = of.field("type").filter(|_| of.kind() == "generic_type")?;
+    match name.kind() {
+        "qualified_type" if text(name.field("package")) == "fx" => None,
+        "qualified_type" => Some(Key::Member(Lang::Go, text(name.field("name")))),
+        _ => Some(Key::Name(name.text())),
+    }
+}
+
+/// The name of the `var` whose value is the function, or a call that gets it:
+/// `var save = func() {}`, `var save = sync.OnceFunc(func() {})`.
+pub(super) fn of_var(function: N) -> Option<N> {
+    if function.kind() != "func_literal" {
+        return None;
+    }
+    let (mut inside, mut up) = (function, function.parent()?);
+    while up.is(&[
+        "argument_list",
+        "call_expression",
+        "type_conversion_expression",
+    ]) {
+        // `var limits = func() map[string]int { .. }()` ran at the start.
+        if up
+            .field("function")
+            .is_some_and(|callee| callee.same(inside))
+        {
+            return None;
+        }
+        (inside, up) = (up, up.parent()?);
+    }
+    let spec = up.parent().filter(|spec| spec.kind() == "var_spec")?;
+    let values = up.named_without(&["comment"]);
+    let at = values.iter().position(|value| value.same(inside))?;
+    let names = spec.fields("name");
+    // `var save, load = both(func() {})`
+    names.get(if values.len() == 1 { 0 } else { at }).copied()
+}
+
+/// The names that a `var` of the package takes its function from: `load` for the name `first` of
+/// `var first = sync.OnceValue(load)`.
+pub(crate) fn held_by_vars(root: N) -> Vec<(String, Key)> {
+    let mut out = Vec::new();
+    let mut todo = root.named();
+    while let Some(node) = todo.pop() {
+        if node.is(&["var_declaration", "var_spec_list"]) {
+            todo.extend(node.named());
+            continue;
+        }
+        let values = node.field("value").filter(|_| node.kind() == "var_spec");
+        let Some(values) = values.map(|values| values.named_without(&["comment"])) else {
+            continue;
+        };
+        let names = node.fields("name");
+        for (at, name) in names.iter().enumerate() {
+            let is_pair = names.len() == values.len();
+            let value = values.get(if is_pair { at } else { 0 });
+            if let Some(first) = names.first().filter(|_| at > 0 && !is_pair) {
+                out.push((name.text(), Key::Name(first.text())));
+            }
+            let mut parts: Vec<N> = value.into_iter().copied().collect();
+            while let Some(part) = parts.pop() {
+                let key = match part.kind() {
+                    "identifier" => Key::Name(part.text()),
+                    "selector_expression" => Key::Member(Lang::Go, text(part.field("field"))),
+                    "call_expression" => {
+                        parts.extend(part.field("arguments").map(N::named).unwrap_or_default());
+                        continue;
+                    }
+                    // `sync.OnceValue[Config](read)`
+                    "type_conversion_expression" => {
+                        parts.extend(part.field("operand"));
+                        continue;
+                    }
+                    "parenthesized_expression" => {
+                        parts.extend(part.named());
+                        continue;
+                    }
+                    _ => continue,
+                };
+                out.push((name.text(), key));
+            }
+        }
+    }
+    out
 }
 
 /// The names that the file uses as a value (see `Held::values`): each name
@@ -313,10 +407,15 @@ fn head(call: N) -> Option<N> {
     None
 }
 
-/// A scope around `node` declares `name` before it: a parameter, a
+/// A scope around `node` declares `name` before it (see [`declaring`]).
+pub(super) fn shadowed(node: N, name: &str) -> bool {
+    declaring(node, name).is_some()
+}
+
+/// The nearest scope around `node` that declares `name` before it: a parameter, a
 /// receiver, a named result, `:=`, `var`, `const`, `type`, a variable of
 /// `for`, `range`, `select` or a type switch.
-fn shadowed(node: N, name: &str) -> bool {
+pub(super) fn declaring<'a>(node: N<'a>, name: &str) -> Option<N<'a>> {
     let at = node.start();
     let mut part = node.parent();
     while let Some(scope) = part {
@@ -338,11 +437,11 @@ fn shadowed(node: N, name: &str) -> bool {
             }
         }
         if local.iter().any(|declared| declared == name) {
-            return true;
+            return Some(scope);
         }
         part = scope.parent();
     }
-    false
+    None
 }
 
 /// The names that a statement declares in its block.

@@ -314,6 +314,11 @@ where
     CURRENT.scope(Some(frame), fut)
 }
 
+/// Runs the sync `f` inside an already shared frame.
+pub(crate) fn in_frame<R>(frame: Arc<Frame>, f: impl FnOnce() -> R) -> R {
+    CURRENT.sync_scope(Some(frame), f)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

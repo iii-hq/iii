@@ -47,6 +47,90 @@ fn mocks(value: Value) -> Vec<CallMock> {
 // The record
 // ---------------------------------------------------------------------------
 
+/// `{"in": {"in": ..}}` with this number of objects.
+fn nested(levels: usize) -> Value {
+    (1..levels).fold(json!({}), |inside, _| json!({ "in": inside }))
+}
+
+/// The page of a record with one call with `payload`, as a reader gets it.
+fn page_of(is_check: bool, payload: Value) -> String {
+    let record = CallRecord::default();
+    if is_check {
+        record.keep_names_only();
+    }
+    record.start();
+    record.record(CallEvent::Call(Call {
+        at_ms: 5,
+        namespace: "default".into(),
+        function_id: "orders::get".into(),
+        host: Some(Host::Engine),
+        payload,
+        invocation_id: Some("i-1".into()),
+        caller: Caller {
+            worker: "shop".into(),
+            proof: None,
+            function_id: None,
+            invocation_id: None,
+        },
+        observer: None,
+        observing: None,
+        attempt: None,
+        mock: Some(0),
+    }));
+    serde_json::to_string(&record.events(0)).expect("JSON")
+}
+
+#[test]
+fn only_the_record_of_a_check_leaves_the_payload_out() {
+    let page = |payload: &str| {
+        format!(
+            r#"{{"events":[{{"kind":"call","at_ms":5,"namespace":"default","function_id":"orders::get","host":"engine","payload":{payload},"invocation_id":"i-1","caller":{{"worker":"shop"}},"mock":0}}],"next":1}}"#
+        )
+    };
+    let deep = nested(200);
+    let deep_text = deep.to_string();
+    let secret =
+        json!({ "id": "o-1", "function_id": "a::b", "namespace": "shop", "key": "secret" });
+    let odd = json!({ "id": 7, "function_id": ["a::b"], "namespace": 7 });
+    for (payload, names) in [
+        (
+            secret,
+            json!({ "id": "o-1", "function_id": "a::b", "namespace": "shop" }),
+        ),
+        (json!({ "namespace": null, "id": "" }), json!({ "id": "" })),
+        // The reader of a check takes no other value as the name of an entry or a function.
+        (odd, json!({ "namespace": "7" })),
+        (
+            json!({ "namespace": deep.clone() }),
+            json!({ "namespace": deep_text }),
+        ),
+        (
+            json!({ "id": deep.clone(), "function_id": deep.clone() }),
+            json!({}),
+        ),
+        (deep, json!({})),
+        (json!(["id"]), json!({})),
+        (json!("id"), json!({})),
+        (Value::Null, json!({})),
+    ] {
+        let whole = payload.to_string();
+        assert_eq!(page_of(false, payload.clone()), page(&whole));
+        assert_eq!(page_of(true, payload), page(&names.to_string()), "{whole}");
+    }
+    let large = "\"".repeat(MAX_PAGE_BYTES);
+    assert!(page_of(true, json!({ "sql": large })).len() < 500);
+    // Two long names stay two.
+    let named = |last: &str| {
+        let name = [&large, last].concat();
+        page_of(
+            true,
+            json!({ "id": name, "function_id": name, "namespace": [name] }),
+        )
+    };
+    assert!(named("a").len() < 5000);
+    assert_ne!(named("a"), named("b"));
+}
+
 #[test]
 fn nothing_is_recorded_and_no_mock_answers_while_no_worker_runs() {
     let record = CallRecord::default();

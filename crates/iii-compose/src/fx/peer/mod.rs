@@ -77,6 +77,7 @@ impl Fixture {
 #[cfg(test)]
 mod tests {
     use super::super::boundary::Boundary;
+    use super::super::faults::Faults;
     use super::super::fixtures::{self, fixtures, peers_of_mocks, run_in};
     use super::super::mocks::{FunctionMocks, check_mock};
     use super::super::run::Case;
@@ -187,6 +188,35 @@ mod tests {
             "case `c`: a `function` mock is on main:49134, and the run has no `peer` fixture with \
              this host and port."
         );
+        // A call that fails or waits there is the same.
+        for (keys, of) in [
+            (
+                r#"{"fails": [{"op": "call", "function": "a::b", "host": "main", "port": 49134,
+                               "error": {"code": "X", "message": ""}}]}"#,
+                "an entry of `fails`",
+            ),
+            (
+                r#"{"during": [{"op": "call", "function": "a::b", "host": "main", "port": 49134,
+                                "do": [{"wait": {"ms": 1}}]}]}"#,
+                "an entry of `during`",
+            ),
+        ] {
+            let keys: Json = serde_json::from_str(keys).expect("JSON");
+            let faults = Faults::of(keys.as_obj().expect("an object"), "c").expect("faults");
+            let case = Case {
+                faults,
+                ..case("[]")
+            };
+            peers_of_mocks(std::slice::from_ref(&case), &[], &peers).expect("the peer is there");
+            let none = peers_of_mocks(&[case], &[], &[]).expect_err("no peer");
+            assert_eq!(
+                none.to_string(),
+                format!(
+                    "case `c`: {of} is on main:49134, and the run has no `peer` fixture with \
+                     this host and port."
+                )
+            );
+        }
         // An address of an http mock is no peer.
         let http = case(r#"[{"type": "http", "host": "api", "port": 80}]"#);
         peers_of_mocks(&[http], &[], &[]).expect("no function mock");

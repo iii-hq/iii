@@ -27,6 +27,7 @@ use iii_sandbox_contract::{
 };
 
 use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 use super::listener::bearer;
 use super::{COMPOSE_PREFIX, SealBond, SealRegistry};
@@ -35,15 +36,15 @@ use crate::protocol::DEFAULT_NAMESPACE;
 use crate::worker_connections::WorkerConnection;
 use crate::workers::calls_record::{self, CallEvent, Refused, RefusedAction, Sent, SentMessage};
 
-/// The longest id, in bytes, that the record of a refusal has whole.
+/// The longest id, in bytes, that the record of a check has whole.
 const MAX_ID: usize = 4096;
 
 /// The refused connections that the record names. A port scan must not fill it.
 const MAX_REFUSED_CONNECTIONS: usize = 8;
 
-/// `id` as the record of a refusal has it: two different ids are never one. One past [`MAX_ID`]
+/// `id` as the record of a check has it: two different ids are never one. One past [`MAX_ID`]
 /// is its start, its length and its hash.
-fn kept(id: &str) -> String {
+pub(crate) fn kept(id: &str) -> String {
     if id.len() <= MAX_ID {
         return id.to_owned();
     }
@@ -53,11 +54,6 @@ fn kept(id: &str) -> String {
 }
 
 impl SealRegistry {
-    /// Makes this the engine of a check: `token` opens every listener but the sealed one.
-    pub fn set_check_token(&self, token: TokenHash) {
-        let _ = self.check_token.set(token);
-    }
-
     /// Whether this is the engine of a check.
     pub(crate) fn is_check(&self) -> bool {
         self.check_token.get().is_some()
@@ -113,6 +109,13 @@ pub(crate) struct Refusal<'a> {
 }
 
 impl Engine {
+    /// Makes this the engine of a check: `token` opens every listener but the sealed one, and the
+    /// record has what the check reads.
+    pub(crate) fn set_check_token(&self, token: TokenHash) {
+        let _ = self.fx_seal.check_token.set(token);
+        self.calls.keep_names_only();
+    }
+
     /// [`Engine::sealed_allows`] for a worker of a check, past the functions that every sealed
     /// run may call:
     ///
@@ -203,13 +206,19 @@ impl Engine {
     }
 
     /// Records a message that a worker of a check sent.
-    pub(crate) fn record_sent(&self, worker: &WorkerConnection, message: SentMessage) {
+    pub(crate) fn record_sent(
+        &self,
+        worker: &WorkerConnection,
+        message: SentMessage,
+        answers: Option<Uuid>,
+    ) {
         let bond = worker.fx_seal.as_ref().filter(|bond| bond.check);
         if let Some(bond) = bond.filter(|_| self.calls.is_on()) {
             self.calls.record(CallEvent::Sent(Sent {
                 at_ms: calls_record::now_ms(),
                 worker: bond.worker.clone(),
                 message,
+                invocation_id: answers.map(|id| id.to_string()),
             }));
         }
     }

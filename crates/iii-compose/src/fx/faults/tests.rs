@@ -85,7 +85,8 @@ fn a_call_that_fails_is_an_entry_of_fails() {
         faults.missing(&happened),
         [
             "the call of stock::put did not happen, so nothing failed. Look at its `function` and \
-          `after`"
+             its `after`. A call to the engine of a `peer` needs the `host` and the `port` of the \
+             peer"
         ]
     );
     let only = Faults {
@@ -115,7 +116,8 @@ fn a_call_that_waits_is_an_entry_of_during() {
     assert_eq!(
         faults.not_done(&Happened::default()),
         [
-            "the call of stock::take did not happen, so nothing waited. Look at its `function` and `after`"
+            "the call of stock::take did not happen, so nothing waited. Look at its `function` and its \
+             `after`. A call to the engine of a `peer` needs the `host` and the `port` of the peer"
         ]
     );
     let mut happened = Happened::default();
@@ -146,7 +148,7 @@ fn a_key_that_the_check_does_not_read_is_an_error() {
             r#"{"during": [{"op": "call", "function": "a::b", "error": {"restart": {}},
                             "do": [{"wait": {"ms": 5}}]}]}"#,
             "an entry of `during` has the key `error`. The keys of the op `call` are: op, \
-             function, after, do.",
+             function, host, port, after, do.",
         ),
         (
             r#"{"during": [{"op": "call", "function": "a::b",
@@ -365,6 +367,15 @@ fn what_failed_is_what_the_worker_tried() {
         missing[0].starts_with("the unlink of /b did not happen"),
         "{missing:?}"
     );
+    // It happened two times: the next one goes well only when `times` says 2.
+    assert_eq!(done.ended, [].into());
+    for (times, ended) in [(2, &[0][..]), (3, &[])] {
+        let fails =
+            format!(r#"{{"fails": [{{"op": "accept", "error": "ENOMEM", "times": {times}}}]}}"#);
+        let told = Told::read("fault\t0\t3\t2\nok\n").expect("told");
+        let done = happened(told, &case(&fails).expect("faults"));
+        assert_eq!(done.ended.into_iter().collect::<Vec<_>>(), ended);
+    }
     // A line that the host does not know is not a result.
     assert_eq!(Told::read("fault\tx\t1\t1\nok\n"), None);
     assert_eq!(Told::read("anything\nok\n"), None);
@@ -900,8 +911,8 @@ fn a_mock_that_answers_with_an_error_breaks_what_it_answers_for() {
 mod grades {
     use std::collections::{BTreeMap, BTreeSet};
 
-    use iii_fx_coverage::{FileTotal, Snapshot, Tool};
-    use iii_fx_scan::Call;
+    use iii_fx_coverage::{FileTotal, NotCalled, Snapshot, Tool};
+    use iii_fx_scan::{Call, Risk};
     use indexmap::IndexMap;
 
     use super::super::super::judge::{Found, Scanned, project_of};
@@ -1026,6 +1037,8 @@ mod grades {
     const TO_WRITE: &str = r#"{"kind": "write", "folder": "/d/"}"#;
     const TO_DELETE: &str = r#"{"kind": "delete", "folder": "/d/"}"#;
     const TO_CONNECT: &str = r#"{"kind": "connect", "host": "db", "port": 5432}"#;
+    /// A call to the engine of a peer.
+    const TO_PEER: &str = r#""function": "stock::take", "host": "db", "port": 5432"#;
 
     fn types() -> Vec<Found> {
         vec![
@@ -1065,26 +1078,46 @@ mod grades {
             format!(r#"{{"function": "{function}", "name": "{at}"{more}{keys}}}"#)
         });
         let texts = texts.collect::<Vec<_>>().join(", ");
-        cases_of(&json(&format!(r#"{{"cases": [{texts}]}}"#)), "w").expect("cases")
+        // Only a service of the run can be down.
+        let service = |host: &str| {
+            let image = format!("db@sha256:{}", "0".repeat(64));
+            format!(r#"{{"type": "service", "host": "{host}", "port": 5432, "image": "{image}"}}"#)
+        };
+        let peer = r#"{"type": "peer", "host": "db", "port": 5432}"#;
+        let fixtures = if cases.iter().any(|did| did.keys.contains(TO_PEER)) {
+            peer.to_string()
+        } else if texts.contains(r#""down""#) {
+            format!("{}, {}", service("db"), service("db2"))
+        } else {
+            String::new()
+        };
+        let file = format!(r#"{{"fixtures": [{fixtures}], "cases": [{texts}]}}"#);
+        cases_of(&json(&file), "w").expect("cases")
     }
 
     /// What the check says, with these steps in each run. `ran_never`: lines that no step ran, for
     /// the table of the file.
     fn try_check(cases: &[Did], types: &[Found], partly: &[u32]) -> Result<Checked, RunError> {
-        check_all(cases, types, partly, &[])
+        check_all(cases, types, partly, &[], Some(&[]))
     }
 
+    /// `risks`: the ones of `w.ts`. `None`: the scan does not know the file.
     fn check_all(
         cases: &[Did],
         types: &[Found],
         partly: &[u32],
         sites: &[Call],
+        risks: Option<&[Risk]>,
     ) -> Result<Checked, RunError> {
         let all = runs_of(cases);
         futures::executor::block_on(async {
             let (mut each, mut last) = (Vec::new(), None);
             for run in all.each_run() {
                 let mut plan = plan_of(run, types);
+                let risks = risks.map(|risks| ("w.ts".to_string(), risks.to_vec()));
+                plan.risks = risks.into_iter().collect();
+                let values = plan.risks.keys();
+                plan.values = values.map(|file| (file.clone(), [].into())).collect();
                 if !sites.is_empty() {
                     plan.sites = sites.to_vec();
                     let scanned = Scanned {
@@ -1098,6 +1131,19 @@ mod grades {
                 }
                 let mut left = BTreeSet::from([10, WRITE, BRANCH, DELETE, 14, 20, SHARED]);
                 let mut runs = Vec::new();
+                let off_in = |step: &Step| -> Vec<NotCalled> {
+                    let calls = step
+                        .snapshot
+                        .iter()
+                        .flat_map(|step| step.not_called.get("w.ts"));
+                    calls.flatten().cloned().collect()
+                };
+                let calls = cases.iter().flat_map(|did| [&did.clean, &did.written]);
+                let calls: Vec<NotCalled> = calls.flat_map(off_in).collect();
+                let mut never: BTreeMap<_, _> = calls
+                    .into_iter()
+                    .map(|call| ((call.line, call.column), call))
+                    .collect();
                 let order = by_function(&run.cases).into_values().flatten();
                 for case in order.filter(|case| !case.left_out) {
                     let did = &cases[case.name.parse::<usize>().expect("a number")];
@@ -1111,6 +1157,12 @@ mod grades {
                         for line in &snapshot.last["w.ts"] {
                             left.remove(line);
                         }
+                        let off = snapshot.not_called.get("w.ts").cloned().unwrap_or_default();
+                        never.retain(|at, _| {
+                            let is_off = off.iter().any(|call| (call.line, call.column) == *at);
+                            is_off || !snapshot.last["w.ts"].contains(&at.0)
+                        });
+                        let never = never.values().filter(|call| !left.contains(&call.line));
                         let of = |lines: Vec<u32>| -> Vec<_> {
                             let lines = lines.into_iter();
                             lines.map(|line| (line, String::new())).collect()
@@ -1123,6 +1175,7 @@ mod grades {
                             ran: 7 - (partly.len() + not_run.len()) as u32,
                             partly,
                             not_run,
+                            not_called: never.cloned().collect(),
                             ..FileTotal::default()
                         };
                         snapshot.total = BTreeMap::from([("w.ts".to_string(), total)]);
@@ -1383,7 +1436,8 @@ mod grades {
             text: "\"w::b\"".into(),
             functions: vec!["w::a".into()],
         };
-        let with_a_call = check_all(&cases, &[of.clone()], &[], &[site]).expect("a result");
+        let with_a_call =
+            check_all(&cases, &[of.clone()], &[], &[site], Some(&[])).expect("a result");
         is(&with_a_call, "confirmed");
         // With no call, the type says nothing of `w::a`, and the check found no effect in it.
         let cases = cases.map(|mut did| {
@@ -1392,6 +1446,65 @@ mod grades {
             did
         });
         says(&checked_with(&cases, &[of]), "unknown", "a type of /d/x");
+    }
+
+    /// With its server down, a client can refuse the use by itself. No line and no record shows it, so
+    /// only a type says that the function uses the server.
+    #[test]
+    fn a_case_with_a_service_down_needs_the_type_of_the_service() {
+        const DOWN: &str = r#""down": ["db:5432", "db2:5432"]"#;
+        let connect = |text: &str, host: &str| {
+            let of = format!(r#"{{"kind": "connect", "host": "{host}", "port": 5432}}"#);
+            typed(WRITE, text, &of)
+        };
+        let used = || Step {
+            found: vec![to_db("forwarded")],
+            ..step(&WITH_BRANCH, &[])
+        };
+        // A loop asks the second server only when the first one does not answer.
+        let one = [plain(used()), with(DOWN, used(), step(&WITH_BRANCH, &[]))];
+        let why = "a client can refuse the use of a service in `down` by itself, which nobody sees \
+                   (case `1`): the function needs its `Connect` type for db2:5432";
+        let db = connect("Connect<D>", "db");
+        let checked = checked_with(&one, std::slice::from_ref(&db));
+        says(&checked, "declared", why);
+        assert!(
+            !list_of(&checked).contains("for db:5432"),
+            "{}",
+            list_of(&checked)
+        );
+        let both = [db.clone(), connect("Connect<D2>", "db2")];
+        is(&checked_with(&one, &both), "confirmed");
+        // The case of another function says nothing of this one.
+        let of_b_only = || step(&[20, SHARED], &[]);
+        let of_other = [plain(used()), of_b(with(DOWN, of_b_only(), of_b_only()))];
+        is(
+            &checked_with(&of_other, std::slice::from_ref(&db)),
+            "confirmed",
+        );
+        // The type of a called function is in the chain.
+        let mut of_called = connect("Connect<D2>", "db2");
+        of_called.functions = vec!["w::b".into()];
+        let site = Call {
+            file: "w.ts".into(),
+            line: 14,
+            target: Some("w::b".into()),
+            how: "fixed text".into(),
+            text: "\"w::b\"".into(),
+            functions: vec!["w::a".into()],
+        };
+        let calls = |step: Step| Step {
+            calls: vec!["w::b".into()],
+            ..step
+        };
+        let cases = [
+            plain(calls(used())),
+            with(DOWN, calls(used()), calls(step(&WITH_BRANCH, &[]))),
+            of_b(plain(of_b_only())),
+        ];
+        let types = [db, of_called];
+        let with_a_call = check_all(&cases, &types, &[], &[site], Some(&[])).expect("a result");
+        is(&with_a_call, "confirmed");
     }
 
     /// The keys of the file say what a case breaks, also when nothing says that it happened.
@@ -1444,21 +1557,222 @@ mod grades {
     #[test]
     fn a_shared_line_behind_a_fault_needs_each_use_of_the_step() {
         let short = || plain(step(&[10, WRITE, BRANCH, DELETE, 14], &[y(), x()]));
-        let with = |did: &[FileChange]| {
-            let of_b = |of: &str| Found {
+        const MORE: &str = r#"{"kind": "write", "folder": "/b/"}"#;
+        let with = |did: &[FileChange], more: &[&str]| {
+            let of_b = |of: &&str| Found {
                 functions: vec!["w::b".into()],
                 ..typed(20, "T<S>", of)
             };
-            let more = r#"{"kind": "write", "folder": "/b/"}"#;
-            let types = [types(), vec![of_b(TO_DELETE), of_b(more)]].concat();
+            let of_b = [TO_DELETE].iter().chain(more).map(of_b).collect();
+            let types = [types(), of_b].concat();
             let behind = with(UNLINK, step(&[20], &[]), step(&[20, SHARED], did));
             checked_with(&[short(), self::of_b(behind)], &types)
         };
-        is(&with(&[x()]), "confirmed");
+        is(&with(&[x()], &[]), "confirmed");
+        // The fault can hide the effect of a type.
+        let why = "w.ts:30 ran only with a fault in the case `1` of w::b, with a use that this \
+                   function does not list (`T<S>` at w.ts:20): add a case of this function that runs it";
+        says(&with(&[x()], &[MORE]), "declared", why);
         let why = "w.ts:30 ran only with a fault in the case `1` of w::b, with a use that this \
                    function does not list (write of the file /b/x): add a case of this function that \
                    runs it";
-        says(&with(&[x(), change("write", "/b/x")]), "declared", why);
+        says(
+            &with(&[x(), change("write", "/b/x")], &[MORE]),
+            "declared",
+            why,
+        );
+    }
+
+    /// The same step, in which the call on `SHARED` did not run.
+    fn no_call(mut step: Step) -> Step {
+        let call = NotCalled {
+            line: SHARED,
+            column: 9,
+            name: "save".into(),
+            code: "".into(),
+        };
+        let snapshot = step.snapshot.as_mut().expect("lines");
+        snapshot.not_called = [("w.ts".to_string(), vec![call])].into();
+        step
+    }
+
+    /// `SHARED` is `urgent && save()`. `w::b` ran the call, with a write that `w::a` does not list.
+    #[test]
+    fn a_call_behind_a_fault_needs_the_step_that_ran_it() {
+        let of_b = Found {
+            functions: vec!["w::b".into()],
+            ..typed(20, "T<S>", r#"{"kind": "write", "folder": "/b/"}"#)
+        };
+        let types = [types(), vec![of_b]].concat();
+        let b = || self::of_b(plain(step(&[20, SHARED], &[change("write", "/b/x")])));
+        let all = || step(&WITH_BRANCH, &[y(), x()]);
+        let clean = || no_call(all());
+        let with_risks = |more: &[Did], risks: &[Risk]| {
+            let cases = [more, &[b()]].concat();
+            check_all(&cases, &types, &[], &[], Some(risks)).expect("a result")
+        };
+        // What the scan says of `save()`: one operation, which a fault does not hide.
+        let save = |is_operation| {
+            let risk = risk(SHARED, 9, &[]);
+            [Risk {
+                is_operation,
+                ..risk
+            }]
+        };
+        let with = |more: &[Did]| with_risks(more, &save(true));
+        let why = "the call at w.ts:30:9 ran only in the case";
+        says(&with(&[plain(clean())]), "declared", why);
+        is(&with(&[plain(clean()), plain(all())]), "confirmed");
+        // The run with the fault has the case of `w::b` too: each part of the line ran in it.
+        let fault = |written: Step| [self::with(UNLINK, clean(), written)];
+        says(&with(&fault(no_call(no_delete()))), "declared", why);
+        is(&with(&fault(no_delete())), "confirmed");
+        // The fault can hide what it does.
+        let hides = "w.ts:30 ran only with a fault that the check made (case `0`), which can hide";
+        let hidden = with_risks(&fault(no_delete()), &save(false));
+        says(&hidden, "declared", hides);
+        // The scan read the file, and the call can have no effect.
+        is(&with_risks(&[plain(clean())], &[]), "confirmed");
+    }
+
+    /// `.del` on the line, and the code of which it is a call.
+    fn risk(line: u32, column: u32, own: &[(usize, usize)]) -> Risk {
+        let own = own.iter();
+        Risk {
+            line,
+            column,
+            what: ".del".into(),
+            is_call: true,
+            own: own
+                .map(|(first, last)| ("w.ts".into(), *first, *last))
+                .collect(),
+            is_operation: false,
+            typed: None,
+        }
+    }
+
+    fn checked_risks(cases: &[Did], risks: &[Risk]) -> Checked {
+        check_all(cases, &types(), &[], &[], Some(risks)).expect("a result")
+    }
+
+    /// A library can keep the error, and do nothing on the line that runs only then.
+    #[test]
+    fn a_fault_can_hide_what_its_line_does() {
+        let one = [with(UNLINK, good(), no_delete())];
+        let two = [one[0].clone(), one[0].clone()];
+        let why = "w.ts:12 ran only with a fault that the check made (case `0`), which can hide what \
+                   these do: .del at w.ts:12:9";
+        says(
+            &checked_risks(&one, &[risk(BRANCH, 9, &[])]),
+            "declared",
+            why,
+        );
+        says(
+            &checked_risks(&two, &[risk(BRANCH, 9, &[])]),
+            "declared",
+            why,
+        );
+        // The other lines ran with no fault.
+        is(&checked_risks(&one, &[risk(DELETE, 9, &[])]), "confirmed");
+        // A call of code of the function, which counts by its own lines, and one of other code.
+        is(
+            &checked_risks(&one, &[risk(BRANCH, 9, &[(10, 14)])]),
+            "confirmed",
+        );
+        let more = [(10, 14), (40, 41)];
+        says(
+            &checked_risks(&one, &[risk(BRANCH, 9, &more)]),
+            "declared",
+            why,
+        );
+        // The scan did not read the file.
+        let checked = check_all(&one, &types(), &[], &[], None).expect("a result");
+        says(
+            &checked,
+            "declared",
+            "code that the scan does not know at w.ts:12:1",
+        );
+    }
+
+    /// `urgent && store.del()`: the clean run has the line with no call, and only the fault the call.
+    #[test]
+    fn a_fault_can_hide_a_call_on_a_line_that_ran() {
+        let clean = || no_call(step(&WITH_BRANCH, &[y(), x()]));
+        let one = [with(UNLINK, clean(), no_delete())];
+        is(&checked_risks(&one, &[]), "confirmed");
+        let why = ".del at w.ts:30:9";
+        says(
+            &checked_risks(&one, &[risk(SHARED, 9, &[])]),
+            "declared",
+            why,
+        );
+        // Another call of the line, which ran in the clean run, and a part that is no call.
+        is(&checked_risks(&one, &[risk(SHARED, 3, &[])]), "confirmed");
+        let part = Risk {
+            is_call: false,
+            ..risk(SHARED, 3, &[])
+        };
+        says(
+            &checked_risks(&one, &[part]),
+            "declared",
+            ".del at w.ts:30:3",
+        );
+    }
+
+    /// No type is of a thread. A line that hides nothing needs none, when the next thread starts.
+    #[test]
+    fn a_fault_with_no_effect_that_ends_needs_no_type() {
+        const ONCE: &str = r#""fails": [{"op": "start_thread", "error": "EAGAIN", "times": 1}]"#;
+        let written = |ended: &[usize]| {
+            let mut step = failed(&[], step(&WITH_BRANCH, &[y(), x()]));
+            step.happened.ended = ended.iter().copied().collect();
+            step
+        };
+        let why = "no type is of the start_thread";
+        let once = || with(ONCE, good(), written(&[0]));
+        is(&checked(&[once()]), "confirmed");
+        says(
+            &checked(&[with(ONCE, good(), written(&[]))]),
+            "declared",
+            why,
+        );
+        let hidden = checked_risks(&[once()], &[risk(BRANCH, 9, &[])]);
+        says(&hidden, "declared", ".del at w.ts:12:9");
+        // It is no type for what another case broke.
+        let other = [typed(
+            WRITE,
+            "Write<E>",
+            r#"{"kind": "write", "folder": "/e/"}"#,
+        )];
+        let quiet = |keys, ran: &[u32]| {
+            let mut one = with(keys, step(&ALL, &[]), failed(&[], step(ran, &[])));
+            one.written.happened.ended = [0].into();
+            one
+        };
+        let two = [quiet(UNLINK, &ALL), quiet(ONCE, &WITH_BRANCH)];
+        says(&checked_with(&two, &other), "declared", "a type of /d/x");
+    }
+
+    /// `w::a` ran the call, and has the type of what it did. `w::b` has no type.
+    #[test]
+    fn a_function_with_no_type_needs_its_own_case_for_a_call() {
+        let a = || plain(step(&WITH_BRANCH, &[y(), x()]));
+        let errors = |b: Step| {
+            let checked = checked(&[a(), of_b(plain(b))]);
+            is(&checked, "confirmed");
+            let texts = checked
+                .error_texts()
+                .into_iter()
+                .map(|text| text.to_string());
+            (grade_of(&checked, "w::b"), texts.collect::<Vec<_>>())
+        };
+        let (grade, texts) = errors(no_call(step(&[20, SHARED], &[])));
+        assert_eq!(grade, "unknown");
+        let why = "w::b: the call at w.ts:30:9 did not run in a case that counts for this function, and \
+                   the check found no effect in its code: the check cannot read what its code does";
+        assert_eq!(texts, [why]);
+        let (grade, texts) = errors(step(&[20, SHARED], &[]));
+        assert_eq!((&grade[..], texts), ("confirmed", vec![]));
     }
 
     /// The part of the line that did not run can be behind the fault.
@@ -1601,6 +1915,55 @@ mod grades {
             "{}",
             list_of(&checked)
         );
+    }
+
+    /// A call to the engine of a peer is no item of the function: what waits, or fails, is its
+    /// connection to the address.
+    #[test]
+    fn a_call_to_a_peer_that_waits_or_fails_needs_the_type_of_its_address() {
+        const WAIT: &str = r#""during": [{"op": "call", "function": "stock::take", "host": "db", "port": 5432,
+            "do": [{"wait": {"ms": 1}}]}]"#;
+        const FAIL: &str = r#""fails": [{"op": "call", "function": "stock::take", "host": "db", "port": 5432,
+            "error": {"code": "DENIED", "message": ""}}]"#;
+        let mut waited = step(&WITH_BRANCH, &[y(), x()]);
+        waited.happened.waits = [0].into();
+        let mut refused = cut(step(&WITH_BRANCH, &[y(), x()]));
+        refused.happened = Happened {
+            calls: [0].into(),
+            tried_at: refused.happened.tried_at,
+            ..Happened::default()
+        };
+        // With its error it has no run without it: another case shows the function.
+        let cases = |written: &Step, keys: &'static str| match keys == FAIL {
+            true => vec![plain(good()), with(keys, good(), written.clone())],
+            false => vec![with(keys, good(), written.clone())],
+        };
+        for (keys, written) in [(WAIT, &waited), (FAIL, &refused)] {
+            let checked = checked(&cases(written, keys));
+            let grade = if keys == FAIL { "unknown" } else { "declared" };
+            says(&checked, grade, "a type of db:5432");
+            let to_db = [types(), vec![typed(SHARED, "Connect<Db>", TO_CONNECT)]].concat();
+            is(&checked_with(&cases(written, keys), &to_db), "confirmed");
+            // A call to the engine of the check with the same id says nothing of the peer.
+            let mut called = written.clone();
+            called.calls = vec!["stock::take".into()];
+            let take = Found {
+                effect: Some(effect(r#"{"kind": "call", "function": "stock::take"}"#)),
+                ..typed(SHARED, "Call<Take>", TO_CONNECT)
+            };
+            let take = [types(), vec![take]].concat();
+            let checked = checked_with(&cases(&called, keys), &take);
+            assert_ne!(
+                grade_of(&checked, "w::a"),
+                "confirmed",
+                "{}",
+                list_of(&checked)
+            );
+        }
+        // It stays: a client of the worker can keep the connection.
+        let later = with(UNLINK, good(), no_delete());
+        let kept = [with(WAIT, good(), waited), later];
+        says(&checked(&kept), "declared", "a type of db:5432");
     }
 
     /// The late work of the called function: its own type explains it, and the only ERROR says

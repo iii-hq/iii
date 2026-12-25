@@ -33,6 +33,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::future::Future;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -52,16 +53,17 @@ use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 
 use super::boundary::Boundary;
-use super::call_faults::relay::Stopped;
-use super::caller;
+use super::call_faults::relay::{ENQUEUE, Stopped};
+use super::caller::{self, Connection};
 use super::env::not_for_engine;
 use super::error::FxError;
 use super::gate::Token;
 use super::json::Json;
+use super::judge::host_of;
 use super::mocks::{FunctionMocks, Place};
 use super::observe::EVENTS;
 use super::refusals::{Act, Did, Refusals, Refused, Stranger, Taken};
-use super::run::{Case, Delivered, Flow, refused_text};
+use super::run::{Case, Delivered, Flow, SlowCase, refused_text};
 use super::sealed_calls::EngineCall;
 use crate::config::{EngineSpec, SandboxSpec};
 use crate::managed_engine::{Isolated, ManagedEngine, SealControl};
@@ -602,6 +604,25 @@ impl Stack {
         run_with_baggage(&baggage, sent).await
     }
 
+    /// The call of a case from a connection of its own.
+    pub async fn call_from(
+        &self,
+        connection: &mut Connection,
+        case: &Case,
+        payload: Value,
+        timeout: Duration,
+    ) -> Result<Value, iii_sdk::Error> {
+        let baggage = case.baggage.iter();
+        let baggage: Vec<_> = baggage.map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        run_with_baggage(&baggage, connection.call(case, payload, timeout)).await
+    }
+
+    /// The `Authorization` of a connection of the check.
+    pub(super) fn check_token(&self) -> String {
+        let token = self.seal.check_token().map(|token| token.as_str());
+        format!("Bearer {}", token.unwrap_or_default())
+    }
+
     /// The configuration of the adapter, then its process; waits until the
     /// router has its info ([`ADAPTER_UP`]), which must list `network.policy`.
     pub async fn start_sandbox(&mut self, sandbox: &Sandbox) -> Result<AdapterInfo, FxError> {
@@ -993,6 +1014,9 @@ pub struct Sent {
     pub worker: String,
     /// The `type` of the message.
     pub message: String,
+    /// The call that it answers.
+    #[serde(default)]
+    pub invocation_id: Option<String>,
 }
 
 /// The messages that answer another worker: a call, or an observer.
@@ -1072,9 +1096,12 @@ pub struct RecordedCall {
     /// None: nobody had the function.
     #[serde(default)]
     pub host: Option<Host>,
-    /// What the payload names. The rest of it is not kept.
+    /// What the payload names. The engine of a check gives nothing else of it.
     #[serde(default, deserialize_with = "payload_names")]
     pub payload: PayloadNames,
+    /// The id that the worker answers. None: nobody waits for the answer.
+    #[serde(default)]
+    pub invocation_id: Option<String>,
     pub caller: Caller,
     /// Through an observer: its id.
     #[serde(default)]
@@ -1223,6 +1250,12 @@ pub struct CallsReader {
     unread: Vec<RecordedCall>,
     /// The ids of the observers of the check ([`super::observe`]).
     watching: BTreeSet<String>,
+    /// The calls that a worker answered in this case, by the worker.
+    answered: BTreeSet<(String, String)>,
+    /// The calls of the check in this case: the function of a worker, and the id.
+    asked: Vec<(String, String)>,
+    /// The ids of the calls of earlier cases with no answer until now: their function can still run.
+    open: BTreeMap<String, SlowCase>,
     /// How many events are of each worker, and how many calls went to it.
     traffic: BTreeMap<String, Traffic>,
     /// How many observers each worker made, by the observed function and its target.
@@ -1365,6 +1398,29 @@ impl CallsReader {
         }
     }
 
+    /// Reads until the worker of `function` answered each of `ids`, whose caller left, or until `limit`.
+    /// What the workers called, and whether it did.
+    pub async fn read_to_answer(
+        &mut self,
+        client: &IIIClient,
+        (function, ids): (&str, &[String]),
+        limit: Duration,
+    ) -> Result<(Vec<RecordedCall>, bool), FxError> {
+        let by = self.publication(function).map(|(_, worker, _)| worker);
+        let by = by.unwrap_or_default().to_string();
+        let end = tokio::time::Instant::now() + limit;
+        let mut calls = Vec::new();
+        loop {
+            calls.extend(self.read(client).await?);
+            let answered = |id: &String| self.answered.contains(&(by.clone(), id.clone()));
+            let is_answered = ids.iter().all(answered);
+            if is_answered || tokio::time::Instant::now() >= end {
+                return Ok((calls, is_answered));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     /// The calls of a read that its caller stopped.
     pub fn unread(&mut self) -> Vec<RecordedCall> {
         std::mem::take(&mut self.unread)
@@ -1413,6 +1469,12 @@ impl CallsReader {
                 }
                 CallEvent::Call(call) => {
                     self.explain(&call);
+                    let is_asked = call.caller.proof == Some(Proof::CheckToken)
+                        && call.mock.is_none()
+                        && self.is_worker_function(&call.function_id);
+                    if let Some(id) = call.invocation_id.as_ref().filter(|_| is_asked) {
+                        self.asked.push((call.function_id.clone(), id.clone()));
+                    }
                     calls.push(call);
                 }
                 CallEvent::Attempt(row) => match row.caller.proof {
@@ -1446,6 +1508,7 @@ impl CallsReader {
                     namespace: delivery.namespace,
                     host: delivery.host,
                     payload: PayloadNames::default(),
+                    invocation_id: None,
                     caller: Caller {
                         worker: ENGINE_CALLER.to_string(),
                         proof: None,
@@ -1468,8 +1531,14 @@ impl CallsReader {
                     during: self.during.clone(),
                     ..refused
                 }),
-                // Only [`Self::traffic`] reads it.
-                CallEvent::Sent(_) => {}
+                // For [`Self::read_to_answer`]. [`Self::traffic`] counts it.
+                CallEvent::Sent(sent) => {
+                    if let Some(id) = &sent.invocation_id {
+                        self.open.remove(id);
+                    }
+                    let answer = sent.invocation_id.map(|id| (sent.worker, id));
+                    self.answered.extend(answer);
+                }
                 CallEvent::Other => self.refusals.unread = true,
             }
         }
@@ -1531,10 +1600,33 @@ impl CallsReader {
     pub fn during(&mut self, function: Option<&str>) {
         self.undecided();
         self.started |= function.is_some();
-        if let Some(ended) = std::mem::replace(&mut self.during, function.map(str::to_string)) {
-            self.ended = Some(ended);
+        match std::mem::replace(&mut self.during, function.map(str::to_string)) {
+            Some(ended) => self.ended = Some(ended),
+            // A second call in a step can come at the time of the answer to the first one.
+            None => {
+                self.answered.clear();
+                self.asked.clear();
+            }
         }
         self.unrouted = false;
+    }
+
+    /// The calls of the check to `function` in this case that no worker answered until now.
+    pub fn not_answered(&self, function: &str) -> Vec<String> {
+        let asked = self.asked.iter().filter(|(of, _)| of == function);
+        let is_open = |id: &&String| !self.answered.iter().any(|(_, answered)| answered == *id);
+        asked.map(|(_, id)| id).filter(is_open).cloned().collect()
+    }
+
+    /// The case ends, and the function of these calls can still run.
+    pub fn leave_open(&mut self, ids: Vec<String>, case: &SlowCase) {
+        let ids = ids.into_iter().map(|id| (id, case.clone()));
+        self.open.extend(ids);
+    }
+
+    /// An earlier case whose function can still run.
+    pub fn still_open(&self) -> Option<SlowCase> {
+        self.open.values().next().cloned()
     }
 
     /// The check made the observer `id`, which calls [`EVENTS`].
@@ -1602,6 +1694,7 @@ impl CallsReader {
             namespace: made.namespace,
             host: made.host,
             payload: PayloadNames::default(),
+            invocation_id: None,
             caller: made.caller?,
             observer: None,
             observing: None,
@@ -1760,6 +1853,7 @@ impl CallsReader {
                 .to_string(),
             host,
             payload: payload_names(&call.payload).unwrap_or_default(),
+            invocation_id: call.invocation_id.clone(),
             caller: Caller {
                 worker: worker.to_string(),
                 proof: Some(Proof::RunToken),
@@ -2159,6 +2253,11 @@ pub fn calls_of(
             }
         }
         if (call.mock.is_none() || is_read) && !of_worker {
+            // The engine gets no answer to give for the call of an observer. The record does not say if a
+            // worker that enqueues a call waits, and an SDK does.
+            let waits = call.invocation_id.is_some() || call.function_id == ENQUEUE;
+            let waits = waits && call.observer.is_none();
+            let nobody = call.host.is_none();
             let engine = EngineCall {
                 function_id: call.function_id.clone(),
                 namespace: call.namespace.clone(),
@@ -2166,7 +2265,8 @@ pub fn calls_of(
                 id: call.payload.id.clone(),
                 about: call.payload.function_id.clone(),
                 about_namespace: call.payload.namespace.clone(),
-                nobody: call.host.is_none(),
+                nobody,
+                no_error: nobody && (!waits || call.mock.is_some()),
             };
             if !parts.engine.contains(&engine) {
                 parts.engine.push(engine);
@@ -2197,6 +2297,68 @@ pub struct Flows {
     pub dns_only: Vec<String>,
 }
 
+impl Flows {
+    /// Takes the name of the machine out of `dns_only`, the reverse names of its own
+    /// addresses `own`, and the service names of a host that the VM connected to. A reverse
+    /// question about another address is a question to a server, and stays.
+    pub fn of_the_machine(&mut self, hostname: &str, own: &BTreeSet<IpAddr>) {
+        let connected = |name: &str| {
+            let host = host_of(name);
+            self.found.iter().any(|flow| dns_name(&flow.host) == host)
+        };
+        let hostname = dns_name(hostname);
+        let own: BTreeSet<String> = own.iter().map(reverse_name).collect();
+        self.dns_only
+            .retain(|name| *name != hostname && !own.contains(name) && !connected(name));
+        self.dns_only.sort();
+        self.dns_only.dedup();
+    }
+}
+
+/// The name that a reverse question about `address` asks for.
+fn reverse_name(address: &IpAddr) -> String {
+    match address {
+        IpAddr::V4(address) => {
+            let [a, b, c, d] = address.octets();
+            format!("{d}.{c}.{b}.{a}.in-addr.arpa")
+        }
+        IpAddr::V6(address) => {
+            let bits = u128::from(*address);
+            let nibbles = (0..32).map(|at| format!("{:x}.", bits >> (4 * at) & 0xf));
+            format!("{}ip6.arpa", nibbles.collect::<String>())
+        }
+    }
+}
+
+/// The addresses that the resolver gave for `name`.
+pub fn answers_for<'a>(
+    events: &'a [NetworkEvent],
+    name: &'a str,
+) -> impl Iterator<Item = IpAddr> + 'a {
+    let name = dns_name(name);
+    let queries = events.iter().filter_map(|event| match event {
+        NetworkEvent::Dns(query) => Some(query),
+        _ => None,
+    });
+    let of_name = queries.filter(move |query| dns_name(&query.name) == name);
+    of_name.flat_map(|query| query.answers.iter().copied())
+}
+
+/// The addresses in the output of [`OWN_ADDRESSES`].
+pub fn addresses_in(out: &str) -> impl Iterator<Item = IpAddr> + '_ {
+    out.lines().filter_map(|line| match line.len() {
+        // `/proc/net/if_inet6` writes 32 hex digits.
+        32 => u128::from_str_radix(line, 16)
+            .ok()
+            .map(|bits| IpAddr::V6(bits.into())),
+        _ => line.parse().ok(),
+    })
+}
+
+/// The addresses of the interfaces of a machine, one in each line.
+pub const OWN_ADDRESSES: &str = "awk '$1 == \"|--\" { address = $2 } /32 host LOCAL/ { print address }' \
+     /proc/net/fib_trie; awk '{ print $1 }' /proc/net/if_inet6 2>/dev/null; true";
+
 /// The flows of a VM, as the demo's `new_flows` builds them. `engine_port`:
 /// the port of the engine on the host, whose traffic is not the worker's.
 pub fn flows_of(events: &[NetworkEvent], engine_port: u16) -> Flows {
@@ -2206,7 +2368,7 @@ pub fn flows_of(events: &[NetworkEvent], engine_port: u16) -> Flows {
     for event in events {
         let (protocol, flow) = match event {
             NetworkEvent::Dns(query) => {
-                resolved.insert(query.name.clone());
+                resolved.insert(dns_name(&query.name));
                 continue;
             }
             NetworkEvent::Tcp(flow) => ("tcp", flow),
@@ -2219,7 +2381,7 @@ pub fn flows_of(events: &[NetworkEvent], engine_port: u16) -> Flows {
             .name
             .clone()
             .unwrap_or_else(|| flow.address.to_string());
-        connected.insert(host.clone());
+        connected.insert(dns_name(&host));
         let at = found
             .iter()
             .position(|f| f.protocol == protocol && f.host == host && f.port == flow.port);
@@ -2241,8 +2403,22 @@ pub fn flows_of(events: &[NetworkEvent], engine_port: u16) -> Flows {
     }
     Flows {
         found,
-        dns_only: resolved.difference(&connected).cloned().collect(),
+        dns_only: resolved
+            .difference(&connected)
+            // `localhost` itself is free: a name under it can carry data to a server that the
+            // worker chose. So is a service name of a host that the step connected to.
+            .filter(|name| {
+                let host = host_of(name);
+                !(name.as_str() == "localhost" || connected.contains(host))
+            })
+            .cloned()
+            .collect(),
     }
+}
+
+/// A name as DNS compares it.
+fn dns_name(name: &str) -> String {
+    name.trim_end_matches('.').to_ascii_lowercase()
 }
 
 fn action_text(action: iii_sandbox_contract::FlowAction) -> &'static str {
@@ -2256,7 +2432,7 @@ fn action_text(action: iii_sandbox_contract::FlowAction) -> &'static str {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
-    use std::net::{IpAddr, Ipv4Addr};
+    use std::net::Ipv4Addr;
 
     use iii_sandbox_contract::{DnsQuery, FlowAction, NetworkFlow, NetworkMode};
     use serde_json::from_value;
@@ -2494,11 +2670,47 @@ mod tests {
                     engine_call("engine::workers::list", None, None),
                     EngineCall {
                         nobody: true,
+                        // It has no id, so the worker waits for no answer.
+                        no_error: true,
                         ..engine_call("ghost::run", None, None)
                     },
                 ],
             }
         );
+    }
+
+    #[test]
+    fn a_call_to_nobody_says_if_the_worker_got_an_error() {
+        let read = CHECK_MOCKED_FUNCTIONS[0];
+        for (what, function_id, more, no_error) in [
+            (
+                "waits",
+                "ghost::run",
+                json!({ "invocation_id": "1" }),
+                false,
+            ),
+            ("Void", "ghost::run", json!({}), true),
+            (
+                "mock",
+                read,
+                json!({ "invocation_id": "1", "mock": 0 }),
+                true,
+            ),
+        ] {
+            let mut call = json!({
+                "function_id": function_id, "caller": { "worker": "w", "proof": "run-token" },
+            });
+            let more = more.as_object().expect("keys").clone();
+            call.as_object_mut().expect("keys").extend(more);
+            let call: RecordedCall = from_value(call).expect("a call");
+            let parts = calls_of("w", &[call], |_| false, &FunctionMocks::default());
+            let engine: Vec<_> = parts
+                .engine
+                .iter()
+                .map(|c| (c.nobody, c.no_error))
+                .collect();
+            assert_eq!(engine, [(true, no_error)], "{what}");
+        }
     }
 
     fn page_of(events: Value) -> Vec<CallEvent> {
@@ -2592,6 +2804,70 @@ mod tests {
                 ("stock", &Did::Registered, during)
             ]
         );
+    }
+
+    /// The function of a call of the check can run until its answer comes, also in a later case.
+    #[test]
+    fn a_call_is_open_until_its_answer() {
+        let call = |id: &str, proof: &str| {
+            json!({ "kind": "call", "function_id": "w::a", "host": { "worker": "w" },
+                    "invocation_id": id, "caller": { "worker": "x", "proof": proof } })
+        };
+        let answer = |id: &str| {
+            page_of(
+                json!([{ "kind": "sent", "worker": "w", "message": "invocationresult",
+                             "invocation_id": id }]),
+            )
+        };
+        let slow = SlowCase {
+            function: "w::a".into(),
+            case: "slow".into(),
+        };
+        let mut reader = CallsReader::new();
+        reader.take(page_of(
+            json!([{ "kind": "register", "namespace": "default",
+            "function_id": "w::a", "worker": "w", "proof": "run-token" }]),
+        ));
+        reader.during(Some("w::a"));
+        let calls = json!([
+            call("one", "check-token"),
+            call("two", "check-token"),
+            call("three", "run-token")
+        ]);
+        reader.take(page_of(calls));
+        reader.take(answer("two"));
+        // A second call in a step of the case.
+        reader.during(Some("w::b"));
+        reader.during(Some("w::a"));
+        let open = reader.not_answered("w::a");
+        assert_eq!(open, ["one"]);
+        assert_eq!(reader.not_answered("w::b"), [""; 0]);
+        reader.leave_open(open, &slow);
+        reader.during(None);
+        reader.during(Some("w::b"));
+        assert_eq!(reader.not_answered("w::a"), [""; 0]);
+        assert_eq!(reader.still_open(), Some(slow));
+        reader.take(answer("one"));
+        assert_eq!(reader.still_open(), None);
+    }
+
+    /// `orders::create` ends while the check calls `orders::pay`: the answer is of the case, and not of the
+    /// next one.
+    #[test]
+    fn an_answer_at_the_time_of_a_second_call_stays() {
+        let answer = json!([{ "kind": "sent", "worker": "orders", "message": "invocationresult",
+                              "invocation_id": "one" }]);
+        let mut reader = CallsReader::new();
+        let ids = |reader: &CallsReader| Vec::from_iter(reader.answered.clone());
+        let one = [("orders".to_string(), "one".to_string())];
+        reader.during(Some("orders::create"));
+        reader.during(Some("orders::pay"));
+        reader.take(page_of(answer));
+        reader.during(Some("orders::create"));
+        assert_eq!(ids(&reader), one);
+        reader.during(None);
+        reader.during(Some("orders::create"));
+        assert!(reader.answered.is_empty());
     }
 
     /// Before the cases, all is of the start. Then an id that the worker has already is no act.
@@ -2853,11 +3129,13 @@ mod tests {
         ])));
         let stopped = |id: &str, of_engine: bool| {
             let call = Stopped {
+                peer: None,
                 at_ms: 1,
                 function_id: id.into(),
                 namespace: None,
                 payload: json!({ "function_id": "shop::job" }),
                 caller_function: Some("w::run".into()),
+                invocation_id: Some("1".into()),
             };
             reader.stopped("w", &call, of_engine)
         };
@@ -3015,11 +3293,13 @@ mod tests {
               "proof": "run-token" }
         ])));
         let call = Stopped {
+            peer: None,
             at_ms: 1,
             function_id: "w::job".into(),
             namespace: None,
             payload: Value::Null,
             caller_function: Some("w::go".into()),
+            invocation_id: Some("1".into()),
         };
         let mut call = reader.stopped("w", &call, false);
         let of = |call: &RecordedCall| {
@@ -3077,6 +3357,7 @@ mod tests {
             panic!("one call: {parts:?}")
         };
         assert_eq!((call.function_id.as_str(), call.nobody), (provider, true));
+        assert!(!call.no_error, "the worker gets the error of the engine");
         assert_eq!(call.caller_function.as_deref(), Some("w::go"));
         assert!(acts.is_empty());
 
@@ -3466,6 +3747,7 @@ mod tests {
         read(1, vec![registration("chosen", "w", "first")], &mut reader).unwrap();
         let event = CallEvent::Call(RecordedCall {
             at_ms: 0,
+            invocation_id: None,
             function_id: "other::run".into(),
             namespace: "chosen".into(),
             host: None,
@@ -3539,6 +3821,67 @@ mod tests {
             answers: vec![IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1))],
             mode: NetworkMode::Observe,
         })
+    }
+
+    #[test]
+    fn the_names_that_no_type_has_to_explain() {
+        let events = vec![
+            dns("localhost"),
+            // A name under it, and a service name under it, are not free.
+            dns("data.localhost"),
+            dns("_data.localhost"),
+            dns("_grpc_config.DB.internal."),
+            dns("Evil.Example."),
+            NetworkEvent::Tcp(flow(
+                Some("db.internal"),
+                [198, 18, 0, 1],
+                443,
+                FlowPeer::Outside,
+                FlowAction::Allowed,
+            )),
+        ];
+        assert_eq!(
+            flows_of(&events, 49330).dns_only,
+            ["_data.localhost", "data.localhost", "evil.example"]
+        );
+    }
+
+    #[test]
+    fn the_reverse_name_of_an_own_address_is_free() {
+        let own = ["198.18.0.7", "fd00::2"].map(|a| a.parse::<IpAddr>().expect("address"));
+        let six = format!("2.{}d.f.ip6.arpa", "0.".repeat(29));
+        let stay = [
+            "8.0.18.198.in-addr.arpa",
+            "db.internal",
+            "x.7.0.18.198.in-addr.arpa",
+        ];
+        let mut flows = Flows {
+            dns_only: ["jail", "7.0.18.198.in-addr.arpa", &six]
+                .into_iter()
+                .chain(stay)
+                .map(str::to_string)
+                .collect(),
+            ..Flows::default()
+        };
+        flows.of_the_machine("jail", &own.into());
+        assert_eq!(flows.dns_only, stay);
+    }
+
+    #[test]
+    fn the_addresses_of_the_machine_are_read() {
+        let out = "127.0.0.1\n100.96.0.2\n00000000000000000000000000000001\n";
+        let found: Vec<String> = addresses_in(out).map(|a| a.to_string()).collect();
+        assert_eq!(found, ["127.0.0.1", "100.96.0.2", "::1"]);
+    }
+
+    #[test]
+    fn the_name_of_the_machine_is_free() {
+        let mut flows = Flows {
+            found: Vec::new(),
+            dns_only: ["box", "db.internal"].map(str::to_string).into(),
+        };
+        flows.of_the_machine("Box", &BTreeSet::new());
+        assert_eq!(flows.dns_only, ["db.internal"]);
     }
 
     #[test]

@@ -170,6 +170,9 @@ impl<'a> Search<'_, 'a> {
         }
         for (to, definition) in self.definitions(file, node) {
             if !called || given {
+                if called {
+                    self.makers.push(self.code.len());
+                }
                 self.code.push((to, definition));
             }
             let gives = definition.field("return_type").is_some_and(|returned| {

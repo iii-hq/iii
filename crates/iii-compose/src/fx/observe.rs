@@ -16,7 +16,8 @@
 //! ```
 //!
 //! With `error`, the first events of the observer get that error: a worker that delivers has code
-//! for a subscriber that fails.
+//! for a subscriber that fails. With `refused`, the worker must refuse the observer with that code:
+//! its hook has code for an observer that it cannot serve.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -41,7 +42,7 @@ pub const EVENTS: &str = "iii-fx-check::on-event";
 /// More than the engine gives a worker to answer.
 const ACTIVE: Duration = Duration::from_secs(40);
 
-const KEYS: [&str; 8] = [
+const KEYS: [&str; 9] = [
     "function",
     "args",
     "filters",
@@ -50,6 +51,7 @@ const KEYS: [&str; 8] = [
     "max_fires",
     "max_in_flight",
     "error",
+    "refused",
 ];
 const ERROR_KEYS: [&str; 3] = ["code", "message", "times"];
 
@@ -65,6 +67,8 @@ pub struct Observe {
     pub max_fires: Option<u64>,
     pub max_in_flight: Option<u32>,
     pub error: Option<EventError>,
+    /// The code of its `refused`: the refusal that it must get.
+    pub refused: Option<String>,
 }
 
 /// The `error` of an observer: what [`EVENTS`] answers to its events.
@@ -120,6 +124,16 @@ fn observer_of(entry: &Json) -> Result<Observe, String> {
             "must have a list of input, output, error, caller, metadata as its `capture`.",
         )?),
     };
+    let refused = match entry.get("refused") {
+        None => None,
+        Some(_) if entry.contains_key("error") => {
+            return Err("has `refused` and `error`. A refused observer gets no event.".into());
+        }
+        Some(given) => Some(
+            code_of(given)
+                .ok_or("must have a text as the `code` of its `refused`, and no other key.")?,
+        ),
+    };
     let count = |key: &str| count_of(entry, key).map_err(|why| format!("must have {why}"));
     Ok(Observe {
         function: function.to_string(),
@@ -135,7 +149,15 @@ fn observer_of(entry: &Json) -> Result<Observe, String> {
                 Some(event_error_of(given).map_err(|why| format!("has an `error` {why}"))?)
             }
         },
+        refused,
     })
+}
+
+/// The code of `{"code": "UNKNOWN_DB"}`.
+fn code_of(refused: &Json) -> Option<String> {
+    let refused = refused.as_obj().filter(|refused| refused.len() == 1)?;
+    let code = refused.get("code")?.as_str()?;
+    (!code.trim().is_empty()).then(|| code.to_string())
 }
 
 fn count_of(given: &Obj, key: &str) -> Result<Option<u32>, String> {
@@ -224,8 +246,8 @@ impl Events {
 }
 
 impl Observe {
-    /// Makes the observer, and waits until it is active: the engine and the worker took it. Else
-    /// why not, in the words of the one that refused it.
+    /// Makes the observer, and waits for the answer of the engine and the worker: it is active, or
+    /// refused.
     async fn start(&self, client: &IIIClient, events: &Events) -> Result<ObserverHandle, String> {
         let value = |json: &Json| serde_json::to_value(json).unwrap_or(Value::Null);
         let mut source = Source::function(&self.function);
@@ -256,27 +278,43 @@ impl Observe {
         }
         let handle = client.observe_with(source, EVENTS, options);
         match tokio::time::timeout(ACTIVE, handle.ready()).await {
-            Ok(Ok(())) => Ok(handle),
-            Ok(Err(_)) => Err(refusal(&handle).unwrap_or_else(|| "it is not active".into())),
-            Err(_) => Err(format!("no answer in {} s", ACTIVE.as_secs())),
+            Ok(Err(_)) if refusal(&handle).is_none() => Err("refused with it is not active".into()),
+            Ok(_) => Ok(handle),
+            Err(_) => Err(format!("refused with no answer in {} s", ACTIVE.as_secs())),
+        }
+    }
+
+    /// What is wrong in the answer `refused` to the observer: `(its code, its words)`, or None when
+    /// it is active.
+    fn wrong(&self, refused: Option<(String, String)>) -> Option<String> {
+        match (&self.refused, refused) {
+            (None, refused) => refused.map(|(_, why)| format!("refused with {why}")),
+            (Some(code), None) => Some(format!("accepted. Its `refused` says `{code}`")),
+            (Some(code), Some((with, _))) if *code == with => None,
+            (Some(code), Some((_, why))) => {
+                Some(format!("refused with {why}. Its `refused` says `{code}`"))
+            }
         }
     }
 }
 
-/// Why `observer` is refused. A worker can do so after it took it.
-fn refusal(observer: &ObserverHandle) -> Option<String> {
+/// Why `observer` is refused: the code, and the words with it. A worker can do so after it took it.
+fn refusal(observer: &ObserverHandle) -> Option<(String, String)> {
     let reason = observer.reason();
     (observer.state() == ObserverState::Error).then(|| {
         reason.map_or_else(
-            || "no reason".to_string(),
-            |reason| format!("{}: {}", reason.code, reason.message),
+            || (String::new(), "no reason".to_string()),
+            |reason| {
+                let words = format!("{}: {}", reason.code, reason.message);
+                (reason.code, words)
+            },
         )
     })
 }
 
 /// Makes the observers of the check for `worker`, the worker under test, which is up, with the
-/// `events` of [`take_events`]. What the worker does for an observer is of its start. Returns the
-/// calls read on the way.
+/// `events` of [`take_events`]. What the worker does for an observer, also for one that it refuses,
+/// is of its start. Returns the calls read on the way.
 pub async fn start(
     stack: &Stack,
     events: &Events,
@@ -312,19 +350,29 @@ pub async fn start(
         return Err(failed(number, why));
     }
     let read = read?;
-    let mut active = Vec::new();
+    let mut all = Vec::new();
     for (number, observer) in observers.iter().enumerate() {
         let made = observer.start(stack.client(), events).await;
-        let made = made.map_err(|why| failed(number, format!("refused with {why}")))?;
-        calls.watch(made.id());
-        active.push(made);
+        let made = made.map_err(|why| failed(number, why))?;
+        if observer.refused.is_none() {
+            if let Some(why) = observer.wrong(refusal(&made)) {
+                return Err(failed(number, why));
+            }
+            calls.watch(made.id());
+        }
+        all.push(made);
     }
     tokio::time::sleep(SETTLE).await;
-    let mut late = active.iter().map(refusal).enumerate();
-    match late.find_map(|(number, why)| Some((number, why?))) {
-        Some((number, why)) => Err(failed(number, format!("refused with {why}"))),
-        None => Ok(read),
+    for (number, (observer, made)) in observers.iter().zip(&all).enumerate() {
+        if let Some(why) = observer.wrong(refusal(made)) {
+            return Err(failed(number, why));
+        }
+        // The engine does not try it again when the worker changes: it watches nothing.
+        if observer.refused.is_some() {
+            let _ = tokio::time::timeout(ACTIVE, made.dispose()).await;
+        }
     }
+    Ok(read)
 }
 
 #[cfg(test)]
@@ -343,7 +391,8 @@ mod tests {
                 {"function": "w::on-comment", "args": {"ticket_id": "K-1"}, "filters": {},
                  "capture": ["input", "caller"], "metadata": {"a": 1}, "max_fires": 2,
                  "max_in_flight": 1, "error": {"code": "DOWN", "message": "no", "times": 4}},
-                {"function": "w::on-comment", "error": {}}]"#,
+                {"function": "w::on-comment", "error": {}},
+                {"function": "w::on-comment", "refused": {"code": "TICKET_REQUIRED"}}]"#,
         );
         let read = observers_of(Some(&given), "w").expect("observers");
         let plain = Observe {
@@ -359,6 +408,7 @@ mod tests {
             max_fires: Some(2),
             max_in_flight: Some(1),
             error: Some(error("DOWN", "no", Some(4))),
+            refused: None,
         };
         // The words of the `error` of a mock with no words.
         let fails = Observe {
@@ -366,7 +416,39 @@ mod tests {
             error: Some(error("MOCK", "an error of a mock", None)),
             ..Observe::default()
         };
-        assert_eq!(read, [plain, full, fails]);
+        let refused = Observe {
+            function: "w::on-comment".into(),
+            refused: Some("TICKET_REQUIRED".into()),
+            ..Observe::default()
+        };
+        assert_eq!(read, [plain, full, fails, refused]);
+    }
+
+    #[test]
+    fn an_observer_gets_the_answer_that_its_entry_says() {
+        let gone = || Some(("GONE".to_string(), "GONE: no table".to_string()));
+        for (refused, answer, wrong) in [
+            (None, None, None),
+            (None, gone(), Some("refused with GONE: no table")),
+            (Some("GONE"), gone(), None),
+            (
+                Some("GONE"),
+                None,
+                Some("accepted. Its `refused` says `GONE`"),
+            ),
+            (
+                Some("NO_TABLE"),
+                gone(),
+                Some("refused with GONE: no table. Its `refused` says `NO_TABLE`"),
+            ),
+        ] {
+            let observer = Observe {
+                refused: refused.map(String::from),
+                ..Observe::default()
+            };
+            let said = observer.wrong(answer.clone());
+            assert_eq!(said.as_deref(), wrong, "{refused:?} {answer:?}");
+        }
     }
 
     fn error(code: &str, message: &str, times: Option<u32>) -> EventError {
@@ -405,9 +487,10 @@ mod tests {
     #[test]
     fn each_refusal_of_an_observer() {
         let keys = "The keys are: function, args, filters, capture, metadata, max_fires, \
-                    max_in_flight, error.";
+                    max_in_flight, error, refused.";
         let capture =
             "must have a list of input, output, error, caller, metadata as its `capture`.";
+        let code = "must have a text as the `code` of its `refused`, and no other key.";
         for (entry, why) in [
             ("1", "must be an object.".to_string()),
             ("{}", "has no `function`.".into()),
@@ -470,6 +553,20 @@ mod tests {
             (
                 r#"{"function": "w::e", "error": {"times": 0}}"#,
                 "has an `error` that must have a whole number from 1 as its `times`.".into(),
+            ),
+            (r#"{"function": "w::e", "refused": "GONE"}"#, code.into()),
+            (r#"{"function": "w::e", "refused": {}}"#, code.into()),
+            (
+                r#"{"function": "w::e", "refused": {"code": " "}}"#,
+                code.into(),
+            ),
+            (
+                r#"{"function": "w::e", "refused": {"code": "GONE", "message": "no"}}"#,
+                code.into(),
+            ),
+            (
+                r#"{"function": "w::e", "refused": {"code": "GONE"}, "error": {}}"#,
+                "has `refused` and `error`. A refused observer gets no event.".into(),
             ),
         ] {
             let list = json(&format!(r#"[{{"function": "w::a"}}, {entry}]"#));

@@ -18,7 +18,7 @@ use indexmap::IndexMap;
 use super::error::FxError;
 use super::json::{Json, Obj, py_str};
 use super::own;
-use super::run::CallFrom;
+use super::run::{CallFrom, OwnConnection};
 
 /// The baggage key that the engine sets to the function of each call.
 const FUNCTION_ID: &str = "iii.function.id";
@@ -41,28 +41,112 @@ pub fn metadata_of(case: &str, given: Option<&Json>) -> Result<Option<Obj>, FxEr
     Ok(Some(metadata.clone()))
 }
 
-/// The `caller` of the case `case`, which calls `function`. It has no name: no case can say that it is
-/// another worker.
+/// The longest `names_after_ms` and `closes_after_ms`: less than a case waits for its answer.
+const MAX_AFTER: i64 = 10_000;
+const MAX_CALLS: i64 = 16;
+const MAX_NAME: usize = 128;
+
+/// The `caller` of the case `case`, which calls `function` of `worker`. The names of the other workers
+/// of the run, and of their functions, are known at the start only.
 pub fn caller_of(
     case: &str,
-    function: &str,
+    (worker, function): (&str, &str),
     given: Option<&Json>,
 ) -> Result<Option<CallFrom>, FxError> {
     let Some(given) = given else {
         return Ok(None);
     };
+    let is_open = || match own::hosted(function) {
+        Some(why) => Err(FxError::bad(format!("case `{case}`: `{function}` {why}."))),
+        None => Ok(()),
+    };
     let caller = given.as_obj().filter(|caller| caller.len() == 1);
+    let own = caller.and_then(|caller| caller.get("connection"));
+    if let Some(own) = own.and_then(Json::as_obj) {
+        let own = connection_of(own, worker).map_err(|why| {
+            FxError::bad(format!(
+                "case `{case}`: the `connection` of its `caller` {why}."
+            ))
+        })?;
+        return is_open().map(|()| Some(CallFrom::Own(own)));
+    }
     let observer = caller.and_then(|caller| caller.get("observer"));
     match observer.and_then(Json::as_obj) {
-        Some(options) if options.is_empty() => match own::hosted(function) {
-            Some(why) => Err(FxError::bad(format!("case `{case}`: `{function}` {why}."))),
-            None => Ok(Some(CallFrom::Observer)),
-        },
+        Some(options) if options.is_empty() => is_open().map(|()| Some(CallFrom::Observer)),
         _ => Err(FxError::bad(format!(
-            "case `{case}`: `caller` is `{}`. It is `{{ \"observer\": {{}} }}`, for the call of an observer. \
-             With no `caller`, no function makes the call.",
+            "case `{case}`: `caller` is `{}`. It is `{{ \"connection\": {{}} }}`, for a call from a connection of \
+             its own, or `{{ \"observer\": {{}} }}`, for the call of an observer. With no `caller`, the \
+             connection of the check makes the call.",
             py_str(given)
         ))),
+    }
+}
+
+fn connection_of(given: &Obj, worker: &str) -> Result<OwnConnection, String> {
+    const KEYS: [&str; 5] = [
+        "name",
+        "from_function",
+        "calls",
+        "names_after_ms",
+        "closes_after_ms",
+    ];
+    if let Some(key) = given.keys().find(|key| !KEYS.contains(&key.as_str())) {
+        let keys = KEYS.join(", ");
+        return Err(format!("has the key `{key}`. The keys are: {keys}"));
+    }
+    let text = |key: &str| {
+        let text = given.get(key).map(|text| {
+            let is_plain = |text: &&str| {
+                // The engine takes some other characters away, and has another name then.
+                let is_plain = text.chars().all(|char| (' '..='~').contains(&char));
+                is_plain && text.trim() == *text && (1..=MAX_NAME).contains(&text.len())
+            };
+            text.as_str().filter(is_plain).map(String::from).ok_or(format!(
+                "must have a text of 1 to {MAX_NAME} ASCII characters as its `{key}`, with no space at its start or end"
+            ))
+        });
+        text.transpose()
+    };
+    let (name, from_function) = (text("name")?, text("from_function")?);
+    let of_worker = |id: &&String| id.split("::").next() == Some(worker);
+    if let Some(taken) = name.iter().chain(&from_function).find(of_worker) {
+        return Err(format!("has `{taken}`, which is of the worker under test"));
+    }
+    if let Some(name) = name.iter().find(|name| own::is_of_check(name)) {
+        return Err(format!(
+            "has the name `{name}`, which is of the check itself"
+        ));
+    }
+    let hosted = |id: &&String| own::hosted(id).is_some() || own::is_of_check(id);
+    if let Some(id) = from_function.iter().find(hosted) {
+        return Err(format!(
+            "has `{id}` as its `from_function`, which is of the engine or of the check"
+        ));
+    }
+    let whole = |key: &str, from: i64, to: i64| {
+        let number = given.get(key).map(|number| {
+            let number = number
+                .as_i64()
+                .filter(|number| (from..=to).contains(number));
+            number.map(|number| number as u64).ok_or(format!(
+                "must have a whole number from {from} to {to} as its `{key}`"
+            ))
+        });
+        number.transpose()
+    };
+    let own = OwnConnection {
+        name,
+        from_function,
+        calls: whole("calls", 2, MAX_CALLS)?.map(|calls| calls as usize),
+        names_after_ms: whole("names_after_ms", 1, MAX_AFTER)?,
+        closes_after_ms: whole("closes_after_ms", 1, MAX_AFTER)?,
+    };
+    match (own.names_after_ms, own.closes_after_ms) {
+        (Some(_), _) if own.name.is_none() => Err("has a `names_after_ms` and no `name`".into()),
+        (Some(names), Some(closes)) if names >= closes => {
+            Err("closes before it says its name".into())
+        }
+        _ => Ok(own),
     }
 }
 

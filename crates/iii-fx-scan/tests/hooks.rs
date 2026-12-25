@@ -19,11 +19,20 @@ use iii_fx_scan::{Scan, scan};
 static SCANS: AtomicUsize = AtomicUsize::new(0);
 
 fn scan_of(files: &[(&str, &str)]) -> Scan {
-    let folder = Path::new(env!("CARGO_TARGET_TMPDIR"))
+    scan_in("", files)
+}
+
+/// The scan of a worker in the folder `inside`. The part before the first `/` is a repository.
+fn scan_in(inside: &str, files: &[(&str, &str)]) -> Scan {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("iii-fx-scan-hooks")
         .join(SCANS.fetch_add(1, Relaxed).to_string());
-    if folder.exists() {
-        fs::remove_dir_all(&folder).expect("remove the old folder");
+    if root.exists() {
+        fs::remove_dir_all(&root).expect("remove the old folder");
+    }
+    let folder = root.join(inside);
+    if let Some((repository, _)) = inside.split_once('/') {
+        fs::create_dir_all(root.join(repository).join(".git")).expect("make the repository");
     }
     for (file, text) in files {
         let path = folder.join(file);
@@ -1024,4 +1033,73 @@ fn the_lines_of_a_hook() {
         assert!(has("w::on-x", line), "line {line}");
         assert!(!has("w::f", line), "line {line}");
     }
+}
+
+/// A function that the handler runs too is no code of the hook alone.
+#[test]
+fn the_lines_that_only_a_hook_runs() {
+    let code = "iii.registerFunction('w::z', async (event) => {\n  return both(event)\n})\n\
+                iii.onObservationDeliver('w::z', async (call) => {\n  one(both(call))\n})\n\
+                function both(x) {\n  return x\n}\n\
+                function one(x) {\n  return x\n}\n\
+                iii.onObserverAdded('w::z', async (observer) => {\n  one(both(two(observer)))\n})\n\
+                function two(x) {\n  return x\n}\n";
+    let found = scan_of(&[("w.ts", &format!("{TS}{code}"))]);
+    let first = TS.lines().count() + 1;
+    let span = |from: usize| ("w.ts".to_string(), first + from, first + from + 2);
+    let hooks = &found.hooks["w::z"];
+    assert_eq!(hooks.of_calls, [span(3), span(9)]);
+    assert_eq!(hooks.of_observers, [span(12), span(15)]);
+    assert_eq!(found.functions["w::z"], [0, 3, 6, 9, 12, 15].map(span));
+    assert_eq!(found.hooks.len(), 1);
+}
+
+/// The clone of a repository can have any name, also the one of the SDK.
+#[test]
+fn the_names_of_the_folders_above_a_worker_are_no_code_of_the_sdk() {
+    const DELIVER: &str = "class Deliver:\n    async def __call__(self, call, observers): log()\n\
+        iii.on_observation_deliver('w::on-x', Deliver())\n";
+    const HELPED: &str = "from iii_helpers import get as call\n\
+        def get(id): log()\n\
+        async def ask(): return await call('a')\n\
+        iii.register_function('w::h', ask)\n";
+    let python = format!("{PY}{HELPED}{DELIVER}");
+    let typescript = format!(
+        "{TS}import {{ get as call }} from '@iii-dev/helpers'\n\
+         import {{ createChannel as open }} from 'iii-sdk'\n\
+         export function get() {{ return log() }}\n\
+         export function createChannel() {{ return log() }}\n\
+         iii.registerFunction('w::h', async () => call('a'))\n\
+         iii.registerFunction('w::i', async () => open())\n"
+    );
+    let go = GO.replace("CODE", "c.OnObservationDeliverFor(\"w::on-x\", deliver)");
+    let rust = format!("{RUST}fn register(iii: &IIIClient) {{ functions(iii) }}\n");
+    let package = r#"{ "dependencies": { "iii-sdk": "1", "@iii-dev/helpers": "1" } }"#;
+    let workers: [&[(&str, &str)]; 4] = [
+        &[("w.py", &python)],
+        &[("w.ts", &typescript), ("package.json", package)],
+        &[("main.go", &go)],
+        &[("src/main.rs", &rust)],
+    ];
+    for files in workers {
+        let other = scan_in("some/deep/worker", files);
+        assert!(other.functions.contains_key("w::f"), "{files:?}");
+        for inside in [
+            "iii/deep/worker",
+            "iii.next/helpers/iii_helpers",
+            "some/iii/iii-sdk",
+        ] {
+            assert_eq!(scan_in(inside, files), other, "{inside}: {files:?}");
+        }
+    }
+    let of = |files: &[(&str, &str)]| has_log(&scan_in("some/worker", files));
+    assert_eq!(of(&[("w.py", &python)]), START_X);
+    // A module of the worker with this name is its code, also when it is the folder of the worker.
+    let own = "def register_worker(url): ...\n";
+    assert_eq!(
+        of(&[("w.py", &python), ("iii/__init__.py", own)]),
+        START_F_X
+    );
+    let inside = [("w.py", &*python), ("__init__.py", own)];
+    assert_eq!(has_log(&scan_in("some/iii", &inside)), START_F_X);
 }

@@ -1124,7 +1124,7 @@ fn one_run(file: &Json, name: &str) -> Result<Cases, FxError> {
         }
         let metadata = metadata_of(&case_name, case.get("metadata"))?;
         let baggage = baggage_of(&case_name, function, case.get("baggage"))?;
-        let caller = caller_of(&case_name, function, case.get("caller"))?;
+        let caller = caller_of(&case_name, (name, function), case.get("caller"))?;
         let take = takes_of(&case_name, case.get("take"))?;
         let repeat = repeats_of(&case_name, case.get("repeat"))?;
         let down = fixtures::down_of(case)
@@ -1831,7 +1831,7 @@ pub(crate) fn pascal(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::super::run::CallFrom;
+    use super::super::run::{CallFrom, OwnConnection};
     use super::*;
 
     struct Tree {
@@ -3378,16 +3378,82 @@ containers:
             r#"{"observer": true}"#,
             r#"{"observer": {"id": "mine"}}"#,
             r#"{"observer": {}, "worker": "w"}"#,
+            r#"{"connection": "page"}"#,
+            r#"{"connection": {}, "observer": {}}"#,
         ] {
             let refused = called(claim).expect_err(claim).to_string();
             assert!(refused.contains("for the call of an observer"), "{refused}");
         }
-        let of_engine = r#"{"cases": [{"function": "sandbox::run", "caller": {"observer": {}}}]}"#;
-        let refused = cases(of_engine).expect_err("of the engine").to_string();
-        assert!(
-            refused.contains("`sandbox::run`") && refused.contains("only functions of this worker"),
-            "{refused}"
-        );
+        for by in ["observer", "connection"] {
+            let of_engine = format!(
+                r#"{{"cases": [{{"function": "sandbox::run", "caller": {{"{by}": {{}}}}}}]}}"#
+            );
+            let refused = cases(&of_engine).expect_err("of the engine").to_string();
+            assert!(
+                refused.contains("`sandbox::run`")
+                    && refused.contains("only functions of this worker"),
+                "{refused}"
+            );
+        }
+
+        let own = |connection: &str| called(&format!(r#"{{"connection": {connection}}}"#));
+        let read = own("{}").expect("a connection");
+        let none = OwnConnection::default();
+        assert_eq!(read.cases[0].caller, Some(CallFrom::Own(none)));
+        let given = r#"{"name":"page","from_function":"page::save","calls":3,"names_after_ms":20,"closes_after_ms":3000}"#;
+        let read = own(given).expect("a connection");
+        let Some(CallFrom::Own(whole)) = &read.cases[0].caller else {
+            panic!("a connection");
+        };
+        assert_eq!(serde_json::to_string(whole).expect("JSON"), given);
+        for (wrong, why) in [
+            (r#"{"worker_id": "x"}"#, "has the key `worker_id`"),
+            (r#"{"name": ""}"#, "1 to 128 ASCII characters as its `name`"),
+            (r#"{"name": " w"}"#, "no space at its start or end"),
+            (r#"{"name": 1}"#, "1 to 128 ASCII characters as its `name`"),
+            (
+                r#"{"name": "w\u202e"}"#,
+                "1 to 128 ASCII characters as its `name`",
+            ),
+            (r#"{"name": "w"}"#, "of the worker under test"),
+            (r#"{"from_function": "w::g"}"#, "of the worker under test"),
+            (r#"{"name": "iii-fx-check"}"#, "of the check itself"),
+            (r#"{"name": "sandbox-libkrun"}"#, "of the check itself"),
+            (
+                r#"{"from_function": "iii-fx-check::source"}"#,
+                "of the engine or of the check",
+            ),
+            (
+                r#"{"from_function": "fx::check"}"#,
+                "of the engine or of the check",
+            ),
+            (
+                r#"{"from_function": "engine::calls::set"}"#,
+                "of the engine or of the check",
+            ),
+            (r#"{"names_after_ms": 20}"#, "and no `name`"),
+            (r#"{"calls": 1}"#, "from 2 to 16 as its `calls`"),
+            (r#"{"calls": 17}"#, "from 2 to 16 as its `calls`"),
+            (
+                r#"{"name": "p", "names_after_ms": 0}"#,
+                "from 1 to 10000 as its `names_after_ms`",
+            ),
+            (
+                r#"{"closes_after_ms": 10001}"#,
+                "from 1 to 10000 as its `closes_after_ms`",
+            ),
+            (
+                r#"{"closes_after_ms": 1.5}"#,
+                "from 1 to 10000 as its `closes_after_ms`",
+            ),
+            (
+                r#"{"name": "p", "names_after_ms": 9, "closes_after_ms": 9}"#,
+                "before it says its name",
+            ),
+        ] {
+            let refused = own(wrong).expect_err(wrong).to_string();
+            assert!(refused.contains(why), "{wrong}: {refused}");
+        }
 
         // A file with none of the keys is as before, and so is its case in a recorded run.
         let plain = cases(r#"{"cases": [{"function": "w::f"}]}"#).expect("cases");
@@ -3472,7 +3538,7 @@ containers:
             ),
             (
                 r#"{"cases": [], "observe": [{"function": "w::e", "type": "x"}]}"#,
-                "observer 1 of `w` has the key `type`. The keys are: function, args, filters, capture, metadata, max_fires, max_in_flight, error.",
+                "observer 1 of `w` has the key `type`. The keys are: function, args, filters, capture, metadata, max_fires, max_in_flight, error, refused.",
             ),
             (
                 r#"{"cases": [], "config": "x"}"#,
