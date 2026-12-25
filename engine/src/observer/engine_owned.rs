@@ -236,12 +236,7 @@ impl ObserverRegistry {
                 format!("observer `{}` was created concurrently", observer.id),
             ));
         }
-        let function_available = self.is_registered(&observer.function);
-        let target_available = self.is_registered(&observer.target);
-        self.update(&observer, |flags| {
-            flags.function_available = function_available;
-            flags.target_available = target_available;
-        });
+        self.catch_up(&observer);
         tracing::debug!(
             observer_id = %observer.id,
             function_id = %observer.function.1,

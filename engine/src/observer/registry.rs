@@ -6,6 +6,28 @@
 
 //! `observe` / `unobserve`, and the observing connection's lifecycle
 //! (disconnect, grace, `Reattach`).
+//!
+//! Lock order, for the observers and what they wait for. A thread that holds
+//! a lock waits only for one that is later in this list:
+//!
+//! 1. The gate of a function's registrations, then its shard of
+//!    `function_owners`: a release holds that shard while the observers hear
+//!    that the function is gone. With a later lock held, `function_owners`
+//!    is only tried.
+//! 2. The `sync` of a `FunctionEntry`, then `rebuild`, the members of the
+//!    entry, the `flow` of an observer.
+//! 3. The status of an observer.
+//! 4. A shard of a map: the indexes of the observers; and, in this order,
+//!    the publication of a function, `functions`, the graph of its
+//!    namespace, the connections.
+//! 5. The locks whose holder waits for no other: the options and the
+//!    `args_plan` of an entry, `naming`, the ones of the seals and of the
+//!    functions that the engine hosts.
+//!
+//! With a shard of 4 held, no lock of 1 to 3 is waited for: an iteration
+//! collects first, and asks the observers after it. The one place that takes
+//! members under a shard, `drop_entry_if_unused`, tries `sync` first: who
+//! holds the members without it waits only for the options.
 
 use std::{
     sync::{Arc, atomic::Ordering},
@@ -26,6 +48,7 @@ use super::{
 };
 use crate::{
     engine::Engine,
+    function::HandlerFn,
     protocol::{
         DEFAULT_NAMESPACE, ErrorBody, INVALID_NAMESPACE, Message, ObserveSource, ObserveTarget,
         ObserverState, is_blank_namespace, observe_codes,
@@ -296,6 +319,15 @@ fn owned_by_another_connection(id: &str) -> ErrorBody {
 /// disposed, not in `error`, its connection closed within the grace period.
 fn left_behind(flags: &Flags) -> bool {
     flags.disposed.is_none() && flags.failed.is_none() && !flags.observing_connected
+}
+
+/// Whether two reads of a function found the same registration, or both none.
+fn same_registration(a: &Option<Arc<HandlerFn>>, b: &Option<Arc<HandlerFn>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 impl ObserverRegistry {
@@ -735,14 +767,7 @@ impl ObserverRegistry {
         }
 
         engine.record_observer(worker, &observer);
-        // The registry may have changed between the checks above and the
-        // insert; the listener only sees observers it can find.
-        let function_available = self.is_registered(&observer.function);
-        let target_available = self.is_registered(&observer.target);
-        self.update_with_fx(&observer, |flags| {
-            flags.function_available = function_available;
-            flags.target_available = target_available;
-        });
+        self.catch_up(&observer);
         // A sealed observer: an adapter that registered between the checks above and the
         // publish was scanned before this observer could be found. Check it again.
         if worker
@@ -769,6 +794,35 @@ impl ObserverRegistry {
             self.connection_closed(worker.id, worker.reattach_token);
         }
         Ok(())
+    }
+
+    /// Reads again whether the function and the target of `observer`, just
+    /// published, are registered: an event between the checks of its `observe`
+    /// and its publication did not reach it. Read under its status lock, that
+    /// is newer than every event before it, and a change after it has an event
+    /// that finds the observer.
+    pub(super) fn catch_up(&self, observer: &Arc<Observer>) {
+        let handler = |key: &FnKey| self.deps.get()?.functions.get_handler(&key.0, &key.1);
+        #[cfg(test)]
+        super::interleave::point();
+        let function = handler(&observer.function);
+        // After the read: a worker claims a function before it registers it.
+        let acked = self.acked_by_default(&observer.function);
+        #[cfg(test)]
+        super::interleave::point();
+        self.update_with_fx(observer, |flags| {
+            // `acked` is about the function that was read. Another one there
+            // now has an event of its own.
+            if same_registration(&handler(&observer.function), &function) {
+                // It joined the function before the claim. Once announced to
+                // the worker that claimed it, only the ack counts.
+                if function.is_some() && flags.announced.is_none() {
+                    flags.owner_acked = acked;
+                }
+                flags.function_available = function.is_some();
+            }
+            flags.target_available = handler(&observer.target).is_some();
+        });
     }
 
     /// Makes `observer` visible to every index, queues its `observeresult`
@@ -1214,18 +1268,16 @@ impl ObserverRegistry {
         // A connection never moves into or out of a sealed run: the observers stay with
         // the run of the connection that made them.
         let seal = new_connection.fx_seal.as_ref();
-        let crosses = self.by_connection.get(&previous).is_some_and(|held| {
-            held.iter().any(|Held(observer)| {
-                let made = observer
-                    .observing()
-                    .session
-                    .and_then(|session| session.fx_seal.clone());
-                match (made.as_ref(), seal) {
-                    (None, None) => false,
-                    (Some(made), Some(seal)) => !Arc::ptr_eq(made, seal),
-                    _ => true,
-                }
-            })
+        let crosses = self.observing_for(previous).iter().any(|observer| {
+            let made = observer
+                .observing()
+                .session
+                .and_then(|session| session.fx_seal.clone());
+            match (made.as_ref(), seal) {
+                (None, None) => false,
+                (Some(made), Some(seal)) => !Arc::ptr_eq(made, seal),
+                _ => true,
+            }
         });
         if crosses {
             tracing::warn!(%previous, %connection, "Reattach across a sealed run boundary; ignoring");

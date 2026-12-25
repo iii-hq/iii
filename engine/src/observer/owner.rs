@@ -962,7 +962,7 @@ impl ObserverRegistry {
             self.naming.write().remove(&key);
         }
         if options.is_default() {
-            if let Some(entry) = self.by_function.get(&key) {
+            if let Some(entry) = self.function_entry(&key) {
                 *entry.options.write() = None;
                 *entry.args_plan.write() = None;
             }
@@ -1617,6 +1617,8 @@ impl ObserverRegistry {
         namespace: &str,
         function_id: &str,
     ) {
+        #[cfg(test)]
+        super::interleave::point();
         let key = (namespace.to_string(), function_id.to_string());
         let registered = change == FunctionChange::Registered;
 
@@ -2876,6 +2878,40 @@ mod tests {
         assert!(Arc::ptr_eq(&targeting, &a.target), "the target index's key");
         assert!(Arc::ptr_eq(&registry.get("b").unwrap(), &b));
         assert!(registry.get("d").is_none());
+    }
+
+    /// A list of the functions that waits for a lock of the observers holds
+    /// none of the registry: a thread that holds one may read the registry.
+    #[tokio::test]
+    async fn a_function_list_that_waits_for_the_observers_locks_no_function() {
+        use crate::{
+            observer::events::test_support, protocol::DEFAULT_NAMESPACE,
+            workers::engine_fn::EngineFunctionsWorker,
+        };
+        let engine = Arc::new(Engine::new());
+        for id in ["test::src", "test::dst"] {
+            let _ = test_support::capture(&engine, id);
+        }
+        let observer = engine_observer("a", "test::dst");
+        engine.observers.observe_as_engine(observer).unwrap();
+        let key = (DEFAULT_NAMESPACE.to_string(), "test::src".to_string());
+        let entry = engine.observers.function_entry(&key).unwrap();
+        let members = entry.observers.write();
+        let held = Arc::strong_count(&entry);
+        let list = EngineFunctionsWorker::new(engine.clone());
+        let handle = tokio::runtime::Handle::current();
+        let listing = std::thread::spawn(move || handle.block_on(list.list_function_summaries()));
+        // It has the entry, and waits for its members.
+        while Arc::strong_count(&entry) == held {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        let locked = engine.functions.functions.try_get_mut(&key).is_locked();
+        drop(members);
+        let rows = listing.join().unwrap();
+        assert!(!locked);
+        let row = rows.iter().find(|row| row.function_id == key.1).unwrap();
+        assert_eq!(row.observe.observer_count, 1);
     }
 
     /// Sets that count no field share one empty map; the first field

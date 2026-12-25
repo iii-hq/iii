@@ -5,8 +5,9 @@
 // See LICENSE and PATENTS files for details.
 
 //! An observer is in its function's active set before anybody hears that it
-//! is `active`: from then on a routed call finds it. Each test stops a change
-//! right before the set changes, by holding the lock that serializes it.
+//! is `active`: from then on a routed call finds it. These tests stop a change
+//! right before the set changes, by holding the lock that serializes it. The
+//! others, from [`at_point`] on, change what is registered during an `observe`.
 
 use std::{
     sync::Arc,
@@ -18,7 +19,8 @@ use tokio::{runtime::Handle, sync::mpsc};
 use uuid::Uuid;
 
 use super::{
-    Observer,
+    Deliver, EngineObserver, Observer,
+    engine_owned::no_args,
     events::{
         ON_OBSERVERS_CHANGED, register_engine_event_sources,
         test_support::{self, CURRENT_SDK},
@@ -27,6 +29,7 @@ use super::{
 };
 use crate::{
     engine::{Engine, InvocationKind, Outbound},
+    function::FunctionChange,
     protocol::{DEFAULT_NAMESPACE, Message, ObserverState},
     worker_connections::WorkerConnection,
 };
@@ -479,4 +482,243 @@ async fn the_active_of_an_observer_of_the_observers_is_told_after_it_joins() {
     let event = test_support::next(&mut events).await;
     let told = (&event["observer_id"], &event["state"]);
     assert_eq!(told, (&json!("last"), &json!("active")));
+}
+
+/// Runs `step` at the `n`th point of this thread from now on. In an `observe`
+/// the first is in `publish`, the second before it reads again whether the
+/// function and the target are registered, the third after that.
+fn at_point(n: usize, step: Box<dyn FnOnce()>) {
+    interleave::once(move || match n {
+        1 => step(),
+        _ => at_point(n - 1, step),
+    });
+}
+
+/// A worker that acks claims and registers the function after the observer
+/// joined it: the observer waits for the ack, and is not `active` before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_observer_of_a_function_that_registers_meanwhile_waits_for_the_ack() {
+    let engine = Arc::new(Engine::new());
+    let _ = test_support::capture(&engine, TARGET);
+    let (host, mut host_socket) = test_support::worker_with(&engine, CURRENT_SDK);
+    let host_id = host.id;
+    let (watcher, mut socket) = test_support::worker(&engine);
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (started, registering) = std::sync::mpsc::channel();
+    let register = {
+        let engine = engine.clone();
+        move || {
+            let key = (DEFAULT_NAMESPACE.to_string(), SOURCE.to_string());
+            engine
+                .function_owners
+                .insert(key.clone(), (host.id, InvocationKind::Regular));
+            let publishing = engine.clone();
+            let thread = on_a_thread(move || {
+                // Stops where it tells the observers of the function.
+                interleave::once(move || released.recv().unwrap());
+                let _ = test_support::capture(&publishing, SOURCE);
+                let observers = &publishing.observers;
+                observers.announce_registration(
+                    &publishing,
+                    &host,
+                    DEFAULT_NAMESPACE,
+                    SOURCE,
+                    None,
+                );
+            });
+            started.send(thread).unwrap();
+            wait_until("registered", || engine.observers.is_registered(&key));
+        }
+    };
+    at_point(2, Box::new(register));
+    observe(&engine, &watcher, "o-1").await;
+    let early = (told(&mut socket), routed(&engine));
+    release.send(()).unwrap();
+    registering.recv().unwrap().join().unwrap();
+    let late = (told(&mut socket), routed(&engine));
+    // Only the reason of `pending` may change.
+    let pending = |heard: &[Told]| heard.iter().all(|(_, _, s)| *s == ObserverState::Pending);
+    assert!(
+        pending(&early.0) && early.1 == 0 && pending(&late.0) && late.1 == 0,
+        "before its host hears of it: {early:?}, after: {late:?}"
+    );
+
+    let mut revision = None;
+    while let Ok(message) = host_socket.try_recv() {
+        if let Outbound::Protocol(Message::FunctionRegistered { revision: r, .. }) = message {
+            revision = Some(r);
+        }
+    }
+    let (namespace, revision) = (DEFAULT_NAMESPACE, revision.unwrap());
+    let observers = &engine.observers;
+    observers.observer_ack(host_id, namespace, SOURCE, None, "o-1", revision, None);
+    assert_eq!(told(&mut socket), [changed("o-1", ObserverState::Active)]);
+    assert_eq!(routed(&engine), 1);
+}
+
+/// The function, or the target, registers after `observe` read that it is not
+/// registered.
+#[tokio::test]
+async fn an_observer_whose_function_or_target_registers_after_the_read_goes_active() {
+    for (first, last) in [(TARGET, SOURCE), (SOURCE, TARGET)] {
+        let engine = Arc::new(Engine::new());
+        let _ = test_support::capture(&engine, first);
+        let (watcher, mut socket) = test_support::worker(&engine);
+        let registering = engine.clone();
+        let register = move || drop(test_support::capture(&registering, last));
+        at_point(3, Box::new(register));
+        observe(&engine, &watcher, "o-1").await;
+        let heard = [
+            result("o-1", ObserverState::Pending),
+            changed("o-1", ObserverState::Active),
+        ];
+        assert_eq!(told(&mut socket), heard, "{last} registered");
+        assert_eq!(routed(&engine), 1, "{last} registered");
+    }
+}
+
+/// It goes away after `observe` read that it is registered: since before the
+/// `observe`, or since a moment in which nothing found the observer.
+#[tokio::test]
+async fn an_observer_whose_function_or_target_goes_away_after_the_read_is_not_active() {
+    for (first, last) in [(TARGET, SOURCE), (SOURCE, TARGET)] {
+        for before in [true, false] {
+            let engine = Arc::new(Engine::new());
+            let _ = test_support::capture(&engine, first);
+            let (watcher, mut socket) = test_support::worker(&engine);
+            let removing = engine.clone();
+            let remove = move || removing.functions.remove(DEFAULT_NAMESPACE, last);
+            if before {
+                let _ = test_support::capture(&engine, last);
+                at_point(3, Box::new(remove));
+            } else {
+                let registering = engine.clone();
+                let hook = async move {
+                    let _ = test_support::capture(&registering, last);
+                    at_point(3, Box::new(remove));
+                };
+                *engine.observers.before_publish.lock().unwrap() = Some(Box::pin(hook));
+            }
+            observe(&engine, &watcher, "o-1").await;
+            let what = format!("{last} went away, registered before: {before}");
+            let heard = told(&mut socket);
+            // A target that was there once suspends it.
+            let expected = match before && last == TARGET {
+                true => ObserverState::Suspended,
+                false => ObserverState::Pending,
+            };
+            assert_eq!(heard.last().unwrap().2, expected, "{what}");
+            assert_eq!(routed(&engine), 0, "{what}");
+
+            let _ = test_support::capture(&engine, last);
+            let active = [changed("o-1", ObserverState::Active)];
+            assert_eq!(told(&mut socket), active, "{what}");
+            assert_eq!(routed(&engine), 1, "{what}");
+        }
+    }
+}
+
+/// The observers of the engine itself: the same.
+#[tokio::test]
+async fn an_engine_observer_whose_function_or_target_changes_after_the_read_follows_it() {
+    for (first, last) in [(TARGET, SOURCE), (SOURCE, TARGET)] {
+        for registers in [true, false] {
+            let engine = Arc::new(Engine::new());
+            let _ = test_support::capture(&engine, first);
+            let changing = engine.clone();
+            if !registers {
+                let _ = test_support::capture(&engine, last);
+            }
+            let change = move || match registers {
+                true => drop(test_support::capture(&changing, last)),
+                false => changing.functions.remove(DEFAULT_NAMESPACE, last),
+            };
+            at_point(3, Box::new(change));
+            let key = |id: &str| (DEFAULT_NAMESPACE.to_string(), id.to_string());
+            let request = EngineObserver {
+                id: "e-1".into(),
+                function: key(SOURCE),
+                args: no_args(),
+                filters: None,
+                target: key(TARGET),
+                deliver: Deliver::Payload,
+                metadata: None,
+            };
+            engine.observers.observe_as_engine(request).unwrap();
+            let observer = engine.observers.get("e-1").unwrap();
+            let found = (observer.state() == ObserverState::Active, routed(&engine));
+            let expected = (registers, usize::from(registers));
+            assert_eq!(found, expected, "{last} registers: {registers}");
+        }
+    }
+}
+
+/// Whoever comes first: the last state is the true one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_last_state_of_an_observer_says_whether_both_functions_are_registered() {
+    let engine = Arc::new(Engine::new());
+    let (watcher, mut socket) = test_support::worker(&engine);
+    for round in 0..400_u64 {
+        let id = format!("o-{round}");
+        let names = [format!("{SOURCE}-{round}"), format!("{TARGET}-{round}")];
+        let changing = names.clone().map(|name| {
+            let engine = engine.clone();
+            // It ends registered in two rounds of three.
+            let changes = 2 + (round + name.len() as u64) % 3;
+            on_a_thread(move || {
+                interleave::enable(round + 1);
+                for change in 0..changes {
+                    match change % 2 {
+                        0 => drop(test_support::capture(&engine, &name)),
+                        _ => engine.functions.remove(DEFAULT_NAMESPACE, &name),
+                    }
+                }
+            })
+        });
+        let request = test_support::request(&id, &names[0], &names[1], None);
+        let (observing, by) = (engine.clone(), watcher.id);
+        interleave::enable(round + 7);
+        observing
+            .observers
+            .observe(&observing, &watcher, request)
+            .await;
+        for thread in changing {
+            thread.join().unwrap();
+        }
+
+        let registered = names.each_ref().map(|name| {
+            let key = (DEFAULT_NAMESPACE.to_string(), name.clone());
+            engine.observers.is_registered(&key)
+        });
+        let expected = registered == [true, true];
+        let observer = engine.observers.get(&id).unwrap();
+        let active = observer.state() == ObserverState::Active;
+        assert_eq!(active, expected, "round {round}: {registered:?}");
+        let last = told(&mut socket).pop().unwrap();
+        assert_eq!(last.2, observer.state(), "round {round}");
+        engine.observers.unobserve(by, &id);
+    }
+}
+
+/// The end of an earlier registration, told late during the `observe`, does
+/// not hide the function that is there.
+#[tokio::test]
+async fn a_late_end_of_an_earlier_registration_hides_no_function() {
+    for late in [SOURCE, TARGET] {
+        let engine = Arc::new(Engine::new());
+        for id in [SOURCE, TARGET] {
+            let _ = test_support::capture(&engine, id);
+        }
+        let (watcher, _socket) = test_support::worker(&engine);
+        let telling = engine.clone();
+        let tell = move || {
+            let (ended, observers) = (FunctionChange::Unregistered, &telling.observers);
+            observers.on_function_change(ended, DEFAULT_NAMESPACE, late);
+        };
+        at_point(3, Box::new(tell));
+        observe(&engine, &watcher, "o-1").await;
+        let observer = engine.observers.get("o-1").unwrap();
+        assert_eq!(observer.state(), ObserverState::Active, "{late}");
+        assert_eq!(routed(&engine), 1, "{late}");
+    }
 }
