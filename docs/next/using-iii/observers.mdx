@@ -1298,6 +1298,13 @@ A call runs locally when all of these hold:
 5. The call does not set `dispatch: "remote"`.
 6. The call is fewer than 64 local calls deep. Deeper calls go through the engine.
 
+While the worker is disconnected, its local calls keep running. After a reconnect, a call to one of
+its own functions waits until the engine has confirmed the function on the new connection. If the
+new connection has no local dispatch, the call goes through the engine. It also does so without a
+confirmation, 5 seconds after the connection opened or after half the call's timeout, whichever
+comes first. A `Void` call returns at once and waits in the background. A call with a stream in its
+payload does not wait and goes through the engine.
+
 A local call returns the same result, error shape, and timeout as a remote one. The differences are
 in [Upgrading from 0.24.x](../upgrading/from-0-24-x#local-dispatch). To keep a function on the
 engine path:

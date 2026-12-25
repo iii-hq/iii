@@ -28,9 +28,11 @@ type callState struct {
 	// namespace, the one the engine registered it in.
 	local     bool
 	namespace string
-	observers []*Observer
-	deliver   DeliverHook
-	match     *MatchHook
+	// localEpoch is the connection whose functionregistered last decided local.
+	localEpoch uint64
+	observers  []*Observer
+	deliver    DeliverHook
+	match      *MatchHook
 	// index is the active observers by key, for a match hook by keys; nil otherwise.
 	index *keyIndex
 	// filters is the active observers by the equality conditions of their filters.

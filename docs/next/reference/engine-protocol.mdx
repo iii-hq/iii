@@ -1097,7 +1097,8 @@ function's full current observer set and whether the SDK may run the function in
 - `local_dispatch` is `true` when the engine's `observers.local_dispatch` is on, the connection may
   invoke the function itself, the session has no RBAC middleware or hosts the function privately,
   and its auth function returned no `caller_context`. Only then may the SDK run its own calls to the
-  function in-process.
+  function in-process. It holds for this connection: while disconnected the SDK keeps to the last
+  answer, and on a new connection such calls wait for the new `FunctionRegistered`.
 - The host must ack every observer listed, each with this message's `revision`, including the ones
   it already held before a re-registration: a new registration starts a new host relationship. The
   message replaces the set of observers the host holds for the function. An entry already held with

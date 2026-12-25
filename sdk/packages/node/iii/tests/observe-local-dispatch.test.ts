@@ -159,6 +159,166 @@ describe('the local path: when call() runs in-process (sdk.md §3)', () => {
   })
 })
 
+describe('a new connection decides local dispatch anew: calls wait for it', () => {
+  /** A worker back on a new connection, which has not confirmed `math::double` yet. */
+  async function reconnected(features?: string[] | 'legacy') {
+    fake.fakeClock()
+    const { sdk, socket } = worker()
+    const handler = vi.fn(async (input: { n: number }) => input.n * 2)
+    const ref = sdk.registerFunction('math::double', handler)
+    socket.open()
+    socket.deliver(functionRegistered('math::double'))
+    socket.drop()
+    await fake.elapse(20)
+    const next = fake.lastSocket()
+    expect(next).not.toBe(socket)
+    next.open(features ?? null)
+    return { sdk, ref, next, handler }
+  }
+
+  it('runs in-process once the new connection confirmed it, with the payload as it was passed', async () => {
+    const { sdk, next, handler } = await reconnected()
+    const payload = { n: 21 }
+    const call = sdk.call({ function_id: 'math::double', payload })
+    payload.n = 0
+    await settle()
+    expect(handler).not.toHaveBeenCalled()
+    next.deliver(functionRegistered('math::double'))
+    await expect(call).resolves.toBe(42)
+    expect(invokes(next)).toHaveLength(0)
+  })
+
+  it('goes to the engine when the new connection has no local dispatch', async () => {
+    const { sdk, next, handler } = await reconnected()
+    const call = sdk.call({ function_id: 'math::double', payload: { n: 21 } })
+    await settle()
+    expect(invokes(next)).toHaveLength(0)
+    next.deliver(functionRegistered('math::double', [], { local_dispatch: false }))
+    await settle()
+    const [sent] = invokes(next)
+    expect(sent).toMatchObject({ function_id: 'math::double', data: { n: 21 } })
+    next.deliver({
+      type: 'invocationresult',
+      invocation_id: sent?.invocation_id,
+      function_id: 'math::double',
+      result: 1,
+    })
+    await expect(call).resolves.toBe(1)
+    expect(handler).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    [
+      'refuses the function',
+      (next: ReturnType<typeof fake.lastSocket>) =>
+        next.deliver({
+          type: 'registrationrejected',
+          code: 'FUNCTION_NAMESPACE_CONFLICT',
+          namespace: 'default',
+          function_id: 'math::double',
+          owner_worker_id: 'other',
+        }),
+    ],
+    [
+      'has no observe.v1',
+      (next: ReturnType<typeof fake.lastSocket>) => next.deliver({ type: 'workerregistered', worker_id: 'worker-2' }),
+    ],
+  ])('goes to the engine when it %s', async (_name, answer) => {
+    const { sdk, next, handler } = await reconnected()
+    void sdk.call({ function_id: 'math::double', payload: { n: 21 } }).catch(() => undefined)
+    await settle()
+    answer(next)
+    await settle()
+    expect(invokes(next)).toHaveLength(1)
+    expect(handler).not.toHaveBeenCalled()
+  })
+
+  it('goes to the engine once the function was unregistered', async () => {
+    const { sdk, ref, next, handler } = await reconnected()
+    void sdk.call({ function_id: 'math::double', payload: { n: 21 } }).catch(() => undefined)
+    ref.unregister()
+    await settle()
+    expect(invokes(next)).toHaveLength(1)
+    expect(handler).not.toHaveBeenCalled()
+  })
+
+  it('runs in-process when the connection is gone before it answered', async () => {
+    const { sdk, next } = await reconnected()
+    const call = sdk.call({ function_id: 'math::double', payload: { n: 21 } })
+    await settle()
+    next.drop()
+    await expect(call).resolves.toBe(42)
+  })
+
+  it('goes to the engine when it stays silent for 5 s, and so do the calls after it', async () => {
+    const { sdk, next, handler } = await reconnected()
+    const call = () => sdk.call({ function_id: 'math::double', payload: { n: 21 }, timeoutMs: 60_000 })
+    void call().catch(() => undefined)
+    await fake.elapse(4_900)
+    expect(invokes(next)).toHaveLength(0)
+    await fake.elapse(200)
+    expect(invokes(next)).toHaveLength(1)
+    void call().catch(() => undefined)
+    expect(invokes(next)).toHaveLength(2) // at once
+    expect(handler).not.toHaveBeenCalled()
+    // A late confirmation counts.
+    next.deliver(functionRegistered('math::double'))
+    await expect(call()).resolves.toBe(42)
+  })
+
+  it('a call waits for half its timeout at most, and decides for itself alone', async () => {
+    const { sdk, next } = await reconnected()
+    const short = expect(
+      sdk.call({ function_id: 'math::double', payload: { n: 1 }, timeoutMs: 100 }),
+    ).rejects.toMatchObject({ code: 'TIMEOUT' })
+    const long = sdk.call({ function_id: 'math::double', payload: { n: 21 } })
+    await fake.elapse(60)
+    expect(invokes(next).map((f) => f.data)).toEqual([{ n: 1 }])
+    await fake.elapse(50)
+    await short
+    next.deliver(functionRegistered('math::double'))
+    await expect(long).resolves.toBe(42)
+    expect(invokes(next)).toHaveLength(1)
+  })
+
+  it('a call with a stream goes to the engine at once', async () => {
+    const { sdk, next, handler } = await reconnected()
+    const { InputStream } = await import('../src/index')
+    const body = InputStream.from(new Uint8Array([1, 2, 3]))
+    void sdk.call({ function_id: 'math::double', payload: { body } }).catch(() => undefined)
+    await settle()
+    // Its pipe is made on the engine first; the call follows.
+    expect(invokes(next).map((f) => f.function_id)).toEqual(['engine::channels::create'])
+    expect(handler).not.toHaveBeenCalled()
+  })
+
+  it('a void call returns at once and waits in the background', async () => {
+    const { sdk, next, handler } = await reconnected()
+    const payload = { n: 21 }
+    await expect(sdk.call({ function_id: 'math::double', payload, action: CallAction.Void() })).resolves.toBeUndefined()
+    payload.n = 0
+    expect(handler).not.toHaveBeenCalled()
+    next.deliver(functionRegistered('math::double'))
+    await settle()
+    expect(handler).toHaveBeenCalledTimes(1)
+    expect(handler.mock.calls[0]?.[0]).toEqual({ n: 21 })
+    expect(invokes(next)).toHaveLength(0)
+  })
+
+  it('keeps its caller while it waits', async () => {
+    const { sdk, next } = await reconnected()
+    sdk.registerFunction('math::outer', () => sdk.call({ function_id: 'math::double', payload: { n: 1 } }))
+    next.deliver({ type: 'invokefunction', invocation_id: 'outer-1', function_id: 'math::outer', data: {} })
+    await settle()
+    next.deliver(functionRegistered('math::double', [], { local_dispatch: false }))
+    await settle()
+    expect(invokes(next)[0]).toMatchObject({
+      function_id: 'math::double',
+      caller: { function_id: 'math::outer', invocation_id: 'outer-1' },
+    })
+  })
+})
+
 describe('value semantics, errors and timeouts: the same as the remote path', () => {
   it('a handler that mutates its input does not affect the caller, and the reverse', async () => {
     const { sdk, socket } = worker()

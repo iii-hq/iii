@@ -105,11 +105,11 @@ export function lastSocket(): FakeSocket {
 
 /**
  * Fakes the timers the SDK uses (reconnect backoff, reporter linger and stats,
- * invocation timeouts) and `Date`, but not `setImmediate`, so {@link settle}
+ * invocation timeouts), `Date` and `performance`, but not `setImmediate`, so {@link settle}
  * still lets pending promise chains run.
  */
 export function fakeClock(): void {
-  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] })
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date', 'performance'] })
 }
 
 /** Advances the fake clock, running what comes due. */

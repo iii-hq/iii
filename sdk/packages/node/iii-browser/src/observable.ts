@@ -289,6 +289,8 @@ export class FunctionObservers {
   confirmedEpoch = -1
   /** In-process dispatch: `functionregistered.local_dispatch` ∧ the `localDispatch` option. Survives a disconnect. */
   localDispatch = false
+  /** The connection (`epoch`) whose `functionregistered` last decided {@link localDispatch}. */
+  localDispatchEpoch = -1
   /** The namespace the engine registered the function in. */
   namespace?: string
   /** The highest revision received on this connection. */
@@ -431,6 +433,7 @@ export class FunctionObservers {
     this.confirmed = true
     this.releasedEpoch = undefined
     this.localDispatch = msg.local_dispatch && this.localDispatchOption && this.hasHandler
+    this.localDispatchEpoch = epoch
     this.namespace = msg.namespace
     this.revision = msg.revision
     const releases = this.releases

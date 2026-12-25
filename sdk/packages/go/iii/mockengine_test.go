@@ -27,6 +27,9 @@ import (
 // guarded by mu; OnReceive runs on the read goroutine, so a handler that wants to reply
 // uses the conn passed to it (do not block it indefinitely).
 type mockEngine struct {
+	// hold, when set, keeps the next upgrades waiting until it is closed: the worker is
+	// offline meanwhile.
+	hold   chan struct{}
 	server *httptest.Server
 	url    string
 
@@ -98,7 +101,11 @@ func (m *mockEngine) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	connIndex := len(m.handshakes)
 	m.handshakes = append(m.handshakes, handshake{uri: r.URL.RequestURI(), header: r.Header.Clone()})
+	hold := m.hold
 	m.mu.Unlock()
+	if hold != nil {
+		<-hold
+	}
 
 	conn, err := websocket.Accept(w, r, nil)
 	if err != nil {

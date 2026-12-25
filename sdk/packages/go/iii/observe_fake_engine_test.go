@@ -282,6 +282,23 @@ func (fe *fakeEngine) client(opts ...Option) *Client {
 	return c
 }
 
+// takeOffline drops c's connection and keeps c offline until the returned channel is
+// closed.
+func (fe *fakeEngine) takeOffline(c *Client) chan struct{} {
+	fe.t.Helper()
+	hold := make(chan struct{})
+	fe.m.mu.Lock()
+	fe.m.hold = hold
+	fe.m.mu.Unlock()
+	fe.m.closeActiveConnection()
+	waitUntil(fe.t, "offline", func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return c.conn == nil
+	})
+	return hold
+}
+
 // newClient is a client of this engine that is not connected yet, so a test can set
 // hooks and register functions first.
 func (fe *fakeEngine) newClient(opts ...Option) *Client {
