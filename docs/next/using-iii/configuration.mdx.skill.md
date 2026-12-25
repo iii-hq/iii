@@ -173,8 +173,11 @@ they can reach.
 
 SDKs register a worker's name in the background, so a call made right after connecting can reach
 the engine before the name does. A write that depends on the name then returns
-`REGISTRATION_PENDING`. Retry it. On a listener with `worker_name_conflict: wait`, this lasts until
-the connection that holds the name closes.
+`REGISTRATION_PENDING`. Retry it after a short delay. On a listener with
+`worker_name_conflict: wait`, this lasts until the connection that holds the name closes. For a
+connection that declares no namespace, the engine waits `registration_namespace_grace_ms` for the
+registration. A write that arrives later but still before the name returns `NOT_A_WRITER`, or
+`INVALID_WRITERS` for `self`.
 
 The list applies from the moment the store accepts it. If a memory-only override was already
 active, creating the entry with `register` or `ensure` keeps that override. The list governs

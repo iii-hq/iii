@@ -1342,9 +1342,12 @@ impl Engine {
         }
     }
 
-    /// Whether `worker_id` may still register: its `engine::workers::register`
-    /// has not arrived, or waits for a name another connection holds. The name
-    /// is stored before this turns false. In-process workers never wait.
+    /// Whether the engine still waits for `worker_id` to register: its
+    /// `engine::workers::register` has not arrived, or waits for a name another
+    /// connection holds. A registration that succeeds stores the name before
+    /// this turns false. It also turns false without a name when the register
+    /// is refused, or when the grace period ends, after which a late register
+    /// can still store one. In-process workers never wait.
     pub(crate) fn registration_pending(&self, worker_id: &Uuid) -> bool {
         matches!(
             self.namespace_states.get(worker_id).as_deref(),
