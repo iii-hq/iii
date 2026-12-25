@@ -701,13 +701,13 @@ pub async fn run_host_build(file: &crate::ComposeFile, key: &str) -> Result<()> 
         Ok(status) if status.success() => Ok(()),
         Ok(status) => Err(failed(
             &format!("EXIT_{}", exit_number(status)),
-            format!("`{command}` failed"),
+            "the command failed; its output is above".into(),
         )),
         Err(_) => {
             child.stop(STOP_GRACE).await;
             Err(failed(
                 "TIMED_OUT",
-                format!("`{command}` ran past scripts.build_timeout"),
+                "it ran past scripts.build_timeout".into(),
             ))
         }
     }
@@ -1707,6 +1707,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.code(), "BUILD_FAILED");
         assert!(error.to_string().contains("EXIT_3"), "{error}");
+        assert!(!error.to_string().contains("exit 3"), "{error}");
         // No engine runs during `iii build`.
         run_host_build(&compose("'echo \"[$III_URL]\" > url.txt'"), "api")
             .await
@@ -1728,6 +1729,7 @@ mod tests {
         .unwrap();
         let error = run_host_build(&file, "api").await.unwrap_err();
         assert!(error.to_string().contains("TIMED_OUT"), "{error}");
+        assert!(!error.to_string().contains("sleep 2"), "{error}");
         tokio::time::sleep(Duration::from_secs(3)).await;
         assert!(!dir.path().join("api/late.txt").exists());
     }

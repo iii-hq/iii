@@ -345,7 +345,8 @@ pub struct Container {
     /// What happens when this container fails to start or exits after it was
     /// ready.
     ///
-    /// `no` is the default. A failed first start settles immediately, while a
+    /// A container declaration wins over [`ComposeFile::restart_default`], as
+    /// a whole. `no` is the default. A failed first start settles immediately, while a
     /// run-time exit takes the container's transitive dependents down. Anything
     /// else asks Compose to try the container again, with backoff and a capped
     /// number of attempts.
@@ -398,6 +399,9 @@ pub struct ComposeFile {
     /// Fallback for containers that do not declare `required` themselves.
     /// Defaults to `false`.
     pub required_default: bool,
+    /// Fallback for containers that do not declare `restart` themselves.
+    /// Defaults to `no`.
+    pub restart_default: RestartConfig,
     /// Present when this Compose invocation owns the engine process. Absent
     /// projects must connect to an externally managed engine.
     pub engine: Option<EngineSpec>,
@@ -459,10 +463,7 @@ impl ComposeFile {
             message: err.to_string(),
         })?;
         let raw: RawComposeFile =
-            serde_yaml::from_str(&expanded).map_err(|err| ComposeError::Yaml {
-                path: path.clone(),
-                message: err.to_string(),
-            })?;
+            serde_yaml::from_str(&expanded).map_err(|err| shape_error(&path, err))?;
 
         let raw_containers = raw.containers.unwrap_or_default();
         if raw_containers.is_empty() && raw.engine.is_none() {
@@ -479,10 +480,7 @@ impl ComposeFile {
             .filter(|n| !n.is_empty())
             && let Err(reason) = crate::namespace::check(name)
         {
-            return Err(ComposeError::InvalidNamespace {
-                namespace: name.to_string(),
-                reason,
-            });
+            return Err(ComposeError::InvalidNamespace { reason });
         }
 
         let startup_timeout = file_duration(
@@ -492,6 +490,7 @@ impl ComposeFile {
         )?;
         let stop_timeout = file_duration("stop_timeout", &raw.stop_timeout, DEFAULT_STOP_TIMEOUT)?;
         let required_default = raw.required_default;
+        let restart_default = validate_restart("<restart_default>", &raw.restart_default)?;
         let engine = raw.engine.map(validate_engine).transpose()?;
 
         let mut containers = IndexMap::with_capacity(raw_containers.len());
@@ -513,6 +512,7 @@ impl ComposeFile {
                     &base_dir,
                     startup_timeout,
                     required_default,
+                    &restart_default,
                 )?,
             );
         }
@@ -524,6 +524,7 @@ impl ComposeFile {
             startup_timeout,
             stop_timeout,
             required_default,
+            restart_default,
             engine,
             containers,
         };
@@ -657,10 +658,7 @@ pub fn parse_engine_section(text: &str, path: &Path) -> Result<Option<EngineSpec
     let mut engine_document = serde_yaml::Value::Mapping(engine_document);
     crate::interpolate::expand_tree(&mut engine_document, path, &|name| std::env::var(name).ok())?;
     let raw: RawEngineOnly =
-        serde_yaml::from_value(engine_document).map_err(|err| ComposeError::Yaml {
-            path: path.to_path_buf(),
-            message: err.to_string(),
-        })?;
+        serde_yaml::from_value(engine_document).map_err(|err| shape_error(path, err))?;
     raw.engine.map(validate_engine).transpose()
 }
 
@@ -680,6 +678,23 @@ fn expanded_document(text: &str, path: &Path) -> Result<serde_yaml::Value> {
         })?;
     crate::interpolate::expand_tree(&mut document, path, &|name| std::env::var(name).ok())?;
     Ok(document)
+}
+
+/// serde quotes the string it refused, which in an expanded document may hold an environment
+/// value. It escapes the quotes inside that string, so the last `", expected ` is its own.
+/// Matched loosely on purpose: a cut too wide garbles a message, a cut too narrow shows a value.
+fn shape_error(path: &Path, error: serde_yaml::Error) -> ComposeError {
+    let mut message = error.to_string();
+    if let Some(at) = message.find("string \"")
+        && let Some(end) = message.rfind("\", expected ")
+        && at < end
+    {
+        message.replace_range(at + "string".len()..=end, "");
+    }
+    ComposeError::Yaml {
+        path: path.to_path_buf(),
+        message,
+    }
 }
 
 /// A container key names directories, `.iii/build/<key>` and `.iii/workers/<key>` beside the
@@ -769,16 +784,15 @@ pub(crate) fn effective_container(
         path: file.path.clone(),
         message: error.to_string(),
     })?;
-    let raw: RawContainer = serde_yaml::from_str(&text).map_err(|error| ComposeError::Yaml {
-        path: file.path.clone(),
-        message: error.to_string(),
-    })?;
+    let raw: RawContainer =
+        serde_yaml::from_str(&text).map_err(|error| shape_error(&file.path, error))?;
     validate_container(
         &new.key,
         &raw,
         &file.base_dir,
         file.startup_timeout,
         file.required_default,
+        &file.restart_default,
     )
 }
 
@@ -788,6 +802,7 @@ fn validate_container(
     base_dir: &Path,
     file_startup_timeout: Duration,
     required_default: bool,
+    restart_default: &RestartConfig,
 ) -> Result<Container> {
     let worker = parse_worker_source(key, &raw.worker, base_dir)?;
     let is_package = matches!(worker, WorkerSource::Package { .. });
@@ -830,7 +845,7 @@ fn validate_container(
                 Some(value) => {
                     parse_duration(value).ok_or_else(|| ComposeError::InvalidDuration {
                         container: key.to_string(),
-                        value: value.clone(),
+                        field: "scripts.pre_run_timeout",
                     })?
                 }
             };
@@ -839,7 +854,7 @@ fn validate_container(
                 Some(value) => {
                     parse_duration(value).ok_or_else(|| ComposeError::InvalidDuration {
                         container: key.to_string(),
-                        value: value.clone(),
+                        field: "scripts.build_timeout",
                     })?
                 }
             };
@@ -883,7 +898,7 @@ fn validate_container(
         None => file_startup_timeout,
         Some(value) => parse_duration(value).ok_or_else(|| ComposeError::InvalidDuration {
             container: key.to_string(),
-            value: value.clone(),
+            field: "startup_timeout",
         })?,
     };
 
@@ -908,7 +923,10 @@ fn validate_container(
             .collect(),
         startup_timeout,
         required: raw.required.unwrap_or(required_default),
-        restart: validate_restart(key, &raw.restart)?,
+        restart: match &raw.restart {
+            Some(restart) => validate_restart(key, restart)?,
+            None => restart_default.clone(),
+        },
     })
 }
 
@@ -929,7 +947,6 @@ fn validate_base_image(
     if image.is_empty() || image.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(ComposeError::InvalidBaseImage {
             container: key.to_string(),
-            value: image.clone(),
         });
     }
     let on_host = [
@@ -945,16 +962,11 @@ fn validate_base_image(
         ),
     ]
     .into_iter()
-    .find_map(|(script, command, in_vm)| {
-        command
-            .filter(|command| !in_vm(command))
-            .map(|command| (script, command))
-    });
-    if let Some((script, command)) = on_host {
+    .find_map(|(script, command, in_vm)| command.filter(|command| !in_vm(command)).map(|_| script));
+    if let Some(script) = on_host {
         return Err(ComposeError::BaseImageWithoutVm {
             container: key.to_string(),
             script,
-            command: command.clone(),
         });
     }
     Ok(Some(image.clone()))
@@ -965,20 +977,30 @@ fn validate_restart(key: &str, raw: &RawRestart) -> Result<RestartConfig> {
         RawRestart::Condition(condition) => Ok((*condition).into()),
         RawRestart::Config(raw) => Ok(RestartConfig {
             condition: raw.condition,
-            delay: restart_duration(key, &raw.delay, DEFAULT_RESTART_DELAY)?,
-            max_delay: restart_duration(key, &raw.max_delay, DEFAULT_RESTART_MAX_DELAY)?,
+            delay: restart_duration(key, "restart.delay", &raw.delay, DEFAULT_RESTART_DELAY)?,
+            max_delay: restart_duration(
+                key,
+                "restart.max_delay",
+                &raw.max_delay,
+                DEFAULT_RESTART_MAX_DELAY,
+            )?,
             max_attempts: raw.max_attempts.unwrap_or(DEFAULT_RESTART_MAX_ATTEMPTS),
-            window: restart_duration(key, &raw.window, DEFAULT_RESTART_WINDOW)?,
+            window: restart_duration(key, "restart.window", &raw.window, DEFAULT_RESTART_WINDOW)?,
         }),
     }
 }
 
-fn restart_duration(key: &str, raw: &Option<String>, default: Duration) -> Result<Duration> {
+fn restart_duration(
+    key: &str,
+    field: &'static str,
+    raw: &Option<String>,
+    default: Duration,
+) -> Result<Duration> {
     match raw {
         None => Ok(default),
         Some(value) => parse_duration(value).ok_or_else(|| ComposeError::InvalidDuration {
             container: key.to_string(),
-            value: value.clone(),
+            field,
         }),
     }
 }
@@ -1186,12 +1208,12 @@ pub(crate) fn parse_env_file(text: &str) -> Vec<(String, String)> {
 }
 
 /// Parses a file-level duration, which has no container to blame in the error.
-fn file_duration(field: &str, raw: &Option<String>, default: Duration) -> Result<Duration> {
+fn file_duration(field: &'static str, raw: &Option<String>, default: Duration) -> Result<Duration> {
     match raw {
         None => Ok(default),
         Some(value) => parse_duration(value).ok_or_else(|| ComposeError::InvalidDuration {
             container: format!("<{field}>"),
-            value: value.clone(),
+            field,
         }),
     }
 }
@@ -1201,7 +1223,6 @@ fn parse_worker_source(key: &str, value: &str, base_dir: &Path) -> Result<Worker
         if rest.is_empty() {
             return Err(ComposeError::UnsupportedWorkerSource {
                 container: key.to_string(),
-                source_uri: value.to_string(),
             });
         }
         return Ok(WorkerSource::Path {
@@ -1213,7 +1234,6 @@ fn parse_worker_source(key: &str, value: &str, base_dir: &Path) -> Result<Worker
         if rest.is_empty() {
             return Err(ComposeError::UnsupportedWorkerSource {
                 container: key.to_string(),
-                source_uri: value.to_string(),
             });
         }
         if let Some(reason) = crate::registry::scoped_reference_problem(rest) {
@@ -1228,7 +1248,6 @@ fn parse_worker_source(key: &str, value: &str, base_dir: &Path) -> Result<Worker
     }
     Err(ComposeError::UnsupportedWorkerSource {
         container: key.to_string(),
-        source_uri: value.to_string(),
     })
 }
 
@@ -1295,6 +1314,11 @@ struct RawComposeFile {
     #[serde(default)]
     #[schemars(default)]
     required_default: bool,
+    /// Fallback for containers that omit `restart`: a policy, or a mapping
+    /// with its limits. A container's own `restart` replaces it as a whole.
+    #[serde(default)]
+    #[schemars(default)]
+    restart_default: RawRestart,
     #[serde(default)]
     engine: Option<RawEngineSpec>,
     #[serde(default, deserialize_with = "deserialize_optional_unique_map")]
@@ -1466,12 +1490,17 @@ pub(crate) struct RawContainer {
     )]
     #[schemars(with = "bool")]
     required: Option<bool>,
-    /// Absent means `no`: a file written before this field existed keeps the
+    /// Absent inherits the file's `restart_default`, which is `no` when the
+    /// file declares none: one written before these fields existed keeps the
     /// behaviour it was written against, which is that a ready container that
     /// exits stays down.
-    #[serde(default)]
-    #[schemars(default)]
-    restart: RawRestart,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_restart",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "RawRestart")]
+    restart: Option<RawRestart>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -1506,6 +1535,17 @@ where
     D: serde::Deserializer<'de>,
 {
     bool::deserialize(deserializer).map(Some)
+}
+
+/// Keeps an explicit `restart: null` an error, as it was before the field
+/// could be absent.
+fn deserialize_optional_restart<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<RawRestart>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    RawRestart::deserialize(deserializer).map(Some)
 }
 
 /// A container's `runtime:`.
@@ -1916,6 +1956,19 @@ containers:
     }
 
     #[test]
+    fn worker_compose_schema_exposes_restart_inheritance() {
+        let schema = worker_compose_schema_json();
+        let container = &schema["definitions"]["RawContainer"]["properties"]["restart"];
+
+        assert_eq!(
+            schema["properties"]["restart_default"]["default"].as_str(),
+            Some("no")
+        );
+        assert!(container.is_object());
+        assert!(container.get("default").is_none());
+    }
+
+    #[test]
     fn empty_env_file_merge_reports_final_source_and_preserves_precedence() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().join("base.env");
@@ -1990,6 +2043,27 @@ containers:
             let container = test_container(vec![path]);
             assert_eq!(container.resolve_user_env("api").unwrap_err().code(), code);
         }
+    }
+
+    #[test]
+    fn an_added_container_of_the_wrong_shape_never_quotes_an_expanded_value() {
+        let file = ComposeFile::parse("containers: {a: {worker: path://.}}", "/srv/app/c.yaml");
+        let new = crate::edit::NewContainer {
+            key: "api".into(),
+            source: crate::edit::Source::Path {
+                path: "./api".into(),
+            },
+            start_after: Vec::new(),
+            fields: serde_yaml::from_str("required: ${CARGO_PKG_NAME}").unwrap(),
+        };
+        let error = effective_container(&file.unwrap(), &new).unwrap_err();
+        assert_eq!(error.code(), "INVALID_COMPOSE_FILE");
+        let message = error.to_string();
+        assert!(
+            message.contains("required: invalid type: string, expected"),
+            "{message}"
+        );
+        assert!(!message.contains("iii-compose"), "{message}");
     }
 
     fn test_container(env_file: Vec<PathBuf>) -> Container {

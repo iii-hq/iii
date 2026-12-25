@@ -286,7 +286,6 @@ fn source_for_worker(compose_file: &Path, container: &str, worker: &str) -> Resu
     }
     Err(ComposeError::UnsupportedWorkerSource {
         container: container.to_string(),
-        source_uri: worker.to_string(),
     })
 }
 

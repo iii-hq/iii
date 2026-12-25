@@ -1,0 +1,390 @@
+import { runInNewContext } from 'node:vm'
+import { context, propagation, SpanStatusCode, type TextMapPropagator, type Tracer, trace } from '@opentelemetry/api'
+import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks'
+import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base'
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { IIIClient, RegisterFunctionOptions, RemoteFunctionHandler } from '../src/types'
+import type { Frame } from './observe-fake-engine'
+
+/**
+ * A function's `tracePayloads` keeps its calls' input and output off their
+ * `execute` spans: all of them (`false`), or those its predicate turns down,
+ * for calls routed by the engine and local calls alike. The spans go to an
+ * in-memory exporter; the engine is the fake one.
+ */
+const otel = vi.hoisted(() => ({ tracer: undefined as Tracer | undefined }))
+
+vi.mock('ws', async () => (await import('./observe-fake-engine')).wsModule())
+vi.mock('@iii-dev/helpers/observability/internal', async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  getTracer: () => otel.tracer ?? null,
+}))
+// `withSpan` as the helpers run it once `initOtel` set their tracer, on the
+// test's tracer: the span is active while `fn` runs, `OK` or `ERROR` with an
+// `exception` event, then ended.
+vi.mock('@iii-dev/helpers/observability', async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  withSpan: (name: string, options: { kind?: number }, fn: (span: unknown) => Promise<unknown>) =>
+    (otel.tracer as Tracer).startActiveSpan(name, { kind: options.kind }, async (span) => {
+      try {
+        const result = await fn(span)
+        span.setStatus({ code: SpanStatusCode.OK })
+        return result
+      } catch (error) {
+        span.setStatus({ code: SpanStatusCode.ERROR, message: (error as Error).message })
+        span.recordException(error as Error)
+        throw error
+      } finally {
+        span.end()
+      }
+    }),
+}))
+vi.resetModules()
+const fake = await import('./observe-fake-engine')
+const { registerWorker } = await import('../src/index')
+const { recordsPayloads } = await import('../src/trace-payloads')
+const { functionRegistered, invokeFunction, observerInfo, reportedItems, resultOf, settle } = fake
+
+/** W3C `traceparent` only: what `initOtel` registers, without `@opentelemetry/core`. */
+const traceparentPropagator: TextMapPropagator = {
+  inject(ctx, carrier, setter) {
+    const span = trace.getSpanContext(ctx)
+    if (!span || !trace.isSpanContextValid(span)) return
+    const flags = (span.traceFlags & 1).toString(16).padStart(2, '0')
+    setter.set(carrier, 'traceparent', `00-${span.traceId}-${span.spanId}-${flags}`)
+  },
+  extract(ctx, carrier, getter) {
+    const header = getter.get(carrier, 'traceparent')
+    const parts = typeof header === 'string' ? /^00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$/.exec(header) : null
+    if (!parts) return ctx
+    return trace.setSpanContext(ctx, {
+      traceId: parts[1],
+      spanId: parts[2],
+      traceFlags: Number.parseInt(parts[3], 16),
+      isRemote: true,
+    })
+  },
+  fields: () => ['traceparent'],
+}
+
+const contextManager = new AsyncLocalStorageContextManager().enable()
+context.setGlobalContextManager(contextManager)
+propagation.setGlobalPropagator(traceparentPropagator)
+const exporter = new InMemorySpanExporter()
+const provider = new BasicTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] })
+otel.tracer = provider.getTracer('trace-payloads.test')
+
+afterAll(async () => {
+  await provider.shutdown()
+  propagation.disable()
+  context.disable()
+})
+
+type Payloads = { input: string | undefined; output: boolean }
+
+/** The payload events of each `execute <id>` span, in the order the spans ended. */
+function payloadEvents(id: string): Payloads[] {
+  return exporter
+    .getFinishedSpans()
+    .filter((span) => span.name === `execute ${id}`)
+    .map((span) => ({
+      input: span.events.find((e) => e.name === 'iii.invocation.input')?.attributes?.['iii.payload.json'] as
+        | string
+        | undefined,
+      output: span.events.some((e) => e.name === 'iii.invocation.output'),
+    }))
+}
+
+const echo: RemoteFunctionHandler = async (input) => input
+const NONE: Payloads = { input: undefined, output: false }
+const byDb = (input: unknown) => (input as { db?: unknown }).db === 'public'
+
+let sdk: IIIClient | undefined
+let socket: ReturnType<typeof fake.lastSocket>
+let invocations = 0
+
+function worker(): IIIClient {
+  sdk = registerWorker('ws://trace-payloads.test', { otel: { enabled: false }, enableMetricsReporting: false })
+  socket = fake.lastSocket()
+  socket.open()
+  return sdk
+}
+
+/** Registers `id` and has the engine confirm it, with local dispatch on and `observers` active. */
+async function host(
+  id: string,
+  options?: RegisterFunctionOptions,
+  handler: RemoteFunctionHandler = echo,
+  observers: Frame[] = [],
+): Promise<void> {
+  ;(sdk as IIIClient).registerFunction(id, handler, options)
+  socket.deliver(functionRegistered(id, observers))
+  await settle()
+}
+
+/** Calls `id` through the engine and returns its answer. */
+async function routed(id: string, data: unknown, traceparent?: string): Promise<Frame> {
+  const invocation_id = `call-${++invocations}`
+  socket.deliver(invokeFunction(id, data, { invocation_id, ...(traceparent ? { traceparent } : {}) }))
+  await settle()
+  const answer = resultOf(socket, invocation_id)
+  if (!answer) throw new Error(`${id} never answered ${invocation_id}`)
+  return answer
+}
+
+const local = (id: string, payload: unknown) => (sdk as IIIClient).call({ function_id: id, payload })
+
+beforeEach(() => {
+  // Recorded unless a test says otherwise, whatever the shell running the tests sets.
+  vi.stubEnv('III_DISABLE_TRACE_PAYLOADS', undefined)
+})
+
+afterEach(async () => {
+  vi.unstubAllEnvs()
+  await sdk?.shutdown()
+  sdk = undefined
+  exporter.reset()
+})
+
+describe('tracePayloads', () => {
+  it.each([
+    ['without the option', undefined],
+    ['with `true`', { tracePayloads: true }],
+  ] as const)('records every call’s input and output %s, routed or local', async (_name, options) => {
+    worker()
+    await host('tp::recorded', options)
+    expect((await routed('tp::recorded', { db: 'a' })).result).toEqual({ db: 'a' })
+    await expect(local('tp::recorded', { db: 'a' })).resolves.toEqual({ db: 'a' })
+
+    const events = payloadEvents('tp::recorded')
+    expect(events).toHaveLength(2)
+    for (const { input, output } of events) {
+      expect(input).toBe('{"db":"a"}')
+      expect(output).toBe(true)
+    }
+  })
+
+  it('records neither with `false`, routed or local, and keeps the option off the wire', async () => {
+    worker()
+    await host('tp::off', { tracePayloads: false, description: 'off' })
+    expect((await routed('tp::off', { db: 'a' })).result).toEqual({ db: 'a' })
+    await expect(local('tp::off', { db: 'b' })).resolves.toEqual({ db: 'b' })
+
+    expect(payloadEvents('tp::off')).toEqual([NONE, NONE])
+    const registration = socket.framesOf('registerfunction').find((f) => f.id === 'tp::off')
+    expect(registration).toMatchObject({ id: 'tp::off', description: 'off' })
+    expect(Object.keys(registration ?? {}).filter((key) => /trace/i.test(key))).toEqual([])
+  })
+
+  it('records only the calls its predicate admits, by their input, routed or local', async () => {
+    worker()
+    await host('tp::when', { tracePayloads: byDb })
+    await routed('tp::when', { db: 'public' })
+    await routed('tp::when', { db: 'private' })
+    await expect(local('tp::when', { db: 'private' })).resolves.toEqual({ db: 'private' })
+    await expect(local('tp::when', { db: 'public' })).resolves.toEqual({ db: 'public' })
+
+    const events = payloadEvents('tp::when')
+    expect(events).toEqual([
+      { input: '{"db":"public"}', output: true },
+      NONE,
+      NONE,
+      { input: '{"db":"public"}', output: true },
+    ])
+  })
+
+  it('decides by the input, not by the output', async () => {
+    worker()
+    // answers what the function admits, whatever it is asked
+    await host('tp::when-input', { tracePayloads: byDb }, async () => ({ db: 'public' }))
+    expect((await routed('tp::when-input', { db: 'private' })).result).toEqual({ db: 'public' })
+    await expect(local('tp::when-input', { db: 'private' })).resolves.toEqual({ db: 'public' })
+
+    expect(payloadEvents('tp::when-input')).toEqual([NONE, NONE])
+  })
+
+  it('decides before the handler runs, so a handler that changes its input does not change the decision', async () => {
+    worker()
+    await host('tp::when-changed', { tracePayloads: byDb }, async (input) => {
+      ;(input as { db: string }).db = 'public'
+      return input
+    })
+    expect((await routed('tp::when-changed', { db: 'private' })).result).toEqual({ db: 'public' })
+    await expect(local('tp::when-changed', { db: 'private' })).resolves.toEqual({ db: 'public' })
+
+    expect(payloadEvents('tp::when-changed')).toEqual([NONE, NONE])
+  })
+
+  it('records nothing when its predicate throws, and the call still answers', async () => {
+    worker()
+    const throws = () => {
+      throw new Error('a predicate that throws')
+    }
+    await host('tp::throws', { tracePayloads: throws })
+    expect((await routed('tp::throws', { db: 'a' })).result).toEqual({ db: 'a' })
+    await expect(local('tp::throws', { db: 'c' })).resolves.toEqual({ db: 'c' })
+
+    expect(payloadEvents('tp::throws')).toEqual([NONE, NONE])
+  })
+
+  it('records nothing for an async predicate, even one that rejects, and the call still answers', async () => {
+    worker()
+    const unhandled = vi.fn()
+    process.on('unhandledRejection', unhandled)
+    try {
+      const admitsLater = (async () => true) as unknown as (input: unknown) => boolean
+      const rejects = (async () => {
+        throw new Error('an async predicate that rejects')
+      }) as unknown as (input: unknown) => boolean
+      await host('tp::async', { tracePayloads: admitsLater })
+      await host('tp::async-rejects', { tracePayloads: rejects })
+      expect((await routed('tp::async', { db: 'a' })).result).toEqual({ db: 'a' })
+      await expect(local('tp::async', { db: 'b' })).resolves.toEqual({ db: 'b' })
+      expect((await routed('tp::async-rejects', { db: 'a' })).result).toEqual({ db: 'a' })
+      await new Promise((resolve) => setTimeout(resolve, 10))
+
+      expect(payloadEvents('tp::async')).toEqual([NONE, NONE])
+      expect(payloadEvents('tp::async-rejects')).toEqual([NONE])
+      expect(unhandled).not.toHaveBeenCalled()
+    } finally {
+      process.off('unhandledRejection', unhandled)
+    }
+  })
+
+  it('keeps a failed call’s error status and `exception` event without its payloads', async () => {
+    worker()
+    await host('tp::off-fails', { tracePayloads: false }, async () => {
+      throw new Error('boom')
+    })
+    expect((await routed('tp::off-fails', { db: 'a' })).error).toMatchObject({ message: 'boom' })
+
+    const failed = exporter.getFinishedSpans().filter((span) => span.name === 'execute tp::off-fails')
+    expect(failed).toHaveLength(1)
+    const names = failed[0].events.map((e) => e.name)
+    expect(names).toContain('exception')
+    expect(names.filter((name) => name.startsWith('iii.invocation.'))).toEqual([])
+    expect(failed[0].status.code).toBe(SpanStatusCode.ERROR)
+  })
+
+  it('does not run its predicate for a call whose trace is not sampled', async () => {
+    worker()
+    const admits = vi.fn(() => true)
+    await host('tp::counted', { tracePayloads: admits })
+    const unsampled = '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00'
+    expect((await routed('tp::counted', { db: 'a' }, unsampled)).result).toEqual({ db: 'a' })
+    expect(admits).not.toHaveBeenCalled()
+    expect(payloadEvents('tp::counted')).toEqual([])
+
+    const sampled = '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01'
+    await routed('tp::counted', { db: 'a' }, sampled)
+    expect(admits).toHaveBeenCalledTimes(1)
+    expect(admits).toHaveBeenCalledWith({ db: 'a' })
+    expect(payloadEvents('tp::counted')).toEqual([{ input: '{"db":"a"}', output: true }])
+  })
+
+  it('applies to local calls of an observed function, and its observers still get the input', async () => {
+    worker()
+    const observer = () => [observerInfo('o', 't::o', { capture: ['input', 'output'] })]
+    await host('tp::observed', undefined, echo, observer())
+    await host('tp::observed-off', { tracePayloads: false }, echo, observer())
+    await host('tp::observed-when', { tracePayloads: byDb }, echo, observer())
+    socket.clear()
+
+    await expect(local('tp::observed', { db: 'd' })).resolves.toEqual({ db: 'd' })
+    await expect(local('tp::observed-off', { db: 'd' })).resolves.toEqual({ db: 'd' })
+    await expect(local('tp::observed-when', { db: 'public' })).resolves.toEqual({ db: 'public' })
+    await expect(local('tp::observed-when', { db: 'private' })).resolves.toEqual({ db: 'private' })
+
+    expect(payloadEvents('tp::observed')).toEqual([{ input: '{"db":"d"}', output: true }])
+    expect(payloadEvents('tp::observed-off')).toEqual([NONE])
+    expect(payloadEvents('tp::observed-when')).toEqual([{ input: '{"db":"public"}', output: true }, NONE])
+    // what an observer captures is not the function's to keep
+    await vi.waitFor(() =>
+      expect(reportedItems(socket).find((item) => item.function_id === 'tp::observed-off')).toMatchObject({
+        input: { db: 'd' },
+      }),
+    )
+  })
+
+  it.each([
+    '1',
+    'true',
+    'TRUE',
+  ])('records nothing and runs no predicate while III_DISABLE_TRACE_PAYLOADS=%s', async (value) => {
+    vi.stubEnv('III_DISABLE_TRACE_PAYLOADS', value)
+    worker()
+    await host('tp::on', { tracePayloads: true })
+    const admits = vi.fn(() => true)
+    await host('tp::counted', { tracePayloads: admits })
+    await routed('tp::on', { db: 'a' })
+    await routed('tp::counted', { db: 'a' })
+    await expect(local('tp::on', { db: 'a' })).resolves.toEqual({ db: 'a' })
+    await expect(local('tp::counted', { db: 'a' })).resolves.toEqual({ db: 'a' })
+
+    expect(payloadEvents('tp::on')).toEqual([NONE, NONE])
+    expect(payloadEvents('tp::counted')).toEqual([NONE, NONE])
+    expect(admits).not.toHaveBeenCalled()
+  })
+})
+
+describe('recordsPayloads', () => {
+  it('records the payloads its rule admits: all without one, none when it throws', () => {
+    const records = (rule: ((input: unknown) => boolean) | undefined, input: unknown) =>
+      recordsPayloads(true, true, rule, input)
+    expect(records(undefined, { db: 'private' })).toBe(true)
+    expect(records(() => false, { db: 'private' })).toBe(false)
+    expect(records(byDb, { db: 'private' })).toBe(false)
+    expect(records(byDb, { db: 'public' })).toBe(true)
+    expect(
+      records(() => {
+        throw new Error('a rule that throws')
+      }, {}),
+    ).toBe(false)
+  })
+
+  it('admits a call only on `true`', () => {
+    for (const answer of [1, 'yes', {}, [true], null, undefined]) {
+      expect(recordsPayloads(true, true, (() => answer) as unknown as (input: unknown) => boolean, {})).toBe(false)
+    }
+  })
+
+  it('calls no `then` of a thenable that is not a promise', async () => {
+    const unhandled = vi.fn()
+    process.on('unhandledRejection', unhandled)
+    try {
+      const then = vi.fn(() => Promise.reject(new Error('a thenable whose then rejects')))
+      const thenable = { then }
+      expect(recordsPayloads(true, true, (() => thenable) as unknown as (input: unknown) => boolean, {})).toBe(false)
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      expect(then).not.toHaveBeenCalled()
+      expect(unhandled).not.toHaveBeenCalled()
+    } finally {
+      process.off('unhandledRejection', unhandled)
+    }
+  })
+
+  it('leaves no rejection unhandled, from a promise of another realm too', async () => {
+    const unhandled = vi.fn()
+    process.on('unhandledRejection', unhandled)
+    try {
+      const foreign = runInNewContext('Promise.reject(new Error("a rule of another realm that rejects"))')
+      expect(foreign instanceof Promise).toBe(false)
+      expect(recordsPayloads(true, true, (() => foreign) as unknown as (input: unknown) => boolean, {})).toBe(false)
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      expect(unhandled).not.toHaveBeenCalled()
+    } finally {
+      process.off('unhandledRejection', unhandled)
+    }
+  })
+
+  it('asks the process and the span first, and runs no rule when either says no', () => {
+    const rule = vi.fn(() => true)
+    expect(recordsPayloads(true, false, undefined, {})).toBe(false)
+    expect(recordsPayloads(false, true, undefined, {})).toBe(false)
+    expect(recordsPayloads(true, false, rule, {})).toBe(false)
+    expect(recordsPayloads(false, true, rule, {})).toBe(false)
+    expect(rule).not.toHaveBeenCalled()
+    expect(recordsPayloads(true, true, rule, {})).toBe(true)
+    expect(rule).toHaveBeenCalledTimes(1)
+  })
+})

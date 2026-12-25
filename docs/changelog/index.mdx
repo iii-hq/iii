@@ -20,6 +20,16 @@ type: "reference"
 
   In Rust, add `worker_names: None` to existing `AuthResult` struct literals to preserve their
   previous behavior.
+
+  ## `compose::update-check` shows what an update would move
+
+  `compose::update-check` takes the `file`, `worker`, and `workers` of `compose::update` and answers
+  what that update would do, without doing it: for each worker the version in the lock, the version
+  it would get, the selector the file would declare, and why a worker stays (`current`, `pinned`,
+  `path`, `not_requested`, `unreached`), and whether the update would write the file or the lock
+  and restart the project. It resolves through the same steps as the update, then writes,
+  downloads, and restarts nothing. See
+  [Checking an update](/next/using-iii/compose#checking-an-update).
 </Update>
 
 <Update label="0.28.1" description="December 22, 2026">
