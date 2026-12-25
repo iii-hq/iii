@@ -200,7 +200,7 @@ func (c *Client) invokeLocal(ctx context.Context, fn registeredFunction, st *cal
 	void := req.Action != nil && req.Action.Type == "void"
 	run := func() outcome {
 		started := time.Now()
-		return c.runInvocation(hctx, fn.handler, input, !private, streamCall{answered: !void}, func(ctx context.Context, handler outcome) outcome {
+		return c.runInvocation(hctx, fn, input, !private, streamCall{answered: !void}, func(ctx context.Context, handler outcome) outcome {
 			duration := time.Since(started)
 			c.reporter.recordLocal(functionID, handler.errBody == nil, float64(duration)/float64(time.Millisecond))
 			if !delivering {

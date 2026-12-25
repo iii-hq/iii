@@ -8,6 +8,16 @@ type: "reference"
 <Visibility for="humans">
 
 <Update label="Unreleased" description="Next release">
+  ## `compose::update-check` shows what an update would move
+
+  `compose::update-check` takes the `file`, `worker`, and `workers` of `compose::update` and answers
+  what that update would do, without doing it: for each worker the version in the lock, the version
+  it would get, the selector the file would declare, and why a worker stays (`current`, `pinned`,
+  `path`, `not_requested`, `unreached`), and whether the update would write the file or the lock
+  and restart the project. It resolves through the same steps as the update, then writes,
+  downloads, and restarts nothing. See
+  [Checking an update](/next/using-iii/compose#checking-an-update).
+
   ## Functions can see who a connection belongs to
 
   An RBAC auth function can return `caller_context`, an object of IDs such as a chat or a user. The

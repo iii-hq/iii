@@ -1625,12 +1625,12 @@ async fn a_double_ctrl_c_during_the_trial_restores_the_old_build_and_starts_noth
     };
     assert_eq!(ended["no_restart"], true, "{ended}");
     assert_eq!(ended["outcome"]["detail"], detail, "{ended}");
-    assert!(
-        case.guard_log()
-            .contains("ended the update as rolled back, starting nothing"),
-        "{}",
-        case.output()
-    );
+    // The guard ends the record first, then drops the backup and logs it.
+    let settled = "ended the update as rolled back, starting nothing";
+    while !case.guard_log().contains(settled) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(case.guard_log().contains(settled), "{}", case.output());
     assert_eq!(case.exe_version(), OLD, "the old build is back");
     assert_eq!(case.files(), before);
     assert!(!case.backup().exists());
