@@ -151,13 +151,13 @@ curl -fsSL https://iii.dev/registry/install/iii/latest.sh | III_NON_INTERACTIVE=
 
 On a Linux x86_64 server with glibc 2.35 or newer, prefer the glibc build: set `III_USE_GLIBC=1`
 each time you run the installer. Update by running the installer again, because `iii update`
-installs the musl build. The installer skips a version that is already in place, so to change the
-build of the same version, first delete `iii` from the install directory (`~/.local/bin` by
-default). The musl build runs on any x86_64 Linux, but its memory allocator makes threads wait for
-each other when the engine sends large answers to several workers at once, which can cost several
-times the processor time. The glibc build holds more memory. With it, Compose installs only glibc
-builds of binary workers that run on the host, so a binary worker published only for musl does not
-install.
+installs the musl build. The installer skips a version that is already in place, so to change only
+the build, first move `iii` out of the install directory (`~/.local/bin` by default) and set
+`VERSION` to the version you have. The musl build runs on any x86_64 Linux, but its memory allocator
+makes threads wait for each other when the engine sends large answers to several workers at once,
+which can cost several times the processor time. The glibc build holds more memory. With it, Compose
+installs only glibc builds of binary workers that run on the host, so a binary worker published only
+for musl does not install.
 
 ### Install on Windows
 
