@@ -34,7 +34,6 @@ The workflows are organized into two categories:
    docker-engine.yml ◄── called by release-iii / manual
    license-check.yml ◄── push to main / PRs
    supply-chain.yml ◄── push to main / PRs / weekly schedule
-   checklist-checker.yml ◄── PR license agreement / comments
 
    alpha-release ◄── manual dispatch from a feature branch
         │  bumps + tags iii-alpha/v* (isolated; never touches main)
@@ -347,13 +346,13 @@ Uses [hawkeye](https://github.com/korandoru/hawkeye) to verify license headers a
 
 Dependabot (`.github/dependabot.yml`) opens weekly grouped update PRs for Cargo, npm, GitHub Actions, the Go modules (`sdk/packages/go/*`, `docs/scripts/godoc-json`, `docs/next/scripts/godoc-json`), the uv-locked Python SDK packages (`sdk/packages/python/*`), the engine Dockerfiles (`engine/`) and the bun-locked subscribe worker (`services/subscribe/workers/subscribe`).
 
-### `checklist-checker.yml` — License Agreement Check
+### `license-agreement` status (not a workflow)
 
-**Triggers:** `pull_request_target` for pull request changes, `issue_comment` for PR comments
+Outside contributors must agree to license their pull requests under Apache 2.0, by checking the box in the PR description or by being listed in `contributors.md`. Organization members and bots pass without doing anything.
 
-Requires external contributors to acknowledge the Apache 2.0 contributor license agreement before merge. Contributors can satisfy the gate by checking the license box in the PR description or by replying with the exact acknowledgement phrase posted by the bot. iii organization members are skipped regardless of repository permission, but must leave the license box unchecked: an org member who checks it fails the `license-agreement` status until it is unchecked.
+The `license-check` worker on the team's iii cloud computer (`iii-team`) posts this commit status on every open pull request, as the `iii-hq-ci` App, when GitHub's `pull_request` webhook arrives and again every 4 hours. It asks outside contributors in one comment, and adds them to `contributors.md` when they check the box. It is not a workflow because GitHub blocks `pull_request_target` in public repositories since 2026-12-02, and a `pull_request` run gets no secrets on a fork.
 
-The workflow posts a sticky PR comment and publishes the `license-agreement` commit status on the PR head SHA. Branch protection should require the `license-agreement` status context.
+To check a pull request again, edit its description, or run `iii call license-check::check repo=iii-hq/iii number=<n>` on the computer.
 
 ---
 
