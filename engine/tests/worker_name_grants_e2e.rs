@@ -515,18 +515,18 @@ async fn under_wait_a_listed_name_still_waits_for_its_holder() {
     );
 }
 
-/// A worker that comes back (`Reattach`) on a session that may not hold its
-/// old name does not take that name along: the name is released with the
-/// retired connection, and a worker waiting for it gets it.
-#[tokio::test]
-async fn a_reattach_does_not_move_a_name_its_new_session_may_not_hold() {
+/// A worker `billing` in the default namespace comes back (`Reattach`) on a
+/// session whose grants are `query`, which may not hold that name there. It
+/// does not take the name along: the name is released with the retired
+/// connection, and a worker waiting for it gets it.
+async fn a_reattach_leaves_the_name(query: &str) {
     let t = engine(Some("wait")).await;
     let owner = connect_query(&t, "billing", true, "name=billing").await;
     let waiter = Client::connect_with(t.port, "billing", true, None).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(name_of(&t, &waiter), None, "the waiter waits");
 
-    let mut back = Client::open_query(t.port, "billing", "name=ops").await;
+    let mut back = Client::open_query(t.port, "billing", query).await;
     back.send(json!({
         "type": "reattach",
         "previous_worker_id": owner.worker_id.to_string(),
@@ -539,6 +539,16 @@ async fn a_reattach_does_not_move_a_name_its_new_session_may_not_hold() {
         "the name goes to the waiter, not to the session that may not hold it"
     );
     drop(owner);
+}
+
+#[tokio::test]
+async fn a_reattach_does_not_move_a_name_its_new_session_may_not_hold() {
+    a_reattach_leaves_the_name("name=ops").await;
+}
+
+#[tokio::test]
+async fn a_reattach_does_not_move_a_name_out_of_its_new_sessions_namespaces() {
+    a_reattach_leaves_the_name("namespace=orders&name=billing").await;
 }
 
 /// An engine as [`engine`] whose sessions may invoke `api::*`, with a host

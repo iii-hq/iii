@@ -341,8 +341,9 @@ it. For example, if a worker declares `" billing "`, list `"billing"`.
 Omitting `worker_names` or returning `null` leaves names unrestricted. An empty list (`[]`) allows
 no name. The list does not apply if the worker declares no name or the sanitized name is empty.
 
-If a reconnecting session's `worker_names` excludes its previous name, the engine releases the
-name when it retires the old connection. When the engine applies `Reattach`, it disposes any of
+If a reconnecting session's `worker_names` excludes its previous name, or its `namespaces` exclude
+the namespace that name is held in, the engine releases the name when it retires the old
+connection. For an excluded name, when the engine applies `Reattach`, it also disposes any of
 the previous connection's remaining observers under that name with `FORBIDDEN`, even before
 registration. If an authorized restart already
 [replaced a suspended observer](../using-iii/observers#observer-states), the old observer keeps

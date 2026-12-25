@@ -210,15 +210,15 @@ func TestWorkerNamesVectors(t *testing.T) {
 }
 
 func TestAuthResultWorkerNames(t *testing.T) {
-	var nilSlice []string
+	var found WorkerNames // a lookup that appended nothing
 	for _, tc := range []struct {
-		names *[]string
+		names *WorkerNames
 		want  string
 	}{
 		{nil, `{}`},
-		{&nilSlice, `{"worker_names":null}`},
-		{&[]string{}, `{"worker_names":[]}`},
-		{&[]string{"billing"}, `{"worker_names":["billing"]}`},
+		{&found, `{"worker_names":[]}`},
+		{&WorkerNames{}, `{"worker_names":[]}`},
+		{&WorkerNames{"billing"}, `{"worker_names":["billing"]}`},
 	} {
 		out, err := json.Marshal(AuthResult{WorkerNames: tc.names})
 		if err != nil {
