@@ -7397,12 +7397,20 @@ containers:
     /// The `III_FX` that container `key` runs with.
     #[cfg(target_os = "linux")]
     fn fx_env_of(root: &Path, key: &str) -> String {
-        let environ = std::fs::read(format!("/proc/{}/environ", pid_of(root, key))).unwrap();
+        let path = format!("/proc/{}/environ", pid_of(root, key));
+        // Linux gives no bytes in the middle of an exec.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut environ = std::fs::read(&path).unwrap();
+        while environ.is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+            environ = std::fs::read(&path).unwrap();
+        }
+        assert!(!environ.is_empty(), "the environment stays empty");
         environ
             .split(|byte| *byte == 0)
             .find_map(|entry| entry.strip_prefix(b"III_FX="))
             .map(|value| String::from_utf8_lossy(value).into_owned())
-            .unwrap_or_default()
+            .expect("the worker has no III_FX")
     }
 
     #[cfg(target_os = "linux")]
