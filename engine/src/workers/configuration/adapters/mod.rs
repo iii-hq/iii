@@ -13,6 +13,7 @@ use serde_json::Value;
 use crate::workers::configuration::structs::{
     ConfigurationEntry, ConfigurationMigrateResult, EnsureAction,
 };
+use crate::workers::configuration::{store::StoreError, writers::WriteCaller};
 
 /// Persistent change report returned by `register`.
 ///
@@ -35,6 +36,18 @@ pub enum RegisterKind {
 pub struct SetOutcome {
     pub entry: ConfigurationEntry,
     pub old_value: Option<Value>,
+}
+
+/// A migration that published the destination and then failed to archive the
+/// source. It carries the entries it moved so the store can adopt exactly
+/// those. After any other error from the file adapter, nothing was published.
+#[derive(Debug, thiserror::Error)]
+#[error("configuration destination published, source cleanup failed: {cause}")]
+pub(crate) struct SourceCleanupError {
+    /// The source as read, unless its file already carried the destination id.
+    pub from: Option<ConfigurationEntry>,
+    pub to: ConfigurationEntry,
+    pub cause: anyhow::Error,
 }
 
 /// How the configuration store must implement `configuration::ensure` for a
@@ -98,13 +111,12 @@ impl ExternalChange {
         }
     }
 
-    /// The value this change would install, or `None` for a delete. The store
-    /// uses it to decide whether a queued snapshot still matches the
-    /// authoritative adapter state before fanning the change out.
-    pub fn value(&self) -> Option<&Value> {
+    /// The entry this change would install, or `None` for a delete. The store
+    /// adopts it only while the adapter still holds the same document.
+    pub fn entry(&self) -> Option<&ConfigurationEntry> {
         match self {
             ExternalChange::Registered(entry) | ExternalChange::Updated { entry, .. } => {
-                Some(&entry.value)
+                Some(entry)
             }
             ExternalChange::Deleted { .. } => None,
         }
@@ -119,6 +131,20 @@ pub trait ConfigurationAdapter: Send + Sync {
     /// Insert or replace an entry. `initial_value` already fills `entry.value`
     /// when supplied — adapters should NOT inspect it separately.
     async fn register(&self, entry: ConfigurationEntry) -> anyhow::Result<RegisterOutcome>;
+
+    /// With no accepted list, any supplied writers are still unresolved.
+    /// A file adapter checks for an existing open file before resolving them.
+    async fn register_from(
+        &self,
+        mut entry: ConfigurationEntry,
+        previous_writers: Option<&[String]>,
+        caller: &WriteCaller,
+    ) -> Result<RegisterOutcome, StoreError> {
+        if previous_writers.is_none() {
+            entry.writers = caller.resolve(entry.writers)?;
+        }
+        Ok(self.register(entry).await?)
+    }
 
     /// Declares how the store must implement `configuration::ensure` for this
     /// adapter. The default is [`EnsureSupport::Delegated`], paired with the
@@ -157,9 +183,37 @@ pub trait ConfigurationAdapter: Send + Sync {
         )
     }
 
+    /// Check for pending writer changes against the store's accepted entries before
+    /// moving either file. A delegated adapter checks at the authority.
+    async fn migrate_from(
+        &self,
+        from_id: &str,
+        to_id: &str,
+        _source: Option<&ConfigurationEntry>,
+        _destination: Option<&ConfigurationEntry>,
+    ) -> anyhow::Result<ConfigurationMigrateResult> {
+        self.migrate(from_id, to_id).await
+    }
+
     /// Replace the value of an existing entry. Returns `None` from `get`
     /// if the id is unknown — `set` itself does not implicitly create.
     async fn set(&self, id: &str, value: Value) -> anyhow::Result<SetOutcome>;
+
+    /// Give a file watcher the accepted writers to compare against after a save.
+    async fn set_from(
+        &self,
+        id: &str,
+        value: Value,
+        _accepted: Option<&ConfigurationEntry>,
+    ) -> anyhow::Result<SetOutcome> {
+        self.set(id, value).await
+    }
+
+    /// Refuse an id whose stored entry exists but cannot be read. Its `writers`
+    /// are unknown, so the store must not treat it as an entry without any.
+    async fn check_readable(&self, _id: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
 
     /// Return a single entry, or `None` if absent.
     async fn get(&self, id: &str) -> anyhow::Result<Option<ConfigurationEntry>>;

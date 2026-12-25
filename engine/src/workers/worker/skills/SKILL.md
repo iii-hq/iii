@@ -16,14 +16,16 @@ are mounted on every listener at `/ws/channels/{channel_id}`.
 
 ## When to Use
 
-- Exposing the engine to an untrusted network — RBAC is mandatory, never open the engine port itself. Use the standalone [`rbac-proxy` worker](https://workers.iii.dev/workers/rbac-proxy) (`iii call compose::add worker=rbac-proxy`), which applies these RBAC rules on its own port out of process. A second `#instance` listener with an `rbac` block and an `auth_function_id` is the in-engine alternative.
+- Exposing the engine to an untrusted network — RBAC is mandatory, never open the engine port itself. Use the standalone [`rbac-proxy` worker](https://workers.iii.dev/workers/rbac-proxy) (`iii call compose::add worker=rbac-proxy`), which handles authentication on its own port out of process. A second `#instance` listener with an `rbac` block and an `auth_function_id` is the in-engine alternative.
 - Restricting which functions a connected worker can invoke — combine `expose_functions` filters (operator-side) with `forbidden_functions` from `AuthResult` (per-session, hard deny).
 - Auditing, rate-limiting, or enriching every invocation — set `middleware_function_id` on the listener; the middleware decides whether to call the target and what to return.
 - Per-tenant or per-session namespace isolation — return `function_registration_prefix` from the auth function so every function this session registers (and every observer target it names) is transparently prefixed without the worker code knowing.
+- To bind worker names on an in-engine `rbac` listener, return `worker_names` from its auth function. The engine refuses an unlisted name with `WORKER_NAME_FORBIDDEN` before granting or waiting for the name.
 - Gating dynamic registration — wire `on_function_registration_function_id` or `on_observer_registration_function_id` to validate or rewrite registrations.
 
 ## Boundaries
 
+- Engines through 0.28.1 ignore `worker_names`. If `rbac-proxy` authenticates workers, verify that the proxy itself enforces the list before relying on it.
 - The infrastructure carve-out (`engine::channels::create`, `engine::workers::register`, `engine::log::*`, `engine::baggage::*`) is always allowed on RBAC listeners regardless of `expose_functions`. Adding one of those IDs to `forbidden_functions` denies it but logs a warning — workers may behave unpredictably (broken setup, lost logs, missing context).
 - The engine port must remain internal. Only `rbac-proxy` or an RBAC-protected `#instance` listener may face an external network.
 - The middleware is **not** a pre-handler — it must invoke the target function itself (typically via `iii.call`) and return its result. Returning early without invoking simply skips the call.
@@ -83,7 +85,7 @@ iii.registerFunction(
 )
 ```
 
-`AuthResult` defaults: `allow_function_registration: true`. An event source is a function, so `allow_function_registration` and the function registration hook gate event sources too. Setting `function_registration_prefix` makes the engine transparently rewrite IDs in both directions; the worker SDK never sees the prefix.
+`AuthResult` defaults: `allow_function_registration: true`. An event source is a function, so `allow_function_registration` and the function registration hook gate event sources too. Setting `function_registration_prefix` makes the engine transparently rewrite IDs in both directions; the worker SDK never sees the prefix. Omitting `worker_names` (or returning `null`) leaves worker names unbound; `[]` allows no name.
 
 ## Middleware function
 

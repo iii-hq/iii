@@ -102,13 +102,24 @@ class StreamAbortedError(InvocationError):
         self.close_code = close_code
 
 
+# What the session may not do, for a refusal by its permissions. No other
+# worker is involved, so the engine names no owner.
+_SESSION_REFUSALS = {
+    "WORKER_NAME_FORBIDDEN": "use this worker name",
+    "NAMESPACE_FORBIDDEN": "use this namespace",
+    "FORBIDDEN": "register a worker",
+}
+
+
 class RegistrationRejectedError(Exception):
     """Raised when the engine rejects this worker's registration.
 
     The engine pushes a ``registrationrejected`` message and closes the
-    connection on a registration collision (e.g. another live worker already
-    owns ``(namespace, worker_name)``). This is fatal: the SDK does not
-    reconnect. Inspect the attributes to identify the conflict.
+    connection when another live worker already owns
+    ``(namespace, worker_name)``, or when the session may not use the name or
+    namespace. This is fatal: the SDK does not reconnect. Inspect the
+    attributes to identify the cause; ``owner_worker_id`` is empty unless
+    another worker owns the name.
     """
 
     def __init__(
@@ -118,10 +129,12 @@ class RegistrationRejectedError(Exception):
         worker_name: str,
         owner_worker_id: str,
     ) -> None:
-        super().__init__(
-            f"{code}: worker '{worker_name}' rejected in namespace "
-            f"'{namespace}' (owned by '{owner_worker_id}')"
-        )
+        reason = ""
+        if owner_worker_id:
+            reason = f" (owned by '{owner_worker_id}')"
+        elif code in _SESSION_REFUSALS:
+            reason = f": this session may not {_SESSION_REFUSALS[code]}"
+        super().__init__(f"{code}: worker '{worker_name}' rejected in namespace '{namespace}'{reason}")
         self.code = code
         self.namespace = namespace
         self.worker_name = worker_name

@@ -2,7 +2,7 @@
 
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_serializer
 
 __all__ = [
     "AuthInput",
@@ -50,6 +50,12 @@ class AuthResult(BaseModel):
         allow_function_registration: Whether the worker may register new functions. Defaults to ``True`` if omitted.
         function_registration_prefix: Optional prefix applied to all function IDs registered
             by this worker.
+        worker_names: Worker names the session may register under on
+            ``engine::workers::register``, matched exactly. ``None`` limits nothing. An empty
+            list allows no name: a registration that names a worker is refused with
+            ``WORKER_NAME_FORBIDDEN``. Engines without this field ignore it and allow any
+            name: every release and prerelease published so far, 0.28.1 included.
+            Enforcement starts with the first release that includes it.
         context: Arbitrary context forwarded to the middleware function on every invocation.
     """
 
@@ -82,10 +88,28 @@ class AuthResult(BaseModel):
         default=None,
         description="Optional prefix applied to all function IDs registered by this worker.",
     )
+    worker_names: list[str] | None = Field(
+        default=None,
+        description=(
+            "Worker names the session may register under on ``engine::workers::register``, "
+            "matched exactly. ``None`` limits nothing. An empty list allows no name: a "
+            "registration that names a worker is refused with ``WORKER_NAME_FORBIDDEN``. "
+            "Engines without this field ignore it and allow any name: every release and "
+            "prerelease published so far, 0.28.1 included. Enforcement starts with the "
+            "first release that includes it."
+        ),
+    )
     context: dict[str, Any] = Field(
         default_factory=dict,
         description="Arbitrary context forwarded to the middleware function on every invocation.",
     )
+
+    @model_serializer(mode="wrap")
+    def _omit_unrestricted_worker_names(self, handler):  # type: ignore[no-untyped-def]
+        data = handler(self)
+        if self.worker_names is None:
+            data.pop("worker_names", None)
+        return data
 
 
 class OnFunctionRegistrationInput(BaseModel):
