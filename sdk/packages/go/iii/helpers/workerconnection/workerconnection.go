@@ -74,7 +74,7 @@ type AuthResult struct {
 	// named registration in that case with WORKER_NAME_FORBIDDEN. Engines without this
 	// field ignore it and allow any name: every release and prerelease published so
 	// far, 0.28.1 included. Enforcement starts with the first release that includes it.
-	WorkerNames *WorkerNames `json:"worker_names,omitempty"`
+	WorkerNames *WorkerNames `json:"worker_names,omitzero"`
 }
 
 // WorkerNames is a list of worker names for [AuthResult].WorkerNames.
