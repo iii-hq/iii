@@ -344,7 +344,8 @@ impl<'a> Scanner<'a> {
     }
 
     /// The fields with a type of a Python class, first the ones of the classes that it extends. And
-    /// if the scan is sure of their order: a class of them with no decorator can have other rules.
+    /// if the scan is sure of their order: a class of them with no decorator can have other rules,
+    /// and a field of `kw_only` has no place.
     fn typed_fields(&self, class: At<'a>) -> (Vec<String>, bool) {
         let mut out: Vec<String> = Vec::new();
         let mut classes = vec![class];
@@ -357,11 +358,15 @@ impl<'a> Scanner<'a> {
         }
         classes.truncate(MOST_CLASSES);
         let mut decorated = HashSet::new();
+        let mut is_by_name = false;
         for (file, class) in classes.into_iter().rev() {
             let fields = self.langs[file].typed_fields(class);
             if !fields.is_empty() {
-                let is_decorated = |up: &N| up.kind() == "decorated_definition";
-                decorated.insert(class.parent().as_ref().is_some_and(is_decorated));
+                let around = class.parent();
+                let around = around.filter(|up| up.kind() == "decorated_definition");
+                decorated.insert(around.is_some());
+                let text = around.unwrap_or(class).text();
+                is_by_name |= text.contains("kw_only") || text.contains("KW_ONLY");
             }
             for (name, _) in fields {
                 if !out.contains(&name) {
@@ -369,7 +374,7 @@ impl<'a> Scanner<'a> {
                 }
             }
         }
-        (out, decorated.len() < 2)
+        (out, decorated.len() < 2 && !is_by_name)
     }
 
     /// It asks only for the functions and the classes that a name has, and never for what a value

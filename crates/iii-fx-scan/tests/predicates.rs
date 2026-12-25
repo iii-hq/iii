@@ -1153,7 +1153,7 @@ fn rust() {
                 "an import of all names of the worker, of the language, of an enum, and of another module",
                 "#[iii_sdk::function(function_id = \"w::a\", trace_payloads_when = |input: &Value| name(input).is_empty())]\n\
                  async fn a(e: Value) -> Result<Value, Error> { Ok(e) }\n\
-                 use crate::{rules::*, other::Other}; use super::{*, a::B}; use std::{collections::*, fmt}; use Kind::*; mod tests { use super::*; use proptest::prelude::*; }\n\
+                 use crate::{rules::*, other::Other}; use super::{*, a::B}; use std::{collections::*, fmt}; use Kind::*; #[cfg(test)] use proptest::prelude::*; mod tests { use super::*; use proptest::prelude::*; }\n\
                  fn name(input: &Value) -> String { log(); rule(input) }\n\
                  fn register(iii: &IIIClient) {}",
                 &[],

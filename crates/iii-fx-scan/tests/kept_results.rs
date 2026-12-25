@@ -1037,6 +1037,7 @@ fn the_fields_that_the_constructor_gets() {
         "    table: ClassVar[str] = 'rows'\n    put: object",
         "    table: str = field(default='rows', init=False)\n    put: object",
         "    put: object\n    _: KW_ONLY\n    table: str = 'rows'",
+        "    table: object = field(default=None, kw_only=True)\n    put: object = None",
     ];
     let of = |fields: &str| {
         format!(
@@ -1045,6 +1046,15 @@ fn the_fields_that_the_constructor_gets() {
     };
     let mut programs = fields.map(of).to_vec();
     programs.push(of("    put: object").replace("class Store:", "class Store(Plain):"));
+    // The first class gives its field no place.
+    let by_name = [
+        "@dataclass(kw_only=True)\nclass Plain:\n    name: object = None",
+        "@dataclass\nclass Plain:\n    _: KW_ONLY\n    name: object = None",
+    ];
+    for plain in by_name {
+        let code = of("    put: object = None").replace("class Store:", "class Store(Plain):");
+        programs.push(code.replace("class Plain:\n    name: str", plain));
+    }
     let programs: Vec<_> = (programs.iter())
         .map(|code| (code.as_str(), "store.run(x)"))
         .collect();

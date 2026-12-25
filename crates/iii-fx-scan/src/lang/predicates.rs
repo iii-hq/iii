@@ -20,6 +20,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use super::{Bound, Lang, Scopes, go, javascript, names, python, rust};
+use crate::source::in_test_code;
 use crate::tree::{N, called, object_of, text, unquote, within};
 
 /// The name of the option.
@@ -464,6 +465,7 @@ fn can_import_text(function: N) -> bool {
     const KNOWN: [&str; 7] = ["alloc", "core", "crate", "iii_sdk", "self", "std", "super"];
     let around = function.parent().map(N::named).unwrap_or_default();
     let uses = around.iter().filter(|of| of.kind() == "use_declaration");
+    let uses = uses.filter(|of| !in_test_code(**of));
     let mut globs = uses.flat_map(|of| names::used(*of).1);
     globs.any(|path| {
         // `use Kind::*` has the variants of an enum.
