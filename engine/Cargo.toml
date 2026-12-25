@@ -178,6 +178,8 @@ indicatif = "0.18"
 semver = { version = "1", features = ["serde"] }
 flate2 = "1"
 tar = "0.4"
+# `iii cloud package --output-file` and `unpack` publish a file or a folder atomically, never over what is there.
+tempfile = "3"
 # `iii cloud deploy`: the .gitignore rules of the folder it sends (ripgrep's matcher), and the
 # archive sent again without a copy.
 ignore = "0.4"
@@ -187,6 +189,11 @@ thiserror = "2"
 tokio-tungstenite = "0.28"
 # Used by bin_resolve::find_existing_binary to locate helper binaries on $PATH.
 which = "7"
+
+# `iii cloud unpack` publishes the restored folder with a rename that never replaces
+# (renameat2 RENAME_NOREPLACE on Linux, renameatx_np RENAME_EXCL on macOS); tempfile already builds rustix.
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix = { version = "1.1", features = ["fs"] }
 
 [dev-dependencies]
 # Self-dependency trick: turns on `test-adapters` for this crate's own test
