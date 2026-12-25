@@ -400,6 +400,39 @@ fn javascript_call_of_a_function_is_no_call_of_the_client() {
             "async function run(p) { Object.prototype.toString.call(p); p.done.call(this); return p.own.call(p, 'a') }",
             "",
         ),
+        // `this` is no request, and the file writes the method of `store`.
+        (
+            "class Job { constructor(handler) { this.handler = handler } go() { return this.handler.call(this) } }\nasync function run(p) { return new Job(p.handler).go() }",
+            "",
+        ),
+        (
+            "const store = { quiet() {} }\nasync function run() { return store.quiet.call(store) }",
+            "",
+        ),
+        // The object that a caller gives can be a request with the client in it.
+        ("async function run(r) { return r.client.call(r) }", "?"),
+        (
+            "async function run(p) { return p.job?.client.call((p.job)) }",
+            "?",
+        ),
+        (
+            "async function run() { const r = { function_id: 'db::write', client: iii }; return r.client.call(r) }",
+            "db::write",
+        ),
+        (
+            "const store = { quiet() {} }\nasync function run(p) { return store.quiet.call(p) }",
+            "",
+        ),
+        (
+            "class Store { quiet() {} }\nconst store = new Store()\nasync function run(p) { return store.quiet.call(p) }",
+            "",
+        ),
+        // The client in a field of an object, with a request that has its name.
+        (
+            "async function run(p) { return p.iii.call(p.request) }",
+            "?",
+        ),
+        ("async function run(iii) { return p.iii.call(iii) }", "?"),
         // The observer has the function: a call by it has no id.
         (
             "async function run(p) { const r = { observer: p.observer }; return iii.call(r) }",
@@ -1724,7 +1757,7 @@ fn a_package_that_gets_a_wrapper_can_call_it() {
             "? db::b",
         ),
         ("import { serve } from 'http-kit'", "serve(", "? db::b"),
-        ("import { Store } from 'http-kit'", "new Store(", "?"),
+        ("import { Store } from 'http-kit'", "new Store(", "? db::b"),
         (
             "import kit from 'http-kit'\nconst server = kit.create()",
             "server.serve(",

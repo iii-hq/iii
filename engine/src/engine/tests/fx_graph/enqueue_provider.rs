@@ -17,6 +17,8 @@ use crate::{
 use std::sync::atomic::{AtomicUsize, Ordering};
 use uuid::Uuid;
 
+mod direct;
+
 const NS: &str = "shop";
 type Inbox = mpsc::Receiver<Outbound>;
 

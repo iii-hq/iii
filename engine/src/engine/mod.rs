@@ -32,6 +32,7 @@ use uuid::Uuid;
 pub use crate::workers::calls_record::Cause;
 use crate::{
     function::{Function, FunctionHandler, FunctionResult, FunctionsRegistry},
+    fx::route::RouteCheck,
     invocation::{InvocationHandler, http_function::HttpFunctionConfig},
     protocol::{
         DEFAULT_NAMESPACE, ErrorBody, FUNCTION_NAMESPACE_CONFLICT, Message, NAMESPACE_FORBIDDEN,
@@ -81,10 +82,19 @@ const MAX_FX_ADMISSION_FRAMES: usize = 4096;
 
 type FxAdmission = futures_util::future::BoxFuture<'static, anyhow::Result<()>>;
 
+/// A call that the session of its caller does not open: the call itself, or the one of the job
+/// that it queues.
+pub(crate) struct RefusedCall<'a> {
+    pub namespace: Option<&'a str>,
+    pub function_id: &'a str,
+    pub data: &'a Value,
+    pub error: ErrorBody,
+}
+
 /// Function provided by the standalone `queue` worker in each project
 /// namespace. The engine owns receipt generation and uses this function only
 /// as the durable transport boundary.
-const ENQUEUE_PROVIDER_FUNCTION_ID: &str = "engine::queue::enqueue";
+pub(crate) const ENQUEUE_PROVIDER_FUNCTION_ID: &str = "engine::queue::enqueue";
 
 /// Engine-shaped functions that the standalone queue worker provides inside
 /// each project namespace. These IDs are safe exceptions to the reserved
@@ -896,7 +906,11 @@ impl Engine {
                 if let Some(observers) = listener.upgrade() {
                     observers.on_function_change(change, namespace, function_id);
                     if let Some(workers) = workers {
-                        let own = changed.own.then_some(namespace);
+                        // The graph keeps its answer for a function that is gone: an observer
+                        // that names it waits.
+                        let own = (changed.own
+                            || workers.has_fx_scope() && observers.names(namespace, function_id))
+                        .then_some(namespace);
                         for namespace in own
                             .into_iter()
                             .chain(changed.others.iter().map(String::as_str))
@@ -1803,6 +1817,16 @@ impl Engine {
         {
             return false;
         }
+        self.rules_allow(session, requested_ns, function_id)
+    }
+
+    /// [`Self::is_function_allowed`] without the seal: the RBAC rules of the session.
+    pub(crate) fn rules_allow(
+        &self,
+        session: &crate::workers::worker::rbac_session::Session,
+        requested_ns: Option<&str>,
+        function_id: &str,
+    ) -> bool {
         let namespace = requested_ns.unwrap_or(DEFAULT_NAMESPACE);
         let check = |function: Option<&Function>| {
             crate::workers::worker::rbac_config::is_function_allowed_ref(
@@ -1824,55 +1848,114 @@ impl Engine {
     }
 
     /// `queued`: the call goes through a queue (`Enqueue`), and its consumer runs it later.
-    fn check_invoke_permission(
+    pub(crate) fn check_invoke_permission<'a>(
         &self,
         session: &Session,
-        namespace: Option<&str>,
-        function_id: &str,
-        data: &Value,
+        namespace: Option<&'a str>,
+        function_id: &'a str,
+        data: &'a Value,
         queued: bool,
-    ) -> Result<(), ErrorBody> {
+    ) -> Result<(), RefusedCall<'a>> {
+        let refused = |error| RefusedCall {
+            namespace,
+            function_id,
+            data,
+            error,
+        };
         let queues_own_write = crate::fx::seal::queues_own_write(function_id, queued);
+        let queues_own_connection = session.fx_seal.is_some()
+            && crate::fx::seal::queues_own_connection(function_id, queued);
         if session.fx_seal.as_ref().is_some_and(|bond| {
             (!queues_own_write
                 && self.sealed_calls_own_configuration(bond, namespace, function_id, data))
                 // The consumer of a queue has no sealed session to hold the answer to.
                 || (!queued
                     && self.sealed_calls_about_own_function(bond, namespace, function_id, data))
-        }) || self.is_function_allowed(session, namespace, function_id)
+        }) || (!queues_own_connection
+            && self.is_function_allowed(session, namespace, function_id))
         {
+            if function_id == ENQUEUE_PROVIDER_FUNCTION_ID {
+                return self.check_queued_job(session, namespace, data);
+            }
             return Ok(());
         }
         // A sealed session reaches only what its seal opens: no RBAC grant changes that.
         if let Some(bond) = &session.fx_seal {
             let own = bond.calls_own_configuration(namespace, function_id, data);
             if own && let Some(unlisted) = bond.sets_unlisted_reference(function_id, data) {
-                return Err(crate::fx::seal::unlisted_write_refusal(&unlisted));
+                return Err(refused(crate::fx::seal::unlisted_write_refusal(&unlisted)));
             }
-            let refused = if own && crate::fx::seal::SealBond::seeds_placeholder(function_id, data)
-            {
+            let reason = if own && crate::fx::seal::SealBond::seeds_placeholder(function_id, data) {
                 "the fx seal of this sealed run does not open a ${VAR} reference in \
                  initial_value"
             } else if own && queues_own_write {
                 "the fx seal of this sealed run writes its own configuration entry by a call, \
                  not through a queue"
+            } else if queues_own_connection {
+                "the fx seal of this sealed run opens it by a call, not through a queue"
             } else {
                 "the fx seal of this sealed run does not open it"
             };
-            return Err(ErrorBody::new(
+            let hint = self.sealed_refusal_hint(bond, namespace, function_id);
+            return Err(refused(ErrorBody::new(
                 crate::protocol::FORBIDDEN,
-                format!("function '{function_id}' not allowed ({refused})"),
-            ));
+                format!("function '{function_id}' not allowed ({reason}{hint})"),
+            )));
         }
         let remediation = if session.forbidden_functions.iter().any(|f| f == function_id) {
             "remove from rbac.forbidden_functions"
         } else {
             "add to rbac.expose_functions"
         };
-        Err(ErrorBody::new(
+        Err(refused(ErrorBody::new(
             crate::protocol::FORBIDDEN,
             format!("function '{}' not allowed ({})", function_id, remediation),
-        ))
+        )))
+    }
+
+    /// The queue calls the function of `job` later, from its own connection, which has no limits
+    /// of `session`. So a sealed `session` queues only what it may `enqueue`, also by a call of the
+    /// provider, which `namespace` has, and no session queues a function that it forbids.
+    pub(crate) fn check_queued_job<'a>(
+        &self,
+        session: &Session,
+        namespace: Option<&'a str>,
+        job: &'a Value,
+    ) -> Result<(), RefusedCall<'a>> {
+        let sealed = session.fx_seal.is_some();
+        if !sealed && session.forbidden_functions.is_empty() {
+            return Ok(());
+        }
+        let Some((target_namespace, function_id)) = crate::fx::route::target(job) else {
+            let reason = if sealed {
+                "the fx seal of this sealed run opens it only for a job that names a function"
+            } else {
+                "rbac.forbidden_functions opens it only for a job that names a function"
+            };
+            return Err(RefusedCall {
+                namespace,
+                function_id: ENQUEUE_PROVIDER_FUNCTION_ID,
+                data: job,
+                error: ErrorBody::new(
+                    crate::protocol::FORBIDDEN,
+                    format!("function '{ENQUEUE_PROVIDER_FUNCTION_ID}' not allowed ({reason})"),
+                ),
+            });
+        };
+        let data = job.get("data").unwrap_or(&Value::Null);
+        if sealed || session.forbidden_functions.iter().any(|f| f == function_id) {
+            return self.check_invoke_permission(
+                session,
+                Some(target_namespace),
+                function_id,
+                data,
+                true,
+            );
+        }
+        if function_id == ENQUEUE_PROVIDER_FUNCTION_ID {
+            return self.check_queued_job(session, Some(target_namespace), data);
+        }
+        Ok(())
     }
 
     fn invoke_middleware<'a>(
@@ -1913,28 +1996,23 @@ impl Engine {
         lookup: impl Fn(&FunctionsRegistry, &str, &str) -> Option<T>,
     ) -> Result<T, ErrorBody> {
         let namespace = requested_ns.unwrap_or(DEFAULT_NAMESPACE);
-        if let Some(function) = lookup(&self.functions, namespace, function_id) {
-            return Ok(function);
-        }
+        lookup(&self.functions, namespace, function_id)
+            .ok_or_else(|| self.functions.not_found(namespace, function_id))
+    }
 
-        let known = self.functions.namespaces_for(function_id);
-        let message = if known.is_empty() {
-            crate::missing_function_hints::migration_message(function_id).unwrap_or_else(|| {
-                format!("Function {function_id} not found in namespace {namespace}.")
-            })
-        } else {
-            format!(
-                "Function {function_id} not found in namespace {namespace}. It is registered in \
-                 namespace(s): {}.",
-                known.join(", ")
-            )
-        };
-        Err(ErrorBody {
-            code: "function_not_found".into(),
-            message,
-            stacktrace: None,
-            details: None,
-        })
+    /// `caller`: the connection that calls, `None` for the engine itself.
+    fn route_check<'a>(
+        &'a self,
+        caller: Option<Uuid>,
+        session: Option<&'a Session>,
+    ) -> RouteCheck<'a> {
+        RouteCheck {
+            functions: &self.functions,
+            graphs: &self.fx_graphs,
+            observers: &self.observers,
+            caller,
+            session,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1979,13 +2057,15 @@ impl Engine {
                         );
                         return Ok(Err(error));
                     }
-                    let checked = self.fx_graphs.check_route(
-                        resolved_namespace,
-                        function_id,
-                        &function,
-                        fx_path.as_ref(),
-                        fx_graph::RouteInput::Payload(&body),
-                    );
+                    let checked = self
+                        .route_check(Some(worker.id), worker.session.as_deref())
+                        .call(
+                            resolved_namespace,
+                            function_id,
+                            &function,
+                            fx_path.as_ref(),
+                            fx_graph::RouteInput::Payload(&body),
+                        );
                     match checked {
                         Ok(path) => path,
                         Err(error) => return Ok(Err(error)),
@@ -2874,7 +2954,7 @@ impl Engine {
                     // hands RBAC `None` exactly as before, so a forbidden id that
                     // does not exist still answers FORBIDDEN rather than leaking
                     // its absence.
-                    if let Err(error) = self.check_invoke_permission(
+                    if let Err(refused) = self.check_invoke_permission(
                         session,
                         namespace.as_deref(),
                         function_id,
@@ -2885,18 +2965,19 @@ impl Engine {
                             self.log_sealed_refusal(
                                 bond,
                                 worker.id,
-                                namespace.as_deref(),
-                                function_id,
+                                refused.namespace,
+                                refused.function_id,
                                 "call",
                             );
                             self.record_refused_call(
                                 bond,
-                                namespace.as_deref(),
-                                function_id,
+                                refused.namespace,
+                                refused.function_id,
                                 caller.as_deref(),
-                                data,
+                                refused.data,
                             );
                         }
+                        let error = refused.error;
                         if restricted_void {
                             return Ok(());
                         }
@@ -3120,21 +3201,14 @@ impl Engine {
                         let mut provider = None;
                         if fx_path.is_some() || self.fx_graphs.policy_bearing(ns, function_id) {
                             let checked = self
-                                .observers
-                                .route(ns, function_id, Some(worker.id))
-                                .and_then(|_| {
-                                    self.resolve_function_handler(namespace.as_deref(), function_id)
-                                })
-                                .and_then(|(ns, handler)| {
-                                    self.fx_graphs.check_route(
-                                        ns,
-                                        function_id,
-                                        &handler,
-                                        fx_path.as_ref(),
-                                        fx_graph::RouteInput::Payload(data),
-                                    )
-                                })
-                                .and_then(|_| {
+                                .route_check(Some(worker.id), worker.session.as_deref())
+                                .job(
+                                    ns,
+                                    function_id,
+                                    fx_path.as_ref(),
+                                    fx_graph::RouteInput::Payload(data),
+                                )
+                                .and_then(|()| {
                                     // Not the path of the target: its bound limits
                                     // the target, not who queues it.
                                     let Some(path) = &fx_path else {
@@ -4583,7 +4657,7 @@ impl Engine {
                     Ok(())
                 }
                 .and_then(|_| {
-                    self.fx_graphs.check_route(
+                    self.route_check(None, None).call(
                         namespace,
                         &function_id,
                         &function,
@@ -4928,7 +5002,10 @@ impl Engine {
             }
             let (decoded, bytes) = match inbound {
                 Inbound::Oversized(message) => {
-                    self.record_sent(&worker, SentMessage::Unreadable, None);
+                    let envelope = message.envelope();
+                    let is_answer = envelope.message_type.as_deref() == Some("invocationresult");
+                    let answers = envelope.invocation_id.filter(|_| is_answer);
+                    self.record_sent(&worker, SentMessage::Unreadable, answers);
                     self.answer_oversized(&worker, peer, message, &mut oversized_warnings)
                         .await;
                     continue;

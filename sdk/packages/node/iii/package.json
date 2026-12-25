@@ -82,6 +82,7 @@
   "dependencies": {
     "@iii-dev/helpers": "workspace:*",
     "@opentelemetry/api": "^1.9.0",
+    "@opentelemetry/core": "^2.11.0",
     "ws": "^8.21.0"
   },
   "devDependencies": {

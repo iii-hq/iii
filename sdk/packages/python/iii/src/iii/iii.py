@@ -294,6 +294,63 @@ class _SpanOutcome:
     traceparent: str | None = None
 
 
+def _trace_payloads_enabled() -> bool:
+    """Whether the process records calls' payloads at all
+    (``III_DISABLE_TRACE_PAYLOADS`` is neither ``1`` nor ``true``)."""
+    return os.environ.get("III_DISABLE_TRACE_PAYLOADS", "").lower() not in ("1", "true")
+
+
+def _never_record(data: Any) -> bool:
+    """The rule of ``trace_payloads=False``: no call's payloads."""
+    return False
+
+
+def _trace_payloads_rule(trace_payloads: Any) -> Callable[[Any], bool] | None:
+    """The rule of a function's ``trace_payloads`` option (``None``: every
+    call's payloads). ``TypeError`` when it is neither a bool nor a
+    synchronous callable."""
+    if isinstance(trace_payloads, bool):
+        return None if trace_payloads else _never_record
+    if not callable(trace_payloads):
+        raise TypeError(f"trace_payloads must be bool or callable, got {type(trace_payloads).__name__}")
+    if is_async_callable(trace_payloads):
+        raise TypeError("trace_payloads must be a synchronous callable, got an async one")
+    return cast(Callable[[Any], bool], trace_payloads)
+
+
+def _records_payloads(
+    span_recording: bool,
+    process_enabled: bool,
+    rule: Callable[[Any], bool] | None,
+    data: Any,
+) -> bool:
+    """Whether a call's payloads are recorded: only on a recording span, only
+    while the process records payloads at all, and then as the function's
+    ``rule`` says for its input (``True`` without one). The rule runs only
+    when the first two hold, and only ``True`` admits: a rule that raises
+    (``SystemExit`` and ``KeyboardInterrupt`` included, as a handler's are
+    contained), or returns anything else (an awaitable included), counts as
+    ``False``."""
+    if not (span_recording and process_enabled):
+        return False
+    if rule is None:
+        return True
+    try:
+        admitted = rule(data)
+        if inspect.iscoroutine(admitted):
+            # An async predicate's answer is not known here: record nothing,
+            # and close the coroutine so it is not reported as never awaited.
+            admitted.close()
+    except BaseException as error:
+        # Only the type: the error's message and traceback can quote the input.
+        log.debug(
+            "A trace_payloads predicate raised %s: the call's payloads are not recorded",
+            type(error).__name__,
+        )
+        return False
+    return admitted is True
+
+
 #: sdk.md §3: a local call nested deeper than this goes through the engine.
 _MAX_LOCAL_DEPTH = 64
 
@@ -2172,11 +2229,18 @@ class III:
 
     @contextmanager
     def _execute_span(
-        self, function_id: str, data: Any, traceparent: str | None, baggage: str | None
+        self,
+        function_id: str,
+        data: Any,
+        traceparent: str | None,
+        baggage: str | None,
+        trace_payloads: Callable[[Any], bool] | None = None,
     ) -> Iterator[_SpanOutcome]:
         """The ``execute <fn>`` span around a handler, remote or local. The
         body sets ``outcome.result``; a raised exception is recorded and comes
-        out as :class:`_TraceContextError` (its cause is the handler's error)."""
+        out as :class:`_TraceContextError` (its cause is the handler's error).
+        The call's input and output are recorded on the span unless the
+        process or the function's ``trace_payloads`` rule says no."""
         from opentelemetry import context as otel_context
         from opentelemetry import propagate, trace
 
@@ -2192,10 +2256,6 @@ class III:
 
         from iii_helpers.observability import redact_and_truncate, resolve_max_bytes_from_env
 
-        trace_payloads = os.environ.get("III_DISABLE_TRACE_PAYLOADS", "").lower() not in (
-            "1",
-            "true",
-        )
         payload_max_bytes = resolve_max_bytes_from_env()
 
         # INTERNAL and named `execute` (not `call`): the engine already emits
@@ -2208,7 +2268,8 @@ class III:
             context=parent_ctx,
             kind=trace.SpanKind.INTERNAL,
         ) as span:
-            if trace_payloads and span.is_recording():
+            records = _records_payloads(span.is_recording(), _trace_payloads_enabled(), trace_payloads, data)
+            if records:
                 input_json, input_truncated = redact_and_truncate(data, payload_max_bytes)
                 span.add_event(
                     "iii.invocation.input",
@@ -2221,7 +2282,7 @@ class III:
             try:
                 yield outcome
             except Exception as e:
-                if trace_payloads and span.is_recording():
+                if records:
                     err_json, err_truncated = redact_and_truncate(
                         {"error": str(e)}, payload_max_bytes
                     )
@@ -2237,7 +2298,7 @@ class III:
                 span.set_status(trace.StatusCode.ERROR, str(e))
                 response_traceparent = self._inject_traceparent()
                 raise _TraceContextError(response_traceparent) from e
-            if trace_payloads and span.is_recording():
+            if records:
                 out_json, out_truncated = redact_and_truncate(outcome.result, payload_max_bytes)
                 span.add_event(
                     "iii.invocation.output",
@@ -2258,8 +2319,9 @@ class III:
         traceparent: str | None,
         baggage: str | None,
         metadata: dict[str, Any] | None = None,
+        trace_payloads: Callable[[Any], bool] | None = None,
     ) -> tuple[Any, str | None]:
-        with self._execute_span(function_id, data, traceparent, baggage) as outcome:
+        with self._execute_span(function_id, data, traceparent, baggage, trace_payloads) as outcome:
             try:
                 outcome.result = await handler(data, metadata)
             except BaseException as error:
@@ -2435,7 +2497,9 @@ class III:
 
         if not invocation_id:
             task = asyncio.create_task(
-                self._invoke_unanswered(path, func.handler, resolved_data, traceparent, baggage, metadata, tracked)
+                self._invoke_unanswered(
+                    path, func.handler, resolved_data, traceparent, baggage, metadata, tracked, func.trace_payloads
+                )
             )
             task.add_done_callback(self._log_task_exception)
             if _fx_scope.get() is not None:
@@ -2478,6 +2542,7 @@ class III:
                 traceparent,
                 baggage,
                 metadata,
+                func.trace_payloads,
             )
             try:
                 plan = await self._plan_result(result)
@@ -2536,10 +2601,13 @@ class III:
         baggage: str | None,
         metadata: dict[str, Any] | None,
         tracked: list[InputStream | OutputStream],
+        trace_payloads: Callable[[Any], bool] | None = None,
     ) -> None:
         """An invocation nobody waits for (no ``invocation_id``): the handler, then the guard of its streams."""
         try:
-            result, _ = await self._invoke_with_otel_context(path, handler, data, traceparent, baggage, metadata)
+            result, _ = await self._invoke_with_otel_context(
+                path, handler, data, traceparent, baggage, metadata, trace_payloads
+            )
         except BaseException as error:
             _streams.guard(tracked, False, None, _streams._reason(original_error(error, (_TraceContextError,))))
             raise
@@ -2577,7 +2645,7 @@ class III:
         answer: InvocationResultMessage
         plan: _streams.Outbound | None = None
         try:
-            with self._execute_span(path, resolved_data, traceparent, baggage) as outcome:
+            with self._execute_span(path, resolved_data, traceparent, baggage, func.trace_payloads) as outcome:
                 output: Any = None
                 handler_error: BaseException | None = None
                 try:
@@ -2747,6 +2815,7 @@ class III:
         private: bool = False,
         observable: bool = True,
         local_dispatch: bool = True,
+        trace_payloads: bool | Callable[[Any], bool] = True,
         bound: FxFunctionBound = BOUND_UNSET,
     ) -> FunctionRef:
         """Register a function with the engine.
@@ -2824,6 +2893,32 @@ class III:
                 blocks for long should be async, or set ``False`` so its calls
                 go through the engine (also for a handler that relies on
                 engine-side effects).
+            trace_payloads: ``False``: no call's input or output is recorded
+                on the function's own ``execute`` span (the
+                ``iii.invocation.input`` and ``iii.invocation.output``
+                events), for a function whose payloads are a person's own
+                data. Default ``True``, unless the process sets
+                ``III_DISABLE_TRACE_PAYLOADS``, which turns them off for every
+                function; ``True`` does not override it. A callable decides
+                per call: it gets the input the handler gets, runs before the
+                input is recorded and before the handler runs, and only while
+                payloads are recorded at all (a recording span, without
+                ``III_DISABLE_TRACE_PAYLOADS``); the output follows the same
+                decision. Only ``True`` admits a call: a callable that raises
+                (``SystemExit`` and ``KeyboardInterrupt`` included) or returns
+                anything else records nothing (the call runs as usual). It
+                must be synchronous: an ``async`` callable is refused. Admit
+                what is known to be safe rather than exclude what is not, keep
+                it cheap, with no I/O (it runs on the dispatch path of every
+                recorded call), and leave its input unchanged: it is the
+                object the handler gets. Only this function's span: an
+                observer that captures the call, and a caller that passes the
+                result on, record what they receive under their own settings.
+                The span itself, its status and a failed call's ``exception``
+                event are still recorded, and an error's message can quote the
+                input. It stays on this worker (the engine never sees it), and
+                has no effect on an ``HttpInvocationConfig`` function, which
+                runs no handler here.
             bound: A built-in or assigned FX tier name, or an inline policy
                 with explicit ``grade`` and ``effects``. Omit for no bound.
 
@@ -2845,7 +2940,9 @@ class III:
         Raises:
             TypeError: If ``function_id`` is not a string, if
                 ``handler_or_invocation`` is not callable or
-                ``HttpInvocationConfig``, or if ``args_format`` is not JSON.
+                ``HttpInvocationConfig``, if ``args_format`` is not JSON, or
+                if ``trace_payloads`` is neither a bool nor a synchronous
+                callable.
             ValueError: If ``function_id`` is empty or already registered.
 
         Examples:
@@ -2866,6 +2963,11 @@ class III:
             >>> on_tick = worker.register_function(
             ...     "cron::on-tick", lambda tick: tick, args_format=CronArgs, private=True
             ... )
+
+            >>> notes = worker.register_function("notes::read", read_note, trace_payloads=False)
+            >>> query = worker.register_function(
+            ...     "store::query", run_query, trace_payloads=lambda data: data.get("db") == "public"
+            ... )
         """
         if not isinstance(function_id, str):
             raise TypeError(
@@ -2875,6 +2977,8 @@ class III:
             raise ValueError("id is required")
         if function_id in self._functions:
             raise ValueError(f"function id '{function_id}' already registered")
+        # Kept here, never sent.
+        trace_payloads_rule = _trace_payloads_rule(trace_payloads)
 
         resolved_args_format = (
             snapshot(_resolve_format(args_format), "args_format") if args_format is not None else None
@@ -2901,8 +3005,8 @@ class III:
             response_format=response_format,
         )
         # Only what the engine reads travels: the defaults (`private: false`,
-        # `observable: true`) are left out, and hooks and `local_dispatch`
-        # stay in this SDK.
+        # `observable: true`) are left out, and hooks, `local_dispatch` and
+        # `trace_payloads` stay in this SDK.
         # iii fx: the function's entry of `interface.json`, the only source of
         # `effects`. A reconnect sends this same message again.
         effects, effects_warning = self._interface.effects(function_id)
@@ -2992,6 +3096,7 @@ class III:
                 call_sync=None if is_async else _call_handler,
                 needs_v2=needs_v2,
                 needs_fx_function_policy=needs_fx_function_policy,
+                trace_payloads=trace_payloads_rule,
             )
         # Stored before it is sent: the engine's `functionregistered` must find it.
         self._functions[func.id] = data
@@ -4069,7 +4174,7 @@ class III:
         handler = cast(Callable[..., Awaitable[Any]], fn.handler)
         handler_error: BaseException | None = None
         try:
-            with self._execute_span(call.function_id, local.input, None, None) as outcome:
+            with self._execute_span(call.function_id, local.input, None, None, fn.trace_payloads) as outcome:
                 output: Any = None
                 try:
                     # Raw sources (async generators, files) in the result as InputStreams.
@@ -4274,7 +4379,7 @@ class III:
             set_context(local.ctx)
             handler_error: BaseException | None = None
             try:
-                with self._execute_span(call.function_id, local.input, None, None) as outcome:
+                with self._execute_span(call.function_id, local.input, None, None, fn.trace_payloads) as outcome:
                     output: Any = None
                     try:
                         output = _streams.hand_back(

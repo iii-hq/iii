@@ -225,21 +225,23 @@ impl ObserverRegistry {
                 failed: None,
                 disposed: None,
                 tombstone: true,
+                withheld: false,
+                was_withheld: false,
             },
             function: self.function_key(function),
         }));
-        if !self.publish(&observer, ENGINE_CONNECTION, Vec::new(), None) {
+        if !self.publish(&observer, ENGINE_CONNECTION, None) {
             return Err(ErrorBody::new(
                 observe_codes::OBSERVER_ID_CONFLICT,
                 format!("observer `{}` was created concurrently", observer.id),
             ));
         }
-        let function_available = self.is_registered(&observer.function);
-        let target_available = self.is_registered(&observer.target);
-        self.update(&observer, |flags| {
-            flags.function_available = function_available;
-            flags.target_available = target_available;
-        });
+        self.catch_up(&observer);
+        if observer.state() == ObserverState::Error
+            && let Some(error) = observer.reason()
+        {
+            return Err(error);
+        }
         tracing::debug!(
             observer_id = %observer.id,
             function_id = %observer.function.1,

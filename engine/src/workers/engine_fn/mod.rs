@@ -745,9 +745,10 @@ impl EngineFunctionsWorker {
 
     // ── Listing primitives ──────────────────────────────────────────────
 
-    async fn list_function_summaries(&self) -> Vec<FunctionSummary> {
+    pub(crate) async fn list_function_summaries(&self) -> Vec<FunctionSummary> {
         let index = self.function_owner_index().await;
-        self.engine
+        let mut rows: Vec<FunctionSummary> = self
+            .engine
             .functions
             .iter()
             .map(|entry| {
@@ -758,17 +759,22 @@ impl EngineFunctionsWorker {
                 let f = entry.value();
                 let worker_name =
                     Self::worker_name_for_function_id(&index, &namespace, &f._function_id);
-                let observe = self.observe_info(&namespace, &f._function_id);
                 FunctionSummary {
                     function_id: f._function_id.clone(),
                     namespace,
                     worker_name,
                     description: f._description.clone(),
                     metadata: f.metadata.clone(),
-                    observe,
+                    observe: FunctionObserveInfo::default(),
                 }
             })
-            .collect()
+            .collect();
+        // After the iteration, which holds a lock of the registry: with one held, no lock of the
+        // observers is waited for.
+        for row in &mut rows {
+            row.observe = self.observe_info(&row.namespace, &row.function_id);
+        }
+        rows
     }
 
     /// What a function row says about observing `(namespace, function_id)`.

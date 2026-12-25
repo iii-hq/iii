@@ -36,7 +36,7 @@ use iii_compose::fx::{
     mocks::FunctionMocks,
     observe::{self, EVENTS},
     refusals,
-    run::{CallFrom, Case, Delivered, OwnConnection},
+    run::{CallFrom, Case, Delivered, NO_ANSWER, OwnConnection},
     sealed_calls::{self, EngineCall, Own},
     stack::{
         ADAPTER_ENV, CLIENT_NAME, CallsReader, NetworkReader, Options, Sandbox, Stack, calls_of,
@@ -426,6 +426,7 @@ fn the_stack_records_calls_mocks_and_deliveries() {
                 observing: &BTreeSet::new(),
                 not_run: &BTreeSet::new(),
                 away: &BTreeSet::new(),
+                idle: &BTreeSet::new(),
             },
         );
         assert_eq!(verdict.errors.len(), 1, "{verdict:?}");
@@ -820,17 +821,21 @@ fn a_case_calls_from_a_connection_of_its_own() {
             together(json!({ "calls": 3 }), json!(0)),
             together(json!({ "calls": 3 }), json!(2)),
             together(json!({ "calls": 2, "closes_after_ms": 100 }), json!(null)),
+            together(json!({ "calls": 2 }), json!(null)),
         ] }));
         let mut answers = Vec::new();
         let mut others = Vec::new();
-        for case in &read.cases {
+        let mut ends = Vec::new();
+        // The last one has no answer in its time, and its calls still run.
+        let short = Duration::from_millis(100);
+        for (case, wait) in read.cases.iter().zip([WAIT, WAIT, WAIT, WAIT, short]) {
             let Some(CallFrom::Own(own)) = &case.caller else {
                 panic!("a connection")
             };
             let mut own = Connection::open(&stack, own).await.expect("a connection");
             let payload = Answers::default().payload(case).expect("a payload");
             let started = std::time::Instant::now();
-            answers.push(stack.call_from(&mut own, case, payload, WAIT).await);
+            answers.push(stack.call_from(&mut own, case, payload, wait).await);
             let Some(left) = own.left else {
                 assert!(
                     started.elapsed() >= Duration::from_millis(900),
@@ -842,6 +847,7 @@ fn a_case_calls_from_a_connection_of_its_own() {
             };
             assert_eq!(left.calls.len(), 2);
             assert!(is_answered(&mut reader, client, "probe::together", &left.calls, WAIT).await);
+            ends.push(left.why);
         }
         let first = answers[0].as_ref().expect("three answers");
         assert_eq!(*first, json!({ "place": 0, "all": 3 }));
@@ -854,7 +860,8 @@ fn a_case_calls_from_a_connection_of_its_own() {
             let error = answer.as_ref().expect_err("one fails").to_string();
             assert!(error.contains("one of them"), "{error}");
         }
-        assert!(answers[3].is_err());
+        assert!(answers[3].is_err() && answers[4].is_err());
+        assert_eq!(ends, ["the error `connection_closed`", NO_ANSWER]);
 
         probe.shutdown_async().await;
         store.shutdown_async().await;
@@ -974,8 +981,18 @@ fn a_case_takes_a_value_of_an_earlier_answer() {
     });
 }
 
+type RawWorker =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
 /// A worker with no SDK and no version, as an old one: the engine sends it 16 MiB at most.
 async fn old_worker(stack: &Stack, name: &str, function: &str) {
+    let mut socket = raw_worker(stack, name, function).await;
+    // It answers a ping only when somebody reads, and the engine closes a connection with no answer.
+    tokio::spawn(async move { while let Some(Ok(_)) = socket.next().await {} });
+}
+
+/// The connection of a worker with no SDK, which has this function.
+async fn raw_worker(stack: &Stack, name: &str, function: &str) -> RawWorker {
     use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
     let token = stack.arm(name, name, Vec::new()).await.expect("armed");
     let url = format!("ws://127.0.0.1:{}", stack.guest_port());
@@ -994,8 +1011,53 @@ async fn old_worker(stack: &Stack, name: &str, function: &str) {
         let sent = socket.send(Message::Text(message.to_string().into())).await;
         sent.expect("sent");
     }
-    // It answers a ping only when somebody reads, and the engine closes a connection with no answer.
-    tokio::spawn(async move { while let Some(Ok(_)) = socket.next().await {} });
+    socket
+}
+
+/// The result of a worker with no SDK is over the limit of a message. It is the answer, so the check
+/// does not wait for another one.
+#[test]
+#[serial_test::serial(fx_check_stack)]
+fn a_result_that_is_too_large_is_an_answer() {
+    use tokio_tungstenite::tungstenite::Message;
+    private_home();
+    let root = tempfile::tempdir().expect("a temp root");
+    runtime().block_on(async {
+        let stack = Stack::start(&options(root.path()))
+            .await
+            .expect("the stack");
+        let mut socket = raw_worker(&stack, "old", "old::run").await;
+        let id = Arc::new(Mutex::new(None));
+        let got = id.clone();
+        tokio::spawn(async move {
+            while let Some(Ok(message)) = socket.next().await {
+                let Message::Text(text) = message else {
+                    continue;
+                };
+                let message: Value = serde_json::from_str(&text).expect("JSON");
+                if message["type"] != "invokefunction" {
+                    continue;
+                }
+                let id = message["invocation_id"].as_str().expect("an id");
+                *got.lock().unwrap() = Some(id.to_string());
+                let result = json!({ "type": "invocationresult", "invocation_id": id,
+                    "function_id": "old::run", "result": "x".repeat(65 << 20) });
+                let sent = socket.send(Message::Text(result.to_string().into())).await;
+                sent.expect("sent");
+            }
+        });
+        let mut reader = CallsReader::new();
+        let client = stack.client();
+        let up = |record: &CallsReader| record.has_all(["old::run"]);
+        reader.wait_up(client, "old", WAIT, up).await.expect("up");
+
+        let of_file = cases(json!({ "cases": [{ "function": "old::run" }] }));
+        let answer = stack.call_case(&of_file.cases[0], json!({}), WAIT).await;
+        assert!(answer.is_err());
+        let id = id.lock().unwrap().take().expect("a call");
+        assert!(is_answered(&mut reader, client, "old::run", &[id], WAIT).await);
+        stack.close().await;
+    });
 }
 
 /// A payload has the most levels that a message can have, and a worker refuses it. The check reads
@@ -1382,6 +1444,142 @@ fn the_check_observes_the_events_of_a_worker() {
             }
             stack.close().await;
         }
+    });
+}
+
+/// The `refused` of an observer in `cases.json`: the hook of the worker runs, and refuses it with
+/// this code. It gets no event, and the engine has no observer for it.
+#[test]
+#[serial_test::serial(fx_check_stack)]
+fn an_observer_that_the_worker_must_refuse() {
+    private_home();
+    let root = tempfile::tempdir().expect("a temp root");
+    runtime().block_on(async {
+        let stack = Stack::start(&options(root.path()))
+            .await
+            .expect("the stack");
+        let client = stack.client();
+        let events = observe::take_events(client);
+        let store = worker(&stack, "store").await;
+        for id in ["store::put", "store::look"] {
+            store.register_function(
+                id,
+                RegisterFunction::new_async(|_: Value| async {
+                    Ok::<_, iii_sdk::Error>(json!({}))
+                }),
+            );
+        }
+        let probe = worker(&stack, "probe").await;
+        events_of(&probe);
+        let iii = probe.clone();
+        probe.on_observer_added_for("probe::on-comment", move |observer: Observer| {
+            let iii = iii.clone();
+            async move {
+                if observer.args_value().get("ticket_id").is_some() {
+                    return Ok(());
+                }
+                let look = CallRequest::new("store::look", json!({}));
+                iii.call(look).await.expect("a look");
+                Err(ObserveRejection::new("TICKET_REQUIRED", "give the `ticket_id`"))
+            }
+        });
+        // The engine and this hook refuse with the same code.
+        let asked = Arc::new(AtomicU64::new(0));
+        let hook = asked.clone();
+        probe.on_observer_added_for("probe::on-ticket", move |_: Observer| {
+            hook.fetch_add(1, Ordering::SeqCst);
+            async { Err::<(), _>(ObserveRejection::new("INVALID_ARGS", "no such ticket")) }
+        });
+        probe.register_function(
+            "probe::on-ticket",
+            RegisterFunction::new_async(|_: Value| async { Ok::<_, iii_sdk::Error>(json!({})) })
+                .args_format_value(json!({
+                    "type": "object",
+                    "properties": { "ticket_id": { "type": "string" } }
+                })),
+        );
+        let mut reader = CallsReader::new();
+        let up = |record: &CallsReader| {
+            record.has_all([
+                "probe::save",
+                "store::look",
+                "probe::on-comment",
+                "probe::on-ticket",
+            ])
+        };
+        reader.wait_up(client, "probe", WAIT, up).await.expect("up");
+
+        let on_comment = |args: Value, code: &str| {
+            json!({ "function": "probe::on-comment", "args": args, "refused": { "code": code } })
+        };
+        for (entry, why) in [
+            (
+                on_comment(json!({ "ticket_id": "K-1" }), "TICKET_REQUIRED"),
+                "observer 1 of `probe`, of `probe::on-comment`: accepted. Its `refused` says \
+                 `TICKET_REQUIRED`",
+            ),
+            (
+                on_comment(json!({}), "GONE"),
+                "observer 1 of `probe`, of `probe::on-comment`: refused with TICKET_REQUIRED: give \
+                 the `ticket_id`. Its `refused` says `GONE`",
+            ),
+        ] {
+            let given = cases(json!({ "cases": [], "observe": [entry] })).observe;
+            let wrong = observe::start(&stack, &events, &mut reader, "probe", &given).await;
+            let wrong = wrong.map(drop).expect_err("not the refusal of the entry");
+            assert_eq!((wrong.code(), wrong.to_string().as_str()), ("FX_BAD_REQUEST", why));
+        }
+        // With the refusal of the engine, no line of the hook runs.
+        for (ticket_id, ran) in [(json!(1), 0), (json!("K-1"), 1)] {
+            let entry = json!({
+                "function": "probe::on-ticket",
+                "args": { "ticket_id": ticket_id },
+                "refused": { "code": "INVALID_ARGS" }
+            });
+            let given = cases(json!({ "cases": [], "observe": [entry] })).observe;
+            let started = observe::start(&stack, &events, &mut reader, "probe", &given).await;
+            started.expect("refused, as its entry says");
+            assert_eq!(asked.load(Ordering::SeqCst), ran, "{ticket_id}");
+        }
+        // The one that the worker accepted.
+        let listed = async || {
+            let listed = client.call(CallRequest::new("engine::observers::list", json!({})));
+            let listed = listed.await.expect("the observers");
+            let all = listed["observers"].as_array().expect("a list").clone();
+            let of_check = all.into_iter().filter(|one| one["target"]["function_id"] == EVENTS);
+            Vec::from_iter(of_check.map(|one| (one["function_id"].clone(), one["state"].clone())))
+        };
+        let accepted = (json!("probe::on-comment"), json!("active"));
+        let before = listed().await;
+        assert!(before.contains(&accepted), "{before:?}");
+
+        reader.read(client).await.expect("the record");
+        let run = cases(json!({
+            "observe": [
+                { "function": "probe::on-change" },
+                on_comment(json!({}), "TICKET_REQUIRED"),
+            ],
+            "cases": [{ "function": "probe::save" }],
+        }));
+        let mut calls = observe::start(&stack, &events, &mut reader, "probe", &run.observe)
+            .await
+            .expect("one is refused, as its entry says");
+        calls.extend(reader.read(client).await.expect("the record"));
+        // The call of the hook is of the start.
+        let looks = calls.iter().filter(|call| call.function_id == "store::look");
+        assert_eq!(looks.count(), 1);
+        let after = listed().await;
+        let refused = after.iter().filter(|(_, state)| state == "error");
+        assert_eq!(refused.count(), before.iter().filter(|(_, state)| state == "error").count());
+
+        // The observer that a wrong entry left gets no event of the check.
+        reader.read_events(client).await.expect("the observers");
+        let refusals = reader.refusals();
+        assert!(refusals.unobserved.is_empty(), "{:?}", refusals.unobserved);
+        for client in [&probe, &store] {
+            client.shutdown_async().await;
+        }
+        stack.close().await;
     });
 }
 

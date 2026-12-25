@@ -263,6 +263,24 @@ pub struct LogsListResult {
     /// without a timestamp are gone, which a `start_time` above 0 never
     /// returns.
     pub newest_evicted_unix_nano: Option<u64>,
+    /// The highest `sequence` among the records the store evicted or
+    /// cleared; 0 when there are none. A reader whose `after` is at or above
+    /// it, with the same `store_id`, has lost nothing the store received;
+    /// below it, records may be missing (for a filtered reader, possibly
+    /// only records it would not have matched).
+    pub newest_evicted_sequence: u64,
+    /// The newest `sequence` the store has given out (0 when none). When an
+    /// answer to `after` with no `offset` holds every match (`logs` has
+    /// `total` records), a reader that keeps the same filters can move its
+    /// cursor here, past records they did not match; it checks
+    /// `newest_evicted_sequence` against the `after` it sent first.
+    pub last_sequence: u64,
+    /// A random id of the log store. Sequences start at 1 in every store, so
+    /// a reader keeps this beside its cursor: a different `store_id` is
+    /// another store (the engine restarted, or the store did not exist
+    /// before), so discard what the answer gave and read it from `after` 0.
+    /// Null when there is no log store.
+    pub store_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -279,6 +297,8 @@ pub struct LogsListQuery {
     pub attributes: Option<Vec<Vec<String>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exclude_attributes: Option<Vec<Vec<String>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after: Option<u64>,
     pub offset: Option<usize>,
     pub limit: Option<usize>,
 }
@@ -489,6 +509,14 @@ pub struct LogsListInput {
     /// exact match; keys as in `attributes`)
     #[serde(default)]
     pub exclude_attributes: Option<Vec<Vec<String>>>,
+    /// Only logs whose `sequence` is above this, oldest first, so `limit`
+    /// reads forward from where a reader left off: start at 0, pass no
+    /// `offset`, keep the same filters, and pass the `sequence` of the last
+    /// record of the last answer processed. `on-log` events can be missed, so
+    /// an event is a prompt to read, not a cursor. A `start_time` or
+    /// `end_time` too large to convert is refused (`time_value_overflow`)
+    #[serde(default)]
+    pub after: Option<u64>,
     /// Pagination offset (default: 0)
     pub offset: Option<usize>,
     /// Maximum number of logs to return
@@ -774,6 +802,7 @@ fn log_event(log: &otel::StoredLog) -> Value {
         "service_name": log.service_name,
         "instrumentation_scope_name": log.instrumentation_scope_name,
         "instrumentation_scope_version": log.instrumentation_scope_version,
+        "sequence": log.sequence,
     })
 }
 
@@ -2246,6 +2275,7 @@ impl ObservabilityWorker {
             service_name: service_name.clone(),
             instrumentation_scope_name: Some("iii".to_string()),
             instrumentation_scope_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            sequence: 0,
             observe_depth: crate::observer::InvocationCtx::current_depth(),
         };
 
@@ -3462,12 +3492,31 @@ impl ObservabilityWorker {
 
     #[function(
         id = "engine::logs::list",
-        description = "List stored OTEL logs filtered by trace/span id, severity, time range, service name, and attributes, with pagination and a total count. Returns an empty result when logs_enabled is false (no log storage)."
+        description = "List stored OTEL logs filtered by trace/span id, severity, time range, service name, and attributes, or read on from a sequence with `after`, with pagination and a total count. Returns an empty result when no log store exists."
     )]
     pub async fn list_logs(
         &self,
         input: LogsListInput,
     ) -> FunctionResult<LogsListResult, ErrorBody> {
+        // A cursor read must see every record past `after`. A time bound too
+        // large to convert would answer nothing while `last_sequence` moves
+        // on, so it is refused, with the error code `engine::metrics::list`
+        // uses for the same overflow.
+        if input.after.is_some() {
+            for (name, value) in [
+                ("start_time", input.start_time),
+                ("end_time", input.end_time),
+            ] {
+                if value.is_some_and(|ms| ms.checked_mul(1_000_000).is_none()) {
+                    return FunctionResult::Failure(ErrorBody {
+                        code: "time_value_overflow".to_string(),
+                        message: format!("{name} value too large"),
+                        stacktrace: None,
+                        details: None,
+                    });
+                }
+            }
+        }
         match otel::get_log_storage() {
             Some(storage) => {
                 let page = storage.get_logs_page(
@@ -3481,6 +3530,7 @@ impl ObservabilityWorker {
                         service_name: input.service_name.as_deref(),
                         attributes: input.attributes.as_deref(),
                         exclude_attributes: input.exclude_attributes.as_deref(),
+                        after: input.after,
                     },
                     input.offset,
                     input.limit,
@@ -3502,12 +3552,16 @@ impl ObservabilityWorker {
                         service_name: input.service_name,
                         attributes: input.attributes,
                         exclude_attributes: input.exclude_attributes,
+                        after: input.after,
                         offset: input.offset,
                         limit: input.limit,
                     }),
                     timestamp: jiff::Timestamp::now().as_millisecond(),
                     evicted: page.evicted,
                     newest_evicted_unix_nano: page.newest_evicted,
+                    newest_evicted_sequence: page.newest_evicted_sequence,
+                    last_sequence: page.last_sequence,
+                    store_id: Some(page.store_id),
                 })
             }
             None => {
@@ -3526,6 +3580,9 @@ impl ObservabilityWorker {
                     timestamp: jiff::Timestamp::now().as_millisecond(),
                     evicted: 0,
                     newest_evicted_unix_nano: None,
+                    newest_evicted_sequence: 0,
+                    last_sequence: 0,
+                    store_id: None,
                 })
             }
         }
@@ -5338,6 +5395,7 @@ mod tests {
             service_name: service_name.to_string(),
             instrumentation_scope_name: None,
             instrumentation_scope_version: None,
+            sequence: 0,
             observe_depth: 0,
         }
     }
@@ -5369,6 +5427,7 @@ mod tests {
             "span_id",
             "instrumentation_scope_name",
             "instrumentation_scope_version",
+            "sequence",
         ] {
             let mut missing = event.clone();
             missing.as_object_mut().unwrap().remove(key);
@@ -5936,6 +5995,7 @@ mod tests {
             service_name: "svc".to_string(),
             instrumentation_scope_name: None,
             instrumentation_scope_version: None,
+            sequence: 0,
             observe_depth: 0,
         };
         storage.store(log);
@@ -5977,6 +6037,7 @@ mod tests {
             service_name: "svc".to_string(),
             instrumentation_scope_name: None,
             instrumentation_scope_version: None,
+            sequence: 0,
             observe_depth: 0,
         };
         storage.store(log);
@@ -6521,6 +6582,238 @@ mod tests {
             (storage.evicted(), storage.newest_evicted()),
             (2, Some(now))
         );
+    }
+
+    fn read_after(
+        storage: &otel::InMemoryLogStorage,
+        after: u64,
+        limit: Option<usize>,
+    ) -> otel::LogsPage {
+        storage.get_logs_page(
+            &otel::LogsFilter {
+                after: Some(after),
+                ..Default::default()
+            },
+            None,
+            limit,
+        )
+    }
+
+    fn sequences(page: &otel::LogsPage) -> Vec<u64> {
+        page.logs.iter().map(|l| l.sequence).collect()
+    }
+
+    #[test]
+    fn test_log_storage_numbers_records_in_arrival_order() {
+        let storage = otel::InMemoryLogStorage::new(3);
+        storage.store(make_log(None, None, "INFO", 9, "a", "svc", 300));
+        // A later batch with older timestamps still gets later numbers.
+        storage.add_logs(vec![
+            make_log(None, None, "INFO", 9, "b", "svc", 200),
+            make_log(None, None, "INFO", 9, "c", "svc", 100),
+        ]);
+        let numbered: Vec<(String, u64)> = storage
+            .get_logs()
+            .into_iter()
+            .map(|l| (l.body, l.sequence))
+            .collect();
+        assert_eq!(
+            numbered,
+            [("a".into(), 1), ("b".into(), 2), ("c".into(), 3)]
+        );
+        assert_eq!(storage.newest_evicted_sequence(), 0);
+        // The next record evicts `a`, the lowest number.
+        storage.store(make_log(None, None, "INFO", 9, "d", "svc", 400));
+        assert_eq!(storage.get_logs()[2].sequence, 4);
+        assert_eq!(storage.newest_evicted_sequence(), 1);
+    }
+
+    #[test]
+    fn test_log_storage_after_reads_forward_in_sequence_order() {
+        let storage = otel::InMemoryLogStorage::new(100);
+        // Timestamps out of arrival order: `after` follows the sequence.
+        for (body, t) in [("1", 500), ("2", 100), ("3", 400), ("4", 200), ("5", 300)] {
+            storage.store(make_log(None, None, "INFO", 9, body, "svc", t));
+        }
+        let page = read_after(&storage, 0, Some(2));
+        assert_eq!((page.total, sequences(&page)), (5, vec![1, 2]));
+        let page = read_after(&storage, 2, Some(2));
+        assert_eq!((page.total, sequences(&page)), (3, vec![3, 4]));
+        let page = read_after(&storage, 4, Some(2));
+        assert_eq!((page.total, sequences(&page)), (1, vec![5]));
+        let page = read_after(&storage, 5, Some(2));
+        assert_eq!((page.total, sequences(&page)), (0, vec![]));
+        // Without `after`, the answer stays newest first by timestamp.
+        let (_, logs) = storage.get_logs_where(&otel::LogsFilter::default(), None, None);
+        assert_eq!(logs[0].body, "1");
+    }
+
+    #[test]
+    fn test_log_storage_newest_evicted_sequence_shows_a_gap_after_a_cursor() {
+        let storage = otel::InMemoryLogStorage::new(2);
+        for t in [10, 20] {
+            storage.store(make_log(None, None, "INFO", 9, "s", "svc", t));
+        }
+        // A reader has seen 1 and 2: nothing it has not seen is gone.
+        let page = read_after(&storage, 2, None);
+        assert_eq!((page.total, page.newest_evicted_sequence), (0, 0));
+        // Three more arrive while it is away: 3 is evicted before it reads.
+        for t in [30, 40, 50] {
+            storage.store(make_log(None, None, "INFO", 9, "s", "svc", t));
+        }
+        let page = read_after(&storage, 2, None);
+        assert_eq!(sequences(&page), [4, 5]);
+        assert_eq!(page.newest_evicted_sequence, 3);
+    }
+
+    #[test]
+    fn test_log_storage_newest_evicted_sequence_on_every_way_out() {
+        // Retention can drop a record out of arrival order: the gap value
+        // still names the highest number gone.
+        let storage = otel::InMemoryLogStorage::new(10);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64;
+        storage.add_logs(vec![
+            make_log(None, None, "INFO", 9, "first", "svc", now),
+            make_log(None, None, "INFO", 9, "new", "svc", now),
+            make_log(None, None, "INFO", 9, "old", "svc", now - 7_200_000_000_000),
+            make_log(None, None, "INFO", 9, "newer", "svc", now),
+        ]);
+        // A runtime shrink drops the front (1).
+        storage.set_max_logs(3);
+        assert_eq!(storage.newest_evicted_sequence(), 1);
+        // Retention drops 3 though 2 stays.
+        storage.apply_retention(3_600_000_000_000);
+        assert_eq!(storage.newest_evicted_sequence(), 3);
+        assert_eq!(sequences(&read_after(&storage, 0, None)), [2, 4]);
+        // Evicting 2 afterwards keeps the highest number gone, not the last.
+        storage.set_max_logs(1);
+        assert_eq!(storage.newest_evicted_sequence(), 3);
+        // `clear` drops the rest.
+        let id = storage.store_id().to_string();
+        storage.clear();
+        assert_eq!(storage.newest_evicted_sequence(), 4);
+        // `clear` keeps the numbering and the store's id: the next record is 5.
+        storage.store(make_log(None, None, "INFO", 9, "after clear", "svc", now));
+        assert_eq!(sequences(&read_after(&storage, 0, None)), [5]);
+        assert_eq!(storage.store_id(), id);
+    }
+
+    #[test]
+    fn test_log_storage_numbers_without_holes_under_concurrent_writers() {
+        // Numbers are given under the write lock: however writers
+        // interleave, the store holds 1..=N in order, so a reader at `after`
+        // never misses a record pushed later with a lower number.
+        let storage = std::sync::Arc::new(otel::InMemoryLogStorage::new(10_000));
+        let start = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let writers: Vec<_> = (0..8)
+            .map(|w| {
+                let storage = storage.clone();
+                let start = start.clone();
+                std::thread::spawn(move || {
+                    start.wait();
+                    for i in 0..250 {
+                        if i % 2 == 0 {
+                            storage.store(make_log(None, None, "INFO", 9, "s", "svc", w));
+                        } else {
+                            storage.add_logs(vec![
+                                make_log(None, None, "INFO", 9, "b", "svc", w),
+                                make_log(None, None, "INFO", 9, "b", "svc", w),
+                            ]);
+                        }
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().expect("writer finished");
+        }
+        let held: Vec<u64> = storage.get_logs().iter().map(|l| l.sequence).collect();
+        let expected: Vec<u64> = (1..=held.len() as u64).collect();
+        assert_eq!(held.len(), 8 * (125 + 250));
+        assert_eq!(held, expected);
+        assert_eq!(storage.last_sequence(), held.len() as u64);
+    }
+
+    #[test]
+    fn test_log_storage_last_sequence_lets_a_filtered_reader_move_on() {
+        let wanted = pairs(&[("kind", "wanted")]);
+        let matching = |body: &str, t| {
+            make_log_with_attributes(body, "svc", t, &[("kind", serde_json::json!("wanted"))])
+        };
+        let read = |storage: &otel::InMemoryLogStorage, after, limit| {
+            storage.get_logs_page(
+                &otel::LogsFilter {
+                    attributes: Some(&wanted),
+                    after: Some(after),
+                    ..Default::default()
+                },
+                None,
+                Some(limit),
+            )
+        };
+        let storage = otel::InMemoryLogStorage::new(4);
+        storage.store(matching("m1", 1));
+        storage.store(make_log(None, None, "INFO", 9, "o2", "svc", 2));
+        storage.store(matching("m3", 3));
+        storage.store(make_log(None, None, "INFO", 9, "o4", "svc", 4));
+        // A partial page (`logs` short of `total`): the cursor goes only to
+        // its last record.
+        let page = read(&storage, 0, 1);
+        assert_eq!((page.total, sequences(&page)), (2, vec![1]));
+        let page = read(&storage, 1, 1);
+        assert_eq!((page.total, sequences(&page)), (1, vec![3]));
+        // A complete page, and nothing evicted past the `after` it was read
+        // with: the cursor moves to `last_sequence`, past `o4`.
+        assert_eq!((page.newest_evicted_sequence, page.last_sequence), (0, 4));
+        let cursor = page.last_sequence;
+        // Records the filter skips (5 to 8) evict everything through `o4`.
+        // A cursor left at the last match (3) would now see a gap that is
+        // not one; at `last_sequence` (4) it sees none.
+        for t in 5..9 {
+            storage.store(make_log(None, None, "INFO", 9, "other", "svc", t));
+        }
+        let page = read(&storage, cursor, 10);
+        assert_eq!((page.total, page.newest_evicted_sequence), (0, 4));
+        assert!(page.newest_evicted_sequence <= cursor);
+        let at_last_match = read(&storage, 3, 10);
+        assert!(at_last_match.newest_evicted_sequence > 3);
+    }
+
+    #[test]
+    fn test_log_storage_store_id_tells_one_store_from_another() {
+        let first = otel::InMemoryLogStorage::new(10);
+        first.store(make_log(None, None, "INFO", 9, "a", "svc", 1));
+        let page = read_after(&first, 0, None);
+        assert_eq!(page.store_id, first.store_id());
+        assert_eq!(page.store_id.len(), 32);
+        // The next engine run's store numbers from 1 again, under another id:
+        // a reader that kept the old id beside its cursor knows to start
+        // over from `after` 0.
+        let next = otel::InMemoryLogStorage::new(10);
+        next.store(make_log(None, None, "INFO", 9, "b", "svc", 2));
+        assert_ne!(next.store_id(), first.store_id());
+        assert_eq!(sequences(&read_after(&next, 0, None)), [1]);
+    }
+
+    #[test]
+    fn test_on_log_event_carries_the_records_sequence() {
+        let storage = otel::InMemoryLogStorage::new(10);
+        let mut events = storage.subscribe();
+        // Timestamps unlike the sequences, so one cannot pass for the other.
+        storage.store(make_log(None, None, "INFO", 9, "a", "svc", 9_000));
+        storage.add_logs(vec![
+            make_log(None, None, "INFO", 9, "b", "svc", 7_000),
+            make_log(None, None, "INFO", 9, "c", "svc", 8_000),
+        ]);
+        let sent: Vec<serde_json::Value> = (0..3)
+            .map(|_| {
+                log_event(&events.try_recv().expect("record is broadcast"))["sequence"].clone()
+            })
+            .collect();
+        assert_eq!(sent, [1, 2, 3]);
     }
 
     #[test]
@@ -7458,6 +7751,9 @@ mod tests {
         assert_eq!(stored[0].body, "msg-2");
         assert_eq!(stored[1].body, "msg-3");
         assert_eq!(stored[2].body, "msg-4");
+        // A batch over capacity evicts its own first records: 1 and 2.
+        assert_eq!(storage.newest_evicted_sequence(), 2);
+        assert_eq!(storage.last_sequence(), 5);
     }
 
     // =========================================================================
@@ -8915,6 +9211,62 @@ mod tests {
                 assert_eq!(value["total"], 1);
                 assert_eq!(value["logs"][0]["body"], "tagged");
                 assert_eq!(value["query"]["attributes"][0][1], "42");
+            }
+            _ => panic!("expected list_logs success"),
+        }
+
+        // Reading on from just before `tagged` starts with it: arrival order.
+        let tagged_sequence = log_storage
+            .get_logs()
+            .into_iter()
+            .find(|l| l.body == "tagged")
+            .expect("tagged is held")
+            .sequence;
+        let after: LogsListInput = serde_json::from_value(serde_json::json!({
+            "after": tagged_sequence - 1,
+        }))
+        .unwrap();
+        match module.list_logs(after).await {
+            FunctionResult::Success(value) => {
+                let value = serde_json::to_value(&value).unwrap();
+                assert_eq!(value["logs"][0]["body"], "tagged");
+                assert_eq!(value["logs"][0]["sequence"], tagged_sequence);
+                assert_eq!(value["query"]["after"], tagged_sequence - 1);
+                assert!(value["newest_evicted_sequence"].as_u64().unwrap() < tagged_sequence);
+                assert_eq!(value["store_id"], log_storage.store_id());
+                assert!(value["last_sequence"].as_u64().unwrap() >= tagged_sequence);
+            }
+            _ => panic!("expected list_logs success"),
+        }
+
+        // A cursor read with a bound too large to convert is refused rather
+        // than answered empty; without `after` it keeps answering empty.
+        let overflowing: LogsListInput = serde_json::from_value(serde_json::json!({
+            "after": 0,
+            "end_time": u64::MAX,
+        }))
+        .unwrap();
+        match module.list_logs(overflowing).await {
+            FunctionResult::Failure(err) => assert_eq!(err.code, "time_value_overflow"),
+            _ => panic!("expected time_value_overflow"),
+        }
+        let overflowing_start: LogsListInput = serde_json::from_value(serde_json::json!({
+            "after": 0,
+            "start_time": u64::MAX,
+        }))
+        .unwrap();
+        match module.list_logs(overflowing_start).await {
+            FunctionResult::Failure(err) => assert_eq!(err.code, "time_value_overflow"),
+            _ => panic!("expected time_value_overflow"),
+        }
+        let legacy: LogsListInput = serde_json::from_value(serde_json::json!({
+            "end_time": u64::MAX,
+        }))
+        .unwrap();
+        match module.list_logs(legacy).await {
+            FunctionResult::Success(value) => {
+                let value = serde_json::to_value(&value).unwrap();
+                assert_eq!(value["total"], 0);
             }
             _ => panic!("expected list_logs success"),
         }

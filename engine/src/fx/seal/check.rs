@@ -30,21 +30,21 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::listener::bearer;
-use super::{COMPOSE_PREFIX, SealBond, SealRegistry};
+use super::{COMPOSE_PREFIX, ReadOwner, SealBond, SealRegistry};
 use crate::engine::{Engine, InvocationKind};
 use crate::protocol::DEFAULT_NAMESPACE;
 use crate::worker_connections::WorkerConnection;
 use crate::workers::calls_record::{self, CallEvent, Refused, RefusedAction, Sent, SentMessage};
 
-/// The longest id, in bytes, that the record of a refusal has whole.
+/// The longest id, in bytes, that the record of a check has whole.
 const MAX_ID: usize = 4096;
 
 /// The refused connections that the record names. A port scan must not fill it.
 const MAX_REFUSED_CONNECTIONS: usize = 8;
 
-/// `id` as the record of a refusal has it: two different ids are never one. One past [`MAX_ID`]
+/// `id` as the record of a check has it: two different ids are never one. One past [`MAX_ID`]
 /// is its start, its length and its hash.
-fn kept(id: &str) -> String {
+pub(crate) fn kept(id: &str) -> String {
     if id.len() <= MAX_ID {
         return id.to_owned();
     }
@@ -125,27 +125,33 @@ impl Engine {
     ///   `function_not_found`, as on any engine.
     ///
     /// Everything else that the engine hosts is closed.
-    pub(super) fn check_allows(&self, bond: &SealBond, namespace: &str, function_id: &str) -> bool {
+    pub(super) fn check_allows(
+        &self,
+        bond: &SealBond,
+        namespace: &str,
+        function_id: &str,
+        owner_of: ReadOwner<'_>,
+    ) -> Option<bool> {
         if CHECK_ENGINE_FUNCTIONS.contains(&function_id) {
-            return namespace == DEFAULT_NAMESPACE;
+            return Some(namespace == DEFAULT_NAMESPACE);
         }
         if function_id.starts_with(COMPOSE_PREFIX) {
-            return false;
+            return Some(false);
         }
-        let key = (namespace.to_owned(), function_id.to_owned());
-        let owner = self.function_owners.get(&key).map(|owner| *owner.value());
-        match owner {
-            Some((owner, kind)) => {
-                namespace == bond.namespace
-                    && kind == InvocationKind::Regular
-                    && self
-                        .worker_registry
-                        .get_worker(&owner)
-                        .and_then(|owner| owner.fx_seal)
-                        .is_some_and(|owner| owner.check)
-            }
-            None => self.functions.get_handler(namespace, function_id).is_none(),
-        }
+        Some(
+            match owner_of(&(namespace.to_owned(), function_id.to_owned()))? {
+                Some((owner, kind)) => {
+                    namespace == bond.namespace
+                        && kind == InvocationKind::Regular
+                        && self
+                            .worker_registry
+                            .get_worker(&owner)
+                            .and_then(|owner| owner.fx_seal)
+                            .is_some_and(|owner| owner.check)
+                }
+                None => self.functions.get_handler(namespace, function_id).is_none(),
+            },
+        )
     }
 
     /// Whether `function_id` is of the check: no worker of it registers the id. The engine hosts

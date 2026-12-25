@@ -72,6 +72,7 @@ pub mod faults;
 pub mod fixtures;
 pub mod gate;
 pub mod generate;
+mod helpers;
 pub mod hide;
 mod includes;
 pub mod json;

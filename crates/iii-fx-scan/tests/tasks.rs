@@ -812,38 +812,26 @@ fn what_is_no_work_of_the_function() {
     check(&cases, &[]);
 }
 
+const LOOP: &str = "while let Some(job) = rx.recv().await {\nlate()\n}";
+
+/// `w::f` sends to `rx` of `main`, which ends with `end`.
+fn start(end: &str, more: &str) -> String {
+    format!(
+        "async fn send(tx: mpsc::Sender<Job>, job: Job) {{ tx.send(job).await.ok(); }}\n{more}\n\
+         #[tokio::main]\nasync fn main() {{\n\
+         let (tx, mut rx) = mpsc::channel(8);\nlet iii = register_worker(\"x\", InitOptions::default());\n\
+         iii.register_function(\"w::f\", RegisterFunction::new_async(move |job: Job| send(tx.clone(), job)));\n\
+         early();\n{end}\n}}"
+    )
+}
+
 /// The start is a task too, from its first statement that waits.
 #[test]
 fn the_start_waits() {
-    let main = |end: &str, more: &str| {
-        format!(
-            "async fn send(tx: mpsc::Sender<Job>, job: Job) {{ tx.send(job).await.ok(); }}\n{more}\n\
-             #[tokio::main]\nasync fn main() {{\n\
-             let (tx, mut rx) = mpsc::channel(8);\nlet iii = register_worker(\"x\", InitOptions::default());\n\
-             iii.register_function(\"w::f\", RegisterFunction::new_async(move |job: Job| send(tx.clone(), job)));\n\
-             early();\n{end}\n}}"
-        )
-    };
-    const LOOP: &str = "while let Some(job) = rx.recv().await {\nlate()\n}";
+    let main = start;
     let cases = [
         ("a loop", main(LOOP, "")),
         ("after it", main("rx.recv().await;\nlate()", "")),
-        (
-            "a helper",
-            main(
-                "run(rx).await;",
-                &format!(
-                    "async fn run(mut rx: mpsc::Receiver<Job>) {{\nprepare();\n{LOOP}\n}}\nfn prepare() {{\nearly()\n}}"
-                ),
-            ),
-        ),
-        (
-            "after a helper",
-            main(
-                "run(rx).await;\nlate()",
-                "async fn run(mut rx: mpsc::Receiver<Job>) { rx.recv().await; }",
-            ),
-        ),
         (
             "a loop with no name of a method",
             main("for job in rx {\nlate()\n}", ""),
@@ -856,11 +844,12 @@ fn the_start_waits() {
             ),
         ),
         (
-            "a struct with the end",
+            "a loop after another wait",
             main(
-                "let keeper = Keeper { rx };\nprepare(&keeper);\nkeeper.run().await;",
-                "struct Keeper { rx: mpsc::Receiver<Job> }\nfn prepare(keeper: &Keeper) {\nearly()\n}\n\
-                 impl Keeper { async fn run(mut self) { for job in self.rx {\nlate()\n} } }",
+                &format!(
+                    "let (done, ready) = oneshot::channel::<Other>();\nready.await.ok();\n{LOOP}"
+                ),
+                "",
             ),
         ),
         (
@@ -897,6 +886,110 @@ fn the_start_waits() {
         ],
         &[],
     );
+}
+
+/// The lines before the wait of the helper, and the ones that `main` gives it, are in the statement.
+/// So each function that sends has the task, and it is in doubt.
+#[test]
+fn the_start_waits_in_a_function() {
+    const NEXT: &str =
+        "async fn next(rx: &mut mpsc::Receiver<Job>) -> Option<Job> { rx.recv().await }";
+    let run = format!("async fn run(mut rx: mpsc::Receiver<Job>) {{\nearly();\n{LOOP}\n}}");
+    let given = "async fn run(mut rx: mpsc::Receiver<Job>, each: impl Fn(Job)) {\n\
+        while let Some(job) = rx.recv().await { each(job) }\n}";
+    // The marked statement waits.
+    let cases = [
+        ("a helper", start("run(rx).await; // it", &run)),
+        (
+            "a name",
+            start(
+                "run(rx, on_job).await; // it",
+                &format!("{given}\nfn on_job(job: Job) {{\nlate()\n}}"),
+            ),
+        ),
+        (
+            "a closure",
+            start("run(rx, |job| { // it\nlate()\n}).await;", given),
+        ),
+        (
+            "after a helper",
+            start("next(&mut rx).await; // it\nlate()", NEXT),
+        ),
+        (
+            "a value",
+            start("let job = next(&mut rx).await; // it\nlate()", NEXT),
+        ),
+        (
+            "an `if let`",
+            start(
+                "if let Some(job) = next(&mut rx).await { // it\nlate()\n}",
+                NEXT,
+            ),
+        ),
+        (
+            "a block",
+            start("if fast() { // it\nnext(&mut rx).await;\nlate()\n}", NEXT),
+        ),
+        (
+            "a struct with the end",
+            start(
+                "let keeper = Keeper { rx };\nkeeper.run().await; // it",
+                "struct Keeper { rx: mpsc::Receiver<Job> }\n\
+                 impl Keeper { async fn run(mut self) { for job in self.rx {\nlate()\n} } }",
+            ),
+        ),
+        (
+            "a later statement",
+            start(
+                "let (done, ready) = oneshot::channel::<Other>();\nready.await.ok();\nrun(rx).await; // it",
+                &run,
+            ),
+        ),
+        (
+            "a function with the same helper",
+            start("run(rx).await; // it", &run).replace(
+                "tx.send(job).await.ok();",
+                "tx.send(job).await.ok(); run(other()).await;",
+            ),
+        ),
+    ];
+    for (name, code) in cases {
+        let text = format!("{USES}{code}\n{ENDS}");
+        let line = 1 + text
+            .lines()
+            .position(|line| line.contains("// it"))
+            .expect("it");
+        let found = scan_of(&[("src/main.rs", &text)]).tasks;
+        let found: Vec<_> = found
+            .iter()
+            .map(|t| (t.line, t.in_doubt, &t.functions[..]))
+            .collect();
+        assert_eq!(found, [(line, true, &["w::f".to_string()][..])], "{name}");
+        assert_eq!(senders_in(&text, "late()"), ["w::f"], "{name}");
+    }
+}
+
+/// `main` calls one function that waits in two ways. The scan visits the functions in another order
+/// in each scan, and finds the same tasks.
+#[test]
+fn the_order_of_the_functions_changes_no_task() {
+    let run = format!("async fn run(mut rx: mpsc::Receiver<Job>) {{\nearly();\n{LOOP}\n}}\n");
+    let careful = "async fn careful(rx: mpsc::Receiver<Job>) {\nrun(rx).await;\n}\n";
+    let serve = "async fn serve(rx: mpsc::Receiver<Job>, fast: bool) {\n\
+        if fast { run(rx).await } else { careful(rx).await }\n}\n";
+    for functions in [
+        [&run, careful, serve],
+        [serve, careful, &run],
+        [careful, &run, serve],
+    ] {
+        let code = start("serve(rx, true).await;", &functions.concat());
+        let text = format!("{USES}{code}\n{ENDS}");
+        let first = scan_of(&[("src/main.rs", &text)]).tasks;
+        assert_eq!(first.len(), 1, "{text}");
+        for _ in 0..24 {
+            assert_eq!(scan_of(&[("src/main.rs", &text)]).tasks, first, "{text}");
+        }
+    }
 }
 
 /// Each function that sends, and only those.

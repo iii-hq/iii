@@ -368,8 +368,16 @@ fn other_meanings(root: N, lang: Lang, own: &mut BTreeSet<String>) {
     }
 }
 
-/// `console` in a place that is not a call of a method of it: `console.log = keep`.
-fn own_console(node: N) -> Option<String> {
+/// `console` in a place that is not a call of a method of it: `console.log = keep`. Or what it writes
+/// with: `process.stdout.write = keep`.
+pub(super) fn own_console(node: N) -> Option<String> {
+    const WRITES: [&str; 2] = ["process.stdout.write", "process.stderr.write"];
+    let left = node.field("left");
+    if node.is(&["assignment_expression"])
+        && left.is_some_and(|left| WRITES.contains(&&*left.text()))
+    {
+        return Some("console".into());
+    }
     let is_call = || {
         let of = node.parent()?;
         let call = of.parent()?;
@@ -1161,6 +1169,8 @@ mod tests {
             ("console.log = keep", true),
             ("function f(console) {}", true),
             ("Object.assign(console, mine)", true),
+            ("process.stdout.write = keep", true),
+            ("process.stdout.write(text)", false),
             ("console.warn('no')", false),
         ] {
             let of = gives("a.ts", Lang::JavaScript, "console.log(path)", more);

@@ -122,8 +122,12 @@ fn javascript<'a>(node: N<'a>, out: &mut Vec<Place<'a>>) {
             let name = node.field("name").or(node.field("key"));
             let name = name.or(node.field("property"));
             let is_access = node.children().iter().any(|n| n.is(&["get", "set"]));
+            // `[inspect.custom]() {}`: the name of a method can be a symbol that the log reads.
             let is_symbol = name.is_some_and(|name| {
-                name.is(&["computed_property_name"]) && name.text().contains("Symbol")
+                let text = name.text();
+                let has = |part| text.contains(part);
+                name.is(&["computed_property_name"])
+                    && (has("Symbol") || has("custom") || node.is(&["method_definition"]))
             });
             let name = text(name);
             let is_named = JS_METHODS.contains(&name.trim_matches(['"', '\'']));

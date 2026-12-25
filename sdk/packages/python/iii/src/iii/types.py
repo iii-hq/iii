@@ -50,6 +50,9 @@ class RemoteFunctionData(BaseModel):
     needs_v2: bool = False
     #: Holds policy-bearing registrations until this socket's acknowledgment.
     needs_fx_function_policy: bool = False
+    #: Decides from a call's input whether its payloads are recorded on its
+    #: ``execute`` span (``None``: every call's); stays on this worker.
+    trace_payloads: Callable[[Any], bool] | None = None
 
 
 class Invocation(Generic[TOutput]):

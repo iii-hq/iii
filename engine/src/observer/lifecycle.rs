@@ -322,6 +322,11 @@ pub(crate) struct Flags {
     /// again. Returning observers of one function are announced in creation
     /// order, so a later one waits behind an earlier unavailable target.
     pub returning: bool,
+    /// Its tier refuses a function that its args name, or that function is not there yet: the
+    /// owner does not have the observer.
+    pub withheld: bool,
+    /// Whether it ever was `withheld`.
+    pub was_withheld: bool,
     /// How the current owner was told about the observer
     /// (`functionregistered` or `observeradded`); `None` while it was not.
     /// An ack or an ack timeout counts only for the announcement it answers,
@@ -405,21 +410,83 @@ struct Status {
     /// Who observes, read with the state (a transition tells this
     /// connection) and changed under the same lock (a `Reattach`).
     observing: Observing,
+    /// The change to `active` that nobody was told yet.
+    untold: Option<Untold>,
+    /// Numbers the changes to `active`.
+    activations: u32,
+}
+
+/// A change to `active` is told once the observer is in its function's
+/// active set: a call that its worker makes after it hears `active` finds it
+/// there. A later change tells it first, so the order stays, but one to
+/// `pending` during the creation, which is told in its place.
+#[derive(Clone, Copy)]
+struct Untold {
+    activation: u32,
+    /// The connection whose `observe` it answers (`observeresult`), when the
+    /// observer is `active` from its creation.
+    answers: Option<Uuid>,
 }
 
 impl Status {
+    fn hold_back(&mut self, answers: Option<Uuid>) {
+        self.activations = self.activations.wrapping_add(1);
+        self.untold = Some(Untold {
+            activation: self.activations,
+            answers,
+        });
+    }
+
+    /// The state as it was told: `pending` until its `active` is.
+    fn told(&self) -> ObserverState {
+        match self.untold {
+            Some(_) => ObserverState::Pending,
+            None => self.state.clone(),
+        }
+    }
+
     fn refresh_fx(&mut self, registry: &ObserverRegistry, observer: &Observer) -> bool {
-        let previous = self.fx_pending.take();
-        self.fx_pending = if self.flags.observing_connected
-            && self.flags.function_available
-            && self.flags.target_available
-            && self.flags.failed.is_none()
-            && self.flags.disposed.is_none()
-        {
-            registry.pending_fx_reason(observer, self.observing.connection)
+        let named = self.refresh_withheld(registry, observer);
+        let reason = if self.is_live() && self.flags.target_available {
+            registry
+                .pending_fx_reason(observer, self.observing.connection)
+                .or(named)
         } else {
             None
         };
+        self.set_fx_pending(reason)
+    }
+
+    /// As [`Self::refresh_fx`], for the functions that the args name only: an observer that is not
+    /// waiting for its tier is checked on each activation.
+    fn refresh_named_fx(&mut self, registry: &ObserverRegistry, observer: &Observer) -> bool {
+        let reason = self.refresh_withheld(registry, observer);
+        self.set_fx_pending(reason)
+    }
+
+    fn is_live(&self) -> bool {
+        self.flags.observing_connected
+            && self.flags.function_available
+            && self.flags.failed.is_none()
+            && self.flags.disposed.is_none()
+    }
+
+    fn refresh_withheld(
+        &mut self,
+        registry: &ObserverRegistry,
+        observer: &Observer,
+    ) -> Option<ErrorBody> {
+        let reason = self
+            .is_live()
+            .then(|| registry.named_fx_reason(observer, self.observing.connection))
+            .flatten();
+        self.flags.withheld = reason.is_some();
+        self.flags.was_withheld |= self.flags.withheld;
+        reason
+    }
+
+    fn set_fx_pending(&mut self, reason: Option<ErrorBody>) -> bool {
+        let previous = std::mem::replace(&mut self.fx_pending, reason);
         match (previous.as_ref(), self.fx_pending.as_ref()) {
             (Some(old), Some(new)) => {
                 old.code != new.code || old.message != new.message || old.details != new.details
@@ -948,6 +1015,8 @@ impl Observer {
                 state: ObserverState::Pending,
                 why: Why::Nothing,
                 observing: new.observing,
+                untold: None,
+                activations: 0,
             }),
             active: AtomicBool::new(false),
             fires: AtomicU64::new(0),
@@ -1009,8 +1078,9 @@ impl Observer {
             && spec.max_in_flight == self.policy.max_in_flight
     }
 
+    /// Its state, `pending` until its `active` was told.
     pub fn state(&self) -> ObserverState {
-        self.status.read().state.clone()
+        self.status.read().told()
     }
 
     pub fn reason(&self) -> Option<ErrorBody> {
@@ -1060,13 +1130,14 @@ impl Observer {
 
     /// Index and report creation under the same lock used by tier and endpoint
     /// changes. A concurrent change either sees the new observer or is picked
-    /// up by the recheck after indexing.
-    pub(super) fn with_initial_state<R>(
-        &self,
+    /// up by the recheck after indexing. An observer that is `active` already
+    /// is reported once it is in its active set (see [`Untold`]).
+    pub(super) fn with_initial_state(
+        self: &Arc<Self>,
         registry: &ObserverRegistry,
+        connection: Uuid,
         index: impl FnOnce() -> bool,
-        report: impl FnOnce(&ObserverState, &dyn Fn() -> Option<ErrorBody>) -> R,
-    ) -> Option<R> {
+    ) -> Option<Option<super::events::UnqueuedEvent>> {
         let mut status = self.status.write();
         if !index() {
             return None;
@@ -1078,13 +1149,27 @@ impl Observer {
         self.active.store(active, Ordering::Release);
         status.state = state;
         status.why = why;
-        Some(report(&status.state, &|| status.reason(self)))
+        registry.state_counts.enter(&status.state);
+        if active {
+            status.hold_back(Some(connection));
+            return Some(None);
+        }
+        Some(registry.tell_state(self, &status, Some(connection), true))
+    }
+
+    /// The change to `active` to tell once a refresh put the observer in its
+    /// active set ([`ObserverRegistry::tell_joined`]): read before that
+    /// refresh. `None` too while it is no member of its function, since a
+    /// refresh leaves it out: whoever adds it reads this after.
+    pub(super) fn untold(&self) -> Option<u32> {
+        let untold = self.status.read().untold?;
+        self.is_member().then_some(untold.activation)
     }
 
     /// State and reason read together.
     pub fn snapshot_state(&self) -> (ObserverState, Option<ErrorBody>) {
         let status = self.status.read();
-        (status.state.clone(), status.reason(self))
+        (status.told(), status.reason(self))
     }
 
     pub(crate) fn observing(&self) -> Observing {
@@ -1356,7 +1441,7 @@ impl StateCounts {
 #[must_use = "a transition is settled once the status lock is released"]
 pub(super) struct Transition {
     became: ObserverState,
-    unqueued: Option<super::events::UnqueuedEvent>,
+    unqueued: Vec<super::events::UnqueuedEvent>,
     activeness_changed: bool,
 }
 
@@ -1368,6 +1453,8 @@ pub(super) struct Settled {
     pub refresh: bool,
     /// It was disposed: [`ObserverRegistry::forget`] drops it.
     pub disposed: bool,
+    /// Told after the refresh ([`ObserverRegistry::tell_joined`]).
+    pub untold: Option<u32>,
 }
 
 impl ObserverRegistry {
@@ -1385,6 +1472,11 @@ impl ObserverRegistry {
     pub(super) fn update_with_fx(&self, observer: &Arc<Observer>, change: impl FnOnce(&mut Flags)) {
         if let Some(transition) = self.transition_with_fx(observer, change) {
             self.settle(observer, transition);
+        }
+        if observer.with_flags(|flags| flags.was_withheld)
+            && let Some(registry) = self.this()
+        {
+            registry.settle_withheld(observer);
         }
     }
 
@@ -1430,6 +1522,12 @@ impl ObserverRegistry {
         for observer in candidates {
             self.refresh_pending_fx_observer(&observer, |status| status.why == Why::FxDenied);
         }
+        for observer in self.naming_observers(namespace) {
+            // Else it is one of the candidates above.
+            if observer.target.0 != namespace {
+                self.refresh_pending_fx_observer(&observer, |status| status.why == Why::FxDenied);
+            }
+        }
     }
 
     fn refresh_pending_fx_observer(
@@ -1437,16 +1535,29 @@ impl ObserverRegistry {
         observer: &Arc<Observer>,
         should_refresh: impl FnOnce(&Status) -> bool,
     ) {
+        let names = !self
+            .named_functions(&observer.function, &observer.args)
+            .is_empty();
         let transition = {
             let mut status = observer.status.write();
-            if status.state != ObserverState::Pending || !should_refresh(&status) {
-                return;
-            }
-            let fx_reason_changed = status.refresh_fx(self, observer);
+            let fx_reason_changed =
+                if status.state == ObserverState::Pending && should_refresh(&status) {
+                    status.refresh_fx(self, observer)
+                } else if names {
+                    status.refresh_named_fx(self, observer)
+                } else {
+                    return;
+                };
             self.transition_locked(observer, &mut status, true, fx_reason_changed)
         };
         if let Some(transition) = transition {
             self.settle(observer, transition);
+        }
+        if names && let Some(registry) = self.this() {
+            registry.settle_withheld(observer);
+            if observer.with_flags(|flags| flags.returning && flags.was_withheld) {
+                registry.announce_returned(std::slice::from_ref(observer));
+            }
         }
     }
 
@@ -1456,7 +1567,7 @@ impl ObserverRegistry {
     /// `engine::on-observers-changed` its call, so one observer's transitions
     /// reach both in the order they happened. `None` when the state and its
     /// reason stayed the same. The caller settles a transition
-    /// ([`Self::settle`]).
+    /// ([`Self::settle`]), which tells a change to `active`.
     pub(super) fn transition(
         &self,
         observer: &Arc<Observer>,
@@ -1495,6 +1606,18 @@ impl ObserverRegistry {
             return None;
         }
         let was_active = status.state == ObserverState::Active;
+        let mut unqueued = Vec::new();
+        // Created `active`, with nobody told: a `pending` that comes first is
+        // the answer to its `observe`.
+        let answers = match state {
+            ObserverState::Pending if tell => status.untold.take_if(|u| u.answers.is_some()),
+            _ => None,
+        }
+        .and_then(|untold| untold.answers);
+        if answers.is_some() {
+            status.flags.activated_once = false;
+        }
+        unqueued.extend(self.tell_active(observer, status, tell));
         if state_changed {
             self.state_counts.leave(&status.state);
             self.state_counts.enter(&state);
@@ -1507,18 +1630,10 @@ impl ObserverRegistry {
         }
         status.state = state.clone();
         status.why = why;
-        let unqueued = self.observer_changed(observer, &state, &|| status.reason(observer));
-        // The engine hears nothing about the observers it owns.
-        if tell && !observer.is_engine_owned() {
-            self.notify(
-                status.observing.connection,
-                Message::ObserverStateChanged {
-                    id: observer.id.clone(),
-                    state: state.clone(),
-                    reason: status.reason(observer),
-                    fires: observer.fires(),
-                },
-            );
+        if state == ObserverState::Active {
+            status.hold_back(None);
+        } else {
+            unqueued.extend(self.tell_state(observer, status, answers, tell));
         }
         Some(Transition {
             activeness_changed: was_active != (state == ObserverState::Active),
@@ -1527,12 +1642,82 @@ impl ObserverRegistry {
         })
     }
 
+    /// Tells `observer`'s state: with `tell` its observing worker, as the
+    /// answer to the `observe` that `answers` sent (`observeresult`) or as a
+    /// change (`observerstatechanged`), and `engine::on-observers-changed`.
+    /// Under its status lock.
+    fn tell_state(
+        &self,
+        observer: &Arc<Observer>,
+        status: &Status,
+        answers: Option<Uuid>,
+        tell: bool,
+    ) -> Option<super::events::UnqueuedEvent> {
+        // The engine hears nothing about the observers it owns.
+        if tell && !observer.is_engine_owned() {
+            let (id, state) = (observer.id.clone(), status.state.clone());
+            let (connection, message) = match answers {
+                Some(connection) => (
+                    connection,
+                    Message::ObserveResult {
+                        id,
+                        state,
+                        error: None,
+                        warnings: observer.warnings.clone(),
+                    },
+                ),
+                None => (
+                    status.observing.connection,
+                    Message::ObserverStateChanged {
+                        id,
+                        state,
+                        reason: status.reason(observer),
+                        fires: observer.fires(),
+                    },
+                ),
+            };
+            self.notify(connection, message);
+        }
+        self.observer_changed(observer, &status.state, &|| status.reason(observer))
+    }
+
+    /// Tells the `active` that waits, if one does, its observing worker too
+    /// with `tell`. Under `observer`'s status lock, its state still `active`.
+    fn tell_active(
+        &self,
+        observer: &Arc<Observer>,
+        status: &mut Status,
+        tell: bool,
+    ) -> Option<super::events::UnqueuedEvent> {
+        let answers = status.untold.take()?.answers;
+        self.tell_state(observer, status, answers, tell)
+    }
+
+    /// Tells the change to `active` that `untold` numbers
+    /// ([`Observer::untold`]), unless a later change told it. A refresh of
+    /// the active set comes between the two: `observer` is in the set now.
+    pub(super) fn tell_joined(&self, observer: &Arc<Observer>, untold: Option<u32>) {
+        let Some(activation) = untold else {
+            return;
+        };
+        let unqueued = {
+            let mut status = observer.status.write();
+            if status.untold.map(|untold| untold.activation) != Some(activation) {
+                return;
+            }
+            self.tell_active(observer, &mut status, true)
+        };
+        if let Some(event) = unqueued {
+            event.evaluate();
+        }
+    }
+
     /// The part of [`Self::update`] done once `observer`'s status lock is
     /// released: the `engine::on-observers-changed` call no evaluator took is
     /// evaluated, an observer in `disposed` or `error` leaves its owner's set
     /// (`observerremoved`), the observer joins or leaves its function's
-    /// active set when activeness changed, and a disposed observer is
-    /// forgotten.
+    /// active set when activeness changed, then a change to `active` is told,
+    /// and a disposed observer is forgotten.
     pub(super) fn settle(&self, observer: &Arc<Observer>, transition: Transition) {
         let releases_returning = matches!(
             &transition.became,
@@ -1541,6 +1726,7 @@ impl ObserverRegistry {
         let settled = self.settle_deferring_refresh(observer, transition);
         if settled.refresh {
             self.refresh_observer(observer);
+            self.tell_joined(observer, settled.untold);
         }
         if settled.disposed {
             self.forget(observer);
@@ -1554,7 +1740,8 @@ impl ObserverRegistry {
     /// the disposed observer's forgetting, which the caller does, in that
     /// order: put the observer in its active set or take it out when
     /// activeness changed ([`Self::refresh_observers`] does many at once),
-    /// then forget it if it was disposed.
+    /// tell a change to `active` ([`Self::tell_joined`]), then forget it if it
+    /// was disposed.
     pub(super) fn settle_deferring_refresh(
         &self,
         observer: &Arc<Observer>,
@@ -1566,7 +1753,7 @@ impl ObserverRegistry {
             activeness_changed,
         } = transition;
         tracing::debug!(observer_id = %observer.id, state = %became, "observer state changed");
-        if let Some(event) = unqueued {
+        for event in unqueued {
             event.evaluate();
         }
 
@@ -1592,6 +1779,10 @@ impl ObserverRegistry {
         Settled {
             refresh: activeness_changed,
             disposed: became == ObserverState::Disposed,
+            untold: match became {
+                ObserverState::Active => observer.untold(),
+                _ => None,
+            },
         }
     }
 
@@ -1667,19 +1858,23 @@ impl ObserverRegistry {
             return Err(ErrorBody::clone(&failed));
         }
         status.observing.answered = true;
-        let state = status.state.clone();
+        let state = status.told();
+        // Its creation is answered first, both before the `active` that waits.
+        let created = status.untold.as_mut().and_then(|u| u.answers.take());
         let error = (state == ObserverState::Disposed)
             .then(|| status.reason(observer))
             .flatten();
-        self.notify(
-            connection,
-            Message::ObserveResult {
-                id: observer.id.clone(),
-                state,
-                error,
-                warnings: observer.warnings.clone(),
-            },
-        );
+        for connection in created.into_iter().chain([connection]) {
+            self.notify(
+                connection,
+                Message::ObserveResult {
+                    id: observer.id.clone(),
+                    state: state.clone(),
+                    error: error.clone(),
+                    warnings: observer.warnings.clone(),
+                },
+            );
+        }
         Ok(())
     }
 

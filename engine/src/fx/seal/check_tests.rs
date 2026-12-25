@@ -233,6 +233,7 @@ async fn a_worker_of_a_check_calls_the_functions_of_the_workers_of_the_check() {
     assert!(allowed("shipping::quote"), "nothing has it");
     assert!(!allowed("some-adapter::exec"));
     assert!(!allowed("compose::update"));
+    assert!(!allowed("compose::update-check"));
     assert!(
         !engine.is_function_allowed(session, Some("other"), "some::id") || {
             engine.functions.get_handler("other", "some::id").is_none()
@@ -929,6 +930,25 @@ async fn another_namespace_is_refused_with_the_name_of_the_worker() {
     assert_eq!(refused.action, RefusedAction::Namespace);
     assert_eq!(refused.worker.as_deref(), Some("orders"));
     assert_eq!(refused.namespace, "tenant");
+}
+
+/// The row of a job that the queue may not run has the function of the job.
+#[tokio::test]
+async fn a_refused_job_is_recorded_with_its_function() {
+    let engine = engine();
+    host(&engine, "engine::calls::set");
+    let seal = testing::arm_check(&engine, "orders");
+    let mut orders = testing::connect(&engine, &seal).await;
+    let job = json!({"queue": "default", "function_id": "engine::calls::set",
+        "data": {"id": "stock"}, "messageReceiptId": "r-1"});
+    let provider = crate::engine::ENQUEUE_PROVIDER_FUNCTION_ID;
+    let code = call(&engine, &mut orders, provider, job, Some("orders::create")).await;
+    assert_eq!(code.as_deref(), Some(FORBIDDEN));
+    let [row] = refusals(&engine).try_into().unwrap();
+    assert_eq!(row.action, RefusedAction::Call);
+    assert_eq!(row.function_id.as_deref(), Some("engine::calls::set"));
+    assert_eq!(row.id.as_deref(), Some("stock"));
+    assert_eq!(row.caller_function_id.as_deref(), Some("orders::create"));
 }
 
 /// A sealed run of any other engine records nothing of this.

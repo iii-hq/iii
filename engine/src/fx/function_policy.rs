@@ -90,11 +90,15 @@ fn resolve_bound(
     ScopeLimit::new(Origin::Bound(id), vec![tier]).map_err(|_| invalid)
 }
 
+#[derive(Clone)]
 pub(crate) enum ReferencePlan {
     Reference,
     Object(Vec<Property>),
+    /// Each item of an array. Only the args of an observer have one.
+    List(Box<ReferencePlan>),
 }
 
+#[derive(Clone)]
 pub(crate) struct Property {
     name: String,
     required: bool,
@@ -176,11 +180,28 @@ const INDIRECTION: &str =
 
 struct Compiler<'a> {
     root: &'a Value,
+    /// Whether an array can have marked items.
+    lists: bool,
     active: Vec<&'a Value>,
     remaining: usize,
 }
 
 impl ReferencePlan {
+    /// `(name, required, plan)` of each property, in the order of the names.
+    pub(crate) fn object<const N: usize>(properties: [(&str, bool, Self); N]) -> Self {
+        debug_assert!(properties.is_sorted_by(|a, b| a.0 < b.0));
+        Self::Object(
+            properties
+                .into_iter()
+                .map(|(name, required, plan)| Property {
+                    name: name.to_owned(),
+                    required,
+                    plan,
+                })
+                .collect(),
+        )
+    }
+
     pub(crate) fn property(&self, name: &str) -> Option<(&str, &Self)> {
         let Self::Object(properties) = self else {
             return None;
@@ -194,7 +215,7 @@ impl ReferencePlan {
 
     pub(crate) fn properties(&self) -> impl Iterator<Item = (&str, &Self)> {
         match self {
-            Self::Reference => &[][..],
+            Self::Reference | Self::List(_) => &[][..],
             Self::Object(properties) => properties.as_slice(),
         }
         .iter()
@@ -202,11 +223,21 @@ impl ReferencePlan {
     }
 
     fn compile(schema: &Value) -> Result<Option<Self>, &'static str> {
+        Self::compile_with(schema, false)
+    }
+
+    /// The plan of an `args_format`.
+    pub(crate) fn compile_args(schema: &Value) -> Result<Option<Self>, &'static str> {
+        Self::compile_with(schema, true)
+    }
+
+    fn compile_with(schema: &Value, lists: bool) -> Result<Option<Self>, &'static str> {
         if !has_declaration(schema) {
             return Ok(None);
         }
         let mut compiler = Compiler {
             root: schema,
+            lists,
             active: Vec::new(),
             remaining: SCHEMA_LIMIT,
         };
@@ -227,8 +258,43 @@ impl ReferencePlan {
                     }
                 }
             }
+            Self::List(item) => {
+                for value in input.as_array().ok_or(())? {
+                    item.resolve(value, ids)?;
+                }
+            }
         }
         Ok(())
+    }
+
+    /// Each function id in `args`, which their schema accepted, with the field that has it. `null`
+    /// names no function.
+    pub(crate) fn named<'a>(
+        &self,
+        args: &'a Value,
+        field: &str,
+        found: &mut impl FnMut(&str, &'a str),
+    ) {
+        match (self, args) {
+            (Self::Reference, Value::String(id)) => found(field, id),
+            (Self::Object(properties), Value::Object(fields)) => {
+                for property in properties {
+                    if let Some(value) = fields.get(&property.name) {
+                        let field = match field {
+                            "" => property.name.clone(),
+                            parent => format!("{parent}.{}", property.name),
+                        };
+                        property.plan.named(value, &field, found);
+                    }
+                }
+            }
+            (Self::List(item), Value::Array(items)) => {
+                for value in items {
+                    item.named(value, field, found);
+                }
+            }
+            _ => (),
+        }
     }
 }
 
@@ -332,12 +398,20 @@ impl<'a> Compiler<'a> {
                 candidates.push(ReferencePlan::Object(paths));
             }
         }
+        let list = self.lists && schema.get("items").is_some_and(Value::is_object);
+        if list && let Some(item) = self.visit(&schema["items"])? {
+            // `items` is not each item when there are `prefixItems`.
+            if !nullable_type(schema, "array") || schema.contains_key("prefixItems") {
+                return Err(UNSUPPORTED);
+            }
+            candidates.push(ReferencePlan::List(Box::new(item)));
+        }
         for keyword in MAPS
             .iter()
             .chain(LISTS)
             .chain(SINGLE)
             .copied()
-            .filter(|key| *key != "properties")
+            .filter(|key| *key != "properties" && !(list && *key == "items"))
         {
             let branches = schema.get(keyword).and_then(Value::as_array);
             let unambiguous = match (keyword, branches) {
@@ -398,6 +472,35 @@ impl<'a> Compiler<'a> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_args_can_mark_the_items_of_an_array() {
+        let marker = json!({"type":"string", "x-iii-function-ref":true});
+        let schema = json!({"type":"object", "properties":{
+            "after":{"type":["string", "null"], "x-iii-function-ref":true},
+            "hooks":{"type":"object", "properties":{"ids":{"type":"array", "items":marker}}},
+            "path":{"type":"string"}
+        }});
+        assert!(matches!(ReferencePlan::compile(&schema), Err(UNSUPPORTED)));
+        let plan = ReferencePlan::compile_args(&schema).unwrap().unwrap();
+        let args = json!({"after":null, "hooks":{"ids":["a::b", "c::d"]}, "path":"e::f"});
+        let mut named = Vec::new();
+        plan.named(&args, "", &mut |field, id| {
+            named.push((field.to_owned(), id))
+        });
+        let field = String::from("hooks.ids");
+        assert_eq!(named, [(field.clone(), "a::b"), (field, "c::d")]);
+
+        for unclear in [
+            json!({"type":"array", "items":[marker]}),
+            json!({"items":marker}),
+            json!({"type":"array", "items":marker, "contains":marker}),
+            json!({"type":"array", "items":marker, "prefixItems":[{"type":"string"}]}),
+            json!({"type":"object", "additionalProperties":marker}),
+        ] {
+            assert!(ReferencePlan::compile_args(&unclear).is_err(), "{unclear}");
+        }
+    }
 
     #[test]
     fn required_names_apply_only_to_objects_with_marked_properties() {

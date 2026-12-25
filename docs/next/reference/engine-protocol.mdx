@@ -1646,6 +1646,10 @@ named or unnamed connections without granting the separate `io` effect:
 ```
 
 Each tier has `name`, `grade`, and `effects`, with optional `unknown` (function IDs or `"all"`).
+An entry under `unknown` is for a direct call only: a call of a function whose effects are not known,
+in a tier with `connects: "all"`. Each tier refuses a chain that has a known effect and a function
+whose effects are not known, also with `unknown: "all"`. So an entry can close: while the engine
+knows that the function called one with a known effect, each tier refuses it.
 `effects` can grant `read`, `write`, `delete`, `connects`, and `io: true`. A resource grant is `"all"`
 or a list of workers or `worker:Type` selectors; connections are `"all"` or a list of
 `worker:VARIABLE` names. Omitted grants are closed. Within a worker the tiers combine per effect;
@@ -1665,11 +1669,19 @@ When a call with the `enqueue` action has limits on its path, the engine checks 
 against them, and then the queue provider that writes the job (`engine::queue::enqueue`, in the
 namespace of the named function). Both must pass before the provider gets the job. A caller whose
 tiers do not admit the write of the provider cannot queue a function, as it cannot call the provider
-itself. A provider with no declared effects is `unknown`: the caller needs an `unknown` grant for it.
+itself. A provider whose effects are not known needs an entry under `unknown` in a tier of the caller,
+with the limits of such an entry (see `unknown` above).
 The limits of the caller stop at the queue: the call that the queue makes later starts a new chain.
 If the worker of the provider registers it again between this check and the job, the `enqueue` can
 fail with the code `enqueue_error` and a message that starts with `FX_DENIED`. The provider then does
 not get the job, and a new `enqueue` is checked against the new registration.
+
+A direct call of `engine::queue::enqueue` with limits on its path gets the same two checks. The named
+function is the `function_id` of its input, in the `namespace` of its input (`default` with none). An
+input that names no function is refused. When the job calls `engine::queue::enqueue` again, the
+function that its `data` names is checked too. The same applies to an observer whose target is
+`engine::queue::enqueue`: an event with an input that is too large or too deep for the engine to
+read these names is not delivered.
 
 Observer creation checks read access for an available source worker (not merely a resource type) and
 coverage for an available target. An absent or still-publishing endpoint can stay pending; a known
@@ -1703,6 +1715,24 @@ it nor adds its own bound to the tree. A required missing reference or a supplie
 cannot be resolved is not permission. An absent optional field contributes nothing. Unmarked
 strings are unaffected. Unambiguous property paths and acyclic local schema definitions are
 supported; marked arrays, ambiguous unions, and external indirection are refused on registration.
+
+An `args_format` declares the function IDs in the args of an observer with the same mark, for example
+the middleware of an HTTP route. There, the items of an array can also have the mark. The host of the
+source calls these functions itself. When the worker that observes has a tier, the tier must allow
+each of them as it must allow the target, with the calls that the function declares:
+
+- The engine checks them when it makes the observer, and refuses the observer with `FX_DENIED`. The
+  message names the function and the field of the args.
+- The engine checks them again when the tier or one of the functions changes. While the tier refuses
+  one, or while one is not registered, the observer is `pending` and its host does not have it.
+- An ID that starts with `engine::` or `configuration::` is in `default`. Each other ID is in the
+  namespace of the source. `null` names no function.
+- `engine::workers::register` and `engine::channels::create` act on the connection that calls them,
+  so they are always refused here.
+
+A sealed worker gives here only functions that its seal opens, and each other one is refused with
+`FORBIDDEN`. A worker with no tier and no seal observes as before. A mark that has no clear path in
+the schema refuses the registration with `INVALID_ARGS_FORMAT`.
 
 The four server SDKs wait for `fx.function-policy.v1` on the current connection before publishing a
 definition with a bound or a marked schema. They also negotiate `fx.publication.v1`: each wire
@@ -1844,7 +1874,7 @@ Each event has a `kind` and `at_ms` (milliseconds since the Unix epoch):
 | `register` | `namespace`, `function_id`, `worker`, `owner_id?`, `proof?`                                                                                              | A worker registered a function. `proof` is how the engine of an `fx::check` knows the connection: `run-token` (a worker, whose name is the one of its token) or `check-token` (the client of the check and its adapter). Absent on another engine.                                                                                                                                                                                                                                                                                                                                                                    |
 | `release` | `namespace`, `function_id`, `worker`, `proof?` | A worker has a function no more: it took it away, its connection ended, or the engine hosts the id now. A next owner registers after it. |
 | `observe` | `observer`, `worker`, `proof?`, `namespace`, `function_id`, `target_namespace`, `target_function_id`, `target_host?` | A worker made an observer of `function_id` that calls `target_function_id`. |
-| `call`     | `namespace`, `function_id`, `host?`, `payload`, `invocation_id?`, `caller: { worker, proof?, function_id?, invocation_id? }`, `observer?`, `observing?: { worker, proof? }`, `attempt?`, `mock?` | A worker sent `InvokeFunction`, also one the engine refuses or no function answers. `payload` is as the worker sent it; on the engine of an `fx::check` it has only its `id` and `function_id`, when they are texts, and its `namespace`, as a text. `caller.function_id` and `caller.invocation_id` are what its SDK says. Through an observer: `function_id` is the observer's target, `caller.function_id` the observed function, `observer` the observer id, `observing` the worker that made it, and `attempt` the number of its `attempt` event. A call through an observer has a `call` only when it goes to the target. `host` is who has the function at that time: `"engine"` or `{ "worker": <name> }`; absent, nobody has it. `mock` is the place in the list of the mock that answered. |
+| `call`     | `namespace`, `function_id`, `host?`, `payload`, `invocation_id?`, `caller: { worker, proof?, function_id?, invocation_id? }`, `observer?`, `observing?: { worker, proof? }`, `attempt?`, `mock?` | A worker sent `InvokeFunction`, also one the engine refuses or no function answers. `payload` is as the worker sent it; on the engine of an `fx::check` it has only its `id` and `function_id`, when they are texts, and its `namespace`, as a text, each one whole up to 4096 bytes, and a longer one as its start, its length and its hash. `caller.function_id` and `caller.invocation_id` are what its SDK says. Through an observer: `function_id` is the observer's target, `caller.function_id` the observed function, `observer` the observer id, `observing` the worker that made it, and `attempt` the number of its `attempt` event. A call through an observer has a `call` only when it goes to the target. `host` is who has the function at that time: `"engine"` or `{ "worker": <name> }`; absent, nobody has it. `mock` is the place in the list of the mock that answered. |
 | `attempt` | `attempt`, `observer?`, `why?`, `caller` as in `call` | A worker sent `InvokeFunction` with an `activation`, a call through an observer (`observer`), or a message for which the engine itself calls a function (`why`, as in `made`). The engine writes it when it reads the message, before it looks for the observer or the function. `attempt` is a number that the engine gives. One later event with the same number says what came of it: a `call`, a `made`, or a `denied`. |
 | `denied` | `attempt`, `code` | The engine refused the call of that `attempt`, and no function got it. `code` is the one of the refusal, such as `OBSERVER_NOT_ACTIVE`. |
 | `made` | `namespace`, `function_id`, `host?`, `why`, `caller?` as in `call`, `attempt?` | The engine itself called a function of a worker, or one that nobody has. `why` is `enqueue` (a call with an `enqueue` action: the engine calls `engine::queue::enqueue`), `middleware`, `register-hook` or `observe-hook` (a hook of a listener), `sandbox` (a function of the sandbox adapter), `stream` (a `stream::*` function that a worker replaces), or `unknown`. `caller` is the worker for which the engine calls it; absent, the engine does not know. The event comes before the function gets the call, also when the engine then refuses it. The call that the worker sent has its own `call` event. |

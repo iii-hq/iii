@@ -111,6 +111,30 @@ iii.register_function(
 );
 ```
 
+A function whose input or output is a person's own data can keep it off its
+own `execute` span. By default the SDK records every call's input and output as
+events on the call's `execute` span (`III_DISABLE_TRACE_PAYLOADS=1` turns that
+off for the whole process). `trace_payloads(false)` turns it off for one
+function, and `trace_payloads_when` decides per call from its input, before
+the handler runs:
+
+```rust
+iii.register_function(
+    "notes::read",
+    RegisterFunction::new_async(read_note).trace_payloads(false),
+);
+iii.register_function(
+    "store::query",
+    RegisterFunction::new_async(query)
+        .trace_payloads_when(|input| input["db"] == "public"),
+);
+```
+
+This covers the function's own span. Observers that capture its calls and
+callers that pass its result on record what they receive under their own
+settings (`observable(false)` refuses observers), and a failed call's error
+message, which can quote the input, is still recorded.
+
 ### Defining Functions at Module Level
 
 `#[iii_sdk::function(...)]` defines a function where it is written. Each client that
@@ -140,7 +164,8 @@ when that manifest changes, but not when a nearer `iii.worker.yaml` is added lat
 change a source file of the crate or run `cargo clean`. `function_id = "orders::create"` sets the id
 by hand, and is required where no manifest names the worker. The other options are the
 `RegisterFunction` methods: `description`, `metadata`, `request_format`, `response_format`,
-`args_format`, `args_format_value`, `private`, `observable` and `local_dispatch`. See the
+`args_format`, `args_format_value`, `private`, `observable`, `local_dispatch`, `trace_payloads` and
+`trace_payloads_when`. See the
 [reference](https://iii.dev/docs/next/reference/sdk-rust-function).
 
 ### Calling Functions

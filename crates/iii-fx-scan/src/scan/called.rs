@@ -26,9 +26,9 @@
 
 use std::collections::HashSet;
 
-use super::names::Visited;
+use super::names::{By, Visited};
 use super::{At, Scanner, span_of};
-use crate::lang::{Lang, Use};
+use crate::lang::Lang;
 use crate::tree::{N, called};
 
 impl<'a> Scanner<'a> {
@@ -122,8 +122,8 @@ impl<'a> Scanner<'a> {
                     walk.pass();
                     continue;
                 }
-                for key in lang.held_keys(&self.scopes[file], current, Use::Reach) {
-                    self.definitions_of(file, &key, true, named, later);
+                for (key, by) in self.held(file, current) {
+                    self.definitions_of(file, &key, by, named, later);
                 }
                 let is_ended = awaited.contains(&span);
                 let visited = match (is_ended, calls.contains(&span)) {
@@ -133,7 +133,7 @@ impl<'a> Scanner<'a> {
                 };
                 let mut found = Vec::new();
                 for key in lang.reference_keys(current, file, &self.shapes) {
-                    self.definitions_of(file, &key, false, visited, &mut found);
+                    self.definitions_of(file, &key, By::Name, visited, &mut found);
                 }
                 let runs_now = |at: &At| calls.contains(&span) && (is_ended || !is_async(at.1));
                 let (first, others): (Vec<At>, Vec<At>) = found.into_iter().partition(runs_now);

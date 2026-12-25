@@ -278,6 +278,53 @@ reject gets a `422` response, and the target does not run.
 For streaming responses and the other configuration options, see the
 [http worker docs](https://workers.iii.dev/workers/http).
 
+### Middleware and tiers
+
+When your worker has an iii fx tier, the tier must allow the read of the worker `http`, the target,
+and each function in `middleware_function_ids`, with the calls that the function declares. Otherwise
+the route is refused with `FX_DENIED`, and the message says what is missing. The check of a
+middleware needs the first `http` version with the mark `x-iii-function-ref`: see
+[Known limits](../reference/fx-known-limits).
+
+To add a middleware to a tier:
+
+1. Read the effects and the `grade` of the middleware in the namespace of the route:
+
+   ```bash
+   iii call engine::functions::info function_id=auth::check namespace=dev
+   ```
+
+   An effect with the kind `call` names another function. Read the effects of that function too.
+
+2. Add all these effects to a tier of your worker in `worker-compose.yaml`. The `grade` of the tier
+   must not be higher than the one of the middleware. For a middleware that reads the users of
+   `auth`, and a target with no effects:
+
+   ```yaml
+   fx:
+     tiers:
+       routes:
+         grade: confirmed
+         effects: { read: [http, auth:Users], connects: all }
+   containers:
+     orders:
+       worker: path://./workers/orders
+       fx:
+         tiers: [routes]
+   ```
+
+3. Apply the change. Compose restarts the worker with the new tier:
+
+   ```bash
+   iii call -n dev compose::up
+   ```
+
+See [Worker tiers](../reference/engine-protocol#worker-tiers) for the format of a tier.
+
+When a middleware changes and the tier does not allow it, or when it is not registered, the route is
+`pending` and its path is free. When the tier allows it again, the route returns. If another route
+took the path, the route ends with `HTTP_ROUTE_CONFLICT`: observe again when the path is free.
+
 ## Calling the endpoint
 
 Once the observer is active, set `HTTP_WORKER_URL` to the address configured for the http worker and

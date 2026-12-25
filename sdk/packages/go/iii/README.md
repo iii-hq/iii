@@ -106,6 +106,32 @@ func create(ctx context.Context, req CreateOrder) (Order, error) { ... }
 var _ = iii.Fn(create, iii.RegisterFunctionOptions{Description: "Create an order"})
 ```
 
+A function whose input or output is a person's own data can keep it off its
+own `execute` span. By default the SDK records every call's input and output as
+events on the call's `execute` span (`III_DISABLE_TRACE_PAYLOADS=1` turns that
+off for the whole process). `TracePayloads: &off` turns it off for one
+function, and `TracePayloadsWhen` decides per call from its input, before the
+handler runs:
+
+```go
+off := false
+client.RegisterFunction("notes::read", readNote, iii.RegisterFunctionOptions{TracePayloads: &off})
+client.RegisterFunction("store::query", query, iii.RegisterFunctionOptions{
+	TracePayloadsWhen: func(input json.RawMessage) bool {
+		var in struct {
+			DB string `json:"db"`
+		}
+		return json.Unmarshal(input, &in) == nil && in.DB == "public"
+	},
+})
+```
+
+This covers the function's own span. Observers that capture its calls and
+callers that pass its result on record what they receive under their own
+settings (`Observable: &off` refuses observers), and a failed call's error
+message, which can quote the input, is still recorded. Set one of the two
+options, not both.
+
 ### Calling Functions
 
 ```go

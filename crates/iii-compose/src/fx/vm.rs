@@ -27,6 +27,7 @@
 //! `llvm-cov export` of its binary.
 
 use std::collections::BTreeSet;
+use std::net::IpAddr;
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -50,7 +51,9 @@ use super::gate::{Body, Payload, Token};
 use super::mocks::FileMock;
 use super::placed::Placed;
 use super::run::FileChange;
-use super::stack::{Flows, NetworkReader, Stack, flows_of};
+use super::stack::{
+    Flows, NetworkReader, OWN_ADDRESSES, Stack, addresses_in, answers_for, flows_of,
+};
 
 /// The folder of the check in the VM. The disk listing skips it.
 pub const STATE: &str = "/run/.iii-fx";
@@ -224,6 +227,10 @@ pub struct Vm {
     pub dials: Option<u16>,
     /// The host, as the guest sees it: its nameserver.
     gateway: String,
+    /// The name of the machine.
+    hostname: String,
+    /// The addresses of its interfaces, and the ones that the resolver gave for its name.
+    addresses: BTreeSet<IpAddr>,
     network: NetworkReader,
     /// In a run with `loopback`: what sees the connections on it.
     pub loopback: Option<Arc<Supervisor>>,
@@ -273,6 +280,8 @@ impl Vm {
                         id: id.to_string(),
                         dials: None,
                         gateway: String::new(),
+                        hostname: String::new(),
+                        addresses: BTreeSet::new(),
                         network: NetworkReader::new(id),
                         loopback: None,
                         python_sources: BTreeSet::new(),
@@ -428,6 +437,14 @@ impl Vm {
             )
             .await?;
         self.gateway = found.stdout.trim().to_string();
+        let hostname = self
+            .must(stack, "cat /proc/sys/kernel/hostname", "the name of the VM")
+            .await?;
+        self.hostname = hostname.stdout.trim().to_string();
+        let addresses = self
+            .must(stack, OWN_ADDRESSES, "the addresses of the VM")
+            .await?;
+        self.addresses = addresses_in(&addresses.stdout).collect();
         if self.gateway.is_empty() {
             return Err(sandbox_error(format!(
                 "the VM of `{}` has no nameserver in /etc/resolv.conf",
@@ -691,6 +708,8 @@ impl Vm {
         if let Some(loopback) = &self.loopback {
             flows.found.extend(loopback.uses(stack, self).await?);
         }
+        self.addresses.extend(answers_for(&events, &self.hostname));
+        flows.of_the_machine(&self.hostname, &self.addresses);
         Ok(flows)
     }
 

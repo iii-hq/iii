@@ -2628,6 +2628,21 @@ containers:
         assert!(unread[0].contains("`scripts.run` of `tool`"), "{unread:?}");
     }
 
+    /// The run starts and stops its workers itself: no restart policy of the file reaches it.
+    #[test]
+    fn the_run_of_a_check_is_the_same_with_a_restart_default() {
+        let tree = Tree::new();
+        for folder in ["api", "db"] {
+            tree.write(&format!("{folder}/iii.worker.yaml"), NODE);
+        }
+        let text = "containers:\n  db: {worker: path://./db}\n  \
+                    api: {worker: path://./api, start_after: [db]}\n";
+        let run = |text: &str| load_project(&tree.compose(text), "db").unwrap();
+        let members = run(text);
+        assert_eq!(members.len(), 2, "{members:?}");
+        assert_eq!(run(&format!("restart_default: always\n{text}")), members);
+    }
+
     /// The run of `target` in a compose file with `containers`, and the warning on the adapter.
     fn run_with(tree: &Tree, containers: &str, target: &str) -> (Vec<String>, Option<String>) {
         let compose = tree.compose(containers);
@@ -3538,7 +3553,7 @@ containers:
             ),
             (
                 r#"{"cases": [], "observe": [{"function": "w::e", "type": "x"}]}"#,
-                "observer 1 of `w` has the key `type`. The keys are: function, args, filters, capture, metadata, max_fires, max_in_flight, error.",
+                "observer 1 of `w` has the key `type`. The keys are: function, args, filters, capture, metadata, max_fires, max_in_flight, error, refused.",
             ),
             (
                 r#"{"cases": [], "config": "x"}"#,

@@ -117,8 +117,18 @@ fn only_the_record_of_a_check_leaves_the_payload_out() {
         assert_eq!(page_of(false, payload.clone()), page(&whole));
         assert_eq!(page_of(true, payload), page(&names.to_string()), "{whole}");
     }
-    let large = json!({ "sql": "x".repeat(MAX_PAGE_BYTES + 1) });
-    assert!(page_of(true, large).len() < 500);
+    let large = "\"".repeat(MAX_PAGE_BYTES);
+    assert!(page_of(true, json!({ "sql": large })).len() < 500);
+    // Two long names stay two.
+    let named = |last: &str| {
+        let name = [&large, last].concat();
+        page_of(
+            true,
+            json!({ "id": name, "function_id": name, "namespace": [name] }),
+        )
+    };
+    assert!(named("a").len() < 5000);
+    assert_ne!(named("a"), named("b"));
 }
 
 #[test]

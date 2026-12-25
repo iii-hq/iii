@@ -182,6 +182,7 @@ mod tests {
             "engine::calls::set",
             "engine::functions::info",
             "compose::up",
+            "compose::update-check",
         ] {
             assert!(hosted(id).is_some(), "{id}");
         }

@@ -32,8 +32,11 @@ both) # The host is 7. The server is 8: a shell takes 0 from a command with `&`.
   answers=$!
   cat <&7 >&8 &
   asks=$!
-  # An old BusyBox has no `wait -n`.
-  wait -n || while kill -0 "$answers" && kill -0 "$asks"; do sleep 0.25; done
+  # `wait -n` of BusyBox goes on only for a job that ends well: not after a reset by the server. An old
+  # bash has none.
+  [ "$way" = bash ] && wait -n
+  # So with `nc` the worker sees the end of a connection about 0.25 s late.
+  while kill -0 "$answers" && kill -0 "$asks"; do sleep 0.25; done
   # The host ended first: no shell closes one direction, so the last answer has 2 s.
   for _ in 1 2 3 4 5 6 7 8; do
     kill -0 "$answers" || break

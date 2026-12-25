@@ -12,6 +12,7 @@ use iii_sandbox_contract::{
     FX_SEAL_UNBOUND, SealBoundary, SealRevokeReason, SealState,
 };
 use serde_json::json;
+use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 
 use super::testing::{self, TestSeal};
@@ -1371,6 +1372,77 @@ async fn a_sealed_observer_stops_when_its_function_becomes_an_adapter_function()
     );
 }
 
+/// The features that a worker declares after its functions registered.
+fn declare_late(guest: &WorkerConnectionHandle) {
+    let features = crate::observer::events::test_support::CURRENT_SDK;
+    let features: Vec<String> = features.iter().map(|f| f.to_string()).collect();
+    assert!(guest.features.set(&features));
+}
+
+/// The SDK runs a function in its process only if the seal opens it.
+#[tokio::test]
+async fn a_late_announcement_asks_the_seal_for_the_local_dispatch() {
+    let engine = Arc::new(engine());
+    let (host, _host_rx) = plain(&engine, "orders").await;
+    let seal = testing::arm(&engine, "orders", "orders", None);
+    let (guest, mut socket) = testing::connect(&engine, &seal).await;
+    register(&engine, &guest, "orders::total").await;
+    register(&engine, &guest, "x::foo").await;
+    register(&engine, &host, "x::adapter::info").await;
+    declare_late(&guest);
+    let observers = &engine.observers;
+    let late = observers.features_declared_late(&engine, &guest, "orders");
+    late.await;
+    let mut announced = Vec::new();
+    while let Ok(message) = socket.try_recv() {
+        if let Some(Message::FunctionRegistered {
+            id, local_dispatch, ..
+        }) = message.into_message()
+        {
+            announced.push((id, local_dispatch));
+        }
+    }
+    announced.sort();
+    let expected = [("orders::total", true), ("x::foo", false)];
+    assert_eq!(
+        announced,
+        expected.map(|(id, local)| (id.to_owned(), local))
+    );
+}
+
+/// The announcement asks the seal who owns the function, as its connection closes and
+/// releases it: neither waits for the other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_announcement_ends_as_the_connection_releases_the_function() {
+    let engine = Arc::new(engine());
+    let seal = testing::arm(&engine, "orders", "orders", None);
+    let (guest, _socket) = testing::connect(&engine, &seal).await;
+    register(&engine, &guest, "orders::total").await;
+    declare_late(&guest);
+    let key = ("orders".to_owned(), "orders::total".to_owned());
+    let (owners, handle) = (engine.function_owners.clone(), Handle::current());
+    let (closing, closed, on) = (engine.clone(), guest.clone(), handle.clone());
+    let released = key.clone();
+    let close = move || {
+        std::thread::spawn(move || on.block_on(closing.cleanup_worker(&closed)));
+        // It has the owner, and waits for the lock that this thread holds.
+        while !owners.try_get(&released).is_locked() {
+            std::thread::yield_now();
+        }
+    };
+    let (ended, end) = std::sync::mpsc::channel();
+    let announcing = engine.clone();
+    std::thread::spawn(move || {
+        crate::observer::interleave::once(close);
+        let observers = &announcing.observers;
+        handle.block_on(observers.features_declared_late(&announcing, &guest, "orders"));
+        ended.send(()).unwrap();
+    });
+    let ended = tokio::task::spawn_blocking(move || end.recv_timeout(Duration::from_secs(10)));
+    ended.await.unwrap().expect("both end");
+    assert!(engine.functions.get("orders", &key.1).is_none());
+}
+
 /// An adapter that registers after the creation checks and before the publish is scanned
 /// before the observer can be seen: the check after the publish fails it.
 #[tokio::test]
@@ -2658,4 +2730,319 @@ async fn a_sealed_listing_never_reaches_a_worker_function() {
     let own = json!({"function_id": "cron::on-tick"});
     let answer = list_observers(&engine, &cron, &mut cron_rx, own, json!({})).await;
     assert_closed(answer, "a worker's function");
+}
+
+const PROVIDER: &str = crate::engine::ENQUEUE_PROVIDER_FUNCTION_ID;
+
+/// A sealed guest of `orders`. In `orders` a plain worker has the queue provider and `x::foo`, and
+/// in `default` one has `billing::pay`.
+struct Queued {
+    engine: Arc<Engine>,
+    guest: WorkerConnectionHandle,
+    answers: mpsc::Receiver<crate::engine::Outbound>,
+    jobs: mpsc::Receiver<crate::engine::Outbound>,
+    host: WorkerConnectionHandle,
+    _others: mpsc::Receiver<crate::engine::Outbound>,
+}
+
+async fn queued() -> Queued {
+    let engine = Arc::new(engine());
+    let (host, jobs) = plain(&engine, "orders").await;
+    for id in [PROVIDER, "x::foo", "x::source"] {
+        register(&engine, &host, id).await;
+    }
+    let (other, _others) = plain(&engine, "default").await;
+    register(&engine, &other, "billing::pay").await;
+    let seal = testing::arm(&engine, "orders", "orders", None);
+    let (guest, answers) = testing::connect(&engine, &seal).await;
+    Queued {
+        engine,
+        guest,
+        answers,
+        jobs,
+        host,
+        _others,
+    }
+}
+
+/// The function of the next job that arrives at the provider, if one does.
+async fn job_of(jobs: &mut mpsc::Receiver<crate::engine::Outbound>) -> Option<Value> {
+    loop {
+        let outbound = tokio::time::timeout(Duration::from_millis(100), jobs.recv());
+        let message = outbound.await.ok()??.into_message();
+        if let Some(Message::InvokeFunction { data, .. }) = message {
+            return Some(data["function_id"].clone());
+        }
+    }
+}
+
+fn job(namespace: Value, function_id: &str, data: Value) -> Value {
+    json!({"queue": "default", "function_id": function_id, "namespace": namespace, "data": data,
+        "messageReceiptId": "r-1"})
+}
+
+/// The jobs that a sealed worker cannot queue, and the ones that it can.
+fn jobs_of_a_seal() -> ([(Value, &'static str); 7], [Value; 3]) {
+    let own = json!({"id": "orders-orders", "value": {"port": 2}});
+    let refused = [
+        (job(json!(null), "billing::pay", json!({})), "billing::pay"),
+        (
+            job(json!("default"), "configuration::set", own),
+            "configuration::set",
+        ),
+        (
+            job(
+                json!("default"),
+                "configuration::get",
+                json!({"id": "billing-billing"}),
+            ),
+            "configuration::get",
+        ),
+        (
+            job(
+                json!("orders"),
+                PROVIDER,
+                job(json!(null), "billing::pay", json!({})),
+            ),
+            "billing::pay",
+        ),
+        (json!({"queue": "default"}), PROVIDER),
+        // They act on the connection that calls them: the one of the queue worker.
+        (
+            job(
+                json!(null),
+                "engine::workers::register",
+                json!({"name": "q"}),
+            ),
+            "engine::workers::register",
+        ),
+        (
+            job(json!("default"), "engine::channels::create", json!({})),
+            "engine::channels::create",
+        ),
+    ];
+    let open = [
+        job(json!("orders"), "x::foo", json!({})),
+        job(json!(null), "engine::workers::list", json!({})),
+        job(
+            json!("orders"),
+            PROVIDER,
+            job(json!("orders"), "x::foo", json!({})),
+        ),
+    ];
+    (refused, open)
+}
+
+/// The queue calls the function of a job from its own connection, which has no seal.
+#[tokio::test]
+async fn a_sealed_worker_queues_only_what_its_seal_opens() {
+    let mut on = queued().await;
+    let (refused, open) = jobs_of_a_seal();
+    let send = async |on: &mut Queued, function_id: &str, namespace: Value, data: Value, more| {
+        let invocation_id = Uuid::new_v4();
+        let mut message = json!({"type": "invokefunction", "invocation_id": invocation_id,
+            "function_id": function_id, "namespace": namespace, "data": data});
+        if let Value::Object(more) = more {
+            message.as_object_mut().unwrap().extend(more);
+        }
+        let message: Message = serde_json::from_value(message).unwrap();
+        on.engine.router_msg(&on.guest, &message).await.unwrap();
+    };
+    let answer = async |on: &mut Queued| loop {
+        let outbound = tokio::time::timeout(Duration::from_secs(1), on.answers.recv());
+        let message = outbound
+            .await
+            .expect("an answer")
+            .expect("open")
+            .into_message();
+        if let Some(Message::InvocationResult { error, .. }) = message {
+            break error;
+        }
+    };
+    let session = on.guest.session.clone().expect("a sealed session");
+    let preview = |on: &Queued, input: &Value| {
+        let guest = on.guest.id;
+        on.engine
+            .preview_fx_route(
+                Some((guest, &session)),
+                Some(guest),
+                Some("orders"),
+                PROVIDER,
+                None,
+                input.clone(),
+            )
+            .map_err(|error| error.message)
+    };
+    for (input, named) in refused {
+        send(
+            &mut on,
+            PROVIDER,
+            json!("orders"),
+            input.clone(),
+            json!(null),
+        )
+        .await;
+        assert_eq!(job_of(&mut on.jobs).await, None, "{input}");
+        let error = answer(&mut on).await.expect("refused");
+        assert_eq!(error.code, crate::protocol::FORBIDDEN, "{input}");
+        assert!(error.message.contains(named), "{}", error.message);
+        assert_eq!(preview(&on, &input), Err(error.message.clone()));
+        // Only the worker of `billing::pay` can run in the namespace of the seal.
+        let hint = "run the worker of that function in namespace 'orders', and name that \
+                    namespace in the call";
+        assert_eq!(error.message.contains(hint), named == "billing::pay");
+        if input["function_id"].is_null() || input["function_id"] == PROVIDER {
+            continue;
+        }
+        // The action gets the same error.
+        let (id, namespace) = (
+            input["function_id"].as_str().unwrap(),
+            input["namespace"].clone(),
+        );
+        let action = json!({"action": {"type": "enqueue", "queue": "default"}});
+        send(&mut on, id, namespace, input["data"].clone(), action).await;
+        let queued = answer(&mut on).await.expect("refused");
+        assert_eq!(queued.message, error.message);
+    }
+    for input in open {
+        let named = input["function_id"].clone();
+        send(
+            &mut on,
+            PROVIDER,
+            json!("orders"),
+            input.clone(),
+            json!(null),
+        )
+        .await;
+        assert_eq!(job_of(&mut on.jobs).await, Some(named), "{input}");
+    }
+}
+
+/// An observer of a sealed worker calls the provider with the input of its source.
+#[tokio::test]
+async fn an_observer_of_a_sealed_worker_queues_only_what_its_seal_opens() {
+    use crate::observer::events::test_support;
+    let mut on = queued().await;
+    let features = test_support::CAPTURE_ONLY.iter().map(|f| f.to_string());
+    assert!(on.guest.features.set(&features.collect::<Vec<_>>()));
+    let mut request = observe_request("watch", "x::source", PROVIDER);
+    request.source.raw_input = true;
+    // Only an open job takes a fire: three events, and three calls of the host.
+    request.max_fires = Some(6);
+    test_support::observe_request(&on.engine, &on.guest, request).await;
+    let (refused, open) = jobs_of_a_seal();
+    let refused = refused.map(|(input, _)| (input, false));
+    let open = open.map(|input| (input, true));
+    for (input, opened) in refused.into_iter().chain(open) {
+        let report = json!({"type": "invocationsobserved", "items": [{
+            "function_id": "x::source", "invocation_id": Uuid::new_v4(), "matched": ["watch"],
+            "status": "success", "started_at_ms": 1, "duration_ms": 0, "input": input
+        }]});
+        let report = Message::from_frame(&report.to_string()).unwrap();
+        on.engine.router_msg(&on.host, &report).await.unwrap();
+        let named = opened.then(|| input["function_id"].clone());
+        assert_eq!(job_of(&mut on.jobs).await, named, "{input}");
+
+        let call: Message = serde_json::from_value(json!({
+            "type": "invokefunction", "function_id": PROVIDER, "data": input,
+            "activation": {"observer_id": "watch"}
+        }))
+        .unwrap();
+        on.engine.router_msg(&on.host, &call).await.unwrap();
+        assert_eq!(job_of(&mut on.jobs).await, named, "{input}");
+    }
+}
+
+/// The seal opens no function of an adapter, in no namespace.
+#[tokio::test]
+async fn a_refusal_gives_no_hint_for_a_function_of_an_adapter() {
+    let engine = Arc::new(engine());
+    let observed = sealed_observer(&engine).await;
+    let bond = observed.guest.fx_seal.as_ref().unwrap();
+    let hint = || engine.sealed_refusal_hint(bond, None, "x::other");
+    assert!(hint().contains("in namespace 'orders'"));
+    register(&engine, &observed.host, "x::adapter::info").await;
+    assert_eq!(hint(), "");
+}
+
+/// Put a new function here only when it uses nothing of the connection that calls it.
+#[test]
+fn a_job_has_only_the_open_engine_functions_that_use_no_connection() {
+    let open = SEALED_ENGINE_FUNCTIONS.iter().copied();
+    let jobs: Vec<_> = open.filter(|id| !queues_own_connection(id, true)).collect();
+    assert_eq!(
+        jobs,
+        [
+            "engine::workers::list",
+            "engine::functions::list",
+            "engine::functions::info",
+            "engine::fx::check",
+            "engine::log::info",
+            "engine::log::warn",
+            "engine::log::error",
+            "engine::log::debug",
+            "engine::log::trace",
+            "engine::baggage::get",
+            "engine::baggage::set",
+            "engine::baggage::get_all",
+        ]
+    );
+}
+
+/// The host of a source calls the functions that the args of an observer give, from a connection
+/// with no seal.
+#[tokio::test]
+async fn an_observer_of_a_sealed_worker_gives_only_functions_that_its_seal_opens() {
+    use crate::observer::events::test_support;
+    let mut on = queued().await;
+    let features = test_support::CAPTURE_ONLY.iter().map(|f| f.to_string());
+    assert!(on.guest.features.set(&features.collect::<Vec<_>>()));
+    let source = json!({"type": "registerfunction", "id": "x::source", "args_format": {
+        "type": "object", "properties": {"before": {"type": "array", "items": {
+            "type": "string", "x-iii-function-ref": true
+        }}}
+    }});
+    let source = serde_json::from_value(source).unwrap();
+    on.engine.router_msg(&on.host, &source).await.unwrap();
+    register(&on.engine, &on.host, "y::foo").await;
+    for (id, open) in [
+        ("x::foo", true),
+        ("y::foo", true),
+        ("engine::workers::list", true),
+        ("billing::pay", false),
+        ("engine::fx::seal::arm", false),
+        ("configuration::set", false),
+        // The host makes the call: these two would act on its connection.
+        ("engine::workers::register", false),
+        ("engine::channels::create", false),
+    ] {
+        let mut request = observe_request(id, "x::source", "x::foo");
+        request.source.args = Some(json!({"before": [id]}));
+        on.engine
+            .observers
+            .observe(&on.engine, &on.guest, request)
+            .await;
+        let error = loop {
+            let answer = tokio::time::timeout(Duration::from_secs(1), on.answers.recv());
+            let message = answer.await.expect("an answer").expect("open");
+            if let Some(Message::ObserveResult { error, .. }) = message.into_message() {
+                break error;
+            }
+        };
+        assert_eq!(error.is_none(), open, "{id}: {error:?}");
+        if let Some(error) = error {
+            assert_eq!(error.code, crate::protocol::FORBIDDEN);
+            let text = format!("give {id} in before");
+            assert!(error.message.contains(&text), "{}", error.message);
+        }
+    }
+
+    // `y` is an adapter now: the seal opens none of its functions.
+    register(&on.engine, &on.host, "y::adapter::info").await;
+    let active = |id| {
+        let observer = on.engine.observers.get(id);
+        observer.is_some_and(|o| o.state() == crate::protocol::ObserverState::Active)
+    };
+    assert!(active("x::foo"));
+    assert!(!active("y::foo"));
 }

@@ -67,7 +67,7 @@ impl ObserverRegistry {
     #[must_use = "an event no evaluator task took is evaluated by the caller"]
     pub(super) fn observer_changed(
         &self,
-        observer: &Observer,
+        observer: &Arc<Observer>,
         state: &ObserverState,
         reason: &dyn Fn() -> Option<ErrorBody>,
     ) -> Option<UnqueuedEvent> {
@@ -78,7 +78,7 @@ impl ObserverRegistry {
             return None;
         }
         let registry = self.this()?;
-        let evaluation = registry.emission(
+        let mut evaluation = registry.emission(
             DEFAULT_NAMESPACE,
             ON_OBSERVERS_CHANGED,
             Emission::default(),
@@ -96,6 +96,10 @@ impl ObserverRegistry {
                 Some(event)
             },
         )?;
+        // An observer of these events does not get its own `active`.
+        if *state == ObserverState::Active {
+            evaluation.leave_out(observer);
+        }
         let evaluation = registry.try_enqueue(evaluation)?;
         Some(UnqueuedEvent {
             registry,

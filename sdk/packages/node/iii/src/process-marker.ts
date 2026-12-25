@@ -42,8 +42,13 @@ export function announceProcess(
 
 /** An empty or relative HOME is none: the marker would go under the current folder. */
 function markerDir(): string | undefined {
-  const home = os.homedir()
-  return path.isAbsolute(home) ? path.join(home, '.iii', 'run') : undefined
+  try {
+    const home = os.homedir()
+    return path.isAbsolute(home) ? path.join(home, '.iii', 'run') : undefined
+  } catch {
+    // no HOME, and the user has no entry in the password file
+    return undefined
+  }
 }
 
 const markers = new Set<string>()

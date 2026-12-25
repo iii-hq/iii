@@ -312,7 +312,13 @@ fn a_call_to_the_engine_of_the_peer_waits_and_fails() {
         let first = call(&two.there, GET, json!({})).await;
         assert_eq!(first.expect("the peer")["from"], "the peer");
         let mut calls = Vec::new();
-        let quiet = server::quiet(&mut two.peer_calls, &two.peer, &mut calls).await;
+        let quiet = server::quiet(
+            &mut two.peer_calls,
+            &two.peer,
+            &mut calls,
+            server::QUIET_LIMIT,
+        )
+        .await;
         assert!(quiet.expect("the record"));
 
         relay.open(&[CallFail {
@@ -338,7 +344,13 @@ fn a_call_to_the_engine_of_the_peer_waits_and_fails() {
         let here = two.main.call(GET, json!({}), WAIT).await;
         assert_eq!(here.expect("its own")["from"], "the worker under test");
         calls.clear();
-        let quiet = server::quiet(&mut two.peer_calls, &two.peer, &mut calls).await;
+        let quiet = server::quiet(
+            &mut two.peer_calls,
+            &two.peer,
+            &mut calls,
+            server::QUIET_LIMIT,
+        )
+        .await;
         assert!(quiet.expect("the record"));
         assert!(
             calls.iter().all(|call| call.function_id != GET),
@@ -352,7 +364,13 @@ fn a_call_to_the_engine_of_the_peer_waits_and_fails() {
         let next = call(&two.there, GET, json!({})).await;
         let next = next.expect_err("it fails");
         assert!(next.contains("DENIED"), "{next}");
-        let quiet = server::quiet(&mut two.peer_calls, &two.peer, &mut calls).await;
+        let quiet = server::quiet(
+            &mut two.peer_calls,
+            &two.peer,
+            &mut calls,
+            server::QUIET_LIMIT,
+        )
+        .await;
         assert!(quiet.expect("the record"));
         let calls = calls.iter().filter(|call| call.function_id == GET);
         assert_eq!(
@@ -472,7 +490,13 @@ fn a_step_waits_until_the_peer_is_quiet() {
     on_two(|mut two| async move {
         answers(&two.there, "orders-bridge::event", "the worker under test");
         let began = Instant::now();
-        let quiet = server::quiet(&mut two.peer_calls, &two.peer, &mut Vec::new()).await;
+        let quiet = server::quiet(
+            &mut two.peer_calls,
+            &two.peer,
+            &mut Vec::new(),
+            server::QUIET_LIMIT,
+        )
+        .await;
         assert!(quiet.expect("the record"));
         assert!(began.elapsed() >= Duration::from_millis(500));
 
@@ -488,16 +512,23 @@ fn a_step_waits_until_the_peer_is_quiet() {
             })
         };
         let sent = events(6);
-        let quiet = server::quiet(&mut two.peer_calls, &two.peer, &mut Vec::new()).await;
+        let quiet = server::quiet(
+            &mut two.peer_calls,
+            &two.peer,
+            &mut Vec::new(),
+            server::QUIET_LIMIT,
+        )
+        .await;
         assert!(quiet.expect("the record"));
         assert!(sent.is_finished(), "an event came after the step");
 
         // No end.
         let began = Instant::now();
         let sent = events(100);
-        let quiet = server::quiet(&mut two.peer_calls, &two.peer, &mut Vec::new()).await;
+        let limit = Duration::from_secs(3);
+        let quiet = server::quiet(&mut two.peer_calls, &two.peer, &mut Vec::new(), limit).await;
         assert!(!quiet.expect("the record"));
-        assert!(began.elapsed() >= server::QUIET_LIMIT);
+        assert!(began.elapsed() >= limit);
         sent.abort();
         two
     });

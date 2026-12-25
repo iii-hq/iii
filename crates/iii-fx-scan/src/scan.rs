@@ -8,12 +8,17 @@
 
 mod bodies;
 mod called;
+mod classes;
 mod drops;
 mod flows;
+mod given;
 mod held;
 mod hooks;
 mod left_out;
+mod lost;
+mod makers;
 mod names;
+mod predicates;
 mod risks;
 mod structs;
 mod values;
@@ -34,8 +39,8 @@ use crate::deps::{Found, path_dependencies};
 use crate::entry;
 use crate::lang::{
     Asked, Bound, Held, Id, Key, Lang, Library, Packages, Piece, Renames, Scopes, Shapes, Site,
-    Span, Work, binds_once, go_imports, imports_name, module_name, module_path, names_class,
-    varied_constants,
+    Span, Work, binds_once, go_imports, held_by_vars, imports_name, module_name, module_path,
+    names_class, varied_constants,
 };
 use crate::schema::Modules;
 use crate::source::{
@@ -44,9 +49,11 @@ use crate::source::{
 use crate::tree::{N, last_part, object_of, squeeze, starts_upper, text, unquote, within};
 use crate::value::{Defined, Definition, read_laws, read_type, statement};
 use crate::{
-    Bindings, Call, HELPER_STEPS, Inferred, NODE_STEPS, OTHER_ID, Observer, START, Scan, Type,
-    Unread,
+    Bindings, Call, Echo, HELPER_STEPS, HookLines, Inferred, Limit, NODE_STEPS, OTHER_ID, Observer,
+    START, Scan, Type, Unread,
 };
+use classes::Classes;
+use held::{Around, Registration};
 use left_out::LeftOut;
 use names::{Bodies, Names, Visited};
 use structs::Named;
@@ -246,6 +253,8 @@ struct Scanner<'a> {
     traits: HashMap<String, HashSet<usize>>,
     definitions: HashMap<Key, Vec<At<'a>>>,
     names: Names<'a>,
+    given: given::Calls<'a>,
+    classes: Classes<'a>,
     /// What lets an object hold a free function, and for each file, whether
     /// another module can import its free functions (see [`Lang::definition_keys`]).
     held: Held,
@@ -318,6 +327,8 @@ impl<'a> Scanner<'a> {
             traits: HashMap::new(),
             definitions: HashMap::new(),
             names: Names::default(),
+            given: given::Calls::default(),
+            classes: Classes::default(),
             held: Held::default(),
             exported: Vec::new(),
             shapes: Shapes::default(),
@@ -1308,15 +1319,53 @@ impl<'a> Scanner<'a> {
 
     /// The definitions that the roots name, and the ones those name, and so on.
     fn reach(&self, roots: &[At<'a>], stop: &dyn Fn(usize, N<'a>) -> bool) -> Vec<At<'a>> {
+        self.reach_with(roots, stop, Visited::default())
+    }
+
+    /// The code names a function of the worker that has code, as `has` says. A new object is none:
+    /// a library can call its methods, `kit.handler(new Store())`.
+    fn names_code(
+        &self,
+        roots: &[At<'a>],
+        stop: &dyn Fn(usize, N<'a>) -> bool,
+        has: impl Fn(At<'a>) -> bool,
+    ) -> bool {
+        if roots.iter().any(|&at| has(at)) {
+            return true;
+        }
+        let mut visited = Visited::default();
+        visited.no_objects = true;
+        let reached = self.reach_with(roots, stop, visited);
+        reached.into_iter().any(has)
+    }
+
+    fn reach_with(
+        &self,
+        roots: &[At<'a>],
+        stop: &dyn Fn(usize, N<'a>) -> bool,
+        mut visited: Visited<'a>,
+    ) -> Vec<At<'a>> {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         let mut todo = roots.to_vec();
-        let mut visited = Visited::default();
-        while let Some((file, node)) = todo.pop() {
+        loop {
+            if todo.is_empty() {
+                self.follow_captured(&mut visited, &mut todo);
+            }
+            let Some((file, node)) = todo.pop() else {
+                break;
+            };
             if !seen.insert(span_of(file, node)) {
                 continue;
             }
+            if self.langs[file].is_class(node) {
+                if !visited.no_objects {
+                    self.made((file, node), stop, &mut visited, &mut todo);
+                }
+                continue;
+            }
             out.push((file, node));
+            self.decorated((file, node), stop, &mut visited, &mut todo);
             self.step((file, node), stop, &mut visited, &mut todo);
         }
         out
@@ -1327,7 +1376,7 @@ impl<'a> Scanner<'a> {
         &self,
         (file, node): At<'a>,
         stop: &dyn Fn(usize, N<'a>) -> bool,
-        visited: &mut Visited,
+        visited: &mut Visited<'a>,
         todo: &mut Vec<At<'a>>,
     ) {
         if matches!(self.langs[file], Lang::JavaScript | Lang::Python) {
@@ -1411,6 +1460,22 @@ impl<'a> Scanner<'a> {
             node.is(lang.function_types()) && entry::only_opens(lang, node)
         };
         (!entries.is_empty() && entries.iter().all(opens)).then_some(entries)
+    }
+
+    /// The functions that only give back what they get, with the code that runs there (see
+    /// [`Self::echo`]).
+    fn echoes(&self, all: Vec<(String, Option<Registration<'a>>)>) -> BTreeMap<String, Around<'a>> {
+        let mut out: BTreeMap<String, Option<Around>> = BTreeMap::new();
+        for (id, of) in all {
+            let into = out.entry(id).or_insert_with(|| Some(Around::default()));
+            *into = into.take().zip(of).and_then(|(mut all, of)| {
+                all.add(self.echo(of)?);
+                Some(all)
+            });
+        }
+        out.into_iter()
+            .filter_map(|(id, around)| Some((id, around?)))
+            .collect()
     }
 
     /// The node is a function of the worker, or has one in it.
@@ -1709,7 +1774,7 @@ fn scan_files(
     for (file, &root) in s.roots.iter().enumerate() {
         let lang = s.langs[file];
         lang.values(root, file, &s.held.registered, &mut s.held.values);
-        lang.shapes(&s.scopes[file], file, &mut s.shapes);
+        lang.shapes(&s.scopes[file], file, &mut s.shapes, &mut s.names.members);
         if lang == Lang::Python {
             s.held.dynamic |= crate::lang::python_imports(root, &mut s.held.imported);
         }
@@ -1721,6 +1786,7 @@ fn scan_files(
         .map(|file| s.langs[file].exported(s.roots[file], s.name(file), &s.held))
         .collect();
 
+    let mut go_vars = Vec::new();
     for (file, &root) in s.roots.clone().iter().enumerate() {
         let lang = s.langs[file];
         if lang == Lang::Rust {
@@ -1767,12 +1833,18 @@ fn scan_files(
                 s.ambiguous.insert(name);
             }
         }
+        if lang == Lang::Go {
+            go_vars.extend(held_by_vars(root));
+        }
         for node in root.walk() {
             if lang == Lang::Python && node.is(&["assignment", "augmented_assignment"]) {
                 let left = node.field("left").map(N::walk).into_iter().flatten();
                 let fields = left.filter(|part| part.kind() == "attribute");
                 s.own_fields
                     .extend(fields.map(|field| text(field.field("attribute"))));
+            }
+            if lang.is_class(node) {
+                s.add_class(file, node);
             }
             if node.is(lang.function_types()) && !in_tests(lang, node) {
                 for key in lang.definition_keys(node, file, s.exported[file], &s.held) {
@@ -1786,16 +1858,37 @@ fn scan_files(
         }
     }
 
+    // `var first = sync.OnceValue(load)`, and then `var other = first`.
+    let mut is_done = false;
+    while !is_done {
+        is_done = true;
+        for (name, of) in go_vars.iter().rev() {
+            let functions = s.definitions.get(of).cloned().unwrap_or_default();
+            for key in [Key::Name(name.clone()), Key::Member(Lang::Go, name.clone())] {
+                let known = s.definitions.entry(key).or_default();
+                for at in &functions {
+                    if !known.iter().any(|one| one.0 == at.0 && one.1.same(at.1)) {
+                        known.push(*at);
+                        is_done = false;
+                    }
+                }
+            }
+        }
+    }
+
     // The registered functions, and the code each one runs first. A private
     // function is one that only its worker can call; other workers observe it.
     let mut private = BTreeSet::new();
     let mut registrations: Vec<(usize, N, Option<String>)> = Vec::new();
+    let mut registered: Vec<predicates::Registered> = Vec::new();
     // The handlers that a helper caller gives, by how a key found the caller (see `one_step`).
     let mut weak_handlers: HashSet<Span> = HashSet::new();
     let mut strong_handlers: HashSet<Span> = HashSet::new();
     let mut inferred_ids = Vec::new();
     // The function sites with a known id, whose handler types give the schemas: (id, file, handler).
     let mut sites: Vec<(String, usize, N)> = Vec::new();
+    // Each registration, by its id. None: the scan is not sure of the id.
+    let mut by_id: Vec<(String, Option<Registration>)> = Vec::new();
     // The registrations whose code the scan cannot read.
     let mut unread: Vec<Unread> = Vec::new();
     for (file, its_sites) in all_sites.into_iter().enumerate() {
@@ -1814,6 +1907,8 @@ fn scan_files(
                 Id::Inferred(name) => inferred(worker, name),
                 Id::Unknown => None,
             };
+            let mut all_ids = BTreeSet::new();
+            let mut all_known = true;
             if let Some(id) = function_id.clone().filter(|id| !id.is_empty()) {
                 // A build tool can rename a JavaScript function: the check compares the id with the run.
                 if matches!(id_of, Id::Inferred(_)) && s.langs[file] == Lang::JavaScript {
@@ -1838,6 +1933,13 @@ fn scan_files(
                     }
                     _ => false,
                 };
+                let registration = Registration {
+                    file,
+                    call,
+                    handler,
+                    caller: None,
+                };
+                by_id.push((id.clone(), (!ambiguous_id).then_some(registration)));
                 // A registration or an `fn` definition: TypeScript types give the schemas.
                 if !ambiguous_id {
                     sites.push((id, file, handler));
@@ -1860,6 +1962,7 @@ fn scan_files(
                     } else {
                         strong_handlers.insert(span);
                     }
+                    by_id.push((id.clone(), None));
                     ids.insert(id);
                 }
                 let mut unknown = read.unknown;
@@ -1869,17 +1972,18 @@ fn scan_files(
                 for &(unknown_file, node) in &unknown {
                     unread.push(unread_id(s.name(unknown_file), node));
                 }
+                all_ids.extend(ids.iter().cloned());
+                all_known = unknown.is_empty();
                 // Each id of a private registration is private.
                 if PRIVATE.is_match(&call.text()) {
                     private.extend(ids.iter().filter(|id| !id.is_empty()).cloned());
                 }
-                if unknown.is_empty() && ids.len() == 1 {
+                if all_known && ids.len() == 1 {
                     function_id = ids.pop_first();
                 }
             } else if let Id::Written(expression) = id_of {
                 // A registration helper: the id and the handler come from its callers.
                 let mut ids = BTreeSet::new();
-                let mut all_known = true;
                 let steps = s.helper_steps(file, call, Some(expression));
                 if steps.is_empty() {
                     unread.push(unread_id(s.name(file), call));
@@ -1896,6 +2000,13 @@ fn scan_files(
                                 .entry(id.clone())
                                 .or_default()
                                 .push((caller_file, caller));
+                            let registration = Registration {
+                                file,
+                                call,
+                                handler,
+                                caller: Some((caller_file, caller)),
+                            };
+                            by_id.push((id.clone(), (!weak).then_some(registration)));
                             let span = span_of(caller_file, caller);
                             if weak {
                                 weak_handlers.insert(span);
@@ -1913,6 +2024,7 @@ fn scan_files(
                         }
                     }
                 }
+                all_ids.extend(ids.iter().cloned());
                 // One id for each caller: it is the id of the registration, for `private` and for the laws.
                 if all_known && ids.len() == 1 {
                     function_id = ids.pop_first();
@@ -1922,6 +2034,14 @@ fn scan_files(
                 unread.push(unread_id(s.name(file), call));
             }
             registrations.push((file, call, function_id.clone()));
+            all_ids.extend(function_id.clone().filter(|id| !id.is_empty()));
+            registered.push(predicates::Registered {
+                file,
+                call,
+                handler,
+                ids: all_ids,
+                all_known,
+            });
             if truthy(&function_id) && PRIVATE.is_match(&call.text()) {
                 private.insert(function_id.unwrap_or_default());
             }
@@ -1987,6 +2107,8 @@ fn scan_files(
     let hooks = s.hooks(&registrations);
     // No registration of a hook runs it, as no registration runs a handler.
     s.handler_spans.extend(hooks.only_calls(&s));
+    let predicates = s.predicates(&registered);
+    s.handler_spans.extend(&predicates.spans);
     let mut hooks = s.code_of(hooks);
     unread.extend(std::mem::take(&mut hooks.unread));
     let is_handler = |file: usize, node: N| s.is_handler(file, node);
@@ -1994,20 +2116,32 @@ fn scan_files(
     // `RegisterFunction::new(move |x| h(x))`.
     let mut function_reach: BTreeMap<String, Vec<At>> = BTreeMap::new();
     let mut called: BTreeMap<String, Vec<At>> = BTreeMap::new();
-    // The code of a function without the one of its hooks.
-    let mut with_no_hook: BTreeMap<String, Vec<At>> = BTreeMap::new();
+    // The code of a function without the one of its hooks, and with the ones that a call runs.
+    let mut with_no_hook: BTreeMap<String, (Vec<At>, Vec<At>)> = BTreeMap::new();
     // The functions with code of the worker in their handler.
     let mut with_code: HashSet<&String> = HashSet::new();
     for (id, regs) in &s.handlers {
         let mut roots = regs.clone();
+        // The same with no predicate: its code says nothing about the handler.
+        let mut of_handler: Vec<At> = Vec::new();
         // What a call can start with, and the functions that make the handler; none in doubt.
         let mut starts = Some((Vec::new(), Vec::new()));
         for &(file, handler) in regs {
             if s.langs[file] != Lang::Rust {
+                of_handler.push((file, handler));
                 continue;
+            }
+            let parts = crate::lang::predicates::without(handler);
+            of_handler.extend(parts.is_none().then_some((file, handler)));
+            for &node in parts.iter().flatten() {
+                of_handler.push((file, node));
+                of_handler.extend(s.captured(file, node).into_iter().flatten());
             }
             match s.captured_and_makers(file, handler) {
                 Some((code, makers)) => {
+                    if parts.is_none() {
+                        of_handler.extend(code.iter().chain(&makers));
+                    }
                     roots.extend(code.iter().chain(&makers));
                     if let Some(starts) = &mut starts {
                         starts.0.extend(code);
@@ -2028,15 +2162,26 @@ fn scan_files(
             }
         }
         let mut reached = s.reach(&roots, &is_handler);
-        if reached.iter().any(|&at| s.has_code(at)) {
+        let has_code = reached.iter().any(|&at| s.has_code(at));
+        if has_code && s.names_code(&of_handler, &is_handler, |at| s.has_code(at)) {
             with_code.insert(id);
+        }
+        if let Some(code) = predicates.of.get(id) {
+            if let Some(starts) = &mut starts {
+                starts.0.extend(code);
+            }
+            roots.extend(code);
+            reached = s.reach(&roots, &is_handler);
         }
         if let Some(code) = hooks.of.get(id) {
             if let Some(starts) = &mut starts {
                 starts.0.extend(code);
             }
+            let of_calls = hooks.of_calls.get(id).into_iter().flatten();
+            let of_calls: Vec<At> = roots.iter().chain(of_calls).copied().collect();
+            let of_calls = s.reach(&of_calls, &is_handler);
+            with_no_hook.insert(id.clone(), (reached, of_calls));
             roots.extend(code);
-            with_no_hook.insert(id.clone(), reached);
             reached = s.reach(&roots, &is_handler);
         }
         let is_function = |at: &At| at.1.is(s.langs[at.0].function_types());
@@ -2156,6 +2301,40 @@ fn scan_files(
             });
         }
     }
+    // A function that a caller gives and that the code keeps in a list: the scan does not know
+    // what runs it.
+    let of_registrations = registrations.iter();
+    let of_registrations = of_registrations.map(|(file, call, _)| span_of(*file, *call));
+    let mut limits: Vec<Limit> = Vec::new();
+    let lost = s.lost(&of_registrations.collect());
+    let mut held: Vec<Vec<String>> = vec![vec![]; lost.all.len()];
+    let (size, first) = (lost.size(), lost.all.first().map(|lost| lost.at.0));
+    for (id, reached) in &s.function_reach {
+        if let Some(first) = first {
+            s.scopes[first].step(size + reached.len());
+        }
+        if s.over().is_some() {
+            break;
+        }
+        for at in lost.of(reached) {
+            held[at].push(id.clone());
+        }
+    }
+    for (lost, functions) in lost.all.iter().zip(held) {
+        if !functions.is_empty() {
+            let (file, at) = lost.at;
+            limits.push(Limit {
+                file: s.name(file).to_string(),
+                line: at.first_line(),
+                why: format!(
+                    "the code gets a function for the parameter `{}`, and the scan does not follow \
+                     what runs it",
+                    lost.name
+                ),
+                functions,
+            });
+        }
+    }
     // A local dependency that the scan cannot read can run in each function:
     // none of them is read in full.
     if let Some(first) = refused.iter().min() {
@@ -2178,6 +2357,20 @@ fn scan_files(
     unread.extend(s.unread_of(left_out));
     unread.sort_by(|a, b| (&a.file, a.line, &a.id).cmp(&(&b.file, b.line, &b.id)));
     unread.dedup();
+    // The SDK writes a log line for each call.
+    let of_logs = s.log_code().filter(|_| !own_registration);
+    let mut echoes = match &of_logs {
+        Some(_) => s.echoes(by_id),
+        None => BTreeMap::new(),
+    };
+    echoes.retain(|id, _| !unread.iter().any(|one| one.id.as_ref() == Some(id)));
+    for (id, around) in &mut echoes {
+        let of_sdk = [hooks.of.get(id), predicates.of.get(id)];
+        let of_sdk: Vec<At> = of_sdk.into_iter().flatten().flatten().copied().collect();
+        let code = s.reach(&of_sdk, &|file, node| s.is_handler(file, node));
+        around.called.extend(code);
+        around.called.extend(of_logs.iter().flatten());
+    }
 
     let mut found = Vec::new();
     let mut seen = HashSet::new();
@@ -2375,14 +2568,21 @@ fn scan_files(
         (id.clone(), lines.into_iter().collect())
     });
     let called = called.collect();
-    let of_hooks = with_no_hook.iter().map(|(id, reached)| {
-        let own: BTreeSet<(String, usize, usize)> = reached.iter().map(part).collect();
-        let all: BTreeSet<_> = s.function_reach[id].iter().map(part).collect();
-        (id.clone(), all.difference(&own).cloned().collect())
+    let of_hooks = with_no_hook.iter().map(|(id, (reached, of_calls))| {
+        let lines = |of: &[At]| of.iter().map(part).collect::<BTreeSet<_>>();
+        let (own, of_calls) = (lines(reached), lines(of_calls));
+        let all = lines(&s.function_reach[id]);
+        let hooks = HookLines {
+            of_calls: of_calls.difference(&own).cloned().collect(),
+            of_observers: all.difference(&of_calls).cloned().collect(),
+        };
+        (id.clone(), hooks)
     });
     let of_hooks = of_hooks.collect();
     let mut fixed = HashMap::new();
-    let entries = s.handlers.iter().filter_map(|(id, handlers)| {
+    // A predicate runs before the handler, also when the call does not get to the handler.
+    let of_handlers = (s.handlers.iter()).filter(|(id, _)| !predicates.of.contains_key(*id));
+    let entries = of_handlers.filter_map(|(id, handlers)| {
         let entries = handlers.iter().map(|&at| s.entries_of(at, &mut fixed));
         let entries = entries.collect::<Option<Vec<_>>>()?.concat();
         let lines: BTreeSet<(String, usize, usize)> = entries.iter().map(part).collect();
@@ -2398,7 +2598,20 @@ fn scan_files(
 
     let values = s.values();
     let flows = s.flows();
-    let (risks, implicit) = s.risks();
+    let (risks, implicit) = s.risks(&echoes);
+    let lines = |code: &[At]| {
+        let lines: BTreeSet<(String, usize, usize)> = code.iter().map(part).collect();
+        lines.into_iter().collect()
+    };
+    let echoes = echoes.into_iter().map(|(id, around)| {
+        let (registered, called) = (lines(&around.registered), lines(&around.called));
+        (id, Echo { registered, called })
+    });
+    let echoes = echoes.collect();
+
+    let mut doubts = hooks.doubts;
+    doubts.extend(predicates.doubt);
+    doubts.extend(s.cut_makers());
 
     if let Some(over) = s.over() {
         return Ok(Err(over));
@@ -2409,6 +2622,7 @@ fn scan_files(
         functions,
         entries,
         called,
+        echoes,
         parts,
         hooks: of_hooks,
         bodies,
@@ -2417,7 +2631,8 @@ fn scan_files(
         private,
         laws,
         inferred: inferred_ids,
-        doubts: hooks.doubts,
+        doubts,
+        limits,
         tasks,
         risks,
         values,

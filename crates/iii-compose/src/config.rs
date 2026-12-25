@@ -349,7 +349,8 @@ pub struct Container {
     /// What happens when this container fails to start or exits after it was
     /// ready.
     ///
-    /// `no` is the default. A failed first start settles immediately, while a
+    /// A container declaration wins over [`ComposeFile::restart_default`], as
+    /// a whole. `no` is the default. A failed first start settles immediately, while a
     /// run-time exit takes the container's transitive dependents down. Anything
     /// else asks Compose to try the container again, with backoff and a capped
     /// number of attempts.
@@ -447,6 +448,9 @@ pub struct ComposeFile {
     /// Fallback for containers that do not declare `required` themselves.
     /// Defaults to `false`.
     pub required_default: bool,
+    /// Fallback for containers that do not declare `restart` themselves.
+    /// Defaults to `no`.
+    pub restart_default: RestartConfig,
     /// Present when this Compose invocation owns the engine process. Absent
     /// projects must connect to an externally managed engine.
     pub engine: Option<EngineSpec>,
@@ -537,6 +541,7 @@ impl ComposeFile {
         )?;
         let stop_timeout = file_duration("stop_timeout", &raw.stop_timeout, DEFAULT_STOP_TIMEOUT)?;
         let required_default = raw.required_default;
+        let restart_default = validate_restart("<restart_default>", &raw.restart_default)?;
         let engine = raw.engine.map(validate_engine).transpose()?;
         let raw_fx = raw.fx.unwrap_or_default();
         let fx = FxSpec {
@@ -567,6 +572,7 @@ impl ComposeFile {
                     &base_dir,
                     startup_timeout,
                     required_default,
+                    &restart_default,
                     &fx,
                     &path,
                 )?,
@@ -580,6 +586,7 @@ impl ComposeFile {
             startup_timeout,
             stop_timeout,
             required_default,
+            restart_default,
             engine,
             fx,
             containers,
@@ -848,6 +855,7 @@ pub(crate) fn effective_container(
         &file.base_dir,
         file.startup_timeout,
         file.required_default,
+        &file.restart_default,
         &file.fx,
         &file.path,
     )?;
@@ -859,12 +867,14 @@ pub(crate) fn effective_container(
     Ok(container)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_container(
     key: &str,
     raw: &RawContainer,
     base_dir: &Path,
     file_startup_timeout: Duration,
     required_default: bool,
+    restart_default: &RestartConfig,
     file_fx: &FxSpec,
     path: &Path,
 ) -> Result<Container> {
@@ -987,7 +997,10 @@ fn validate_container(
             .collect(),
         startup_timeout,
         required: raw.required.unwrap_or(required_default),
-        restart: validate_restart(key, &raw.restart)?,
+        restart: match &raw.restart {
+            Some(restart) => validate_restart(key, restart)?,
+            None => restart_default.clone(),
+        },
         fx: ContainerFx {
             stale: raw
                 .fx
@@ -1394,6 +1407,11 @@ struct RawComposeFile {
     #[serde(default)]
     #[schemars(default)]
     required_default: bool,
+    /// Fallback for containers that omit `restart`: a policy, or a mapping
+    /// with its limits. A container's own `restart` replaces it as a whole.
+    #[serde(default)]
+    #[schemars(default)]
+    restart_default: RawRestart,
     #[serde(default)]
     engine: Option<RawEngineSpec>,
     /// iii fx: the registry authors whose packages keep the grade of their `interface.json`,
@@ -1617,12 +1635,17 @@ pub(crate) struct RawContainer {
     )]
     #[schemars(with = "bool")]
     required: Option<bool>,
-    /// Absent means `no`: a file written before this field existed keeps the
+    /// Absent inherits the file's `restart_default`, which is `no` when the
+    /// file declares none: one written before these fields existed keeps the
     /// behaviour it was written against, which is that a ready container that
     /// exits stays down.
-    #[serde(default)]
-    #[schemars(default)]
-    restart: RawRestart,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_restart",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "RawRestart")]
+    restart: Option<RawRestart>,
     /// iii fx: this worker's own rules, over the file's `fx`.
     #[serde(default)]
     fx: Option<RawContainerFx>,
@@ -1660,6 +1683,17 @@ where
     D: serde::Deserializer<'de>,
 {
     bool::deserialize(deserializer).map(Some)
+}
+
+/// Keeps an explicit `restart: null` an error, as it was before the field
+/// could be absent.
+fn deserialize_optional_restart<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<RawRestart>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    RawRestart::deserialize(deserializer).map(Some)
 }
 
 /// A container's `runtime:`.
@@ -2238,6 +2272,19 @@ containers:
             ),
             (Some("boolean"), Some(false), Some("boolean"), false, false,)
         );
+    }
+
+    #[test]
+    fn worker_compose_schema_exposes_restart_inheritance() {
+        let schema = worker_compose_schema_json();
+        let container = &schema["definitions"]["RawContainer"]["properties"]["restart"];
+
+        assert_eq!(
+            schema["properties"]["restart_default"]["default"].as_str(),
+            Some("no")
+        );
+        assert!(container.is_object());
+        assert!(container.get("default").is_none());
     }
 
     #[test]

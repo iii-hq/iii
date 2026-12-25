@@ -1108,6 +1108,15 @@ impl Evaluation {
             .iter()
             .filter(|observer| self.matching.concerns(observer))
     }
+
+    /// Takes `observer` out of the ones it may activate, if it is one.
+    pub(super) fn leave_out(&mut self, observer: &Arc<Observer>) {
+        if *self.set.function == *observer.function
+            && let Some(seq) = observer.seq()
+        {
+            self.set = Arc::new(self.set.without(observer, seq));
+        }
+    }
 }
 
 /// An observer's in-flight slot. Released on drop unless handed on, so a
@@ -1807,7 +1816,7 @@ impl ObserverRegistry {
         }
         let mut fx_activation_id = None;
         if let Some(deps) = self.deps.get()
-            && (deps.workers.has_fx_scope() || deps.fx.has_policy())
+            && Self::checks_activations(deps, observer)
         {
             let (namespace, target) = &*observer.target;
             let Some((handler, encoded)) = deps.functions.get_handlers(namespace, target) else {
@@ -5133,6 +5142,8 @@ mod tests {
                     returning: false,
                     announced: None,
                     rejected_by_owner: false,
+                    withheld: false,
+                    was_withheld: false,
                     activated_once: false,
                     failed: None,
                     disposed: None,

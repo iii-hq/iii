@@ -242,8 +242,15 @@ impl<'a> Scopes<'a> {
     }
 
     /// The module `module` can have a function of the worker.
-    pub(super) fn own_module(&self, lang: Lang, module: &str) -> bool {
+    pub(crate) fn own_module(&self, lang: Lang, module: &str) -> bool {
         !self.packages.get().is_some_and(|all| all.has(lang, module))
+    }
+
+    /// A `package.json` of the worker takes the module `module` from a registry.
+    pub(crate) fn registered(&self, module: &str) -> bool {
+        self.packages
+            .get()
+            .is_some_and(|all| all.registered(module))
     }
 
     /// The member `name` can hold the method of the client that calls.

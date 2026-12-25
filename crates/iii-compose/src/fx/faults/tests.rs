@@ -1644,14 +1644,32 @@ mod grades {
         let b = || self::of_b(plain(step(&[20, SHARED], &[change("write", "/b/x")])));
         let all = || step(&WITH_BRANCH, &[y(), x()]);
         let clean = || no_call(all());
-        let with = |more: &[Did]| checked_with(&[more, &[b()]].concat(), &types);
+        let with_risks = |more: &[Did], risks: &[Risk]| {
+            let cases = [more, &[b()]].concat();
+            check_all(&cases, &types, &[], &[], Some(risks)).expect("a result")
+        };
+        // What the scan says of `save()`: one operation, which a fault does not hide.
+        let save = |is_operation| {
+            let risk = risk(SHARED, 9, &[]);
+            [Risk {
+                is_operation,
+                ..risk
+            }]
+        };
+        let with = |more: &[Did]| with_risks(more, &save(true));
         let why = "the call at w.ts:30:9 ran only in the case";
         says(&with(&[plain(clean())]), "declared", why);
         is(&with(&[plain(clean()), plain(all())]), "confirmed");
         // The run with the fault has the case of `w::b` too: each part of the line ran in it.
-        let fault = |written: Step| with(&[self::with(UNLINK, clean(), written)]);
-        says(&fault(no_call(no_delete())), "declared", why);
-        is(&fault(no_delete()), "confirmed");
+        let fault = |written: Step| [self::with(UNLINK, clean(), written)];
+        says(&with(&fault(no_call(no_delete()))), "declared", why);
+        is(&with(&fault(no_delete())), "confirmed");
+        // The fault can hide what it does.
+        let hides = "w.ts:30 ran only with a fault that the check made (case `0`), which can hide";
+        let hidden = with_risks(&fault(no_delete()), &save(false));
+        says(&hidden, "declared", hides);
+        // The scan read the file, and the call can have no effect.
+        is(&with_risks(&[plain(clean())], &[]), "confirmed");
     }
 
     /// `.del` on the line, and the code of which it is a call.
@@ -1666,6 +1684,7 @@ mod grades {
                 .map(|(first, last)| ("w.ts".into(), *first, *last))
                 .collect(),
             is_operation: false,
+            typed: None,
         }
     }
 
