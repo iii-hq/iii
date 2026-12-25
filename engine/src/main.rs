@@ -13,6 +13,12 @@ use clap::{CommandFactory, Parser, Subcommand};
 use cli_call::CallArgs;
 use iii::{EngineBuilder, logging, workers::config::EngineConfig};
 
+/// musl's own allocator takes one lock for every allocation, so the runtime's
+/// threads wait for each other whenever large answers are built.
+#[cfg(all(target_os = "linux", target_env = "musl"))]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// Walk the clap Command tree to find the deepest matching subcommand for the
 /// given argv. Skips flags and the auto-generated `help` token (so
 /// `iii help update` resolves to the same Command as `iii update --help`).
