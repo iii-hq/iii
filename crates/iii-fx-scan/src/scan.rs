@@ -11,6 +11,7 @@ mod called;
 mod classes;
 mod drops;
 mod flows;
+mod given;
 mod held;
 mod hooks;
 mod left_out;
@@ -251,6 +252,7 @@ struct Scanner<'a> {
     traits: HashMap<String, HashSet<usize>>,
     definitions: HashMap<Key, Vec<At<'a>>>,
     names: Names<'a>,
+    given: given::Calls<'a>,
     classes: Classes<'a>,
     /// What lets an object hold a free function, and for each file, whether
     /// another module can import its free functions (see [`Lang::definition_keys`]).
@@ -324,6 +326,7 @@ impl<'a> Scanner<'a> {
             traits: HashMap::new(),
             definitions: HashMap::new(),
             names: Names::default(),
+            given: given::Calls::default(),
             classes: Classes::default(),
             held: Held::default(),
             exported: Vec::new(),
@@ -1339,7 +1342,7 @@ impl<'a> Scanner<'a> {
         &self,
         roots: &[At<'a>],
         stop: &dyn Fn(usize, N<'a>) -> bool,
-        mut visited: Visited,
+        mut visited: Visited<'a>,
     ) -> Vec<At<'a>> {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
@@ -1366,7 +1369,7 @@ impl<'a> Scanner<'a> {
         &self,
         (file, node): At<'a>,
         stop: &dyn Fn(usize, N<'a>) -> bool,
-        visited: &mut Visited,
+        visited: &mut Visited<'a>,
         todo: &mut Vec<At<'a>>,
     ) {
         if matches!(self.langs[file], Lang::JavaScript | Lang::Python) {
@@ -1764,7 +1767,7 @@ fn scan_files(
     for (file, &root) in s.roots.iter().enumerate() {
         let lang = s.langs[file];
         lang.values(root, file, &s.held.registered, &mut s.held.values);
-        lang.shapes(&s.scopes[file], file, &mut s.shapes, &mut s.names.makers);
+        lang.shapes(&s.scopes[file], file, &mut s.shapes, &mut s.names.members);
         if lang == Lang::Python {
             s.held.dynamic |= crate::lang::python_imports(root, &mut s.held.imported);
         }

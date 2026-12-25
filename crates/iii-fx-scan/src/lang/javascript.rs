@@ -150,8 +150,12 @@ pub(super) fn parts<'a>(scopes: &Scopes<'a>, value: N<'a>) -> Vec<Part<'a>> {
                     }
                     continue;
                 }
+                const VALUES: [&str; 3] = ["call_expression", "identifier", "member_expression"];
+                let args = Lang::JavaScript.call_args(node).into_iter().map(inside);
                 if method == "bind" {
+                    // `save.bind(null, put)`: the first argument is only its `this`.
                     todo.extend(function.and_then(|f| f.field("object")));
+                    todo.extend(args.skip(1).filter(|a| a.is(&VALUES)));
                     continue;
                 }
                 out.push(Part::Unknown(None));
@@ -159,8 +163,7 @@ pub(super) fn parts<'a>(scopes: &Scopes<'a>, value: N<'a>) -> Vec<Part<'a>> {
                 // `(() => client.save)()`
                 let own = function.map(inside).filter(|f| f.is(&FUNCTIONS));
                 todo.extend(own.and_then(|f| f.field("body")));
-                let args = Lang::JavaScript.call_args(node).into_iter().map(inside);
-                todo.extend(args.filter(|a| a.is(&["identifier", "member_expression"])));
+                todo.extend(args.filter(|a| a.is(&VALUES)));
             }
             "object" | "array" | "string" | "template_string" | "number" | "regex" | "class"
             | "true" | "false" | "null" | "undefined" | "this" | "unary_expression"
@@ -379,6 +382,14 @@ pub(super) fn fields(root: N) -> Vec<(String, N)> {
                 node.field("value"),
             ),
             "shorthand_property_identifier" => (Some(node.text()), Some(node)),
+            // `constructor(private put: Put) {}`
+            "optional_parameter" | "required_parameter"
+                if (node.children().iter())
+                    .any(|part| part.is(&["accessibility_modifier", "readonly"])) =>
+            {
+                let name = node.field("pattern");
+                (name.map(N::text), name)
+            }
             _ => continue,
         };
         out.extend(name.zip(value));
@@ -1397,11 +1408,7 @@ pub(super) fn params(node: N) -> Vec<String> {
     if let Some(single) = node.field("parameter") {
         return vec![single.text()];
     }
-    let params = node
-        .field("parameters")
-        .map(|p| p.named_without(&["comment"]))
-        .unwrap_or_default();
-    params
+    parameters(node)
         .into_iter()
         .map(|p| {
             p.field("left")
@@ -1412,16 +1419,22 @@ pub(super) fn params(node: N) -> Vec<String> {
         .collect()
 }
 
+/// The parameters that a call gives: not `this: Store` of TypeScript.
+fn parameters(node: N) -> Vec<N> {
+    let mut out = node
+        .field("parameters")
+        .map(|p| p.named_without(&["comment"]))
+        .unwrap_or_default();
+    out.retain(|p| (p.field("pattern")).is_none_or(|name| name.kind() != "this"));
+    out
+}
+
 /// For each parameter of `params`: a caller can leave it out (`id = 'x'`, `id?: string`).
 pub(super) fn omissible(node: N) -> Vec<bool> {
     if node.field("parameter").is_some() {
         return vec![false];
     }
-    let params = node
-        .field("parameters")
-        .map(|p| p.named_without(&["comment"]))
-        .unwrap_or_default();
-    params
+    parameters(node)
         .into_iter()
         .map(|p| {
             p.is(&["assignment_pattern", "optional_parameter"])

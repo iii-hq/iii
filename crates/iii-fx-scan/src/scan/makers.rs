@@ -45,6 +45,8 @@ const DATA: [&str; 16] = [
     "undefined",
     "update_expression",
 ];
+/// The types of Python that are the ones of no function.
+pub(super) const PYTHON_DATA: [&str; 6] = ["None", "bool", "bytes", "float", "int", "str"];
 const MEMBERS: [&str; 4] = [
     "attribute",
     "member_expression",
@@ -65,7 +67,7 @@ impl<'a> Scanner<'a> {
     pub(super) fn result_of(
         &self,
         function: At<'a>,
-        visited: &mut Visited,
+        visited: &mut Visited<'a>,
         todo: &mut Vec<At<'a>>,
     ) {
         let made = self.makers_of(function);
@@ -193,6 +195,7 @@ impl<'a> Scanner<'a> {
         if let Some((_, name)) = lang.member(node) {
             return self
                 .names
+                .members
                 .makers
                 .get(&(lang, name))
                 .cloned()
@@ -400,15 +403,6 @@ impl<'a> Scanner<'a> {
     /// `: Config` for an `interface Config { .. }` of the worker. Not the `-> str` of Python: no
     /// compiler checks it.
     fn states_data(&self, file: usize, function: N<'a>) -> bool {
-        const HOLDERS: [&str; 7] = [
-            "Array",
-            "Date",
-            "Map",
-            "ReadonlyArray",
-            "Record",
-            "Set",
-            "z.infer",
-        ];
         let lang = self.langs[file];
         let Some(stated) = function.field("return_type") else {
             return false;
@@ -418,11 +412,26 @@ impl<'a> Scanner<'a> {
         if lang != Lang::JavaScript || returned.iter().any(|of| of.kind() == "as_expression") {
             return false;
         }
+        self.is_data_type(stated, false)
+    }
+
+    /// The type of TypeScript is the one of no function. `with_parts`: and of no list of functions.
+    pub(super) fn is_data_type(&self, stated: N<'a>, with_parts: bool) -> bool {
+        const HOLDERS: [&str; 7] = [
+            "Array",
+            "Date",
+            "Map",
+            "ReadonlyArray",
+            "Record",
+            "Set",
+            "z.infer",
+        ];
         let mut names = HashSet::new();
         let mut todo = vec![stated];
         while let Some(stated) = todo.pop() {
             let parts = stated.named_without(&["comment"]);
             match stated.kind() {
+                "array_type" | "tuple_type" if with_parts => todo.extend(parts),
                 "array_type" | "literal_type" | "template_literal_type" | "tuple_type" => {}
                 "predefined_type" => {
                     if ["any", "object", "unknown"].contains(&stated.text().as_str()) {
@@ -442,6 +451,9 @@ impl<'a> Scanner<'a> {
                 }
                 "generic_type" => match text(stated.field("name")).as_str() {
                     "Promise" => todo.extend(stated.field("type_arguments")),
+                    name if HOLDERS.contains(&name) && with_parts => {
+                        todo.extend(stated.field("type_arguments"));
+                    }
                     name if HOLDERS.contains(&name) => {}
                     _ => return false,
                 },

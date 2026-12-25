@@ -127,7 +127,7 @@ pub(super) fn parts(value: N) -> Vec<Part> {
                         out.push(Part::Unknown(None));
                         out.extend(called(node).map(Part::Maker));
                         let args = args.into_iter().map(inside);
-                        todo.extend(args.filter(|a| a.is(&["identifier", "attribute"])));
+                        todo.extend(args.filter(|a| a.is(&["attribute", "call", "identifier"])));
                     }
                 }
             }
@@ -278,6 +278,15 @@ pub(super) fn is_data<'a>(scopes: &Scopes<'a>, name: N<'a>) -> bool {
         | "expression_statement" => true,
         _ => false,
     }
+}
+
+/// `isinstance(x, kind)` calls no function of its arguments.
+pub(super) fn is_checked(name: N) -> bool {
+    let call = name.parent().filter(|list| list.kind() == "argument_list");
+    let function = call
+        .and_then(N::parent)
+        .and_then(|call| call.field("function"));
+    ["callable", "isinstance", "issubclass"].contains(&text(function).as_str())
 }
 
 /// Each import that gives `name`, in the nearest scope that binds it, is of a module of
@@ -485,6 +494,7 @@ pub(super) fn fields(root: N) -> Vec<(String, N)> {
     for node in root.walk() {
         let (name, value) = match node.kind() {
             "assignment" => {
+                out.extend(unpacked(node));
                 let left = node.field("left");
                 let name = left.and_then(|l| l.field("attribute")).or(left);
                 let name = name.filter(|name| name.kind() == "identifier");
@@ -515,6 +525,36 @@ pub(super) fn fields(root: N) -> Vec<(String, N)> {
         out.extend(name.map(|name| nfkc(&name)).zip(value));
     }
     out
+}
+
+/// The members of `self.put, self.get = put, get`, each one with its value.
+fn unpacked(assignment: N) -> Vec<(String, N)> {
+    let parts = |side: &str, kind: &str| {
+        let side = assignment.field(side).filter(|side| side.kind() == kind);
+        side.map(|side| side.named_without(&["comment"]))
+            .unwrap_or_default()
+    };
+    let (names, values) = (
+        parts("left", "pattern_list"),
+        parts("right", "expression_list"),
+    );
+    if names.len() != values.len() {
+        return vec![];
+    }
+    let names = names.iter().map(|name| name.field("attribute"));
+    let pairs = names.zip(values);
+    pairs
+        .filter_map(|(name, value)| Some((nfkc(&name?.text()), value)))
+        .collect()
+}
+
+/// See [`Lang::typed_fields`].
+pub(super) fn typed_fields(node: N) -> Vec<(String, N)> {
+    let is_typed = |of: &N| of.kind() == "assignment" && of.field("type").is_some();
+    let fields = node.walk().filter(is_typed);
+    let names = fields.filter_map(|of| of.field("left"));
+    let names = names.filter(|left| left.kind() == "identifier" && in_class_body(*left));
+    names.map(|name| (nfkc(&name.text()), name)).collect()
 }
 
 /// The value is the one of a name of a function, and not of a class or of a module.

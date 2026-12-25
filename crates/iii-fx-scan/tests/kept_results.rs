@@ -661,3 +661,186 @@ fn a_member_with_many_makers() {
     };
     assert_eq!([2, 63, 64].map(has_doubt), [false, false, true]);
 }
+
+/// `Store(save)`: the function gets its member from a parameter.
+#[test]
+fn a_member_of_python_that_keeps_a_parameter() {
+    const STORE: &str = "class Store:
+    def __init__(self, put, get=None):
+        self.put = put
+        self.get = get
+    @classmethod
+    def create(cls, put):
+        return cls(put)
+    def use(self, put):
+        self.put = put
+        return self
+    def run(self, x):
+        return self.put(x)
+";
+    const BAD: &str = "def bad(x):\n    gone()\n    return x\n";
+    let of = |code: &str| format!("{BAD}{STORE}{code}");
+    let programs = [
+        of("store = Store(bad)"),
+        of("store = Store(logged(save))"),
+        of("store = Store(lambda x: gone())"),
+        of("store = Store(save if save else bad)"),
+        of("store = Store(functools.partial(bad))"),
+        of("store = Store(save).use(bad)"),
+        of("store = Store.create(bad)"),
+        of("store = functools.partial(Store, bad)()"),
+        of("store = Store(*[bad])"),
+        of("both = [bad, save]\nstore = Store(*both)"),
+        of("Kind = Store\nstore = Kind(bad)"),
+        of("def make(put):\n    return Store(put)\nstore = make(bad)"),
+        of("def make(*every):\n    return Store(*every)\nstore = make(bad)"),
+        of("class Two(Store):\n    pass\nstore = Two(bad)"),
+        of(
+            "class Two(Store):\n    def __init__(self, put):\n        super().__init__(put)\nstore = Two(bad)",
+        ),
+        of(
+            "class Two(Store):\n    def __init__(self, put):\n        Store.__init__(self, put)\nstore = Two(bad)",
+        ),
+        of(
+            "class Two(Store):\n    def __init__(self, *every, **named):\n        super().__init__(*every, **named)\nstore = Two(bad)",
+        ),
+        format!(
+            "{BAD}from dataclasses import dataclass\n@dataclass\nclass Base:\n    name: str\n@dataclass\nclass Store(Base):\n    put: object\n    def run(self, x):\n        return self.put(x)\nstore = Store('a', bad)"
+        ),
+        format!(
+            "{BAD}class Store:\n    def __init__(self, put, get):\n        self.put, self.get = put, get\n    def run(self, x):\n        return self.put(x)\nstore = Store(bad, save)"
+        ),
+        format!(
+            "{BAD}class Store:\n    def __init__(self, put):\n        self.run = lambda x: put(x)\nstore = Store(bad)"
+        ),
+    ];
+    let programs: Vec<_> = (programs.iter())
+        .map(|code| (code.as_str(), "store.run(x)"))
+        .collect();
+    assert_eq!(wrong("a.py", &programs, true), [""; 0]);
+    let made = "def make(call):\n    def run(x):\n        return call(x)\n    return run\nrun = make(logged(save))";
+    assert_eq!(wrong("a.py", &[(made, "run(x)")], true), [""; 0]);
+
+    let other = "class Other:\n    def __init__(self, get):\n        self.get = get\nother = Other(bad)\nstore = Store(save)";
+    let clean = [
+        of("store = Store(save, bad)"),
+        of("def rows():\n    gone()\n    return [1]\nstore = Store(save, rows())"),
+        of(other),
+        format!(
+            "{BAD}class Store:\n    def __init__(self, name: str, put):\n        self.name = name\n        self.put = put\n    def run(self, x):\n        return save(self.name)\nbad.name = 'x'\nstore = Store(bad.name, bad)"
+        ),
+        format!(
+            "{BAD}class Store:\n    def __init__(self, kind):\n        self.kind = kind\n    def run(self, x):\n        return isinstance(x, self.kind)\nstore = Store(bad)"
+        ),
+    ];
+    let clean: Vec<_> = (clean.iter())
+        .map(|code| (code.as_str(), "store.run(x)"))
+        .collect();
+    assert_eq!(wrong("a.py", &clean, false), [""; 0]);
+}
+
+/// `new Store(save)`: the function gets its member from a parameter.
+#[test]
+fn a_member_of_typescript_that_keeps_a_parameter() {
+    const STORE: &str = "class Store {
+  put: any
+  constructor(put: any, private readonly get?: any) {
+    this.put = put
+  }
+  static create(put: any) {
+    return new this(put)
+  }
+  use(put: any) {
+    this.put = put
+    return this
+  }
+  run(x: any) {
+    return this.put(x)
+  }
+  load(x: any) {
+    return this.get?.(x)
+  }
+}
+";
+    const BAD: &str = "function bad(x: any) {\n  gone()\n  return x\n}\n";
+    let of = |code: &str| format!("{BAD}{STORE}{code}");
+    let programs = [
+        of("const store = new Store(bad)"),
+        of("const store = new Store(logged(save))"),
+        of("const store = new Store((x: any) => gone())"),
+        of("const store = new Store(process.env.DRY ? save : bad)"),
+        of("const store = new Store(library(bad, 10))"),
+        of("const store = new Store(save).use(bad)"),
+        of("const store = Store.create(bad)"),
+        of("const store = new (Store as any)(bad)"),
+        of("const store = new Store(...[bad])"),
+        of("const both = [bad, save]\nconst store = new Store(...both)"),
+        of("const make = (put: any) => new Store(put)\nconst store = make(bad)"),
+        of("const make = (...every: [any]) => new Store(...every)\nconst store = make(bad)"),
+        of("class Two extends Store {}\nconst store = new Two(bad)"),
+        of(
+            "class Two extends Store {\n  constructor(put: any) {\n    super(put)\n  }\n}\nconst store = new Two(bad)",
+        ),
+        format!(
+            "{BAD}class Store {{\n  constructor(put: any) {{\n    Object.assign(this, {{ run: put }})\n  }}\n}}\nconst store: any = new Store(bad)"
+        ),
+        format!(
+            "{BAD}function make(put: any) {{\n  return {{ run: (x: any) => put(x) }}\n}}\nconst store = make(bad)"
+        ),
+        format!(
+            "{BAD}function make(put: any) {{\n  function run(x: any) {{\n    return put(x)\n  }}\n  return {{ run }}\n}}\nconst store = make(bad)"
+        ),
+        format!(
+            "{BAD}function Old(this: any, put: any) {{\n  this.run = put\n}}\nconst store = new (Old as any)(bad)"
+        ),
+    ];
+    let mut programs: Vec<_> = (programs.iter())
+        .map(|code| (code.as_str(), "store.run(x)"))
+        .collect();
+    let second = of("const store = new Store(save, bad)");
+    programs.push((&second, "store.load(x)"));
+    let made = "const make = (call: any) => (x: any) => call(x)\nconst run = make(logged(save))";
+    programs.push((made, "run(x)"));
+    let go = of(
+        "function go(put: any, x: any) {\n  return new Store(put).run(x)\n}\nconst run = go.bind(null, bad)",
+    );
+    programs.push((&go, "run(x)"));
+    assert_eq!(wrong("a.ts", &programs, true), [""; 0]);
+
+    let clean = [
+        second.clone(),
+        of("function rows() {\n  gone()\n  return [1]\n}\nconst store = new Store(save, rows())"),
+        of(
+            "class Other {\n  constructor(private other: any) {}\n}\nconst other = new Other(bad)\nconst store = new Store(save)",
+        ),
+        format!(
+            "{BAD}class Store {{\n  constructor(private name: string) {{}}\n  run(x: any) {{\n    return save(this.name)\n  }}\n}}\nconst names = {{ bad: 'x' }}\nconst store = new Store(names.bad)"
+        ),
+        format!(
+            "{BAD}class Store {{\n  constructor(private put: any) {{}}\n  run(x: any) {{\n    return this.put ? 1 : 0\n  }}\n}}\nconst store = new Store(bad)"
+        ),
+    ];
+    let clean: Vec<_> = (clean.iter())
+        .map(|code| (code.as_str(), "store.run(x)"))
+        .collect();
+    assert_eq!(wrong("a.ts", &clean, false), [""; 0]);
+}
+
+/// `(x) => put(x)` is the handler, and `put` is a parameter of the function around it.
+#[test]
+fn a_handler_that_calls_a_parameter_of_the_function_around_it() {
+    let code = |of: &str| format!("{TYPESCRIPT}function bad(x: any) {{\n  gone()\n}}\n{of}\n");
+    let one = code(
+        "function add(put: any) {\n  iii.registerFunction('w::f', async (x: any) => put(x))\n}\nadd(bad)",
+    );
+    assert!(has_gone(&[("a.ts", &one)]));
+    // Each caller gives its own id: `w::f` has only `save`.
+    let each = code(
+        "function add(id: string, put: any) {\n  iii.registerFunction(id, async (x: any) => put(x))\n}\nadd('w::f', save)\nadd('w::g', bad)",
+    );
+    assert!(!has_gone(&[("a.ts", &each)]));
+    let python = format!(
+        "{PYTHON}def bad(x):\n    gone()\ndef add(put):\n    def run(x):\n        return put(x)\n    worker.register_function('w::f', run)\nadd(bad)\n"
+    );
+    assert!(has_gone(&[("a.py", &python)]));
+}

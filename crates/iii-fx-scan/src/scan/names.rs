@@ -14,9 +14,10 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
+use super::given::Place;
 use super::makers::{Givers, Gives, Made};
 use super::{At, Scanner, span_of};
-use crate::lang::{Key, Lang, Makers, Span, Use};
+use crate::lang::{Kept, Key, Lang, Span, Use};
 use crate::tree::{N, called};
 
 /// The names in the code of a function, without the functions in it.
@@ -29,6 +30,8 @@ struct Unit<'a> {
     classes: Vec<At<'a>>,
     /// The functions in it, which are units too.
     inner: Vec<N<'a>>,
+    /// The parameters of a function around it that it can run (see [`super::given`]).
+    passed: Vec<N<'a>>,
 }
 
 /// How the code has the key of a function.
@@ -45,7 +48,7 @@ pub(super) enum By {
 
 /// What a reach visited.
 #[derive(Default)]
-pub(super) struct Visited {
+pub(super) struct Visited<'a> {
     units: HashSet<(usize, usize)>,
     /// The keys, for the code of a crate and a language.
     keys: HashSet<(usize, Lang, Key, By)>,
@@ -56,6 +59,12 @@ pub(super) struct Visited {
     /// The functions of a name, by [`Named::id`], and the ones of them that give a function.
     pub(super) named: HashSet<usize>,
     pub(super) givers: HashSet<(usize, usize)>,
+    /// The parameters whose callers the reach read, by a group of calls.
+    pub(super) places: HashSet<(usize, Place)>,
+    /// The parameters and the functions of calls that the reach reads next.
+    pub(super) passed: Vec<At<'a>>,
+    makers: Vec<At<'a>>,
+    is_open: bool,
 }
 
 /// The keys of a name, and the file with the name.
@@ -89,7 +98,7 @@ pub(super) struct Names<'a> {
     holders: OnceCell<HashMap<Key, Vec<Key>>>,
     /// Where the code keeps a function as a value, by its keys (see [`Lang::kept_keys`]).
     kept: OnceCell<HashMap<Key, Vec<At<'a>>>>,
-    pub(super) makers: Makers<'a>,
+    pub(super) members: Kept<'a>,
     pub(super) named: RefCell<HashMap<Keys, Rc<Named<'a>>>>,
     /// The functions of the worker of each one of `makers`, by its code.
     pub(super) made_by: RefCell<HashMap<Span, Rc<Made<'a>>>>,
@@ -236,7 +245,7 @@ impl<'a> Scanner<'a> {
         }
         let lang = self.langs[file];
         let (mut named, mut held) = (Vec::new(), Vec::new());
-        let (mut classes, mut inner) = (Vec::new(), Vec::new());
+        let (mut classes, mut inner, mut passed) = (Vec::new(), Vec::new(), Vec::new());
         let mut seen = HashSet::new();
         let mut walk = node.walk();
         while let Some(current) = walk.next() {
@@ -265,6 +274,9 @@ impl<'a> Scanner<'a> {
             );
             let keys = self.held(file, current).into_iter();
             held.extend(keys.filter(|key| seen.insert(key.clone())));
+            if lang.can_run(&self.scopes[file], current) {
+                passed.extend(self.captured_places(file, node, current));
+            }
             let keys = lang.reference_keys(current, file, &self.shapes);
             named.extend(
                 keys.into_iter()
@@ -276,6 +288,7 @@ impl<'a> Scanner<'a> {
             held,
             classes,
             inner,
+            passed,
         });
         self.names.units.borrow_mut().insert(id, unit.clone());
         unit
@@ -301,7 +314,7 @@ impl<'a> Scanner<'a> {
         file: usize,
         node: N<'a>,
         stop: &dyn Fn(usize, N<'a>) -> bool,
-        visited: &mut Visited,
+        visited: &mut Visited<'a>,
         todo: &mut Vec<At<'a>>,
     ) {
         let mut parts = vec![node];
@@ -315,6 +328,10 @@ impl<'a> Scanner<'a> {
             for (key, by) in named.chain(unit.held.iter().map(|(key, by)| (key, *by))) {
                 self.definitions_of(file, key, by, visited, todo);
             }
+            visited
+                .passed
+                .extend(unit.passed.iter().map(|name| (file, *name)));
+            self.follow_values(visited, todo);
             todo.extend(&unit.classes);
             parts.extend(unit.inner.iter().filter(|inner| !stop(file, **inner)));
         }
@@ -328,7 +345,7 @@ impl<'a> Scanner<'a> {
         file: usize,
         key: &Key,
         by: By,
-        visited: &mut Visited,
+        visited: &mut Visited<'a>,
         todo: &mut Vec<At<'a>>,
     ) {
         let (from, lang) = (self.crate_of[file], self.langs[file]);
@@ -348,11 +365,35 @@ impl<'a> Scanner<'a> {
                 keys.extend(self.shapes.others.get(&member).into_iter().flatten());
             }
             if by == By::Run {
-                for &(file, function) in self.names.makers.get(&member).into_iter().flatten() {
-                    self.result_of((file, function), visited, todo);
-                }
+                let kept = &self.names.members;
+                visited
+                    .makers
+                    .extend(kept.makers.get(&member).into_iter().flatten());
+                visited
+                    .passed
+                    .extend(kept.passed.get(&member).into_iter().flatten());
             }
         }
+        self.follow_values(visited, todo);
+    }
+
+    /// The code of the values that the reach found, into `todo`: what the calls gave
+    /// ([`super::makers`]), and what the callers gave ([`super::given`]). These find more values:
+    /// the first call reads them all, so a long chain does not fill the stack.
+    fn follow_values(&self, visited: &mut Visited<'a>, todo: &mut Vec<At<'a>>) {
+        if std::mem::replace(&mut visited.is_open, true) {
+            return;
+        }
+        loop {
+            if let Some(maker) = visited.makers.pop() {
+                self.result_of(maker, visited, todo);
+            } else if let Some((file, name)) = visited.passed.pop() {
+                self.given_to(file, name, visited, todo);
+            } else {
+                break;
+            }
+        }
+        visited.is_open = false;
     }
 }
 

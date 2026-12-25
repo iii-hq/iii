@@ -123,9 +123,28 @@ pub(crate) struct Shapes {
     pub(crate) renames: Renames,
 }
 
-/// JavaScript, Python: the function of each call whose result a member of a name can hold, with
-/// its file: `logged` for `put` of `self.put = logged(save)` and of `{ put: logged(save) }`.
-pub(crate) type Makers<'a> = HashMap<(Lang, String), Vec<(usize, N<'a>)>>;
+/// JavaScript, Python: where the value of a member comes from, by the name of the member. Each
+/// node has its file.
+#[derive(Default)]
+pub(crate) struct Kept<'a> {
+    /// The function of each call that gives it: `logged` for `put` of `self.put = logged(save)` and
+    /// of `{ put: logged(save) }`.
+    pub(crate) makers: HashMap<(Lang, String), Vec<(usize, N<'a>)>>,
+    /// Each parameter that gives it, at a place where the code uses it: `self.put = put`.
+    pub(crate) passed: HashMap<(Lang, String), Vec<(usize, N<'a>)>>,
+    /// The names that are the value of a member: (file, `run`) for `{ run }`.
+    pub(crate) names: HashSet<(usize, String)>,
+}
+
+/// What a value can be.
+#[derive(Default)]
+pub(crate) struct ValueOf<'a> {
+    pub(crate) keys: Vec<Key>,
+    /// The functions of the calls that give it.
+    pub(crate) makers: Vec<N<'a>>,
+    /// The parameters that give it, each one where the code uses it.
+    pub(crate) passed: Vec<N<'a>>,
+}
 
 /// Each node under `root`, with its parent and the nearest node of the kinds
 /// `inside` that holds it (or None): one walk down, and no walk up from each node.
@@ -696,7 +715,7 @@ impl Lang {
     pub(crate) fn can_run<'a>(self, scopes: &Scopes<'a>, node: N<'a>) -> bool {
         match self {
             Lang::JavaScript => !javascript::is_data(scopes, node),
-            Lang::Python => !python::is_data(scopes, node),
+            Lang::Python => !python::is_data(scopes, node) && !python::is_checked(node),
             Lang::Go | Lang::Rust => false,
         }
     }
@@ -727,6 +746,59 @@ impl Lang {
             }
         }
         keys
+    }
+
+    /// What the value `value` can be.
+    pub(crate) fn value_of<'a>(self, scopes: &Scopes<'a>, value: N<'a>) -> ValueOf<'a> {
+        // `{ put }`: the value has the name of the member.
+        let mut parts = match value.kind() {
+            "shorthand_property_identifier" => self.origins_of_name(scopes, value).to_vec(),
+            _ => self.origins_of(scopes, value),
+        };
+        let mut out = ValueOf::default();
+        for part in &parts {
+            match part {
+                Part::Maker(function) => out.makers.push(*function),
+                Part::Passed(name) => out.passed.push(*name),
+                _ => {}
+            }
+        }
+        parts.retain(|part| matches!(part, Part::Member(..) | Part::Name(_)));
+        out.keys = self.keys_of(scopes, parts, Use::Keep);
+        out
+    }
+
+    /// The parameters whose value the name `name` can have.
+    pub(crate) fn passed_to_name<'a>(self, scopes: &Scopes<'a>, name: N<'a>) -> Vec<N<'a>> {
+        let is_name = name.is(&["identifier", "shorthand_property_identifier"]);
+        if !is_name || !matches!(self, Lang::JavaScript | Lang::Python) {
+            return vec![];
+        }
+        let origins = self.origins_of_name(scopes, name);
+        let passed = |part: &Part<'a>| match part {
+            Part::Passed(name) => Some(*name),
+            _ => None,
+        };
+        origins.iter().filter_map(passed).collect()
+    }
+
+    /// The function that has the parameter or the variable `name`.
+    pub(crate) fn function_of<'a>(self, scopes: &Scopes<'a>, name: N<'a>) -> Option<N<'a>> {
+        let scope = match self {
+            Lang::JavaScript => javascript::declaring(scopes, name, &name.text()),
+            Lang::Python => python::bound_in(scopes, name, &name.text()).1,
+            Lang::Go | Lang::Rust => return None,
+        };
+        scope.is(self.function_types()).then_some(scope)
+    }
+
+    /// The fields with a type in the bodies of the Python classes under `node`, each one with its
+    /// name: `put: object`.
+    pub(crate) fn typed_fields(self, node: N) -> Vec<(String, N)> {
+        match self {
+            Lang::Python => python::typed_fields(node),
+            _ => vec![],
+        }
     }
 
     /// The parts of the value `value`, and of the names in it.
@@ -951,7 +1023,7 @@ impl Lang {
         scopes: &Scopes<'a>,
         file: usize,
         out: &mut Shapes,
-        makers: &mut Makers<'a>,
+        kept: &mut Kept<'a>,
     ) {
         let (access, field) = match self {
             Lang::JavaScript => ("member_expression", "property"),
@@ -981,21 +1053,27 @@ impl Lang {
             _ => vec![],
         };
         for (name, value) in fields {
-            // `{ put }`: the value has the name of the member.
-            let mut parts = match value.kind() {
-                "shorthand_property_identifier" => self.origins_of_name(scopes, value).to_vec(),
-                _ => self.origins_of(scopes, value),
-            };
+            let of = self.value_of(scopes, value);
             // `put = logged(save)` in a function of Python is no member.
-            let is_local = self == Lang::Python && python::of_local(value);
-            for part in parts.iter().filter(|_| !is_local) {
-                if let Part::Maker(function) = part {
-                    let makers = makers.entry((self, name.clone())).or_default();
-                    makers.push((file, *function));
+            if !(self == Lang::Python && python::of_local(value)) {
+                let at = (self, name.clone());
+                if !of.makers.is_empty() {
+                    let makers = kept.makers.entry(at.clone()).or_default();
+                    makers.extend(of.makers.into_iter().map(|of| (file, of)));
+                }
+                if !of.passed.is_empty() {
+                    let passed = kept.passed.entry(at).or_default();
+                    passed.extend(of.passed.into_iter().map(|of| (file, of)));
+                }
+                if value.is(&["identifier", "shorthand_property_identifier"]) {
+                    kept.names.insert((file, value.text()));
                 }
             }
-            parts.retain(|part| matches!(part, Part::Member(..) | Part::Name(_)));
-            hold(name, self.keys_of(scopes, parts, Use::Keep));
+            hold(name, of.keys);
+        }
+        for (name, field) in self.typed_fields(scopes.root) {
+            let passed = kept.passed.entry((self, name)).or_default();
+            passed.push((file, field));
         }
         if self == Lang::JavaScript {
             for (name, local) in javascript::local_exports(scopes) {
