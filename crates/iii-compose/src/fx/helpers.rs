@@ -36,6 +36,8 @@ pub struct Helpers {
     own: BTreeMap<String, Vec<Span>>,
     /// The private functions with code that the scan did not find, or not all of it.
     not_read: BTreeSet<String>,
+    /// The private functions that can run code that the scan does not know: see `Plan::limits_of`.
+    limited: BTreeSet<String>,
     /// The private functions with a call whose id the check does not know: it can be another one.
     calls_any: BTreeSet<String>,
 }
@@ -85,7 +87,9 @@ impl Helpers {
             let calls = calls.get(*id);
             calls.is_some_and(|calls| calls.contains(&None))
         };
+        let is_limited = |id: &&String| plan.limits_of.contains_key(*id);
         Helpers {
+            limited: private.iter().filter(is_limited).cloned().collect(),
             calls_any: private.iter().filter(calls_an_unknown).cloned().collect(),
             own: own.collect(),
             of,
@@ -97,13 +101,19 @@ impl Helpers {
     pub fn not_read(&self, function_id: &str) -> Option<String> {
         let its = self.of.get(function_id)?;
         let first = |of: &BTreeSet<String>| its.intersection(of).next().cloned();
-        let (id, why) = match first(&self.not_read) {
-            Some(id) => (id, "the check cannot read the code of that one"),
-            None => (
-                first(&self.calls_any)?,
+        let reasons = [
+            (&self.not_read, "the check cannot read the code of that one"),
+            (
+                &self.limited,
+                "the scan does not follow each function that that one can run",
+            ),
+            (
+                &self.calls_any,
                 "that one calls an id that the check does not know",
             ),
-        };
+        ];
+        let mut reasons = reasons.into_iter();
+        let (id, why) = reasons.find_map(|(of, why)| Some((first(of)?, why)))?;
         Some(format!("it calls {id}, a private function, and {why}"))
     }
 

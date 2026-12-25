@@ -298,6 +298,17 @@ pub struct Doubt {
     pub limits: bool,
 }
 
+/// Code that some functions can run, and that the scan does not follow: each of them is at most
+/// `declared`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Limit {
+    pub file: String,
+    pub line: usize,
+    /// Why, as one sentence.
+    pub why: String,
+    pub functions: Vec<String>,
+}
+
 /// Code that waits for a message of a function: a task of the worker, or the start.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Task {
@@ -380,6 +391,10 @@ pub struct Scan {
     /// The hooks that the scan gives to each function, in the order of the source.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub doubts: Vec<Doubt>,
+    /// The functions that a caller gives and that the code keeps where the scan does not follow
+    /// them, in the order of the source.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub limits: Vec<Limit>,
     /// The Rust tasks that do work for a function, in the order of the source.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tasks: Vec<Task>,

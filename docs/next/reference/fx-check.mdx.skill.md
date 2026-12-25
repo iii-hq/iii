@@ -71,7 +71,10 @@ check ended.
 | `not_seen`    | array   | What the check did not see, one text for each table or file (see below). For the calls that did not run: at most 20 lines, and then the number of the others. Not empty: at most `declared`. |
 
 In `list`, a function also has `not_counted`: the lines of its `not_reached` that ran in a case and do not
-count for it, in the same form. It is absent when there is none.
+count for it, in the same form. It is absent when there is none. It also has `lines`: the lines that
+ran in its own cases, in the same form. The text of a file is empty when none of its lines ran in them,
+as when the engine refused each of these cases. Then the cases of the functions that call it are the
+proof.
 
 `grade` and `not_reached` read the coverage of each whole run of the worker: its start and each case.
 A line of the function that ran only at the start counts as run when it is code of the registration,
@@ -446,6 +449,29 @@ function: its types, its calls, and its grade.
   of Python (`-> str`) cannot, because Python does not check it. When more than 64 calls can give the
   function of one name, no function of the worker is `confirmed`, and a warning names the first of
   these places.
+- JavaScript, TypeScript, and Python: a field that keeps a parameter, `self.put = put`, reaches the
+  function that each caller gives for it, by its position or by its name: `Store(save)`,
+  `new Store(save)` with `constructor(private put)`, a dataclass, `super().__init__(save)`,
+  `store.use(save)`. So does a parameter that an inner function calls, also through a variable or
+  another inner function: `function makeStore(put) { return { run: () => put() } }`. With
+  `Store(*all)` or `new Store(...all)`, each function that `all` names counts. A parameter with the
+  type of data (`name: string`, `name: str`) reaches only a function that the call names:
+  Python does not check a type. Two objects of one class reach the functions of both.
+- JavaScript, TypeScript, and Python: when the code gets a function for a parameter, and keeps it in a
+  list, a `Set`, a `Map`, a dictionary, or an event emitter (`items.push(put)`, `items[name] = put`,
+  `bus.on(name, put)`), or gets it with other ones (`...puts`, `*puts`), the scan does not know which
+  code runs it. A decorator that keeps its function does the same: `@register` with
+  `TABLE[call.__name__] = call`. A function whose code reads this place by its name, and does not
+  reach the function that the caller gives, is at most `declared`: `not_seen` says why, and a warning
+  names the file, the line, and at most five of the functions. The place is a field (`this.items`) or
+  a variable, also of another file that the code imports. For the other places, see
+  [Limits of the detection](./fx-known-limits#limits-of-the-detection). Code that only counts, or that
+  reads only the names, has no such limit: `len(TABLE)`, `name in TABLE`, `Object.keys(table)`. Keep
+  the function in a field with its own name: `self.put = put`.
+- JavaScript, TypeScript, and Python: a function that the code writes in a condition or as a default
+  has the name of the variable, the field, the key, or the parameter: `const save = other ?? ((x) =>
+  ..)`, `on ? (x) => .. : noop`, `self.put = put or (lambda x: ..)`, `constructor(private put = (x) =>
+  ..)`. In a condition with two functions, each one counts.
 - JavaScript, TypeScript, and Python: when the files need more than 100 million steps, the scan
   does not read the ones that need the most, and a warning names each file. Each function with a
   handler in the language of such a file is `unknown`, and the start has an `unknown` item.
@@ -743,7 +769,8 @@ lists. A line of `notes::log` that no case of `notes::list` ran, and that ran in
 lines of its hooks `onObservationMatch` and `onObservationDeliver` are lines of the callers too: give
 the case a run with `observe`. The lines of `onObserverAdded` and `onObserverRemoved` are lines of the
 private function only, because no call runs them. When the check cannot read the code of a private
-function, or when that function calls an id that the check does not know (it can then call each other
+function, when that function can run a function that the scan does not follow (`items[0](x)` after
+`items.push(put)`), or when it calls an id that the check does not know (it can then call each other
 private function), its callers are at most `declared`.
 
 In a Rust, JavaScript, or TypeScript worker, each call on the line counts by the same rule. A case with a
@@ -2403,7 +2430,7 @@ store::on-secret  ────────────────────�
 | `http`     | `host`, `port` | Optional match: `method`, `path`, `query` (object), `body`. An object or array `body` matches when the request JSON has its keys. | `status` (default `200`), `headers`, `body` (text as is, other values as JSON). `Content-Type` defaults to `text/plain` or `application/json`.                                 |
 | `tcp`      | `host`, `port` | `data` (text) or `base64`: the bytes the connection starts with.                                                                  | `data` or `base64`: the bytes sent back.                                                                                                                                       |
 | `function` | `function`     | Optional `payload`: the payload to match.                                                                                         | `result`, or `error` with `code` and `message` (default `MOCK` and `an error of a mock`). `caller_id`: see below.                                                              |
-| `file`     | `path`         | None.                                                                                                                             | `content`: text as is, other values as JSON. The file is in the VM for the run with mocks only: the check removes it before the run without mocks and after the run with them. |
+| `file`     | `path`         | None.                                                                                                                             | `content`: text as is, other values as JSON. The file is in the VM for the run with mocks only: the check removes it before the run without mocks and after the run with them. The folders that it makes for the file stay: the later cases of the same [run](#runs) see them. Put a case for a missing folder before the case with the mock, or in a run of its own. |
 
 - `request` and `response` are objects when present.
 - `port` is an integer or its text, from 1 to 65535.

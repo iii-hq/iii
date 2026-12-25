@@ -345,7 +345,7 @@ impl<'a> Scanner<'a> {
         &self,
         (file, class): At<'a>,
         stop: Stop<'_, 'a>,
-        visited: &mut Visited,
+        visited: &mut Visited<'a>,
         todo: &mut Vec<At<'a>>,
     ) {
         let lang = self.langs[file];
@@ -380,7 +380,7 @@ impl<'a> Scanner<'a> {
         &self,
         (file, node): At<'a>,
         stop: Stop<'_, 'a>,
-        visited: &mut Visited,
+        visited: &mut Visited<'a>,
         todo: &mut Vec<At<'a>>,
     ) {
         let lang = self.langs[file];
@@ -452,7 +452,7 @@ impl<'a> Scanner<'a> {
         &self,
         (file, maker): At<'a>,
         calls: usize,
-        visited: &mut Visited,
+        visited: &mut Visited<'a>,
         todo: &mut Vec<At<'a>>,
     ) {
         if !visited.given.insert((span_of(file, maker), calls)) {
@@ -600,7 +600,7 @@ impl<'a> Scanner<'a> {
         (file, maker): At<'a>,
         value: N<'a>,
         is_own: &dyn Fn(&N<'a>) -> bool,
-        visited: &mut Visited,
+        visited: &mut Visited<'a>,
         todo: &mut Vec<At<'a>>,
     ) -> bool {
         let (lang, scopes) = (self.langs[file], &self.scopes[file]);
@@ -673,7 +673,7 @@ impl<'a> Scanner<'a> {
         &self,
         file: usize,
         name: N<'a>,
-        visited: &mut Visited,
+        visited: &mut Visited<'a>,
         todo: &mut Vec<At<'a>>,
     ) -> bool {
         let (named, classes) = (
