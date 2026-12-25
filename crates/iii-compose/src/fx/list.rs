@@ -256,7 +256,7 @@ fn not_measured(file: &str, coverage: &Coverage) -> Option<String> {
 /// Text for the ERROR of a thing with no type: the function has a type for it in a
 /// file that the coverage does not have. Empty when there is no such type.
 fn outside_coverage(
-    types: &[Found],
+    plan: &Plan,
     function_id: &str,
     coverage: Option<&Coverage>,
     thing: &Thing,
@@ -264,7 +264,8 @@ fn outside_coverage(
     let Some(coverage) = coverage else {
         return String::new();
     };
-    let file = types
+    let file = plan
+        .types
         .iter()
         .filter(|t| t.functions.iter().any(|id| id == function_id))
         .filter(|t| !coverage.files.contains_key(&t.file))
@@ -274,8 +275,13 @@ fn outside_coverage(
     let Some(file) = file else {
         return String::new();
     };
+    // With a file of the source in the coverage, the start runs the source: nothing
+    // loaded the file of the type.
+    let mut source = plan.source.iter().flat_map(|files| files.keys());
     let built = [".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".jsx", ".tsx"];
-    let built = match built.iter().any(|end| file.ends_with(end)) {
+    let built = match built.iter().any(|end| file.ends_with(end))
+        && !source.any(|file| coverage.files.contains_key(file))
+    {
         true => {
             ". A start that runs built files, as `tsc` output or a bundle, gives no coverage \
                  of the source: start the worker from its source in the check"
@@ -1501,7 +1507,7 @@ pub fn build_list(runs: &Runs) -> (Obj, Vec<Fault>, Vec<String>) {
                 None if of_fault => FAILED_CONNECTION.into(),
                 None => String::new(),
             };
-            let outside = outside_coverage(types, function_id, coverage.as_deref(), seen);
+            let outside = outside_coverage(plan, function_id, coverage.as_deref(), seen);
             let text = format!(
                 "{function_id}: {}: seen, no type on a line that ran{hint}{outside}",
                 thing.text()
@@ -2459,8 +2465,10 @@ mod tests {
             functions: vec!["w::a".into()],
         };
         let judged = |source: &str, covered: &str| {
+            let hashes = [source, "src/index.ts"].map(|file| (file.into(), "sha".into()));
             let plan = Plan {
                 name: "w".into(),
+                source: Some(hashes.into_iter().collect()),
                 types: vec![typed(source)],
                 ..Plan::default()
             };
@@ -2510,6 +2518,12 @@ mod tests {
         let (plain_grade, plain) = judged("src/a.ts", "src/a.ts");
         assert_eq!(plain, first);
         assert_eq!(grade, plain_grade);
+        // The start runs the source, and nothing loaded the file of the type.
+        let (_, text) = judged("src/lazy.ts", "src/index.ts");
+        assert_eq!(
+            text,
+            format!("{first}. src/lazy.ts has an effect type for it and is not in the coverage")
+        );
         let (_, text) = judged("src/a.py", "src/b.py");
         assert_eq!(
             text,

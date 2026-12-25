@@ -263,7 +263,7 @@ if [ -n "$failed" ]; then echo "{FAILED}: ${{failed#; }}" >&2; exit 3; fi
 /// The summary of Node ran out of memory: it reads each file that Node ran.
 const V8_HEAP: &str = "the V8 summary failed: it ran out of memory. Node ran a file that is too \
      large to read, for example a bundle with an inline source map. Start the worker from its \
-     source, or build with no inline source map";
+     source in the check";
 
 fn archive_command(tool: Tool, state: &str, root: &str, program: Option<&str>) -> String {
     let q = |text: String| shell_quote(&text);
