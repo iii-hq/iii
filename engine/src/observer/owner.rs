@@ -195,10 +195,11 @@ struct OwnerSync {
 /// Functions a worker connection calls only for itself, directly:
 /// `engine::workers::register` names the connection and claims its worker
 /// name, under the connection's session grants (`worker_names`,
-/// `namespaces`). Run as an observer's target, it would run under the
-/// observing worker's session with no calling connection, and enqueued,
-/// a queue worker would run it later on its own connection. So no observer
-/// may target it, and the engine refuses the enqueue action for it.
+/// `worker_name_prefixes`, `namespaces`). Run as an observer's target, it
+/// would run under the observing worker's session with no calling
+/// connection, and enqueued, a queue worker would run it later on its own
+/// connection. So no observer may target it, and the engine refuses the
+/// enqueue action for it.
 const CONNECTION_ONLY_TARGETS: &[&str] = &["engine::workers::register"];
 
 /// Whether `function_id` is in [`CONNECTION_ONLY_TARGETS`].

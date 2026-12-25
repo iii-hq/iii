@@ -202,7 +202,7 @@ The engine removes Unicode control characters (U+0000–U+001F and U+007F–U+00
 
 - The engine checks names with the `iii-cli:` prefix against both lists but takes no lease for them. This lets concurrent iii CLI commands share a name such as `iii-cli:call`.
 - For other permitted names, the engine grants a lease. If another live connection holds the name, `worker_name_conflict` determines whether the engine refuses the registration or waits.
-- A name outside the grants is refused before the lease and, under `worker_name_conflict: wait`, before the wait. The worker receives `RegistrationRejected` with code `WORKER_NAME_FORBIDDEN`, and the engine closes the connection. A caller that awaits the register gets `FORBIDDEN`.
+- A name outside the grants is refused before the lease and, under `worker_name_conflict: wait`, before the wait. The worker receives `RegistrationRejected` with code `WORKER_NAME_FORBIDDEN`, and the engine closes the connection. A caller that awaits the register gets `FORBIDDEN`, with the permitted names and prefixes in the message.
 - An empty list allows no name. Omitting a list or returning `null` skips that list. With neither list, only unreserved names are available.
 - A register that declares no name claims none, so neither list applies to it.
 

@@ -108,22 +108,24 @@ fn warn_removed_fields(result: &Value, warned: &std::sync::atomic::AtomicBool) {
     }
 }
 
+/// Worker names with this prefix need an explicit grant on every listener.
+const PAGE_PREFIX: &str = "page:";
+
 impl Session {
     /// Both lists constrain the stored name. A page name needs an explicit
     /// grant: either the exact name or a prefix starting with `page:`.
     pub(crate) fn may_hold_worker_name(&self, name: &str) -> bool {
-        const PAGE: &str = "page:";
         if let Some(names) = &self.worker_names
             && !names.iter().any(|allowed| allowed == name)
         {
             return false;
         }
-        let reserved = name.starts_with(PAGE);
+        let reserved = name.starts_with(PAGE_PREFIX);
         match &self.worker_name_prefixes {
             Some(prefixes) => prefixes.iter().any(|prefix| {
                 !prefix.is_empty()
                     && name.starts_with(prefix)
-                    && (!reserved || prefix.starts_with(PAGE))
+                    && (!reserved || prefix.starts_with(PAGE_PREFIX))
             }),
             None => !reserved || self.worker_names.is_some(),
         }
@@ -164,29 +166,36 @@ impl Session {
         if self.may_hold_worker_name(&name) {
             return None;
         }
-        if self.worker_name_prefixes.is_some() {
-            return Some((
-                WORKER_NAME_FORBIDDEN,
-                format!("worker name '{name}' outside this session's name grants"),
-            ));
+        let listed = |items: &[String]| {
+            let mut items: Vec<&str> = items.iter().map(String::as_str).collect();
+            items.retain(|item| !item.is_empty());
+            items.sort_unstable();
+            if items.is_empty() {
+                "none".to_string()
+            } else {
+                items.join(", ")
+            }
+        };
+        let mut message = format!("worker name '{name}' not allowed for this session");
+        match (&self.worker_names, &self.worker_name_prefixes) {
+            (Some(names), Some(prefixes)) => message.push_str(&format!(
+                " (permitted: {}; it must also start with one of: {})",
+                listed(names),
+                listed(prefixes)
+            )),
+            (Some(names), None) => message.push_str(&format!(" (permitted: {})", listed(names))),
+            (None, Some(prefixes)) => {
+                message.push_str(&format!(" (permitted prefixes: {})", listed(prefixes)))
+            }
+            (None, None) => {}
         }
-        let Some(allowed) = &self.worker_names else {
-            return Some((
-                WORKER_NAME_FORBIDDEN,
-                format!("worker name '{name}' requires an explicit page: grant"),
-            ));
-        };
-        let mut permitted: Vec<&str> = allowed.iter().map(String::as_str).collect();
-        permitted.sort_unstable();
-        let permitted = if permitted.is_empty() {
-            "none".to_string()
-        } else {
-            permitted.join(", ")
-        };
-        Some((
-            WORKER_NAME_FORBIDDEN,
-            format!("worker name '{name}' not allowed for this session (permitted: {permitted})"),
-        ))
+        if self.worker_names.is_none() && name.starts_with(PAGE_PREFIX) {
+            message.push_str(
+                "; a name starting with 'page:' needs a grant from the auth function: the exact \
+                 name in worker_names, or a prefix starting with 'page:' in worker_name_prefixes",
+            );
+        }
+        Some((WORKER_NAME_FORBIDDEN, message))
     }
 
     pub(crate) async fn authenticate(
@@ -369,6 +378,49 @@ mod tests {
         assert!(!s.may_hold_worker_name("billing"));
         s.worker_name_prefixes = None;
         assert!(s.may_hold_worker_name(page));
+    }
+
+    #[test]
+    fn a_name_refusal_says_what_the_session_may_hold() {
+        let list = |items: &[&str]| -> Option<Vec<String>> {
+            Some(items.iter().map(|i| i.to_string()).collect())
+        };
+        let hint = "; a name starting with 'page:' needs a grant from the auth function: the exact \
+                    name in worker_names, or a prefix starting with 'page:' in worker_name_prefixes";
+        for (names, prefixes, name, end) in [
+            (None, None, "page:x", hint.to_string()),
+            (list(&["b", "a"]), None, "c", " (permitted: a, b)".into()),
+            (list(&[]), None, "page:x", " (permitted: none)".into()),
+            (
+                None,
+                list(&["page:todos:", "job:"]),
+                "c",
+                " (permitted prefixes: job:, page:todos:)".into(),
+            ),
+            (
+                None,
+                list(&["p", ""]),
+                "page:x",
+                format!(" (permitted prefixes: p){hint}"),
+            ),
+            (
+                list(&["page:x"]),
+                list(&["job:"]),
+                "page:x",
+                " (permitted: page:x; it must also start with one of: job:)".into(),
+            ),
+        ] {
+            let mut s = session(&[], None);
+            s.worker_names = names;
+            s.worker_name_prefixes = prefixes;
+            assert_eq!(
+                s.register_refusal(&json!({ "name": name })),
+                Some((
+                    WORKER_NAME_FORBIDDEN,
+                    format!("worker name '{name}' not allowed for this session{end}")
+                ))
+            );
+        }
     }
 
     /// `worker_names` absent or `null` leaves the field unset. A list, an empty one
