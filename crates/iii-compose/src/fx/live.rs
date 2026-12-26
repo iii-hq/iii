@@ -851,12 +851,10 @@ impl Worker {
         let mut gate = Gate::of(folder).map_err(|error| refused(error.to_string()))?;
         gate.pass_own(folder, binary).map_err(refused)?;
         let mut files = vec![(binary.to_path_buf(), name.clone())];
-        // The nearest one, as for the SDK of Go: the program can be in a folder of the package.
+        // The program can be in a folder of the package.
         let root = crate::registry::package_root(binary).unwrap_or(folder);
-        let folders = folder.ancestors().take_while(|at| at.starts_with(root));
-        let mut manifests = folders.map(|at| at.join(target::MANIFEST_FILE));
         let mut no_manifest = None;
-        if let Some(manifest) = manifests.find(|manifest| manifest.is_file()) {
+        if let Some(manifest) = nearest_manifest(folder, root) {
             match gate.pass_own(root, &manifest) {
                 Ok(()) => files.push((manifest, target::MANIFEST_FILE.to_string())),
                 Err(why) => no_manifest = Some(not_used_text(member, &manifest, &why)),
@@ -907,14 +905,20 @@ impl Worker {
         // from the build, and the files of a source worker have it. A program with an id for each
         // function does not read it: with one that the gate refuses, the check goes on.
         let mut no_manifest = None;
-        if let (Kind::Go | Kind::Binary, Some(folder)) = (built.kind, &member.folder) {
-            let manifest = folder.join(target::MANIFEST_FILE);
+        let manifest = member.folder.as_ref().and_then(|folder| match built.kind {
+            Kind::Go => nearest_manifest(folder, folder),
+            Kind::Binary => {
+                // The SDK takes the real place of the program.
+                let real = built.binary.as_ref()?.canonicalize().ok()?;
+                let from = real.parent().filter(|from| from.starts_with(folder));
+                nearest_manifest(from.unwrap_or(folder), folder)
+            }
+            _ => None,
+        });
+        if let Some(manifest) = manifest {
             match gate.pass_named(&manifest) {
                 Ok(()) => files.push((manifest, target::MANIFEST_FILE.to_string())),
-                Err(why) if manifest.is_file() => {
-                    no_manifest = Some(not_used_text(member, &manifest, &why));
-                }
-                Err(_) => {}
+                Err(why) => no_manifest = Some(not_used_text(member, &manifest, &why)),
             }
         }
         let (install, start) = match &member.run {
@@ -962,6 +966,14 @@ impl Worker {
 /// A file of `member` that the gate refuses.
 fn not_used(member: &Member, file: &Path, why: &str) -> FxError {
     FxError::bad(not_used_text(member, file, why))
+}
+
+/// The `iii.worker.yaml` that the SDK of Go reads for a program in `folder`: the nearest one, up to
+/// the folder `top`.
+fn nearest_manifest(folder: &Path, top: &Path) -> Option<PathBuf> {
+    let folders = folder.ancestors().take_while(|at| at.starts_with(top));
+    let mut manifests = folders.map(|at| at.join(target::MANIFEST_FILE));
+    manifests.find(|manifest| manifest.is_file())
 }
 
 fn not_used_text(member: &Member, file: &Path, why: &str) -> String {
@@ -3416,7 +3428,10 @@ mod tests {
             let program = root.join(program);
             let of_build = program.parent().expect("a folder").to_path_buf();
             let mut gate = Gate::of(&folder).expect("a gate");
-            gate.pass_own(&of_build, &program).expect("a program");
+            match kind {
+                Kind::Binary => gate.pass_named(&program).expect("a program"),
+                _ => gate.pass_own(&of_build, &program).expect("a program"),
+            }
             let built = Built {
                 kind,
                 files: vec![program.clone()],
@@ -3451,6 +3466,26 @@ mod tests {
             assert!(text.starts_with(&why), "{text}");
             assert_eq!(names(worker), ["w"]);
         }
+
+        // The nearest one to a prebuilt program, as on the host. A build is in no folder of the worker.
+        let near = folder.join("dist/iii.worker.yaml");
+        write("w/dist/iii.worker.yaml", "name: inner\n");
+        std::os::unix::fs::symlink("dist/w", folder.join("link")).expect("link");
+        std::fs::remove_file(folder.join("iii.worker.yaml")).expect("rm");
+        write("w/iii.worker.yaml", "name: w\n");
+        let manifest = |worker: Worker| worker.files.last().expect("a file").0.clone();
+        assert_eq!(manifest(of_build(Kind::Binary, "w/dist/w")), near);
+        assert_eq!(manifest(of_build(Kind::Binary, "w/link")), near);
+        assert_eq!(
+            manifest(of_build(Kind::Go, "build/w")),
+            folder.join("iii.worker.yaml")
+        );
+        // A refused one gives no other name to the worker.
+        std::fs::remove_file(&near).expect("rm");
+        std::os::unix::fs::symlink("../../shared.yaml", &near).expect("link");
+        let worker = of_build(Kind::Binary, "w/dist/w");
+        assert!(not_up(&worker).contains(&near.display().to_string()));
+        assert_eq!(names(worker), ["w"]);
 
         let package =
             |program: &str| names(Worker::package(&member, &root.join(program)).expect("a worker"));

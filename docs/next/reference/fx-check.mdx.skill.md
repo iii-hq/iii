@@ -2902,9 +2902,15 @@ The check makes the run two times, first with the service up in each case: see [
   (`--message-format=json-render-diagnostics`), so a `build.target` of the worker's cargo
   configuration applies. The `bin` of a Rust or Go build is a file name.
 - A Go program, and a `bin` with no source, has the `iii.worker.yaml` of the worker beside it in the
-  VM. The Go SDK reads the worker name there, for the id of `iii.Fn(handler)`. A manifest that is a
-  link out of the project does not go into the VM: then each function needs `FunctionID`, and the
-  message of `FX_WORKER_NOT_UP` names the file.
+  VM. The Go SDK reads the worker name there, for the id of `iii.Fn(handler)`. For a `bin` in a folder
+  of the worker (`dist/w`) and for a package, it is the nearest one at or above the program, as on
+  the host.
+- When the `iii.worker.yaml` in the folder of a `path://` worker is a link out of the project, the
+  check stops with `FX_BAD_REQUEST`: put the file in the project. `FunctionID` does not help there.
+- When the one of a package is a link, or the one nearest to a `bin` (`dist/iii.worker.yaml`) is a
+  link out of the project, the program starts with no manifest, and `iii.Fn(handler)` stops it: the
+  message of `FX_WORKER_NOT_UP` names the file. Put a file there in place of the link, or give each
+  function a `FunctionID`.
 - The coverage of a Node worker has the lines of its files, also when the start command runs them
   through a loader that changes the text, as `tsx` (`tsx watch src/index.ts`), `ts-node`, or
   `esbuild-register`: the check compares the text that Node ran with the file, and reads the source
