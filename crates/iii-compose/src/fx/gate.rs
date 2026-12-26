@@ -61,11 +61,10 @@ use super::builder::build_script;
 use super::env::BuildEnv;
 use super::includes::{Refused, git_ignores, output, project_rule, repository};
 use super::mocks::FileMock;
-use super::npm_lock;
+use super::npm_lock::{self, LibraryPlaces};
 use super::postgres::server::plain_sql;
 use super::source::{FILES, lexical, relative};
 use super::target::MANIFEST_FILE;
-use super::vm::WORK;
 
 /// The most bytes of a file in a folder of the worker.
 const FILE_BUDGET: u64 = 1 << 30;
@@ -315,18 +314,19 @@ impl Gate {
         archive.finish()
     }
 
-    /// [`Gate::pack`] of the files of a worker, for a VM that has the library at `places`: a lock
-    /// of npm has the paths that npm makes there ([`npm_lock`]).
+    /// [`Gate::pack`] of the files of a worker, for its VM with the library at `places`: a lock of
+    /// npm, up to [`npm_lock::MOST`] bytes, has the paths that npm makes there ([`npm_lock`]).
     pub fn pack_worker(
         &self,
         files: &[(PathBuf, String)],
-        places: &[String],
+        places: &LibraryPlaces,
     ) -> io::Result<Payload> {
         let mut archive = Archive::new();
         for (path, name) in files {
             let file = self.open(path)?;
-            match npm_lock::folder_of(WORK, name) {
-                Some(folder) => archive.add_lock(name, file, &folder, places)?,
+            let small = file.meta.len() <= npm_lock::MOST;
+            match npm_lock::folder_of(name).filter(|_| small) {
+                Some(folder) => archive.add_lock(name, file, folder, places)?,
                 None => archive.add(name, file)?,
             }
         }
@@ -438,13 +438,13 @@ impl Archive {
         self.0.append_data(&mut header, name, file.exact())
     }
 
-    /// A lock of npm, with its mode, for a VM that has it in `folder` and the library at `places`.
+    /// A lock of npm, with its mode, in `folder` of a worker whose VM has the library at `places`.
     fn add_lock(
         &mut self,
         name: &str,
         file: Checked,
         folder: &str,
-        places: &[String],
+        places: &LibraryPlaces,
     ) -> io::Result<()> {
         let mut header = tar::Header::new_gnu();
         header.set_metadata(&file.meta);
