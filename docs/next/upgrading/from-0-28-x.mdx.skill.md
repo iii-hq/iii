@@ -22,6 +22,9 @@ iii call compose::update worker=state
 iii call compose::restart worker=state
 ```
 
+`compose::update` can also move the worker to a newer version that its `version:` allows. To see what an
+update would do, run `iii call compose::update-check worker=state` first.
+
 When the lock file gets the author of a worker that runs already, the next `compose::up` restarts that
 worker once. See [`fx` fields](../using-iii/compose#fx-fields).
 
@@ -30,11 +33,13 @@ worker once. See [`fx` fields](../using-iii/compose#fx-fields).
 Do this step when you want the new SDK, or before you give a tier to a worker or to its callers: a tier
 refuses a call to a worker on an SDK 0.28.
 
-In Rust, two changes can stop a build:
+In Rust, new fields can stop a build:
 
-- `Error::Remote`, `InvocationError`, and `ErrorBody` have the new field `details`. Add
-  `details: None` where your code makes one, and `..` where it matches one.
-- `InitOptions` has new fields. End its literal with `..Default::default()`.
+- `Error::Remote` and `InvocationError` have `details`. Add `details: None` where your code makes one,
+  and `..` where it matches one.
+- `InitOptions` has `fx`. End its literal with `..Default::default()`.
+- `RegisterFunctionMessage` has `effects`. Add `effects: None` to its literal.
+- The variants of `protocol::Message` have new fields. Add `..` to your patterns.
 
 Node, Python, and Go need no change.
 
@@ -50,8 +55,8 @@ Tiers are off until you add them to `worker-compose.yaml`. To add one, see
 iii 0.28 refuses a lock file that has authors, with `INVALID_COMPOSE_LOCK`. Before you start the older
 iii:
 
-1. Remove the `author:` lines from `worker-compose.lock`. The versions of the workers stay.
-2. Remove each `fx:` group from `worker-compose.yaml`, if you added one.
+1. Remove the `author:` lines from `worker-compose.lock`. The versions in the file stay.
+2. Remove each `fx:` group and each `restart_default` from `worker-compose.yaml`, if you added one.
 
 ## Result
 
