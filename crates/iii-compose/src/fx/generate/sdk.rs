@@ -91,11 +91,9 @@ pub enum Published {
     Nowhere,
 }
 
-/// The first release, or release candidate, that has the current client. THE
-/// RELEASE THAT HAS IT SETS THIS. With None, each version that is not an alpha
-/// counts as one without the client: a release that does not set it gives
-/// warnings, and no library with a wrong SDK.
-const FIRST_RELEASE: Option<&str> = None;
+/// The first release, or release candidate, that has the current client. An
+/// earlier version that is not an alpha counts as one without it.
+const FIRST_RELEASE: Option<&str> = Some("0.29.0");
 
 /// The first alpha that has it.
 const FIRST_ALPHA: &str = "0.27.1-alpha.2";
