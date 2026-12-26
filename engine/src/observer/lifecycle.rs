@@ -1475,6 +1475,32 @@ impl ObserverRegistry {
         });
     }
 
+    /// [`Self::dispose`] in the same step that moves `observer` to the
+    /// connection `observing` names, for a `Reattach` whose session may not
+    /// have it. An earlier disposal keeps its reason.
+    pub(super) fn dispose_moving(
+        &self,
+        observer: &Arc<Observer>,
+        observing: Observing,
+        code: &str,
+        message: impl Into<String>,
+    ) {
+        let reason = Arc::new(ErrorBody::new(code, message));
+        let transition = {
+            let mut status = observer.status.write();
+            status.observing = observing;
+            let change = |flags: &mut Flags| {
+                if flags.disposed.is_none() {
+                    flags.disposed = Some(reason);
+                }
+            };
+            self.transition_locked(observer, &mut status, change, true)
+        };
+        if let Some(transition) = transition {
+            self.settle(observer, transition);
+        }
+    }
+
     /// [`Self::dispose`] at the end of `connection`'s grace period, if
     /// `observer` still waits for it. A `Reattach` may have moved it to
     /// another connection meanwhile, read under the same lock. Returns

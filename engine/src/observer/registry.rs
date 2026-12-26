@@ -1217,26 +1217,53 @@ impl ObserverRegistry {
             if observing.connection != previous {
                 continue;
             }
-            // The connection must receive the disposal and own its replay,
-            // even if expiry has already started. Strip a refused name before
-            // publishing the new connection to concurrent listings.
-            let refused_name = observing.worker_name.take_if(|name| {
-                new_connection
-                    .session
-                    .as_ref()
-                    .is_some_and(|session| !session.may_hold_worker_name(name))
-            });
-            observer.set_observing(Observing {
+            // What this session may not have is disposed in the same step that
+            // moves it, without the refused name: no listing, and no later
+            // `Reattach`, finds it here before the refusal. The connection
+            // still receives the disposal and owns its replay, even if expiry
+            // has already started. Once the connection began to close, it
+            // refuses nothing: the next `Reattach` checks its own session.
+            let refusal = new_connection
+                .session
+                .as_ref()
+                .filter(|_| !new_connection.cleanup_claimed.load(Ordering::SeqCst))
+                .and_then(|session| {
+                    if let Some(name) = observing
+                        .worker_name
+                        .take_if(|name| !session.may_hold_worker_name(name))
+                    {
+                        return Some(format!(
+                            "worker name '{name}' not allowed for the reconnected worker"
+                        ));
+                    }
+                    let (namespace, function) = [&*observer.function, &*observer.target]
+                        .into_iter()
+                        .find(|(namespace, function)| {
+                            !engine.is_function_allowed(session, Some(namespace), function)
+                        })?;
+                    Some(format!(
+                        "function '{function}' not allowed in namespace '{namespace}' \
+                         for the reconnected worker"
+                    ))
+                });
+            let observing = Observing {
                 connection,
                 worker_name: observing.worker_name,
                 namespace: observing.namespace,
                 session: new_connection.session.clone(),
                 answered: false,
-            });
+            };
+            if let Some(refusal) = refusal {
+                self.dispose_moving(&observer, observing, observe_codes::FORBIDDEN, refusal);
+                continue;
+            }
+            observer.set_observing(observing);
             self.by_connection
                 .entry(connection)
                 .or_default()
                 .insert(Held(observer.clone()));
+            #[cfg(test)]
+            super::interleave::point();
             // Disposed meanwhile: its index entries are gone, and so must the
             // one just added, or it would count against the cap forever.
             let live = self
@@ -1251,32 +1278,6 @@ impl ObserverRegistry {
                         observing.is_empty()
                     });
                 continue;
-            }
-            if let Some(name) = refused_name {
-                self.dispose(
-                    &observer,
-                    observe_codes::FORBIDDEN,
-                    format!("worker name '{name}' not allowed for the reconnected worker"),
-                );
-                continue;
-            }
-            if let Some(session) = &new_connection.session {
-                let denied = [&*observer.function, &*observer.target].into_iter().find(
-                    |(namespace, function)| {
-                        !engine.is_function_allowed(session, Some(namespace), function)
-                    },
-                );
-                if let Some((namespace, function)) = denied {
-                    self.dispose(
-                        &observer,
-                        observe_codes::FORBIDDEN,
-                        format!(
-                            "function '{function}' not allowed in namespace '{namespace}' \
-                             for the reconnected worker"
-                        ),
-                    );
-                    continue;
-                }
             }
             admitted.push(observer);
         }
@@ -2243,6 +2244,16 @@ mod tests {
 
     /// A connection whose session asks `hook` about every observer it takes.
     fn worker_asking(engine: &Engine, hook: &str) -> (WorkerConnection, mpsc::Receiver<Outbound>) {
+        worker_in_session(engine, Some(hook), None)
+    }
+
+    /// A connection whose session asks `hook`, if any, about every observer
+    /// it takes, and may hold only the worker name `name`, if given.
+    fn worker_in_session(
+        engine: &Engine,
+        hook: Option<&str>,
+        name: Option<&str>,
+    ) -> (WorkerConnection, mpsc::Receiver<Outbound>) {
         use crate::workers::worker::{
             WorkerManagerConfig,
             rbac_config::{FunctionFilter, RbacConfig},
@@ -2258,7 +2269,7 @@ mod tests {
                         auth_function_id: None,
                         expose_functions: vec![FunctionFilter::match_pattern("*")],
                         on_function_registration_function_id: None,
-                        on_observer_registration_function_id: Some(hook.to_string()),
+                        on_observer_registration_function_id: hook.map(str::to_string),
                     }),
                     ..WorkerManagerConfig::default()
                 }),
@@ -2270,7 +2281,7 @@ mod tests {
                 allow_function_registration: true,
                 context: Value::Null,
                 function_registration_prefix: None,
-                worker_names: None,
+                worker_names: name.map(|name| vec![name.to_string()]),
             },
         );
         engine.worker_registry.register_worker(worker.clone());
@@ -2503,6 +2514,84 @@ mod tests {
             assert_eq!(state(&engine, "obs"), Some(ObserverState::Active));
             close(&registry, &back);
             previous = back;
+        }
+    }
+
+    /// A reattaching connection whose session refuses the observer's worker
+    /// name closes, and the next one reattaches in its place. A session that
+    /// may not hold the name never resumes the observer, and one that may
+    /// keeps what it resumed: the refusal does not reach it there. The first
+    /// one's thread pauses at random; the other starts after a varying delay.
+    #[test]
+    fn a_refused_name_holds_for_the_next_connection_and_only_there() {
+        use std::sync::Barrier;
+
+        use super::super::interleave;
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let engine = engine_with_functions();
+        let registry = engine.observers.clone();
+        for round in 0..1000u64 {
+            let seed = (round + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let may_hold = round % 2 == 0;
+            let id = format!("obs-{round}");
+            let (first, _first_socket) = test_support::worker(&engine);
+            engine.worker_registry.update_worker_metadata(
+                &first.id,
+                "node".to_string(),
+                None,
+                Some("billing".to_string()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+            let request = test_support::request(&id, "test::src", "test::dst", None);
+            runtime.block_on(test_support::observe_request(&engine, &first, request));
+            close(&registry, &first);
+            let observer = registry.get(&id).unwrap();
+            let (second, _second_socket) = worker_in_session(&engine, None, Some("ops"));
+            let name = if may_hold { "billing" } else { "ops" };
+            let (third, _third_socket) = worker_in_session(&engine, None, Some(name));
+            let reattach = |from: &WorkerConnection, to: &WorkerConnection| {
+                let token = from.reattach_token.to_string();
+                runtime.block_on(registry.reattach(&engine, from.id, Some(&token), to))
+            };
+            let connected = || observer.with_flags(|flags| flags.observing_connected);
+            let barrier = Barrier::new(2);
+            let resumed = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    interleave::enable(seed);
+                    barrier.wait();
+                    reattach(&first, &second);
+                });
+                let next = scope.spawn(|| {
+                    let _entered = runtime.enter();
+                    barrier.wait();
+                    for _ in 0..seed >> 52 {
+                        std::hint::spin_loop();
+                    }
+                    close(&registry, &second);
+                    reattach(&second, &third);
+                    connected()
+                });
+                next.join().unwrap()
+            });
+            assert!(
+                !resumed || may_hold,
+                "round {round}: resumed without the name"
+            );
+            if resumed {
+                assert_eq!(
+                    observer.state(),
+                    ObserverState::Active,
+                    "round {round}: refused after the next connection had it"
+                );
+            }
+            registry.dispose(&observer, observe_codes::EXPIRED, "the round ended");
         }
     }
 
