@@ -19,7 +19,8 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use super::{Bound, Lang, Scopes, go, javascript, python, rust};
+use super::{Bound, Lang, Scopes, go, javascript, names, python, rust};
+use crate::source::in_test_code;
 use crate::tree::{N, called, object_of, text, unquote, within};
 
 /// The name of the option.
@@ -458,6 +459,21 @@ fn has_own_text(root: N) -> bool {
     root.walk().filter(is_text).any(is_new)
 }
 
+/// A `use kit::*` next to `function` can bring a type with the name `String` or `Option`.
+fn can_import_text(function: N) -> bool {
+    // The crates with no such type, and the modules of the worker.
+    const KNOWN: [&str; 7] = ["alloc", "core", "crate", "iii_sdk", "self", "std", "super"];
+    let around = function.parent().map(N::named).unwrap_or_default();
+    let uses = around.iter().filter(|of| of.kind() == "use_declaration");
+    let uses = uses.filter(|of| !in_test_code(**of));
+    let mut globs = uses.flat_map(|of| names::used(*of).1);
+    globs.any(|path| {
+        // `use Kind::*` has the variants of an enum.
+        path.first()
+            .is_some_and(|of| !KNOWN.contains(&of.as_str()) && !of.starts_with(char::is_uppercase))
+    })
+}
+
 /// The functions of the file that the predicate `tokens` of an attribute calls: the name of one, or a
 /// closure. `None` for a closure that can call another function than these and the ones that only
 /// read: the scan does not read its tokens as code. So each of these functions gives a plain value.
@@ -507,7 +523,7 @@ pub(crate) fn functions_of_tokens<'a>(scopes: &Scopes<'a>, tokens: &[N<'a>]) -> 
                 let is_plain = |gives: String| PLAIN.contains(&&*LIFETIME.replace_all(&gives, ""));
                 let is_own = |gives: &String| {
                     ["Option", "String"].iter().any(|of| gives.contains(of))
-                        && has_own_text(scopes.root)
+                        && (has_own_text(scopes.root) || can_import_text(called))
                 };
                 if gives.as_ref().is_some_and(is_own) || !gives.is_none_or(is_plain) {
                     return None;

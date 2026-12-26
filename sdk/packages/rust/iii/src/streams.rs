@@ -2044,19 +2044,56 @@ fn ref_of(value: &Value) -> Option<StreamChannelRef> {
     })
 }
 
-/// Marks the received refs `value` passes on as raw JSON (a call payload, a
-/// result) as sent: their guards leave them to the other side.
-pub(crate) fn mark_transferred(value: &Value) {
-    if RECEIVED_LEN.load(Ordering::Acquire) == 0 {
-        return;
-    }
-    visit_refs(value, 0, &mut |found| {
-        if let Some(channel) = ref_of(found) {
-            if let Some(tracked) = received(&key_of(&channel)) {
-                tracked.transfer();
-            }
+/// A [`Tracked`] stream, not kept alive.
+enum TrackedWeak {
+    Input(Weak<InputInner>),
+    Output(Weak<OutputInner>),
+}
+
+impl TrackedWeak {
+    fn of(tracked: &Tracked) -> Self {
+        match tracked {
+            Tracked::Input(input) => TrackedWeak::Input(Arc::downgrade(input)),
+            Tracked::Output(output) => TrackedWeak::Output(Arc::downgrade(output)),
         }
-    });
+    }
+
+    fn upgrade(&self) -> Option<Tracked> {
+        match self {
+            TrackedWeak::Input(input) => input.upgrade().map(Tracked::Input),
+            TrackedWeak::Output(output) => output.upgrade().map(Tracked::Output),
+        }
+    }
+}
+
+/// The received streams whose refs a value passes on as raw JSON (a call
+/// payload, a result). Looked up before the value is sent: from then on, a
+/// receiver in this process can track the same refs as streams of its own.
+pub(crate) struct PassedOn(Vec<TrackedWeak>);
+
+impl PassedOn {
+    pub(crate) fn of(value: &Value) -> Self {
+        let mut streams = Vec::new();
+        if RECEIVED_LEN.load(Ordering::Acquire) != 0 {
+            visit_refs(value, 0, &mut |found| {
+                let tracked = ref_of(found).and_then(|channel| received(&key_of(&channel)));
+                streams.extend(tracked.as_ref().map(TrackedWeak::of));
+            });
+        }
+        Self(streams)
+    }
+
+    /// Marks them as sent: their guards leave them to the other side.
+    pub(crate) fn transfer(self) {
+        for tracked in self.0.iter().filter_map(TrackedWeak::upgrade) {
+            tracked.transfer();
+        }
+    }
+}
+
+/// Marks the received refs `value` passes on as raw JSON as sent.
+pub(crate) fn mark_transferred(value: &Value) {
+    PassedOn::of(value).transfer();
 }
 
 /// The streams an invocation received, settled when its handler returns.
@@ -3471,6 +3508,31 @@ mod tests {
         assert_eq!(tracked_in.inner.describe(), "unread");
         assert!(!tracked_out.inner.forwarded());
         guard.settle(&Err(Error::Handler("done".into())));
+    }
+
+    /// Between the lookup and the mark, the sender can drop its stream: the
+    /// lookup keeps nothing alive, and a ref found twice is one stream.
+    #[tokio::test]
+    async fn a_ref_passed_on_keeps_no_stream_alive() {
+        let iii = IIIClient::new("ws://127.0.0.1:0");
+        let id = format!("passed-{}", new_token());
+        let end =
+            |direction: &str| json!({"channel_id": id, "access_key": "k", "direction": direction});
+        let payload = json!([end("read"), end("write")]);
+        let guard = StreamGuard::new(false);
+        guard.track_input(&iii, &payload);
+        let input: InputStream = serde_json::from_value(end("read")).unwrap();
+        let output: OutputStream = serde_json::from_value(end("write")).unwrap();
+        let (read, write) = (Arc::downgrade(&input.inner), Arc::downgrade(&output.inner));
+        PassedOn::of(&json!([payload, payload])).transfer();
+        assert_eq!(input.inner.describe(), "forwarded");
+        assert_eq!(output.inner.describe(), "forwarded");
+
+        let passed_on = PassedOn::of(&payload);
+        guard.settle(&Err(Error::Handler("done".into())));
+        drop((input, output));
+        assert!(read.upgrade().is_none() && write.upgrade().is_none());
+        passed_on.transfer();
     }
 
     #[tokio::test]

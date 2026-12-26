@@ -64,6 +64,7 @@ use super::judge::Ran as RanLines;
 use super::list::Checked;
 use super::loopback;
 use super::mocks::{Destination, FunctionMocks, Mocks, file_mocks};
+use super::npm_lock::LibraryPlaces;
 use super::observe::{self, Observe};
 use super::own;
 use super::peer;
@@ -86,7 +87,7 @@ use super::take::Answers;
 use super::target::{self, BINARY_IMAGE, FIRST_RUN, Member, Run, Target};
 use super::vm::{Measure, STATE, Size, Vm};
 use crate::spawn::INTERFACE_ENV;
-use crate::vm_call::WORKER_CLIENTS_GUEST_PATH;
+use crate::vm_call::{WORKER_CLIENTS_DIR, WORKER_CLIENTS_GUEST_PATH};
 
 /// The env var with the `HOME` of the adapter: where it keeps its images.
 /// Default: the daemon's own.
@@ -825,10 +826,15 @@ struct Worker {
     gate: Gate,
     /// The links that `files` does not have, for the message of a failed install.
     left_out: Option<String>,
+    /// Why its VM does not have the `iii.worker.yaml` that the host has, for the message of a worker
+    /// that is not up: the SDK of Go stops with no manifest.
+    no_manifest: Option<String>,
     /// Where its VM has the library (see [`clients::guest_place`]).
     library: String,
     /// The second place of a linked library (see [`clients::alias_of`]).
     alias: Option<Alias>,
+    /// The folders of the library on the host, for the lock of npm.
+    places: LibraryPlaces,
     install: String,
     start: String,
     environment: IndexMap<String, String>,
@@ -844,14 +850,26 @@ impl Worker {
         let refused = |why: String| not_used(member, binary, &why);
         let mut gate = Gate::of(folder).map_err(|error| refused(error.to_string()))?;
         gate.pass_own(folder, binary).map_err(refused)?;
+        let mut files = vec![(binary.to_path_buf(), name.clone())];
+        // The program can be in a folder of the package.
+        let root = crate::registry::package_root(binary).unwrap_or(folder);
+        let mut no_manifest = None;
+        if let Some(manifest) = nearest_manifest(folder, root) {
+            match gate.pass_own(root, &manifest) {
+                Ok(()) => files.push((manifest, target::MANIFEST_FILE.to_string())),
+                Err(why) => no_manifest = Some(not_used_text(member, &manifest, &why)),
+            }
+        }
         Ok(Worker {
             name: member.name.clone(),
             image: BINARY_IMAGE.to_string(),
-            files: vec![(binary.to_path_buf(), name.clone())],
+            files,
             gate,
             left_out: None,
+            no_manifest,
             library: WORKER_CLIENTS_GUEST_PATH.to_string(),
             alias: None,
+            places: LibraryPlaces::default(),
             install: String::new(),
             start: format!("./{name}"),
             environment: member.environment.clone(),
@@ -883,13 +901,44 @@ impl Worker {
                 .map_err(|why| not_used(member, interface, &why))?;
             files.push((interface.clone(), target::INTERFACE_FILE.to_string()));
         }
+        // The SDK of Go reads the name of the worker there at its start. The one of Rust has it
+        // from the build, and the files of a source worker have it. A program with an id for each
+        // function does not read it: with one that the gate refuses, the check goes on.
+        let mut no_manifest = None;
+        let manifest = member.folder.as_ref().and_then(|folder| match built.kind {
+            Kind::Go => nearest_manifest(folder, folder),
+            Kind::Binary => {
+                // The SDK takes the real place of the program.
+                let real = built.binary.as_ref()?.canonicalize().ok()?;
+                let from = real.parent().filter(|from| from.starts_with(folder));
+                nearest_manifest(from.unwrap_or(folder), folder)
+            }
+            _ => None,
+        });
+        if let Some(manifest) = manifest {
+            match gate.pass_named(&manifest) {
+                Ok(()) => files.push((manifest, target::MANIFEST_FILE.to_string())),
+                Err(why) => no_manifest = Some(not_used_text(member, &manifest, &why)),
+            }
+        }
         let (install, start) = match &member.run {
             Run::Source { install, start, .. } => (install.clone(), start.clone()),
             Run::Build { start, .. } | Run::Binary { start, .. } => (String::new(), start.clone()),
             Run::Package { .. } => (String::new(), String::new()),
         };
+        let mut places = LibraryPlaces::default();
         let library = match (library, &member.folder) {
-            (Some(library), Some(folder)) => clients::guest_place(library, folder),
+            (Some(library), Some(folder)) => {
+                let place = clients::guest_place(library, folder);
+                let clients = library.base.join(WORKER_CLIENTS_DIR);
+                places.worker.clone_from(folder);
+                places.library.push((clients, place.clone()));
+                // npm saves the target of a link, also when it has no place of its own in the VM.
+                let target = alias.as_ref().map_or(&place, |alias| &alias.place);
+                let target = (library.folder.clone(), target.clone());
+                places.library.push(target);
+                place
+            }
             _ => WORKER_CLIENTS_GUEST_PATH.to_string(),
         };
         // A Rust worker runs in the image of its build.
@@ -901,9 +950,11 @@ impl Worker {
             image,
             files,
             left_out: links_not_uploaded(gate.folder(), &built.refused),
+            no_manifest,
             gate,
             library,
             alias,
+            places,
             install,
             start,
             environment: member.environment.clone(),
@@ -914,8 +965,20 @@ impl Worker {
 
 /// A file of `member` that the gate refuses.
 fn not_used(member: &Member, file: &Path, why: &str) -> FxError {
+    FxError::bad(not_used_text(member, file, why))
+}
+
+/// The `iii.worker.yaml` that the SDK of Go reads for a program in `folder`: the nearest one, up to
+/// the folder `top`.
+fn nearest_manifest(folder: &Path, top: &Path) -> Option<PathBuf> {
+    let folders = folder.ancestors().take_while(|at| at.starts_with(top));
+    let mut manifests = folders.map(|at| at.join(target::MANIFEST_FILE));
+    manifests.find(|manifest| manifest.is_file())
+}
+
+fn not_used_text(member: &Member, file: &Path, why: &str) -> String {
     let (name, file) = (&member.name, file.display());
-    FxError::bad(format!("the check does not use {file} of `{name}`: {why}."))
+    format!("the check does not use {file} of `{name}`: {why}.")
 }
 
 /// The files of the library as one tar.gz, for each VM.
@@ -929,6 +992,16 @@ async fn library_archive(library: Library) -> Result<Payload, FxError> {
     })
     .await
     .map_err(|error| FxError::bad(format!("the archive stopped: {error}")))?
+}
+
+/// The message of a worker that is not up, with the manifests that the VMs do not have.
+fn with_manifests<'a>(message: String, workers: impl IntoIterator<Item = &'a Worker>) -> String {
+    let texts = workers
+        .into_iter()
+        .filter_map(|worker| worker.no_manifest.as_deref());
+    texts.fold(message, |message, text| {
+        format!("{message} No manifest: {text}")
+    })
 }
 
 /// The error of a failed install, with the links that the VM does not have.
@@ -1135,7 +1208,8 @@ impl Live {
                 continue;
             }
             let (gate, files) = (worker.gate.clone(), worker.files.clone());
-            let archive = tokio::task::spawn_blocking(move || gate.pack(&files))
+            let places = worker.places.clone();
+            let archive = tokio::task::spawn_blocking(move || gate.pack_worker(&files, &places))
                 .await
                 .map_err(|error| FxError::bad(format!("the archive stopped: {error}")))?
                 .map_err(|error| {
@@ -1372,7 +1446,7 @@ impl Live {
                 }) => {
                     progress.failed(&name, "not up").await;
                     return Err(FxError::WorkerNotUp {
-                        message: with_unfilled(message, &self.unfilled),
+                        message: with_manifests(with_unfilled(message, &self.unfilled), [worker]),
                         tail: vm.log_tail(stack).await,
                         refused,
                     });
@@ -1465,7 +1539,7 @@ impl Live {
                     why.unwrap_or_default()
                 );
                 return Err(FxError::WorkerNotUp {
-                    message: with_unfilled(message, &self.unfilled),
+                    message: with_manifests(with_unfilled(message, &self.unfilled), &self.workers),
                     tail: self.vms[self.at].log_tail(stack).await,
                     refused,
                 });
@@ -2957,6 +3031,34 @@ mod tests {
         }
     }
 
+    /// The worker at `path` of [`library_project`], ready for its VM.
+    #[cfg(unix)]
+    fn source_worker(root: &Path, path: &str) -> Worker {
+        let compose = target::load_compose(&root.join("worker-compose.yaml")).expect("compose");
+        let checked = target::read_target(path, root, Some(&compose)).expect("target");
+        let member = checked.target();
+        let folder = member.folder.clone().expect("a folder");
+        let mut gate = Gate::of(&folder).expect("a gate");
+        let files = gate.walk(&folder, true, None, &mut Vec::new());
+        let built = build::Built {
+            kind: build::Kind::Source,
+            gate,
+            files: files.expect("files"),
+            root: folder,
+            binary: None,
+            coverage: None,
+            log: root.join("build.log"),
+            image: None,
+            reads: vec![],
+            refused: vec![],
+        };
+        assert!(checked.library.is_some(), "the library of the project");
+        let alias = aliases(&checked, &HashMap::new())
+            .expect("aliases")
+            .remove(&member.name);
+        Worker::built(member, built, checked.library.as_ref(), alias).expect("a worker")
+    }
+
     /// A worker in the compose folder, with the library as a folder or as a
     /// link: its upload has no file of the library, and its VM has the
     /// library at `/work/worker-clients`, where `./worker-clients/javascript`
@@ -2968,30 +3070,7 @@ mod tests {
             let dir = tempfile::tempdir().expect("dir");
             let root = std::fs::canonicalize(dir.path()).expect("canonical");
             library_project(&root, link.then_some("shared/clients"));
-            let compose = target::load_compose(&root.join("worker-compose.yaml")).expect("compose");
-            let worker = |path: &str| {
-                let checked = target::read_target(path, &root, Some(&compose)).expect("target");
-                let member = checked.target();
-                let folder = member.folder.clone().expect("a folder");
-                let built = build::Built {
-                    kind: build::Kind::Source,
-                    gate: Gate::of(&folder).expect("a gate"),
-                    files: build::source_files(&folder).expect("files"),
-                    root: folder,
-                    binary: None,
-                    coverage: None,
-                    log: root.join("build.log"),
-                    image: None,
-                    reads: vec![],
-                    refused: vec![],
-                };
-                assert!(checked.library.is_some(), "the library of the project");
-                let alias = aliases(&checked, &HashMap::new())
-                    .expect("aliases")
-                    .remove(&member.name);
-                Worker::built(member, built, checked.library.as_ref(), alias).expect("a worker")
-            };
-            let web = worker(".");
+            let web = source_worker(&root, ".");
             let names: Vec<&str> = web.files.iter().map(|(_, name)| name.as_str()).collect();
             assert_eq!(
                 names,
@@ -3005,7 +3084,7 @@ mod tests {
                 "link: {link}"
             );
             assert_eq!(web.library, "/work/worker-clients", "link: {link}");
-            let other = worker("workers/other");
+            let other = source_worker(&root, "workers/other");
             assert_eq!(other.library, "/worker-clients", "link: {link}");
             // npm saves the target of a link: the VM has it there too.
             let (web_alias, other_alias) = if link {
@@ -3017,6 +3096,105 @@ mod tests {
             assert_eq!(place(&web).as_deref(), web_alias, "link: {link}");
             assert_eq!(place(&other).as_deref(), other_alias, "link: {link}");
         }
+    }
+
+    /// A lock of npm with the JavaScript library in the folder `library`.
+    #[cfg(unix)]
+    fn npm_lock(library: &str) -> Value {
+        json!({ "lockfileVersion": 3, "packages": {
+            format!("{library}/javascript"): { "name": "worker-clients" },
+            "node_modules/worker-clients": {
+                "resolved": format!("{library}/javascript"), "link": true
+            }
+        } })
+    }
+
+    /// The `package-lock.json` that the VM of `workers/other` gets, for the lock `text` of a new
+    /// project. The file of the user does not change.
+    #[cfg(unix)]
+    fn lock_in_vm(link: Option<&str>, text: &[u8]) -> Vec<u8> {
+        let dir = tempfile::tempdir().expect("dir");
+        // Two folders down, so that a link can go out of the project.
+        let root = std::fs::canonicalize(dir.path()).expect("canonical");
+        let root = root.join("apps/shop");
+        library_project(&root, link);
+        let file = root.join("workers/other/package-lock.json");
+        std::fs::write(&file, text).expect("write");
+        let other = source_worker(&root, "workers/other");
+        let archive = other.gate.pack_worker(&other.files, &other.places);
+        let bytes = archive.expect("archive").bytes();
+        let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(bytes.as_slice()));
+        let found = tar.entries().expect("entries").find_map(|entry| {
+            let mut entry = entry.expect("entry");
+            let is_lock = entry.path().expect("path").ends_with("package-lock.json");
+            is_lock.then(|| {
+                let mut text = Vec::new();
+                std::io::Read::read_to_end(&mut entry, &mut text).expect("read");
+                text
+            })
+        });
+        assert!(std::fs::read(&file).expect("read") == text);
+        found.expect("the lock")
+    }
+
+    /// npm saves in the lock the path from `workers/other` to the library, and looks in the VM for
+    /// the path from `/work`.
+    #[cfg(unix)]
+    #[test]
+    fn the_lock_of_npm_has_the_paths_of_the_vm() {
+        let shared = Some("shared/clients");
+        let out = Some("../../worker-clients");
+        for (link, host, guest) in [
+            (None, "../../worker-clients", "../worker-clients"),
+            (shared, "../../shared/clients", "../shared/clients"),
+            (shared, "../../worker-clients", "../worker-clients"),
+            // Out of the project: the VM has the target at the place of the library.
+            (out, "../../../../worker-clients", "../worker-clients"),
+            (out, "../../worker-clients", "../worker-clients"),
+        ] {
+            let found = lock_in_vm(link, npm_lock(host).to_string().as_bytes());
+            let found: Value = serde_json::from_slice(&found).expect("JSON");
+            assert_eq!(found, npm_lock(guest), "{link:?} {host}");
+        }
+    }
+
+    /// In the VM, `..` stops at `/`: there the library of another project, one folder up on the
+    /// host, has the name of ours. The host installs the other one, so the check must not pass
+    /// with ours.
+    #[cfg(unix)]
+    #[test]
+    fn the_library_of_another_project_keeps_its_path_in_the_lock_of_npm() {
+        let shared = Some("shared/clients");
+        for (link, other) in [
+            (None, "../../../worker-clients"),
+            (shared, "../../../worker-clients"),
+            (shared, "../../../shared/clients"),
+        ] {
+            let text = npm_lock(other).to_string();
+            let found = lock_in_vm(link, text.as_bytes());
+            assert_eq!(String::from_utf8_lossy(&found), text, "{link:?}");
+        }
+    }
+
+    /// npm reads past the mark that some editors put at the start of a file.
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_of_npm_with_a_byte_order_mark_has_the_paths_of_the_vm() {
+        let text = format!("\u{feff}{}", npm_lock("../../worker-clients"));
+        let found = lock_in_vm(None, text.as_bytes());
+        let found: Value = serde_json::from_slice(&found).expect("JSON");
+        assert_eq!(found, npm_lock("../worker-clients"));
+    }
+
+    /// The change reads the whole file in memory, so a file that is no real lock goes as it is.
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_of_npm_over_the_limit_goes_as_it_is() {
+        let mut text = npm_lock("../../worker-clients").to_string().into_bytes();
+        text.resize(16 << 20, b' ');
+        assert!(lock_in_vm(None, &text) != text, "at the limit");
+        text.push(b' ');
+        assert!(lock_in_vm(None, &text) == text, "over the limit");
     }
 
     /// `worker-clients -> lib`: the alias of `workers/other` is `/lib`, a
@@ -3212,6 +3390,121 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The SDK of Go reads the name of the worker there at its start, for the ids of `iii.Fn`.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_can_be_of_go_has_the_manifest_beside_it() {
+        let dir = tempfile::tempdir().expect("dir");
+        let root = std::fs::canonicalize(dir.path()).expect("canonical");
+        for folder in ["w/dist", "build", "package", "root/package/bin"] {
+            std::fs::create_dir_all(root.join(folder)).expect("mkdir");
+        }
+        let write = |name: &str, text: &str| std::fs::write(root.join(name), text).expect("write");
+        write("w/iii.worker.yaml", "name: w\n");
+        for program in ["w/dist/w", "build/w", "package/w", "root/package/bin/w"] {
+            write(program, "ELF");
+        }
+        let folder = root.join("w");
+        let member = Member {
+            name: "w".into(),
+            folder: Some(folder.clone()),
+            environment: IndexMap::new(),
+            config: Json::Object(Obj::new()),
+            needs: Vec::new(),
+            run: Run::Binary {
+                start: "./w".into(),
+                path: folder.join("dist/w"),
+            },
+            no_start: None,
+            interface: None,
+        };
+        let names = |worker: Worker| -> Vec<String> {
+            worker.gate.pack(&worker.files).expect("an archive");
+            worker.files.into_iter().map(|(_, name)| name).collect()
+        };
+        let of_build = |kind: Kind, program: &str| {
+            let program = root.join(program);
+            let of_build = program.parent().expect("a folder").to_path_buf();
+            let mut gate = Gate::of(&folder).expect("a gate");
+            match kind {
+                Kind::Binary => gate.pass_named(&program).expect("a program"),
+                _ => gate.pass_own(&of_build, &program).expect("a program"),
+            }
+            let built = Built {
+                kind,
+                files: vec![program.clone()],
+                gate,
+                root: of_build,
+                binary: Some(program),
+                coverage: None,
+                log: root.join("build.log"),
+                image: None,
+                reads: vec![],
+                refused: vec![],
+            };
+            Worker::built(&member, built, None, None).expect("a worker")
+        };
+        let not_up = |worker: &Worker| with_manifests("not up.".into(), [worker]);
+        let both = ["w", "iii.worker.yaml"];
+        assert_eq!(names(of_build(Kind::Go, "build/w")), both);
+        assert_eq!(names(of_build(Kind::Binary, "w/dist/w")), both);
+        // The SDK of Rust has the name from the build.
+        assert_eq!(names(of_build(Kind::Rust, "build/w")), ["w"]);
+        assert_eq!(not_up(&of_build(Kind::Go, "build/w")), "not up.");
+        // A program that does not read it runs with none, as before.
+        std::fs::rename(folder.join("iii.worker.yaml"), root.join("shared.yaml")).expect("mv");
+        std::os::unix::fs::symlink("../shared.yaml", folder.join("iii.worker.yaml")).expect("link");
+        for (kind, program) in [(Kind::Go, "build/w"), (Kind::Binary, "w/dist/w")] {
+            let worker = of_build(kind, program);
+            let (text, manifest) = (not_up(&worker), folder.join("iii.worker.yaml"));
+            let why = format!(
+                "not up. No manifest: the check does not use {} of `w`: ",
+                manifest.display()
+            );
+            assert!(text.starts_with(&why), "{text}");
+            assert_eq!(names(worker), ["w"]);
+        }
+
+        // The nearest one to a prebuilt program, as on the host. A build is in no folder of the worker.
+        let near = folder.join("dist/iii.worker.yaml");
+        write("w/dist/iii.worker.yaml", "name: inner\n");
+        std::os::unix::fs::symlink("dist/w", folder.join("link")).expect("link");
+        std::fs::remove_file(folder.join("iii.worker.yaml")).expect("rm");
+        write("w/iii.worker.yaml", "name: w\n");
+        let manifest = |worker: Worker| worker.files.last().expect("a file").0.clone();
+        assert_eq!(manifest(of_build(Kind::Binary, "w/dist/w")), near);
+        assert_eq!(manifest(of_build(Kind::Binary, "w/link")), near);
+        assert_eq!(
+            manifest(of_build(Kind::Go, "build/w")),
+            folder.join("iii.worker.yaml")
+        );
+        // A refused one gives no other name to the worker.
+        std::fs::remove_file(&near).expect("rm");
+        std::os::unix::fs::symlink("../../shared.yaml", &near).expect("link");
+        let worker = of_build(Kind::Binary, "w/dist/w");
+        assert!(not_up(&worker).contains(&near.display().to_string()));
+        assert_eq!(names(worker), ["w"]);
+
+        let package =
+            |program: &str| names(Worker::package(&member, &root.join(program)).expect("a worker"));
+        assert_eq!(package("package/w"), ["w"]);
+        write("package/iii.worker.yaml", "name: w\n");
+        assert_eq!(package("package/w"), both);
+        // The SDK looks above the folder of the program too, but the VM has files of the package only.
+        write("root/iii.worker.yaml", "name: other\n");
+        write("root/package/.iii-compose-integrity.json", "{}");
+        assert_eq!(package("root/package/bin/w"), ["w"]);
+        write("root/package/iii.worker.yaml", "name: w\n");
+        assert_eq!(package("root/package/bin/w"), both);
+        std::fs::remove_file(root.join("root/package/iii.worker.yaml")).expect("rm");
+        let link = root.join("root/package/iii.worker.yaml");
+        std::os::unix::fs::symlink("../iii.worker.yaml", link).expect("link");
+        let program = root.join("root/package/bin/w");
+        let worker = Worker::package(&member, &program).expect("a worker");
+        assert!(not_up(&worker).contains("iii.worker.yaml of `w`: "));
+        assert_eq!(names(worker), ["w"]);
     }
 
     #[test]

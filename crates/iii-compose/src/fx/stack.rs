@@ -214,7 +214,7 @@ pub async fn adapter_binary(cache: &Path) -> Result<PathBuf, FxError> {
     .await
     .map_err(|error| {
         FxError::NoSandbox(format!(
-            "no sandbox adapter: {error}. Set {ADAPTER_ENV} to a build of {ADAPTER} 0.5.2 or later."
+            "no sandbox adapter: {error}. Set {ADAPTER_ENV} to a build of {ADAPTER} 0.5.4 or later."
         ))
     })?;
     match installed.payload {
@@ -913,7 +913,7 @@ fn engine_failed(message: String, log: PathBuf) -> FxError {
 fn no_policy_text(info: &AdapterInfo) -> String {
     format!(
         "the sandbox adapter {} {} (contract {}.{}) does not announce `{FEATURE_NETWORK_POLICY}`. \
-         fx::check needs {ADAPTER} 0.5.2 or later; set {ADAPTER_ENV} to such a build.",
+         fx::check needs {ADAPTER} 0.5.4 or later; set {ADAPTER_ENV} to such a build.",
         info.adapter, info.adapter_version, info.contract.major, info.contract.minor
     )
 }
@@ -4077,11 +4077,12 @@ mod tests {
         drop(parts);
     }
 
+    /// The 0.5.3 of the registry says that it is 0.5.2.
     #[test]
     fn an_adapter_without_the_policy_is_named() {
         let info: AdapterInfo = from_value(json!({
             "adapter": "sandbox-libkrun",
-            "adapter_version": "0.5.1",
+            "adapter_version": "0.5.2",
             "contract": { "major": 1, "minor": 4 },
             "features": ["worker.build"],
         }))
@@ -4089,8 +4090,8 @@ mod tests {
         assert!(!info.supports(FEATURE_NETWORK_POLICY));
         assert_eq!(
             no_policy_text(&info),
-            "the sandbox adapter sandbox-libkrun 0.5.1 (contract 1.4) does not announce \
-             `network.policy`. fx::check needs sandbox-libkrun 0.5.2 or later; set \
+            "the sandbox adapter sandbox-libkrun 0.5.2 (contract 1.4) does not announce \
+             `network.policy`. fx::check needs sandbox-libkrun 0.5.4 or later; set \
              III_FX_SANDBOX_ADAPTER to such a build."
         );
     }

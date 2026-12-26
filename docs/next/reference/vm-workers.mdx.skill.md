@@ -156,6 +156,16 @@ The place of `worker-clients/` in a VM is the path from the worker folder to `wo
 host, read from `/workspace`, as in the VMs of [`fx::check`](./fx-check#worker-clients-in-a-vm).
 `/workspace/..` is `/`. So the install paths that `fx::generate` prints read the library in the VM.
 
+npm finds a folder of its lock only by the shortest path, which from `/workspace` is
+`../worker-clients/javascript`. The `package-lock.json` or `npm-shrinkwrap.json` of a worker in
+`workers/<w>` or deeper names it `../../worker-clients/javascript`. `sandbox-libkrun` 0.5.4 and later
+gives the lock in the VM the shortest path before `scripts.install`. The file on the host does not
+change, and a lock over 16 MiB stays as it is.
+
+With an earlier `sandbox-libkrun`, the install of such a worker in the VM stops: `npm ci` with
+`EUSAGE`, `npm install` with `EMISSINGTARGET`. An npm worker one folder below the compose folder
+installs, and one with no lock file, and a pnpm worker with its lock.
+
 | Worker folder                             | The library in its VM                                                                            |
 | ----------------------------------------- | ------------------------------------------------------------------------------------------------ |
 | `workers/<w>`, or deeper                  | `/worker-clients`, a mount.                                                                      |

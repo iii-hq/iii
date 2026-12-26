@@ -1,7 +1,8 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { createRequire } from 'node:module'
 import * as os from 'node:os'
-import { context, trace } from '@opentelemetry/api'
+import { context, TraceFlags, trace } from '@opentelemetry/api'
+import { isTracingSuppressed, parseTraceParent } from '@opentelemetry/core'
 import { type Data, WebSocket } from 'ws'
 import {
   abortInput,
@@ -216,6 +217,16 @@ const FUNCTION_REJECTIONS: ReadonlySet<string> = new Set([
 /** Why `call` refuses a call through an observer that names metadata (v2 §4.6, decision 53); the same in every SDK. */
 const OBSERVER_CALL_METADATA =
   "a call through an observer takes no metadata; its target receives the observer's metadata"
+
+function outgoingTraceparent(): string | undefined {
+  const injected = injectTraceparent()
+  if (injected !== undefined) return injected
+  const parent = currentContext()?.traceParent
+  if (!parent || isTracingSuppressed(context.active())) return undefined
+  // Never restore a parent the application cleared or replaced.
+  if (parent.span !== trace.getActiveSpan()) return undefined
+  return parent.header
+}
 
 function getOsInfo(): string {
   return `${os.platform()} ${os.release()} (${os.arch()})`
@@ -876,6 +887,25 @@ class Sdk implements IIIClient {
         return context.with(parentContext, () =>
           withSpan(`execute ${functionId}`, { kind: SpanKind.INTERNAL }, async () => await runHandler()),
         )
+      }
+
+      // No SDK tracer. Keep the caller's span as the parent without recording a new one.
+      // AsyncLocalStorage also carries it when the app has no OTel context manager.
+      if (traceparent?.length === 55 && traceparent.startsWith('00-')) {
+        const parent = parseTraceParent(traceparent)
+        if (parent) {
+          // The W3C propagator prefixes a zero, so reserved bits can produce three hex digits.
+          const remote = trace.setSpanContext(context.active(), {
+            ...parent,
+            traceFlags: parent.traceFlags & TraceFlags.SAMPLED,
+            isRemote: true,
+          })
+          return context.with(remote, () => {
+            const invocation = currentContext()
+            if (invocation) invocation.traceParent = { header: traceparent, span: trace.getActiveSpan() }
+            return runHandler()
+          })
+        }
       }
 
       const traceId = crypto.randomUUID().replace(/-/g, '')
@@ -1952,7 +1982,7 @@ class Sdk implements IIIClient {
         invocation_id: isVoid ? undefined : id,
         function_id,
         data: payload,
-        traceparent: injectTraceparent(),
+        traceparent: outgoingTraceparent(),
         baggage: injectBaggage(),
         action,
         metadata,
@@ -2061,7 +2091,7 @@ class Sdk implements IIIClient {
       const grandparent = stripCaller(parent.caller)
       if (grandparent && Object.keys(grandparent).length > 0) caller.parent = grandparent
     }
-    const traceparent = injectTraceparent()
+    const traceparent = outgoingTraceparent()
     const baggage = injectBaggage()
     const ctx: ActiveInvocation = {
       function_id,

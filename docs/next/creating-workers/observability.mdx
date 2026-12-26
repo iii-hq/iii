@@ -247,6 +247,17 @@ has dropped since the engine started: `evicted` counts the lines those limits an
 nothing the engine stored; one that reaches back to it may be missing lines. A restart empties the
 store and starts both again from zero.
 
+To catch up after a reconnect or a restart, read on from a sequence. Every stored line carries a
+`sequence`, its number in the order it arrived (1, 2, 3, and so on). `iii call engine::logs::list
+--json '{"after":41}'` answers the lines after 41, oldest first. Start at `after` 0, pass no
+`offset`, keep the same filters, and next time pass the `sequence` of the last line you processed.
+Keep the answer's `store_id` beside your cursor: when it changes or first appears, the store is new
+and numbering began again, so read from `after` 0. When `newest_evicted_sequence` is above the
+`after` you sent, lines you had not read may be gone, evicted or cleared. With a filter, once an
+answer holds every match, move your cursor to `last_sequence`, so the lines your filter skips do not
+hold it back. `observability::on-log` events carry the `sequence` too, but they are best-effort and
+can be missed: use them as a prompt to read, and read now and then besides.
+
 Under `iii compose --up`, the engine's output goes to `engine.log` in the compose state directory,
 `.iii/compose/<namespace>/` by default (see [Compose logs](../using-iii/compose#compose-logs)).
 

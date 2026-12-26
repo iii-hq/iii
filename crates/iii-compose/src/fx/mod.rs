@@ -40,6 +40,7 @@
 //! source  the files that the interface depends on (`source`), with their hashes
 //! json    an ordered JSON value, and the text of Python's json module
 //! gate    the one way of a host file to a VM: which files, and their archive
+//! npm_lock the lock of npm in that archive: the path of the library as npm makes it in the VM
 //! vm      one worker in its VM: upload, install, start, the disk, the coverage
 //! live    the live Driver: the build, the stack and a VM for each worker
 //! report  the progress rows and the end report of the demo
@@ -81,6 +82,7 @@ pub mod list;
 pub mod live;
 pub mod loopback;
 pub mod mocks;
+mod npm_lock;
 pub mod observe;
 mod own;
 pub mod peer;

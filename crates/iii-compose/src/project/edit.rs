@@ -89,9 +89,9 @@ impl Edit {
 }
 
 /// Whether `before`, of `held`, and `after`, of `declared`, start the same worker. Every field of
-/// the declaration counts, with the values the file gives it (`required_default`, the file's
-/// `startup_timeout`, `fx.stale` and tiers are in each worker's own fields), and so does the grade
-/// ceiling that `fx.trust.authors` gives it. The lock's result for the same selector does not:
+/// the declaration counts, with the values the file gives it (`required_default`, `restart_default`,
+/// the file's `startup_timeout`, `fx.stale` and tiers are in each worker's own fields), and so does
+/// the grade ceiling that `fx.trust.authors` gives it. The lock's result for the same selector does not:
 /// a new one applies at the worker's next start, as before.
 fn same(held: &ComposeFile, before: &Container, declared: &ComposeFile, after: &Container) -> bool {
     // Destructured, so a new field of the declaration cannot be left out of the compare.
@@ -242,6 +242,27 @@ mod tests {
             Edit::of(&held, &declared, &BTreeSet::new(), &all(&held)).restart,
             ["a"]
         );
+    }
+
+    #[test]
+    fn a_changed_restart_default_restarts_the_workers_that_inherit_it() {
+        let text = |policy: &str| {
+            file(&format!(
+                "restart_default: {policy}\ncontainers:\n  a: {{worker: path://./a}}\n  \
+                 b: {{worker: path://./b, restart: always}}\n"
+            ))
+        };
+        let (held, declared) = (text("on-failure"), text("always"));
+        assert_eq!(
+            Edit::of(&held, &declared, &BTreeSet::new(), &all(&held)).restart,
+            ["a"]
+        );
+        // The same policy in the worker's own entry is no change.
+        let own = file(
+            "containers:\n  a: {worker: path://./a, restart: on-failure}\n  \
+             b: {worker: path://./b, restart: always}\n",
+        );
+        assert!(Edit::of(&held, &own, &BTreeSet::new(), &all(&held)).is_empty());
     }
 
     #[test]

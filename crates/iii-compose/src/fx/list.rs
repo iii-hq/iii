@@ -253,6 +253,50 @@ fn not_measured(file: &str, coverage: &Coverage) -> Option<String> {
     }
 }
 
+/// Text for the ERROR of a thing with no type: the function has a type for it in a
+/// file that the coverage does not have. Empty when there is no such type.
+fn outside_coverage(
+    plan: &Plan,
+    function_id: &str,
+    coverage: Option<&Coverage>,
+    thing: &Thing,
+) -> String {
+    let Some(coverage) = coverage else {
+        return String::new();
+    };
+    let file = plan
+        .types
+        .iter()
+        .filter(|t| t.functions.iter().any(|id| id == function_id))
+        .filter(|t| !coverage.files.contains_key(&t.file))
+        .filter(|t| covers(t.effect.as_ref(), thing))
+        .map(|t| &t.file)
+        .min();
+    let Some(file) = file else {
+        return String::new();
+    };
+    // With a file of the source of the same kind in the coverage, the start runs the
+    // source: nothing loaded the file of the type. A built `.js` file that the scan
+    // reads too does not say so for a `.ts` file.
+    // `.ts`, `.mts`, `.cts` and `.tsx` are one kind.
+    let kind = |file: &str| match file.rsplit('.').next() {
+        Some("ts" | "mts" | "cts" | "tsx") => "ts".to_string(),
+        other => other.unwrap_or_default().to_string(),
+    };
+    let mut source = plan.source.iter().flat_map(|files| files.keys());
+    let built = [".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".jsx", ".tsx"];
+    let built = match built.iter().any(|end| file.ends_with(end))
+        && !source.any(|one| coverage.files.contains_key(one) && kind(one) == kind(file))
+    {
+        true => {
+            ". A start that runs built files, as `tsc` output or a bundle, gives no coverage \
+                 of the source: start the worker from its source in the check"
+        }
+        false => "",
+    };
+    format!(". {file} has an effect type for it and is not in the coverage{built}")
+}
+
 /// What the check did not see of the work that the function gives to the tasks of the worker: an
 /// effect of a task that the function does not have, on a line that no run ran. When a task has no
 /// effect type, each of its lines counts: an author can forget the type. A task in doubt has one
@@ -1169,7 +1213,7 @@ pub(super) fn numbers_of(spans: &str) -> BTreeSet<u32> {
 }
 
 /// At most five texts, joined: `a, b, c, d, e and 2 more`.
-fn some_of(texts: &[String]) -> String {
+pub(super) fn some_of(texts: &[String]) -> String {
     let shown = texts.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
     match texts.len().saturating_sub(5) {
         0 => shown,
@@ -1469,8 +1513,9 @@ pub fn build_list(runs: &Runs) -> (Obj, Vec<Fault>, Vec<String>) {
                 None if of_fault => FAILED_CONNECTION.into(),
                 None => String::new(),
             };
+            let outside = outside_coverage(plan, function_id, coverage.as_deref(), seen);
             let text = format!(
-                "{function_id}: {}: seen, no type on a line that ran{hint}",
+                "{function_id}: {}: seen, no type on a line that ran{hint}{outside}",
                 thing.text()
             );
             let text = in_run(text, runs.untyped_in(function_id, seen));
@@ -1568,6 +1613,13 @@ pub fn build_list(runs: &Runs) -> (Obj, Vec<Fault>, Vec<String>) {
                 .chain(needs_case.then(|| NEEDS_CASE.to_string()))
                 .chain(needs_answer.then(|| NEEDS_ANSWER.to_string()))
                 .chain(plan.limits.iter().cloned())
+                .chain(
+                    plan.limits_of
+                        .get(function_id)
+                        .into_iter()
+                        .flatten()
+                        .cloned(),
+                )
                 .chain(runs.not_told(function_id))
                 .chain(not_clear)
                 .chain(runs.not_shown(function_id))
@@ -2400,6 +2452,96 @@ mod tests {
         assert!(!did_not_run(&run));
     }
 
+    /// A type in a file that the coverage does not have proves nothing, and the ERROR
+    /// says why: the grade stays `unknown`.
+    #[test]
+    fn the_error_names_a_type_in_a_file_out_of_the_coverage() {
+        use iii_fx_coverage::{FileTotal, Tool};
+        let written = Thing::File {
+            access: "write".into(),
+            path: "/work/x".into(),
+        };
+        let typed = |file: &str| Found {
+            file: file.into(),
+            line: 1,
+            lines: (1, 1),
+            text: "Write<Log>".into(),
+            effect: Some(obj(r#"{"kind": "write", "file": "/work/x"}"#)),
+            why: String::new(),
+            functions: vec!["w::a".into()],
+        };
+        let judged = |source: &str, covered: &str| {
+            let hashes = [source, "src/index.ts", covered].map(|file| (file.into(), "sha".into()));
+            let plan = Plan {
+                name: "w".into(),
+                source: Some(hashes.into_iter().collect()),
+                types: vec![typed(source)],
+                ..Plan::default()
+            };
+            let function = super::super::run::Function {
+                cases: 1,
+                seen: [(written.clone(), vec![])].into_iter().collect(),
+                ..Default::default()
+            };
+            let total = FileTotal {
+                lines: 1,
+                ran: 1,
+                ..FileTotal::default()
+            };
+            let run = RunResult {
+                functions: [("w::a".to_string(), function)].into_iter().collect(),
+                coverage: Some(Coverage {
+                    tool: Tool::V8,
+                    files: [(covered.to_string(), total)].into(),
+                }),
+                catalog: [("w::a".to_string(), Json::Object(Obj::new()))]
+                    .into_iter()
+                    .collect(),
+                ..RunResult::default()
+            };
+            let (list, errors, _) = build_list(&plan, &run);
+            let grade = list
+                .get("functions")
+                .and_then(Json::as_obj)
+                .and_then(|all| all.get("w::a"))
+                .and_then(Json::as_obj)
+                .and_then(|entry| entry.get("grade"))
+                .cloned()
+                .expect("a grade");
+            let error = errors.iter().find(|e| e.text.contains("no type on a line"));
+            (grade, error.expect("an ERROR").text.clone())
+        };
+        let first = "w::a: write of the file /work/x: seen, no type on a line that ran";
+        let (grade, text) = judged("src/a.ts", "dist/a.js");
+        assert_eq!(
+            text,
+            format!(
+                "{first}. src/a.ts has an effect type for it and is not in the coverage. A \
+                 start that runs built files, as `tsc` output or a bundle, gives no coverage of \
+                 the source: start the worker from its source in the check"
+            )
+        );
+        // Built files in a folder that the scan reads are no start from the source.
+        let (_, other) = judged("src/a.ts", "build/index.js");
+        assert_eq!(other, text);
+        let (plain_grade, plain) = judged("src/a.ts", "src/a.ts");
+        assert_eq!(plain, first);
+        assert_eq!(grade, plain_grade);
+        // The start runs the source, and nothing loaded the file of the type.
+        let (_, text) = judged("src/lazy.ts", "src/index.ts");
+        assert_eq!(
+            text,
+            format!("{first}. src/lazy.ts has an effect type for it and is not in the coverage")
+        );
+        let (_, text) = judged("src/lazy.ts", "src/index.mts");
+        assert!(text.ends_with("is not in the coverage"), "{text}");
+        let (_, text) = judged("src/a.py", "src/b.py");
+        assert_eq!(
+            text,
+            format!("{first}. src/a.py has an effect type for it and is not in the coverage")
+        );
+    }
+
     /// The ERROR of a file that npm or tsx writes at the start says what to do. The code of a
     /// function, or another file, gets no such text.
     #[test]
@@ -2514,12 +2656,15 @@ mod tests {
     fn code_of_no_known_function_holds_each_function() {
         use iii_fx_coverage::{FileTotal, Tool};
         let why = "src/a.ts:9: the scan does not know which code this option runs";
-        let entry = |limits: &[&str]| {
+        let entry = |limits: &[&str], limits_of: &[&str]| {
             let spans = vec![("src/a.ts".to_string(), 1, 3)];
             let plan = Plan {
                 name: "w".into(),
                 handlers: Some([("w::b".to_string(), spans)].into()),
                 limits: limits.iter().map(|why| why.to_string()).collect(),
+                limits_of: (limits_of.iter())
+                    .map(|id| (id.to_string(), vec![why.to_string()]))
+                    .collect(),
                 ..Plan::default()
             };
             let function = super::super::run::Function {
@@ -2545,10 +2690,14 @@ mod tests {
             let not_seen = entry.get("not_seen").map(|texts| format!("{texts:?}"));
             (entry["grade"].as_str().map(str::to_string), not_seen)
         };
-        assert_eq!(entry(&[]), (Some("confirmed".to_string()), None));
-        let (grade, not_seen) = entry(&[why]);
-        assert_eq!(grade.as_deref(), Some("declared"));
-        assert!(not_seen.expect("a reason").contains(why));
+        let confirmed = (Some("confirmed".to_string()), None);
+        assert_eq!(entry(&[], &[]), confirmed);
+        // The limit of another function.
+        assert_eq!(entry(&[], &["w::c"]), confirmed);
+        for (grade, not_seen) in [entry(&[why], &[]), entry(&[], &["w::b"])] {
+            assert_eq!(grade.as_deref(), Some("declared"));
+            assert!(not_seen.expect("a reason").contains(why));
+        }
     }
 
     /// A function with no case is not `confirmed`, also when the run holds calls of

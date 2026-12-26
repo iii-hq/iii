@@ -127,7 +127,7 @@ pub(super) fn parts(value: N) -> Vec<Part> {
                         out.push(Part::Unknown(None));
                         out.extend(called(node).map(Part::Maker));
                         let args = args.into_iter().map(inside);
-                        todo.extend(args.filter(|a| a.is(&["identifier", "attribute"])));
+                        todo.extend(args.filter(|a| a.is(&["attribute", "call", "identifier"])));
                     }
                 }
             }
@@ -278,6 +278,20 @@ pub(super) fn is_data<'a>(scopes: &Scopes<'a>, name: N<'a>) -> bool {
         | "expression_statement" => true,
         _ => false,
     }
+}
+
+/// `isinstance(x, kind)` calls no function of its arguments. A file can have its own `callable`.
+pub(super) fn is_checked<'a>(scopes: &Scopes<'a>, name: N<'a>) -> bool {
+    let call = name.parent().filter(|list| list.kind() == "argument_list");
+    let function = call.and_then(N::parent);
+    let function = function.and_then(|call| call.field("function"));
+    let Some(function) = function else {
+        return false;
+    };
+    let written = function.text();
+    ["callable", "isinstance", "issubclass"].contains(&written.as_str())
+        && matches!(bound_to(scopes, function, &written), Bound::Outside)
+        && imported(scopes, &written).is_none()
 }
 
 /// Each import that gives `name`, in the nearest scope that binds it, is of a module of
@@ -485,6 +499,7 @@ pub(super) fn fields(root: N) -> Vec<(String, N)> {
     for node in root.walk() {
         let (name, value) = match node.kind() {
             "assignment" => {
+                out.extend(unpacked(node));
                 let left = node.field("left");
                 let name = left.and_then(|l| l.field("attribute")).or(left);
                 let name = name.filter(|name| name.kind() == "identifier");
@@ -515,6 +530,44 @@ pub(super) fn fields(root: N) -> Vec<(String, N)> {
         out.extend(name.map(|name| nfkc(&name)).zip(value));
     }
     out
+}
+
+/// The members of `self.put, self.get = put, get`, each one with its value.
+fn unpacked(assignment: N) -> Vec<(String, N)> {
+    let parts = |side: &str, kinds: [&str; 2]| {
+        let side = assignment.field(side).filter(|side| side.is(&kinds));
+        side.map(|side| side.named_without(&["comment"]))
+            .unwrap_or_default()
+    };
+    let (names, values) = (
+        parts("left", ["pattern_list", "tuple_pattern"]),
+        parts("right", ["expression_list", "tuple"]),
+    );
+    if names.len() != values.len() {
+        return vec![];
+    }
+    let names = names.iter().map(|name| name.field("attribute"));
+    let pairs = names.zip(values);
+    pairs
+        .filter_map(|(name, value)| Some((nfkc(&name?.text()), value)))
+        .collect()
+}
+
+/// See [`Lang::typed_fields`].
+pub(super) fn typed_fields(node: N) -> Vec<(String, N)> {
+    let is_typed = |of: &N| of.kind() == "assignment" && of.field("type").is_some();
+    let fields = node.walk().filter(is_typed);
+    // Not the ones that the constructor does not get.
+    let is_given = |of: &N| {
+        !text(of.field("type")).contains("ClassVar")
+            && !text(of.field("type")).ends_with("KW_ONLY")
+            && !text(of.field("right"))
+                .replace(' ', "")
+                .contains("init=False")
+    };
+    let names = fields.filter(is_given).filter_map(|of| of.field("left"));
+    let names = names.filter(|left| left.kind() == "identifier" && in_class_body(*left));
+    names.map(|name| (nfkc(&name.text()), name)).collect()
 }
 
 /// The value is the one of a name of a function, and not of a class or of a module.
@@ -1043,16 +1096,38 @@ pub(super) fn constants<'a>(root: N<'a>) -> Vec<(N<'a>, String, String)> {
 }
 
 pub(super) fn function_name(node: N) -> Option<String> {
-    let left = node.parent().filter(|p| p.kind() == "assignment")?;
+    let parent = node.parent()?;
+    // `{"send": lambda x: ..}`
+    if parent.kind() == "pair" && parent.field("value").is_some_and(|value| value.same(node)) {
+        return unquote(parent.field("key"));
+    }
+    let left = Some(parent).filter(|p| p.kind() == "assignment")?;
     let left = left.field("left")?;
     // `self.send = lambda x: ..` is a method of the object.
     Some(text(left.field("attribute").or(Some(left))))
 }
 
-/// The `lambda` is the value of an attribute: `self.send = lambda x: ..`.
+/// The condition with the `lambda` as one of its values: `other or (lambda x: ..)`. Without one,
+/// the node.
+pub(super) fn value_with(node: N) -> N {
+    let mut out = node;
+    while let Some(up) = out.parent() {
+        let is_test = |of: &N| of.same(out);
+        match up.kind() {
+            "boolean_operator" | "parenthesized_expression" => {}
+            "conditional_expression" if !up.named().get(1).is_some_and(is_test) => {}
+            _ => break,
+        }
+        out = up;
+    }
+    out
+}
+
+/// The `lambda` is the value of an attribute or of a key: `self.send = lambda x: ..`.
 pub(super) fn of_attribute(node: N) -> bool {
     let left = node.parent().and_then(|p| p.field("left"));
     left.is_some_and(|left| left.kind() == "attribute")
+        || node.parent().is_some_and(|p| p.kind() == "pair")
 }
 
 /// The function, lambda or class around a node, or None at the top of the module.

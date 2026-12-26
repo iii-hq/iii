@@ -1817,6 +1817,16 @@ impl Engine {
         {
             return false;
         }
+        self.rules_allow(session, requested_ns, function_id)
+    }
+
+    /// [`Self::is_function_allowed`] without the seal: the RBAC rules of the session.
+    pub(crate) fn rules_allow(
+        &self,
+        session: &crate::workers::worker::rbac_session::Session,
+        requested_ns: Option<&str>,
+        function_id: &str,
+    ) -> bool {
         let namespace = requested_ns.unwrap_or(DEFAULT_NAMESPACE);
         let check = |function: Option<&Function>| {
             crate::workers::worker::rbac_config::is_function_allowed_ref(

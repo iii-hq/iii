@@ -45,6 +45,8 @@ const DATA: [&str; 16] = [
     "undefined",
     "update_expression",
 ];
+/// The types of Python that are the ones of no function.
+pub(super) const PYTHON_DATA: [&str; 6] = ["None", "bool", "bytes", "float", "int", "str"];
 const MEMBERS: [&str; 4] = [
     "attribute",
     "member_expression",
@@ -65,7 +67,7 @@ impl<'a> Scanner<'a> {
     pub(super) fn result_of(
         &self,
         function: At<'a>,
-        visited: &mut Visited,
+        visited: &mut Visited<'a>,
         todo: &mut Vec<At<'a>>,
     ) {
         let made = self.makers_of(function);
@@ -193,6 +195,7 @@ impl<'a> Scanner<'a> {
         if let Some((_, name)) = lang.member(node) {
             return self
                 .names
+                .members
                 .makers
                 .get(&(lang, name))
                 .cloned()
@@ -200,6 +203,11 @@ impl<'a> Scanner<'a> {
         }
         let makers = lang.makers_of_name(&self.scopes[file], node).into_iter();
         makers.map(|maker| (file, maker)).collect()
+    }
+
+    /// The function gives data: no call of its result can run code of the worker.
+    pub(super) fn gives_only_data(&self, function: At<'a>) -> bool {
+        self.gives(function, &mut Look::default()) == Gives::Data
     }
 
     fn gives(&self, (file, maker): At<'a>, look: &mut Look<'a>) -> Gives {
@@ -262,7 +270,13 @@ impl<'a> Scanner<'a> {
                     let mut more = match given {
                         Gives::Function => return Gives::Function,
                         Gives::Data => vec![],
-                        Gives::Argument => self.passed_on(file, value, function),
+                        Gives::Argument => {
+                            let mut more = self.passed_on(file, value, function);
+                            // `open(run).timeout(100)`: what `open` gives, with a limit.
+                            let object = lang.member(function).map(|(object, _)| object);
+                            more.extend(object.filter(|of| of.is(lang.call_types())));
+                            more
+                        }
                         Gives::Result => {
                             let mut more = Vec::new();
                             for given in lang.call_args(value) {
@@ -400,15 +414,6 @@ impl<'a> Scanner<'a> {
     /// `: Config` for an `interface Config { .. }` of the worker. Not the `-> str` of Python: no
     /// compiler checks it.
     fn states_data(&self, file: usize, function: N<'a>) -> bool {
-        const HOLDERS: [&str; 7] = [
-            "Array",
-            "Date",
-            "Map",
-            "ReadonlyArray",
-            "Record",
-            "Set",
-            "z.infer",
-        ];
         let lang = self.langs[file];
         let Some(stated) = function.field("return_type") else {
             return false;
@@ -418,14 +423,34 @@ impl<'a> Scanner<'a> {
         if lang != Lang::JavaScript || returned.iter().any(|of| of.kind() == "as_expression") {
             return false;
         }
+        self.is_data_type(stated, false)
+    }
+
+    /// The type of TypeScript is the one of no function. `with_parts`: and it does not name a
+    /// function for its parts, as `Put[]` and `Record<string, Put>` do. `any[]` is no such type.
+    pub(super) fn is_data_type(&self, stated: N<'a>, with_parts: bool) -> bool {
+        const HOLDERS: [&str; 7] = [
+            "Array",
+            "Date",
+            "Map",
+            "ReadonlyArray",
+            "Record",
+            "Set",
+            "z.infer",
+        ];
         let mut names = HashSet::new();
-        let mut todo = vec![stated];
-        while let Some(stated) = todo.pop() {
+        // Each type, and if it is the one of a part.
+        let mut todo = vec![(stated, false)];
+        while let Some((stated, is_part)) = todo.pop() {
             let parts = stated.named_without(&["comment"]);
+            let given = stated.field("type_arguments");
+            let given = given.map(|given| given.named_without(&["comment"]));
+            let of = |parts: Vec<N<'a>>, is_part| parts.into_iter().map(move |of| (of, is_part));
             match stated.kind() {
+                "array_type" | "tuple_type" if with_parts => todo.extend(of(parts, true)),
                 "array_type" | "literal_type" | "template_literal_type" | "tuple_type" => {}
                 "predefined_type" => {
-                    if ["any", "object", "unknown"].contains(&stated.text().as_str()) {
+                    if !is_part && ["any", "object", "unknown"].contains(&stated.text().as_str()) {
                         return false;
                     }
                 }
@@ -433,31 +458,36 @@ impl<'a> Scanner<'a> {
                 | "intersection_type"
                 | "parenthesized_type"
                 | "type_annotation"
-                | "type_arguments"
-                | "union_type" => todo.extend(parts),
+                | "union_type" => todo.extend(of(parts, is_part)),
                 "interface_body" | "object_type" => {
                     if parts.iter().any(|part| part.kind() == "call_signature") {
                         return false;
                     }
                 }
                 "generic_type" => match text(stated.field("name")).as_str() {
-                    "Promise" => todo.extend(stated.field("type_arguments")),
-                    name if HOLDERS.contains(&name) => {}
+                    "Promise" => todo.extend(of(given.unwrap_or_default(), is_part)),
+                    "z.infer" => {}
+                    name if HOLDERS.contains(&name) => {
+                        let given = given.filter(|_| with_parts).unwrap_or_default();
+                        todo.extend(of(given, true));
+                    }
                     _ => return false,
                 },
                 "type_identifier" => {
                     let name = stated.text();
                     let declared = self.declared_types().get(&name);
-                    if HOLDERS.contains(&name.as_str()) || !names.insert(name) {
+                    if HOLDERS.contains(&name.as_str()) || !names.insert((name, is_part)) {
                         continue;
                     }
                     let Some(declared) = declared else {
                         return false;
                     };
-                    for of in declared {
-                        todo.extend(of.field("body").or(of.field("value")));
-                        let parts = of.named_without(&["comment"]).into_iter();
-                        todo.extend(parts.filter(|part| part.kind() == "extends_type_clause"));
+                    for named in declared {
+                        let body = named.field("body").or(named.field("value"));
+                        let mut parts = named.named_without(&["comment"]);
+                        parts.retain(|part| part.kind() == "extends_type_clause");
+                        parts.extend(body);
+                        todo.extend(of(parts, is_part));
                     }
                 }
                 _ => return false,

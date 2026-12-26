@@ -4136,6 +4136,13 @@ impl IIIClient {
                 call.waiting_id = Some(*id);
             }
         }
+        // Its streams stay the caller's if it is not queued. Looked up now: the
+        // receiver, if in this process, can have the call before `enqueue`
+        // returns, and the refs are its own from then on.
+        let passed_on = match &message {
+            Message::InvokeFunction { data, .. } => Some(crate::streams::PassedOn::of(data)),
+            _ => None,
+        };
         if let Some(publication) = registration {
             let PolicyPublication { entry, epoch, .. } = &publication;
             let functions = self.functions();
@@ -4160,8 +4167,8 @@ impl IIIClient {
         } else {
             self.enqueue(envelope, deadline.is_some())?;
         }
-        if let Message::InvokeFunction { data, .. } = &message {
-            crate::streams::mark_transferred(data);
+        if let Some(passed_on) = passed_on {
+            passed_on.transfer();
         }
         Ok(())
     }
@@ -7758,6 +7765,183 @@ mod nodelay_tests {
     #[tokio::test]
     async fn worker_socket_keeps_nagle_when_engine_does_not_advertise_it() {
         assert!(!client_nodelay(None, false).await);
+    }
+}
+
+/// The received refs a call passes on, when their receiver is in this process
+/// and faster than the caller: the queue's waker runs inside the send, before
+/// the caller marks them.
+#[cfg(test)]
+mod passed_on_tests {
+    use std::fmt::Debug;
+    use std::sync::OnceLock;
+    use std::task::{Context, Wake, Waker};
+
+    use futures_util::FutureExt;
+    use serde_json::json;
+
+    use super::*;
+    use crate::protocol::{CallRequest, STREAM_IN_USE};
+    use crate::streams::StreamGuard;
+    use crate::{Dispatch, InputStream, OutputStream};
+
+    type Queue = Arc<Mutex<mpsc::UnboundedReceiver<Outbound>>>;
+
+    struct OnSend(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+    impl Wake for OnSend {
+        fn wake(self: Arc<Self>) {
+            let run = self.0.lock_or_recover().take();
+            if let Some(run) = run {
+                run();
+            }
+        }
+    }
+
+    /// Runs `then` inside the next send, once its message is in the queue.
+    fn on_next_send(queue: &Queue, then: impl FnOnce() + Send + 'static) {
+        let waker = Waker::from(Arc::new(OnSend(Mutex::new(Some(Box::new(then))))));
+        let mut queue = queue.lock_or_recover();
+        while queue.poll_recv(&mut Context::from_waker(&waker)).is_ready() {}
+    }
+
+    fn worker() -> (IIIClient, Queue) {
+        let iii = IIIClient::new("ws://127.0.0.1:0");
+        iii.inner.running.store(true, Ordering::SeqCst);
+        iii.set_connection_state(IIIConnectionState::Connected);
+        let queue = iii.inner.receiver.lock_or_recover().take().unwrap();
+        (iii, Arc::new(Mutex::new(queue)))
+    }
+
+    /// The two refs of an invocation's input.
+    fn refs() -> Value {
+        let end = |direction: &str| json!({ "channel_id": Uuid::new_v4().to_string(), "access_key": "k", "direction": direction });
+        json!({ "in": end("read"), "out": end("write") })
+    }
+
+    /// An invocation that received `payload`, and its streams.
+    struct Invocation {
+        guard: StreamGuard,
+        input: InputStream,
+        output: OutputStream,
+    }
+
+    impl Invocation {
+        fn of(iii: &IIIClient, payload: &Value) -> Self {
+            let guard = StreamGuard::new(false);
+            guard.track_input(iii, payload);
+            Self {
+                guard,
+                input: serde_json::from_value(payload["in"].clone()).unwrap(),
+                output: serde_json::from_value(payload["out"].clone()).unwrap(),
+            }
+        }
+
+        /// Whether its input, and its output, count as sent on.
+        fn sent(&self) -> (bool, bool) {
+            let sent = |stream: &dyn Debug| format!("{stream:?}").contains("forwarded");
+            (sent(&self.input), sent(&self.output))
+        }
+    }
+
+    impl Drop for Invocation {
+        fn drop(&mut self) {
+            self.guard.settle(&Err(Error::Handler("done".into())));
+        }
+    }
+
+    fn pass_on(iii: &IIIClient, payload: &Value) -> Result<Value, Error> {
+        iii.call(
+            CallRequest::new("st::next", payload.clone())
+                .dispatch(Dispatch::Remote)
+                .action(CallAction::Void),
+        )
+        .now_or_never()
+        .expect("a void call waits for nothing")
+    }
+
+    #[tokio::test]
+    async fn a_call_marks_its_callers_streams_not_the_receivers() {
+        let ((iii, queue), payload) = (worker(), refs());
+        let caller = Invocation::of(&iii, &payload);
+        let receiver = Arc::new(OnceLock::new());
+        on_next_send(&queue, {
+            let (iii, payload, receiver) = (iii.clone(), payload.clone(), receiver.clone());
+            move || drop(receiver.set(Invocation::of(&iii, &payload)))
+        });
+        pass_on(&iii, &payload).unwrap();
+        assert_eq!(caller.sent(), (true, true));
+        assert_eq!(receiver.get().unwrap().sent(), (false, false));
+    }
+
+    /// The receiver passes the refs on again, all before the first caller
+    /// goes on.
+    #[tokio::test]
+    async fn each_call_of_a_chain_marks_its_own_caller() {
+        let ((iii, queue), payload) = (worker(), refs());
+        let first = Invocation::of(&iii, &payload);
+        let (second, third) = (Arc::new(OnceLock::new()), Arc::new(OnceLock::new()));
+        on_next_send(&queue, {
+            let (iii, queue, payload) = (iii.clone(), queue.clone(), payload.clone());
+            let (second, third) = (second.clone(), third.clone());
+            move || {
+                drop(second.set(Invocation::of(&iii, &payload)));
+                on_next_send(&queue, {
+                    let (iii, payload) = (iii.clone(), payload.clone());
+                    move || drop(third.set(Invocation::of(&iii, &payload)))
+                });
+                pass_on(&iii, &payload).unwrap();
+            }
+        });
+        pass_on(&iii, &payload).unwrap();
+        assert_eq!(first.sent(), (true, true));
+        assert_eq!(second.get().unwrap().sent(), (true, true));
+        let third = third.get().unwrap();
+        assert_eq!(third.sent(), (false, false));
+        // Later, in its turn.
+        pass_on(&iii, &payload).unwrap();
+        assert_eq!(third.sent(), (true, true));
+    }
+
+    #[tokio::test]
+    async fn a_call_that_is_not_queued_leaves_the_streams_with_the_caller() {
+        let ((iii, queue), payload) = (worker(), refs());
+        let caller = Invocation::of(&iii, &payload);
+        iii.inner.running.store(false, Ordering::SeqCst);
+        assert!(matches!(pass_on(&iii, &payload), Err(Error::NotConnected)));
+        assert_eq!(caller.sent(), (false, false));
+        iii.inner.running.store(true, Ordering::SeqCst);
+        queue.lock_or_recover().close();
+        assert!(matches!(pass_on(&iii, &payload), Err(Error::NotConnected)));
+        assert_eq!(caller.sent(), (false, false));
+    }
+
+    #[tokio::test]
+    async fn a_call_with_one_ref_twice_leaves_the_streams_with_the_caller() {
+        let ((iii, queue), payload) = (worker(), refs());
+        let caller = Invocation::of(&iii, &payload);
+        let error = pass_on(&iii, &json!([payload, payload["out"]])).unwrap_err();
+        assert_eq!(error.code(), Some(STREAM_IN_USE));
+        assert!(queue.lock_or_recover().try_recv().is_err());
+        assert_eq!(caller.sent(), (false, false));
+    }
+
+    /// The caller ended and dropped its streams meanwhile: there is nothing
+    /// to mark, and the receiver's streams stay its own.
+    #[tokio::test]
+    async fn a_caller_that_is_gone_leaves_nothing_to_mark() {
+        let ((iii, queue), payload) = (worker(), refs());
+        let caller = Invocation::of(&iii, &payload);
+        let receiver = Arc::new(OnceLock::new());
+        on_next_send(&queue, {
+            let (iii, payload, receiver) = (iii.clone(), payload.clone(), receiver.clone());
+            move || {
+                drop(caller);
+                drop(receiver.set(Invocation::of(&iii, &payload)));
+            }
+        });
+        pass_on(&iii, &payload).unwrap();
+        assert_eq!(receiver.get().unwrap().sent(), (false, false));
     }
 }
 

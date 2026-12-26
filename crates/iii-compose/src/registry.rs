@@ -2881,6 +2881,12 @@ pub(crate) enum BinarySymlinks {
     Skip,
 }
 
+/// The install directory of the package that has `program`.
+pub(crate) fn package_root(program: &Path) -> Option<&Path> {
+    let mut folders = program.ancestors().skip(1);
+    folders.find(|folder| folder.join(INTEGRITY_FILE).is_file())
+}
+
 /// Finds the native executable inside an install directory.
 fn installed_binary(install_dir: &Path) -> Option<PathBuf> {
     package_binary(install_dir, BinarySymlinks::Follow)

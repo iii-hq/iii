@@ -331,6 +331,10 @@ function id is the worker's name and the handler's name.
         ```text
         iii: Fn: the handler is a function literal (main.init.func1), so Fn cannot infer its id: set RegisterFunctionOptions.FunctionID
         ```
+
+        The package that `iii build` makes of a Go worker with `deploy: binary` has only the program,
+        with no `iii.worker.yaml` to read the worker name from: each of its functions needs
+        `FunctionID`.
       </Tab>
     </Tabs>
 

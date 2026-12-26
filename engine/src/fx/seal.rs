@@ -44,6 +44,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use dashmap::try_result::TryResult;
 use iii_fx_policy::EarnedGrade;
 use iii_sandbox_contract::{
     ADAPTER_INFO_SUFFIX, ContentDigest, ControlSecret, FX_BREACH_NOT_PERSISTED, FX_SEAL_FORBIDDEN,
@@ -747,9 +748,24 @@ pub(crate) fn uses_own_connection(function_id: &str) -> bool {
     )
 }
 
+/// The owner of a function, from `function_owners`: `None` when the reader does not wait and
+/// its shard is locked.
+type ReadOwner<'a> =
+    &'a dyn Fn(&(String, String)) -> Option<Option<(Uuid, crate::engine::InvocationKind)>>;
+
+/// The function that makes the prefix of `function_id` one of an adapter in `namespace`.
+fn adapter_info(namespace: &str, function_id: &str) -> Option<(String, String)> {
+    let (prefix, _) = function_id.split_once("::")?;
+    Some((
+        namespace.to_owned(),
+        format!("{prefix}::{ADAPTER_INFO_SUFFIX}"),
+    ))
+}
+
 impl Engine {
     /// Whether a connection bound to `bond` may reach `function_id` in `requested_ns`.
-    /// Must not run under a lock of the function registry: it reads `function_owners`.
+    /// Must not run under a lock of the function registry or of the observers: it waits for
+    /// `function_owners` (see [`Self::try_sealed_allows`]).
     ///
     /// Open: [`SEALED_ENGINE_FUNCTIONS`] in `default`, and the functions that worker
     /// connections registered in the bound namespace. Closed: everything else, and in
@@ -761,32 +777,61 @@ impl Engine {
         requested_ns: Option<&str>,
         function_id: &str,
     ) -> bool {
+        self.sealed_allows_by(bond, requested_ns, function_id, &|key| {
+            Some(self.function_owners.get(key).map(|owner| *owner))
+        })
+        .unwrap_or(false)
+    }
+
+    /// As [`Self::sealed_allows`] without waiting, for a caller that holds a lock a release
+    /// waits for: `None` when a shard of `function_owners` that the answer needs is locked.
+    pub(crate) fn try_sealed_allows(
+        &self,
+        bond: &SealBond,
+        requested_ns: Option<&str>,
+        function_id: &str,
+    ) -> Option<bool> {
+        self.sealed_allows_by(bond, requested_ns, function_id, &|key| match self
+            .function_owners
+            .try_get(key)
+        {
+            TryResult::Present(owner) => Some(Some(*owner)),
+            TryResult::Absent => Some(None),
+            TryResult::Locked => None,
+        })
+    }
+
+    fn sealed_allows_by(
+        &self,
+        bond: &SealBond,
+        requested_ns: Option<&str>,
+        function_id: &str,
+        owner_of: ReadOwner<'_>,
+    ) -> Option<bool> {
         let namespace = requested_ns.unwrap_or(DEFAULT_NAMESPACE);
         if SEALED_ENGINE_FUNCTIONS.contains(&function_id) {
-            return namespace == DEFAULT_NAMESPACE;
+            return Some(namespace == DEFAULT_NAMESPACE);
         }
         if bond.check {
-            return self.check_allows(bond, namespace, function_id);
+            return self.check_allows(bond, namespace, function_id, owner_of);
         }
         // Only a function a worker connection runs: never an HTTP function, which the
         // engine would call from the host.
-        let regular = self
-            .function_owners
-            .get(&(namespace.to_owned(), function_id.to_owned()))
-            .is_some_and(|owner| owner.1 == crate::engine::InvocationKind::Regular);
-        namespace == bond.namespace
-            && !function_id.starts_with(COMPOSE_PREFIX)
-            && regular
-            && !self.is_of_adapter(namespace, function_id)
+        let regular = owner_of(&(namespace.to_owned(), function_id.to_owned()))?
+            .is_some_and(|(_, kind)| kind == crate::engine::InvocationKind::Regular);
+        if namespace != bond.namespace || function_id.starts_with(COMPOSE_PREFIX) || !regular {
+            return Some(false);
+        }
+        match adapter_info(namespace, function_id) {
+            Some(info) => Some(owner_of(&info)?.is_none()),
+            None => Some(true),
+        }
     }
 
     /// Whether `namespace` has an adapter with the prefix of `function_id`.
     fn is_of_adapter(&self, namespace: &str, function_id: &str) -> bool {
-        function_id.split_once("::").is_some_and(|(prefix, _)| {
-            let info = format!("{prefix}::{ADAPTER_INFO_SUFFIX}");
-            self.function_owners
-                .contains_key(&(namespace.to_owned(), info))
-        })
+        adapter_info(namespace, function_id)
+            .is_some_and(|info| self.function_owners.contains_key(&info))
     }
 
     /// What opens a function that [`Self::sealed_allows`] refuses, for its message: a worker of

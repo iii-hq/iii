@@ -212,6 +212,7 @@ where
             service_name: self.service_name.clone(),
             instrumentation_scope_name: Some("tracing".to_string()),
             instrumentation_scope_version: None,
+            sequence: 0,
             observe_depth: crate::observer::InvocationCtx::current_depth(),
         };
 

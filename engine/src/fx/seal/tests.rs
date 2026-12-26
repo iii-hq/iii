@@ -12,6 +12,7 @@ use iii_sandbox_contract::{
     FX_SEAL_UNBOUND, SealBoundary, SealRevokeReason, SealState,
 };
 use serde_json::json;
+use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 
 use super::testing::{self, TestSeal};
@@ -1369,6 +1370,77 @@ async fn a_sealed_observer_stops_when_its_function_becomes_an_adapter_function()
             .is_none_or(|state| *state != ObserverState::Active),
         "{state:?}"
     );
+}
+
+/// The features that a worker declares after its functions registered.
+fn declare_late(guest: &WorkerConnectionHandle) {
+    let features = crate::observer::events::test_support::CURRENT_SDK;
+    let features: Vec<String> = features.iter().map(|f| f.to_string()).collect();
+    assert!(guest.features.set(&features));
+}
+
+/// The SDK runs a function in its process only if the seal opens it.
+#[tokio::test]
+async fn a_late_announcement_asks_the_seal_for_the_local_dispatch() {
+    let engine = Arc::new(engine());
+    let (host, _host_rx) = plain(&engine, "orders").await;
+    let seal = testing::arm(&engine, "orders", "orders", None);
+    let (guest, mut socket) = testing::connect(&engine, &seal).await;
+    register(&engine, &guest, "orders::total").await;
+    register(&engine, &guest, "x::foo").await;
+    register(&engine, &host, "x::adapter::info").await;
+    declare_late(&guest);
+    let observers = &engine.observers;
+    let late = observers.features_declared_late(&engine, &guest, "orders");
+    late.await;
+    let mut announced = Vec::new();
+    while let Ok(message) = socket.try_recv() {
+        if let Some(Message::FunctionRegistered {
+            id, local_dispatch, ..
+        }) = message.into_message()
+        {
+            announced.push((id, local_dispatch));
+        }
+    }
+    announced.sort();
+    let expected = [("orders::total", true), ("x::foo", false)];
+    assert_eq!(
+        announced,
+        expected.map(|(id, local)| (id.to_owned(), local))
+    );
+}
+
+/// The announcement asks the seal who owns the function, as its connection closes and
+/// releases it: neither waits for the other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_announcement_ends_as_the_connection_releases_the_function() {
+    let engine = Arc::new(engine());
+    let seal = testing::arm(&engine, "orders", "orders", None);
+    let (guest, _socket) = testing::connect(&engine, &seal).await;
+    register(&engine, &guest, "orders::total").await;
+    declare_late(&guest);
+    let key = ("orders".to_owned(), "orders::total".to_owned());
+    let (owners, handle) = (engine.function_owners.clone(), Handle::current());
+    let (closing, closed, on) = (engine.clone(), guest.clone(), handle.clone());
+    let released = key.clone();
+    let close = move || {
+        std::thread::spawn(move || on.block_on(closing.cleanup_worker(&closed)));
+        // It has the owner, and waits for the lock that this thread holds.
+        while !owners.try_get(&released).is_locked() {
+            std::thread::yield_now();
+        }
+    };
+    let (ended, end) = std::sync::mpsc::channel();
+    let announcing = engine.clone();
+    std::thread::spawn(move || {
+        crate::observer::interleave::once(close);
+        let observers = &announcing.observers;
+        handle.block_on(observers.features_declared_late(&announcing, &guest, "orders"));
+        ended.send(()).unwrap();
+    });
+    let ended = tokio::task::spawn_blocking(move || end.recv_timeout(Duration::from_secs(10)));
+    ended.await.unwrap().expect("both end");
+    assert!(engine.functions.get("orders", &key.1).is_none());
 }
 
 /// An adapter that registers after the creation checks and before the publish is scanned

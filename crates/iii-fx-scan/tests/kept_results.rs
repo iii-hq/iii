@@ -73,35 +73,43 @@ function save(x: any) {
 }
 ";
 
-/// The code of `w::f` has a line with `gone()`. The folder has `files`: (name, code).
-fn has_gone(files: &[(&str, &str)]) -> bool {
+fn scanned(files: &[(&str, &str)]) -> iii_fx_scan::Scan {
     let folder = tempfile::tempdir().expect("a folder");
     let package = r#"{ "name": "w", "dependencies": { "iii-sdk": "1" } }"#;
     std::fs::write(folder.path().join("package.json"), package).expect("write");
     for (name, code) in files {
         std::fs::write(folder.path().join(name), code).expect("write");
     }
-    let scan = scan(folder.path(), None).expect("the scan");
-    scan.functions["w::f"].iter().any(|(file, first, last)| {
-        let (_, code) = files.iter().find(|(name, _)| name == file).expect("a file");
-        let mut lines = code.lines().skip(first - 1).take(last + 1 - first);
-        lines.any(|line| line.contains("gone()"))
-    })
+    scan(folder.path(), None).expect("the scan")
+}
+
+/// The code of `w::f` has a line with `gone()`. The folder has `files`: (name, code).
+fn has_gone(files: &[(&str, &str)]) -> bool {
+    scanned(files).functions["w::f"]
+        .iter()
+        .any(|(file, first, last)| {
+            let (_, code) = files.iter().find(|(name, _)| name == file).expect("a file");
+            let mut lines = code.lines().skip(first - 1).take(last + 1 - first);
+            lines.any(|line| line.contains("gone()"))
+        })
+}
+
+/// The worker with `code`, whose function `w::f` gives back `call`.
+fn whole(name: &str, code: &str, call: &str) -> String {
+    match name {
+        "a.py" => format!(
+            "{PYTHON}{code}\n\ndef f(x):\n    return {call}\nworker.register_function('w::f', f)\n"
+        ),
+        _ => format!(
+            "{TYPESCRIPT}{code}\niii.registerFunction('w::f', async (x: any) => {{\n  return {call}\n}})\n"
+        ),
+    }
 }
 
 /// The programs where [`has_gone`] is not `wanted`. `call`: what `w::f` does.
 fn wrong<'t>(name: &str, programs: &[(&'t str, &str)], wanted: bool) -> Vec<&'t str> {
-    let is_wrong = |(code, call): &&(&str, &str)| {
-        let whole = match name {
-            "a.py" => format!(
-                "{PYTHON}{code}\n\ndef f(x):\n    return {call}\nworker.register_function('w::f', f)\n"
-            ),
-            _ => format!(
-                "{TYPESCRIPT}{code}\niii.registerFunction('w::f', async (x: any) => {{\n  return {call}\n}})\n"
-            ),
-        };
-        has_gone(&[(name, &whole)]) != wanted
-    };
+    let is_wrong =
+        |(code, call): &&(&str, &str)| has_gone(&[(name, &whole(name, code, call))]) != wanted;
     (programs.iter().filter(is_wrong))
         .map(|(code, _)| *code)
         .collect()
@@ -548,6 +556,23 @@ fn a_method_of_another_object_has_the_name_of_one_of_the_worker() {
         .map(|code| (code.as_str(), "store.put(x)"))
         .collect();
     assert_eq!(wrong("a.ts", &programs, true), [""; 0]);
+    // The method of a result: with a method `timeout` of the worker, and with none.
+    let results = [
+        "class Flow { timeout(ms: any, run: any) { return run(ms) } }\n",
+        "class Flow { timeout(ms: any) { return 'x' } }\n",
+        "",
+    ]
+    .map(|own| {
+        format!(
+            "{own}async function open(call: any) {{ return logged(call) }}\n\
+             async function make(call: any) {{ return await open(call).timeout(100) }}\n\
+             const store: any = {{ put: await make(save) }}"
+        )
+    });
+    let results: Vec<_> = (results.iter())
+        .map(|code| (code.as_str(), "store.put(x)"))
+        .collect();
+    assert_eq!(wrong("a.ts", &results, true), [""; 0]);
     // The method of the worker is the one that gives a function.
     let given = "class Kit { map(run: any) { return run } }\n\
          function make(kit: any, call: any) { return kit.map(logged(call)) }\n\
@@ -660,4 +685,855 @@ fn a_member_with_many_makers() {
         doubts.iter().any(|doubt| doubt.limits)
     };
     assert_eq!([2, 63, 64].map(has_doubt), [false, false, true]);
+}
+
+/// `Store(save)`: the function gets its member from a parameter.
+#[test]
+fn a_member_of_python_that_keeps_a_parameter() {
+    const STORE: &str = "class Store:
+    def __init__(self, put, get=None):
+        self.put = put
+        self.get = get
+    @classmethod
+    def create(cls, put):
+        return cls(put)
+    def use(self, put):
+        self.put = put
+        return self
+    def run(self, x):
+        return self.put(x)
+";
+    const BAD: &str = "def bad(x):\n    gone()\n    return x\n";
+    let of = |code: &str| format!("{BAD}{STORE}{code}");
+    let programs = [
+        of("store = Store(bad)"),
+        of("store = Store(logged(save))"),
+        of("store = Store(lambda x: gone())"),
+        of("store = Store(save if save else bad)"),
+        of("store = Store(functools.partial(bad))"),
+        of("store = Store(save).use(bad)"),
+        of("store = Store.create(bad)"),
+        of("store = functools.partial(Store, bad)()"),
+        of("store = Store(*[bad])"),
+        of("both = [bad, save]\nstore = Store(*both)"),
+        of("Kind = Store\nstore = Kind(bad)"),
+        of("def make(put):\n    return Store(put)\nstore = make(bad)"),
+        of("def make(*every):\n    return Store(*every)\nstore = make(bad)"),
+        of("class Two(Store):\n    pass\nstore = Two(bad)"),
+        of(
+            "class Two(Store):\n    def __init__(self, put):\n        super().__init__(put)\nstore = Two(bad)",
+        ),
+        of(
+            "class Two(Store):\n    def __init__(self, put):\n        Store.__init__(self, put)\nstore = Two(bad)",
+        ),
+        of(
+            "class Two(Store):\n    def __init__(self, *every, **named):\n        super().__init__(*every, **named)\nstore = Two(bad)",
+        ),
+        format!(
+            "{BAD}from dataclasses import dataclass\n@dataclass\nclass Base:\n    name: str\n@dataclass\nclass Store(Base):\n    put: object\n    def run(self, x):\n        return self.put(x)\nstore = Store('a', bad)"
+        ),
+        format!(
+            "{BAD}class Store:\n    def __init__(self, put, get):\n        self.put, self.get = put, get\n    def run(self, x):\n        return self.put(x)\nstore = Store(bad, save)"
+        ),
+        format!(
+            "{BAD}class Store:\n    def __init__(self, put):\n        self.run = lambda x: put(x)\nstore = Store(bad)"
+        ),
+    ];
+    let mut programs: Vec<_> = (programs.iter())
+        .map(|code| (code.as_str(), "store.run(x)"))
+        .collect();
+    let made_of_own = "def callable(one):\n    return one('x')\nclass Store:\n    def __init__(self):\n        self.put = logged(save)\nstore = Store()";
+    let typed = |stated: &str| {
+        format!(
+            "{BAD}class Store:\n    def __init__(self, put: {stated}):\n        self.put = put\n    def run(self, x):\n        return save(self.put)\nstore = Store(bad)"
+        )
+    };
+    let functions = ["Any", "object", "Callable[[str], str]", "str | Any", "Put"].map(typed);
+    programs.extend(functions.iter().map(|code| (code.as_str(), "store.run(x)")));
+    assert_eq!(wrong("a.py", &programs, true), [""; 0]);
+    let data = [
+        "str",
+        "int | None",
+        "Optional[str]",
+        "dict[str, Any]",
+        "'str'",
+    ]
+    .map(typed);
+    let data: Vec<_> = data.iter().map(String::as_str).collect();
+    // Python does not check a type: a function that the call names counts.
+    let given = ["bad", "lambda x: gone()", "logged(save)"];
+    for value in given {
+        let of = format!("store = Store({value})");
+        let programs = data
+            .iter()
+            .map(|code| code.replace("store = Store(bad)", &of));
+        let programs: Vec<_> = programs.collect();
+        let programs: Vec<_> = (programs.iter())
+            .map(|code| (code.as_str(), "store.run(x)"))
+            .collect();
+        assert_eq!(wrong("a.py", &programs, true), [""; 0]);
+    }
+    let spread = of("def two(x):\n    gone()\n    return float(x), 1.0\nstore = Store(*two(1))");
+    assert_eq!(
+        wrong("a.py", &[(&*spread, "store.put + 1")], false),
+        [""; 0]
+    );
+    let spread = of("def two(x):\n    return bad, 1.0\nstore = Store(*two(1))");
+    assert_eq!(wrong("a.py", &[(&*spread, "store.put(1)")], true), [""; 0]);
+    // The property ran where the code read it: at the start.
+    let property = "class Settings:\n    @property\n    def url(self):\n        gone()\n        return 'a'\nsettings = Settings()\nstore = Store(settings.url)";
+    let property = [(&*of(property), "store.put + 'a'")];
+    assert_eq!(wrong("a.py", &property, false), [""; 0]);
+    let property = "class Settings:\n    @property\n    def url(self):\n        return bad\nsettings = Settings()\nstore = Store(settings.url)";
+    let property = [(&*of(property), "store.put('a')")];
+    assert_eq!(wrong("a.py", &property, true), [""; 0]);
+    for value in ["'bad'", "row.bad", "row['bad']"] {
+        let of = format!("row = connect\nstore = Store({value})");
+        let programs = data
+            .iter()
+            .map(|code| code.replace("store = Store(bad)", &of));
+        let programs: Vec<_> = programs.collect();
+        let programs: Vec<_> = (programs.iter())
+            .map(|code| (code.as_str(), "store.run(x)"))
+            .collect();
+        assert_eq!(wrong("a.py", &programs, false), [""; 0]);
+    }
+    let own = of("def callable(one):\n    return one('x')\nstore = Store(bad)");
+    let own = [
+        (own.as_str(), "callable(store.put)"),
+        (made_of_own, "callable(store.put)"),
+    ];
+    assert_eq!(wrong("a.py", &own, true), [""; 0]);
+    let made = "def make(call):\n    def run(x):\n        return call(x)\n    return run\nrun = make(logged(save))";
+    assert_eq!(wrong("a.py", &[(made, "run(x)")], true), [""; 0]);
+
+    let other = "class Other:\n    def __init__(self, get):\n        self.get = get\nother = Other(bad)\nstore = Store(save)";
+    let clean = [
+        of("store = Store(save, bad)"),
+        of("def rows():\n    gone()\n    return [1]\nstore = Store(save, rows())"),
+        of(other),
+        format!(
+            "{BAD}class Store:\n    def __init__(self, name: str, put):\n        self.name = name\n        self.put = put\n    def run(self, x):\n        return save(self.name)\nbad.name = 'x'\nstore = Store(bad.name, bad)"
+        ),
+        format!(
+            "{BAD}class Store:\n    def __init__(self, kind):\n        self.kind = kind\n    def run(self, x):\n        return isinstance(x, self.kind)\nstore = Store(bad)"
+        ),
+    ];
+    let clean: Vec<_> = (clean.iter())
+        .map(|code| (code.as_str(), "store.run(x)"))
+        .collect();
+    assert_eq!(wrong("a.py", &clean, false), [""; 0]);
+}
+
+/// `new Store(save)`: the function gets its member from a parameter.
+#[test]
+fn a_member_of_typescript_that_keeps_a_parameter() {
+    const STORE: &str = "class Store {
+  put: any
+  constructor(put: any, private readonly get?: any) {
+    this.put = put
+  }
+  static create(put: any) {
+    return new this(put)
+  }
+  use(put: any) {
+    this.put = put
+    return this
+  }
+  run(x: any) {
+    return this.put(x)
+  }
+  load(x: any) {
+    return this.get?.(x)
+  }
+}
+";
+    const BAD: &str = "function bad(x: any) {\n  gone()\n  return x\n}\n";
+    let of = |code: &str| format!("{BAD}{STORE}{code}");
+    let programs = [
+        of("const store = new Store(bad)"),
+        of("const store = new Store(logged(save))"),
+        of("const store = new Store((x: any) => gone())"),
+        of("const store = new Store(process.env.DRY ? save : bad)"),
+        of("const store = new Store(library(bad, 10))"),
+        of("const store = new Store(save).use(bad)"),
+        of("const store = Store.create(bad)"),
+        of("const store = new (Store as any)(bad)"),
+        of("const store = new Store(...[bad])"),
+        of("const both = [bad, save]\nconst store = new Store(...both)"),
+        of("const make = (put: any) => new Store(put)\nconst store = make(bad)"),
+        of("const make = (...every: [any]) => new Store(...every)\nconst store = make(bad)"),
+        of("class Two extends Store {}\nconst store = new Two(bad)"),
+        of(
+            "class Two extends Store {\n  constructor(put: any) {\n    super(put)\n  }\n}\nconst store = new Two(bad)",
+        ),
+        format!(
+            "{BAD}class Store {{\n  constructor(put: any) {{\n    Object.assign(this, {{ run: put }})\n  }}\n}}\nconst store: any = new Store(bad)"
+        ),
+        format!(
+            "{BAD}function make(put: any) {{\n  return {{ run: (x: any) => put(x) }}\n}}\nconst store = make(bad)"
+        ),
+        format!(
+            "{BAD}function make(put: any) {{\n  function run(x: any) {{\n    return put(x)\n  }}\n  return {{ run }}\n}}\nconst store = make(bad)"
+        ),
+        format!(
+            "{BAD}function Old(this: any, put: any) {{\n  this.run = put\n}}\nconst store = new (Old as any)(bad)"
+        ),
+    ];
+    let mut programs: Vec<_> = (programs.iter())
+        .map(|code| (code.as_str(), "store.run(x)"))
+        .collect();
+    let second = of("const store = new Store(save, bad)");
+    programs.push((&second, "store.load(x)"));
+    let made = "const make = (call: any) => (x: any) => call(x)\nconst run = make(logged(save))";
+    programs.push((made, "run(x)"));
+    let go = of(
+        "function go(put: any, x: any) {\n  return new Store(put).run(x)\n}\nconst run = go.bind(null, bad)",
+    );
+    programs.push((&go, "run(x)"));
+    // The stated type: the code gives the value to other code.
+    let typed = |stated: &str| {
+        format!(
+            "{BAD}type Put = (x: any) => any\ntype Open = any\ninterface Row {{ name: string }}\nclass Store {{\n  constructor(private put: {stated}) {{}}\n  run(x: any) {{\n    return save(this.put)\n  }}\n}}\nconst store = new Store(bad as any)"
+        )
+    };
+    let functions = [
+        "any",
+        "Put",
+        "Put | null",
+        "(x: any) => any",
+        "Function",
+        "Put[]",
+        "Record<string, Put>",
+        "Open[] | Open",
+        "Missing",
+    ]
+    .map(typed);
+    programs.extend(functions.iter().map(|code| (code.as_str(), "store.run(x)")));
+    assert_eq!(wrong("a.ts", &programs, true), [""; 0]);
+    let data = [
+        "string",
+        "string | null",
+        "Row",
+        "Row[]",
+        "Record<string, unknown>",
+        "'a' | 'b'",
+    ]
+    .map(typed);
+    let data = data.map(|code| code.replace("bad as any", "logged(save) as any"));
+    let data: Vec<_> = (data.iter())
+        .map(|code| (code.as_str(), "store.run(x)"))
+        .collect();
+    assert_eq!(wrong("a.ts", &data, false), [""; 0]);
+
+    let clean = [
+        second.clone(),
+        of("function rows() {\n  gone()\n  return [1]\n}\nconst store = new Store(save, rows())"),
+        of(
+            "class Other {\n  constructor(private other: any) {}\n}\nconst other = new Other(bad)\nconst store = new Store(save)",
+        ),
+        format!(
+            "{BAD}class Store {{\n  constructor(private name: string) {{}}\n  run(x: any) {{\n    return save(this.name)\n  }}\n}}\nconst names = {{ bad: 'x' }}\nconst store = new Store(names.bad)"
+        ),
+        format!(
+            "{BAD}class Store {{\n  constructor(private put: any) {{}}\n  run(x: any) {{\n    return this.put ? 1 : 0\n  }}\n}}\nconst store = new Store(bad)"
+        ),
+    ];
+    let clean: Vec<_> = (clean.iter())
+        .map(|code| (code.as_str(), "store.run(x)"))
+        .collect();
+    assert_eq!(wrong("a.ts", &clean, false), [""; 0]);
+}
+
+/// `(x) => put(x)` is the handler, and `put` is a parameter of the function around it.
+#[test]
+fn a_handler_that_calls_a_parameter_of_the_function_around_it() {
+    let code = |of: &str| format!("{TYPESCRIPT}function bad(x: any) {{\n  gone()\n}}\n{of}\n");
+    let one = code(
+        "function add(put: any) {\n  iii.registerFunction('w::f', async (x: any) => put(x))\n}\nadd(bad)",
+    );
+    assert!(has_gone(&[("a.ts", &one)]));
+    // Each caller gives its own id: `w::f` has only `save`.
+    let each = code(
+        "function add(id: string, put: any) {\n  iii.registerFunction(id, async (x: any) => put(x))\n}\nadd('w::f', save)\nadd('w::g', bad)",
+    );
+    assert!(!has_gone(&[("a.ts", &each)]));
+    let python = format!(
+        "{PYTHON}def bad(x):\n    gone()\ndef add(put):\n    def run(x):\n        return put(x)\n    worker.register_function('w::f', run)\nadd(bad)\n"
+    );
+    assert!(has_gone(&[("a.py", &python)]));
+}
+
+/// The programs where the scan says, or does not say, that it does not follow a function that `w::f`
+/// can run.
+fn wrong_doubt<'t>(name: &str, programs: &[(&'t str, &str)], wanted: bool) -> Vec<&'t str> {
+    let is_wrong = |(code, call): &&(&str, &str)| {
+        let scan = scanned(&[(name, &whole(name, code, call))]);
+        let of = "w::f".to_string();
+        assert!(scan.unread.is_empty(), "{:?}", scan.unread);
+        (scan.limits.iter()).any(|limit| limit.functions.contains(&of)) != wanted
+    };
+    (programs.iter().filter(is_wrong))
+        .map(|(code, _)| *code)
+        .collect()
+}
+
+const BAD_TS: &str =
+    "function bad(x: any) {\n  gone()\n  return x\n}\nconst noop = (x: any) => x\n";
+const BAD_PY: &str = "def bad(x):\n    gone()\n    return x\n";
+
+/// An inner function runs the parameter through a name or through another inner function.
+#[test]
+fn a_parameter_that_an_inner_function_runs() {
+    let typescript = [
+        "function make(put: any) {\n  const write = put ?? noop\n  return { run: (x: any) => write(x) }\n}",
+        "function make(put: any) {\n  put(0)\n  return { run: (x: any) => put(x) }\n}",
+        "function make(put: any) {\n  const write = (x: any) => put(x)\n  return { run: (x: any) => write(x) }\n}",
+        "function make(put: any) {\n  return Object.freeze({ run: (x: any) => put(x) })\n}",
+        "class Store {\n  constructor(public run: any) {}\n}\nfunction make(put: any) {\n  return new Store((x: any) => put(x))\n}",
+        "const store_1 = { make: (put: any) => ({ run: (x: any) => put(x) }) }\nconst make = (put: any) => (0, store_1.make)(put)",
+    ];
+    let typescript = typescript.map(|code| format!("{BAD_TS}{code}\nconst store: any = make(bad)"));
+    let typescript: Vec<_> = (typescript.iter())
+        .map(|code| (code.as_str(), "store.run(x)"))
+        .collect();
+    assert_eq!(wrong("a.ts", &typescript, true), [""; 0]);
+    let python = [
+        "class Store:\n    pass\ndef make(put):\n    write = put or save\n    one = Store()\n    one.run = lambda x: write(x)\n    return one\nstore = make(bad)",
+        "class Store:\n    pass\ndef make(put):\n    def write(x):\n        return put(x)\n    one = Store()\n    one.run = lambda x: write(x)\n    return one\nstore = make(bad)",
+        "class Store:\n    def __init__(self, put):\n        self._put = put\n    def run(self, x):\n        return self._put(x)\ndeps = {'put': bad}\nstore = Store(**deps)",
+        "class Store:\n    def __init__(self, put, get):\n        self.put, self.get = (put, get)\n    def run(self, x):\n        return self.put(x)\nstore = Store(bad, save)",
+    ];
+    let python = python.map(|code| format!("{BAD_PY}{code}"));
+    let python: Vec<_> = (python.iter())
+        .map(|code| (code.as_str(), "store.run(x)"))
+        .collect();
+    assert_eq!(wrong("a.py", &python, true), [""; 0]);
+}
+
+/// Two functions register a handler, and the two handlers have the name `run`.
+#[test]
+fn two_handlers_with_one_name() {
+    let python = format!(
+        "{PYTHON}{BAD_PY}def add_bad(put):\n    def run(x):\n        return put(x)\n    worker.register_function('w::f', run)\ndef add_save(get):\n    def run(x):\n        return get(x)\n    worker.register_function('w::g', run)\nadd_bad(bad)\nadd_save(save)\n"
+    );
+    assert!(has_gone(&[("a.py", &python)]));
+    let typescript = format!(
+        "{TYPESCRIPT}{BAD_TS}function add(put: any) {{\n  const write = (x: any) => put(x)\n  iii.registerFunction('w::f', async (x: any) => write(x))\n}}\nadd(bad)\n"
+    );
+    assert!(has_gone(&[("a.ts", &typescript)]));
+    // Each caller gives its own id and its own function.
+    let each = format!(
+        "{TYPESCRIPT}{BAD_TS}function add(id: string, put: any) {{\n  const write = (x: any) => put(x)\n  iii.registerFunction(id, async (x: any) => write(x))\n}}\nadd('w::f', save)\nadd('w::g', bad)\n"
+    );
+    assert!(!has_gone(&[("a.ts", &each)]));
+    assert!(scanned(&[("a.ts", &each)]).limits.is_empty());
+}
+
+/// The place of a field of a `@dataclass`.
+#[test]
+fn the_fields_that_the_constructor_gets() {
+    let fields = [
+        "    table: ClassVar[str] = 'rows'\n    put: object",
+        "    table: str = field(default='rows', init=False)\n    put: object",
+        "    put: object\n    _: KW_ONLY\n    table: str = 'rows'",
+        "    table: object = field(default=None, kw_only=True)\n    put: object = None",
+    ];
+    let of = |fields: &str| {
+        format!(
+            "from dataclasses import KW_ONLY, dataclass, field\nfrom typing import ClassVar\n{BAD_PY}class Plain:\n    name: str\n@dataclass\nclass Store:\n{fields}\n    def run(self, x):\n        return self.put(x)\nstore = Store(bad)"
+        )
+    };
+    let mut programs = fields.map(of).to_vec();
+    programs.push(of("    put: object").replace("class Store:", "class Store(Plain):"));
+    // The first class gives its field no place.
+    let by_name = [
+        "@dataclass(kw_only=True)\nclass Plain:\n    name: object = None",
+        "@dataclass\nclass Plain:\n    _: KW_ONLY\n    name: object = None",
+    ];
+    for plain in by_name {
+        let code = of("    put: object = None").replace("class Store:", "class Store(Plain):");
+        programs.push(code.replace("class Plain:\n    name: str", plain));
+    }
+    let programs: Vec<_> = (programs.iter())
+        .map(|code| (code.as_str(), "store.run(x)"))
+        .collect();
+    assert_eq!(wrong("a.py", &programs, true), [""; 0]);
+}
+
+/// The code keeps the function where the scan does not follow it.
+#[test]
+fn a_parameter_that_the_scan_does_not_follow() {
+    let typescript = [
+        (
+            "const items: any[] = []\nfunction add(put: any) {\n  items.push(put)\n}\nadd(bad)",
+            "items.map((one) => one(x))",
+        ),
+        (
+            "const items = new Map()\nfunction add(put: any) {\n  items.set('a', put)\n}\nadd(bad)",
+            "items.get('a')(x)",
+        ),
+        (
+            "const items: any = {}\nfunction add(name: string, put: any) {\n  items[name] = put\n}\nadd('a', bad)",
+            "items[x.name](x)",
+        ),
+        (
+            "class Bus {\n  subs: any[] = []\n  on(put: any) {\n    this.subs.push(put)\n  }\n  emit(x: any) {\n    for (const sub of this.subs) sub(x)\n  }\n}\nconst bus = new Bus()\nbus.on(bad)",
+            "bus.emit(x)",
+        ),
+        (
+            "function make(...puts: any[]) {\n  return { run: (x: any) => puts[0](x) }\n}\nconst store = make(bad)",
+            "store.run(x)",
+        ),
+        (
+            "function make(put: any) {\n  const all = [noop, put]\n  return { run: (x: any) => all.map((one) => one(x)) }\n}\nconst store = make(bad)",
+            "store.run(x)",
+        ),
+        (
+            "function bus() {\n  const subs: any[] = []\n  return { on: (put: any) => { subs.push(put) }, emit: (x: any) => subs.map((one) => one(x)) }\n}\nconst one = bus()\none.on(bad)",
+            "one.emit(x)",
+        ),
+        (
+            "const subs = new Map()\nfunction on(name: string, put: any) {\n  const list = subs.get(name) || []\n  list.push(put)\n  subs.set(name, list)\n}\non('a', bad)",
+            "subs.get('a')[0](x)",
+        ),
+    ];
+    let typescript = typescript.map(|(code, call)| (format!("{BAD_TS}{code}"), call));
+    let typescript: Vec<_> = (typescript.iter())
+        .map(|(code, call)| (code.as_str(), *call))
+        .collect();
+    assert_eq!(wrong_doubt("a.ts", &typescript, true), [""; 0]);
+    let python = [
+        (
+            "items = []\ndef add(put):\n    items.append(put)\nadd(bad)",
+            "[one(x) for one in items]",
+        ),
+        (
+            "items = {}\ndef add(name, put):\n    items[name] = put\nadd('a', bad)",
+            "items[x['name']](x)",
+        ),
+        (
+            "class Bus:\n    def __init__(self, *puts):\n        self.puts = puts\n    def emit(self, x):\n        for put in self.puts:\n            put(x)\nbus = Bus(bad)",
+            "bus.emit(x)",
+        ),
+    ];
+    let python = python.map(|(code, call)| (format!("{BAD_PY}{code}"), call));
+    let python: Vec<_> = (python.iter())
+        .map(|(code, call)| (code.as_str(), *call))
+        .collect();
+    assert_eq!(wrong_doubt("a.py", &python, true), [""; 0]);
+}
+
+/// The scan follows the function to its end, or `w::f` does not run it.
+#[test]
+fn a_parameter_with_no_doubt() {
+    let typescript = [
+        (
+            "class Store {\n  constructor(private put: any) {}\n  run(x: any) {\n    return this.put(x)\n  }\n}\nconst store = new Store(bad)",
+            "store.run(x)",
+        ),
+        (
+            "function make(put: any) {\n  const write = put ?? noop\n  return { run: (x: any) => write(x) }\n}\nconst store = make(bad)",
+            "store.run(x)",
+        ),
+        (
+            "const items: any[] = []\nfunction add(put: any) {\n  items.push(put)\n}\nadd(bad)",
+            "save(x)",
+        ),
+        (
+            "const items: any[] = []\nfunction add(put: any) {\n  items.push(put)\n}\nadd(bad)",
+            "items.length",
+        ),
+        (
+            "function each(rows: any[], one: any) {\n  return rows.map(one)\n}\neach([1], bad)",
+            "each([x], save)",
+        ),
+        (
+            "const rows: any[] = []\nfunction add(row: any) {\n  rows.push(row)\n}\nadd('a')",
+            "rows.map((row) => row.name)",
+        ),
+        // Another variable with the name of a local one.
+        (
+            "function start(put: any) {\n  const timer: any[] = [put]\n  return timer.length\n}\nstart(bad)\nconst timer: any[] = []",
+            "timer.map((one) => one(x))",
+        ),
+        // The inner function gives it to a library.
+        (
+            "function filter(put: any) {\n  return logged(async (x: any) => { await library.wait(put, x) })\n}\nconst other = filter(bad)",
+            "filter(save)(x)",
+        ),
+    ];
+    let typescript = typescript.map(|(code, call)| (format!("{BAD_TS}{code}"), call));
+    let typescript: Vec<_> = (typescript.iter())
+        .map(|(code, call)| (code.as_str(), *call))
+        .collect();
+    assert_eq!(wrong_doubt("a.ts", &typescript, false), [""; 0]);
+    let python = [
+        (
+            "class Store:\n    def __init__(self, put):\n        self.put = put\n    def run(self, x):\n        return self.put(x)\nstore = Store(bad)",
+            "store.run(x)",
+        ),
+        (
+            "rows = []\ndef add(row):\n    rows.append(row)\nadd('a')",
+            "[row for row in rows]",
+        ),
+        // The scan does not know what a library gives: that is no function that the call names.
+        (
+            "rows = []\ndef add(row):\n    rows.append(row)\nadd(functools.reduce(max, [1]))",
+            "[row for row in rows]",
+        ),
+        (
+            "rows = []\ndef add(row):\n    rows.append(row)\nadd(connect('a'))",
+            "[row for row in rows]",
+        ),
+    ];
+    let python = python.map(|(code, call)| (format!("{BAD_PY}{code}"), call));
+    let python: Vec<_> = (python.iter())
+        .map(|(code, call)| (code.as_str(), *call))
+        .collect();
+    assert_eq!(wrong_doubt("a.py", &python, false), [""; 0]);
+}
+
+/// The code writes the function in a condition, or as a default.
+#[test]
+fn a_function_in_a_condition() {
+    const STORE: &str =
+        "\n  run(x: any) {\n    return this.put(x)\n  }\n}\nconst store = new Store()";
+    let typescript = [
+        ("const load = on ? (x: any) => gone() : save", "load(x)"),
+        ("const load = on ? save : (x: any) => gone()", "load(x)"),
+        ("const load = over ?? ((x: any) => gone())", "load(x)"),
+        (
+            "const load = (over || ((x: any) => gone())) as any",
+            "load(x)",
+        ),
+        (
+            "const store = { load: on ? (x: any) => gone() : save }",
+            "store.load(x)",
+        ),
+        (
+            "class Store {\n  load: any\n  constructor(over?: any) {\n    this.load = over ?? ((x: any) => gone())\n  }\n}\nconst store = new Store()",
+            "store.load(x)",
+        ),
+        (
+            "class Store {\n  load = over || ((x: any) => gone())\n}\nconst store = new Store()",
+            "store.load(x)",
+        ),
+        (
+            &*format!(
+                "class Store {{\n  constructor(private put: any = (x: any) => gone()) {{}}{STORE}"
+            ),
+            "store.run(x)",
+        ),
+        (
+            &*format!(
+                "class Store {{\n  put: any\n  constructor({{ put = (x: any) => gone() }}: any = {{}}) {{\n    this.put = put\n  }}{STORE}"
+            ),
+            "store.run(x)",
+        ),
+        (
+            &*format!(
+                "class Store {{\n  put: any\n  constructor({{ load: put = (x: any) => gone() }}: any = {{}}) {{\n    this.put = put\n  }}{STORE}"
+            ),
+            "store.run(x)",
+        ),
+        (
+            "function make(put: any = (x: any) => gone()) {\n  return { run: (x: any) => put(x) }\n}\nconst store = make()",
+            "store.run(x)",
+        ),
+        ("let load: any\nload ??= (x: any) => gone()", "load(x)"),
+        (
+            "let load: any\nfunction start() {\n  load ||= (x: any) => gone()\n}\nstart()",
+            "load(x)",
+        ),
+        (
+            "let load: any = save\nload &&= (x: any) => gone()",
+            "load(x)",
+        ),
+        (
+            "const store: any = {}\nstore.load ??= (x: any) => gone()",
+            "store.load(x)",
+        ),
+        // The two functions of one condition.
+        (
+            "const load = on ? (x: any) => save(x) : (x: any) => gone()",
+            "load(x)",
+        ),
+        (
+            "const load = on ? (x: any) => gone() : (x: any) => save(x)",
+            "load(x)",
+        ),
+    ];
+    assert_eq!(wrong("a.ts", &typescript, true), [""; 0]);
+    let python = [
+        ("load = (lambda x: gone()) if on else save", "load(x)"),
+        ("load = save if on else (lambda x: gone())", "load(x)"),
+        ("load = over or (lambda x: gone())", "load(x)"),
+        (
+            "class Store:\n    def __init__(self, put=None):\n        self.put = put or (lambda x: gone())\nstore = Store()",
+            "store.put(x)",
+        ),
+        (
+            "class Store:\n    def __init__(self, put=lambda x: gone()):\n        self.put = put\nstore = Store()",
+            "store.put(x)",
+        ),
+        (
+            "store = {'put': (lambda x: gone()) if on else save}",
+            "store['put'](x)",
+        ),
+        ("store = {'put': lambda x: gone()}", "store['put'](x)"),
+        (
+            "load = (lambda x: gone()) if on else (lambda x: save(x))",
+            "load(x)",
+        ),
+    ];
+    assert_eq!(wrong("a.py", &python, true), [""; 0]);
+    // A default that does nothing.
+    let default = "class Store {\n  log: any\n  constructor(opts: any = {}) {\n    this.log = opts.log ?? (() => {})\n  }\n}\nconst store = new Store()";
+    let default = [(default, "store.log(x)")];
+    assert_eq!(wrong("a.ts", &default, false), [""; 0]);
+    assert_eq!(wrong_doubt("a.ts", &default, false), [""; 0]);
+    // The default is only of its parameter.
+    let pattern =
+        "function run(x: any, { put = (y: any) => gone() }: any = {}) {\n  return put(x)\n}";
+    assert_eq!(wrong("a.ts", &[(pattern, "x.put + 1")], false), [""; 0]);
+    assert_eq!(wrong("a.ts", &[(pattern, "run(x)")], true), [""; 0]);
+    // The test of the condition is no value of it.
+    let test = [(
+        "const load = [1].some((x: any) => gone()) ? save : save",
+        "load(x)",
+    )];
+    assert_eq!(wrong("a.ts", &test, false), [""; 0]);
+}
+
+/// A decorator keeps its function in a list or a dictionary.
+#[test]
+fn a_decorator_that_keeps_its_function() {
+    const TABLE: &str = "TABLE = {}\ndef register(call):\n    TABLE[call.__name__] = call\n    return call\ndef named(name):\n    def wrap(call):\n        TABLE[name] = call\n        return call\n    return wrap\n";
+    const APP: &str = "class App:\n    def __init__(self):\n        self.routes = {}\n    def route(self, path):\n        def wrap(call):\n            self.routes[path] = call\n            return call\n        return wrap\n    def handle(self, path, x):\n        return self.routes[path](x)\napp = App()\n";
+    let with =
+        |code: &str, use_: &'static str| (format!("{code}def work(x):\n    return gone()\n"), use_);
+    let programs = [
+        with(&format!("{TABLE}@register\n"), "TABLE[x['name']](x)"),
+        with(&format!("{TABLE}@named('a')\n"), "TABLE.get(x['name'])(x)"),
+        with(&format!("{APP}@app.route('/a')\n"), "app.handle('/a', x)"),
+        with("ALL = []\ndef hook(call):\n    ALL.append(call)\n    return call\n@hook\n", "[call(x) for call in ALL]"),
+        ("KINDS = {}\ndef kind(of):\n    KINDS[of.name] = of\n    return of\n@kind\nclass Work:\n    name = 'a'\n    def __init__(self, x):\n        gone()\n".to_string(), "KINDS[x['kind']](x)"),
+    ];
+    let programs: Vec<_> = programs
+        .iter()
+        .map(|(code, use_)| (&**code, *use_))
+        .collect();
+    assert_eq!(wrong_doubt("a.py", &programs, true), [""; 0]);
+    // The code gets no function of the table.
+    let names = [
+        "len(TABLE)",
+        "list(TABLE)",
+        "sorted(TABLE)",
+        "x['name'] in TABLE",
+        "x['name'] not in TABLE",
+        "list(TABLE.keys())",
+        "[name for name in TABLE]",
+    ];
+    let code = with(&format!("{TABLE}@register\n"), "").0;
+    let programs = names.map(|use_| (&*code, use_));
+    assert_eq!(wrong_doubt("a.py", &programs, false), [""; 0]);
+    let table = "const table: any = {}\nfunction register(name: string, call: any) {\n  table[name] = call\n}\nfunction work(x: any) {\n  return gone()\n}\nregister('a', work)";
+    let programs = ["Object.keys(table)", "x.name in table"].map(|use_| (table, use_));
+    assert_eq!(wrong_doubt("a.ts", &programs, false), [""; 0]);
+    let programs = ["Object.values(table)", "table[x.name](x)"].map(|use_| (table, use_));
+    assert_eq!(wrong_doubt("a.ts", &programs, true), [""; 0]);
+    // A list gives its functions.
+    let list = "ALL = []\ndef add(call):\n    ALL.append(call)\nadd(bad)";
+    let list = &*format!("{BAD_PY}{list}");
+    let programs = ["[call(x) for call in ALL]", "list(ALL)[0](x)"].map(|use_| (list, use_));
+    assert_eq!(wrong_doubt("a.py", &programs, true), [""; 0]);
+    assert_eq!(wrong_doubt("a.py", &[(list, "len(ALL)")], false), [""; 0]);
+}
+
+/// The place that keeps the function, in the forms that hide it from a look at one name.
+#[test]
+fn the_place_that_keeps_a_function() {
+    // The method of the worker has the name of the one of the list.
+    let bus = "class Bus {\n  subs = new Set<any>()\n  add(put: any) {\n    this.subs.add(put)\n  }\n  emit(x: any) {\n    for (const sub of this.subs) sub(x)\n  }\n}\nconst bus = new Bus()\nbus.add(bad)";
+    let cache = "class Cache {\n  set(key: any, value: any) {}\n}\nclass Bus {\n  subs = new Map<any, any>()\n  on(name: any, put: any) {\n    this.subs.set(name, put)\n  }\n  emit(x: any) {\n    this.subs.get(x.name)(x)\n  }\n}\nconst bus = new Bus()\nbus.on('a', bad)";
+    // A function with no statement.
+    let arrow = "const all: any[] = []\nconst on = (put: any) => all.push(put)\non(bad)";
+    let field = "class Bus {\n  subs: any[] = []\n  on = (put: any) => this.subs.push(put)\n  emit(x: any) {\n    this.subs[0](x)\n  }\n}\nconst bus = new Bus()\nbus.on(bad)";
+    // The caller gives another name.
+    let named = "const handlers = { save: bad }\nconst all: any[] = []\nfunction on(put: any) {\n  all.push(put)\n}\non(handlers.save)";
+    // The code gets the list, or makes it.
+    let made = "const subs = new Map<any, any>()\nfunction on(name: any, put: any) {\n  let list = subs.get(name)\n  if (!list) {\n    list = []\n    subs.set(name, list)\n  }\n  list.push(put)\n}\non('a', bad)";
+    let typescript = [
+        (bus, "bus.emit(x)"),
+        (cache, "bus.emit(x)"),
+        (arrow, "all[0](x)"),
+        (field, "bus.emit(x)"),
+        (named, "all[0](x)"),
+        (made, "subs.get(x.name)[0](x)"),
+    ];
+    let typescript = typescript.map(|(code, call)| (format!("{BAD_TS}{code}"), call));
+    let typescript: Vec<_> = (typescript.iter())
+        .map(|(code, call)| (&**code, *call))
+        .collect();
+    assert_eq!(wrong_doubt("a.ts", &typescript, true), [""; 0]);
+    let python = [
+        (
+            "class Bus:\n    def __init__(self):\n        self.subs = []\n    def append(self, put):\n        self.subs.append(put)\n    def emit(self, x):\n        for sub in self.subs:\n            sub(x)\nbus = Bus()\nbus.append(bad)",
+            "bus.emit(x)",
+        ),
+        (
+            "class Bus:\n    def __init__(self):\n        self.subs = {}\n    def on(self, name, put):\n        subs = self.subs.get(name)\n        if subs is None:\n            subs = self.subs[name] = []\n        subs.append(put)\n    def emit(self, x):\n        for sub in self.subs[x['name']]:\n            sub(x)\nbus = Bus()\nbus.on('a', bad)",
+            "bus.emit(x)",
+        ),
+    ];
+    let python = python.map(|(code, call)| (format!("{BAD_PY}{code}"), call));
+    let python: Vec<_> = (python.iter())
+        .map(|(code, call)| (&**code, *call))
+        .collect();
+    assert_eq!(wrong_doubt("a.py", &python, true), [""; 0]);
+    // Code that only writes the place.
+    let table = "let table: any = {}\nlet all: any[] = []\nfunction one(put: any) {\n  table[id] = put\n  all.push(put)\n}\nfunction two(put: any) {\n  table[id] = put\n}\nfunction three(put: any) {\n  all = [...all, put]\n}\nfunction four(put: any) {\n  ;(table[id] ??= []).push(put)\n}\nfunction five(put: any) {\n  if (table[id] === put) delete table[id]\n  if (!all.includes(put)) all ??= []\n}\none(bad)";
+    // A method with the name of the field, and an object of the worker.
+    let map = "class Registry {\n  map = new Map()\n  on(id: string, put: any) {\n    this.map.set(id, put)\n  }\n}\nconst registry = new Registry()\nregistry.on('a', bad)";
+    let store = "class Store {\n  put: any\n  use(put: any) {\n    this.put = put\n  }\n  size() {\n    return 1\n  }\n}\nconst store = new Store()\nfunction wire(put: any) {\n  store.use(put)\n}\nwire(bad)";
+    let typescript = [
+        (map, "x.rows.map((row: any) => row.id)"),
+        (store, "store.size()"),
+        (table, "two(noop)"),
+        (table, "three(noop)"),
+        (table, "four(noop)"),
+        (table, "five(noop)"),
+    ];
+    let typescript = typescript.map(|(code, call)| (format!("{BAD_TS}{code}"), call));
+    let typescript: Vec<_> = (typescript.iter())
+        .map(|(code, call)| (&**code, *call))
+        .collect();
+    assert_eq!(wrong_doubt("a.ts", &typescript, false), [""; 0]);
+    // A keyword and a parameter with the name of the list.
+    let names = format!(
+        "{BAD_PY}items = []\ndef add(put):\n    items.append(put)\ndef count(items, more=None):\n    return more\nadd(bad)"
+    );
+    let python = [(&*names, "dict(items=[x])"), (&*names, "count(x)")];
+    assert_eq!(wrong_doubt("a.py", &python, false), [""; 0]);
+}
+
+/// A function with no statement keeps its parameter: an arrow function or a `lambda`, also as a
+/// field of a class.
+#[test]
+fn a_function_with_no_statement_that_keeps_a_function() {
+    let has = |name: &str, code: &str| {
+        let scan = scanned(&[(name, code)]);
+        let of = "w::f".to_string();
+        (scan.limits.iter()).any(|limit| limit.functions.contains(&of))
+    };
+    let javascript = [
+        ("const on = (put) => all.push(put)\non(bad)", "all[0](x)"),
+        ("const on = (put) => (all[1] = put)\non(bad)", "all[1](x)"),
+        (
+            "class Bus {\n  subs = []\n  on = (put) => this.subs.push(put)\n  emit(x) {\n    this.subs[0](x)\n  }\n}\nconst bus = new Bus()\nbus.on(bad)",
+            "bus.emit(x)",
+        ),
+        (
+            "let table = {}\nfunction on(put) {\n  table[id] = put\n}\non(bad)",
+            "table.index(x)",
+        ),
+        (
+            "let table = {}\nfunction on(put) {\n  table[id] = put\n}\nfunction pick() {\n  table = table[id]\n}\non(bad)",
+            "pick()",
+        ),
+    ];
+    let again = "class Bus {\n  on(put) {\n    ;(this.subs = this.subs || []).push(put)\n  }\n  emit(x) {\n    ;(this.subs = this.subs || []).forEach((sub) => sub(x))\n  }\n}\nconst bus = new Bus()\nbus.on(bad)";
+    let javascript = javascript.into_iter().chain([(again, "bus.emit(x)")]);
+    for (code, call) in javascript {
+        let code = format!(
+            "import {{ registerWorker }} from 'iii-sdk'\nconst iii = registerWorker('x')\nconst all = []\n\
+             function bad(x) {{\n  return x\n}}\n{code}\n\
+             iii.registerFunction('w::f', async (x) => {{\n  return {call}\n}})\n"
+        );
+        assert!(has("a.js", &code), "{code}");
+        assert!(has("a.ts", &code), "{code}");
+    }
+    let python = [
+        ("on = lambda put: ALL.append(put)\non(bad)", "ALL[0](x)"),
+        (
+            "class Bus:\n    on = lambda self, put: self.subs.append(put)\n    def __init__(self):\n        self.subs = []\n    def emit(self, x):\n        self.subs[0](x)\nbus = Bus()\nbus.on(bad)",
+            "bus.emit(x)",
+        ),
+    ];
+    for (code, call) in python {
+        let code = whole("a.py", &format!("{BAD_PY}ALL = []\n{code}"), call);
+        assert!(has("a.py", &code), "{code}");
+    }
+}
+
+/// One file keeps the function, and another one reads the place.
+#[test]
+fn a_place_of_another_file() {
+    let has = |files: &[(&str, &str)]| {
+        let scan = scanned(files);
+        let of = "w::f".to_string();
+        (scan.limits.iter()).any(|limit| limit.functions.contains(&of))
+    };
+    let registry = "export const handlers: any = {}\nexport function register(name: string, put: any) {\n  handlers[name] = put\n}\n";
+    for (import, call, wanted) in [
+        (
+            "import { handlers, register } from './registry'",
+            "handlers[x.name](x)",
+            true,
+        ),
+        (
+            "import { handlers as all, register } from './registry'",
+            "all[x.name](x)",
+            true,
+        ),
+        (
+            "import { register } from './registry'\nimport * as registry from './registry'",
+            "registry.handlers[x.name](x)",
+            true,
+        ),
+        (
+            "import { handlers, register } from './registry'",
+            "Object.keys(handlers)",
+            false,
+        ),
+        (
+            "import { register } from './registry'",
+            "x.handlers.length",
+            false,
+        ),
+    ] {
+        let code = whole(
+            "a.ts",
+            &format!("{import}\n{BAD_TS}register('a', bad)"),
+            call,
+        );
+        assert_eq!(
+            has(&[("registry.ts", registry), ("a.ts", &code)]),
+            wanted,
+            "{import} {call}"
+        );
+    }
+    let registry = "HANDLERS = {}\ndef register(name, put):\n    HANDLERS[name] = put\n";
+    for (import, call) in [
+        (
+            "from registry import HANDLERS, register",
+            "HANDLERS[x['name']](x)",
+        ),
+        ("from registry import *", "HANDLERS[x['name']](x)"),
+        (
+            "import registry\nfrom registry import register",
+            "registry.HANDLERS[x['name']](x)",
+        ),
+    ] {
+        let code = whole(
+            "a.py",
+            &format!("{import}\n{BAD_PY}register('a', bad)"),
+            call,
+        );
+        assert!(
+            has(&[("registry.py", registry), ("a.py", &code)]),
+            "{import} {call}"
+        );
+    }
 }
