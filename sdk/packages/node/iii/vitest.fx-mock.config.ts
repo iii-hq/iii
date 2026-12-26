@@ -16,6 +16,7 @@ export default defineConfig({
       'tests/observe-local-dispatch.test.ts',
       'tests/registration-json-snapshot.test.ts',
       'tests/start-order.test.ts',
+      'tests/void-call-process.test.ts',
     ],
   },
 })

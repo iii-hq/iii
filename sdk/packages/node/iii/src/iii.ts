@@ -1794,14 +1794,11 @@ class Sdk implements IIIClient {
   // biome-ignore lint/suspicious/noExplicitAny: TOutput defaults to any so untyped calls type-check (the engine cannot express the return type statically)
   call = <TInput = unknown, TOutput = any>(request: CallRequest<TInput>): Promise<TOutput> => {
     const result = this.route<TInput, TOutput>(request)
-    if (
-      request?.action?.type === 'void' &&
-      request.observer === undefined &&
-      this.ownedPolicy(request.function_id, request.namespace ?? this.namespace)
-    ) {
-      // It waits for the registration and can fail, and most void calls have
-      // nobody to await them: log it, so that it does not end the process.
-      result.catch((error) => this.logError(`Void call of ${request.function_id} failed`, error))
+    if (request?.action?.type === 'void') {
+      // Most void calls have nobody to await them: log one that is refused or
+      // not sent, so that it does not end the process.
+      const target = request.function_id ?? request.observer?.target
+      result.catch((error) => this.logError(`Void call of ${target} failed`, error))
     }
     return result
   }

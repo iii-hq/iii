@@ -218,6 +218,23 @@ describe('a void call of an own function with a bound or a marked schema', () =>
   })
 })
 
+it('a void call after the engine refused the worker rejects, and ends no process when nobody awaits it', async () => {
+  vi.spyOn(console, 'error').mockImplementation(() => undefined)
+  const { sdk, socket } = worker()
+  socket.open(null)
+  socket.deliver({
+    type: 'registrationrejected',
+    code: 'WORKER_NAMESPACE_CONFLICT',
+    namespace: 'default',
+    owner_worker_id: 'other',
+  })
+  const request = { function_id: 'orders::first', payload: null, ...VOID }
+  void sdk.call(request)
+  await expect(sdk.call(request)).rejects.toMatchObject({ code: 'WORKER_NAMESPACE_CONFLICT' })
+  await fake.settle()
+  expect(unhandled).toEqual([])
+})
+
 describe('the order of the frames on a connection', () => {
   it('sends what the user code did before the hello after the registrations, in its order', async () => {
     fake.fakeClock()
