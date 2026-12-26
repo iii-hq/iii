@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use iii_sdk::{CallAction, CallRequest, IIIClient, InitOptions, Source, Target, register_worker};
 
-use common::mock_engine::{MockEngine, message_type};
+use common::mock_engine::{MockEngine, legacy_hello, message_type};
 
 fn worker_in(mock: &MockEngine, namespace: Option<&str>) -> IIIClient {
     register_worker(
@@ -121,7 +121,7 @@ async fn a_worker_without_a_namespace_is_unchanged() {
 
 #[tokio::test]
 async fn an_invocation_stays_in_the_callers_namespace() {
-    let mock = MockEngine::start().await;
+    let mock = MockEngine::start_with_hello(legacy_hello()).await;
     let iii = worker_in(&mock, Some("orders"));
 
     // Void: fire-and-forget, so the frame goes out without waiting on a reply
@@ -143,7 +143,7 @@ async fn an_invocation_stays_in_the_callers_namespace() {
 
 #[tokio::test]
 async fn an_engine_invocation_stays_in_default() {
-    let mock = MockEngine::start().await;
+    let mock = MockEngine::start_with_hello(legacy_hello()).await;
     let iii = worker_in(&mock, Some("orders"));
 
     let _ = iii
@@ -163,7 +163,7 @@ async fn an_engine_invocation_stays_in_default() {
 
 #[tokio::test]
 async fn an_explicit_namespace_wins_for_an_engine_invocation() {
-    let mock = MockEngine::start().await;
+    let mock = MockEngine::start_with_hello(legacy_hello()).await;
     let iii = worker_in(&mock, Some("orders"));
 
     let _ = iii
@@ -186,7 +186,7 @@ async fn an_explicit_namespace_wins_for_an_engine_invocation() {
 
 #[tokio::test]
 async fn a_configuration_invocation_stays_in_default() {
-    let mock = MockEngine::start().await;
+    let mock = MockEngine::start_with_hello(legacy_hello()).await;
     let iii = worker_in(&mock, Some("orders"));
 
     // `configuration::*` belongs to the engine-owned `configuration` worker,
@@ -208,7 +208,7 @@ async fn a_configuration_invocation_stays_in_default() {
 
 #[tokio::test]
 async fn an_explicit_namespace_wins_for_a_configuration_invocation() {
-    let mock = MockEngine::start().await;
+    let mock = MockEngine::start_with_hello(legacy_hello()).await;
     let iii = worker_in(&mock, Some("orders"));
 
     let _ = iii

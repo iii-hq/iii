@@ -1418,9 +1418,16 @@ pub(crate) struct PreparedEnvelope {
     /// again once the next connection's engine advertises it.
     v2_registration: bool,
     /// Identity of the publication, not the current entry for its wire ID.
-    registration: Option<RegistrationFrame>,
-    /// The target of an `invokefunction`: see [`IIIClient::waits_for_hello`].
-    call: Option<Box<CallTarget>>,
+    registration: Option<Box<RegistrationFrame>>,
+    /// The invocation of a call whose caller waits in `pending`: not written
+    /// once the caller is gone.
+    waiting_id: Option<Box<Uuid>>,
+    /// Goes out before the connection's hello: a frame of the connection
+    /// itself, not one that the user's code made.
+    before_hello: bool,
+    /// When the user's code made it, among the frames and the observers of
+    /// this process ([`crate::observe::next_seq`]).
+    order: u64,
     /// A write of it failed: it may have reached the peer anyway.
     write_failed: bool,
     // The payload is dropped before its lease; send_ws borrows the envelope
@@ -1440,17 +1447,6 @@ struct RegistrationFrame {
     entry: Arc<FunctionEntry>,
     /// The connection it was made for: on any other it is not written.
     epoch: u64,
-}
-
-/// Whom an `invokefunction` envelope calls.
-struct CallTarget {
-    function_id: String,
-    namespace: Option<String>,
-    /// Made through an observer.
-    activation: bool,
-    /// The invocation of a call whose caller waits in `pending`: not written
-    /// once the caller is gone.
-    waiting_id: Option<Uuid>,
 }
 
 // Socket-local indexes, retired together on unregister, withdrawal and reconnect.
@@ -1555,7 +1551,9 @@ impl PreparedEnvelope {
             report_lease: None,
             v2_registration: false,
             registration: None,
-            call: None,
+            waiting_id: None,
+            before_hello: false,
+            order: crate::observe::next_seq(),
             write_failed: false,
             _spare_capacity: lease,
         }
@@ -2436,6 +2434,9 @@ struct ConnTimings {
     idle_timeout: Duration,
     /// Delay between reconnect attempts.
     retry_delay: Duration,
+    /// The longest that the calls made on a new connection wait for its
+    /// hello and the registrations.
+    hello_wait: Duration,
 }
 
 impl Default for ConnTimings {
@@ -2445,6 +2446,7 @@ impl Default for ConnTimings {
             ping_interval: Duration::from_secs(20),
             idle_timeout: Duration::from_secs(60),
             retry_delay: Duration::from_secs(2),
+            hello_wait: HELLO_WARN_AFTER,
         }
     }
 }
@@ -3239,10 +3241,10 @@ impl IIIClient {
         if self.inner.hello_epoch.load(Ordering::SeqCst) != epoch {
             return None;
         }
-        envelope.registration = Some(RegistrationFrame {
+        envelope.registration = Some(Box::new(RegistrationFrame {
             entry: entry.clone(),
             epoch,
-        });
+        }));
         if entry.function_policy {
             return Some(envelope);
         }
@@ -3982,20 +3984,7 @@ impl IIIClient {
         if size <= MAX_JSON_MESSAGE_BYTES {
             let mut envelope =
                 PreparedEnvelope::from_json(payload, Self::registration_key(message), budget);
-            if let Message::InvokeFunction {
-                function_id,
-                namespace,
-                activation,
-                ..
-            } = message
-            {
-                envelope.call = Some(Box::new(CallTarget {
-                    function_id: function_id.clone(),
-                    namespace: namespace.clone(),
-                    activation: activation.is_some(),
-                    waiting_id: None,
-                }));
-            }
+            envelope.before_hello = matches!(message, Message::Pong);
             return Ok(if is_observe_family(message) {
                 envelope.observe_family()
             } else {
@@ -4128,9 +4117,7 @@ impl IIIClient {
             true,
         ) = (&message, deadline.is_some())
         {
-            if let Some(call) = envelope.call.as_mut() {
-                call.waiting_id = Some(*id);
-            }
+            envelope.waiting_id = Some(Box::new(*id));
         }
         // Its streams stay the caller's if it is not queued. Looked up now: the
         // receiver, if in this process, can have the call before `enqueue`
@@ -4300,10 +4287,11 @@ impl IIIClient {
                     // What was queued while disconnected: the frames a dropped
                     // connection left, then the channel. No registration goes
                     // out before this connection's hello (`WorkerRegistered`),
-                    // which replays every function; a frame that depends on
-                    // one waits for it (`waits_for_hello`). Observers are
-                    // replayed once this engine said it supports them; report
-                    // frames go back in their buffer, oldest first.
+                    // which replays every function; what the user's code made
+                    // waits for it, to go out after the registrations.
+                    // Observers are replayed once this engine said it supports
+                    // them; report frames go back in their buffer, oldest
+                    // first.
                     self.inner.hello_frames.lock_or_recover().clear();
                     if Self::drain_outbound(&mut rx, &mut queue) {
                         self.inner.running.store(false, Ordering::SeqCst);
@@ -4313,9 +4301,8 @@ impl IIIClient {
                     }
                     self.hold_observe_frames(&mut queue, &mut reports);
                     self.requeue_reports(&mut reports);
-                    let (mut held, mut ready): (Vec<_>, Vec<_>) = queue
-                        .drain(..)
-                        .partition(|envelope| self.waits_for_hello(envelope));
+                    let (mut held, mut ready): (Vec<_>, Vec<_>) =
+                        queue.drain(..).partition(|envelope| !envelope.before_hello);
                     if let Err(err) = self.flush_queue(&mut ws_tx, &mut ready).await {
                         tracing::warn!(error = %err, "failed to flush queue");
                         held.append(&mut ready);
@@ -4325,6 +4312,8 @@ impl IIIClient {
                     }
 
                     let mut should_reconnect = false;
+                    let mut waits_for_hello = true;
+                    let hello_by = Instant::now() + t.hello_wait;
 
                     // Keepalive: pings make an idle link produce traffic, and
                     // a frameless idle window means the link is dead even if
@@ -4339,9 +4328,12 @@ impl IIIClient {
                             outgoing = rx.recv() => {
                                 match outgoing {
                                     Some(Outbound::Message(message))
-                                        if !self.hello_read() && self.waits_for_hello(&message) =>
+                                        if waits_for_hello && !message.before_hello =>
                                     {
-                                        held.push(message);
+                                        let mut waiting = vec![message];
+                                        self.hold_observe_frames(&mut waiting, &mut reports);
+                                        self.requeue_reports(&mut reports);
+                                        held.append(&mut waiting);
                                     }
                                     Some(Outbound::Message(mut message)) => {
                                         if let Err(err) = self.send_ws(&mut ws_tx, &message).await {
@@ -4353,6 +4345,7 @@ impl IIIClient {
                                     }
                                     Some(Outbound::Shutdown) | None => {
                                         self.inner.running.store(false, Ordering::SeqCst);
+                                        let _ = self.flush_queue(&mut ws_tx, &mut held).await;
                                         held.append(&mut queue);
                                         self.abandon_reports(&mut held, &mut reports, &mut rx);
                                         Self::close_ws(&mut ws_tx).await;
@@ -4373,7 +4366,13 @@ impl IIIClient {
                                             let mut ready = std::mem::take(
                                                 &mut *self.inner.hello_frames.lock_or_recover(),
                                             );
-                                            ready.append(&mut held);
+                                            if waits_for_hello {
+                                                waits_for_hello = false;
+                                                // A shutdown among them has cleared
+                                                // `running`: the loop ends below.
+                                                Self::drain_outbound(&mut rx, &mut held);
+                                                ready.append(&mut Self::in_made_order(&mut held));
+                                            }
                                             if !ready.is_empty() {
                                                 if let Err(err) =
                                                     self.flush_queue(&mut ws_tx, &mut ready).await
@@ -4392,6 +4391,14 @@ impl IIIClient {
                                     None => {
                                         should_reconnect = true;
                                     }
+                                }
+                            }
+                            // No hello: the calls do not wait for ever.
+                            _ = sleep_until(hello_by), if waits_for_hello => {
+                                waits_for_hello = false;
+                                if let Err(err) = self.flush_queue(&mut ws_tx, &mut held).await {
+                                    tracing::warn!(error = %err, "send failed; reconnecting");
+                                    should_reconnect = true;
                                 }
                             }
                             _ = sleep_until(last_rx + t.idle_timeout) => {
@@ -4421,6 +4428,10 @@ impl IIIClient {
                         }
                     }
 
+                    if !should_reconnect {
+                        // Stopping: the calls that waited go out first.
+                        let _ = self.flush_queue(&mut ws_tx, &mut held).await;
+                    }
                     // Frames still waiting for a hello wait for the next one.
                     held.append(&mut queue);
                     queue = held;
@@ -4519,23 +4530,24 @@ impl IIIClient {
         self.inner.hello_epoch.load(Ordering::SeqCst) == self.connection_epoch()
     }
 
-    /// Whether `envelope` waits for this connection's hello (the Node SDK's
-    /// flush rule): a call that may need a registration of this worker, to
-    /// one of its functions or through an observer. Results and the other
-    /// calls go out before it. No registration is made for a connection
-    /// before its hello, which replays them all.
-    fn waits_for_hello(&self, envelope: &PreparedEnvelope) -> bool {
-        envelope.call.as_ref().is_some_and(|call| {
-            call.activation || self.owns_function(&call.function_id, call.namespace.as_deref())
-        })
-    }
-
-    /// `function_id` in `namespace` is a function this worker registered.
-    fn owns_function(&self, function_id: &str, namespace: Option<&str>) -> bool {
-        let own = self.namespace();
-        namespace.unwrap_or(crate::protocol::DEFAULT_NAMESPACE)
-            == own.as_deref().unwrap_or(crate::protocol::DEFAULT_NAMESPACE)
-            && self.functions().contains_key(function_id)
+    /// Empties `frames`, what waited for the hello, in the order the user's
+    /// code made it. The hello's replay queued the observes last: each goes
+    /// back to its place. The other frames keep their order.
+    fn in_made_order(frames: &mut Vec<PreparedEnvelope>) -> Vec<PreparedEnvelope> {
+        let mut ordered = Vec::with_capacity(frames.len());
+        let (mut observes, others): (Vec<_>, Vec<_>) = frames
+            .drain(..)
+            .partition(|envelope| envelope.observe_family);
+        observes.sort_by_key(|envelope| envelope.order);
+        let mut observes = observes.into_iter().peekable();
+        for envelope in others {
+            while let Some(observe) = observes.next_if(|o| o.order < envelope.order) {
+                ordered.push(observe);
+            }
+            ordered.push(envelope);
+        }
+        ordered.extend(observes);
+        ordered
     }
 
     /// Returns a stable identity key for a registration message, or `None`
@@ -4548,11 +4560,11 @@ impl IIIClient {
         }
     }
 
-    /// Observe messages left over from a previous connection wait for this
-    /// engine's `WorkerRegistered`: sent when it advertises observe, dropped
-    /// otherwise. Leftover `observe` frames, and registrations that need
-    /// `observe.v2`, are dropped here: they are replayed from the maps once
-    /// the engine said it can take them.
+    /// Observe messages left over from a previous connection, or made before
+    /// the hello of this one, wait for this engine's `WorkerRegistered`:
+    /// sent when it advertises observe, dropped otherwise. Leftover `observe`
+    /// frames, and registrations that need `observe.v2`, are dropped here:
+    /// they are replayed from the maps once the engine said it can take them.
     fn hold_observe_frames(
         &self,
         queue: &mut Vec<PreparedEnvelope>,
@@ -4697,7 +4709,7 @@ impl IIIClient {
             }
         }
         if void_receipt
-            .or(message.call.as_ref().and_then(|call| call.waiting_id))
+            .or(message.waiting_id.as_deref().copied())
             .is_some_and(|id| !self.inner.pending.lock_or_recover().contains_key(&id))
         {
             return Ok(());
@@ -4718,7 +4730,7 @@ impl IIIClient {
         }
         let policy = message
             .registration
-            .as_ref()
+            .as_deref()
             .filter(|frame| frame.entry.function_policy);
         if let Some(RegistrationFrame { entry, .. }) = policy {
             // This runs on the socket loop, which also receives WorkerRegistered.
@@ -5700,7 +5712,7 @@ impl IIIClient {
         {
             return;
         }
-        let envelope = match self.prepare_observe(&entry.message) {
+        let mut envelope = match self.prepare_observe(&entry.message) {
             Ok(envelope) => envelope,
             Err(error) => {
                 tracing::warn!(observer_id = %entry.id, error = %error, "observe not sent");
@@ -5718,6 +5730,7 @@ impl IIIClient {
                 return;
             }
         };
+        envelope.order = entry.seq;
         entry.sent_epoch.store(epoch, Ordering::Release);
         entry.sent.store(true, Ordering::Release);
         self.inner
@@ -6055,6 +6068,7 @@ mod tests {
                 ping_interval: Duration::from_secs(30),
                 idle_timeout: Duration::from_millis(250),
                 retry_delay: Duration::from_millis(100),
+                ..ConnTimings::default()
             },
         );
 
@@ -6078,6 +6092,7 @@ mod tests {
                 ping_interval: Duration::from_millis(100),
                 idle_timeout: Duration::from_secs(1),
                 retry_delay: Duration::from_millis(100),
+                ..ConnTimings::default()
             },
         );
 
@@ -6087,6 +6102,74 @@ mod tests {
         let n = handshakes.load(Ordering::SeqCst);
         iii.shutdown_async().await;
         assert_eq!(n, 1, "healthy pinged connection must not be torn down");
+    }
+
+    /// An engine that says no hello: the calls wait `hello_wait`, not for
+    /// ever, and keep their order. The registrations still wait for it.
+    #[tokio::test]
+    async fn without_a_hello_the_calls_go_out_after_a_while() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hello_wait = Duration::from_millis(400);
+        let iii = client_with_timings(
+            listener.local_addr().unwrap(),
+            ConnTimings {
+                hello_wait,
+                ..ConnTimings::default()
+            },
+        );
+        iii.register_function("me::cb", RegisterFunction::new(Ok::<Value, Error>));
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+        let connected = Instant::now();
+        let mut called = Vec::new();
+        for function_id in ["elsewhere::a", "me::cb", "elsewhere::b"] {
+            let mut request = CallRequest::new(function_id, Value::Null);
+            request.action = Some(CallAction::Void);
+            iii.call(request).await.unwrap();
+        }
+        while called.len() < 4 {
+            let frame = tokio::time::timeout(Duration::from_secs(5), ws.next())
+                .await
+                .unwrap_or_else(|_| panic!("the calls still wait: {called:?}"))
+                .unwrap()
+                .unwrap();
+            if let WsMessage::Text(text) = frame {
+                let frame: Value = serde_json::from_str(text.as_str()).unwrap();
+                called.push(
+                    frame["function_id"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                );
+                if called.len() == 2 {
+                    assert!(
+                        connected.elapsed() >= hello_wait / 2,
+                        "the call did not wait"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            called,
+            [
+                "engine::workers::register",
+                "elsewhere::a",
+                "me::cb",
+                "elsewhere::b"
+            ]
+        );
+        let hello = r#"{"type":"workerregistered","worker_id":"w","features":[]}"#;
+        ws.send(WsMessage::Text(hello.into())).await.unwrap();
+        let frame = tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await
+            .expect("no registration after the hello")
+            .unwrap()
+            .unwrap();
+        assert!(
+            frame.to_text().unwrap().contains("registerfunction"),
+            "{frame}"
+        );
+        iii.shutdown_async().await;
     }
 
     /// WS server that reports how each connection ended: `true` for a close
@@ -7200,52 +7283,6 @@ mod tests {
         send(&make_invoke("after::shutdown"));
         assert!(IIIClient::drain_outbound(&mut rx, &mut queue));
         assert_eq!(queue.len(), 2);
-    }
-
-    /// Before the hello: results and calls to other functions go out; a
-    /// call to a function of this worker in its namespace and a call
-    /// through an observer wait for it.
-    #[test]
-    fn frames_that_wait_for_the_hello() {
-        let iii = IIIClient::new("ws://127.0.0.1:0");
-        iii.set_namespace("team");
-        iii.register_function("own::fn", RegisterFunction::new(Ok::<Value, Error>));
-        let waits =
-            |message: Message| iii.waits_for_hello(&IIIClient::prepare_envelope(&message).unwrap());
-        let call = |function_id: &str, namespace: Option<&str>, observer: bool| {
-            let mut message = make_invoke(function_id);
-            if let Message::InvokeFunction {
-                namespace: ns,
-                activation,
-                ..
-            } = &mut message
-            {
-                *ns = namespace.map(str::to_string);
-                *activation = observer.then(|| Activation {
-                    observer_id: "o".into(),
-                    activation_id: None,
-                });
-            }
-            message
-        };
-        assert!(waits(call("own::fn", Some("team"), false)));
-        assert!(!waits(call("own::fn", Some("other"), false)));
-        assert!(!waits(call("other::fn", Some("team"), false)));
-        assert!(waits(call("other::fn", Some("team"), true)));
-        assert!(!waits(Message::Pong));
-        assert!(!waits(Message::UnregisterFunction {
-            id: "own::fn".into()
-        }));
-        assert!(!waits(Message::InvocationResult {
-            invocation_id: Uuid::nil(),
-            function_id: "own::fn".into(),
-            result: None,
-            error: None,
-            traceparent: None,
-            baggage: None,
-            matched: None,
-            delivered: false,
-        }));
     }
 
     /// Before its hello a connection gets neither a registration nor an

@@ -1,7 +1,10 @@
 //! What a call can expect of the worker's one connection: it waits for the
-//! connection within its own timeout, and its timeout ends that call only.
+//! connection and for the worker's registrations within its own timeout, and
+//! its timeout ends that call only.
 //!
 //! These tests do NOT require a running engine.
+
+mod common;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -14,7 +17,13 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 
 use iii_helpers::observability::OtelConfig;
-use iii_sdk::{CallRequest, Error, IIIClient, InitOptions, InputStream, register_worker};
+use iii_sdk::runtime::IIIConnectionState;
+use iii_sdk::{
+    CallAction, CallRequest, Error, IIIClient, InitOptions, InputStream, ObserverOptions,
+    RegisterFunction, Source, register_worker,
+};
+
+use common::mock_engine::{MockEngine, count_type};
 
 const WAIT: Duration = Duration::from_secs(20);
 const MIB: usize = 1024 * 1024;
@@ -37,6 +46,10 @@ fn worker(url: &str) -> IIIClient {
             ..InitOptions::default()
         },
     )
+}
+
+fn echo() -> RegisterFunction {
+    RegisterFunction::new(|input: Value| Ok::<_, Error>(input))
 }
 
 /// A call that waits at most `timeout`.
@@ -211,4 +224,188 @@ async fn a_call_with_a_stream_times_out_without_a_connection() {
     let result = tokio::time::timeout(WAIT, call).await.unwrap();
     assert!(matches!(result, Err(Error::Timeout)), "{result:?}");
     iii.shutdown_async().await;
+}
+
+/// What a frame is, for an order: its type with the function or the source
+/// it names.
+fn name(frame: &Value) -> String {
+    let of = match frame["type"].as_str().unwrap() {
+        "invokefunction" | "invocationresult" => &frame["function_id"],
+        "observe" => &frame["source"]["function_id"],
+        _ => &frame["id"],
+    };
+    format!(
+        "{} {}",
+        frame["type"].as_str().unwrap(),
+        of.as_str().unwrap_or_default()
+    )
+}
+
+async fn announced(mock: &MockEngine) {
+    let is_announcement = |m: &Value| m["function_id"] == "engine::workers::register";
+    let msgs = mock
+        .wait_for(|msgs| msgs.iter().any(is_announcement), WAIT)
+        .await;
+    assert!(msgs.iter().any(is_announcement), "no announcement");
+}
+
+/// Every frame the worker sent before it answered a ping sent now, in order.
+/// The worker reads its connection, so the hello of the test is still ahead.
+async fn sent_before_a_ping(mock: &MockEngine) -> Vec<String> {
+    let pongs = count_type(&mock.received_messages(), "pong");
+    mock.send_to_client(json!({ "type": "ping" }));
+    let msgs = mock
+        .wait_for(|msgs| count_type(msgs, "pong") > pongs, WAIT)
+        .await;
+    assert!(count_type(&msgs, "pong") > pongs, "no pong: {msgs:#?}");
+    // what the pong could have overtaken
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    mock.received_messages().iter().map(name).collect()
+}
+
+async fn void(iii: &IIIClient, function_id: &str) {
+    let request = CallRequest {
+        action: Some(CallAction::Void),
+        ..CallRequest::new(function_id, Value::Null)
+    };
+    iii.call(request).await.unwrap();
+}
+
+/// The frames from the hello on, once `count` of them came.
+async fn after_hello(mock: &MockEngine, count: usize) -> Vec<String> {
+    mock.clear();
+    mock.send_to_client(hello());
+    mock.wait_for_count(count, WAIT).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    mock.received_messages().iter().map(name).collect()
+}
+
+const ANNOUNCEMENT: &str = "invokefunction engine::workers::register";
+
+/// On each connection the registrations go out first. The calls and the
+/// observes made before that follow them, in the order the code made them.
+#[tokio::test]
+async fn calls_and_observes_follow_the_registrations_in_order() {
+    let mock = MockEngine::start().await;
+    let iii = worker(mock.url());
+    iii.register_function("me::cb", echo());
+    void(&iii, "one").await;
+    let _first = iii.observe(Source::function("two"), "me::cb");
+    void(&iii, "three").await;
+    announced(&mock).await;
+    void(&iii, "four").await;
+    let _second = iii.observe(Source::function("five"), "me::cb");
+    void(&iii, "six").await;
+    assert_eq!(sent_before_a_ping(&mock).await, [ANNOUNCEMENT, "pong "]);
+    assert_eq!(
+        after_hello(&mock, 7).await,
+        [
+            "registerfunction me::cb",
+            "invokefunction one",
+            "observe two",
+            "invokefunction three",
+            "invokefunction four",
+            "observe five",
+            "invokefunction six",
+        ]
+    );
+    iii.shutdown_async().await;
+}
+
+/// The same on a reconnect: the registrations, the observers it had, then
+/// what the code did since, an answer among it.
+#[tokio::test]
+async fn a_reconnect_keeps_that_order() {
+    let mock = MockEngine::start().await;
+    let iii = worker(mock.url());
+    let finish = Arc::new(tokio::sync::Notify::new());
+    iii.register_function(
+        "me::slow",
+        RegisterFunction::new_async({
+            let finish = finish.clone();
+            move |input: Value| {
+                let finish = finish.clone();
+                async move {
+                    finish.notified().await;
+                    Ok::<_, Error>(input)
+                }
+            }
+        }),
+    );
+    let again = || ObserverOptions::default().id("again");
+    let old = iii.observe_with(Source::function("a"), "me::slow", again());
+    let _kept = iii.observe(Source::function("kept"), "me::slow");
+    announced(&mock).await;
+    after_hello(&mock, 3).await;
+    mock.send_to_client(json!({
+        "type": "invokefunction", "function_id": "me::slow", "data": null,
+        "invocation_id": "00000000-0000-4000-8000-000000000001"
+    }));
+    sent_before_a_ping(&mock).await;
+
+    mock.clear();
+    mock.close_active_connection();
+    let down = tokio::time::Instant::now() + WAIT;
+    while iii.get_connection_state() == IIIConnectionState::Connected {
+        assert!(tokio::time::Instant::now() < down, "still connected");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    void(&iii, "first").await;
+    old.dispose().await.unwrap();
+    let _new = iii.observe_with(Source::function("b"), "me::slow", again());
+    announced(&mock).await;
+    finish.notify_one();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    void(&iii, "second").await;
+    assert_eq!(
+        sent_before_a_ping(&mock).await,
+        ["reattach ", ANNOUNCEMENT, "pong "]
+    );
+    assert_eq!(
+        after_hello(&mock, 7).await,
+        [
+            "registerfunction me::slow",
+            "observe kept",
+            "invokefunction first",
+            "unobserve again",
+            "observe b",
+            "invocationresult me::slow",
+            "invokefunction second",
+        ]
+    );
+    iii.shutdown_async().await;
+}
+
+/// A call waits for the registrations within its timeout. One that timed out
+/// is not sent after them.
+#[tokio::test]
+async fn the_wait_for_the_registrations_counts_in_the_timeout() {
+    let mock = MockEngine::start().await;
+    let iii = worker(mock.url());
+    iii.register_function("me::cb", echo());
+    announced(&mock).await;
+    let result = iii
+        .call(request("late", Value::Null, Duration::from_millis(300)))
+        .await;
+    assert!(matches!(result, Err(Error::Timeout)), "{result:?}");
+    void(&iii, "kept").await;
+    assert_eq!(
+        after_hello(&mock, 2).await,
+        ["registerfunction me::cb", "invokefunction kept"]
+    );
+    iii.shutdown_async().await;
+}
+
+/// A worker that stops before the hello still sends the void calls it made.
+#[tokio::test]
+async fn a_shutdown_sends_the_calls_that_wait() {
+    let mock = MockEngine::start().await;
+    let iii = worker(mock.url());
+    announced(&mock).await;
+    sent_before_a_ping(&mock).await;
+    void(&iii, "last::words").await;
+    iii.shutdown_async().await;
+    let is_call = |m: &Value| m["function_id"] == "last::words";
+    let msgs = mock.wait_for(|msgs| msgs.iter().any(is_call), WAIT).await;
+    assert!(msgs.iter().any(is_call), "{msgs:#?}");
 }
