@@ -110,6 +110,7 @@ its own entry only (`id` equal to `III_CONFIG_NAME`). The engine refuses any oth
 | Rule | Effect |
 |---|---|
 | `${VAR}` in a written value | Refused with `FX_SEAL_CONFIG_REFERENCE`, unless `config_override` holds the same string at the same path. A reference expands only while `config_override` holds it. |
+| A new address or folder for a running worker | Counts from the next start of the worker, because Compose makes the seal once for each run. Change it in `config_override`, then call `compose::up`: it restarts the worker. |
 | A stored value | Never widens a grant. Compose builds the seal from the package defaults and `config_override`, without the stored value. |
 | A stored value that `config_override` hides | Hidden for the whole run, also after a change of the stored entry: the engine merges `config_override` over the new value. It needs Compose and an engine that both have this rule. An older engine refuses a sealed start with a `config_override` (`FX_SEAL_INVALID`). With an older Compose, a change of the entry during the run gives the worker the whole stored value until its next start. |
 | A stored value at a key that `config_override` does not hold | The worker reads it, also when the operator adds it during the run. |
@@ -270,6 +271,7 @@ seal holds its connections and files, whatever its grade is.
 | A function that the code calls through a value: a variable (`let f = ctx.save; f(x)`), a map of handlers, a member of an object (`ctx.save(x)` with `{ save: saveFile }` in JavaScript, Python, Go) | The scan does not follow the call, and the check gives no ERROR. When no case runs the called function, its effects are not in `interface.json`, and the grade of the function that calls it can be `confirmed`. Call the function by its name, or have a case for each value. |
 | The scan reads the effects of the code that it can follow. | An effect on a path that the scan cannot read and that no case runs is not in `interface.json`. On a sealed run, the boundary refuses it when it is a connection or a file; on an unsealed run, nothing stops it. |
 | A function with a line that the coverage shows as not run | Its grade stays `declared`. |
+| A case that gives the id of a function in a field with `x-iii-function-ref`, when no worker of the run registers that function | The call is refused, also when the case has a mock of that function, so the lines do not run. Run the check with a worker that has the function. |
 | A case with `fails` of another `op` than `call`, in a `jail` on an aarch64 host | The check stops with `FX_BAD_REQUEST`. It runs no case without its fault. |
 | An operation of the worker that makes no system call for each step: `io_uring`, or a write to the memory of a mapped file. A `splice` from or to a socket, and the data that TCP Fast Open sends with the connection | `fails` and `during` do not reach it, and the check warns that the entry did not happen. What it does to the disk or the network is seen as in each other case. |
 | Code of a library with no call in the source, on a line that ran only with a fault: a field that loads its data when somebody reads it (`note.rows` of an ORM, a `Proxy`). Or on a line that only the case of another function ran, with no fault | The line counts, so the function can be `confirmed` when the fault hides that use, or when only the other function lists it. Read the data on a line that a case of the function runs with no fault. |
@@ -508,6 +510,8 @@ does not see each such call:
 |---|---|
 | A tier guards routed iii calls. | It is not an OS sandbox and not a seal. A worker that does not go through the engine is not limited by its tier. |
 | A tier requires a grade, never a kind of boundary. | No tier requires `vm` or `jail`. |
+| A tier belongs to a worker. | A session or one entry point, such as one HTTP route or one schedule, cannot have its own tier. To limit some callers, put a worker with a tier between them and the other workers: its limits go with each call. To give two routes different limits, register them from two workers. |
+| No event tells that the effects of a function changed. | The next call uses the new effects, so a tier that does not allow them refuses it. A worker with no tier gets no sign. `engine::on-functions-changed` tells that functions were registered: ask `engine::functions::info` for their effects. |
 | The grade `proven` | Reserved. A tier that requires it admits no function. |
 | The engine does not verify that a declaration is true. | An unsealed worker's effects are its own assertion. |
 | The built-in tier `read-only` protects from mistakes of the author, not from a crafted parameter. | It admits a function with the type `Read<Orders>` at `declared`, whatever its SQL does. When the function puts a parameter in the text of its SQL, a caller under `read-only` can make it write. A seal does not stop it: the connection to the database is declared. |
