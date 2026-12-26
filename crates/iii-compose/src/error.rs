@@ -997,7 +997,8 @@ impl ComposeError {
 
 pub type Result<T> = std::result::Result<T, ComposeError>;
 
-/// What holds a project's mutation lock, as a `MUTATION_IN_PROGRESS` refusal names it.
+/// What holds a project's mutation lock, as a `MUTATION_IN_PROGRESS` refusal and
+/// `compose::operations` name it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MutationHolder {
     /// The compose function holding it, such as `compose::update`.

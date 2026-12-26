@@ -17,6 +17,13 @@ type: "reference"
   and restart the project. It resolves through the same steps as the update, then writes,
   downloads, and restarts nothing. See
   [Checking an update](/next/using-iii/compose#checking-an-update).
+
+  ## `compose::operations` shows what a daemon is doing
+
+  `compose::operations` lists every operation that has not ended and names the function that holds
+  each project. It answers at once, also while a change runs, so a script can check that no change is
+  under way before it stops the daemon. See
+  [Seeing what runs](/next/using-iii/compose#seeing-what-runs).
 </Update>
 
 <Update label="0.28.1" description="December 22, 2026">

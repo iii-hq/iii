@@ -804,17 +804,37 @@ pub struct Daemon {
 
 /// One compose file's mutation lock, and what holds it: the compose function and its operation
 /// id, which a `MUTATION_IN_PROGRESS` refusal names.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct MutationLock {
     lock: Arc<Mutex<()>>,
     holder: std::sync::Mutex<Option<(&'static str, String)>>,
 }
 
+/// The holder an engine update names itself as.
+const ENGINE_UPDATE: &str = "compose::engine-update";
+
 /// A held mutation lock. It forgets its holder before it lets go, so a holder named is one
 /// that holds the lock.
+#[derive(Debug)]
 pub(crate) struct MutationGuard {
     entry: Arc<MutationLock>,
     _held: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl MutationGuard {
+    fn new(
+        entry: Arc<MutationLock>,
+        held: tokio::sync::OwnedMutexGuard<()>,
+        kind: &'static str,
+        operation_id: &str,
+    ) -> Self {
+        *entry
+            .holder
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((kind, operation_id.to_string()));
+        Self { entry, _held: held }
+    }
 }
 
 impl Drop for MutationGuard {
@@ -2837,21 +2857,14 @@ impl Daemon {
     ) -> MutationGuard {
         let (_, entry) = self.mutation_lock(file).await;
         let held = Arc::clone(&entry.lock).lock_owned().await;
-        *entry
-            .holder
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some((kind, operation_id.to_string()));
+        let guard = MutationGuard::new(entry, held, kind, operation_id);
         crate::report::mutation_begin(file);
-        MutationGuard { entry, _held: held }
+        guard
     }
 
     /// Every project's mutation lock, taken now or not at all: an engine update holds them all
     /// until its restart, and refuses to start behind another edit, naming it.
-    pub(crate) async fn try_lock_every_mutation(
-        &self,
-        owner: &Path,
-    ) -> Result<Vec<tokio::sync::OwnedMutexGuard<()>>> {
+    pub(crate) async fn try_lock_every_mutation(&self, owner: &Path) -> Result<Vec<MutationGuard>> {
         let mut files = self.project_files().await;
         files.push(owner.to_path_buf());
         let mut guards = Vec::new();
@@ -2859,12 +2872,13 @@ impl Daemon {
             let (key, entry) = self.mutation_lock(&file).await;
             if guards
                 .iter()
-                .any(|(held, _): &(PathBuf, tokio::sync::OwnedMutexGuard<()>)| *held == key)
+                .any(|(held, _): &(PathBuf, MutationGuard)| *held == key)
             {
                 continue;
             }
             match Arc::clone(&entry.lock).try_lock_owned() {
-                Ok(guard) => guards.push((key, guard)),
+                // Its operation comes later, and `mutation_holder` looks it up then.
+                Ok(held) => guards.push((key, MutationGuard::new(entry, held, ENGINE_UPDATE, ""))),
                 Err(_) => {
                     return Err(ComposeError::MutationInProgress {
                         path: key,
@@ -2876,6 +2890,25 @@ impl Daemon {
         Ok(guards.into_iter().map(|(_, guard)| guard).collect())
     }
 
+    /// Each compose file a change holds right now, and that change. It takes no mutation lock,
+    /// so it answers while they are held.
+    pub(crate) async fn held_mutations(&self) -> Vec<(PathBuf, crate::error::MutationHolder)> {
+        let entries: Vec<_> = self
+            .mutations
+            .lock()
+            .await
+            .iter()
+            .map(|(file, entry)| (file.clone(), Arc::clone(entry)))
+            .collect();
+        let mut held = Vec::new();
+        for (file, entry) in entries {
+            if let Some(holder) = self.mutation_holder(&entry).await {
+                held.push((file, holder));
+            }
+        }
+        held
+    }
+
     /// What holds `entry`, when it is known: its operation id only when a client can follow
     /// it (an `up`, `down` or `restart` called without a progress stream has none).
     async fn mutation_holder(&self, entry: &MutationLock) -> Option<crate::error::MutationHolder> {
@@ -2884,6 +2917,15 @@ impl Daemon {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()?;
+        let operation_id = if kind == ENGINE_UPDATE {
+            self.engine_update_operation
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+                .unwrap_or_default()
+        } else {
+            operation_id
+        };
         let followable = self.operations.get(&operation_id).await.is_some();
         Some(crate::error::MutationHolder {
             kind,
@@ -4435,6 +4477,67 @@ mod tests {
         .expect("shutdown must cancel the operation holding the project lock");
         assert_eq!(result.status, OpStatus::Failed);
         assert_eq!(result.primary_error.unwrap().code, "OPERATION_CANCELLED");
+    }
+
+    #[tokio::test]
+    async fn held_mutations_answer_while_a_change_holds_the_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker-compose.yaml");
+        std::fs::write(&path, "containers: {}\n").unwrap();
+        let key = path.canonicalize().unwrap();
+        let daemon = Daemon::start(
+            "ws://127.0.0.1:1/ws".into(),
+            format!("held-mutations-{}", uuid::Uuid::new_v4()),
+            None,
+            EnginePolicy::External,
+        );
+        assert_eq!(daemon.held_mutations().await, []);
+        daemon
+            .operations
+            .create_with_id("compose:demo-update".to_string(), 1)
+            .await
+            .unwrap();
+        for (kind, id, followable) in [
+            ("compose::update", "compose:demo-update", true),
+            ("compose::restart", "4f0e-not-an-operation", false),
+        ] {
+            let held = daemon.lock_mutation(&path, kind, id).await;
+            let seen = tokio::time::timeout(Duration::from_secs(1), daemon.held_mutations())
+                .await
+                .expect("a held project must not make the read wait");
+            assert_eq!(
+                seen,
+                [(
+                    key.clone(),
+                    crate::error::MutationHolder {
+                        kind,
+                        operation_id: followable.then(|| id.to_string()),
+                    }
+                )]
+            );
+            drop(held);
+            assert_eq!(daemon.held_mutations().await, []);
+        }
+
+        // An engine update holds every project from before it has an operation.
+        let every = daemon.try_lock_every_mutation(&path).await.unwrap();
+        let update = |operation_id: Option<&str>| {
+            [(
+                key.clone(),
+                crate::error::MutationHolder {
+                    kind: "compose::engine-update",
+                    operation_id: operation_id.map(str::to_string),
+                },
+            )]
+        };
+        assert_eq!(daemon.held_mutations().await, update(None));
+        daemon.name_engine_update("compose:demo-update");
+        assert_eq!(
+            daemon.held_mutations().await,
+            update(Some("compose:demo-update"))
+        );
+        drop(every);
+        assert_eq!(daemon.held_mutations().await, []);
     }
 
     #[tokio::test]

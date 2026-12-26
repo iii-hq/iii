@@ -759,6 +759,21 @@ impl OperationManager {
     pub async fn get(&self, id: &str) -> Option<Arc<Operation>> {
         self.operations.read().await.get(id).cloned()
     }
+    /// Every operation that has not ended, by id, for `compose::operations`.
+    pub async fn running(&self) -> Vec<OperationSnapshot> {
+        let mut running = Vec::new();
+        for operation in self.operations.read().await.values() {
+            // The map keeps every operation there was, so only a running one is copied.
+            if operation.state.read().await.status != OperationStatus::Running {
+                continue;
+            }
+            let snapshot = operation.snapshot().await;
+            if snapshot.status == OperationStatus::Running {
+                running.push(snapshot);
+            }
+        }
+        running
+    }
     pub async fn cancel(&self, id: &str) -> bool {
         let Some(op) = self.get(id).await else {
             return false;
