@@ -208,11 +208,11 @@ impl Fixture {
         }
         let limit = 1024;
         assert!(size > limit);
-        let generation = self.target.executions.lock().remove(&delivery).unwrap();
+        let execution = self.target.executions.lock().remove(&delivery).unwrap();
         let pending = self
             .engine
             .invocations
-            .take_generation(&delivery, generation)
+            .take_generation(&delivery, execution.generation)
             .unwrap();
         self.engine.observers.refused_send(delivery, size, limit);
         pending.sender.send(Completion::from(Err(error))).unwrap();
