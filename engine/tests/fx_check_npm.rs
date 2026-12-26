@@ -104,7 +104,10 @@ fn project(root: &Path, library: &str, home: &OsString) {
 /// The check of `orders`, whose run starts each worker of the project.
 fn check(library: &str) {
     let dir = tempfile::tempdir().expect("a temp root");
+    // Two folders down, so that a link can go out of the project.
     let root = std::fs::canonicalize(dir.path()).expect("canonical");
+    let root = root.join("apps/shop");
+    std::fs::create_dir_all(&root).expect("mkdir");
     // The HOME of this process moves: only the first check has the one of the user.
     static USER_HOME: OnceLock<Option<OsString>> = OnceLock::new();
     let user = USER_HOME.get_or_init(|| std::env::var_os("HOME")).clone();
@@ -152,4 +155,11 @@ fn npm_installs_the_library_from_the_lock_of_the_host() {
 #[ignore = "boots microVMs: needs /dev/kvm or HVF, npm, the network, and III_FX_SANDBOX_ADAPTER"]
 fn npm_installs_a_linked_library_from_the_lock_of_the_host() {
     check("shared/clients");
+}
+
+/// npm saves `../../../../worker-clients`, and the VM has the library at `/worker-clients`.
+#[test]
+#[ignore = "boots microVMs: needs /dev/kvm or HVF, npm, the network, and III_FX_SANDBOX_ADAPTER"]
+fn npm_installs_a_library_linked_out_of_the_project_from_the_lock_of_the_host() {
+    check("../../worker-clients");
 }

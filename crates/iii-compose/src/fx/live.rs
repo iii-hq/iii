@@ -899,9 +899,10 @@ impl Worker {
                 let clients = library.base.join(WORKER_CLIENTS_DIR);
                 places.worker.clone_from(folder);
                 places.library.push((clients, place.clone()));
-                let alias = alias.iter().map(|alias| alias.place.clone());
-                let target = alias.map(|place| (library.folder.clone(), place));
-                places.library.extend(target);
+                // npm saves the target of a link, also when it has no place of its own in the VM.
+                let target = alias.as_ref().map_or(&place, |alias| &alias.place);
+                let target = (library.folder.clone(), target.clone());
+                places.library.push(target);
                 place
             }
             _ => WORKER_CLIENTS_GUEST_PATH.to_string(),
@@ -3056,7 +3057,9 @@ mod tests {
     #[cfg(unix)]
     fn lock_in_vm(link: Option<&str>, text: &[u8]) -> Vec<u8> {
         let dir = tempfile::tempdir().expect("dir");
+        // Two folders down, so that a link can go out of the project.
         let root = std::fs::canonicalize(dir.path()).expect("canonical");
+        let root = root.join("apps/shop");
         library_project(&root, link);
         let file = root.join("workers/other/package-lock.json");
         std::fs::write(&file, text).expect("write");
@@ -3083,10 +3086,14 @@ mod tests {
     #[test]
     fn the_lock_of_npm_has_the_paths_of_the_vm() {
         let shared = Some("shared/clients");
+        let out = Some("../../worker-clients");
         for (link, host, guest) in [
             (None, "../../worker-clients", "../worker-clients"),
             (shared, "../../shared/clients", "../shared/clients"),
             (shared, "../../worker-clients", "../worker-clients"),
+            // Out of the project: the VM has the target at the place of the library.
+            (out, "../../../../worker-clients", "../worker-clients"),
+            (out, "../../worker-clients", "../worker-clients"),
         ] {
             let found = lock_in_vm(link, npm_lock(host).to_string().as_bytes());
             let found: Value = serde_json::from_slice(&found).expect("JSON");
