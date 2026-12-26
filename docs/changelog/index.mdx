@@ -38,7 +38,8 @@ type: "reference"
   SDK before this release. In a project with no tier, all calls work as before.
 
   `fx.sealed: true` runs a worker in a VM or a jail that opens only the addresses and folders that its
-  `interface.json` declares.
+  `interface.json` declares. A worker with no `interface.json` gets the engine and the addresses in its
+  environment.
 
   Start with [Worker tiers](/next/using-iii/compose#worker-tiers),
   [A sealed worker](/next/using-iii/compose#a-sealed-worker), and
@@ -79,11 +80,12 @@ type: "reference"
 
   ## SDK behavior changes
 
-  - Registrations go out before the first calls of a new connection. Calls wait for the engine's first
-    message for up to 10 seconds.
+  - On a new connection, calls wait for the engine's first message, and the registrations go out before
+    them. When that message does not come in 10 seconds, the calls go out without it.
   - A refusal of `observe` is an error for the code that asked for it.
   - The new option `tracePayloads` (`trace_payloads` in Python and Rust, `TracePayloads` in Go) keeps the
-    payloads of a function out of its traces.
+    input and output of a function out of its own `execute` span. A caller or an observer can still
+    record them, and an error message can hold a part of the input.
 
   ## `compose::update-check` shows what an update would move
 

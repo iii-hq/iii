@@ -1466,7 +1466,8 @@ fails with `INVALID_COMPOSE_FILE`.
 
 `fx.sealed: true` runs a worker only behind a seal. The sandbox adapter starts it in a VM or a jail,
 and the adapter selects which. The seal lets the worker reach only what its `interface.json`
-declares. The worker never runs without the seal: when Compose cannot seal it, it does not start.
+declares. A worker with no `interface.json` can reach the engine and the addresses in its variables.
+The worker never runs without the seal: when Compose cannot seal it, it does not start.
 The key is a worker's own; the file's `fx` group does not take it.
 
 ```yaml
