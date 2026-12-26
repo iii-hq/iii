@@ -265,6 +265,13 @@ const V8_HEAP: &str = "the V8 summary failed: it ran out of memory. Node ran a f
      large to read, for example a bundle with an inline source map. Start the worker from its \
      source in the check";
 
+/// No process of the worker is the Python with coverage.py.
+const NO_PYTHON: &str = "no process of the worker is the `python` of the image, and the check has the \
+     coverage of that Python only: not of a venv, and not of `uv run`. Install the packages with \
+     `scripts.install: pip install -r requirements.txt`, and start the worker with `if [ -f \
+     .venv/bin/activate ]; then . .venv/bin/activate; fi; python main.py`, which takes the venv of \
+     the host when it is there";
+
 fn archive_command(tool: Tool, state: &str, root: &str, program: Option<&str>) -> String {
     let q = |text: String| shell_quote(&text);
     let pack = match tool {
@@ -280,10 +287,15 @@ fn archive_command(tool: Tool, state: &str, root: &str, program: Option<&str>) -
             q(format!("{state}/{V8_STATE}")),
         ),
         Tool::CoveragePy => format!(
-            "python {} {} {} \"$out/$seq.json\" || fail \"the coverage.py summary failed\"\n",
+            r#"python {} {state} {} "$out/$seq.json" || {{
+set -- {state}/coverage.data.*
+[ -e "$1" ] || fail '{NO_PYTHON}'
+fail "the coverage.py summary failed"
+}}
+"#,
             q(format!("{state}/coverage_summary.py")),
-            q(state.to_string()),
             q(root.to_string()),
+            state = q(state.to_string()),
         ),
         Tool::GoCover | Tool::Llvm => {
             // LLVM: the total of a snapshot whose archive is out, kept before
@@ -658,6 +670,30 @@ mod tests {
         let (ok, _, pth) = install_with_pip(0);
         assert!(ok);
         assert_eq!(pth.as_deref(), Some(shims::PY_COVERAGE_PTH));
+    }
+
+    /// No data: no process of the worker is the Python with coverage.py.
+    #[cfg(unix)]
+    #[test]
+    fn a_worker_in_another_python_is_told_which_start_has_the_coverage() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, bin) = (dir.path().join("sta te"), dir.path().join("bin"));
+        std::fs::create_dir_all(&bin).unwrap();
+        let state_text = state.display().to_string();
+        assert_eq!(run_sh(&prepare_command(&state_text)).0, Some(0));
+        script(&bin.join("python"), "exit 1");
+        let failure = || {
+            let command = snapshot_command(Tool::CoveragePy, &state_text, "/work", None);
+            let (code, _, err) = run_sh_with(&command, Some(&bin));
+            assert_eq!(code, Some(3), "{err}");
+            snapshot_failure(&err).expect("a failure").to_string()
+        };
+        assert_eq!(failure(), format!("{FAILED}: {NO_PYTHON}"));
+        std::fs::write(state.join("coverage.data.vm.7.x"), "").unwrap();
+        assert_eq!(
+            failure(),
+            format!("{FAILED}: the coverage.py summary failed")
+        );
     }
 
     #[test]

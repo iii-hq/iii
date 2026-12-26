@@ -333,8 +333,9 @@ function: its types, its calls, and its grade.
 - A file of the worker folder that a Go, JavaScript, or Python worker ran in the check, and that the
   scan does not read, is an ERROR of each function, with the name of the file: a file with another
   suffix or with none (`bin/run`), a page, a file with the name of a test, a file that a build in the
-  VM made. Not an ERROR: a file with `dist`, `vendor`, `node_modules`, `target`, `.venv`,
-  `__pycache__`, or a hidden name on its path; a file of the worker folder with the `iii:generated`
+  VM made. The check can miss a file that only a process of its own ran: see
+  [Known limits](./fx-known-limits#limits-of-the-detection). Not an ERROR: a file with
+  `dist`, `vendor`, `node_modules`, `target`, `.venv`, `__pycache__`, or a hidden name on its path; a file of the worker folder with the `iii:generated`
   mark, not one that a build in the VM made; a file whose lines all ran at the start, with none in a
   case; a Python file with no line that ran; a file of data (`.json`, `.sql`, `.graphql`, `.gql`,
   `.txt`, `.md`, `.yaml`, `.yml`), which a loader can give to Node as code. For a Rust worker, see `Files that rustc read` in
@@ -1996,8 +1997,9 @@ each worker.
 
 ### Files for the worker
 
-The VM of a Rust or Go worker has the program and its `interface.json`, and no other file of the
-worker folder. With `files`, it also has the test data that the worker opens, such as a database:
+The VM of a Rust or Go worker has the program, its `interface.json` and, for Go, its
+`iii.worker.yaml`, and no other file of the worker folder. With `files`, it also has the test data
+that the worker opens, such as a database:
 
 ```json
 {
@@ -2899,6 +2901,16 @@ The check makes the run two times, first with the service up in each case: see [
 - A Rust build takes the place of the program from the JSON messages of cargo
   (`--message-format=json-render-diagnostics`), so a `build.target` of the worker's cargo
   configuration applies. The `bin` of a Rust or Go build is a file name.
+- A Go program, and a `bin` with no source, has the `iii.worker.yaml` of the worker beside it in the
+  VM. The Go SDK reads the worker name there, for the id of `iii.Fn(handler)`. For a `bin` in a folder
+  of the worker (`dist/w`) and for a package, it is the nearest one at or above the program, as on
+  the host.
+- When the `iii.worker.yaml` in the folder of a `path://` worker is a link out of the project, the
+  check stops with `FX_BAD_REQUEST`: put the file in the project. `FunctionID` does not help there.
+- When the one of a package is a link, or the one nearest to a `bin` (`dist/iii.worker.yaml`) is a
+  link out of the project, the program starts with no manifest, and `iii.Fn(handler)` stops it: the
+  message of `FX_WORKER_NOT_UP` names the file. Put a file there in place of the link, or give each
+  function a `FunctionID`.
 - The coverage of a Node worker has the lines of its files, also when the start command runs them
   through a loader that changes the text, as `tsx` (`tsx watch src/index.ts`), `ts-node`, or
   `esbuild-register`: the check compares the text that Node ran with the file, and reads the source
@@ -2921,6 +2933,11 @@ The check makes the run two times, first with the service up in each case: see [
   coverage.py (`omit`, `exclude_also`, a plugin) have no effect in a check, and a line with
   `# pragma: no cover` is a line of code like each other. In the same way, `/* c8 ignore next */` and
   other such comments have no effect for a Node worker.
+- The coverage of a Python worker is the one of the `python` of the image. Install the packages there:
+  `scripts.install: pip install -r requirements.txt`. A start from a venv (`.venv/bin/python main.py`)
+  or with `uv run` has no coverage, and the check fails with `FX_COVERAGE_LOST`. The `.venv` of the
+  host does not go into the VM, so this start is good for the two:
+  `if [ -f .venv/bin/activate ]; then . .venv/bin/activate; fi; python main.py`.
 - When an import hook changes the code of a module of a Python worker, the check does not know which
   lines of the module ran. A warning names it, and each function with code in it is at most `declared`.
 - A worker under test with no source fails with `FX_BAD_REQUEST`.
@@ -3041,7 +3058,7 @@ The daemon reads these from its own environment.
 
 | Variable                 | Default                                        | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | ------------------------ | ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `III_FX_SANDBOX_ADAPTER` | The registry package `sandbox-libkrun`, `^0.5` | A `sandbox-libkrun` binary. The adapter must announce `network.policy` (0.5.2 or later). A jail needs 0.5.4 or later.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `III_FX_SANDBOX_ADAPTER` | The registry package `sandbox-libkrun`, `^0.5` | A `sandbox-libkrun` binary. The adapter must announce `network.policy` (0.5.4 or later). A jail needs 0.5.4 or later.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `III_FX_SANDBOX_HOME`    | The daemon's `HOME`                            | The `HOME` of the adapter process, where it keeps its images.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | `III_FX_BUILD_ENV`       | None                                           | More variables of the daemon's environment for the Rust and Go builds: names with a comma between them (`MY_SETTING,OTHER`). A build runs code of the worker and of its dependencies with the network open: name a secret only when each of them may read it. The builder VM never gets a place or a tool of the host: `PATH`, `HOME`, `TMPDIR`, `CARGO_HOME`, `CARGO_TARGET_DIR`, `RUSTUP_*`, `RUSTC_*WRAPPER`, `LD_*`, `DYLD_*`, `SSH_*`, `III_*`, `CARGO`, `RUSTC`, `RUSTDOC`, `CARGO_BUILD_*`, `CARGO_HOST_*`, `CARGO_TARGET_*_LINKER`, `CARGO_TARGET_*_RUNNER`, `CC`, `CXX`, `AR`, `LD`, `CC_*`, `CXX_*`, `AR_*`, `TARGET_CC`, `TARGET_CXX`, `TARGET_AR`, `HOST_CC`, `HOST_CXX`, `HOST_AR`. A Go build never gets an `III_*` name, `CGO_ENABLED`, `GOOS`, `GOARCH`, `GO111MODULE`, `GOFLAGS`, or `GOWORK`: the check sets the last six. A name that gives nothing is a warning of the check. |
 | `TMPDIR`                 | The system temp folder                         | The parent of the check's folder.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |

@@ -28,6 +28,7 @@
 //! a program of a package              live::Worker::package    pass_own (the package cache)
 //! `bin` of a worker with no source    build::build             pass_named
 //! `interface.json` of a dependency    live::Worker::built      pass_named
+//! `iii.worker.yaml` beside a program  live::Worker             pass_named, or pass_own of a package
 //! `worker-clients`                    clients::files           walk, after clients::gate
 //! the lock of npm                     Gate::pack_worker        as its folder, then npm_lock::in_vm
 //! scripts, coverage files             vm, builder              Payload::made: a constant
@@ -154,7 +155,7 @@ impl Gate {
     }
 
     /// The file `path` that the check or the manifest of the worker names: its `interface.json`,
-    /// its `bin`. Git can ignore it.
+    /// its `iii.worker.yaml`, its `bin`. Git can ignore it.
     pub fn pass_named(&mut self, path: &Path) -> Result<(), String> {
         self.add(path, Passed::Named)
     }
