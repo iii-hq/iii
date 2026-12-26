@@ -56,7 +56,7 @@ afterEach(async () => {
   process.off('unhandledRejection', noteUnhandled)
 })
 
-describe('a call of an own function without a bound, while the worker is not connected', () => {
+describe('a call of an own function without a marked schema, while the worker is not connected', () => {
   it('a void call resolves at once, and no rejection follows when nobody awaits it', async () => {
     fake.fakeClock()
     const { sdk, socket } = worker()
@@ -131,7 +131,7 @@ describe('a call of an own function without a bound, while the worker is not con
   })
 })
 
-describe('a call of an own function without a bound, while the worker is connected', () => {
+describe('a call of an own function without a marked schema, while the worker is connected', () => {
   it('goes to the engine at once, before the answer to the registration', async () => {
     const { sdk, socket } = worker()
     socket.open(PUBLICATION)
@@ -186,7 +186,7 @@ describe('a call of an own function without a bound, while the worker is connect
   })
 })
 
-describe('a void call of an own function with a bound or a marked schema', () => {
+describe('a void call of an own function with a marked schema', () => {
   it.each(['call', 'callFunctionRef'])('that is not sent is logged and ends no process, by %s', async (by) => {
     fake.fakeClock()
     const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)

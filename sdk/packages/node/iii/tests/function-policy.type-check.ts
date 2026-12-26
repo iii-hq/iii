@@ -17,7 +17,6 @@ export function assertPolicyTypes(ref: PayloadFunctionRef<Input, Output>): void 
   const handle: FunctionRef<PayloadFunctionRef<Input, Output>, boolean> = fn((_input) => true, {
     function_id: 'prices::wrapper',
     request_format: functionRefSchema(),
-    bound: { grade: 'enforced', effects: {}, unknown: 'all' },
   })
   handle.unregister()
   // @ts-expect-error The reference fixes the input type.
@@ -28,6 +27,6 @@ export function assertPolicyTypes(ref: PayloadFunctionRef<Input, Output>): void 
   void callFunctionRef(handle, { sku: 'abc' })
   // @ts-expect-error The helper never opts into local dispatch.
   void callFunctionRef(ref, { sku: 'abc' }, { dispatch: 'auto' })
-  // @ts-expect-error Inline bounds require the grade and the effects block.
-  fn(() => true, { function_id: 'prices::invalid', bound: { effects: {} } })
+  // @ts-expect-error A function has no limit of its own.
+  fn(() => true, { function_id: 'prices::invalid', bound: 'read-only' })
 }
