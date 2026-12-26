@@ -29,6 +29,7 @@
 //! `bin` of a worker with no source    build::build             pass_named
 //! `interface.json` of a dependency    live::Worker::built      pass_named
 //! `worker-clients`                    clients::files           walk, after clients::gate
+//! the lock of npm                     Gate::pack_worker        as its folder, then npm_lock::in_vm
 //! scripts, coverage files             vm, builder              Payload::made: a constant
 //! the script of a build               builder                  Payload::build
 //! a `file` mock of `cases.json`       vm                       Payload::mock
@@ -60,6 +61,7 @@ use super::builder::build_script;
 use super::env::BuildEnv;
 use super::includes::{Refused, git_ignores, output, project_rule, repository};
 use super::mocks::FileMock;
+use super::npm_lock::{self, LibraryPlaces};
 use super::postgres::server::plain_sql;
 use super::source::{FILES, lexical, relative};
 use super::target::MANIFEST_FILE;
@@ -311,6 +313,25 @@ impl Gate {
         }
         archive.finish()
     }
+
+    /// [`Gate::pack`] of the files of a worker, for its VM with the library at `places`: a lock of
+    /// npm, up to [`npm_lock::MOST`] bytes, has the paths that npm makes there ([`npm_lock`]).
+    pub fn pack_worker(
+        &self,
+        files: &[(PathBuf, String)],
+        places: &LibraryPlaces,
+    ) -> io::Result<Payload> {
+        let mut archive = Archive::new();
+        for (path, name) in files {
+            let file = self.open(path)?;
+            let small = file.meta.len() <= npm_lock::MOST;
+            match npm_lock::folder_of(name).filter(|_| small) {
+                Some(folder) => archive.add_lock(name, file, folder, places)?,
+                None => archive.add(name, file)?,
+            }
+        }
+        archive.finish()
+    }
 }
 
 /// An open host file that passed the [`Gate`].
@@ -415,6 +436,23 @@ impl Archive {
         let mut header = tar::Header::new_gnu();
         header.set_metadata(&file.meta);
         self.0.append_data(&mut header, name, file.exact())
+    }
+
+    /// A lock of npm, with its mode, in `folder` of a worker whose VM has the library at `places`.
+    fn add_lock(
+        &mut self,
+        name: &str,
+        file: Checked,
+        folder: &str,
+        places: &LibraryPlaces,
+    ) -> io::Result<()> {
+        let mut header = tar::Header::new_gnu();
+        header.set_metadata(&file.meta);
+        let mut text = Vec::new();
+        file.exact().read_to_end(&mut text)?;
+        let text = npm_lock::in_vm(&text, folder, places).unwrap_or(text);
+        header.set_size(text.len() as u64);
+        self.0.append_data(&mut header, name, text.as_slice())
     }
 
     pub fn link(&mut self, name: &str, target: &str) -> io::Result<()> {

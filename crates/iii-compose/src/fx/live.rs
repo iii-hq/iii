@@ -64,6 +64,7 @@ use super::judge::Ran as RanLines;
 use super::list::Checked;
 use super::loopback;
 use super::mocks::{Destination, FunctionMocks, Mocks, file_mocks};
+use super::npm_lock::LibraryPlaces;
 use super::observe::{self, Observe};
 use super::own;
 use super::peer;
@@ -86,7 +87,7 @@ use super::take::Answers;
 use super::target::{self, BINARY_IMAGE, FIRST_RUN, Member, Run, Target};
 use super::vm::{Measure, STATE, Size, Vm};
 use crate::spawn::INTERFACE_ENV;
-use crate::vm_call::WORKER_CLIENTS_GUEST_PATH;
+use crate::vm_call::{WORKER_CLIENTS_DIR, WORKER_CLIENTS_GUEST_PATH};
 
 /// The env var with the `HOME` of the adapter: where it keeps its images.
 /// Default: the daemon's own.
@@ -829,6 +830,8 @@ struct Worker {
     library: String,
     /// The second place of a linked library (see [`clients::alias_of`]).
     alias: Option<Alias>,
+    /// The folders of the library on the host, for the lock of npm.
+    places: LibraryPlaces,
     install: String,
     start: String,
     environment: IndexMap<String, String>,
@@ -852,6 +855,7 @@ impl Worker {
             left_out: None,
             library: WORKER_CLIENTS_GUEST_PATH.to_string(),
             alias: None,
+            places: LibraryPlaces::default(),
             install: String::new(),
             start: format!("./{name}"),
             environment: member.environment.clone(),
@@ -888,8 +892,19 @@ impl Worker {
             Run::Build { start, .. } | Run::Binary { start, .. } => (String::new(), start.clone()),
             Run::Package { .. } => (String::new(), String::new()),
         };
+        let mut places = LibraryPlaces::default();
         let library = match (library, &member.folder) {
-            (Some(library), Some(folder)) => clients::guest_place(library, folder),
+            (Some(library), Some(folder)) => {
+                let place = clients::guest_place(library, folder);
+                let clients = library.base.join(WORKER_CLIENTS_DIR);
+                places.worker.clone_from(folder);
+                places.library.push((clients, place.clone()));
+                // npm saves the target of a link, also when it has no place of its own in the VM.
+                let target = alias.as_ref().map_or(&place, |alias| &alias.place);
+                let target = (library.folder.clone(), target.clone());
+                places.library.push(target);
+                place
+            }
             _ => WORKER_CLIENTS_GUEST_PATH.to_string(),
         };
         // A Rust worker runs in the image of its build.
@@ -904,6 +919,7 @@ impl Worker {
             gate,
             library,
             alias,
+            places,
             install,
             start,
             environment: member.environment.clone(),
@@ -1135,7 +1151,8 @@ impl Live {
                 continue;
             }
             let (gate, files) = (worker.gate.clone(), worker.files.clone());
-            let archive = tokio::task::spawn_blocking(move || gate.pack(&files))
+            let places = worker.places.clone();
+            let archive = tokio::task::spawn_blocking(move || gate.pack_worker(&files, &places))
                 .await
                 .map_err(|error| FxError::bad(format!("the archive stopped: {error}")))?
                 .map_err(|error| {
@@ -2957,6 +2974,34 @@ mod tests {
         }
     }
 
+    /// The worker at `path` of [`library_project`], ready for its VM.
+    #[cfg(unix)]
+    fn source_worker(root: &Path, path: &str) -> Worker {
+        let compose = target::load_compose(&root.join("worker-compose.yaml")).expect("compose");
+        let checked = target::read_target(path, root, Some(&compose)).expect("target");
+        let member = checked.target();
+        let folder = member.folder.clone().expect("a folder");
+        let mut gate = Gate::of(&folder).expect("a gate");
+        let files = gate.walk(&folder, true, None, &mut Vec::new());
+        let built = build::Built {
+            kind: build::Kind::Source,
+            gate,
+            files: files.expect("files"),
+            root: folder,
+            binary: None,
+            coverage: None,
+            log: root.join("build.log"),
+            image: None,
+            reads: vec![],
+            refused: vec![],
+        };
+        assert!(checked.library.is_some(), "the library of the project");
+        let alias = aliases(&checked, &HashMap::new())
+            .expect("aliases")
+            .remove(&member.name);
+        Worker::built(member, built, checked.library.as_ref(), alias).expect("a worker")
+    }
+
     /// A worker in the compose folder, with the library as a folder or as a
     /// link: its upload has no file of the library, and its VM has the
     /// library at `/work/worker-clients`, where `./worker-clients/javascript`
@@ -2968,30 +3013,7 @@ mod tests {
             let dir = tempfile::tempdir().expect("dir");
             let root = std::fs::canonicalize(dir.path()).expect("canonical");
             library_project(&root, link.then_some("shared/clients"));
-            let compose = target::load_compose(&root.join("worker-compose.yaml")).expect("compose");
-            let worker = |path: &str| {
-                let checked = target::read_target(path, &root, Some(&compose)).expect("target");
-                let member = checked.target();
-                let folder = member.folder.clone().expect("a folder");
-                let built = build::Built {
-                    kind: build::Kind::Source,
-                    gate: Gate::of(&folder).expect("a gate"),
-                    files: build::source_files(&folder).expect("files"),
-                    root: folder,
-                    binary: None,
-                    coverage: None,
-                    log: root.join("build.log"),
-                    image: None,
-                    reads: vec![],
-                    refused: vec![],
-                };
-                assert!(checked.library.is_some(), "the library of the project");
-                let alias = aliases(&checked, &HashMap::new())
-                    .expect("aliases")
-                    .remove(&member.name);
-                Worker::built(member, built, checked.library.as_ref(), alias).expect("a worker")
-            };
-            let web = worker(".");
+            let web = source_worker(&root, ".");
             let names: Vec<&str> = web.files.iter().map(|(_, name)| name.as_str()).collect();
             assert_eq!(
                 names,
@@ -3005,7 +3027,7 @@ mod tests {
                 "link: {link}"
             );
             assert_eq!(web.library, "/work/worker-clients", "link: {link}");
-            let other = worker("workers/other");
+            let other = source_worker(&root, "workers/other");
             assert_eq!(other.library, "/worker-clients", "link: {link}");
             // npm saves the target of a link: the VM has it there too.
             let (web_alias, other_alias) = if link {
@@ -3017,6 +3039,105 @@ mod tests {
             assert_eq!(place(&web).as_deref(), web_alias, "link: {link}");
             assert_eq!(place(&other).as_deref(), other_alias, "link: {link}");
         }
+    }
+
+    /// A lock of npm with the JavaScript library in the folder `library`.
+    #[cfg(unix)]
+    fn npm_lock(library: &str) -> Value {
+        json!({ "lockfileVersion": 3, "packages": {
+            format!("{library}/javascript"): { "name": "worker-clients" },
+            "node_modules/worker-clients": {
+                "resolved": format!("{library}/javascript"), "link": true
+            }
+        } })
+    }
+
+    /// The `package-lock.json` that the VM of `workers/other` gets, for the lock `text` of a new
+    /// project. The file of the user does not change.
+    #[cfg(unix)]
+    fn lock_in_vm(link: Option<&str>, text: &[u8]) -> Vec<u8> {
+        let dir = tempfile::tempdir().expect("dir");
+        // Two folders down, so that a link can go out of the project.
+        let root = std::fs::canonicalize(dir.path()).expect("canonical");
+        let root = root.join("apps/shop");
+        library_project(&root, link);
+        let file = root.join("workers/other/package-lock.json");
+        std::fs::write(&file, text).expect("write");
+        let other = source_worker(&root, "workers/other");
+        let archive = other.gate.pack_worker(&other.files, &other.places);
+        let bytes = archive.expect("archive").bytes();
+        let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(bytes.as_slice()));
+        let found = tar.entries().expect("entries").find_map(|entry| {
+            let mut entry = entry.expect("entry");
+            let is_lock = entry.path().expect("path").ends_with("package-lock.json");
+            is_lock.then(|| {
+                let mut text = Vec::new();
+                std::io::Read::read_to_end(&mut entry, &mut text).expect("read");
+                text
+            })
+        });
+        assert!(std::fs::read(&file).expect("read") == text);
+        found.expect("the lock")
+    }
+
+    /// npm saves in the lock the path from `workers/other` to the library, and looks in the VM for
+    /// the path from `/work`.
+    #[cfg(unix)]
+    #[test]
+    fn the_lock_of_npm_has_the_paths_of_the_vm() {
+        let shared = Some("shared/clients");
+        let out = Some("../../worker-clients");
+        for (link, host, guest) in [
+            (None, "../../worker-clients", "../worker-clients"),
+            (shared, "../../shared/clients", "../shared/clients"),
+            (shared, "../../worker-clients", "../worker-clients"),
+            // Out of the project: the VM has the target at the place of the library.
+            (out, "../../../../worker-clients", "../worker-clients"),
+            (out, "../../worker-clients", "../worker-clients"),
+        ] {
+            let found = lock_in_vm(link, npm_lock(host).to_string().as_bytes());
+            let found: Value = serde_json::from_slice(&found).expect("JSON");
+            assert_eq!(found, npm_lock(guest), "{link:?} {host}");
+        }
+    }
+
+    /// In the VM, `..` stops at `/`: there the library of another project, one folder up on the
+    /// host, has the name of ours. The host installs the other one, so the check must not pass
+    /// with ours.
+    #[cfg(unix)]
+    #[test]
+    fn the_library_of_another_project_keeps_its_path_in_the_lock_of_npm() {
+        let shared = Some("shared/clients");
+        for (link, other) in [
+            (None, "../../../worker-clients"),
+            (shared, "../../../worker-clients"),
+            (shared, "../../../shared/clients"),
+        ] {
+            let text = npm_lock(other).to_string();
+            let found = lock_in_vm(link, text.as_bytes());
+            assert_eq!(String::from_utf8_lossy(&found), text, "{link:?}");
+        }
+    }
+
+    /// npm reads past the mark that some editors put at the start of a file.
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_of_npm_with_a_byte_order_mark_has_the_paths_of_the_vm() {
+        let text = format!("\u{feff}{}", npm_lock("../../worker-clients"));
+        let found = lock_in_vm(None, text.as_bytes());
+        let found: Value = serde_json::from_slice(&found).expect("JSON");
+        assert_eq!(found, npm_lock("../worker-clients"));
+    }
+
+    /// The change reads the whole file in memory, so a file that is no real lock goes as it is.
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_of_npm_over_the_limit_goes_as_it_is() {
+        let mut text = npm_lock("../../worker-clients").to_string().into_bytes();
+        text.resize(16 << 20, b' ');
+        assert!(lock_in_vm(None, &text) != text, "at the limit");
+        text.push(b' ');
+        assert!(lock_in_vm(None, &text) == text, "over the limit");
     }
 
     /// `worker-clients -> lib`: the alias of `workers/other` is `/lib`, a

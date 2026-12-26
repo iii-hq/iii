@@ -1457,6 +1457,13 @@ check. The upload of a worker in the compose folder has no file of the
 library: the library archive gives them. The install paths of `fx::generate` go through the same
 name, so they read the library in the VM.
 
+npm finds a folder of its lock only by the shortest path, which from `/work` is
+`../worker-clients/javascript`. So the VM has a changed copy of a `package-lock.json` or
+`npm-shrinkwrap.json` that names the library by another path, as the lock of a worker in
+`workers/<w>`: each folder of the library has its shortest path there. The path of another folder of
+the host does not change, and a lock over 16 MiB goes to the VM as it is. The file of the worker does
+not change, and `source` keeps the hash of that file.
+
 When `worker-clients` is a link, the VM of a JavaScript or TypeScript worker also has a link at the
 place of its target, by the same rule: with `worker-clients -> shared/clients`,
 `/work/shared/clients` for a worker in the compose folder and `/shared/clients` for a worker in
