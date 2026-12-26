@@ -1594,9 +1594,12 @@ impl Engine {
     ) {
         let pending = {
             let mut ids = worker.invocations.lock();
-            let Some(generation) = worker.executions.lock().remove(&invocation_id) else {
+            let Some(execution) =
+                worker.forget_execution(&mut worker.executions.lock(), &invocation_id)
+            else {
                 return;
             };
+            let generation = execution.generation;
             if ids.get(&invocation_id) == Some(&generation) {
                 ids.remove(&invocation_id);
             }
@@ -1975,6 +1978,37 @@ impl Engine {
                         .observers
                         .hosts_privately(namespace, function_id, caller)
             })
+    }
+
+    /// The limits that a call of `worker` continues, once its connection had a delivery with
+    /// limits. A call with no `reference` continues none when it names a delivery that this
+    /// connection runs without limits, and when it has no `caller`: that is work of the worker
+    /// itself, and only its own limits apply.
+    ///
+    /// A call through an observer passes also when the engine does not know the handler that it
+    /// names: the limits of the observer's creator and of the worker itself apply.
+    fn inherited_fx_path(
+        &self,
+        worker: &WorkerConnection,
+        reference: Option<crate::fx::context::FxReference>,
+        caller: Option<&crate::protocol::Caller>,
+        through_observer: bool,
+    ) -> Result<Option<crate::fx::context::FxPath>, ErrorBody> {
+        let resolved = worker
+            .fx_bindings
+            .resolve(reference, &self.connection_namespace(worker));
+        if resolved.is_ok() || reference.is_some() || worker.fx_bindings.is_closed() {
+            return resolved;
+        }
+        let Some(caller) = caller else {
+            return Ok(None);
+        };
+        match worker.runs_with_limits(caller) {
+            Some(false) => Ok(None),
+            Some(true) => resolved,
+            None if through_observer => Ok(None),
+            None => Err(crate::fx::context::unknown_handler()),
+        }
     }
 
     fn middleware_refuses_fx_route(
@@ -2753,9 +2787,8 @@ impl Engine {
                 let inherited = if fx_context.is_none() && worker.fx_bindings.unused() {
                     Ok(None)
                 } else {
-                    worker
-                        .fx_bindings
-                        .resolve(*fx_context, &self.connection_namespace(worker))
+                    let through_observer = activation.is_some();
+                    self.inherited_fx_path(worker, *fx_context, caller.as_deref(), through_observer)
                 };
                 let inherited = inherited.map(|parent| {
                     crate::fx::context::FxPath::with_worker(
@@ -3513,7 +3546,9 @@ impl Engine {
                 let pending = {
                     let mut ids = worker.invocations.lock();
                     let mut executions = worker.executions.lock();
-                    let Some(&generation) = executions.get(invocation_id) else {
+                    let running = executions.get(invocation_id).filter(|e| !e.abandoned);
+                    let Some(generation) = running.map(|e| e.generation) else {
+                        worker.forget_execution(&mut executions, invocation_id);
                         drop(executions);
                         drop(ids);
                         if worker.features.observe_v2()

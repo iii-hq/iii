@@ -188,7 +188,7 @@ impl Drop for InvocationRegistration<'_> {
         if self.engine_generated_id
             && let Some(executor) = self.index.executor.get()
         {
-            executor.forget_execution_generation(&self.id, self.generation);
+            executor.abandon_execution(&self.id, self.generation);
         }
     }
 }

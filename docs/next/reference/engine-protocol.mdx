@@ -377,7 +377,12 @@ The engine adds these fields to a frame it sends only when the receiving connect
 call. `caller.parent` is one level only; a `parent` inside `parent` is not part of the format and
 the engine drops it. `caller.worker_*` cannot be forged; `function_id`, `invocation_id`, and
 `parent` are asserted by the calling SDK and are useful for routing and filtering, not for
-authorization. The engine still injects `_caller_worker_id` into `data` in this release.
+authorization. While a connection answers a call that has a [tier](#worker-tiers), a call from a
+handler must have the `caller` of that handler; a function that the worker called itself has the
+handler as its `parent`. The engine answers `FX_DENIED` when it cannot match the `caller`. A call
+made outside any handler has no `caller`, and only the limits of the worker itself apply to it.
+
+The engine still injects `_caller_worker_id` into `data` in this release.
 
 A routed call, as the engine forwards it. To an `observe.v2` host, every routed call carries an
 `invocation_id`, `void` calls included, so the host answers each one (see

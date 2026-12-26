@@ -18,7 +18,7 @@ use crate::{
     invocation::encoded::EncodedJson,
     protocol::{ErrorBody, Message},
     telemetry::{inject_baggage_from_context, inject_traceparent_from_context},
-    worker_connections::WorkerConnection,
+    worker_connections::{Execution, WorkerConnection},
 };
 
 /// What a worker connection sends as an invocation's `data`.
@@ -309,7 +309,22 @@ impl WorkerConnection {
                         index.generation
                     })
                     .ok();
-                executions.insert(id, generation);
+                if delivery.is_some()
+                    && let Some(ctx) = current.as_ref()
+                    && let Some(caller) = ctx.caller().and_then(|c| c.invocation_id.as_deref())
+                    && let Ok(caller) = Uuid::parse_str(caller)
+                    && let Some(above) = executions.get_mut(&caller)
+                {
+                    above.limited_below = true;
+                }
+                executions.insert(
+                    id,
+                    Execution {
+                        generation,
+                        limited: delivery.is_some(),
+                        ..Execution::default()
+                    },
+                );
                 invocations.insert(id, generation);
             }
             // The caller, depth and activation of this invocation (D9): only a

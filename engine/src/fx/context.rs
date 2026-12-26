@@ -137,6 +137,18 @@ fn unavailable() -> ErrorBody {
     )
 }
 
+/// A call that brings no limits and names a handler that the engine does not know, on a connection
+/// that answers a call with a tier.
+pub(crate) fn unknown_handler() -> ErrorBody {
+    ErrorBody::new(
+        "FX_DENIED",
+        "This worker answers a call that has a tier at this moment, and the engine does not know \
+         the handler that this call names: it ended, or it is a function that another function of \
+         the worker called. The engine cannot tell if the tier is for this call. Make the call in \
+         the handler, with its context.",
+    )
+}
+
 /// Shared by clones of a connection, never by a reconnect. The unnegotiated, unrestricted
 /// path need not allocate the table or take a lock.
 #[derive(Clone, Default)]
@@ -188,6 +200,11 @@ impl FxBindings {
                 .ok_or_else(unavailable),
             _ => Err(unavailable()),
         }
+    }
+
+    /// The connection ended: no call of it passes any more.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.0.get().is_some_and(|store| table(store).closed)
     }
 
     pub(crate) fn close(&self) {
