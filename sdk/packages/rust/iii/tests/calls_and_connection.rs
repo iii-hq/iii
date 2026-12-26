@@ -1,5 +1,5 @@
-//! What a call can expect of the worker's one connection: its timeout ends
-//! that call only.
+//! What a call can expect of the worker's one connection: it waits for the
+//! connection within its own timeout, and its timeout ends that call only.
 //!
 //! These tests do NOT require a running engine.
 
@@ -14,7 +14,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 
 use iii_helpers::observability::OtelConfig;
-use iii_sdk::{CallRequest, Error, IIIClient, InitOptions, register_worker};
+use iii_sdk::{CallRequest, Error, IIIClient, InitOptions, InputStream, register_worker};
 
 const WAIT: Duration = Duration::from_secs(20);
 const MIB: usize = 1024 * 1024;
@@ -156,4 +156,59 @@ async fn a_large_message_in_one_frame_outlasts_its_call() {
 #[tokio::test]
 async fn a_large_message_in_fragments_outlasts_its_call() {
     a_large_message_outlasts_its_call(20 * MIB).await;
+}
+
+/// A call that passes a stream, made before the worker is connected, waits
+/// for the connection like any other call.
+#[tokio::test]
+async fn a_call_with_a_stream_waits_for_the_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let iii = worker(&format!("ws://{}", listener.local_addr().unwrap()));
+    let call = tokio::spawn({
+        let iii = iii.clone();
+        async move {
+            let payload = json!({ "body": InputStream::from_bytes("hello") });
+            iii.call(request("files::store", payload, WAIT)).await
+        }
+    });
+    // The engine is slow to take the connection.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!call.is_finished(), "{:?}", call.await);
+
+    let (mut engine, _) = accept(&listener).await;
+    send(&mut engine, hello()).await;
+    let create = next_call(&mut engine, "engine::channels::create").await;
+    let end =
+        |direction: &str| json!({ "channel_id": "c-1", "access_key": "k", "direction": direction });
+    let pipe = json!({ "writer": end("write"), "reader": end("read") });
+    answer(&mut engine, &create, pipe).await;
+    let store = next_call(&mut engine, "files::store").await;
+    assert_eq!(store["data"]["body"]["channel_id"], "c-1", "{store:#?}");
+
+    let (mut pipe, path) = accept(&listener).await;
+    assert!(path.contains("c-1"), "{path}");
+    let mut body = Vec::new();
+    while let Some(Ok(frame)) = tokio::time::timeout(WAIT, pipe.next()).await.unwrap() {
+        match frame {
+            Message::Binary(bytes) => body.extend_from_slice(&bytes),
+            Message::Close(_) => break,
+            _ => {}
+        }
+    }
+    assert_eq!(body, b"hello");
+    answer(&mut engine, &store, json!("stored")).await;
+    assert_eq!(call.await.unwrap().unwrap(), json!("stored"));
+    iii.shutdown_async().await;
+}
+
+/// That wait ends with the timeout of the call.
+#[tokio::test]
+async fn a_call_with_a_stream_times_out_without_a_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let iii = worker(&format!("ws://{}", listener.local_addr().unwrap()));
+    let payload = json!({ "body": InputStream::from_bytes("hello") });
+    let call = iii.call(request("files::store", payload, Duration::from_millis(300)));
+    let result = tokio::time::timeout(WAIT, call).await.unwrap();
+    assert!(matches!(result, Err(Error::Timeout)), "{result:?}");
+    iii.shutdown_async().await;
 }

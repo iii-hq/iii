@@ -3523,10 +3523,6 @@ impl IIIClient {
             crate::streams::release(&req.payload);
             return Err(error);
         }
-        if !self.is_connected() && crate::streams::contains_stream(&req.payload) {
-            crate::streams::release(&req.payload);
-            return Err(Error::NotConnected);
-        }
         // Local dispatch: a function this worker hosts, confirmed by the
         // engine, runs in-process. `enqueue` keeps its queue receipt, and a
         // call nested too deep in local calls (a function recursing into
