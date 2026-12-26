@@ -15,6 +15,7 @@ export default defineConfig({
       'tests/interface-registration.test.ts',
       'tests/observe-local-dispatch.test.ts',
       'tests/registration-json-snapshot.test.ts',
+      'tests/start-order.test.ts',
     ],
   },
 })
