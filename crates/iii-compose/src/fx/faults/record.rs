@@ -45,6 +45,15 @@ pub enum Broken {
     Ended(String),
 }
 
+/// A request of the method, as a mock sees it.
+fn request(host: &str, port: u16, method: &str) -> Thing {
+    Thing::Http {
+        host: host.into(),
+        port,
+        method: method.to_uppercase(),
+    }
+}
+
 impl Broken {
     /// What a mock breaks that answers with an error.
     pub(super) fn by(mock: &Obj) -> Option<Broken> {
@@ -75,22 +84,17 @@ impl Broken {
     pub(super) fn is_of(&self, effect: Option<&Obj>) -> bool {
         match self {
             Broken::Call(id) => covers(effect, &Thing::Call(id.clone())),
-            Broken::Request(host, port, method) => {
-                let host = host.clone();
-                let used = match method {
-                    Some(method) => Thing::Http {
-                        host,
-                        port: *port,
-                        method: method.to_uppercase(),
-                    },
-                    None => Thing::External {
-                        protocol: "tcp".into(),
-                        host,
-                        port: *port,
-                    },
-                };
-                covers(effect, &used)
+            Broken::Request(host, port, Some(method)) => {
+                covers(effect, &request(host, *port, method))
             }
+            Broken::Request(host, port, None) => covers(
+                effect,
+                &Thing::External {
+                    protocol: "tcp".into(),
+                    host: host.clone(),
+                    port: *port,
+                },
+            ),
             Broken::File(path) => ["read", "write", "delete"].iter().any(|access| {
                 let (access, path) = (access.to_string(), path.clone());
                 covers(effect, &Thing::File { access, path })
@@ -114,6 +118,14 @@ impl Broken {
             Broken::Connection(host, port) => format!("its `Connect` type for {host}:{port}"),
             Broken::Call(id) => format!("a call of `{id}`"),
             Broken::Request(host, port, None) => format!("a type of {host}:{port}"),
+            Broken::Request(host, port, Some(method))
+                if request(host, *port, method).unsupported_http_method() =>
+            {
+                format!(
+                    "a line that runs without a fault: the {method} to {host}:{port} has no effect \
+                     type for its HTTP method"
+                )
+            }
             Broken::Request(host, port, Some(method)) => {
                 format!("its type of the {method} to {host}:{port}")
             }

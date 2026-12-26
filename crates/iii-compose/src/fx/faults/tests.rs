@@ -907,6 +907,43 @@ fn a_mock_that_answers_with_an_error_breaks_what_it_answers_for() {
     assert_eq!(of(peer), Some(connection));
 }
 
+/// Only a GET and a POST have an effect type: for another method the report asks for no type.
+#[test]
+fn a_line_behind_an_error_answer_asks_only_for_a_type_that_exists() {
+    use super::super::json::Obj;
+    use super::record::{Broken, By, FaultStep, does_not_count};
+    let why = |method: &str| {
+        let mock = format!(
+            r#"{{"type": "http", "host": "api.mock", "port": 80, "request": {{"method": "{method}"}},
+                 "response": {{"status": 500}}}}"#
+        );
+        let mock = serde_json::from_str::<Obj>(&mock).expect("a mock");
+        let by = By {
+            case: "case 1".into(),
+            ..By::default()
+        };
+        let step = FaultStep {
+            case: "case 1".into(),
+            broken: [(Broken::by(&mock).expect("an error"), by)].into(),
+            ..FaultStep::default()
+        };
+        does_not_count(&step, &step.not_said(&BTreeSet::new(), &BTreeSet::new()))
+    };
+    let start =
+        "ran only with a fault that the check made (case case 1): to count, the function needs";
+    for method in ["GET", "POST", "get"] {
+        let needs = format!("{start} its type of the {method} to api.mock:80");
+        assert_eq!(why(method), needs);
+    }
+    for method in ["PUT", "DELETE", "CONNECT", "CUSTOM", "delete"] {
+        let needs = format!(
+            "{start} a line that runs without a fault: the {method} to api.mock:80 has no effect \
+             type for its HTTP method"
+        );
+        assert_eq!(why(method), needs);
+    }
+}
+
 /// What the cases with a fault say for the grade of `w::a`.
 mod grades {
     use std::collections::{BTreeMap, BTreeSet};
