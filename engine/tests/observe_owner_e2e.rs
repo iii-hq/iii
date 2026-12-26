@@ -2409,6 +2409,56 @@ async fn the_suspended_observer_keeps_its_id_while_the_registration_hook_runs() 
     restarted.state_becomes("obs-stable", "active").await;
 }
 
+/// A reconnecting worker drops its new connection too while the RBAC
+/// registration hook still answers for its `reattach`. The late answer does
+/// not bring the observer back for a connection that is gone: it is disposed
+/// when the grace period ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_leaving_while_the_hook_answers_its_reattach_keeps_no_observer_active() {
+    let rbac = json!({
+        "auth_function_id": "test::auth",
+        "on_observer_registration_function_id": "test::hook",
+        "expose_functions": ["match(\"api::*\")", "match(\"engine::*\")"]
+    });
+    let t = spawn_engine_with(ObserversConfig::default(), Some(rbac)).await;
+    in_process(&t.engine, "test::auth", |_| json!({}));
+    let gate = HookGate::install(&t, "test::hook");
+    let (mut orders, _) = owner(&t, "orders", &["api::orders"]).await;
+    let _sink = host(&t, "sink", &["api::sink"]).await;
+    let mut watcher = connect(&t, "watcher", true).await;
+    acked_observer(
+        &mut orders,
+        &mut watcher,
+        observer(
+            "obs-left",
+            json!({ "function_id": "api::orders" }),
+            "api::sink",
+        ),
+        "api::orders",
+    )
+    .await;
+    let previous = (watcher.worker_id, watcher.reattach_token.clone());
+    leave(&t, watcher).await;
+    removed(&mut orders, "obs-left").await;
+
+    gate.hold_next();
+    let back = Client::connect_with(t.port, "watcher", true, Some(previous)).await;
+    gate.entered().await;
+    // The grace period the second close starts.
+    t.engine.observers.set_config(ObserversConfig {
+        observer_grace_ms: 2_500,
+        ..ObserversConfig::default()
+    });
+    leave(&t, back).await;
+    assert_eq!(state(&t, "obs-left"), Some(ObserverState::Suspended));
+    gate.release();
+    assert!(
+        eventually(|| state(&t, "obs-left").is_none()).await,
+        "{:?} with its worker gone",
+        state(&t, "obs-left")
+    );
+}
+
 /// Only a `suspended` observer is replaced (decision 51). An observer its
 /// host rejected is in `error`, and keeps its id while its worker is away,
 /// from that worker too, until the grace period ends.

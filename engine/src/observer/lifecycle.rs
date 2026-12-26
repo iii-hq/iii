@@ -1333,6 +1333,26 @@ impl ObserverRegistry {
         self.transition_locked(observer, &mut status, change, false)
     }
 
+    /// [`Self::update`], unless a `Reattach` moved `observer` from
+    /// `connection` to another connection, read under the same lock.
+    pub(super) fn update_held_by(
+        &self,
+        observer: &Arc<Observer>,
+        connection: Uuid,
+        change: impl FnOnce(&mut Flags),
+    ) {
+        let transition = {
+            let mut status = observer.status.write();
+            if status.observing.connection != connection {
+                return;
+            }
+            self.transition_locked(observer, &mut status, change, true)
+        };
+        if let Some(transition) = transition {
+            self.settle(observer, transition);
+        }
+    }
+
     /// [`Self::transition_telling`] under the status lock the caller holds.
     fn transition_locked(
         &self,
