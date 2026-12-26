@@ -1709,10 +1709,9 @@ that cannot preserve a restricted delivery are refused; unrestricted calls remai
 A `PayloadFunctionRef` encodes as a plain function ID string. A receiving function declares the
 reference in its request schema with `{"type":"string","x-iii-function-ref":true}`. The engine
 resolves the actual value in the target namespace and joins the referenced function's entry
-effects before a restricted delivery. Mentioning a function neither grants permission to invoke
-it. A required missing reference or a supplied value that
-cannot be resolved is not permission. An absent optional field contributes nothing. Unmarked
-strings are unaffected. Unambiguous property paths and acyclic local schema definitions are
+effects before a restricted delivery. Mentioning a function does not grant permission to invoke
+it. A required missing reference or a supplied value that cannot be resolved is not permission.
+An absent optional field contributes nothing. Unmarked strings are unaffected. Unambiguous property paths and acyclic local schema definitions are
 supported; marked arrays, ambiguous unions, and external indirection are refused on registration.
 
 An `args_format` declares the function IDs in the args of an observer with the same mark, for example

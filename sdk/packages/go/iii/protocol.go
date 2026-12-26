@@ -184,6 +184,8 @@ type RegisterFunctionMessage struct {
 
 // UnmarshalJSON decodes a RegisterFunction. It refuses a "bound" (a limit of one
 // function), which this message has no field for, rather than dropping it.
+// A struct that embeds this message gets this method: give it its own to decode
+// more fields.
 func (m *RegisterFunctionMessage) UnmarshalJSON(data []byte) error {
 	type plain RegisterFunctionMessage
 	var aux struct {
