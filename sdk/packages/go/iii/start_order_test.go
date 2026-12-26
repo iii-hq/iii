@@ -230,15 +230,19 @@ func TestWaitForTheHelloCountsInTheTimeout(t *testing.T) {
 	g.assertOrder(t, 0, "call 2")
 }
 
-// A fire-and-forget call returned to its caller already: it waits for the
-// connection as long as it takes, whoever owns the function.
-func TestVoidCallsBeforeTheConnectionHaveNoTimeoutAndNoLimit(t *testing.T) {
+// A fire-and-forget call returned to its caller already: to a function of another
+// worker it waits for the connection as long as it takes. No limit of calls.
+func TestVoidCallsBeforeTheConnectionHaveNoLimit(t *testing.T) {
 	g := newHelloGate(t)
 	c, ctx := startOrderClient(t, g)
 	registerPolicyOrderHost(t, c, "me::cb")
 	want := []string{"register me::cb"}
 	for i := range 2 * maxOrderedInvokes {
-		voidCall(t, c, []string{"me::cb", "other::run"}[i%2], i, func(r *CallRequest) { r.Timeout = time.Millisecond })
+		if i%2 == 0 {
+			voidCall(t, c, "me::cb", i)
+		} else {
+			voidCall(t, c, "other::run", i, func(r *CallRequest) { r.Timeout = time.Millisecond })
+		}
 		want = append(want, fmt.Sprint("call ", i))
 	}
 	time.Sleep(50 * time.Millisecond)

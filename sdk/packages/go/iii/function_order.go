@@ -30,6 +30,7 @@ type orderedInvoke struct {
 	epoch       uint64               // zero until associated with a live connection
 	deadline    time.Time            // void calls detach from Call's context, not its deadline
 	expiry      *time.Timer
+	held        bool   // an own-function call held for its registration: deadline bounds it
 	seq         uint64 // admission order (callSeq)
 }
 
@@ -194,6 +195,7 @@ func (c *Client) sendInvoke(ctx context.Context, msg *InvokeFunctionMessage, fra
 		}
 	}
 	if err == nil && waits {
+		c.boundOwnCallLocked(call, target)
 		c.offline = append(c.offline, offlineFrame{data: frame, candidate: call, target: target})
 		c.mu.Unlock()
 		c.observeMu.Unlock()
@@ -342,7 +344,9 @@ func (c *Client) takeWaitingLocked() []observeFrame {
 	}
 	slices.SortStableFunc(c.offline, func(a, b offlineFrame) int { return cmp.Compare(a.seq(), b.seq()) })
 	for _, f := range c.offline {
-		if call := f.candidate; call != nil && !c.orderedInvokeLiveLocked(call) {
+		c.boundOwnCallLocked(f.candidate, f.target)
+		// The writer drops an expired void call, and logs it.
+		if call := f.candidate; call != nil && call.id != uuid.Nil && !c.orderedInvokeLiveLocked(call) {
 			c.releaseOrderedInvokeLocked(call, nil)
 			continue
 		}
@@ -409,6 +413,7 @@ func (c *Client) returnHeldFramesLocked(frames []observeFrame, reconnecting bool
 	var unsent []offlineFrame
 	for _, f := range frames {
 		if reconnecting && f.buffered {
+			c.boundOwnCallLocked(f.invoke, f.target)
 			unsent = append(unsent, offlineFrame{data: f.data, candidate: f.invoke, target: f.target})
 			continue
 		}
@@ -439,6 +444,7 @@ func (c *Client) holdForRegistration(epoch uint64, f outboundFrame) bool {
 		return false
 	}
 	call := f.invoke
+	c.boundOwnCallLocked(call, f.target)
 	if !c.waitsForHelloLocked() {
 		held := observeFrame{data: f.data, epoch: epoch, invoke: call, target: f.target, buffered: true, seq: offlineFrame{candidate: call}.seq()}
 		if fn := c.wireFunctionLocked(f.target); fn.message != nil && c.functionOrder[fn.message.ID] != 0 {
@@ -514,8 +520,19 @@ func (c *Client) holdsLocked(call *orderedInvoke) bool {
 	return slices.Contains(c.heldPolicyInvokes, call)
 }
 
+// boundOwnCallLocked: a call to a function of this worker waits for a registration,
+// which the call's deadline bounds. Other void calls wait for the connection as long
+// as it takes. The caller holds mu.
+func (c *Client) boundOwnCallLocked(call *orderedInvoke, target string) {
+	if call != nil && target != "" && c.wireFunctionLocked(target).message != nil {
+		call.held = true
+		c.watchHeldVoidLocked(call)
+	}
+}
+
 // Void calls have no waiter to remove them on timeout. They remain detached,
-// but an engine that never acknowledges cannot retain their reservations forever.
+// but an engine that never acknowledges cannot retain their reservations forever,
+// and a void call held for a registration does not outlive its timeout.
 func (c *Client) watchHeldVoidLocked(call *orderedInvoke) {
 	if call.expiry != nil {
 		call.expiry.Stop()
@@ -593,7 +610,7 @@ func (c *Client) releaseOrderedInvokeLocked(call *orderedInvoke, err error) {
 
 func (c *Client) orderedInvokeLiveLocked(call *orderedInvoke) bool {
 	if call.id == uuid.Nil {
-		return call.definition == nil || call.deadline.IsZero() || time.Now().Before(call.deadline)
+		return (call.definition == nil && !call.held) || call.deadline.IsZero() || time.Now().Before(call.deadline)
 	}
 	return c.pending[call.id] != nil && call.ctx.Err() == nil
 }
