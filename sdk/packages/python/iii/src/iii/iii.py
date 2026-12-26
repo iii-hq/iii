@@ -20,6 +20,7 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
+from functools import partial
 from importlib.metadata import version
 from typing import Any, Awaitable, Callable, Coroutine, NoReturn, TypeVar, cast, overload
 
@@ -2349,8 +2350,11 @@ class III:
             return _streams.materialize_observed(data, self._stream_binding, tracked)
         return _streams.materialize(data, self._stream_binding, tracked)
 
-    async def _create_pipe(self, buffer_size: int | None = None) -> tuple[StreamChannelRef, StreamChannelRef]:
-        """One pipe (``engine::channels::create``), owned by this worker: ``(writer ref, reader ref)``."""
+    async def _create_pipe(
+        self, buffer_size: int | None = None, *, require_socket: bool = False, deadline: float | None = None
+    ) -> tuple[StreamChannelRef, StreamChannelRef]:
+        """One pipe (``engine::channels::create``), owned by this worker: ``(writer ref, reader ref)``.
+        Waits for the connection, unless ``require_socket``: the call is bound to the current one."""
         result = await self._invoke_remote(
             "engine::channels::create",
             {} if buffer_size is None else {"buffer_size": buffer_size},
@@ -2358,7 +2362,8 @@ class III:
             None,
             self._invocation_namespace(None, "engine::channels::create"),
             None,
-            require_socket=True,
+            deadline=deadline,
+            require_socket=require_socket,
         )
         return StreamChannelRef(**result["writer"]), StreamChannelRef(**result["reader"])
 
@@ -3762,20 +3767,19 @@ class III:
                         code="TIMEOUT", message=f"invocation timed out after {call.timeout_ms}ms",
                         function_id=call.function_id, invocation_id=invocation_id,
                     ) from None
-            # A pipe that cannot be made fails the call before it is sent.
+            # A pipe that cannot be made fails the call before it is sent. The
+            # call's timeout bounds the pipes, so theirs is a little longer.
             plan = _streams.plan_outbound(payload)
-            pipes = plan.create_pipes(self._create_pipe, self._stream_binding)
-            if not restricted:
-                await pipes
-            else:
-                try:
-                    await asyncio.wait_for(pipes, max(0.0, deadline - self._loop.time()))
-                except asyncio.TimeoutError:
-                    plan.restore()  # The pipe coroutine may not have started.
-                    raise InvocationError(
-                        code="TIMEOUT", message=f"invocation timed out after {call.timeout_ms}ms",
-                        function_id=call.function_id, invocation_id=invocation_id,
-                    ) from None
+            create_pipe = partial(self._create_pipe, require_socket=restricted, deadline=deadline + 1)
+            pipes = plan.create_pipes(create_pipe, self._stream_binding)
+            try:
+                await asyncio.wait_for(pipes, max(0.0, deadline - self._loop.time()))
+            except asyncio.TimeoutError:
+                plan.restore()  # The pipe coroutine may not have started.
+                raise InvocationError(
+                    code="TIMEOUT", message=f"invocation timed out after {call.timeout_ms}ms",
+                    function_id=call.function_id, invocation_id=invocation_id,
+                ) from None
             payload = plan.value
         try:
             if (
@@ -3794,7 +3798,7 @@ class III:
                 on_sent=start_streams if plan is not None else None,
                 invocation_id=invocation_id,
                 policy=call.policy,
-                deadline=deadline if restricted else None,
+                deadline=deadline,
             )
         except BaseException as error:
             if plan is not None:
