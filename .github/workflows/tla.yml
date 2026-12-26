@@ -1,0 +1,27 @@
+name: tla models
+
+# The models of durable calls (proofs/tla): the design holds in every order of events, and without each
+# safeguard that it needs, it does not.
+
+on:
+  pull_request:
+    paths: ["proofs/tla/**", ".github/workflows/tla.yml"]
+  push:
+    branches: [main]
+    paths: ["proofs/tla/**", ".github/workflows/tla.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  tlc:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Check the models
+        run: proofs/tla/check.sh
