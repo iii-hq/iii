@@ -251,6 +251,44 @@ mod tests {
         ));
     }
 
+    /// The built-in tier on the lists of `state::get`, `state::set` and a worker with a bare client.
+    #[test]
+    fn read_only_admits_a_read_over_a_connection_only() {
+        use crate::graph::{Namespace, NamespaceGraph};
+        let path = [crate::ScopeLimit::new(
+            serde_json::from_value(json!({"worker": "support"})).unwrap(),
+            vec![crate::builtin::read_only()],
+        )
+        .unwrap()];
+        let admits = |list: Value| {
+            let mut graph = NamespaceGraph::new(Namespace::new("test").unwrap());
+            let r = registration(list);
+            let id = r.function_id.clone();
+            graph.register(r).unwrap();
+            let snapshot = graph.snapshot();
+            snapshot
+                .function(&id)
+                .unwrap()
+                .evaluate_entry(&path)
+                .is_ok()
+        };
+        let connect = json!({"kind":"connect", "name":"state:Redis"});
+        assert!(admits(
+            json!([connect, {"kind":"read", "name":"state:Entry"}])
+        ));
+        assert!(!admits(
+            json!([connect, {"kind":"write", "name":"state:Entry"}])
+        ));
+        assert!(!admits(json!([connect])));
+        for kind in ["get", "post"] {
+            let request = json!({"kind": kind, "name":"orders:Api"});
+            assert!(
+                !admits(json!([request, {"kind":"read", "name":"state:Entry"}])),
+                "{kind}"
+            );
+        }
+    }
+
     #[test]
     fn null_is_not_a_known_empty_entry() {
         let missing = registration(Value::Null);
