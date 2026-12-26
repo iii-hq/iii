@@ -13,6 +13,7 @@ members = [
   "crates/iii-registry",
   "crates/iii-filter",
   "crates/iii-fx-coverage",
+  "crates/iii-fx-core",
   "crates/iii-fx-scan",
   "crates/iii-fx-policy",
   "crates/iii-sandbox-contract",
