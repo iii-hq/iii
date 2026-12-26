@@ -23,7 +23,7 @@ library exists for JavaScript and TypeScript, Python, Rust, and Go.
 <Warning>
   While the project has a `worker-clients/` folder, a sealed path or bundle worker does not start
   (`FX_SEAL_LIBRARY`), also when it does not use the library. This does not apply to a registry
-  worker with a binary, or to a path worker whose folder is the compose folder. See
+  worker with a binary, or to a path worker whose own folder contains `worker-clients/`. See
   [A sealed worker](../using-iii/compose#a-sealed-worker).
 </Warning>
 
