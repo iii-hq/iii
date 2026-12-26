@@ -1594,9 +1594,7 @@ impl Engine {
     ) {
         let pending = {
             let mut ids = worker.invocations.lock();
-            let Some(execution) =
-                worker.forget_execution(&mut worker.executions.lock(), &invocation_id)
-            else {
+            let Some(execution) = worker.unsent_execution(&invocation_id) else {
                 return;
             };
             let generation = execution.generation;

@@ -491,7 +491,7 @@ impl<T> InvocationIndex<T> {
 }
 
 /// The abandoned deliveries that a connection keeps, all of them of observers. 1,024 take less
-/// than 128 kB, and are more than the handlers that one process usually runs past their timeout.
+/// than 256 kB, and are more than the handlers that one process usually runs past their timeout.
 pub(crate) const MAX_GIVEN_UP: usize = 1024;
 
 /// A delivery that a connection runs.
@@ -503,10 +503,12 @@ pub(crate) struct Execution {
     /// The engine does not wait for its answer any more, and its handler can still run. Only for
     /// an id that the engine made, as for an observer: an id of the caller stays in use.
     pub abandoned: bool,
-    /// A call in the name of its handler, from any connection, had FX limits and came to this
-    /// connection. Late code of that call names the same parent as a function that the worker
-    /// calls itself.
-    pub limited_below: bool,
+    /// The calls in the name of its handler, from any connection, that had FX limits and came to
+    /// this connection. Late code of such a call names the same parent as a function that the
+    /// worker calls itself.
+    pub limited_below: u32,
+    /// The delivery, with its generation, whose `limited_below` counts this one.
+    pub above: Option<(Uuid, Option<u64>)>,
 }
 
 #[derive(Default)]
@@ -884,6 +886,19 @@ impl WorkerConnection {
         Some(execution)
     }
 
+    /// Takes out a delivery whose frame was not sent: its handler never ran.
+    pub(crate) fn unsent_execution(&self, id: &Uuid) -> Option<Execution> {
+        let mut executions = self.executions.lock();
+        let execution = self.forget_execution(&mut executions, id)?;
+        if let Some((above, generation)) = execution.above
+            && let Some(above) = executions.get_mut(&above)
+            && above.generation == generation
+        {
+            above.limited_below = above.limited_below.saturating_sub(1);
+        }
+        Some(execution)
+    }
+
     fn lock_given_up(&self) -> std::sync::MutexGuard<'_, VecDeque<Uuid>> {
         self.given_up.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -923,7 +938,7 @@ impl WorkerConnection {
         }
         let parent = caller.parent.as_ref()?.invocation_id.as_deref();
         running(parse(parent))
-            .filter(|e| e.limited || !e.limited_below)
+            .filter(|e| e.limited || e.limited_below == 0)
             .map(|e| e.limited)
     }
 

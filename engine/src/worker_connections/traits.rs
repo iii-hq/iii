@@ -309,19 +309,23 @@ impl WorkerConnection {
                         index.generation
                     })
                     .ok();
+                let mut above = None;
                 if delivery.is_some()
                     && let Some(ctx) = current.as_ref()
                     && let Some(caller) = ctx.caller().and_then(|c| c.invocation_id.as_deref())
                     && let Ok(caller) = Uuid::parse_str(caller)
-                    && let Some(above) = executions.get_mut(&caller)
+                    && let Some(execution) = executions.get_mut(&caller)
                 {
-                    above.limited_below = true;
+                    // Before the frame can be written.
+                    execution.limited_below = execution.limited_below.saturating_add(1);
+                    above = Some((caller, execution.generation));
                 }
                 executions.insert(
                     id,
                     Execution {
                         generation,
                         limited: delivery.is_some(),
+                        above,
                         ..Execution::default()
                     },
                 );

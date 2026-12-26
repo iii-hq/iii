@@ -676,6 +676,52 @@ async fn a_call_with_limits_from_a_second_connection_does_not_become_one_either(
     m.passes(from_handler(running)).await;
 }
 
+/// A frame that is too large for `w` is refused when it is written, after it waited in the queue.
+#[tokio::test]
+async fn a_call_with_limits_that_was_never_sent_changes_nothing() {
+    use std::sync::atomic::Ordering;
+    let mut m = Mixed::new().await;
+    let (_a, ..) = m.limited("alpha").await;
+    let running = m.plain(None).await;
+    let (second, mut at_second) = connect(&m.engine, NS).await;
+    read_only(&m.engine, &second, "second");
+    let limit = m.w.receive_message_limit.load(Ordering::Relaxed);
+    for sent_before in [false, true] {
+        for sent in [sent_before, false] {
+            let mut frame = from_handler(running);
+            if let Message::InvokeFunction { function_id, .. } = &mut frame {
+                *function_id = LIMITED.into();
+            }
+            m.engine.router_msg(&second, &frame).await.unwrap();
+            let outbound = m.at_w.recv().await.unwrap();
+            // It can be written at any moment.
+            m.refused(from_own_function(running)).await;
+            let allowed = if sent { limit } else { 1 };
+            m.w.receive_message_limit.store(allowed, Ordering::Relaxed);
+            let mut written: Vec<tokio_tungstenite::tungstenite::Message> = Vec::new();
+            let peer = "127.0.0.1:1".parse().unwrap();
+            let _ = m
+                .engine
+                .feed_outbound(&m.w, &mut written, outbound, peer)
+                .await
+                .unwrap();
+            assert_eq!(written.len(), usize::from(sent));
+            if !sent {
+                let answer = next(&mut at_second).await;
+                assert!(
+                    matches!(&answer, Message::InvocationResult { error: Some(e), .. } if e.code == "payload_too_large"),
+                    "{answer:?}"
+                );
+            }
+        }
+        if sent_before {
+            m.refused(from_own_function(running)).await;
+        } else {
+            m.passes(from_own_function(running)).await;
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_worker_keeps_a_fixed_number_of_handlers_that_run_past_their_timeout() {
     let mut m = Mixed::new().await;
