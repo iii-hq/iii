@@ -130,7 +130,7 @@ type Store = Mutex<Table>;
 fn table(store: &Store) -> MutexGuard<'_, Table> {
     store.lock().unwrap_or_else(|e| e.into_inner())
 }
-fn unavailable() -> ErrorBody {
+pub(crate) fn unavailable() -> ErrorBody {
     ErrorBody::new(
         "FX_DENIED",
         "No matching live FX delivery context on this worker connection",

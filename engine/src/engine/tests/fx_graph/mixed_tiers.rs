@@ -342,6 +342,60 @@ async fn a_delivery_keeps_its_limits_after_its_caller_left() {
     m.refused(from_handler(left)).await;
 }
 
+/// The engine waits for a call with limits no more, and no other one runs on the connection.
+#[tokio::test]
+async fn a_delivery_keeps_its_limits_when_no_other_one_runs() {
+    let mut m = Mixed::new().await;
+    let (caller, left, _) = m.limited("alpha").await;
+    caller.abort();
+    let _ = caller.await;
+    let mut job = from_handler(left);
+    set_action(
+        &mut job,
+        Some(CallAction::Enqueue {
+            queue: "jobs".into(),
+        }),
+    );
+    for frame in [
+        from_handler(left),
+        from_own_function(left),
+        through_observer(from_handler(left)),
+        job,
+    ] {
+        m.refused(frame).await;
+    }
+    let running = m.plain(None).await;
+    for frame in [
+        from_handler(running),
+        from_own_function(running),
+        from_handler(Uuid::new_v4()),
+        call(LEAF, Some(NS), None),
+    ] {
+        m.passes(frame).await;
+    }
+    m.answer(left).await;
+
+    // The same after the timeout of an observer.
+    let mut config = (*m.engine.observers.config()).clone();
+    config.activation_timeout_ms = 20;
+    m.engine.observers.set_config(config);
+    let (creator, _at_creator) = connect(&m.engine, NS).await;
+    read_only(&m.engine, &creator, "creator");
+    observe(&m, &creator, LIMITED).await;
+    event(&m).await;
+    let Message::InvokeFunction {
+        invocation_id: Some(late),
+        fx_context: Some(_),
+        ..
+    } = next(&mut m.at_w).await
+    else {
+        panic!("expected a delivery with limits");
+    };
+    wait_until(|| m.engine.observers.in_flight("watch") == Some((0, 0))).await;
+    m.refused(from_handler(late)).await;
+    m.passes(from_handler(running)).await;
+}
+
 #[tokio::test]
 async fn an_observer_delivery_with_no_limits_calls_out_until_its_handler_ends() {
     let mut m = Mixed::new().await;

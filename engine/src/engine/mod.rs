@@ -1985,8 +1985,9 @@ impl Engine {
     /// connection runs without limits, and when it has no `caller`: that is work of the worker
     /// itself, and only its own limits apply.
     ///
-    /// A call through an observer passes also when the engine does not know the handler that it
-    /// names: the limits of the observer's creator and of the worker itself apply.
+    /// A call that names a handler which the engine does not know passes when no delivery with
+    /// limits is live here. One through an observer always does: the limits of the observer's
+    /// creator and of the worker itself apply.
     fn inherited_fx_path(
         &self,
         worker: &WorkerConnection,
@@ -1997,7 +1998,7 @@ impl Engine {
         let resolved = worker
             .fx_bindings
             .resolve(reference, &self.connection_namespace(worker));
-        if resolved.is_ok() || reference.is_some() || worker.fx_bindings.is_closed() {
+        if reference.is_some() || worker.fx_bindings.is_closed() {
             return resolved;
         }
         let Some(caller) = caller else {
@@ -2005,8 +2006,8 @@ impl Engine {
         };
         match worker.runs_with_limits(caller) {
             Some(false) => Ok(None),
-            Some(true) => resolved,
-            None if through_observer => Ok(None),
+            Some(true) => Err(crate::fx::context::unavailable()),
+            None if through_observer || resolved.is_ok() => Ok(None),
             None => Err(crate::fx::context::unknown_handler()),
         }
     }
