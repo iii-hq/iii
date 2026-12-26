@@ -283,8 +283,8 @@ type RegisterFunctionOptions struct {
 	// LocalDispatch false keeps every Call of this function on the engine path; nil or
 	// true lets Call run it in-process once the engine confirms it (see [Client.Call]:
 	// observers see snapshots of the payload and metadata taken at call start, and a
-	// handler may outlive a caller whose deadline passed). Function policy (a bound or
-	// a marked request schema) always requires routing through the engine.
+	// handler may outlive a caller whose deadline passed). A function with a marked
+	// request schema (see [PayloadFunctionRef]) always goes through the engine.
 	LocalDispatch *bool
 	// Description is a human/LLM-readable summary of the function, sent as
 	// "description" and surfaced by engine::functions::list and
@@ -375,7 +375,7 @@ type registeredFunction struct {
 	message *RegisterFunctionMessage
 	handler Handler
 	observe *functionObservers
-	policy  bool // bound or marked request schema; requires socket negotiation
+	policy  bool // marked request schema; requires socket negotiation
 	// tracePayloads decides from a call's input whether its payloads are recorded on
 	// the call's span (RegisterFunctionOptions.TracePayloads); nil: all of them.
 	tracePayloads func(json.RawMessage) bool
@@ -748,7 +748,7 @@ func (c *Client) storeFunction(name, id string, msg *RegisterFunctionMessage, ha
 	if _, err := publicationFrame(frame, uuid.Nil.String()); err != nil {
 		return nil, err
 	}
-	policy := len(msg.Bound) != 0 || hasFunctionRefSchema(msg.RequestFormat)
+	policy := hasFunctionRefSchema(msg.RequestFormat)
 	// Policy-bearing functions must reach the engine to check their input contract.
 	// A function without a local handler (RegisterHTTPFunction) never runs in-process.
 	if policy && msg.Invocation != nil {
@@ -862,7 +862,7 @@ func (c *Client) markUnsupportedLocked(fn registeredFunction) bool {
 
 func logUnsupported(functionID, feature string) {
 	if feature == featureFXPublication || feature == featureFXFunctionPolicy {
-		log.Printf("iii: UNSUPPORTED: function %q has a bound or a marked request schema; it stays unregistered until the worker connects to an engine with %s", functionID, feature)
+		log.Printf("iii: UNSUPPORTED: function %q has a marked request schema; it stays unregistered until the worker connects to an engine with %s", functionID, feature)
 		return
 	}
 	log.Printf("iii: UNSUPPORTED: function %q declares args_format, private or observable: false, or sets OnObservationMatch or OnObservationDeliver, "+

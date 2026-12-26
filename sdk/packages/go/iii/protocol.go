@@ -27,6 +27,7 @@ package iii
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/google/uuid"
@@ -179,9 +180,24 @@ type RegisterFunctionMessage struct {
 	// not an option of RegisterFunction. A malformed value registers the function as
 	// unknown.
 	Effects json.RawMessage `json:"effects,omitempty"`
-	// Bound is an optional named or inline function limit, sent only when the
-	// current engine connection supports function policy.
-	Bound json.RawMessage `json:"bound,omitempty"`
+}
+
+// UnmarshalJSON decodes a RegisterFunction. It refuses a "bound" (a limit of one
+// function), which this message has no field for, rather than dropping it.
+func (m *RegisterFunctionMessage) UnmarshalJSON(data []byte) error {
+	type plain RegisterFunctionMessage
+	var aux struct {
+		*plain
+		Bound json.RawMessage `json:"bound"`
+	}
+	aux.plain = (*plain)(m)
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	if aux.Bound != nil {
+		return errors.New(`a function registration does not take a "bound"`)
+	}
+	return nil
 }
 
 // UnregisterFunction removes a previously registered function.

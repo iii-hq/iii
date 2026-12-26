@@ -39,6 +39,10 @@ func TestPublicationSharedFixture(t *testing.T) {
 	if err := json.Unmarshal(data, &fixture); err != nil {
 		t.Fatal(err)
 	}
+	// The registrations of the fixture have a bound; one of this SDK has a marked schema.
+	for _, frame := range []*json.RawMessage{&fixture.A, &fixture.B} {
+		*frame = bytes.Replace(*frame, []byte(`"bound":"read-only"`), []byte(`"request_format":{"x-iii-function-ref":true}`), 1)
+	}
 	if fixture.Feature != featureFXPublication || fixture.Field != "publication_id" || len(fixture.Deliveries) != 3 {
 		t.Fatal("unexpected publication fixture")
 	}

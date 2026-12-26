@@ -170,7 +170,7 @@ func TestPolicyPublicationReconnectNeedsNewAck(t *testing.T) {
 	assertPublicationTranscript(t, fe, "register policy", "register policy", `"new socket"`)
 }
 
-func TestPolicyPublicationHTTPToBoundWithoutReconnect(t *testing.T) {
+func TestPolicyPublicationHTTPToMarkedWithoutReconnect(t *testing.T) {
 	fe, c := manualPolicyEngine(t)
 	epoch := c.currentEpoch()
 	h, err := c.RegisterHTTPFunction(policyOrderID, HTTPInvocationRef{URL: "http://127.0.0.1:0"})
@@ -181,10 +181,7 @@ func TestPolicyPublicationHTTPToBoundWithoutReconnect(t *testing.T) {
 	if err := h.Unregister(); err != nil {
 		t.Fatal(err)
 	}
-	_, err = c.storeFunction("bound", policyOrderID, &RegisterFunctionMessage{ID: policyOrderID, Bound: json.RawMessage(`"read-only"`)}, echoHandler, RegisterFunctionOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	registerOrderedPolicy(t, c)
 	b := fe.token(policyOrderID, 2)
 	voidPolicyOrderCall(t, c, policyOrderID, "", `"replacement"`)
 	fe.sendPublication(&RegistrationRejectedMessage{Code: "FUNCTION_NAMESPACE_CONFLICT", Namespace: "default", FunctionID: policyOrderID}, a)
