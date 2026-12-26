@@ -2421,7 +2421,7 @@ port: 60123
     #[cfg(unix)]
     #[tokio::test]
     async fn an_engine_exit_during_the_initial_up_ends_it() {
-        use futures::StreamExt;
+        use futures::{SinkExt, StreamExt};
 
         // Accepts the daemon and never answers it, so `up` stays in a call.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2430,6 +2430,8 @@ port: 60123
             while let Ok((stream, _)) = listener.accept().await {
                 tokio::spawn(async move {
                     let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                    let hello = crate::sandbox::tests::engine_hello();
+                    socket.send(hello).await.unwrap();
                     while socket.next().await.is_some() {}
                 });
             }

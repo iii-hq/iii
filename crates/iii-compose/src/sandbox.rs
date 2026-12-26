@@ -3678,6 +3678,28 @@ pub(crate) mod tests {
         assert_eq!(s.code(), None);
     }
 
+    /// The first message of an engine on each worker connection.
+    pub(crate) fn engine_hello() -> tokio_tungstenite::tungstenite::Message {
+        use iii_sdk::protocol::*;
+        let hello = Message::WorkerRegistered {
+            worker_id: "worker".into(),
+            reattach_token: None,
+            features: [
+                FEATURE_OBSERVE_V1,
+                FEATURE_OBSERVE_V2,
+                FEATURE_OBSERVE_CAPTURE,
+                FEATURE_LOCAL_DISPATCH_V1,
+                FEATURE_FX_CONTEXT_V1,
+                FEATURE_FX_FUNCTION_POLICY_V1,
+                FEATURE_FX_PUBLICATION_V1,
+            ]
+            .map(String::from)
+            .into(),
+        };
+        let hello = serde_json::to_string(&hello).unwrap();
+        tokio_tungstenite::tungstenite::Message::Text(hello.into())
+    }
+
     /// An engine stand-in on a local port. It answers `engine::channels::create`
     /// itself, and every other call with `answer`'s reply fields (`result` or
     /// `error`); `true` never answers, a `null` reply drops the connection
@@ -3754,6 +3776,7 @@ pub(crate) mod tests {
                         let _ = socket.close(None).await;
                         return;
                     }
+                    socket.send(engine_hello()).await.unwrap();
                     while let Some(Ok(frame)) = socket.next().await {
                         let Ok(message) =
                             serde_json::from_slice::<serde_json::Value>(&frame.into_data())
