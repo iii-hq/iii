@@ -1650,7 +1650,9 @@ whose effects are not known, also with `unknown: "all"`. So an entry can close: 
 knows that the function called one with a known effect, each tier refuses it.
 `effects` can grant `read`, `write`, `delete`, `connects`, and `io: true`. A resource grant is `"all"`
 or a list of workers or `worker:Type` selectors; connections are `"all"` or a list of
-`worker:VARIABLE` names. Omitted grants are closed. Within a worker the tiers combine per effect;
+`worker:VARIABLE` names. A function has the `io` effect when it sends an HTTP request (`Get`, `Post`),
+or when it has a `Connect` and its own items (those with no `from`) state no read, write, or delete.
+A `Connect` beside an own read, write, or delete needs only `connects`. Omitted grants are closed. Within a worker the tiers combine per effect;
 across workers the limits intersect. `enforced` and `proven` are valid requirements. A function
 earns `enforced` only at run time, under a live seal (see [Effects grade](#effects-grade)); no
 function earns `proven`. A tier requires a grade, never a kind of boundary.

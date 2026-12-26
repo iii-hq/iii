@@ -511,6 +511,7 @@ does not see each such call:
 | The grade `proven` | Reserved. A tier that requires it admits no function. |
 | The engine does not verify that a declaration is true. | An unsealed worker's effects are its own assertion. |
 | The built-in tier `read-only` protects from mistakes of the author, not from a crafted parameter. | It admits a function with the type `Read<Orders>` at `declared`, whatever its SQL does. When the function puts a parameter in the text of its SQL, a caller under `read-only` can make it write. A seal does not stop it: the connection to the database is declared. |
+| A tier does not see what a function does on a raw connection. | `fx::check` sees the host and the port of a `Connect`, and the tables only with a database fixture. A function with `Connect<Cache>` and `Read<Orders>` passes `read-only` with what its types state, also when it writes to the cache, or when the `Connect` is an HTTP request: give a request the type `Get` or `Post`. A function with only a `Connect` states nothing, so it needs `io: true`. |
 | No tier and no seal reads the SQL that a function sends to a database. | The protection comes from the database: a login that can only read, or a read-only transaction. `database::query` of the `database` worker asks the database to run each statement as read-only. For a hard guarantee, give the connection a login that can only read. |
 
 ### Engine-hosted functions
