@@ -11,6 +11,7 @@ const JSON_FRAGMENT_BYTES: usize = 1024 * 1024;
 #[cfg(test)]
 mod json_size_tests {
     use super::*;
+    use crate::payload_function_ref::marked_schema;
 
     #[tokio::test]
     async fn local_rejection_preserves_result_fallback_and_following_messages() {
@@ -153,7 +154,7 @@ mod json_size_tests {
             .store(sdk.connection_epoch(), Ordering::SeqCst);
         let registration = sdk.register_function(
             "size::echo",
-            RegisterFunction::new(|input: Value| Ok(input)).bound("read-only"),
+            RegisterFunction::new(|input: Value| Ok(input)).request_format(marked_schema()),
         );
         let epoch = sdk.connection_epoch();
         registration.state.mark_sent(epoch);
@@ -321,7 +322,7 @@ mod json_size_tests {
         sdk.set_connection_state(IIIConnectionState::Connected);
         let r = sdk.register_function(
             "pending",
-            RegisterFunction::new(Ok::<Value, Error>).bound("read-only"),
+            RegisterFunction::new(Ok::<Value, Error>).request_format(marked_schema()),
         );
         let epoch = sdk.connection_epoch();
         r.state.mark_sent(epoch);
@@ -371,7 +372,7 @@ mod json_size_tests {
                 .store(sdk.connection_epoch(), Ordering::SeqCst);
             let registration = sdk.register_function(
                 "size::echo",
-                RegisterFunction::new(Ok::<Value, Error>).bound("read-only"),
+                RegisterFunction::new(Ok::<Value, Error>).request_format(marked_schema()),
             );
             let epoch = sdk.connection_epoch();
             registration.state.mark_sent(epoch);
@@ -2275,18 +2276,6 @@ impl RegisterFunction {
         self
     }
 
-    /// Narrow this function's routed calls with a built-in or worker-assigned
-    /// tier name, or an inline JSON object with `grade`, `effects` and optional
-    /// `unknown`. Omitted grants are closed. The engine resolves named tiers.
-    /// A malformed bound is not sent, and the SDK waits for the current engine
-    /// to advertise `fx.function-policy.v1` before publishing any bound.
-    /// Registrations with a bound or a marked request schema always use the
-    /// engine path, even for calls from this worker.
-    pub fn bound(mut self, bound: impl Into<Value>) -> Self {
-        self.message.bound = Some(bound.into());
-        self
-    }
-
     /// The JSON Schema of the observers' `args`, generated from `T`. The
     /// engine validates every `observe` against it (`INVALID_ARGS`) before
     /// the added hooks run, and they read the args with
@@ -3105,11 +3094,10 @@ impl IIIClient {
             message.request_format = message.request_format.take().or(request);
             message.response_format = message.response_format.take().or(response);
         }
-        let function_policy = message.bound.is_some()
-            || message
-                .request_format
-                .as_ref()
-                .is_some_and(crate::payload_function_ref::schema_marks_function_ref);
+        let function_policy = message
+            .request_format
+            .as_ref()
+            .is_some_and(crate::payload_function_ref::schema_marks_function_ref);
         // The engine refuses a policy on an HTTP invocation; fail here, not in the logs.
         if function_policy && message.invocation.is_some() {
             panic!("Function policy is not supported for external HTTP invocations");
@@ -7305,7 +7293,8 @@ mod tests {
 
         let gone = iii.register_function("t::gone", echo());
         let plain = iii.register_function("t::plain", echo());
-        let policy = iii.register_function("t::policy", echo().bound("read-only"));
+        let marked = crate::payload_function_ref::marked_schema();
+        let policy = iii.register_function("t::policy", echo().request_format(marked));
         gone.unregister();
         assert_eq!(kinds(&mut rx), Vec::<String>::new());
 

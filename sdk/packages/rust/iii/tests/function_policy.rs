@@ -23,14 +23,14 @@ use uuid::Uuid;
 
 const WAIT: Duration = Duration::from_secs(8);
 const NAMED: &str = "test::named";
-const INLINE: &str = "test::inline";
+const DEFINED: &str = "test::defined";
 const TYPED: &str = "test::typed";
 const LEGACY: &str = "test::legacy";
 const LATE: &str = "test::late";
-const BAD: &str = "test::bad";
 
-fn inline() -> Value {
-    json!({"grade":"confirmed", "effects":{"read":"all"}, "unknown":["test::legacy"]})
+/// A request schema with a payload function reference.
+fn marked() -> Value {
+    json!({"type":"object", "properties":{"target":{"type":"string", "x-iii-function-ref":true}}})
 }
 
 #[test]
@@ -84,8 +84,8 @@ async fn forward(input: RefInput) -> Result<u32, Error> {
     input.nested.target.call(7).await
 }
 
-#[iii_sdk::function(function_id = "test::inline", bound = inline())]
-fn inline_bound(input: Value) -> Result<Value, Error> {
+#[iii_sdk::function(function_id = "test::defined", request_format = marked())]
+fn defined(input: Value) -> Result<Value, Error> {
     Ok(input)
 }
 
@@ -218,14 +218,13 @@ async fn every_registration_waits_for_each_socket_ack() {
     });
     let legacy: FunctionRef = client.register_function(LEGACY, echo().request_format(unmarked));
     assert_eq!(legacy.id, LEGACY);
-    client.register_function(NAMED, echo().bound("read-only"));
-    client.register_function(BAD, echo().bound(json!({"effects":{}})));
+    client.register_function(NAMED, echo().request_format(marked()));
     wait_for_announcement(&mock).await;
     assert_registration_set(&barrier(&mock).await, &[]);
 
     ack(&mock, true);
     let messages = barrier(&mock).await;
-    assert_negotiated_set(&messages, &[LEGACY, TYPED, INLINE, NAMED]);
+    assert_negotiated_set(&messages, &[LEGACY, TYPED, DEFINED, NAMED]);
     let typed_token = publication(&messages, TYPED);
     let registration = |id: &str| {
         messages
@@ -233,9 +232,8 @@ async fn every_registration_waits_for_each_socket_ack() {
             .find(|m| m["type"] == "registerfunction" && m["id"] == id)
             .unwrap()
     };
-    assert!(registration(LEGACY).get("bound").is_none());
-    assert_eq!(registration(NAMED)["bound"], "read-only");
-    assert_eq!(registration(INLINE)["bound"], inline());
+    assert_eq!(registration(NAMED)["request_format"], marked());
+    assert_eq!(registration(DEFINED)["request_format"], marked());
     let request = &registration(TYPED)["request_format"];
     assert_eq!(
         request["properties"]["nested"]["$ref"],
@@ -290,16 +288,16 @@ async fn every_registration_waits_for_each_socket_ack() {
     reconnect(&mock).await;
     ack(&mock, false);
     assert_registration_set(&barrier(&mock).await, &[LEGACY]);
-    client.register_function(LATE, echo().bound("enforced"));
+    client.register_function(LATE, echo().request_format(marked()));
     assert_registration_set(&barrier(&mock).await, &[LEGACY]);
 
     reconnect(&mock).await;
     ack(&mock, true);
     let messages = barrier(&mock).await;
-    assert_negotiated_set(&messages, &[LEGACY, TYPED, INLINE, NAMED, LATE]);
+    assert_negotiated_set(&messages, &[LEGACY, TYPED, DEFINED, NAMED, LATE]);
     assert_ne!(publication(&messages, TYPED), typed_token);
-    let replayed = messages.iter().find(|m| m["id"] == INLINE).unwrap();
-    assert_eq!(replayed["bound"], inline());
+    let replayed = messages.iter().find(|m| m["id"] == DEFINED).unwrap();
+    assert_eq!(replayed["request_format"], marked());
     client.shutdown_async().await;
 }
 
@@ -395,7 +393,7 @@ async fn owned_policy_call_waits_for_registration_on_each_socket() {
     let client = client_for(&mock);
     client.register_function(
         NAMED,
-        RegisterFunction::new(|value: Value| Ok(value)).bound("read-only"),
+        RegisterFunction::new(|value: Value| Ok(value)).request_format(marked()),
     );
     let mut previous_socket = None;
     for value in [1, 2] {
@@ -516,7 +514,7 @@ async fn removing_an_owned_policy_releases_its_dependents_without_retargeting() 
     let register = || {
         client.register_function(
             NAMED,
-            RegisterFunction::new(|value: Value| Ok(value)).bound("read-only"),
+            RegisterFunction::new(|value: Value| Ok(value)).request_format(marked()),
         )
     };
     let old = register();
@@ -598,7 +596,7 @@ async fn shutting_down_with_a_dependent_void_call_returns_not_connected() {
     let client = client_for(&mock);
     client.register_function(
         NAMED,
-        RegisterFunction::new(|value: Value| Ok(value)).bound("read-only"),
+        RegisterFunction::new(|value: Value| Ok(value)).request_format(marked()),
     );
     wait_for_announcement(&mock).await;
     let call = client.call(
@@ -654,7 +652,7 @@ async fn missing_observe_or_publication_support_only_disables_restricted_calls()
         let mock = MockEngine::start().await;
         let client = client_for(&mock);
         let echo = || RegisterFunction::new(Ok::<Value, Error>);
-        client.register_function(NAMED, echo().bound("read-only"));
+        client.register_function(NAMED, echo().request_format(marked()));
         client.register_function(LEGACY, echo());
         wait_for_announcement(&mock).await;
         let features: Vec<_> = [
@@ -705,7 +703,7 @@ async fn namespace_conflict_rejects_dependents_without_routing_to_the_other_owne
     let client = client_for(&mock);
     client.register_function(
         NAMED,
-        RegisterFunction::new(Ok::<Value, Error>).bound("read-only"),
+        RegisterFunction::new(Ok::<Value, Error>).request_format(marked()),
     );
     wait_for_announcement(&mock).await;
     ack(&mock, true);
@@ -745,7 +743,7 @@ async fn conflict_revokes_a_policy_registration_after_acceptance() {
     let client = client_for(&mock);
     client.register_function(
         NAMED,
-        RegisterFunction::new(Ok::<Value, Error>).bound("read-only"),
+        RegisterFunction::new(Ok::<Value, Error>).request_format(marked()),
     );
     wait_for_announcement(&mock).await;
     ack(&mock, true);
@@ -788,7 +786,7 @@ async fn unanswered_publication_does_not_block_replacement_or_authorize_its_call
         let old = client.register_function(
             NAMED,
             if old_policy {
-                echo().bound("old")
+                echo().request_format(marked())
             } else {
                 echo()
             },
@@ -799,7 +797,7 @@ async fn unanswered_publication_does_not_block_replacement_or_authorize_its_call
             barrier(&mock).await;
         }
         old.unregister();
-        client.register_function(NAMED, echo().bound("replacement"));
+        client.register_function(NAMED, echo().request_format(marked()));
         let frames = wait_for_registration(&mock, NAMED, 2).await;
         let b = publication(&frames, NAMED);
         assert_ne!(a, b);
@@ -828,7 +826,7 @@ async fn direct_refusal_is_terminal_for_its_attempt_but_not_its_successor() {
         let register = || {
             client.register_function(
                 NAMED,
-                RegisterFunction::new(Ok::<Value, Error>).bound("read-only"),
+                RegisterFunction::new(Ok::<Value, Error>).request_format(marked()),
             )
         };
         let old = register();
@@ -872,7 +870,7 @@ async fn direct_refusal_is_terminal_for_its_attempt_but_not_its_successor() {
 
 #[tokio::test]
 #[allow(deprecated)] // Exercise the legacy external HTTP registration path.
-async fn unacknowledged_http_can_be_replaced_by_a_bound_socket_handler_without_reconnecting() {
+async fn unacknowledged_http_can_be_replaced_by_a_marked_socket_handler_without_reconnecting() {
     use iii_helpers::http::{HttpInvocationConfig, HttpMethod};
 
     let mock = MockEngine::start().await;
@@ -901,18 +899,18 @@ async fn unacknowledged_http_can_be_replaced_by_a_bound_socket_handler_without_r
     ordinary.unregister();
     client.register_function(
         LEGACY,
-        RegisterFunction::new(Ok::<Value, Error>).bound("replacement"),
+        RegisterFunction::new(Ok::<Value, Error>).request_format(marked()),
     );
     let frames = wait_for_registration(&mock, LEGACY, 1).await;
     let socket_token = publication(&frames, LEGACY);
     assert_ne!(http_token, socket_token);
-    let ready = void_call(&client, LEGACY, "bound socket", WAIT * 2);
+    let ready = void_call(&client, LEGACY, "marked socket", WAIT * 2);
     tokio::pin!(ready);
     assert!(futures_util::poll!(&mut ready).is_pending());
     assert_no_invocation(&mock, LEGACY).await;
     registered(&mock, LEGACY, "mock-ns", socket_token);
     ready.await.unwrap();
-    assert_eq!(outgoing_call(&mock, LEGACY).await["data"], "bound socket");
+    assert_eq!(outgoing_call(&mock, LEGACY).await["data"], "marked socket");
     let delivered = json!({"type":"invokefunction", "function_id":LEGACY, "data":"socket handler",
         "invocation_id":Uuid::new_v4(), "publication_id":socket_token});
     assert_eq!(
@@ -931,10 +929,10 @@ async fn a_policy_function_registered_again_before_the_ack_stays_registered() {
     let mock = MockEngine::start().await;
     let client = client_for(&mock);
     let answer = |text: &'static str| RegisterFunction::new(move |_: Value| Ok(json!(text)));
-    let first = client.register_function(NAMED, answer("first").bound("read-only"));
+    let first = client.register_function(NAMED, answer("first").request_format(marked()));
     wait_for_announcement(&mock).await;
     first.unregister();
-    client.register_function(NAMED, answer("second").bound("read-only"));
+    client.register_function(NAMED, answer("second").request_format(marked()));
     ack(&mock, true);
     wait_for_registration(&mock, NAMED, 1).await;
     let frames = barrier(&mock).await;
@@ -1008,8 +1006,15 @@ async fn delayed_delivery_cannot_retarget_the_prefixed_replacement() {
     let submitted = fixture["submitted_id"].as_str().unwrap();
     let effective = fixture["effective_id"].as_str().unwrap();
     assert_ne!(submitted, effective);
-    let reg_a = &fixture["register_a"];
-    let reg_b = &fixture["register_b"];
+    // The registrations of the fixture have a bound; one of this SDK has a marked schema.
+    let registration = |name: &str| {
+        let mut frame = fixture[name].clone();
+        assert!(frame.as_object_mut().unwrap().remove("bound").is_some());
+        frame["request_format"] = marked();
+        frame
+    };
+    let reg_a = &registration("register_a");
+    let reg_b = &registration("register_b");
     assert_ne!(reg_a["publication_id"], reg_b["publication_id"]);
     let cases = fixture["deliveries_after_b"].as_array().unwrap();
     let case = |name: &str| cases.iter().find(|c| c["name"] == name).unwrap();
@@ -1024,7 +1029,7 @@ async fn delayed_delivery_cannot_retarget_the_prefixed_replacement() {
                 ran.send((label, data)).unwrap();
                 Ok(json!(label))
             })
-            .bound("read-only"),
+            .request_format(marked()),
         )
     };
     let old = register("A");
@@ -1281,7 +1286,7 @@ async fn routed_call_uses_one_deadline_for_pipe_registration_and_result() {
     let client = client_for(&mock);
     client.register_function(
         NAMED,
-        RegisterFunction::new(|value: Value| Ok(value)).bound("read-only"),
+        RegisterFunction::new(|value: Value| Ok(value)).request_format(marked()),
     );
     wait_for_announcement(&mock).await;
     let (_writer, reader) = tokio::io::duplex(64);
@@ -1319,27 +1324,6 @@ async fn routed_call_uses_one_deadline_for_pipe_registration_and_result() {
 #[tokio::test]
 #[allow(deprecated)] // Exercise the legacy external HTTP registration path.
 #[should_panic(expected = "Function policy is not supported for external HTTP invocations")]
-async fn http_registration_with_a_bound_is_refused_locally() {
-    use iii_helpers::http::{HttpInvocationConfig, HttpMethod};
-
-    let mock = MockEngine::start().await;
-    let client = client_for(&mock);
-    client.register_function(
-        NAMED,
-        RegisterFunction::http(HttpInvocationConfig {
-            url: "http://127.0.0.1:0/unused".into(),
-            method: HttpMethod::Post,
-            timeout_ms: None,
-            headers: Default::default(),
-            auth: None,
-        })
-        .bound("read-only"),
-    );
-}
-
-#[tokio::test]
-#[allow(deprecated)] // Exercise the legacy external HTTP registration path.
-#[should_panic(expected = "Function policy is not supported for external HTTP invocations")]
 async fn http_registration_with_a_marked_request_schema_is_refused_locally() {
     use iii_helpers::http::{HttpInvocationConfig, HttpMethod};
 
@@ -1354,6 +1338,6 @@ async fn http_registration_with_a_marked_request_schema_is_refused_locally() {
             headers: Default::default(),
             auth: None,
         })
-        .request_format(json!({"type":"object","properties":{"ref":{"type":"string","x-iii-function-ref":true}}})),
+        .request_format(marked()),
     );
 }

@@ -223,25 +223,28 @@ async fn a_function_keeps_its_calls_payloads_out_of_the_traces() {
                 .is_some_and(|id| id.starts_with("tp::"))
     };
     assert_eq!(sent.iter().find(routed), None);
-    // a bound function: its calls carry the engine's evidence, and are never local
-    let bound = iii.register_function(
-        "tp::bound",
+    // a marked request schema: its calls carry the engine's evidence, and are never local
+    let marked = iii.register_function(
+        "tp::marked",
         echo()
-            .bound("read-only")
+            .request_format(json!({
+                "type": "object",
+                "properties": { "done": { "type": "string", "x-iii-function-ref": true } }
+            }))
             .trace_payloads_when(|input| input["db"] == "public"),
     );
-    let publication_id = confirm(&mock, "tp::bound").await;
+    let publication_id = confirm(&mock, "tp::marked").await;
     for (n, db) in ["public", "private"].into_iter().enumerate() {
         let invocation = format!("33333333-0000-4000-8000-00000000000{n}");
         mock.send_to_client(json!({
-            "type": "invokefunction", "invocation_id": invocation, "function_id": "tp::bound",
+            "type": "invokefunction", "invocation_id": invocation, "function_id": "tp::marked",
             "data": { "db": db }, "publication_id": publication_id,
             "fx_context": "44444444-0000-4000-8000-000000000000"
         }));
         let reply = answer_to(&mock, &invocation).await;
         assert_eq!(reply["result"], json!({ "db": db }), "{reply}");
     }
-    assert!(!bound.local_dispatch_active());
+    assert!(!marked.local_dispatch_active());
     // a caller's trace that is not sampled: the span does not record, so the
     // predicate is not asked; the call itself runs
     let reply = call_routed_in(
@@ -422,10 +425,10 @@ async fn a_function_keeps_its_calls_payloads_out_of_the_traces() {
     let events = payload_events(&exporter, "tp::when-input");
     assert_eq!(events, vec![(None, false)]);
 
-    // the attribute's options (routed, then local), and those of a bound function
+    // the attribute's options (routed, then local), and those of a function with a marked schema
     let events = payload_events(&exporter, "tp::defined-off");
     assert_eq!(events, vec![(None, false); 4]);
-    for (function, calls) in [("tp::defined-when", 4), ("tp::bound", 2)] {
+    for (function, calls) in [("tp::defined-when", 4), ("tp::marked", 2)] {
         let events = payload_events(&exporter, function);
         assert_eq!(events.len(), calls, "{function}: {events:?}");
         for pair in events.chunks(2) {
