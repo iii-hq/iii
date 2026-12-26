@@ -252,11 +252,9 @@ func TestVoidCallsBeforeTheConnectionHaveNoTimeoutAndNoLimit(t *testing.T) {
 }
 
 func TestCallsGoOutWithoutAHelloAfterAWhile(t *testing.T) {
-	old := helloWarnAfter
-	helloWarnAfter = 200 * time.Millisecond
-	t.Cleanup(func() { helloWarnAfter = old })
 	g := newHelloGate(t)
 	c, ctx := startOrderClient(t, g)
+	c.helloDelay = 200 * time.Millisecond
 	registerPolicyOrderHost(t, c, "me::cb")
 	observeAs(t, c, "o1")
 	voidCall(t, c, "other::run", 1)

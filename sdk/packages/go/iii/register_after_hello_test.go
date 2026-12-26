@@ -832,11 +832,9 @@ func TestMissingEngineHelloIsLogged(t *testing.T) {
 	var out syncBuffer
 	log.SetOutput(&out)
 	t.Cleanup(func() { log.SetOutput(os.Stderr) })
-	old := helloWarnAfter
-	helloWarnAfter = 100 * time.Millisecond
-	t.Cleanup(func() { helloWarnAfter = old })
 	g := newHelloGate(t)
 	c := New(g.m.url)
+	c.helloDelay = 100 * time.Millisecond
 	t.Cleanup(func() { _ = c.Close() })
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -851,11 +849,9 @@ func TestArrivedEngineHelloIsNotLogged(t *testing.T) {
 	var out syncBuffer
 	log.SetOutput(&out)
 	t.Cleanup(func() { log.SetOutput(os.Stderr) })
-	old := helloWarnAfter
-	helloWarnAfter = 100 * time.Millisecond
-	t.Cleanup(func() { helloWarnAfter = old })
 	g := newHelloGate(t)
 	c := New(g.m.url)
+	c.helloDelay = 100 * time.Millisecond
 	t.Cleanup(func() { _ = c.Close() })
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

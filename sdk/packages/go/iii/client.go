@@ -2,6 +2,7 @@ package iii
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -221,6 +222,8 @@ type Client struct {
 	// beforeRegisterReturn runs in storeFunction once the registration is sent, before
 	// the registering call returns (tests).
 	beforeRegisterReturn func(id string)
+	// helloDelay overrides helloWarnAfter (tests).
+	helloDelay time.Duration
 	// hookIDDelay overrides hookIDCheckDelay (tests).
 	hookIDDelay time.Duration
 
@@ -1636,12 +1639,13 @@ func (c *Client) keepaliveLoop(ctx context.Context, conn *websocket.Conn, done c
 
 // helloWarnAfter is the time after the socket opens before a missing engine
 // hello is logged and calls stop waiting for it. The same in every SDK.
-var helloWarnAfter = 10 * time.Second
+const helloWarnAfter = 10 * time.Second
 
 // warnIfNoHello logs once if this connection's WorkerRegistered does not come, and
 // lets the calls go out: until it does, no function registers.
 func (c *Client) warnIfNoHello(ctx context.Context, epoch uint64) {
-	timer := time.NewTimer(helloWarnAfter)
+	delay := cmp.Or(c.helloDelay, helloWarnAfter)
+	timer := time.NewTimer(delay)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
@@ -1658,7 +1662,7 @@ func (c *Client) warnIfNoHello(ctx context.Context, epoch uint64) {
 	c.mu.Unlock()
 	c.observeMu.Unlock()
 	if missing {
-		log.Printf("iii: the engine sent no WorkerRegistered within %d s of the connection; functions stay unregistered until it does", int(helloWarnAfter/time.Second))
+		log.Printf("iii: the engine sent no WorkerRegistered within %d s of the connection; functions stay unregistered until it does", int(delay/time.Second))
 	}
 }
 
