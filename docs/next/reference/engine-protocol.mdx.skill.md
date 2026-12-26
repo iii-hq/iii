@@ -42,10 +42,11 @@ metadata (runtime, version, OS, PID, isolation, optional `namespace`, an optiona
 `description`, the protocol `features` it supports, and an optional `fx` ceiling), which the engine
 acknowledges with a `RegisterWorkerResult`. The SDKs send no `RegisterFunction` on a connection
 before they have read its `WorkerRegistered`. Then they send the registrations they hold in memory,
-each `RegisterFunction` at most once per connection. Until then the calls, the observes and the
-answers of the worker wait. They go out right after the registrations, so a call does not reach the
-engine before a function that it needs. If no `WorkerRegistered` comes in 10 s, the calls and the
-answers go out without it, and the registrations and the observes wait for it. See [Feature negotiation](#feature-negotiation) for what
+each `RegisterFunction` at most once per connection. Until then the calls and the observes of the
+worker wait. They go out right after the registrations, so a call does not reach the engine before a
+function that it needs. If no `WorkerRegistered` comes in 10 s, the calls go out without it. The
+registrations and the observes still wait for it, and so does a call to a function of the worker that
+has a bound or takes a function reference. See [Feature negotiation](#feature-negotiation) for what
 `features` turns on, and [Effects grade](#effects-grade) for `fx`.
 
 The engine answers every request on the worker listener (`/`, `/otel`, `/ws/channels/{id}`),
