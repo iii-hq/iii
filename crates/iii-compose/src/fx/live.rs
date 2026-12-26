@@ -910,6 +910,12 @@ impl Worker {
             config: member.config.clone(),
         })
     }
+
+    /// Each place of the library in its VM.
+    fn places(&self) -> Vec<String> {
+        let alias = self.alias.iter().map(|alias| &alias.place);
+        [&self.library].into_iter().chain(alias).cloned().collect()
+    }
 }
 
 /// A file of `member` that the gate refuses.
@@ -1135,7 +1141,9 @@ impl Live {
                 continue;
             }
             let (gate, files) = (worker.gate.clone(), worker.files.clone());
-            let archive = tokio::task::spawn_blocking(move || gate.pack(&files))
+            let library = self.library.as_ref();
+            let places = library.map(|_| worker.places()).unwrap_or_default();
+            let archive = tokio::task::spawn_blocking(move || gate.pack_worker(&files, &places))
                 .await
                 .map_err(|error| FxError::bad(format!("the archive stopped: {error}")))?
                 .map_err(|error| {
@@ -2957,6 +2965,34 @@ mod tests {
         }
     }
 
+    /// The worker at `path` of [`library_project`], ready for its VM.
+    #[cfg(unix)]
+    fn source_worker(root: &Path, path: &str) -> Worker {
+        let compose = target::load_compose(&root.join("worker-compose.yaml")).expect("compose");
+        let checked = target::read_target(path, root, Some(&compose)).expect("target");
+        let member = checked.target();
+        let folder = member.folder.clone().expect("a folder");
+        let mut gate = Gate::of(&folder).expect("a gate");
+        let files = gate.walk(&folder, true, None, &mut Vec::new());
+        let built = build::Built {
+            kind: build::Kind::Source,
+            gate,
+            files: files.expect("files"),
+            root: folder,
+            binary: None,
+            coverage: None,
+            log: root.join("build.log"),
+            image: None,
+            reads: vec![],
+            refused: vec![],
+        };
+        assert!(checked.library.is_some(), "the library of the project");
+        let alias = aliases(&checked, &HashMap::new())
+            .expect("aliases")
+            .remove(&member.name);
+        Worker::built(member, built, checked.library.as_ref(), alias).expect("a worker")
+    }
+
     /// A worker in the compose folder, with the library as a folder or as a
     /// link: its upload has no file of the library, and its VM has the
     /// library at `/work/worker-clients`, where `./worker-clients/javascript`
@@ -2968,30 +3004,7 @@ mod tests {
             let dir = tempfile::tempdir().expect("dir");
             let root = std::fs::canonicalize(dir.path()).expect("canonical");
             library_project(&root, link.then_some("shared/clients"));
-            let compose = target::load_compose(&root.join("worker-compose.yaml")).expect("compose");
-            let worker = |path: &str| {
-                let checked = target::read_target(path, &root, Some(&compose)).expect("target");
-                let member = checked.target();
-                let folder = member.folder.clone().expect("a folder");
-                let built = build::Built {
-                    kind: build::Kind::Source,
-                    gate: Gate::of(&folder).expect("a gate"),
-                    files: build::source_files(&folder).expect("files"),
-                    root: folder,
-                    binary: None,
-                    coverage: None,
-                    log: root.join("build.log"),
-                    image: None,
-                    reads: vec![],
-                    refused: vec![],
-                };
-                assert!(checked.library.is_some(), "the library of the project");
-                let alias = aliases(&checked, &HashMap::new())
-                    .expect("aliases")
-                    .remove(&member.name);
-                Worker::built(member, built, checked.library.as_ref(), alias).expect("a worker")
-            };
-            let web = worker(".");
+            let web = source_worker(&root, ".");
             let names: Vec<&str> = web.files.iter().map(|(_, name)| name.as_str()).collect();
             assert_eq!(
                 names,
@@ -3005,7 +3018,7 @@ mod tests {
                 "link: {link}"
             );
             assert_eq!(web.library, "/work/worker-clients", "link: {link}");
-            let other = worker("workers/other");
+            let other = source_worker(&root, "workers/other");
             assert_eq!(other.library, "/worker-clients", "link: {link}");
             // npm saves the target of a link: the VM has it there too.
             let (web_alias, other_alias) = if link {
@@ -3016,6 +3029,47 @@ mod tests {
             let place = |worker: &Worker| worker.alias.as_ref().map(|alias| alias.place.clone());
             assert_eq!(place(&web).as_deref(), web_alias, "link: {link}");
             assert_eq!(place(&other).as_deref(), other_alias, "link: {link}");
+        }
+    }
+
+    /// npm saves in the lock the path from `workers/other` to the library, and looks in the VM for
+    /// the path from `/work`. The file of the user does not change.
+    #[cfg(unix)]
+    #[test]
+    fn the_lock_of_npm_has_the_paths_of_the_vm() {
+        let lock = |library: &str| {
+            json!({ "lockfileVersion": 3, "packages": {
+                format!("{library}/javascript"): { "name": "worker-clients" },
+                "node_modules/worker-clients": {
+                    "resolved": format!("{library}/javascript"), "link": true
+                }
+            } })
+        };
+        for (link, host, guest) in [
+            (None, "../../worker-clients", "../worker-clients"),
+            (
+                Some("shared/clients"),
+                "../../shared/clients",
+                "../shared/clients",
+            ),
+        ] {
+            let dir = tempfile::tempdir().expect("dir");
+            let root = std::fs::canonicalize(dir.path()).expect("canonical");
+            library_project(&root, link);
+            let file = root.join("workers/other/package-lock.json");
+            let text = lock(host).to_string();
+            std::fs::write(&file, &text).expect("write");
+            let other = source_worker(&root, "workers/other");
+            let archive = other.gate.pack_worker(&other.files, &other.places());
+            let bytes = archive.expect("archive").bytes();
+            let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(bytes.as_slice()));
+            let found = tar.entries().expect("entries").find_map(|entry| {
+                let mut entry = entry.expect("entry");
+                let is_lock = entry.path().expect("path").ends_with("package-lock.json");
+                is_lock.then(|| serde_json::from_reader::<_, Value>(&mut entry).expect("JSON"))
+            });
+            assert_eq!(found, Some(lock(guest)), "{link:?}");
+            assert_eq!(std::fs::read_to_string(&file).expect("read"), text);
         }
     }
 
