@@ -377,6 +377,12 @@ function: its types, its calls, and its grade.
   the fixed text is then the handler: the lines of the function start there.
   In Rust, one name with two values can give the id of one of them: see
   [Limits of the detection](./fx-known-limits#limits-of-the-detection).
+- A TypeScript workspace package can register functions in a loop with
+  `iii.registerFunction(contract.id, handler)`. The scan reads the package but cannot tell which
+  id each entry gives the loop. For example, if the loop registers `orders::get`, the check points
+  to the registration line in the package and grades `orders::get` as `unknown` even when its case
+  succeeds. The scan can still read a direct registration such as
+  `iii.registerFunction('orders::count', count)` in the worker.
 - JavaScript, TypeScript, and Python: the request of a call can be in a name:
   `const request = { function_id: 'state::set', payload }` and `iii.call(request)`. The scan reads
   it when the name has one value, in the same function or file: an object, a dict, `dict(..)`, or
