@@ -321,10 +321,26 @@ func (c *Client) promoteInvokeLocked(call *orderedInvoke, fn registeredFunction)
 	c.watchHeldVoidLocked(call)
 }
 
-// takeWaitingLocked empties the offline buffer: the frames that waited for this
-// connection's registrations, for helloFrames. The caller holds mu.
+// takeWaitingLocked empties the offline buffer and what an earlier connection left to
+// the writer: the frames that waited for this connection's registrations, in the order
+// of the caller, for helloFrames. After readyHelloFramesLocked: the writer then waits
+// for them when it finds outbound empty. The caller holds observeMu and mu.
 func (c *Client) takeWaitingLocked() []observeFrame {
 	var waiting []observeFrame
+	for more := true; more; {
+		select {
+		case f := <-c.outbound:
+			switch f.epoch {
+			case 0:
+				c.offline = append(c.offline, offlineFrame{data: f.data, candidate: f.invoke, target: f.target})
+			case c.epoch:
+				waiting = append(waiting, observeFrame{data: f.data, epoch: c.epoch, publication: f.publication})
+			}
+		default:
+			more = false
+		}
+	}
+	slices.SortStableFunc(c.offline, func(a, b offlineFrame) int { return cmp.Compare(a.seq(), b.seq()) })
 	for _, f := range c.offline {
 		if call := f.candidate; call != nil && !c.orderedInvokeLiveLocked(call) {
 			c.releaseOrderedInvokeLocked(call, nil)
@@ -336,7 +352,7 @@ func (c *Client) takeWaitingLocked() []observeFrame {
 			}
 			continue
 		}
-		waiting = append(waiting, observeFrame{data: f.data, epoch: c.epoch, invoke: f.candidate, target: f.target, buffered: true})
+		waiting = append(waiting, observeFrame{data: f.data, epoch: c.epoch, invoke: f.candidate, target: f.target, buffered: true, seq: f.seq()})
 	}
 	clear(c.offline)
 	c.offline = nil
@@ -346,8 +362,8 @@ func (c *Client) takeWaitingLocked() []observeFrame {
 // releaseWaitingLocked sends the calls that wait for a WorkerRegistered that does not
 // come. The caller holds observeMu and mu.
 func (c *Client) releaseWaitingLocked() {
-	c.helloFrames = append(c.helloFrames, c.takeWaitingLocked()...)
 	c.readyHelloFramesLocked(c.epoch)
+	c.helloFrames = append(c.helloFrames, c.takeWaitingLocked()...)
 }
 
 // readyHelloFramesLocked announces helloFrames to connection epoch's writer, which
@@ -409,14 +425,11 @@ func (f offlineFrame) seq() uint64 {
 	return f.candidate.seq
 }
 
-func (f observeFrame) seq() uint64 {
-	return offlineFrame{candidate: f.invoke}.seq()
-}
-
 // holdForRegistration keeps a frame of an earlier connection, read from the shared
-// outbound channel by connection epoch's writer, behind the registrations: before
-// WorkerRegistered in the offline buffer, after it on the function lane while the
-// registration of the called function is there. It reports whether it took f.
+// outbound channel by connection epoch's writer, behind the registrations and before
+// the calls made after it: before WorkerRegistered in the offline buffer, after it on
+// the function lane while the registration of the called function is there, else in
+// helloFrames while they are not written. It reports whether it took f.
 func (c *Client) holdForRegistration(epoch uint64, f outboundFrame) bool {
 	c.observeMu.Lock()
 	defer c.observeMu.Unlock()
@@ -427,11 +440,19 @@ func (c *Client) holdForRegistration(epoch uint64, f outboundFrame) bool {
 	}
 	call := f.invoke
 	if !c.waitsForHelloLocked() {
-		fn := c.wireFunctionLocked(f.target)
-		if fn.message == nil || c.functionOrder[fn.message.ID] == 0 {
+		held := observeFrame{data: f.data, epoch: epoch, invoke: call, target: f.target, buffered: true, seq: offlineFrame{candidate: call}.seq()}
+		if fn := c.wireFunctionLocked(f.target); fn.message != nil && c.functionOrder[fn.message.ID] != 0 {
+			c.queueFunctionFrameLocked(fn.message.ID, held)
+			return true
+		}
+		if !c.helloPending.Load() {
 			return false
 		}
-		c.queueFunctionFrameLocked(fn.message.ID, observeFrame{data: f.data, invoke: call, target: f.target, buffered: true})
+		i := slices.IndexFunc(c.helloFrames, func(h observeFrame) bool { return h.seq > held.seq })
+		if i < 0 {
+			i = len(c.helloFrames)
+		}
+		c.helloFrames = slices.Insert(c.helloFrames, i, held)
 		return true
 	}
 	// Before the calls admitted after it.

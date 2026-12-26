@@ -318,6 +318,7 @@ type observeFrame struct {
 	withdrawal  bool
 	target      string // a buffered call: offlineFrame.target
 	buffered    bool   // from the offline buffer: teardown returns it there
+	seq         uint64 // callSeq of a call or an observe of helloFrames, 0 for what precedes them
 }
 
 // queueObserveFrameLocked hands a frame to the pump. The caller holds observeMu.
@@ -537,6 +538,7 @@ func (c *Client) onWorkerRegistered(msg *WorkerRegisteredMessage) {
 			handles = append(handles, h)
 		}
 	}
+	c.readyHelloFramesLocked(epoch)
 	waiting := c.takeWaitingLocked()
 	unobserve := c.pendingUnobserve
 	c.pendingUnobserve = nil
@@ -571,7 +573,6 @@ func (c *Client) onWorkerRegistered(msg *WorkerRegisteredMessage) {
 			}
 		}
 	}
-	c.readyHelloFramesLocked(epoch)
 	c.replayPolicyInvokesLocked()
 	c.mu.Unlock()
 	slices.SortFunc(handles, func(a, b *ObserverHandle) int { return cmp.Compare(a.seq, b.seq) })
@@ -593,11 +594,11 @@ func (c *Client) onWorkerRegistered(msg *WorkerRegisteredMessage) {
 			}
 		}
 		for _, h := range handles {
-			for len(waiting) > 0 && waiting[0].seq() < h.seq {
+			for len(waiting) > 0 && waiting[0].seq < h.seq {
 				frames, waiting = append(frames, waiting[0]), waiting[1:]
 			}
 			if data := c.observeFrameLocked(h, epoch); data != nil {
-				frames = append(frames, observeFrame{data: data, epoch: epoch})
+				frames = append(frames, observeFrame{data: data, epoch: epoch, seq: h.seq})
 			}
 		}
 	}

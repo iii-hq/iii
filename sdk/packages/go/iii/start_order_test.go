@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/google/uuid"
 )
 
@@ -139,6 +140,46 @@ func TestWhatWasMadeWhileDisconnectedFollowsTheReplay(t *testing.T) {
 	g.assertQuiet(t, 1)
 	g.hello(t, conn, features)
 	g.assertOrder(t, 1, "register me::cb", "unobserve again", "observe kept", "call 1", "observe again", "call 2")
+}
+
+// A call that an earlier connection did not write goes out before the calls made
+// after it, also when the hello comes before the writer takes it.
+func TestUnwrittenCallPrecedesLaterCallsAtTheHello(t *testing.T) {
+	for _, taken := range []bool{false, true} {
+		t.Run(fmt.Sprintf("taken=%v", taken), func(t *testing.T) {
+			m := newMockEngine(t)
+			g := &helloGate{m: m}
+			c, ctx := startOrderClient(t, g)
+			conn, _, err := websocket.Dial(ctx, m.url, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = conn.CloseNow() }()
+			registerPolicyOrderHost(t, c, "me::cb")
+			c.mu.Lock()
+			c.epoch = 1
+			c.mu.Unlock()
+			unwritten := staleCall(t, c, "other::run", `1`, 0)
+			if !taken {
+				c.outbound <- unwritten
+			}
+			voidCall(t, c, "other::run", 2)
+			observeAs(t, c, "o1")
+			voidCall(t, c, "other::run", 3)
+			c.mu.Lock()
+			c.epoch, c.state = 2, StateConnected
+			c.mu.Unlock()
+			c.onWorkerRegistered(&WorkerRegisteredMessage{Features: []string{FeatureObserveV1}})
+			if taken && !c.holdForRegistration(2, unwritten) {
+				c.outbound <- unwritten
+			}
+			writeCtx, stop := context.WithCancel(ctx)
+			done := make(chan struct{})
+			go c.writeLoop(writeCtx, conn, make(chan []byte), nil, 2, done)
+			defer func() { stop(); <-done }()
+			g.assertOrder(t, 0, "register me::cb", "call 1", "call 2", "observe o1", "call 3")
+		})
+	}
 }
 
 // A call made right after the hello does not pass the registrations and observes.
