@@ -317,6 +317,14 @@ impl Worker for WorkerManager {
             .await
             .map_err(|err| crate::workers::traits::bind_address_error(&addr, err))?;
         tracing::info!("Engine listening on address: {}", addr.purple());
+        // EXPERIMENT: also accept workers on a Unix socket.
+        let unix_listener = std::env::var("III_BENCH_UDS_PATH")
+            .ok()
+            .map(|path| {
+                let _ = std::fs::remove_file(&path);
+                tokio::net::UnixListener::bind(&path)
+            })
+            .transpose()?;
         // Lets `iii ps` and `iii kill --port` find this engine by its port.
         // Removed when the server task below ends.
         let marker = listener
@@ -361,7 +369,7 @@ impl Worker for WorkerManager {
             loop {
                 let (stream, peer) = tokio::select! {
                     // Through accept_worker_connection: it sets TCP_NODELAY (MOT-5377).
-                    res = accept_worker_connection(&listener) => match res {
+                    res = accept_any(&listener, unix_listener.as_ref()) => match res {
                         Ok(conn) => conn,
                         Err(err) => {
                             // ECONNABORTED/RESET are normal client churn;
@@ -516,6 +524,101 @@ async fn accept_worker_connection(
         tracing::debug!(peer = %peer, error = ?err, "set_nodelay failed; small writes may stall");
     }
     Ok((stream, peer))
+}
+
+/// EXPERIMENT: a worker connection, over TCP or a Unix domain socket.
+enum WorkerStream {
+    Tcp(tokio::net::TcpStream),
+    Unix(tokio::net::UnixStream),
+}
+
+macro_rules! on_stream {
+    ($self:ident, $stream:ident => $call:expr) => {
+        match $self.get_mut() {
+            WorkerStream::Tcp(inner) => {
+                let $stream = std::pin::Pin::new(inner);
+                $call
+            }
+            WorkerStream::Unix(inner) => {
+                let $stream = std::pin::Pin::new(inner);
+                $call
+            }
+        }
+    };
+}
+
+impl tokio::io::AsyncRead for WorkerStream {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        on_stream!(self, stream => stream.poll_read(cx, buf))
+    }
+}
+
+impl tokio::io::AsyncWrite for WorkerStream {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        on_stream!(self, stream => stream.poll_write(cx, buf))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        on_stream!(self, stream => stream.poll_flush(cx))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        on_stream!(self, stream => stream.poll_shutdown(cx))
+    }
+
+    fn poll_write_vectored(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> std::task::Poll<io::Result<usize>> {
+        on_stream!(self, stream => stream.poll_write_vectored(cx, bufs))
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        true
+    }
+}
+
+/// EXPERIMENT: the next connection of either listener. A Unix peer has no
+/// address, so it is reported as loopback.
+async fn accept_any(
+    tcp: &TcpListener,
+    unix: Option<&tokio::net::UnixListener>,
+) -> io::Result<(WorkerStream, SocketAddr)> {
+    let accept_unix = async {
+        match unix {
+            Some(listener) => listener.accept().await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        res = accept_worker_connection(tcp) => {
+            res.map(|(stream, peer)| (WorkerStream::Tcp(stream), peer))
+        }
+        res = accept_unix => {
+            let (stream, _) = res?;
+            if let Some(bytes) = std::env::var("III_BENCH_UDS_BUF").ok().and_then(|v| v.parse().ok()) {
+                let socket = socket2::SockRef::from(&stream);
+                socket.set_send_buffer_size(bytes)?;
+                socket.set_recv_buffer_size(bytes)?;
+            }
+            Ok((WorkerStream::Unix(stream), SocketAddr::from(([127, 0, 0, 1], 0))))
+        }
+    }
 }
 
 async fn shutdown_signal() -> anyhow::Result<()> {

@@ -1,17 +1,119 @@
 //! WebSocket transport shared by the worker connection and the channel ends.
 
-use tokio::net::TcpStream;
+use std::{
+    io,
+    pin::Pin,
+    sync::LazyLock,
+    task::{Context, Poll},
+};
+
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    net::{TcpStream, UnixStream},
+};
 use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, connect_async_with_config,
+    MaybeTlsStream, WebSocketStream, client_async_tls_with_config,
     tungstenite::{
-        Error, client::IntoClientRequest, handshake::client::Response, protocol::WebSocketConfig,
+        Error, client::IntoClientRequest, error::UrlError, handshake::client::Response,
+        protocol::WebSocketConfig,
     },
 };
 
 use crate::protocol::{ENGINE_CAPABILITIES_HEADER, ENGINE_CAPABILITY_TCP_NODELAY};
 
-/// A client WebSocket to the engine, over plain TCP or TLS.
-pub(crate) type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
+/// EXPERIMENT: the socket under the WebSocket, TCP or a Unix domain socket.
+#[derive(Debug)]
+pub(crate) enum EngineSocket {
+    Tcp(TcpStream),
+    Unix(UnixStream),
+}
+
+macro_rules! on_socket {
+    ($self:ident, $socket:ident => $call:expr) => {
+        match $self.get_mut() {
+            EngineSocket::Tcp(inner) => {
+                let $socket = Pin::new(inner);
+                $call
+            }
+            EngineSocket::Unix(inner) => {
+                let $socket = Pin::new(inner);
+                $call
+            }
+        }
+    };
+}
+
+impl AsyncRead for EngineSocket {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        on_socket!(self, socket => socket.poll_read(cx, buf))
+    }
+}
+
+impl AsyncWrite for EngineSocket {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        on_socket!(self, socket => socket.poll_write(cx, buf))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        on_socket!(self, socket => socket.poll_flush(cx))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        on_socket!(self, socket => socket.poll_shutdown(cx))
+    }
+}
+
+/// EXPERIMENT: `III_BENCH_UDS_PATH` sends every socket to the engine through
+/// this Unix socket instead of the URL's host and port.
+static UDS_PATH: LazyLock<Option<String>> =
+    LazyLock::new(|| std::env::var("III_BENCH_UDS_PATH").ok());
+
+fn env_bytes(name: &str) -> Option<usize> {
+    std::env::var(name).ok()?.parse().ok()
+}
+
+/// EXPERIMENT: send and receive buffer of a Unix socket, in bytes.
+static UDS_BUFFER: LazyLock<Option<usize>> = LazyLock::new(|| env_bytes("III_BENCH_UDS_BUF"));
+
+/// EXPERIMENT: overrides [`READ_BUFFER_BYTES`].
+static READ_BUFFER: LazyLock<usize> =
+    LazyLock::new(|| env_bytes("III_BENCH_SDK_READ_BUF").unwrap_or(READ_BUFFER_BYTES));
+
+async fn open_socket(
+    uri: &tokio_tungstenite::tungstenite::http::Uri,
+) -> Result<EngineSocket, Error> {
+    if let Some(path) = UDS_PATH.as_deref() {
+        let socket = UnixStream::connect(path).await?;
+        if let Some(bytes) = *UDS_BUFFER {
+            let socket = socket2::SockRef::from(&socket);
+            socket.set_send_buffer_size(bytes)?;
+            socket.set_recv_buffer_size(bytes)?;
+        }
+        return Ok(EngineSocket::Unix(socket));
+    }
+    let host = uri.host().ok_or(Error::Url(UrlError::NoHostName))?;
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let port = uri
+        .port_u16()
+        .or_else(|| match uri.scheme_str() {
+            Some("wss") => Some(443),
+            Some("ws") => Some(80),
+            _ => None,
+        })
+        .ok_or(Error::Url(UrlError::UnsupportedUrlScheme))?;
+    Ok(EngineSocket::Tcp(TcpStream::connect((host, port)).await?))
+}
+
+/// A client WebSocket to the engine, over plain TCP, TLS or a Unix socket.
+pub(crate) type WsStream = WebSocketStream<MaybeTlsStream<EngineSocket>>;
 
 /// What opening a [`WsStream`] returns.
 pub(crate) type WsConnectResult = Result<(WsStream, Response), Error>;
@@ -30,10 +132,11 @@ pub(crate) async fn connect<R>(request: R, config: Option<WebSocketConfig>) -> W
 where
     R: IntoClientRequest + Unpin,
 {
-    let config = config
-        .unwrap_or_default()
-        .read_buffer_size(READ_BUFFER_BYTES);
-    let (stream, response) = connect_async_with_config(request, Some(config), false).await?;
+    let config = config.unwrap_or_default().read_buffer_size(*READ_BUFFER);
+    let request = request.into_client_request()?;
+    let socket = open_socket(request.uri()).await?;
+    let (stream, response) =
+        client_async_tls_with_config(request, socket, Some(config), None).await?;
     let tcp_nodelay = negotiate_nodelay(&stream, &response);
     tracing::debug!(tcp_nodelay, "connected to the engine");
     Ok((stream, response))
@@ -51,13 +154,16 @@ fn negotiate_nodelay(stream: &WsStream, response: &Response) -> bool {
     if !engine_has_capability(response, ENGINE_CAPABILITY_TCP_NODELAY) {
         return false;
     }
-    let tcp = match stream.get_ref() {
-        MaybeTlsStream::Plain(tcp) => tcp,
+    let socket = match stream.get_ref() {
+        MaybeTlsStream::Plain(socket) => socket,
         MaybeTlsStream::Rustls(tls) => tls.get_ref().0,
         _ => {
             tracing::debug!("unsupported TLS backend; keeping Nagle on");
             return false;
         }
+    };
+    let EngineSocket::Tcp(tcp) = socket else {
+        return false;
     };
     match tcp.set_nodelay(true) {
         Ok(()) => true,
@@ -127,7 +233,7 @@ pub(crate) mod test_engine {
 
     /// Whether the client end of `stream` has `TCP_NODELAY`.
     pub(crate) fn nodelay(stream: &WsStream) -> bool {
-        let MaybeTlsStream::Plain(tcp) = stream.get_ref() else {
+        let MaybeTlsStream::Plain(super::EngineSocket::Tcp(tcp)) = stream.get_ref() else {
             panic!("expected a plain TCP connection");
         };
         tcp.nodelay().unwrap()

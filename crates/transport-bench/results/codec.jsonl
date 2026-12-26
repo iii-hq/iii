@@ -1,0 +1,5 @@
+{"engine_decode_only_us":0.6707115,"engine_message_us":0.81117315,"json_bytes":219,"msgpack_bytes":183,"msgpack_us":0.49976685,"raw_payload_us":0.3019074,"value_one_pass_us":0.5233664}
+{"engine_decode_only_us":4.907906178084617,"engine_message_us":5.736469817666844,"json_bytes":1062,"msgpack_bytes":840,"msgpack_us":3.696331032041069,"raw_payload_us":1.3843407682775712,"value_one_pass_us":3.8879440608957334}
+{"engine_decode_only_us":50.68417035775128,"engine_message_us":58.22311925042589,"json_bytes":10209,"msgpack_bytes":7937,"msgpack_us":37.83748551959114,"raw_payload_us":11.530161839863714,"value_one_pass_us":39.93113117546849}
+{"engine_decode_only_us":576.3747288135593,"engine_message_us":657.3356779661016,"json_bytes":101494,"msgpack_bytes":78664,"msgpack_us":398.3166101694915,"raw_payload_us":113.34598305084745,"value_one_pass_us":418.9652372881356}
+{"engine_decode_only_us":5750.1178,"engine_message_us":6680.169199999999,"json_bytes":1014583,"msgpack_bytes":786224,"msgpack_us":4110.057999999999,"raw_payload_us":1118.8619999999999,"value_one_pass_us":4280.7642}

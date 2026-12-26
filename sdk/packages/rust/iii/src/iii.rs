@@ -20,7 +20,9 @@ mod json_size_tests {
             let second = ws.next().await.unwrap().unwrap();
             (first, second)
         });
-        let (stream, _) = connect_async(format!("ws://{address}")).await.unwrap();
+        let (stream, _) = crate::transport::connect(format!("ws://{address}"), None)
+            .await
+            .unwrap();
         let (mut tx, _) = stream.split();
         let sdk = IIIClient::new("ws://127.0.0.1:0");
         let rejected = IIIClient::prepare_envelope(&invocation("x".repeat(MAX_JSON_MESSAGE_BYTES)))
@@ -319,7 +321,9 @@ mod json_size_tests {
             ));
         });
 
-        let (stream, _) = connect_async(format!("ws://{address}")).await.unwrap();
+        let (stream, _) = crate::transport::connect(format!("ws://{address}"), None)
+            .await
+            .unwrap();
         let (mut tx, mut rx) = stream.split();
         let sdk = IIIClient::new("ws://127.0.0.1:0");
         for size in [
@@ -557,8 +561,6 @@ use tokio::{
     sync::{Notify, mpsc, oneshot},
     time::{Instant, interval, sleep, sleep_until},
 };
-#[cfg(test)]
-use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::{
     Bytes, Message as WsMessage, Utf8Bytes,
     protocol::{
@@ -1310,6 +1312,15 @@ type PendingInvocation = oneshot::Sender<Result<Value, Error>>;
 
 // WebSocket transmitter type alias
 type WsTx = futures_util::stream::SplitSink<WsStream, WsMessage>;
+
+/// EXPERIMENT: most messages one flush writes (`III_BENCH_SDK_BATCH`); 1, the
+/// default, flushes each message as today.
+static SEND_BATCH: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+    std::env::var("III_BENCH_SDK_BATCH")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(1)
+});
 
 /// How long a stopping worker waits to send its close frame.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
@@ -3476,6 +3487,37 @@ impl IIIClient {
                         tokio::select! {
                             outgoing = rx.recv() => {
                                 match outgoing {
+                                    Some(Outbound::Message(message)) if *SEND_BATCH > 1 => {
+                                        // EXPERIMENT: the messages waiting meanwhile go out with
+                                        // this one, and one flush writes them all, as the
+                                        // engine's own writer does.
+                                        let mut batch = vec![message];
+                                        let mut control = None;
+                                        while batch.len() < *SEND_BATCH {
+                                            match rx.try_recv() {
+                                                Ok(Outbound::Message(message)) => batch.push(message),
+                                                Ok(other) => {
+                                                    control = Some(other);
+                                                    break;
+                                                }
+                                                Err(_) => break,
+                                            }
+                                        }
+                                        if let Err(err) = self.send_batch(&mut ws_tx, &batch).await {
+                                            tracing::warn!(error = %err, "send failed; reconnecting");
+                                            for mut message in batch {
+                                                message.write_failed = true;
+                                                queue.push(message);
+                                            }
+                                            should_reconnect = true;
+                                        }
+                                        if matches!(control, Some(Outbound::Shutdown)) {
+                                            self.inner.running.store(false, Ordering::SeqCst);
+                                            self.abandon_reports(&mut queue, &mut reports, &mut rx);
+                                            Self::close_ws(&mut ws_tx).await;
+                                            return;
+                                        }
+                                    }
                                     Some(Outbound::Message(mut message)) => {
                                         if let Err(err) = self.send_ws(&mut ws_tx, &message).await {
                                             tracing::warn!(error = %err, "send failed; reconnecting");
@@ -3802,6 +3844,24 @@ impl IIIClient {
             self.send_ws_frame(ws_tx, frame, timeout).await?;
         }
         Ok(())
+    }
+
+    /// EXPERIMENT: queues every message of `batch`, then flushes them together.
+    async fn send_batch(&self, ws_tx: &mut WsTx, batch: &[PreparedEnvelope]) -> Result<(), Error> {
+        let timeout = self.inner.timings.lock_or_recover().idle_timeout;
+        let send = async {
+            for message in batch {
+                for frame in outbound_ws_frames(message) {
+                    ws_tx.feed(frame).await?;
+                }
+            }
+            ws_tx.flush().await
+        };
+        match tokio::time::timeout(timeout, send).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => Err(err.into()),
+            Err(_) => Err(Error::Timeout),
+        }
     }
 
     /// Ends the connection of a worker that is stopping with a close frame,

@@ -1,0 +1,17 @@
+[package]
+name = "transport-bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "EXPERIMENT: TCP loopback vs Unix domain sockets between the engine and its workers"
+
+[dependencies]
+iii = { path = "../../engine" }
+iii-sdk = { workspace = true }
+iii-helpers = { workspace = true }
+anyhow = { workspace = true }
+libc = "0.2"
+rmp-serde = "1"
+serde = { workspace = true }
+serde_json = { version = "1", features = ["raw_value"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync"] }

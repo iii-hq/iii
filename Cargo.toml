@@ -13,6 +13,8 @@ members = [
   "crates/iii-filter",
   "crates/iii-sandbox-contract",
   "crates/scaffolder-core",
+  "crates/transport-bench",
+  "crates/transport-bench-wan",
 ]
 
 [workspace.package]
@@ -64,3 +66,9 @@ strip = true
 lto = true
 codegen-units = 1
 opt-level = 2
+
+# EXPERIMENT: the release build with the symbols `perf` needs.
+[profile.release-perf]
+inherits = "release"
+strip = false
+debug = 1
