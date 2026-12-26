@@ -100,8 +100,7 @@ func TestWhatWasMadeBeforeTheHelloFollowsTheRegistrations(t *testing.T) {
 		_, err := c.Call(ctx, CallRequest{FunctionID: "other::run", Payload: json.RawMessage(`5`)})
 		awaited <- err
 	}()
-	waitUntil(t, "the awaited call", func() bool { c.mu.Lock(); defer c.mu.Unlock(); return len(c.pending) == 1 })
-	time.Sleep(20 * time.Millisecond)
+	waitUntil(t, "the awaited call", func() bool { c.mu.Lock(); defer c.mu.Unlock(); return len(c.offline) == 5 })
 	voidCall(t, c, "me::private", 6)
 	registerPolicyOrderHost(t, c, "me::late")
 	g.assertQuiet(t, 0)
@@ -386,6 +385,24 @@ func TestHandlersAndListenersCallAtTheStart(t *testing.T) {
 // connection.
 func TestStreamCallWaitsForTheConnection(t *testing.T) {
 	g := newHelloGate(t)
+	relay := newPipeRelay()
+	answer := func(conn *websocket.Conn, msg map[string]json.RawMessage, result any) {
+		data, _ := json.Marshal(result)
+		_ = g.m.send(context.Background(), conn, &InvocationResultMessage{InvocationID: uuid.MustParse(stringField(msg, "invocation_id")), Result: data})
+	}
+	run := make(chan map[string]json.RawMessage, 1)
+	g.m.mu.Lock()
+	g.m.channels = relay
+	g.m.onReceive = func(conn *websocket.Conn, msg map[string]json.RawMessage) {
+		switch stringField(msg, "function_id") {
+		case FnCreateChannel:
+			writer, reader := relay.create()
+			answer(conn, msg, map[string]StreamChannelRef{"writer": writer, "reader": reader})
+		case "other::run":
+			run <- msg
+		}
+	}
+	g.m.mu.Unlock()
 	c, ctx := startOrderClient(t, g)
 	payload, err := json.Marshal(map[string]any{"rows": InputStreamFromBytes([]byte("rows"))})
 	if err != nil {
@@ -404,6 +421,26 @@ func TestStreamCallWaitsForTheConnection(t *testing.T) {
 	if err := c.Connect(ctx); err != nil {
 		t.Fatal(err)
 	}
-	g.hello(t, g.next(t), nil)
-	g.waitOn(t, 0, "the pipe", func(f []map[string]json.RawMessage) bool { return callsTo(f, FnCreateChannel) == 1 })
+	conn := g.next(t)
+	g.hello(t, conn, nil)
+	var call map[string]json.RawMessage
+	select {
+	case call = <-run:
+	case err := <-done:
+		t.Fatalf("the call ended before it reached the engine: %v", err)
+	case <-ctx.Done():
+		t.Fatal("the call did not reach the engine")
+	}
+	var data struct{ Rows StreamChannelRef }
+	if err := json.Unmarshal(call["data"], &data); err != nil {
+		t.Fatal(err)
+	}
+	in := (&InputStream{inner: newInput(&data.Rows, nil, nil)}).Bind(c)
+	if rows, err := in.ReadAll(ctx); err != nil || string(rows) != "rows" {
+		t.Fatalf("the stream held %q, %v", rows, err)
+	}
+	answer(conn, call, "ok")
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
 }
