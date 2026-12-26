@@ -8,6 +8,8 @@
 //! Keep inherited evidence separate. Resolved host/port, defaults, and addresses do not
 //! belong to the graph. This projection does not decide whether registration succeeds.
 
+use std::collections::BTreeSet;
+
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -28,8 +30,9 @@ pub fn project_registration(
 ) -> Registration {
     let mut items = OwnItems::default();
     let mut grade = list.map_or(EarnedGrade::Unknown, |_| grade);
+    let stated = stated(list.unwrap_or_default());
     for item in list.into_iter().flatten() {
-        if project(&mut items, item).is_none() {
+        if project(&mut items, item, &stated).is_none() {
             // Incomplete data cannot turn a known chain pure. Keep other valid items.
             grade = EarnedGrade::Unknown;
         }
@@ -48,7 +51,21 @@ pub fn project_registration(
     }
 }
 
-fn project(items: &mut OwnItems, item: &Value) -> Option<()> {
+/// The function that an item is a copy of, or None for an own item.
+fn source(item: &Value) -> Option<&str> {
+    item.get("from")?.get("function")?.as_str()
+}
+
+/// The functions of the list that say what they read, write or delete.
+fn stated(list: &[Value]) -> BTreeSet<Option<&str>> {
+    let resource = |item: &&Value| {
+        let kind = item.get("kind").and_then(Value::as_str);
+        matches!(kind, Some("read" | "write" | "delete"))
+    };
+    list.iter().filter(resource).map(source).collect()
+}
+
+fn project(items: &mut OwnItems, item: &Value, stated: &BTreeSet<Option<&str>>) -> Option<()> {
     let from = match item.get("from") {
         None => None,
         Some(from) => Some((
@@ -102,7 +119,11 @@ fn project(items: &mut OwnItems, item: &Value) -> Option<()> {
     let place = item.get("place");
     let network_op = matches!(kind, "get" | "post" | "connect");
     if network_op {
-        add(Fact::Io);
+        // `connects` allows a connection. It is io too when the function does not say
+        // what it does there.
+        if kind != "connect" || !stated.contains(&source(item)) {
+            add(Fact::Io);
+        }
     } else {
         let access = match kind {
             "read" => Access::Read,
@@ -175,6 +196,61 @@ mod tests {
         );
     }
 
+    /// `state::list` with a Redis place: `connects` allows the connection, and the read says what
+    /// the function does there.
+    #[test]
+    fn a_connection_with_a_stated_effect_is_not_io() {
+        let connect = json!({"kind":"connect", "name":"state:Redis", "place":{"config":"adapter.redis_url","host":"localhost","port":6379}});
+        for kind in ["read", "write", "delete"] {
+            let r = registration(json!([connect, {"kind": kind, "name":"state:Entry"}]));
+            assert!(!r.items.io, "{kind}");
+            assert_eq!(r.items.unnamed_connections, 1);
+        }
+    }
+
+    /// Nobody says what the function does on the connection.
+    #[test]
+    fn a_connection_with_no_stated_effect_is_io() {
+        for list in [
+            json!([{"kind":"connect", "name":"orders:Db"}]),
+            json!([{"kind":"connect", "name":"orders:Db"}, {"kind":"call", "function":"state::get"}]),
+        ] {
+            assert!(registration(list).items.io);
+        }
+    }
+
+    /// An HTTP request stays io: `connects` does not allow it, also beside a stated effect.
+    #[test]
+    fn a_request_is_io_beside_a_stated_effect() {
+        for kind in ["get", "post"] {
+            let r = registration(json!([
+                {"kind": kind, "name":"orders:Api"},
+                {"kind":"read", "name":"orders:Table"}
+            ]));
+            assert!(r.items.io, "{kind}");
+        }
+    }
+
+    /// The effect of one function says nothing about the connection of another one.
+    #[test]
+    fn a_stated_effect_counts_for_its_own_function_only() {
+        let from = |id: &str| json!({"function": id, "grade": "confirmed"});
+        let io = |list: Value| {
+            let r = registration(list);
+            r.items.io || r.items.copies.iter().any(|c| c.fact == Fact::Io)
+        };
+        let connect = |from: Value| json!({"kind":"connect", "name":"a:Db", "from": from});
+        let read = |from: Value| json!({"kind":"read", "name":"a:Row", "from": from});
+        assert!(!io(json!([connect(from("a::get")), read(from("a::get"))])));
+        assert!(io(json!([connect(from("a::get")), read(from("b::get"))])));
+        assert!(io(
+            json!([connect(from("a::get")), {"kind":"read", "name":"a:Row"}])
+        ));
+        assert!(io(
+            json!([{"kind":"connect", "name":"a:Db"}, read(from("a::get"))])
+        ));
+    }
+
     #[test]
     fn null_is_not_a_known_empty_entry() {
         let missing = registration(Value::Null);
@@ -214,6 +290,7 @@ mod tests {
         project(
             &mut items,
             &json!({"kind":"get", "name":"orders:Api", "place":{"host":"private.example"}}),
+            &BTreeSet::new(),
         )
         .unwrap();
         assert_eq!(items.unnamed_connections, u32::MAX);
