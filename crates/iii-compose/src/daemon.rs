@@ -2912,18 +2912,22 @@ impl Daemon {
     /// What holds `entry`, when it is known: its operation id only when a client can follow
     /// it (an `up`, `down` or `restart` called without a progress stream has none).
     async fn mutation_holder(&self, entry: &MutationLock) -> Option<crate::error::MutationHolder> {
-        let (kind, operation_id) = entry
-            .holder
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()?;
-        let operation_id = if kind == ENGINE_UPDATE {
-            self.engine_update_operation
+        let (kind, operation_id) = {
+            let holder = entry
+                .holder
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone()
-        } else {
-            Some(operation_id)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (kind, operation_id) = holder.as_ref()?;
+            // Read before the holder can let go: the id is then this update's, never a later one's.
+            let operation_id = if *kind == ENGINE_UPDATE {
+                self.engine_update_operation
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+            } else {
+                Some(operation_id.clone())
+            };
+            (*kind, operation_id)
         };
         let followable = match &operation_id {
             Some(id) => self.operations.get(id).await.is_some(),
