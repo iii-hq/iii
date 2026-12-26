@@ -14,7 +14,7 @@ use crate::manifest::{self, NameError};
 
 const OPTIONS: &str = "`function_id`, `description`, `metadata`, `request_format`, \
     `response_format`, `args_format`, `args_format_value`, `private`, `observable`, \
-    `local_dispatch`, `trace_payloads`, `trace_payloads_when` and `bound`";
+    `local_dispatch`, `trace_payloads` and `trace_payloads_when`";
 
 /// The options of the attribute: the options of the registration call, and
 /// `function_id`.
@@ -32,7 +32,6 @@ struct Options {
     local_dispatch: Option<Expr>,
     trace_payloads: Option<Expr>,
     trace_payloads_when: Option<Expr>,
-    bound: Option<Expr>,
 }
 
 impl Options {
@@ -92,7 +91,6 @@ impl Options {
             "local_dispatch" => once(&mut self.local_dispatch, meta, expr()?),
             "trace_payloads" => once(&mut self.trace_payloads, meta, expr()?),
             "trace_payloads_when" => once(&mut self.trace_payloads_when, meta, expr()?),
-            "bound" => once(&mut self.bound, meta, expr()?),
             _ => Err(meta.error(format!(
                 "`{}` is not an option of `#[iii_sdk::function]`; the options are {OPTIONS}",
                 meta.path.to_token_stream()
@@ -287,7 +285,6 @@ fn definition(
         quote!(trace_payloads_when),
         options.trace_payloads_when.as_ref().map(|e| e as _),
     );
-    call(quote!(bound), options.bound.as_ref().map(|e| e as _));
     if let Some(args) = &options.args_format {
         registration = quote!(#registration.args_format::<#args>());
     }
@@ -365,7 +362,7 @@ mod tests {
         let out = expand_str(
             "function_id = \"billing::make\", private, observable = false, local_dispatch = false, \
              trace_payloads = false, args_format = Args, metadata = json!({}), request_format = R, response_format = S, \
-             args_format_value = A, bound = json!({})",
+             args_format_value = A",
             "fn create(p: Value, m: Option<Value>) -> Result<Value, Error> { Ok(p) }",
             None,
         );
@@ -380,7 +377,6 @@ mod tests {
             ". request_format (R)",
             ". response_format (S)",
             ". args_format_value (A)",
-            ". bound (json ! ({ }))",
             ":: iii_sdk :: __private :: private (",
         ] {
             assert!(out.contains(part), "{part}: {out}");
@@ -431,10 +427,10 @@ mod tests {
                 "takes a string literal",
             ),
             (
-                "bound = \"read-only\", bound = \"enforced\"",
+                "function_id = \"a::b\", bound = \"read-only\"",
                 "fn a(p: V) -> R { p }",
                 None,
-                "`bound` is set twice",
+                "`bound` is not an option of `#[iii_sdk::function]`",
             ),
             (
                 "description = \"a\", description = \"b\"",
