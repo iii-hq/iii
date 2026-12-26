@@ -99,3 +99,44 @@ def test_a_pipe_waits_for_the_connection(engine_factory: Any, connect: Any) -> N
     engine.drop()
     wait_until(lambda: client._ws is None, what="the disconnect")
     assert client.pipe() is not None
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_a_pipe_that_comes_after_its_call_ended_is_released(engine_factory: Any, connect: Any, cancelled: bool) -> None:
+    engine = engine_factory(FEATURES)
+    client = connect(engine)
+    settle(client, engine)
+    call = start(client, {"body": InputStream.from_bytes(b"x")}, timeout_ms=5000 if cancelled else 200)
+
+    def creates() -> list[dict[str, Any]]:
+        return [f for f in engine.frames_of("invokefunction", 0) if f["function_id"] == "engine::channels::create"]
+
+    create = engine.wait_for(creates, what="the request of the pipe")[0]
+    if cancelled:
+        call.cancel()
+        loop_barrier(client)
+    else:
+        with pytest.raises(InvocationError) as raised:
+            call.result(5)
+        assert raised.value.code == "TIMEOUT"
+    engine.deliver(answer_calls(create)[0], 0)
+    # The engine removes a channel when its reader leaves.
+    reader = engine.wait_for(
+        lambda: [s for s in engine.sockets if s.request.path.startswith("/ws/channels/c?") and "dir=read" in s.request.path],
+        what="the end of the pipe",
+    )[0]
+    wait_until(lambda: reader.state.name == "CLOSED", what="the reader to leave")
+
+
+def test_a_pipe_not_requested_yet_is_not_requested_after_its_call_ended(engine_factory: Any, connect: Any) -> None:
+    engine = engine_factory(FEATURES)
+    engine.on_frame = answer_calls
+    client = connect(engine, reconnection_config=SLOW_RECONNECT)
+    engine.drop()
+    wait_until(lambda: client._ws is None, what="the disconnect")
+    with pytest.raises(InvocationError) as raised:
+        start(client, {"body": InputStream.from_bytes(b"x")}, timeout_ms=100).result(5)
+    assert raised.value.code == "TIMEOUT"
+    assert client.call({"function_id": OTHER, "payload": 1}) == 1
+    calls = [f["function_id"] for f in engine.frames_of("invokefunction", 1)]
+    assert calls == ["engine::workers::register", OTHER]

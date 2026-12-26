@@ -2349,17 +2349,32 @@ class III:
     ) -> tuple[StreamChannelRef, StreamChannelRef]:
         """One pipe (``engine::channels::create``), owned by this worker: ``(writer ref, reader ref)``.
         Waits for the connection, unless ``require_socket``: the call is bound to the current one."""
-        result = await self._invoke_remote(
+        invocation_id = str(uuid.uuid4())
+        creation = asyncio.ensure_future(self._invoke_remote(
             "engine::channels::create",
             {} if buffer_size is None else {"buffer_size": buffer_size},
             None,
             None,
             self._invocation_namespace(None, "engine::channels::create"),
             None,
+            invocation_id=invocation_id,
             deadline=deadline,
             require_socket=require_socket,
-        )
+        ))
+        try:
+            result = await asyncio.shield(creation)
+        except asyncio.CancelledError:
+            if any(frame.get("invocation_id") == invocation_id for frame in self._queue):
+                creation.cancel()  # not sent yet: it does not go out
+            creation.add_done_callback(self._release_late_pipe)
+            raise
         return StreamChannelRef(**result["writer"]), StreamChannelRef(**result["reader"])
+
+    def _release_late_pipe(self, creation: asyncio.Future[Any]) -> None:
+        """The call ended before the engine answered with its pipe: the reader
+        leaves, and the engine removes the channel."""
+        if not creation.cancelled() and creation.exception() is None:
+            _streams.release_refs(creation.result(), self._stream_binding)
 
     async def _plan_result(self, value: Any) -> _streams.Outbound:
         """A handler result about to be sent: the streams in it get pipes (pumped once it is sent).
@@ -3762,9 +3777,10 @@ class III:
                         function_id=call.function_id, invocation_id=invocation_id,
                     ) from None
             # A pipe that cannot be made fails the call before it is sent. The
-            # call's timeout bounds the pipes, so theirs is a little longer.
+            # call's timeout bounds the pipes; theirs is longer, for a late reply.
             plan = _streams.plan_outbound(payload)
-            create_pipe = partial(self._create_pipe, require_socket=restricted, deadline=deadline + 1)
+            late = deadline + self._options.invocation_timeout_ms / 1000.0
+            create_pipe = partial(self._create_pipe, require_socket=restricted, deadline=late)
             pipes = plan.create_pipes(create_pipe, self._stream_binding)
             try:
                 await asyncio.wait_for(pipes, max(0.0, deadline - self._loop.time()))
