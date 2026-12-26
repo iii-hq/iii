@@ -3,10 +3,12 @@
 import asyncio
 import base64
 import hashlib
+import itertools
 import json
 import struct
+import threading
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 import websockets
@@ -39,13 +41,17 @@ def client():
     # observe state (a bare instance skips __init__)
     sdk._functions = {}
     sdk._engine_features = frozenset()
-    sdk._registered_on_connection = False
+    sdk._registered_on_connection = True
+    sdk._hello_overdue = False
+    sdk._start_sends, sdk._order = [], itertools.count(1)
+    sdk._inflight_bytes, sdk._frame_sends, sdk._background = 0, set(), set()
     sdk._policy_changed = asyncio.Event()
     sdk._publications = {}
     sdk._effective_functions = {}
     sdk._connection_epoch = 0
-    sdk._held_observe_frames = []
-    sdk._observers, sdk._observe_sent = {}, {}
+    sdk._observers, sdk._observe_sent, sdk._observers_lock = {}, {}, threading.Lock()
+    sdk._reporter = MagicMock()
+    sdk._schedule_hook_id_check = lambda: None
     sdk._observe_host = _ObserveHost(sdk)
     sdk._worker_added = sdk._worker_removed = None
     sdk._added_hooks, sdk._removed_hooks, sdk._match_hooks, sdk._deliver_hooks = {}, {}, {}, {}
@@ -290,6 +296,8 @@ class _RawBackpressureServer:
                 b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                 b"Sec-WebSocket-Accept: " + accept + b"\r\n\r\n"
             )
+            hello = b'{"type":"workerregistered","worker_id":"w-1","features":[]}'
+            writer.write(bytes([0x81, len(hello)]) + hello)
             await writer.drain()
             while True:
                 await self.gate.wait()
@@ -762,12 +770,14 @@ def test_an_answer_too_large_to_send_activates_no_observer(features, fields, exp
     assert "result" not in fallback
 
 
-def test_preconnection_enqueue_rejects_arguments_and_substitutes_results():
+@pytest.mark.asyncio
+async def test_preconnection_enqueue_rejects_arguments_and_substitutes_results():
     sdk = client()
+    sdk._ws = None
     with pytest.raises(InvocationError):
-        sdk._enqueue({"type": "invokefunction", "data": "x" * (_MAX_JSON_OUTBOUND_BYTES + 1)})
+        await sdk._send({"type": "invokefunction", "data": "x" * (_MAX_JSON_OUTBOUND_BYTES + 1)})
     assert sdk._queue == []
-    sdk._enqueue(
+    await sdk._send(
         {
             "type": "invocationresult",
             "invocation_id": "i",
@@ -812,7 +822,7 @@ async def test_flush_skips_permanent_rejection_and_sends_following_message(invoc
     rejected = {"type": "invokefunction", "data": "x" * _MAX_JSON_OUTBOUND_BYTES}
     if invocation_id is not None:
         rejected["invocation_id"] = invocation_id
-    sdk._queue = [
+    for frame in (
         rejected,
         {
             "type": "invocationresult",
@@ -821,9 +831,13 @@ async def test_flush_skips_permanent_rejection_and_sends_following_message(invoc
             "result": "x" * (_MAX_JSON_OUTBOUND_BYTES + 1),
         },
         {"type": "invocationresult", "invocation_id": "j", "function_id": "f", "result": 1},
-    ]
+    ):
+        sdk._queue_frame(frame, next(sdk._order))
     await sdk._on_connected(sdk._ws, {})
     await sdk._receiver_task
+    sdk._ws.send.assert_not_called()
+    sdk._on_engine_features([])
+    await sdk._start_written()
     frames = [json.loads(call.args[0]) for call in sdk._ws.send.call_args_list]
     assert len(frames) == 2
     assert frames[0]["error"]["code"] == "payload_too_large"
@@ -856,26 +870,23 @@ async def test_connect_sets_explicit_protocol_message_receive_limit(monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_replay_transport_failure_does_not_requeue_or_reset_backoff():
+async def test_connect_transport_failure_keeps_the_queue_and_the_backoff():
     sdk = client()
     sdk._worker_id = None
     sdk._functions = {}
     sdk._pending = {}
     sdk._reconnect_attempt = 1
     sdk._set_connection_state = lambda state: None
-    sdk._register_worker_metadata = AsyncMock()
+    sdk._register_worker_metadata = AsyncMock(side_effect=ConnectionError("socket closed"))
     sdk._receive_loop = AsyncMock()
-    socket = sdk._ws
-    socket.state.name = "CLOSING"
-    socket.send.side_effect = ConnectionError("replay socket closed")
-    sdk._queue = [{"type": "invocationresult", "invocation_id": "small", "result": 1}]
+    queued = {"type": "invocationresult", "invocation_id": "small", "result": 1}
+    sdk._queue_frame(queued, next(sdk._order))
 
-    with pytest.raises(ConnectionError, match="replay socket closed"):
+    with pytest.raises(ConnectionError, match="socket closed"):
         await sdk._on_connected(sdk._ws, {})
 
-    socket.send.assert_awaited_once()
-    assert json.loads(socket.send.call_args.args[0])["invocation_id"] == "small"
-    assert sdk._queue == []
+    sdk._ws.send.assert_not_called()
+    assert sdk._queue == [queued]
     assert sdk._reconnect_attempt == 1
     assert not hasattr(sdk, "_receiver_task")
     sdk._receive_loop.assert_not_called()
@@ -919,22 +930,20 @@ async def test_registration_snapshot_survives_caller_mutation_and_replays_follow
     sdk._set_connection_state = lambda state: None
     sdk._register_worker_metadata = AsyncMock()
     sdk._receive_loop = AsyncMock()
-    sdk._queue = [{"type": "invocationresult", "invocation_id": "next", "result": 1}]
+    sdk._queue_frame({"type": "invocationresult", "invocation_id": "next", "result": 1}, next(sdk._order))
     sdk._ws.state.name = "OPEN"
 
     await sdk._on_connected(sdk._ws, {})
     await sdk._receiver_task
-    # The registration waits for the engine's hello; the queued answer does not.
-    sdk._registered_on_connection = True
-    sdk._inflight_bytes, sdk._frame_sends, sdk._background = 0, set(), set()
-    sdk._sync_registration("size::echo")
-    await asyncio.gather(*sdk._frame_sends)
+    # The registration waits for the engine's hello, and the queued answer follows it.
+    sdk._on_engine_features([])
+    await sdk._start_written()
 
     frames = [json.loads(call.args[0]) for call in sdk._ws.send.call_args_list]
-    assert frames[0]["invocation_id"] == "next"
-    assert frames[0]["result"] == 1
-    assert frames[1]["request_format"] == {"type": "object", "properties": {"nested": {"type": "string"}}}
-    assert frames[1]["metadata"] == {"tags": ["original"], "nullable": None}
+    assert frames[0]["request_format"] == {"type": "object", "properties": {"nested": {"type": "string"}}}
+    assert frames[0]["metadata"] == {"tags": ["original"], "nullable": None}
+    assert frames[1]["invocation_id"] == "next"
+    assert frames[1]["result"] == 1
     assert sdk._queue == []
     assert sdk._reconnect_attempt == 0
     sdk._receive_loop.assert_awaited_once()

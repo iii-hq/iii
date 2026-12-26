@@ -182,13 +182,17 @@ def settle(client: III, engine: FakeEngine) -> None:
     """A barrier, for asserting that something did *not* happen: every frame
     the engine delivered before was handled by the client, its observe hooks
     have run, buffered reports were flushed, and every frame the client sent
-    since has reached the engine."""
+    since has reached the engine. Before the hello the client keeps its answers."""
     marker = uuid.uuid4().hex
     # engine → client: the client answers frames in order, so this answer comes after the earlier ones
     engine.deliver(
         {"type": "invokefunction", "invocation_id": f"in-{marker}", "function_id": _BARRIER_FN, "data": None}
     )
-    engine.wait_for(lambda: f"in-{marker}" in engine.barriers, what="the client to read up to the barrier")
+    engine.wait_for(
+        lambda: f"in-{marker}" in engine.barriers
+        or any(frame.get("invocation_id") == f"in-{marker}" for frame in client._queue),
+        what="the client to read up to the barrier",
+    )
 
     async def drain() -> None:
         while True:  # hook queues may queue more work (removals)

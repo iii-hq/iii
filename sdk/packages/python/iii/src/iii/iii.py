@@ -6,6 +6,7 @@ import concurrent.futures
 import contextvars
 import copy
 import inspect
+import itertools
 import json
 import logging
 import os
@@ -521,6 +522,12 @@ class _TraceContextError(Exception):
         self.traceparent = traceparent
 
 
+class _QueuedFrame(dict[str, Any]):
+    """A frame in the queue, with its place among what the worker made (``III._order``)."""
+
+    _order = 0
+
+
 @dataclass(frozen=True)
 class _PendingInvocation:
     """Pending invocation record kept on the SDK until the engine responds.
@@ -758,7 +765,7 @@ class III:
         self._socket_namespace = "default"
         self._functions: dict[str, RemoteFunctionData] = {}
         self._pending: dict[str, _PendingInvocation] = {}
-        self._queue: list[dict[str, Any]] = []
+        self._queue: list[_QueuedFrame] = []
         self._reconnect_task: asyncio.Task[None] | None = None
         self._running = False
         self._receiver_task: asyncio.Task[None] | None = None
@@ -793,15 +800,19 @@ class III:
         self._legacy_on_warned = False
         # `WorkerRegistered` arrived on the current connection.
         self._registered_on_connection = False
+        # It did not within `_HELLO_WARN_AFTER_S`: frames stop waiting for it.
+        self._hello_overdue = False
+        # The writes of this connection's registrations and of what waited for
+        # them: a later frame goes out after them.
+        self._start_sends: list[asyncio.Future[Any]] = []
+        # Orders the observers and the queued frames as the worker made them.
+        self._order = itertools.count(1)
         self._policy_changed = asyncio.Event()
         # SDK-loop indexes, bounded by live entries (never a queue of retired attempts).
         self._publications: dict[str, RemoteFunctionData] = {}
         self._effective_functions: dict[str, RemoteFunctionData] = {}
         # Bumped on every connection: `functionregistered` confirms a function on one.
         self._connection_epoch = 0
-        # Observe-family frames queued while disconnected, held until the new
-        # connection's `WorkerRegistered` says whether the engine supports them.
-        self._held_observe_frames: list[dict[str, Any]] = []
         self._hooks_inactive_warned: set[str] = set()
         self._observe_hook_timeout_s = OBSERVE_HOOK_TIMEOUT_S
         # Observer hooks: the worker's, and each function's by id. Kept across
@@ -979,6 +990,8 @@ class III:
 
     async def _shutdown_on_loop(self) -> None:
         remove_client(self)
+        # What waits for the hello of an open connection has no other to go out on.
+        self._flush_queue()
         self._running = False
         self._publications.clear()
         self._effective_functions.clear()
@@ -1160,10 +1173,14 @@ class III:
                 "functions stay unregistered until it does",
                 int(_HELLO_WARN_AFTER_S),
             )
+            self._hello_overdue = True
+            self._flush_queue()
 
     async def _on_connected(self, ws: ClientConnection, metadata: dict[str, Any]) -> None:
         self._connection_epoch += 1
         self._registered_on_connection = False
+        self._hello_overdue = False
+        self._start_sends = []
         asyncio.get_running_loop().call_later(_HELLO_WARN_AFTER_S, self._warn_if_no_hello, self._connection_epoch)
         self._publications.clear()
         self._effective_functions.clear()
@@ -1188,46 +1205,8 @@ class III:
         self._ws = ws
         # The functions are registered once this connection's `WorkerRegistered`
         # arrives (_on_engine_features), each once, with the identity it
-        # negotiates. Until then only answers and calls that need no function
-        # of this worker leave the queue (as the Node SDK).
-        pending, self._queue = self._queue, []
-        held: list[dict[str, Any]] = []
-        tried = 0
-        try:
-            for queued_msg in pending:
-                tried += 1
-                if queued_msg.get("type") in _OBSERVE_FAMILY:
-                    # Sent once `WorkerRegistered` says this engine supports observe.
-                    self._held_observe_frames.append(queued_msg)
-                    continue
-                if self._waits_for_hello(queued_msg):
-                    held.append(queued_msg)
-                    continue
-                if self._caller_gone(queued_msg):
-                    continue
-                if self._ws:
-                    try:
-                        # Replay must surface a dead transport to _do_connect;
-                        # _send would requeue on a non-OPEN socket and let setup
-                        # falsely succeed, resetting the retry budget forever.
-                        await self._send_json(self._ws, self._prepare_json(queued_msg))
-                    except InvocationError as error:
-                        if error.code != "payload_too_large":
-                            raise
-                        log.warning("Queued JSON rejected: %s", error)
-                        invocation_id = queued_msg.get("invocation_id")
-                        pending_call = (
-                            self._pending.pop(invocation_id, None)
-                            if isinstance(invocation_id, str)
-                            else None
-                        )
-                        if pending_call and not pending_call.future.done():
-                            pending_call.future.set_exception(error)
-        finally:
-            # Older than anything queued during the flush. After a failed
-            # write the frames not tried yet stay too (the failed one does not).
-            self._queue[:0] = held + pending[tried:]
-
+        # negotiates. The queue follows them: a call can make the engine call a
+        # function of this worker.
         self._receiver_task = asyncio.create_task(self._receive_loop())
         self._set_connection_state("connected")
         # Reset the backoff only once setup succeeded: a failure inside
@@ -1384,15 +1363,20 @@ class III:
                 raise
 
     async def _send(self, msg: Any) -> None:
+        """SDK loop: writes a call or an answer after this connection's
+        registrations. Until they are out, or while disconnected, it is queued."""
         data = self._to_dict(msg)
         payload = self._prepare_json(data)
         waited_epoch: int | None = None
         while self._ws and self._ws.state.name == "OPEN":
-            if not self._waits_for_hello(data) or waited_epoch == self._connection_epoch:
+            if not self._registered_on_connection and not self._hello_overdue:
+                break
+            if self._start_sends:
+                await self._start_written()
+                continue
+            if not self._needs_registration(data) or waited_epoch == self._connection_epoch:
                 await self._send_json(self._ws, payload)
                 return
-            if not self._registered_on_connection:
-                break
             # A call to a function of this worker goes out after the
             # registration (sent now if only scheduled) and the frames before it.
             function_id = data.get("function_id")
@@ -1404,19 +1388,28 @@ class III:
             waited_epoch = self._connection_epoch
             if self._frame_sends:
                 await asyncio.wait(list(self._frame_sends))
-        if len(self._queue) >= MAX_QUEUE_SIZE:
+        self._queue_frame(json.loads(payload), next(self._order))
+
+    async def _start_written(self) -> None:
+        while self._start_sends:
+            await asyncio.wait(self._start_sends)
+            self._start_sends = [send for send in self._start_sends if not send.done()]
+
+    def _queue_frame(self, data: dict[str, Any], order: int) -> None:
+        # A frame that waits only for the hello of an open connection is not dropped.
+        if len(self._queue) >= MAX_QUEUE_SIZE and not self._is_open():
             log.warning("Message queue full, dropping oldest message")
             self._queue.pop(0)
-        self._queue.append(json.loads(payload))
+        frame = _QueuedFrame(data)
+        frame._order = order
+        self._queue.append(frame)
 
-    def _waits_for_hello(self, frame: dict[str, Any]) -> bool:
-        """Before this connection's ``WorkerRegistered`` only answers and calls
-        that need no function of this worker go out: a call must not reach the
-        engine before the registration of its target (the Node SDK's rule)."""
-        kind = frame.get("type")
-        if kind == MessageType.INVOCATION_RESULT.value:
+    def _needs_registration(self, frame: dict[str, Any]) -> bool:
+        """A call that goes out after the last registrations of this worker:
+        one to its own function, or through an observer."""
+        if frame.get("type") != MessageType.INVOKE_FUNCTION.value:
             return False
-        if kind != MessageType.INVOKE_FUNCTION.value or frame.get("activation") is not None:
+        if frame.get("activation") is not None:
             return True
         function_id = frame.get("function_id")
         if not isinstance(function_id, str) or (
@@ -1425,21 +1418,40 @@ class III:
             return False
         return (frame.get("namespace") or "default") == self._socket_namespace
 
-    def _flush_after_hello(self) -> None:
-        """SDK loop: after this connection's registrations, the frames that
-        waited for its ``WorkerRegistered``, in order."""
-        pending, self._queue = self._queue, []
-        for index, frame in enumerate(pending):
-            invocation_id = frame.get("invocation_id")
-            if frame.get("type") in _OBSERVE_FAMILY:
-                self._held_observe_frames.append(frame)
-            elif self._caller_gone(frame):
+    def _flush_queue(self) -> None:
+        """SDK loop: sends what waited for this connection's registrations, and
+        its observes, in the order the worker made them. Without a hello the
+        observe frames stay: only it tells whether the engine takes them."""
+        if not self._is_open():
+            return
+        observes = self._registered_on_connection and FEATURE_OBSERVE_V1 in self._engine_features
+        waiting: list[_QueuedFrame | ObserverHandle] = [*self._queue, *(self._held_observers() if observes else [])]
+        waiting.sort(key=lambda item: item._order)
+        self._queue = []
+        for index, item in enumerate(waiting):
+            if isinstance(item, ObserverHandle):
+                self._send_observe(item)
                 continue
-            elif (send := self._send_frame(self._prepare_json(frame), self._held_frame_failed(frame))) is None:
-                self._queue[:0] = pending[index:]  # closed: the next connection sends them
-                return
-            elif frame.get("type") == MessageType.INVOKE_FUNCTION.value and isinstance(invocation_id, str):
+            if item.get("type") in _OBSERVE_FAMILY and not observes:
+                if not self._registered_on_connection:
+                    self._queue.append(item)
+                continue
+            if self._caller_gone(item):
+                continue
+            failed = self._held_frame_failed(item)
+            try:
+                send = self._send_frame(self._prepare_json(item), failed)
+            except InvocationError as error:
+                log.warning("Queued JSON rejected: %s", error)
+                failed(error)
+                continue
+            if send is None:  # closed: the next connection sends the rest
+                self._queue.extend(rest for rest in waiting[index:] if isinstance(rest, _QueuedFrame))
+                break
+            invocation_id = item.get("invocation_id")
+            if item.get("type") == MessageType.INVOKE_FUNCTION.value and isinstance(invocation_id, str):
                 self._track_held_send(invocation_id, send)
+        self._start_sends = list(self._frame_sends)
 
     def _track_held_send(self, invocation_id: str, send: asyncio.Future[None]) -> None:
         self._held_sends[invocation_id] = send
@@ -1459,7 +1471,7 @@ class III:
             and isinstance(invocation_id, str) and invocation_id not in self._pending
         )
 
-    def _held_frame_failed(self, frame: dict[str, Any]) -> Callable[[BaseException], None]:
+    def _held_frame_failed(self, frame: _QueuedFrame) -> Callable[[BaseException], None]:
         def failed(error: BaseException) -> None:
             if isinstance(error, websockets.ConnectionClosed):
                 self._queue.append(frame)  # the next connection sends it after its hello
@@ -1470,13 +1482,6 @@ class III:
                 pending_call.future.set_exception(error)
 
         return failed
-
-    def _enqueue(self, msg: Any) -> None:
-        data = json.loads(self._prepare_json(msg))
-        if len(self._queue) >= MAX_QUEUE_SIZE:
-            log.warning("Message queue full, dropping oldest message")
-            self._queue.pop(0)
-        self._queue.append(data)
 
     @staticmethod
     def _log_task_exception(task: asyncio.Task[Any]) -> None:
@@ -1713,9 +1718,9 @@ class III:
         """``WorkerRegistered`` told this connection what the engine supports.
 
         The functions are registered now, each once on this connection, then
-        the frames that waited for it go out. With ``observe.v1`` the held
-        observe frames and the observers are sent (after the functions) and
-        held reports flushed; without it ``observe()`` fails with
+        the frames that waited for it go out in the order they were made. With
+        ``observe.v1`` the observers are sent among them and held reports
+        flushed; without it ``observe()`` fails with
         ``UNSUPPORTED``, observer hooks are inactive, and held observe frames
         are dropped. With ``observe.v2`` the functions that need it are
         registered; without it they stay unregistered, each logged
@@ -1726,18 +1731,9 @@ class III:
         self._policy_changed.set()
         for function_id in list(self._functions):
             self._sync_registration(function_id)
-        self._flush_after_hello()
         self._schedule_hook_id_check()
-        held, self._held_observe_frames = self._held_observe_frames, []
+        self._flush_queue()
         if FEATURE_OBSERVE_V1 in self._engine_features:
-            # The unobserves queued while disconnected go out before any
-            # replay: the engine disposes an earlier observer of an id before
-            # it reads the observe of the handle that holds the id now.
-            for frame in held:
-                if not self._send_frame(self._prepare_json(frame)):
-                    self._enqueue(frame)
-            for handle in self._held_observers():
-                self._send_observe(handle)
             self._reporter.flush()
             return
         for handle in self._held_observers():
@@ -2071,22 +2067,20 @@ class III:
             if self._observers.get(handle.id) is handle:
                 del self._observers[handle.id]
             try:
-                self._loop.call_soon_threadsafe(self._unobserve, handle)
+                self._loop.call_soon_threadsafe(self._unobserve, handle, next(self._order))
             except RuntimeError:
                 pass  # shut down: nothing more is sent
 
-    def _unobserve(self, handle: ObserverHandle) -> None:
+    def _unobserve(self, handle: ObserverHandle, order: int) -> None:
         """SDK loop: the ``unobserve`` of a disposed handle the engine may
-        hold. Queued while disconnected and held until the connection is
-        registered, so it goes out before the replays; a reattach would
-        otherwise keep the observer alive."""
+        hold. Queued until the connection is registered, so it goes out before
+        the ``observe`` of a later handle of the id; a reattach would otherwise
+        keep the observer alive."""
         if not handle._sent or handle._engine_disposed or handle._refused:
             return
         frame = self._to_dict(UnobserveMessage(id=handle.id))
-        if not self._is_open():
-            self._enqueue(frame)
-        elif not self._registered_on_connection:
-            self._held_observe_frames.append(frame)
+        if not self._is_open() or not self._registered_on_connection:
+            self._queue_frame(frame, order)
         elif FEATURE_OBSERVE_V1 in self._engine_features:
             self._send_frame(self._prepare_json(frame))
 
@@ -3923,6 +3917,7 @@ class III:
                 await self._send(message)
                 return
             frame = self._prepare_json(message)
+            await self._start_written()
             # Serialization and scheduling can run other code. Recheck at the
             # write, and never queue a policy call on a different connection.
             if ws is None or self._ws is not ws or not self._is_open() or (
@@ -4568,6 +4563,7 @@ class III:
             # Of two threads racing past the check above, one loses here.
             if self._observers.setdefault(observer_id, handle) is not handle:
                 raise _observer_id_conflict(observer_id)
+            handle._order = next(self._order)
             try:
                 self._loop.call_soon_threadsafe(self._after_observe, handle)
             except RuntimeError:
