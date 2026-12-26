@@ -47,6 +47,8 @@ pub struct ConfigurationWorker {
     /// Holds the watcher loop handle so destroy() can stop external-edit
     /// fan-out before the adapter is torn down.
     watch_task: Arc<TokioMutex<Option<tokio::task::JoinHandle<()>>>>,
+    /// One claim of a sealed run's entry at a time (see `sealed_entries`).
+    pub(crate) claiming: Arc<TokioMutex<()>>,
 }
 
 #[async_trait::async_trait]
@@ -156,6 +158,7 @@ impl ConfigurableWorker for ConfigurationWorker {
             store: Arc::new(ConfigurationStore::new(adapter)),
             engine,
             watch_task: Arc::new(TokioMutex::new(None)),
+            claiming: Arc::new(TokioMutex::new(())),
         }
     }
 
@@ -179,6 +182,7 @@ impl ConfigurationWorker {
             store: Arc::new(ConfigurationStore::new(adapter)),
             engine,
             watch_task: Arc::new(TokioMutex::new(None)),
+            claiming: Arc::new(TokioMutex::new(())),
         }
     }
 
@@ -317,6 +321,7 @@ fn store_error_to_failure(err: StoreError) -> ErrorBody {
         message: err.to_string(),
         code: code.to_string(),
         stacktrace: None,
+        details: None,
     }
 }
 
@@ -341,6 +346,17 @@ impl ConfigurationWorker {
         &self,
         input: ConfigurationMigrateInput,
     ) -> FunctionResult<ConfigurationMigrateResult, ErrorBody> {
+        if let Some(refused) = self
+            .sealed_entry_refusal(
+                input.caller_worker_id.as_deref(),
+                "configuration::migrate",
+                &[&input.from_id, &input.to_id],
+                true,
+            )
+            .await
+        {
+            return FunctionResult::Failure(refused);
+        }
         let outcome = match self
             .store
             .migrate_with_active(&input.from_id, &input.to_id)
@@ -373,6 +389,17 @@ impl ConfigurationWorker {
         &self,
         input: ConfigurationRegisterInput,
     ) -> FunctionResult<ConfigurationEntry, ErrorBody> {
+        if let Some(refused) = self
+            .sealed_entry_refusal(
+                input.caller_worker_id.as_deref(),
+                "configuration::register",
+                &[&input.id],
+                true,
+            )
+            .await
+        {
+            return FunctionResult::Failure(refused);
+        }
         let outcome = match self
             .store
             .register(
@@ -410,7 +437,30 @@ impl ConfigurationWorker {
         &self,
         input: ConfigurationEnsureInput,
     ) -> FunctionResult<ConfigurationEnsureResult, ErrorBody> {
-        let outcome = match self
+        if let Some(refused) = self
+            .sealed_entry_refusal(
+                input.caller_worker_id.as_deref(),
+                "configuration::ensure",
+                &[&input.id],
+                true,
+            )
+            .await
+        {
+            return FunctionResult::Failure(refused);
+        }
+        let caller = input.caller_worker_id.as_deref();
+        let reads_active = self.reads_active_value_only(caller);
+        if reads_active {
+            // Before the write: a refusal changes nothing.
+            let active = self.store.get_active(&input.id).await;
+            let active = active.map(|entry| entry.value).filter(|v| !v.is_null());
+            let value = active.as_ref().or(input.initial_value.as_ref());
+            let value = value.unwrap_or(&Value::Null);
+            if let Err(refused) = self.checked_override(caller, &input.id, value, &input.schema) {
+                return FunctionResult::Failure(refused);
+            }
+        }
+        let mut outcome = match self
             .store
             .ensure(
                 input.id,
@@ -441,6 +491,13 @@ impl ConfigurationWorker {
             self.fan_out(event).await;
         }
 
+        if reads_active {
+            let caller = input.caller_worker_id.as_deref();
+            outcome.entry.value = match self.sealed_entry(caller, &outcome.entry.id).await {
+                Ok(active) => active.map_or(Value::Null, |active| active.value),
+                Err(refused) => return FunctionResult::Failure(refused),
+            };
+        }
         FunctionResult::Success(ConfigurationEnsureResult {
             action: outcome.action,
             entry: outcome.entry,
@@ -455,12 +512,52 @@ impl ConfigurationWorker {
         &self,
         input: ConfigurationSetInput,
     ) -> FunctionResult<ConfigurationSetResult, ErrorBody> {
+        // Before the store expands the value to check it against the schema.
+        if let Some(refused) = self.engine.sealed_write_refusal(
+            input.caller_worker_id.as_deref(),
+            &input.id,
+            &input.value,
+        ) {
+            return FunctionResult::Failure(refused);
+        }
+        if let Some(refused) = self
+            .sealed_entry_refusal(
+                input.caller_worker_id.as_deref(),
+                "configuration::set",
+                &[&input.id],
+                true,
+            )
+            .await
+        {
+            return FunctionResult::Failure(refused);
+        }
+        let caller = input.caller_worker_id.as_deref();
+        let sealed = self.reads_active_value_only(caller);
+        if sealed {
+            // Before the write: a refusal changes nothing.
+            let active = self.store.get_active(&input.id).await;
+            let schema = active.map_or(Value::Null, |entry| entry.schema);
+            let checked = self.checked_override(caller, &input.id, &input.value, &schema);
+            if let Err(refused) = checked {
+                return FunctionResult::Failure(refused);
+            }
+        }
+        // A write of the claims waits for a claim in flight, and needs the entry's schema.
+        let _claiming = if input.id == super::SEALED_ENTRIES {
+            let claiming = self.claiming.clone().lock_owned().await;
+            if let Err(err) = self.ensure_claims_entry().await {
+                return FunctionResult::Failure(store_error_to_failure(err));
+            }
+            Some(claiming)
+        } else {
+            None
+        };
         let result = if input.flush {
             self.store.set(&input.id, input.value).await
         } else {
             self.store.set_memory(&input.id, input.value).await
         };
-        let outcome = match result {
+        let mut outcome = match result {
             Ok(o) => o,
             Err(err) => return FunctionResult::Failure(store_error_to_failure(err)),
         };
@@ -468,6 +565,17 @@ impl ConfigurationWorker {
         let event = entry_to_event(&outcome.entry, ConfigurationEventType::Updated);
         self.fan_out(event).await;
 
+        if sealed {
+            let covered = |value| self.with_override(caller, &input.id, value);
+            let old_value = outcome.old_value.map(covered).transpose();
+            match (old_value, covered(outcome.entry.value)) {
+                (Ok(old_value), Ok(new_value)) => {
+                    outcome.old_value = old_value;
+                    outcome.entry.value = new_value;
+                }
+                (Err(refused), _) | (_, Err(refused)) => return FunctionResult::Failure(refused),
+            }
+        }
         FunctionResult::Success(ConfigurationSetResult {
             old_value: outcome.old_value,
             new_value: outcome.entry.value,
@@ -482,13 +590,40 @@ impl ConfigurationWorker {
         &self,
         input: ConfigurationGetInput,
     ) -> FunctionResult<ConfigurationGetResult, ErrorBody> {
-        match self.store.get_active(&input.id).await {
+        if let Some(refused) = self
+            .sealed_entry_refusal(
+                input.caller_worker_id.as_deref(),
+                "configuration::get",
+                &[&input.id],
+                false,
+            )
+            .await
+        {
+            return FunctionResult::Failure(refused);
+        }
+        let caller = input.caller_worker_id.as_deref();
+        let sealed = self.reads_active_value_only(caller);
+        let active = if sealed {
+            match self.sealed_entry(caller, &input.id).await {
+                Ok(active) => active,
+                Err(refused) => return FunctionResult::Failure(refused),
+            }
+        } else {
+            self.store.get_active(&input.id).await
+        };
+        match active {
             Some(entry) => {
                 if input.raw {
                     return FunctionResult::Success(ConfigurationGetResult {
                         id: entry.id,
                         value: entry.value,
                     });
+                }
+                if let Some(refused) = self
+                    .engine
+                    .sealed_reference_refusal(input.caller_worker_id.as_deref(), &entry.value)
+                {
+                    return FunctionResult::Failure(refused);
                 }
 
                 // Validate the APPLIED (env-expanded + type-coerced) value, not
@@ -513,11 +648,20 @@ impl ConfigurationWorker {
                         ),
                         code: "EXPAND_FAILED".to_string(),
                         stacktrace: None,
+                        details: None,
                     });
                 }
                 if !entry.schema.is_null()
                     && let Err(errs) = validate_against_schema(&applied, &entry.schema)
                 {
+                    // The schema error shows the value, and so the override in it.
+                    if sealed
+                        && self
+                            .bond_of_reader(caller, &entry.id)
+                            .is_some_and(|bond| bond.config_override.is_some())
+                    {
+                        return FunctionResult::Failure(super::sealed_entries::override_mismatch());
+                    }
                     tracing::error!(
                         id = %entry.id,
                         errors = %errs.join("; "),
@@ -527,6 +671,7 @@ impl ConfigurationWorker {
                         message: format!("schema validation failed: {}", errs.join("; ")),
                         code: "SCHEMA_INVALID".to_string(),
                         stacktrace: None,
+                        details: None,
                     });
                 }
                 FunctionResult::Success(ConfigurationGetResult {
@@ -538,6 +683,7 @@ impl ConfigurationWorker {
                 message: format!("configuration '{}' not found", input.id),
                 code: "NOT_FOUND".to_string(),
                 stacktrace: None,
+                details: None,
             }),
         }
     }
@@ -568,6 +714,7 @@ impl ConfigurationWorker {
                 message: format!("configuration '{}' not found", input.id),
                 code: "NOT_FOUND".to_string(),
                 stacktrace: None,
+                details: None,
             }),
         }
     }
@@ -609,6 +756,7 @@ mod tests {
 
     fn register_input(id: &str, initial: Option<Value>) -> ConfigurationRegisterInput {
         ConfigurationRegisterInput {
+            caller_worker_id: None,
             id: id.into(),
             name: format!("{} display", id),
             description: "test".into(),
@@ -683,6 +831,7 @@ mod tests {
                 id: "iii-stream".into(),
                 value: json!({ "port": 2 }),
                 flush: true,
+                caller_worker_id: None,
             })
             .await;
         assert_eq!(rx.recv().await.as_deref(), Some("iii-stream"));
@@ -716,6 +865,7 @@ mod tests {
                 id: "iii-stream".into(),
                 value: json!({ "port": 4242 }),
                 flush: true,
+                caller_worker_id: None,
             })
             .await;
         for event_type in ["configuration:registered", "configuration:updated"] {
@@ -907,6 +1057,7 @@ mod tests {
         assert!(!dir.path().join("iii-stream.yaml").exists());
         worker
             .ensure_fn(ConfigurationEnsureInput {
+                caller_worker_id: None,
                 id: "iii-stream".into(),
                 name: "Stream".into(),
                 description: "test".into(),
@@ -919,6 +1070,7 @@ mod tests {
             .get_fn(ConfigurationGetInput {
                 id: "iii-stream".into(),
                 raw: false,
+                caller_worker_id: None,
             })
             .await
         {
@@ -952,6 +1104,7 @@ mod tests {
                 flush: true,
                 id: "iii-stream".into(),
                 value: json!({ "port": "wrong" }),
+                caller_worker_id: None,
             })
             .await;
         match bad {
@@ -964,6 +1117,7 @@ mod tests {
                 flush: true,
                 id: "iii-stream".into(),
                 value: json!({ "port": 4242 }),
+                caller_worker_id: None,
             })
             .await;
         match good {
@@ -983,6 +1137,7 @@ mod tests {
                 flush: true,
                 id: "missing".into(),
                 value: json!({}),
+                caller_worker_id: None,
             })
             .await;
         match result {
@@ -998,6 +1153,7 @@ mod tests {
         // its worker re-registers); no initial_value is validated.
         worker
             .register_fn(ConfigurationRegisterInput {
+                caller_worker_id: None,
                 id: "iii-stream".into(),
                 name: "iii-stream display".into(),
                 description: "test".into(),
@@ -1011,6 +1167,7 @@ mod tests {
                 flush: true,
                 id: "iii-stream".into(),
                 value: json!({ "port": 4242 }),
+                caller_worker_id: None,
             })
             .await;
         match result {
@@ -1039,6 +1196,7 @@ mod tests {
             .get_fn(ConfigurationGetInput {
                 id: "svc".into(),
                 raw: false,
+                caller_worker_id: None,
             })
             .await;
         match expanded {
@@ -1050,6 +1208,7 @@ mod tests {
             .get_fn(ConfigurationGetInput {
                 id: "svc".into(),
                 raw: true,
+                caller_worker_id: None,
             })
             .await;
         match raw {
@@ -1084,6 +1243,7 @@ mod tests {
             .get_fn(ConfigurationGetInput {
                 id: "iii-stream".into(),
                 raw: false,
+                caller_worker_id: None,
             })
             .await;
         match got {
@@ -1099,6 +1259,7 @@ mod tests {
             .get_fn(ConfigurationGetInput {
                 id: "iii-stream".into(),
                 raw: true,
+                caller_worker_id: None,
             })
             .await;
         match raw {
@@ -1145,6 +1306,7 @@ mod tests {
             .get_fn(ConfigurationGetInput {
                 id: "iii-stream".into(),
                 raw: false,
+                caller_worker_id: None,
             })
             .await;
         match got {
@@ -1187,6 +1349,7 @@ mod tests {
             .get_fn(ConfigurationGetInput {
                 id: "iii-stream".into(),
                 raw: false,
+                caller_worker_id: None,
             })
             .await;
         match got {
@@ -1363,6 +1526,7 @@ mod tests {
             .get_fn(ConfigurationGetInput {
                 id: "missing".into(),
                 raw: false,
+                caller_worker_id: None,
             })
             .await;
         match result {
@@ -1452,6 +1616,7 @@ mod tests {
         let (_engine, worker, _dir) = setup().await;
         let result = worker
             .ensure_fn(ConfigurationEnsureInput {
+                caller_worker_id: None,
                 id: "iii-stream".into(),
                 name: "Stream".into(),
                 description: "test".into(),
@@ -1479,6 +1644,7 @@ mod tests {
 
         let result = worker
             .ensure_fn(ConfigurationEnsureInput {
+                caller_worker_id: None,
                 id: "iii-stream".into(),
                 name: "Stream".into(),
                 description: "changed".into(),
@@ -1505,6 +1671,7 @@ mod tests {
         let (_engine, worker, _dir) = setup().await;
         let result = worker
             .ensure_fn(ConfigurationEnsureInput {
+                caller_worker_id: None,
                 id: "iii-stream".into(),
                 name: "Stream".into(),
                 description: "test".into(),

@@ -45,6 +45,7 @@ use super::{
 use crate::{
     engine::{Engine, InvocationKind},
     function::{FunctionChange, FunctionKey},
+    fx::function_policy::ReferencePlan,
     protocol::{ErrorBody, Message, ObserverView, observe_codes},
     worker_connections::WorkerConnection,
 };
@@ -91,6 +92,8 @@ impl FunctionOptions {
 pub(crate) struct FunctionEntry {
     /// From the current registration. `None`: the defaults.
     options: Lock<Option<FunctionOptions>>,
+    /// The marked function ids of `options.args_format`.
+    args_plan: Lock<Option<Arc<ReferencePlan>>>,
     /// Every live observer of the function, in any state but `disposed`.
     observers: Lock<Members>,
     /// What the current owner has been told. Every owner-sync message for the
@@ -276,6 +279,7 @@ impl FunctionEntry {
     fn starting_at(revision: u64) -> Self {
         Self {
             options: Lock::new(None),
+            args_plan: Lock::new(None),
             observers: Lock::new(Members::default()),
             sync: Lock::new(OwnerSync {
                 revision,
@@ -337,13 +341,10 @@ impl RoutedShards {
         }
         #[inline]
         fn fold(mut hash: u64, bytes: &[u8]) -> u64 {
-            let mut chunks = bytes.chunks_exact(8);
-            for chunk in &mut chunks {
-                let mut word = [0u8; 8];
-                word.copy_from_slice(chunk);
-                hash = mix(hash, u64::from_le_bytes(word));
+            let (chunks, rest) = bytes.as_chunks::<8>();
+            for chunk in chunks {
+                hash = mix(hash, u64::from_le_bytes(*chunk));
             }
-            let rest = chunks.remainder();
             let mut word = [0u8; 8];
             word[..rest.len()].copy_from_slice(rest);
             // The length keeps ("ab", "c") apart from ("a", "bc").
@@ -814,7 +815,7 @@ impl ActiveSet {
     }
 
     /// This set without `observer`, filed under `seq`.
-    fn without(&self, observer: &Arc<Observer>, seq: u64) -> Self {
+    pub(super) fn without(&self, observer: &Arc<Observer>, seq: u64) -> Self {
         let Some(observers) = self.observers.removed(seq) else {
             return self.copy();
         };
@@ -924,7 +925,7 @@ pub(crate) fn check_options(
     }
 }
 
-fn is_empty_args(args: &Value) -> bool {
+pub(super) fn is_empty_args(args: &Value) -> bool {
     match args {
         Value::Null => true,
         Value::Object(map) => map.is_empty(),
@@ -933,11 +934,14 @@ fn is_empty_args(args: &Value) -> bool {
 }
 
 /// Validates a registration's `args_format` (`INVALID_ARGS_FORMAT`): it must
-/// compile as a JSON Schema.
+/// compile as a JSON Schema, and each function id that it marks must have a
+/// clear path.
 pub fn validate_args_format(schema: &Value) -> Result<(), String> {
     jsonschema::Validator::new(schema)
+        .map_err(|err| format!("args_format is not a valid JSON Schema: {err}"))?;
+    ReferencePlan::compile_args(schema)
         .map(|_| ())
-        .map_err(|err| format!("args_format is not a valid JSON Schema: {err}"))
+        .map_err(|err| format!("args_format: {err}"))
 }
 
 impl ObserverRegistry {
@@ -948,14 +952,25 @@ impl ObserverRegistry {
     pub fn set_options(&self, namespace: &str, function_id: &str, options: FunctionOptions) {
         let key = (namespace.to_string(), function_id.to_string());
         let private = options.private;
+        let plan = options
+            .args_format
+            .as_ref()
+            .and_then(|schema| ReferencePlan::compile_args(schema).ok().flatten());
+        if plan.is_some() {
+            self.naming.write().insert(key.clone());
+        } else {
+            self.naming.write().remove(&key);
+        }
         if options.is_default() {
-            if let Some(entry) = self.by_function.get(&key) {
+            if let Some(entry) = self.function_entry(&key) {
                 *entry.options.write() = None;
+                *entry.args_plan.write() = None;
             }
             self.drop_entry_if_unused(&key);
         } else {
             self.with_live_entry(&key, |entry, _| {
                 *entry.options.write() = Some(options);
+                *entry.args_plan.write() = plan.map(Arc::new);
             });
         }
         self.set_callers(&key, private);
@@ -967,6 +982,43 @@ impl ObserverRegistry {
         self.function_entry(&key)
             .and_then(|entry| entry.options())
             .unwrap_or_default()
+    }
+
+    /// The marked function ids in the args of `key`'s observers, under its current registration.
+    pub(super) fn args_plan(&self, key: &FnKey) -> Option<Arc<ReferencePlan>> {
+        self.function_entry(key)?.args_plan.read().clone()
+    }
+
+    /// The live observers whose args can give a function of `namespace`, by the namespace of the
+    /// source (see [`Self::named_functions`]).
+    pub(super) fn naming_observers(&self, namespace: &str) -> Vec<Arc<Observer>> {
+        let sources: Vec<FnKey> = self
+            .naming
+            .read()
+            .iter()
+            .filter(|source| {
+                source.0 == namespace || namespace == crate::protocol::DEFAULT_NAMESPACE
+            })
+            .cloned()
+            .collect();
+        sources
+            .iter()
+            .filter_map(|source| self.function_entry(source))
+            .flat_map(|entry| entry.observers())
+            .collect()
+    }
+
+    /// Whether the args of a live observer give the function.
+    pub(crate) fn names(&self, namespace: &str, function_id: &str) -> bool {
+        let key = (namespace.to_owned(), function_id.to_owned());
+        let observers = self.naming_observers(namespace);
+        observers.iter().any(|o| self.names_function(o, &key))
+    }
+
+    fn names_function(&self, observer: &Observer, key: &FnKey) -> bool {
+        self.named_functions(&observer.function, &observer.args)
+            .iter()
+            .any(|named| named.function == *key)
     }
 
     /// Records who may invoke `key` under its registration: anyone, or, when
@@ -1252,18 +1304,31 @@ impl ObserverRegistry {
         key: &K,
         f: impl FnOnce(&Arc<FunctionEntry>, &mut OwnerSync, Option<Owner>) -> R,
     ) -> R {
+        let nothing = || Some(());
+        self.with_owner_sync_and(key, nothing, |entry, sync, owner, ()| f(entry, sync, owner))
+    }
+
+    /// As [`Self::with_owner_sync`], with one answer more that needs
+    /// `function_owners`: `try_read` waits for no lock, and gives `None` when
+    /// one it needs is held.
+    fn with_owner_sync_and<R, T, K: EntryKey + ?Sized>(
+        &self,
+        key: &K,
+        try_read: impl Fn() -> Option<T>,
+        f: impl FnOnce(&Arc<FunctionEntry>, &mut OwnerSync, Option<Owner>, T) -> R,
+    ) -> R {
         loop {
             let entry = self.entry_for(key);
             let Some(mut sync) = lock_if_live(&entry) else {
                 continue;
             };
-            match self.try_owner_of(key.key()) {
-                Some(owner) => return f(&entry, &mut sync, owner),
-                None => {
-                    drop(sync);
-                    std::thread::yield_now();
-                }
+            if let Some(owner) = self.try_owner_of(key.key())
+                && let Some(read) = try_read()
+            {
+                return f(&entry, &mut sync, owner, read);
             }
+            drop(sync);
+            std::thread::yield_now();
         }
     }
 
@@ -1300,18 +1365,12 @@ impl ObserverRegistry {
                 self.update(observer, |flags| flags.owner_acked = acked);
                 return true;
             };
-            sync.revision += 1;
-            let revision = sync.revision;
-            self.announce(observer, announced_to, revision);
-            self.notify(
-                announced_to,
-                Message::ObserverAdded {
-                    function_id: observer.function.1.clone(),
-                    namespace: observer.function.0.clone(),
-                    revision,
-                    observer: view(observer, sync.host_view),
-                },
-            );
+            if observer.with_flags(|flags| flags.withheld) {
+                // See `settle_withheld`.
+                self.update(observer, |flags| flags.owner_acked = false);
+                return true;
+            }
+            self.announce_added(observer, sync, announced_to);
             true
         });
         if !joined {
@@ -1571,6 +1630,8 @@ impl ObserverRegistry {
         namespace: &str,
         function_id: &str,
     ) {
+        #[cfg(test)]
+        super::interleave::point();
         let key = (namespace.to_string(), function_id.to_string());
         let registered = change == FunctionChange::Registered;
 
@@ -1578,6 +1639,8 @@ impl ObserverRegistry {
             if !registered {
                 // The options belong to the registration that just ended.
                 *entry.options.write() = None;
+                *entry.args_plan.write() = None;
+                self.naming.write().remove(&key);
                 self.set_callers(&key, false);
             }
             // Only a registration reads `function_owners`: a release calls
@@ -1590,6 +1653,7 @@ impl ObserverRegistry {
             }
             let options = entry.options();
             let mut disposed = Vec::new();
+            let mut joining = Vec::new();
             for observer in entry.observers() {
                 observer.cancel_ack_timer();
                 if registered
@@ -1599,20 +1663,31 @@ impl ObserverRegistry {
                     continue;
                 }
                 // The function's set is rebuilt once for all of them below.
-                if let Some(transition) = self.transition(&observer, |flags| {
+                let update = |flags: &mut super::lifecycle::Flags| {
                     flags.function_available = registered;
                     flags.owner_acked = acked;
                     flags.announced = None;
                     flags.rejected_by_owner = false;
-                }) && self
-                    .settle_deferring_refresh(&observer, transition)
-                    .disposed
-                {
-                    disposed.push(observer);
+                };
+                let transition = if registered {
+                    self.transition_with_fx(&observer, update)
+                } else {
+                    self.transition(&observer, update)
+                };
+                if let Some(transition) = transition {
+                    let settled = self.settle_deferring_refresh(&observer, transition);
+                    if settled.disposed {
+                        disposed.push(observer);
+                    } else if settled.untold.is_some() {
+                        joining.push((observer, settled.untold));
+                    }
                 }
             }
             // Activeness may have changed with the new registration.
             self.refresh_active(&key);
+            for (observer, untold) in &joining {
+                self.tell_joined(observer, *untold);
+            }
             for observer in &disposed {
                 self.forget(observer);
             }
@@ -1625,6 +1700,7 @@ impl ObserverRegistry {
             .map(|held| held.iter().map(|held| held.0.clone()).collect())
             .unwrap_or_default();
         let mut changed = Vec::new();
+        let mut untold = Vec::new();
         let mut disposed = Vec::new();
         for observer in &targeting {
             // A different worker may now host the target: it gets the
@@ -1639,12 +1715,17 @@ impl ObserverRegistry {
                 self.fail(observer, error);
                 continue;
             }
-            if let Some(transition) =
-                self.transition(observer, |flags| flags.target_available = registered)
-            {
+            let update = |flags: &mut super::lifecycle::Flags| flags.target_available = registered;
+            let transition = if registered {
+                self.transition_with_fx(observer, update)
+            } else {
+                self.transition(observer, update)
+            };
+            if let Some(transition) = transition {
                 let settled = self.settle_deferring_refresh(observer, transition);
                 if settled.refresh {
                     changed.push(observer.clone());
+                    untold.push(settled.untold);
                 }
                 if settled.disposed {
                     disposed.push(observer);
@@ -1653,14 +1734,62 @@ impl ObserverRegistry {
         }
         // Their functions' sets change once each.
         self.refresh_observers(&changed);
+        for (observer, untold) in changed.iter().zip(untold) {
+            self.tell_joined(observer, untold);
+        }
         if registered {
+            for observer in &targeting {
+                self.settle_withheld(observer);
+            }
             self.announce_returned(&targeting);
         }
         for observer in disposed {
             self.forget(observer);
         }
         if registered {
+            if self.sealed_args.load(Ordering::SeqCst) {
+                for observer in self.naming_observers(namespace) {
+                    if self.names_function(&observer, &key)
+                        && let Err(error) = self.check_sealed_names(&observer)
+                    {
+                        self.fail(&observer, error);
+                    }
+                }
+            }
             self.standing_on_registration(namespace, function_id);
+            self.fail_sealed_of_adapter(namespace, function_id);
+        }
+    }
+
+    /// `<prefix>::adapter::info` makes every `<prefix>::*` of `namespace` an adapter's
+    /// function, which a sealed connection never reaches: its observers of one, or with
+    /// one as target, fail.
+    fn fail_sealed_of_adapter(&self, namespace: &str, function_id: &str) {
+        let Some((prefix, rest)) = function_id.split_once("::") else {
+            return;
+        };
+        if rest != iii_sandbox_contract::ADAPTER_INFO_SUFFIX {
+            return;
+        }
+        let of_adapter = |key: &FnKey| {
+            key.0 == namespace && key.1.split_once("::").is_some_and(|(p, _)| p == prefix)
+        };
+        for observer in self.observers() {
+            let sealed = observer
+                .observing()
+                .session
+                .is_some_and(|session| session.fx_seal.is_some());
+            if !sealed {
+                continue;
+            }
+            let denied = [&*observer.function, &*observer.target]
+                .into_iter()
+                .filter(|key| of_adapter(key))
+                .find_map(|key| self.check_session_allows(&observer, key).err())
+                .or_else(|| self.check_sealed_names(&observer).err());
+            if let Some(error) = denied {
+                self.fail(&observer, error);
+            }
         }
     }
 
@@ -1746,19 +1875,56 @@ impl ObserverRegistry {
         namespace: &str,
         function_id: &str,
     ) {
+        if worker.features.observe_v1() {
+            engine.catch_up_registration(worker, namespace, function_id);
+        }
+    }
+
+    /// Called with the key's publication lock held. Only the committing
+    /// registration supplies a receipt; legacy catch-up cannot mint one.
+    pub(crate) fn announce_registration(
+        self: &Arc<Self>,
+        engine: &Engine,
+        worker: &WorkerConnection,
+        namespace: &str,
+        function_id: &str,
+        receipt: Option<&crate::engine::PublicationReceipt>,
+    ) {
         if !worker.features.observe_v1() {
+            if let Some(receipt) = receipt {
+                // A publication-only peer owes no observer ACKs and gets no
+                // local dispatch grant. Do not establish an observe owner.
+                self.remember_runtime();
+                self.notify(
+                    worker.id,
+                    Message::FunctionRegistered {
+                        id: function_id.to_owned(),
+                        namespace: namespace.to_owned(),
+                        revision: engine.registration_revision(receipt, 1),
+                        local_dispatch: false,
+                        observers: Vec::new(),
+                        publication_id: Some(receipt.id),
+                    },
+                );
+            }
             return;
         }
         self.remember_runtime();
         let key: FnKey = (namespace.to_string(), function_id.to_string());
-        let local_dispatch = self.config().local_dispatch
-            && worker.session.as_ref().is_none_or(|session| {
-                (session.config.middleware_function_id.is_none()
-                    || self.hosts_privately(namespace, function_id, worker.id))
-                    && engine.is_function_allowed(session, Some(namespace), function_id)
-            });
-
-        let announced = self.with_owner_sync(&key, |entry, sync, owner| {
+        let local = self.config().local_dispatch;
+        // Whether the seal of the host opens the function. Read under `sync`,
+        // as the owner is.
+        let seal_allows = || {
+            #[cfg(test)]
+            super::interleave::point();
+            let session = worker.session.as_ref();
+            match session.and_then(|session| session.fx_seal.as_ref()) {
+                Some(bond) if local => engine.try_sealed_allows(bond, Some(namespace), function_id),
+                Some(_) => Some(false),
+                None => Some(true),
+            }
+        };
+        let announced = self.with_owner_sync_and(&key, seal_allows, |entry, sync, owner, open| {
             // Under `sync`: a teardown that releases the function clears the
             // announcement under it too, so it cannot land between this check
             // and the announcement and leave one for a dead connection.
@@ -1775,8 +1941,9 @@ impl ObserverRegistry {
             entry.announced.store(true, Ordering::Release);
             // A new revision for every announcement: an ack for an earlier
             // one (the same connection registering again) is stale.
-            sync.revision += 1;
-            let revision = sync.revision;
+            let next = sync.revision + 1;
+            let revision = receipt.map_or(next, |r| engine.registration_revision(r, next));
+            sync.revision = revision;
             // An observer whose observing worker is away (suspended, waiting
             // for a `Reattach`) is announced when it returns.
             let mut blocked_return = false;
@@ -1787,7 +1954,8 @@ impl ObserverRegistry {
                     o.with_flags(|flags| {
                         let live = flags.failed.is_none()
                             && flags.disposed.is_none()
-                            && flags.observing_connected;
+                            && flags.observing_connected
+                            && !flags.withheld;
                         if live && flags.returning {
                             blocked_return |= !flags.target_available;
                             live && !blocked_return
@@ -1800,6 +1968,26 @@ impl ObserverRegistry {
             for observer in &observers {
                 self.announce(observer, worker.id, revision);
             }
+            // Late feature catch-up can race a same-owner replacement. Do
+            // not sample permission before taking the announcement lock,
+            // or grant it for a handler replaced during the policy/RBAC checks.
+            let checked = if local {
+                engine.functions.get_handler(namespace, function_id)
+            } else {
+                None
+            };
+            let local_dispatch = checked.is_some_and(|checked| {
+                open && !engine.function_has_policy(namespace, function_id)
+                    && worker.session.as_ref().is_none_or(|session| {
+                        (session.config.middleware_function_id.is_none()
+                            || self.hosts_privately(namespace, function_id, worker.id))
+                            && engine.rules_allow(session, Some(namespace), function_id)
+                    })
+                    && engine
+                        .functions
+                        .get_handler(namespace, function_id)
+                        .is_some_and(|current| Arc::ptr_eq(&current, &checked))
+            });
             self.notify(
                 worker.id,
                 Message::FunctionRegistered {
@@ -1808,11 +1996,12 @@ impl ObserverRegistry {
                     revision,
                     local_dispatch,
                     observers: observers.iter().map(|o| view(o, host_view)).collect(),
+                    publication_id: receipt.map(|r| r.id),
                 },
             );
-            Some((revision, observers.len()))
+            Some((revision, observers.len(), local_dispatch))
         });
-        let Some((revision, observers)) = announced else {
+        let Some((revision, observers, local_dispatch)) = announced else {
             // Not the owner (or announced already): an entry made just for
             // this call goes again.
             self.drop_entry_if_unused(&key);
@@ -2001,6 +2190,7 @@ impl ObserverRegistry {
             for observer in entry.observers() {
                 let (returning, ready) = observer.with_flags(|flags| {
                     let returning = flags.returning
+                        && !flags.withheld
                         && flags.observing_connected
                         && flags.failed.is_none()
                         && flags.disposed.is_none();
@@ -2015,6 +2205,7 @@ impl ObserverRegistry {
                 self.announce_on_return(&observer);
                 if observer.with_flags(|flags| {
                     flags.returning
+                        && !flags.withheld
                         && flags.observing_connected
                         && flags.failed.is_none()
                         && flags.disposed.is_none()
@@ -2025,10 +2216,46 @@ impl ObserverRegistry {
         }
     }
 
+    /// Its owner has `observer` only while its tier allows the functions that its args name: the
+    /// owner calls them itself, with no limits. This lets the owner go of it (`observerremoved`) or
+    /// tells it again (`observeradded`), for this observer only. Each change of `withheld` calls it,
+    /// and it reads the flags under `sync`: after the last of several changes, the owner has what
+    /// the flags say. One that returns from a reattach waits for [`Self::announce_returned`].
+    pub(super) fn settle_withheld(self: &Arc<Self>, observer: &Arc<Observer>) {
+        if !observer.with_flags(|flags| flags.was_withheld) || observer.seq().is_none() {
+            return;
+        }
+        self.with_owner_sync(&observer.function, |entry, sync, _owner| {
+            let Some(owner) = sync.announced_to else {
+                return;
+            };
+            let (withheld, announced, waits) = observer.with_flags(|flags| {
+                let live =
+                    flags.observing_connected && flags.failed.is_none() && flags.disposed.is_none();
+                (
+                    flags.withheld,
+                    flags.announced.is_some(),
+                    !live || flags.returning,
+                )
+            });
+            #[cfg(test)]
+            super::interleave::point();
+            if withheld && announced {
+                observer.cancel_ack_timer();
+                self.tell_owner_removed(entry, sync, observer);
+                self.update(observer, |flags| flags.owner_acked = false);
+            } else if !withheld && !announced && !waits {
+                self.announce_added(observer, sync, owner);
+            }
+        });
+        self.drop_entry_if_unused(&observer.function);
+    }
+
     fn announce_on_return(self: &Arc<Self>, observer: &Arc<Observer>) {
         self.with_owner_sync(&observer.function, |_entry, sync, _owner| {
             let returning = observer.with_flags(|flags| {
                 flags.returning
+                    && !flags.withheld
                     && flags.observing_connected
                     && flags.target_available
                     && flags.failed.is_none()
@@ -2042,19 +2269,29 @@ impl ObserverRegistry {
             let Some(announced_to) = sync.announced_to else {
                 return;
             };
-            sync.revision += 1;
-            let revision = sync.revision;
-            self.announce(observer, announced_to, revision);
-            self.notify(
-                announced_to,
-                Message::ObserverAdded {
-                    function_id: observer.function.1.clone(),
-                    namespace: observer.function.0.clone(),
-                    revision,
-                    observer: view(observer, sync.host_view),
-                },
-            );
+            self.announce_added(observer, sync, announced_to);
         });
+    }
+
+    /// Tells the owner about `observer` (`observeradded`). The caller holds the function's `sync`.
+    fn announce_added(
+        self: &Arc<Self>,
+        observer: &Arc<Observer>,
+        sync: &mut OwnerSync,
+        owner: Uuid,
+    ) {
+        sync.revision += 1;
+        let revision = sync.revision;
+        self.announce(observer, owner, revision);
+        self.notify(
+            owner,
+            Message::ObserverAdded {
+                function_id: observer.function.1.clone(),
+                namespace: observer.function.0.clone(),
+                revision,
+                observer: view(observer, sync.host_view),
+            },
+        );
     }
 
     /// Sends the owner `observerremoved` for `observer` if it was told about
@@ -2219,7 +2456,7 @@ impl ObserverRegistry {
     /// Every registration is checked afresh: the new registration may come
     /// from another worker, with other formats, under RBAC that sees it
     /// differently (an `expose_functions` rule on its metadata).
-    fn check_on_registration(
+    pub(super) fn check_on_registration(
         &self,
         observer: &Arc<Observer>,
         options: Option<&FunctionOptions>,
@@ -2229,6 +2466,7 @@ impl ObserverRegistry {
         }
         self.check_session_allows(observer, &observer.function)?;
         check_options(options, &observer.function, &observer.args)?;
+        self.check_sealed_names(observer)?;
         if let Some((request, response)) = self.function_formats(&observer.function) {
             observer
                 .filter
@@ -2252,17 +2490,35 @@ impl ObserverRegistry {
         let Some(deps) = self.deps.get() else {
             return Ok(());
         };
-        let allowed = deps.functions.with_function(&key.0, &key.1, |function| {
-            crate::workers::worker::rbac_config::is_function_allowed_ref(
-                &key.1,
-                &key.0,
-                session.config.rbac.as_ref(),
-                &session.namespaces,
-                &session.allowed_functions,
-                &session.forbidden_functions,
-                function,
-            )
-        });
+        // Before the registry lock: it reads `function_owners`.
+        let sealed = match session.fx_seal.as_ref() {
+            None => true,
+            // Its filters hold it to the own entry (see `SealBond::own_configuration_filters`).
+            Some(bond)
+                if *key == *observer.function
+                    && session
+                        .engine
+                        .sealed_observes_own_configuration(bond, &key.0, &key.1) =>
+            {
+                return Ok(());
+            }
+            Some(bond) => {
+                *key == *observer.function && session.engine.check_observes(bond, &key.0, &key.1)
+                    || session.engine.sealed_allows(bond, Some(&key.0), &key.1)
+            }
+        };
+        let allowed = sealed
+            && deps.functions.with_function(&key.0, &key.1, |function| {
+                crate::workers::worker::rbac_config::is_function_allowed_ref(
+                    &key.1,
+                    &key.0,
+                    session.config.rbac.as_ref(),
+                    &session.namespaces,
+                    &session.allowed_functions,
+                    &session.forbidden_functions,
+                    function,
+                )
+            });
         if allowed {
             Ok(())
         } else {
@@ -2415,6 +2671,8 @@ mod tests {
             Arc::new(crate::worker_connections::WorkerConnectionRegistry::new()),
             Arc::downgrade(&invocations),
             owners,
+            Arc::default(),
+            Arc::default(),
         );
         let (namespace, function_id) = key();
         assert!(registry.route(&namespace, &function_id, None).is_ok());
@@ -2646,6 +2904,40 @@ mod tests {
         assert!(Arc::ptr_eq(&targeting, &a.target), "the target index's key");
         assert!(Arc::ptr_eq(&registry.get("b").unwrap(), &b));
         assert!(registry.get("d").is_none());
+    }
+
+    /// A list of the functions that waits for a lock of the observers holds
+    /// none of the registry: a thread that holds one may read the registry.
+    #[tokio::test]
+    async fn a_function_list_that_waits_for_the_observers_locks_no_function() {
+        use crate::{
+            observer::events::test_support, protocol::DEFAULT_NAMESPACE,
+            workers::engine_fn::EngineFunctionsWorker,
+        };
+        let engine = Arc::new(Engine::new());
+        for id in ["test::src", "test::dst"] {
+            let _ = test_support::capture(&engine, id);
+        }
+        let observer = engine_observer("a", "test::dst");
+        engine.observers.observe_as_engine(observer).unwrap();
+        let key = (DEFAULT_NAMESPACE.to_string(), "test::src".to_string());
+        let entry = engine.observers.function_entry(&key).unwrap();
+        let members = entry.observers.write();
+        let held = Arc::strong_count(&entry);
+        let list = EngineFunctionsWorker::new(engine.clone());
+        let handle = tokio::runtime::Handle::current();
+        let listing = std::thread::spawn(move || handle.block_on(list.list_function_summaries()));
+        // It has the entry, and waits for its members.
+        while Arc::strong_count(&entry) == held {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        let locked = engine.functions.functions.try_get_mut(&key).is_locked();
+        drop(members);
+        let rows = listing.join().unwrap();
+        assert!(!locked);
+        let row = rows.iter().find(|row| row.function_id == key.1).unwrap();
+        assert_eq!(row.observe.observer_count, 1);
     }
 
     /// Sets that count no field share one empty map; the first field

@@ -23,7 +23,7 @@ async fn simulate_publish(engine: &Engine, subscriber_count: usize) {
         handles.push(tokio::spawn(async move {
             let function_id = format!("bench.subscriber.{idx}");
             engine
-                .call(&function_id, data)
+                .call(iii::engine::Cause::unknown(), &function_id, data)
                 .await
                 .expect("subscriber call should succeed");
         }));

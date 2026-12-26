@@ -1,0 +1,40 @@
+{
+  "about": "A key that compose sets itself cannot place a grant, even with a default.",
+  "interface": {
+    "worker": "w",
+    "functions": [
+      {
+        "id": "w::f",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "read",
+            "name": "w:Dir",
+            "place": {
+              "env": "III_COMPOSE_DIR",
+              "default": "/srv/CANARY"
+            },
+            "evidence": "seen"
+          }
+        ]
+      }
+    ]
+  },
+  "env": {
+    "III_COMPOSE_DIR": "/srv/CANARY-compose"
+  },
+  "expected": {
+    "diagnostics": [
+      {
+        "code": "key_reserved",
+        "function": "w::f",
+        "item": 0,
+        "effect": "w:Dir",
+        "key": {
+          "env": "III_COMPOSE_DIR"
+        }
+      }
+    ]
+  }
+}

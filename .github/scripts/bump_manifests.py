@@ -131,8 +131,10 @@ def rewrite_all(
     body = bump_cargo_package_version(workspace_path.read_text(), new_version)
     body = bump_cargo_workspace_dep_version(body, "iii-observability", pin)
     body = bump_cargo_workspace_dep_version(body, "iii-helpers", pin)
-    # iii-filter inherits workspace.package.version; only its pin moves here.
+    # iii-filter and iii-sdk-macros inherit workspace.package.version; only
+    # their pins move here.
     body = bump_cargo_workspace_dep_version(body, "iii-filter", pin)
+    body = bump_cargo_workspace_dep_version(body, "iii-sdk-macros", pin)
     workspace_path.write_text(body)
 
     # JSON package versions

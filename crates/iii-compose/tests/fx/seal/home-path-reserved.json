@@ -1,0 +1,74 @@
+{
+  "about": "A `~` default under a HOME that the guest keeps is left out, as the same absolute path is.",
+  "interface": {
+    "worker": "w",
+    "functions": [
+      {
+        "id": "w::f",
+        "grade": "declared",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "read",
+            "name": "w:A",
+            "place": {
+              "file": null,
+              "env": "ADC_A",
+              "default": "~/adc.json"
+            },
+            "evidence": "in code"
+          },
+          {
+            "kind": "read",
+            "name": "w:B",
+            "place": {
+              "file": null,
+              "env": "ADC_B",
+              "default": "/var/lib/iii/adc.json"
+            },
+            "evidence": "in code"
+          }
+        ]
+      }
+    ]
+  },
+  "home": "/var/lib/iii",
+  "expected": {
+    "seal": {
+      "network": [
+        {
+          "host": "100.96.0.1",
+          "port": 49134
+        }
+      ],
+      "left_out": [
+        {
+          "effect": "w:A",
+          "functions": [
+            "w::f"
+          ],
+          "key": {
+            "env": "ADC_A"
+          },
+          "reason": "the path of env ADC_A is at or under /var, which a sealed guest keeps for itself",
+          "to_open": "set it in environment to the path of a file, outside the folders that a sealed guest keeps for itself"
+        },
+        {
+          "effect": "w:B",
+          "functions": [
+            "w::f"
+          ],
+          "key": {
+            "env": "ADC_B"
+          },
+          "reason": "the path of env ADC_B is at or under /var, which a sealed guest keeps for itself",
+          "to_open": "set it in environment to the path of a file, outside the folders that a sealed guest keeps for itself"
+        }
+      ],
+      "mounts": [],
+      "digest": "sha256:473b56e8dbb0331f758d3ad543d43727c770965e323b7dde31f4ddfa45ddddc9",
+      "source": "interface",
+      "notes": []
+    }
+  }
+}

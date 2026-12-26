@@ -31,7 +31,7 @@ use serde_json::{Value, json};
 const OLD: &str = "0.28.0";
 const NEW: &str = "0.28.1";
 /// Ports these tests must never take, even when free: the user's engine and its neighbours.
-const NEVER: &[u16] = &[49134, 3111, 3112, 3113, 49244, 49470];
+const NEVER: &[u16] = &[49134, 49190, 3111, 3112, 3113, 49244, 49470];
 
 /// A free local port that is none of [`NEVER`].
 fn free_listener() -> TcpListener {
@@ -1075,7 +1075,7 @@ async fn a_worker_that_fails_on_the_new_build_rolls_the_update_back() {
     let restart = case.call_registered("compose::restart", json!({ "container": "api" }));
     let refused = async {
         // Once `api` waits on its restart, the restart holds the project's mutation lock until
-        // it connects. (`compose::status` waits for the restart too, so it cannot tell.)
+        // it connects. (`compose::status` answers PROJECT_BUSY only after 2 s of it.)
         let deadline = Instant::now() + Duration::from_secs(30);
         while !waiting.exists() {
             assert!(

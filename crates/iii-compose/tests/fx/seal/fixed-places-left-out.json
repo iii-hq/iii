@@ -1,0 +1,99 @@
+{
+  "about": "Fixed places of one effect that are left out: each one has its own note, with the host or the path that the author wrote.",
+  "interface": {
+    "worker": "w",
+    "functions": [
+      {
+        "id": "w::f",
+        "grade": "declared",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "post",
+            "name": "w:Up",
+            "place": {
+              "host": "*.a.example",
+              "port": 443
+            },
+            "evidence": "in code"
+          },
+          {
+            "kind": "post",
+            "name": "w:Up",
+            "place": {
+              "host": "*.b.example",
+              "port": 443
+            },
+            "evidence": "in code"
+          },
+          {
+            "kind": "read",
+            "name": "w:Up",
+            "place": {
+              "folder": "/etc/a"
+            },
+            "evidence": "in code"
+          },
+          {
+            "kind": "write",
+            "name": "w:Up",
+            "place": {
+              "folder": "/etc/b"
+            },
+            "evidence": "in code"
+          }
+        ]
+      }
+    ]
+  },
+  "expected": {
+    "seal": {
+      "network": [
+        {
+          "host": "100.96.0.1",
+          "port": 49134
+        }
+      ],
+      "left_out": [
+        {
+          "effect": "w:Up",
+          "functions": [
+            "w::f"
+          ],
+          "host": "*.a.example",
+          "port": 443,
+          "reason": "the host of *.a.example:443 is a wildcard, and a sealed run opens exact hosts only"
+        },
+        {
+          "effect": "w:Up",
+          "functions": [
+            "w::f"
+          ],
+          "host": "*.b.example",
+          "port": 443,
+          "reason": "the host of *.b.example:443 is a wildcard, and a sealed run opens exact hosts only"
+        },
+        {
+          "effect": "w:Up",
+          "functions": [
+            "w::f"
+          ],
+          "path": "/etc/a",
+          "reason": "the path of the folder \"/etc/a\" is at or under /etc, which a sealed guest keeps for itself"
+        },
+        {
+          "effect": "w:Up",
+          "functions": [
+            "w::f"
+          ],
+          "path": "/etc/b",
+          "reason": "the path of the folder \"/etc/b\" is at or under /etc, which a sealed guest keeps for itself"
+        }
+      ],
+      "mounts": [],
+      "digest": "sha256:473b56e8dbb0331f758d3ad543d43727c770965e323b7dde31f4ddfa45ddddc9",
+      "source": "interface",
+      "notes": []
+    }
+  }
+}

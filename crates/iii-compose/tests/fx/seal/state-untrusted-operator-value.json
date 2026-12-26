@@ -1,0 +1,40 @@
+{
+  "about": "Untrusted author: a path the operator set in the override of the compose file is granted.",
+  "interface_file": "../state/interface.json",
+  "ceiling": "self-declared",
+  "config": {
+    "adapter": {
+      "config": {
+        "file_path": "/srv/state"
+      }
+    }
+  },
+  "operator_config": {
+    "adapter": {
+      "config": {
+        "file_path": "/srv/state"
+      }
+    }
+  },
+  "expected": {
+    "seal": {
+      "network": [
+        {
+          "host": "100.96.0.1",
+          "port": 49134
+        }
+      ],
+      "mounts": [
+        {
+          "host_path": "/srv/state",
+          "guest_path": "/srv/state",
+          "kind": "directory",
+          "read_only": false
+        }
+      ],
+      "digest": "sha256:8e1ff6362060c9470f1efa679b9f2592439999df43b388f2f7854d3f7b6b5603",
+      "source": "interface",
+      "notes": []
+    }
+  }
+}

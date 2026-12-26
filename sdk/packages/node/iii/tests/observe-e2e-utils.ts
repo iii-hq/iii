@@ -56,14 +56,14 @@ export function collector(sdk: IIIClient, functionId: string): Activation[] {
 /** Records every frame the worker sends (all of them go through `sendMessageRaw`). */
 export function frameCounter(sdk: IIIClient): { count: number; types: string[]; frames: Record<string, unknown>[] } {
   const counter = { count: 0, types: [] as string[], frames: [] as Record<string, unknown>[] }
-  const internal = sdk as unknown as { sendMessageRaw(data: string): void }
+  const internal = sdk as unknown as { sendMessageRaw(data: string, onWritten?: (error?: Error) => void): boolean }
   const send = internal.sendMessageRaw.bind(internal)
-  internal.sendMessageRaw = (data: string) => {
+  internal.sendMessageRaw = (data, onWritten) => {
     const frame = JSON.parse(data) as Record<string, unknown>
     counter.count++
     counter.types.push(String(frame.type))
     counter.frames.push(frame)
-    send(data)
+    return send(data, onWritten)
   }
   return counter
 }

@@ -1,0 +1,129 @@
+{
+  "calls": [
+    {
+      "file": "worker.py",
+      "line": 58,
+      "target": "configuration::get",
+      "how": "fixed text",
+      "text": "\"configuration::get\"",
+      "functions": [
+        "start"
+      ]
+    }
+  ],
+  "types": [
+    {
+      "file": "worker.py",
+      "line": 32,
+      "lines": [
+        32,
+        33
+      ],
+      "text": "Write[AuditLog]",
+      "effect": {
+        "kind": "write",
+        "file": "/work/audit.log"
+      },
+      "why": "",
+      "functions": [
+        "audit::log"
+      ]
+    },
+    {
+      "file": "worker.py",
+      "line": 38,
+      "lines": [
+        38,
+        39
+      ],
+      "text": "Write[AuditLog]",
+      "effect": {
+        "kind": "write",
+        "file": "/work/audit.log"
+      },
+      "why": "",
+      "functions": [
+        "audit::record"
+      ]
+    },
+    {
+      "file": "worker.py",
+      "line": 66,
+      "lines": [
+        66,
+        67
+      ],
+      "text": "Post[LogService]",
+      "effect": {
+        "kind": "post",
+        "config": "log_service.url"
+      },
+      "why": "",
+      "functions": [
+        "audit::ship"
+      ]
+    }
+  ],
+  "functions": {
+    "audit::log": [
+      [
+        "worker.py",
+        28,
+        34
+      ],
+      [
+        "worker.py",
+        43,
+        43
+      ]
+    ],
+    "audit::record": [
+      [
+        "worker.py",
+        37,
+        40
+      ],
+      [
+        "worker.py",
+        44,
+        44
+      ]
+    ],
+    "audit::ship": [
+      [
+        "worker.py",
+        63,
+        67
+      ],
+      [
+        "worker.py",
+        70,
+        70
+      ]
+    ]
+  },
+  "observers": [
+    {
+      "file": "worker.py",
+      "line": 47,
+      "source": "notes::save",
+      "target": "audit::record",
+      "args": "",
+      "functions": [
+        "start"
+      ]
+    },
+    {
+      "file": "worker.py",
+      "line": 49,
+      "source": "stock::on-reserved",
+      "target": "audit::record",
+      "args": "",
+      "functions": [
+        "start"
+      ]
+    }
+  ],
+  "private": [],
+  "laws": {}
+}

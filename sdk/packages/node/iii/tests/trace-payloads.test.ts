@@ -3,8 +3,11 @@ import { context, propagation, SpanStatusCode, type TextMapPropagator, type Trac
 import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks'
 import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base'
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { FnOptions } from '../src/fn'
 import type { IIIClient, RegisterFunctionOptions, RemoteFunctionHandler } from '../src/types'
+import { bridgeIII } from './bridge-utils'
 import type { Frame } from './observe-fake-engine'
+import { iii as setupWorker } from './utils'
 
 /**
  * A function's `tracePayloads` keeps its calls' input and output off their
@@ -39,9 +42,13 @@ vi.mock('@iii-dev/helpers/observability', async (importOriginal) => ({
       }
     }),
 }))
+// `tests/setup.ts` makes two clients: a definition of `fn` would register on them too.
+await setupWorker.shutdown()
+await bridgeIII.shutdown()
+
 vi.resetModules()
 const fake = await import('./observe-fake-engine')
-const { registerWorker } = await import('../src/index')
+const { fn, registerWorker } = await import('../src/index')
 const { recordsPayloads } = await import('../src/trace-payloads')
 const { functionRegistered, invokeFunction, observerInfo, reportedItems, resultOf, settle } = fake
 
@@ -324,6 +331,135 @@ describe('tracePayloads', () => {
     expect(payloadEvents('tp::on')).toEqual([NONE, NONE])
     expect(payloadEvents('tp::counted')).toEqual([NONE, NONE])
     expect(admits).not.toHaveBeenCalled()
+  })
+})
+
+describe('tracePayloads of `fn` and of a bound function', () => {
+  it('applies to a function that `fn` defines, a predicate too', async () => {
+    const define = (function_id: string, options: FnOptions) => fn(echo, { ...options, function_id })
+    const before = [
+      define('tp::fn-off', { tracePayloads: false, description: 'off' }),
+      define('tp::fn-when', { tracePayloads: byDb }),
+    ]
+    try {
+      worker()
+      // defined while a client exists
+      before.push(define('tp::fn-live', { tracePayloads: byDb }))
+      for (const id of ['tp::fn-off', 'tp::fn-when', 'tp::fn-live']) {
+        socket.deliver(functionRegistered(id, []))
+        await settle()
+        for (const db of ['public', 'private']) {
+          expect((await routed(id, { db })).result).toEqual({ db })
+          await expect(local(id, { db })).resolves.toEqual({ db })
+        }
+      }
+      expect(payloadEvents('tp::fn-off')).toEqual([NONE, NONE, NONE, NONE])
+      const admitted = { input: '{"db":"public"}', output: true }
+      for (const id of ['tp::fn-when', 'tp::fn-live']) {
+        expect(payloadEvents(id)).toEqual([admitted, admitted, NONE, NONE])
+      }
+      const frames = socket.framesOf('registerfunction')
+      expect(frames.map((f) => f.id)).toEqual(['tp::fn-off', 'tp::fn-when', 'tp::fn-live'])
+      expect(frames.flatMap(Object.keys).filter((key) => /trace/i.test(key))).toEqual([])
+    } finally {
+      for (const ref of before) ref.unregister()
+    }
+  })
+
+  it('applies to a bound function, whose calls always go through the engine', async () => {
+    sdk = registerWorker('ws://trace-payloads.test', { otel: { enabled: false }, enableMetricsReporting: false })
+    socket = fake.lastSocket()
+    socket.open([...fake.ENGINE_FEATURES, 'fx.context.v1', 'fx.function-policy.v1', 'fx.publication.v1'])
+    sdk.registerFunction('tp::bound', echo, { bound: 'read-only', tracePayloads: byDb })
+    socket.accept('tp::bound')
+    await settle()
+    const publication_id = socket.publicationId('tp::bound')
+    for (const db of ['public', 'private']) {
+      const invocation_id = `bound-${db}`
+      socket.deliver({ ...invokeFunction('tp::bound', { db }, { invocation_id }), publication_id, fx_context: 'ref-1' })
+      await settle()
+      expect(resultOf(socket, invocation_id)?.result).toEqual({ db })
+    }
+    expect(payloadEvents('tp::bound')).toEqual([{ input: '{"db":"public"}', output: true }, NONE])
+  })
+
+  it('asks a predicate inside the invocation scope: what it calls keeps the limits of the call', async () => {
+    const client = registerWorker('ws://trace-payloads.test', {
+      otel: { enabled: false },
+      enableMetricsReporting: false,
+    })
+    sdk = client
+    socket = fake.lastSocket()
+    socket.open([...fake.ENGINE_FEATURES, 'fx.context.v1', 'fx.function-policy.v1', 'fx.publication.v1'])
+    const target = vi.fn(echo)
+    let called: Promise<unknown> | undefined
+    client.registerFunction('tp::target', target)
+    client.registerFunction('tp::entry', () => called, {
+      tracePayloads: () => {
+        void client.call({ function_id: 'other::void', payload: 1, action: { type: 'void' } })
+        called = client.call({ function_id: 'tp::target', payload: 2 })
+        return true
+      },
+    })
+    socket.accept('tp::target')
+    socket.accept('tp::entry')
+    await settle()
+
+    const publication_id = socket.publicationId('tp::entry')
+    const invocation_id = 'restricted'
+    socket.deliver({ ...invokeFunction('tp::entry', {}, { invocation_id }), publication_id, fx_context: 'ref-1' })
+    await settle()
+    const calls = socket.framesOf('invokefunction').filter((f) => /^(other|tp)::/.test(String(f.function_id)))
+    expect(calls.map((f) => f.function_id)).toEqual(['other::void', 'tp::target'])
+    for (const call of calls) {
+      expect(call).toMatchObject({ fx_context: 'ref-1', caller: { function_id: 'tp::entry', invocation_id } })
+    }
+    expect(target).not.toHaveBeenCalled()
+    // The engine refuses the call: the limit holds for the predicate too.
+    const error = { code: 'FX_DENIED', message: 'not permitted' }
+    socket.deliver({ type: 'invocationresult', invocation_id: calls[1].invocation_id, error })
+    await settle()
+    expect(resultOf(socket, invocation_id)?.error).toMatchObject({ code: 'FX_DENIED' })
+  })
+})
+
+describe('the value of tracePayloads', () => {
+  const http = { url: 'https://example.com/invoke' }
+
+  it('is checked where `fn` defines the function, before a client exists', () => {
+    const options = { function_id: 'tp::wrong', tracePayloads: 'false' } as unknown as FnOptions
+    expect(() => fn(echo, options)).toThrow(TypeError)
+    expect(() => fn(echo, options)).toThrow('tracePayloads must be a boolean or a function')
+  })
+
+  it('is a boolean or a function: anything else is refused, and nothing is registered', async () => {
+    const client = worker()
+    for (const wrong of ['false', 'no', '', 0, 1, null, {}, []]) {
+      const options = { tracePayloads: wrong } as unknown as RegisterFunctionOptions
+      const refused = { name: 'TypeError', message: expect.stringContaining('tracePayloads must be') }
+      expect(() => client.registerFunction('tp::wrong', echo, options)).toThrow(expect.objectContaining(refused))
+      expect(() => client.registerFunction('tp::wrong', http, options)).toThrow(expect.objectContaining(refused))
+      expect(() => fn(echo, { ...options, function_id: 'tp::wrong' })).toThrow(expect.objectContaining(refused))
+    }
+    await settle()
+    expect(socket.framesOf('registerfunction')).toEqual([])
+    // `undefined` is no option; the id is free.
+    await host('tp::wrong', { tracePayloads: undefined })
+    await routed('tp::wrong', { db: 'a' })
+    expect(payloadEvents('tp::wrong')).toEqual([{ input: '{"db":"a"}', output: true }])
+  })
+
+  it('has no effect on an HTTP function: it runs no handler here, and the engine gets nothing of it', async () => {
+    const client = worker()
+    const predicate = vi.fn(byDb)
+    client.registerFunction('tp::http', http)
+    client.registerFunction('tp::http-off', http, { tracePayloads: false })
+    client.registerFunction('tp::http-when', http, { tracePayloads: predicate })
+    const [plain, ...others] = socket.framesOf('registerfunction')
+    expect(others.map((frame) => ({ ...frame, id: plain.id }))).toEqual([plain, plain])
+    expect((await routed('tp::http-when', { db: 'public' })).error).toBeDefined()
+    expect(predicate).not.toHaveBeenCalled()
+    expect(payloadEvents('tp::http-when')).toEqual([])
   })
 })
 

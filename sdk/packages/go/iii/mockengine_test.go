@@ -2,6 +2,7 @@ package iii
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -38,15 +39,17 @@ type mockEngine struct {
 	// closeStatuses[i] is the close status connection i ended with (-1 for no close
 	// frame, for example a dropped socket), recorded when its read loop ends.
 	closeStatuses map[int]websocket.StatusCode
-	active        *websocket.Conn // most-recent accepted connection, for forced close
+	active        *websocket.Conn            // most-recent accepted connection, for forced close
+	namespaces    map[*websocket.Conn]string // effective namespace from each socket's upgrade
 
 	// onReceive, if set, is called for every decoded inbound frame with the
 	// connection it arrived on, letting a test script the engine's reply. It runs
 	// while holding no locks.
 	onReceive func(conn *websocket.Conn, msg map[string]json.RawMessage)
 
-	// onConnect, if set, runs once per accepted connection before any frame is read,
-	// the way the engine greets a worker with workerregistered.
+	// onConnect, if set, runs once per accepted worker connection before any frame
+	// is read, the way the engine greets a worker with workerregistered. By default
+	// it sends a workerregistered without features (newMockEngine).
 	onConnect func(conn *websocket.Conn)
 
 	// updated under mu; broadcast lets WaitFor wake on every new frame.
@@ -74,8 +77,14 @@ func (m *mockEngine) handshakeAt(i int) handshake {
 // the buffer empty. Call Close (via t.Cleanup) to shut it down.
 func newMockEngine(t testing.TB) *mockEngine {
 	t.Helper()
-	m := &mockEngine{}
+	m := &mockEngine{namespaces: make(map[*websocket.Conn]string)}
 	m.gotMessage = sync.NewCond(&m.mu)
+	// Every engine greets a worker first, and the worker registers nothing before
+	// it. This one is a pre-0.25 engine: no features. Set onConnect to change or
+	// withhold the greeting.
+	m.onConnect = func(conn *websocket.Conn) {
+		_ = m.send(context.Background(), conn, &WorkerRegisteredMessage{WorkerID: "mock-worker"})
+	}
 
 	m.server = httptest.NewServer(http.HandlerFunc(m.handle))
 	// httptest serves http://; the SDK dials ws://. Same host:port, different scheme.
@@ -100,6 +109,11 @@ func (m *mockEngine) handle(w http.ResponseWriter, r *http.Request) {
 	m.handshakes = append(m.handshakes, handshake{uri: r.URL.RequestURI(), header: r.Header.Clone()})
 	m.mu.Unlock()
 
+	namespace, err := base64.RawURLEncoding.DecodeString(r.Header.Get("X-Iii-Worker-Namespace"))
+	if err != nil {
+		http.Error(w, "invalid worker namespace", http.StatusBadRequest)
+		return
+	}
 	conn, err := websocket.Accept(w, r, nil)
 	if err != nil {
 		return
@@ -114,9 +128,11 @@ func (m *mockEngine) handle(w http.ResponseWriter, r *http.Request) {
 
 	m.mu.Lock()
 	m.active = conn
+	m.namespaces[conn] = defaultNamespace(string(namespace))
 	greet := m.onConnect
 	m.mu.Unlock()
-	if greet != nil {
+	// A stream socket is not a worker connection: the engine does not greet it.
+	if greet != nil && !strings.HasPrefix(r.URL.Path, "/ws/channels/") {
 		greet(conn)
 	}
 
@@ -124,6 +140,7 @@ func (m *mockEngine) handle(w http.ResponseWriter, r *http.Request) {
 		typ, data, err := conn.Read(ctx)
 		if err != nil {
 			m.mu.Lock()
+			delete(m.namespaces, conn)
 			if m.closeStatuses == nil {
 				m.closeStatuses = map[int]websocket.StatusCode{}
 			}
@@ -381,6 +398,7 @@ func TestMockEngineRecordsAndScriptsReplies(t *testing.T) {
 	defer cancel()
 
 	m := newMockEngine(t)
+	m.onConnect = nil // the scripted reply is the first frame
 
 	// Script the engine: when it receives a registerfunction, ack the worker by
 	// sending back a workerregistered frame, the way the real engine greets a worker.
@@ -439,6 +457,7 @@ func TestMockEngineReconnect(t *testing.T) {
 	defer cancel()
 
 	m := newMockEngine(t)
+	m.onConnect = nil // conn1 reads only its close
 
 	conn1 := dialMock(t, ctx, m.url)
 	if err := m.sendRaw(ctx, conn1, mustMarshal(t, &PingMessage{})); err != nil {

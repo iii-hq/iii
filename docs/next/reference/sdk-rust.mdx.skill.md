@@ -12,11 +12,37 @@
 cargo add iii-sdk
 ```
 
+## Function bounds and payload references
+
+Use `.bound("read-only")` on `RegisterFunction` or `#[iii_sdk::function(bound = "read-only")]`.
+An inline JSON object requires `grade` and `effects`. Policy-bearing registrations wait for
+engine support on each connection and do not use local dispatch.
+
+Use `PayloadFunctionRef<I, O>` in a Serde/`JsonSchema` request type. The reference serializes
+as its ID string. `reference.call(input).await` uses the current client and preserves the
+invocation context; `reference.request(input)` lets the caller add the usual request options.
+The registration handle `runtime::FunctionRef` is unchanged. See
+[function bounds and payload references](./engine-protocol#function-bounds-and-payload-references).
+
 ## Initialization
 
 ### register_worker
 
+Register the worker with a iii instance, returns a connected worker client.
+The WebSocket connection is established automatically in a dedicated
+background thread with its own tokio runtime.
 
+Call `IIIClient::shutdown` before the end of `main` to cleanly stop the
+connection and join the background thread. In Rust the process exits
+when `main` returns, terminating all threads, so `shutdown()` must be
+called while `main` is still running.
+
+The SDK reads `III_FX` once and sends it to the engine as `fx`. A nonempty value is a JSON object
+with `ceiling` and/or `tiers`. A manually started worker may pass `InitOptions::fx` with a JSON
+object containing only `tiers`. The environment alone sets the ceiling, and its tiers override
+option tiers with a warning. Invalid configuration panics before connecting. Exhaustive
+`InitOptions` struct literals must add `fx` or use `..InitOptions::default()`. See
+[worker tiers](./engine-protocol#worker-tiers) for the tier block format.
 
 **Signature**
 
@@ -991,7 +1017,10 @@ Shutdown the III client and wait for the connection thread to finish.
 
 This stops the connection loop, sends a shutdown signal, and joins
 the background connection thread. OpenTelemetry is flushed inside the
-connection thread before it exits.
+connection thread before it exits. The client leaves the clients of
+the process: out of a handler, `current_client`
+no longer gives it. A handler of it that still runs (or a task it
+spawned with `scope`) keeps it.
 
 **Signature**
 
@@ -1013,7 +1042,8 @@ worker.shutdown();
 Shutdown the III client.
 
 This stops the connection loop and sends a shutdown signal, but it
-does not join `connection_thread`.
+does not join `connection_thread`. The client leaves the clients of
+the process, as with `shutdown`.
 
 This method returns without waiting for `run_connection()` to finish,
 making it safe to call from an async context without stalling the
@@ -1096,6 +1126,38 @@ capture_fires(capture: &[Capture], success: bool) -> bool
 
 <ParamField body="success" type="bool" required>
 </ParamField>
+
+
+---
+
+### current_client
+
+The client of the place where the caller runs:
+
+1. In a handler (and in a task spawned from it with `scope`): the client
+   that runs the handler.
+2. Out of a handler, when the process has one client: that client.
+3. Else an error: the process has no client, or more than one and the SDK
+   does not pick one. Pass the client to the call.
+
+A client is of the process from the time it is made until its
+`shutdown` or
+`shutdown_async`. The shutdown takes it out
+of step 2 only: a handler of it that still runs keeps it in step 1.
+
+**Signature**
+
+```rust
+current_client() -> Result<IIIClient, Error>
+```
+
+#### Example
+
+```rust
+let worker = register_worker("ws://localhost:49134", InitOptions::default());
+let same = iii_sdk::current_client().expect("one client in this process");
+assert_eq!(same.address(), worker.address());
+```
 
 
 ---

@@ -208,7 +208,13 @@ async fn call(
     metadata: Option<Value>,
 ) -> Result<Option<Value>, ErrorBody> {
     engine
-        .call_with_metadata_ns("default", id, input, metadata)
+        .call_with_metadata_ns(
+            iii::engine::Cause::unknown(),
+            "default",
+            id,
+            input,
+            metadata,
+        )
         .await
 }
 
@@ -220,7 +226,7 @@ fn payload(err: &ErrorBody) -> Value {
 async fn router_registers_every_public_id_even_when_unbound() {
     let (_port, engine) = spawn_engine(None).await;
 
-    assert_eq!(OPERATIONS.len(), 16);
+    assert_eq!(OPERATIONS.len(), 18);
     for op in OPERATIONS {
         let f = engine
             .functions
@@ -611,6 +617,7 @@ async fn adapter_swapped_during_missing_op_grace_answers_s302() {
         request_format: None,
         response_format: None,
         metadata: None,
+        effects: None,
     };
     engine
         .functions

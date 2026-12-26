@@ -25,9 +25,14 @@ from opentelemetry import trace
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from pydantic import BaseModel
 
-from iii import InvocationError
+import iii._fn as fn_module
+import iii.invocation_context as invocation_context
+from iii import CallAction, InvocationError, fn
+from iii._interface import INTERFACE_ENV
 from iii.iii import III, _records_payloads
+from iii.iii_types import HttpInvocationConfig
 
 #: A caller's trace that is not sampled (flags ``00``).
 UNSAMPLED = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00"
@@ -422,6 +427,153 @@ def test_the_predicate_is_not_run_for_a_trace_that_is_not_sampled(
     assert asked == [{"db": "a"}]
     [events] = payload_events(spans, "tp::counted")
     assert events[0] is not None and events[1]
+
+
+# ── `@fn` and a bound function ───────────────────────────────────────────
+
+
+@pytest.fixture
+def no_definitions(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The definitions and the clients of the process are the test's own."""
+    monkeypatch.setattr(fn_module, "_DEFINITIONS", [])
+    monkeypatch.setattr(invocation_context, "_CLIENTS", [])
+    monkeypatch.setenv(INTERFACE_ENV, "")
+
+
+class Query(BaseModel):
+    db: str
+
+
+def test_a_function_that_fn_defines_follows_its_option(
+    engine: FakeEngine, connect: Any, spans: InMemorySpanExporter, no_definitions: None
+) -> None:
+    @fn(function_id="tp::fn-off", trace_payloads=False)
+    def off(data: Any) -> Any:
+        return data
+
+    # The handler gets the model; the predicate gets the payload as it arrived.
+    @fn(function_id="tp::fn-when", trace_payloads=by_db)
+    async def when(data: Query) -> dict[str, str]:
+        return {"db": data.db}
+
+    client = connect(engine)
+
+    @fn(function_id="tp::fn-live", trace_payloads=by_db)  # defined while a client exists
+    def live(data: Any) -> Any:
+        return data
+
+    for function_id in ("tp::fn-off", "tp::fn-when", "tp::fn-live"):
+        engine.deliver(function_registered(function_id))
+        state = client._functions[function_id].observe
+        wait_until(lambda: state.local_dispatch, what=f"local dispatch of {function_id}")
+        for db in ("public", "private"):
+            assert call_routed(engine, function_id, {"db": db}, f"{function_id}-{db}")["result"] == {"db": db}
+            assert call_local(client, function_id, {"db": db}) == {"db": db}
+    assert payload_events(spans, "tp::fn-off") == [(None, False)] * 4
+    for function_id in ("tp::fn-when", "tp::fn-live"):
+        events = payload_events(spans, function_id)
+        assert [recorded is not None and "public" in recorded and output for recorded, output in events] == (
+            [True] * 2 + [False] * 2
+        ), events
+        assert events[2:] == [(None, False)] * 2
+    assert not [key for frame in engine.frames_of("registerfunction") for key in frame if "trace" in key]
+
+
+def test_fn_refuses_a_bad_option_where_it_is_written(no_definitions: None) -> None:
+    async def admits(data: Any) -> bool:
+        return True
+
+    for bad, message in (("no", "bool or callable"), (admits, "synchronous")):
+        with pytest.raises(TypeError, match=message):
+            fn(echo, function_id="tp::fn-bad", trace_payloads=bad)  # type: ignore[call-overload]
+    assert fn_module._DEFINITIONS == []
+
+
+def test_a_bound_function_follows_its_option(engine_factory: Any, connect: Any, spans: InMemorySpanExporter) -> None:
+    engine = engine_factory(
+        ["observe.v1", "observe.v2", "local-dispatch.v1", "fx.context.v1", "fx.function-policy.v1", "fx.publication.v1"]
+    )
+    client = connect(engine)
+    client.register_function("tp::bound", echo, bound="read-only", trace_payloads=by_db)
+    [frame] = engine.wait_for(
+        lambda: [f for f in engine.frames_of("registerfunction") if f["id"] == "tp::bound"], what="the registration"
+    )
+    evidence = {"publication_id": frame["publication_id"], "fx_context": "ref-1"}
+    engine.deliver({**function_registered("tp::bound"), "publication_id": frame["publication_id"]})
+    settle(client, engine)
+    assert not client._functions["tp::bound"].observe.local_dispatch
+    for db in ("public", "private"):
+        assert call_routed(engine, "tp::bound", {"db": db}, f"bound-{db}", **evidence)["result"] == {"db": db}
+        engine.deliver(invoke("tp::bound", {"db": db}, None, **evidence))  # wants no answer
+    wait_until(lambda: len(payload_events(spans, "tp::bound")) == 4, what="the unanswered calls")
+    events = payload_events(spans, "tp::bound")
+    recorded = [json for json, _ in events if json is not None]
+    assert len(recorded) == 2 and all("public" in json for json in recorded), events
+    assert all((json is not None) == output for json, output in events), events
+
+
+def test_the_option_has_no_effect_on_an_http_function(
+    engine: FakeEngine, connect: Any, spans: InMemorySpanExporter
+) -> None:
+    """It runs no handler here, and the engine gets nothing of the option."""
+    client = connect(engine)
+    http = HttpInvocationConfig(url="https://example.com/invoke")
+    predicate, asked = counting()
+    client.register_function("tp::http", http)
+    client.register_function("tp::http-off", http, trace_payloads=False)
+    client.register_function("tp::http-when", http, trace_payloads=predicate)
+    engine.wait_for(lambda: len(engine.frames_of("registerfunction")) == 3, what="the registrations")
+    plain, *others = engine.frames_of("registerfunction")
+    assert [{**frame, "id": "tp::http"} for frame in others] == [plain, plain]
+    assert "error" in call_routed(engine, "tp::http-when", {"db": "public"}, "http-1")
+    assert asked == []
+    assert payload_events(spans, "tp::http-when") == []
+
+
+def test_a_predicate_runs_inside_the_invocation_scope(
+    engine_factory: Any, connect: Any, spans: InMemorySpanExporter
+) -> None:
+    """What a predicate calls keeps the limits (``fx_context``) of the call."""
+    engine = engine_factory(
+        ["observe.v1", "observe.v2", "local-dispatch.v1", "fx.context.v1", "fx.function-policy.v1", "fx.publication.v1"]
+    )
+    client = connect(engine)
+    ran_here: list[Any] = []
+    called: list[asyncio.Task[Any]] = []
+
+    def predicate(data: Any) -> bool:
+        void = client.call_async({"function_id": "other::void", "payload": 1, "action": CallAction.Void()})
+        call = client.call_async({"function_id": "tp::target", "payload": 2})
+        called.extend(asyncio.ensure_future(one) for one in (void, call))
+        return True
+
+    async def entry(data: Any) -> Any:
+        return (await asyncio.gather(*called))[1]
+
+    client.register_function("tp::target", ran_here.append)
+    client.register_function("tp::entry", entry, trace_payloads=predicate)
+    engine.wait_for(lambda: len(engine.frames_of("registerfunction")) == 2, what="the registrations")
+    tokens = {f["id"]: f["publication_id"] for f in engine.frames_of("registerfunction")}
+    for function_id, token in tokens.items():
+        engine.deliver({**function_registered(function_id), "publication_id": token})
+    settle(client, engine)
+
+    def refuse(frame: dict[str, Any]) -> list[dict[str, Any]]:
+        if frame.get("function_id") != "tp::target":
+            return []
+        error = {"code": "FX_DENIED", "message": "not permitted"}
+        return [{"type": "invocationresult", "invocation_id": frame["invocation_id"], "error": error}]
+
+    engine.on_frame = refuse
+    evidence = {"publication_id": tokens["tp::entry"], "fx_context": "ref-1"}
+    answer = call_routed(engine, "tp::entry", {}, "restricted", **evidence)
+    assert answer["error"]["code"] == "FX_DENIED"
+    calls = {f["function_id"]: f for f in engine.frames_of("invokefunction")}
+    for function_id in ("other::void", "tp::target"):
+        assert calls[function_id]["fx_context"] == "ref-1"
+        assert calls[function_id]["caller"]["function_id"] == "tp::entry"
+        assert calls[function_id]["caller"]["invocation_id"] == "restricted"
+    assert ran_here == []
 
 
 # ── the process switch ───────────────────────────────────────────────────

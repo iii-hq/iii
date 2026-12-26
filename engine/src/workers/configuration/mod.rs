@@ -12,6 +12,7 @@ mod configuration;
 
 pub mod listeners;
 pub mod registry;
+mod sealed_entries;
 /// `pub(crate)`: `expand_value` is reused by the early-boot read of the
 /// persisted `iii-observability` entry (engine/src/logging.rs).
 pub(crate) mod store;
@@ -19,5 +20,8 @@ pub mod structs;
 
 #[cfg(test)]
 mod injection_tests;
+#[cfg(test)]
+mod override_tests;
 
 pub use self::configuration::ConfigurationWorker;
+pub use self::sealed_entries::SEALED_ENTRIES;

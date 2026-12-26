@@ -1,0 +1,48 @@
+{
+  "about": "A ~/ path of the type with no HOME in the container env: left out.",
+  "interface": {
+    "worker": "w",
+    "functions": [
+      {
+        "id": "w::f",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "read",
+            "name": "w:Notes",
+            "place": {
+              "folder": "~/CANARY"
+            },
+            "evidence": "seen"
+          }
+        ]
+      }
+    ]
+  },
+  "expected": {
+    "seal": {
+      "network": [
+        {
+          "host": "100.96.0.1",
+          "port": 49134
+        }
+      ],
+      "left_out": [
+        {
+          "effect": "w:Notes",
+          "functions": [
+            "w::f"
+          ],
+          "path": "~/CANARY",
+          "reason": "the path of the folder \"~/CANARY\" starts with `~`, and the container env sets no absolute HOME",
+          "to_open": "set HOME in environment to an absolute path"
+        }
+      ],
+      "mounts": [],
+      "digest": "sha256:473b56e8dbb0331f758d3ad543d43727c770965e323b7dde31f4ddfa45ddddc9",
+      "source": "interface",
+      "notes": []
+    }
+  }
+}

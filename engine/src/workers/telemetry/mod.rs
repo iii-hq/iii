@@ -1233,6 +1233,7 @@ mod tests {
                 request_format: None,
                 response_format: None,
                 metadata: None,
+                effects: None,
             },
         );
         engine.service_registry.insert_service(
@@ -2047,6 +2048,7 @@ mod tests {
                     request_format: None,
                     response_format: None,
                     metadata: None,
+                    effects: None,
                 },
             );
         }
@@ -2061,6 +2063,7 @@ mod tests {
                 request_format: None,
                 response_format: None,
                 metadata: None,
+                effects: None,
             },
         );
 
@@ -2074,6 +2077,7 @@ mod tests {
                 request_format: None,
                 response_format: None,
                 metadata: None,
+                effects: None,
             },
         );
 
@@ -2718,7 +2722,11 @@ mod tests {
         module.initialize().await.unwrap();
         crate::workers::observability::metrics::ensure_default_meter();
         engine
-            .call(settings::SETTINGS_FN_ID, serde_json::json!({}))
+            .call(
+                crate::engine::Cause::unknown(),
+                settings::SETTINGS_FN_ID,
+                serde_json::json!({}),
+            )
             .await
             .expect("settings call succeeds")
             .expect("settings returns a value")
@@ -3218,6 +3226,7 @@ mod tests {
         engine.worker_registry.register_worker(worker);
         let result = engine
             .call(
+                crate::engine::Cause::unknown(),
                 "engine::workers::register",
                 serde_json::json!({
                     "_caller_worker_id": worker_id,

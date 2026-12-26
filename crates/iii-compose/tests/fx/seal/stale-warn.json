@@ -1,0 +1,47 @@
+{
+  "about": "A stale file under fx.stale: warn compiles, with a note.",
+  "interface": {
+    "worker": "w",
+    "functions": [
+      {
+        "id": "w::f",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "post",
+            "name": "w:Api",
+            "place": {
+              "host": "api.example",
+              "port": 443
+            },
+            "evidence": "seen"
+          }
+        ]
+      }
+    ]
+  },
+  "provenance": "path-stale-warn",
+  "expected": {
+    "seal": {
+      "network": [
+        {
+          "host": "100.96.0.1",
+          "port": 49134
+        },
+        {
+          "host": "api.example",
+          "port": 443
+        }
+      ],
+      "mounts": [],
+      "digest": "sha256:372658605b600ae09ab865c232abdd9de6355ef6c5ea086e8f66da636617c3b1",
+      "source": "interface",
+      "notes": [
+        {
+          "note": "stale"
+        }
+      ]
+    }
+  }
+}

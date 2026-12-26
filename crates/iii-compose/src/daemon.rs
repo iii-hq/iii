@@ -808,7 +808,18 @@ pub struct Daemon {
 struct MutationLock {
     lock: Arc<Mutex<()>>,
     holder: std::sync::Mutex<Option<(&'static str, String)>>,
+    /// Held for writing by a whole-project restart, from its stop to the end of its start, and
+    /// for reading by a `compose::status` snapshot ([`Daemon::status_snapshot`]).
+    restart: tokio::sync::RwLock<()>,
 }
+
+/// How long `compose::status` waits for a current snapshot of a project before it answers
+/// `PROJECT_BUSY` ([`Daemon::current_status`]). A snapshot normally waits only for a commit, which
+/// takes milliseconds; an `up` or a change holds the project for as long as its builds, image
+/// pulls and starts take. Well below the 10 s read timeout of `compose::status`, and below the
+/// 5 s that polling clients (such as the release proof and the smoke tests) give one call, so
+/// the busy answer reaches them before they give up on the call.
+pub(crate) const STATUS_BUSY_AFTER: Duration = Duration::from_secs(2);
 
 /// A held mutation lock. It forgets its holder before it lets go, so a holder named is one
 /// that holds the lock.
@@ -1167,16 +1178,51 @@ impl Daemon {
         frozen: bool,
         shutdown: &crate::shutdown::ShutdownSignal,
     ) -> Result<Arc<Project>> {
+        let prepared = self.prepare_declared_project(file, frozen, false, shutdown);
+        Ok(prepared.await?.0)
+    }
+
+    /// [`Self::prepare_start_project`] for `compose::up`, which applies the file: also the file
+    /// as declared on disk, resolved. A change that `compose::up` cannot apply worker by worker
+    /// is refused here, before anything stops.
+    async fn prepare_up_project(
+        &self,
+        file: &Path,
+        frozen: bool,
+        shutdown: &crate::shutdown::ShutdownSignal,
+    ) -> Result<(Arc<Project>, ComposeFile)> {
+        self.prepare_declared_project(file, frozen, true, shutdown)
+            .await
+    }
+
+    /// The prepared project, and the file as declared on disk, resolved.
+    async fn prepare_declared_project(
+        &self,
+        file: &Path,
+        frozen: bool,
+        applying: bool,
+        shutdown: &crate::shutdown::ShutdownSignal,
+    ) -> Result<(Arc<Project>, ComposeFile)> {
         // Only metadata, acquisition and commit are safe to drop. A replacement owns children.
-        let (project, updated_adapter) = shutdown
+        let (project, updated_adapter, declared) = shutdown
             .run(crate::report::in_project_scope(
                 file,
-                Box::pin(self.prepare_start_project_scoped(file, frozen)),
+                Box::pin(self.prepare_start_project_scoped(file, frozen, applying)),
             ))
             .await
             .ok_or_else(|| ComposeError::OperationCancelled {
                 operation_id: "prepare-start".to_string(),
             })??;
+        Self::restart_updated_adapter(&project, updated_adapter, shutdown).await?;
+        Ok((project, declared))
+    }
+
+    /// Restarts the adapter that preparation moved to a new release, when it runs.
+    async fn restart_updated_adapter(
+        project: &Project,
+        updated_adapter: Option<String>,
+        shutdown: &crate::shutdown::ShutdownSignal,
+    ) -> Result<()> {
         if let Some(adapter) = updated_adapter
             && project.is_running(&adapter).await
         {
@@ -1202,14 +1248,15 @@ impl Daemon {
                 );
             }
         }
-        Ok(project)
+        Ok(())
     }
 
     async fn prepare_start_project_scoped(
         &self,
         file: &Path,
         frozen: bool,
-    ) -> Result<(Arc<Project>, Option<String>)> {
+        applying: bool,
+    ) -> Result<(Arc<Project>, Option<String>, ComposeFile)> {
         let text = std::fs::read_to_string(file).map_err(|source| ComposeError::Io {
             path: file.to_path_buf(),
             source,
@@ -1218,6 +1265,26 @@ impl Daemon {
         self.engine_policy.validate_project(&compose)?;
         let namespace = self.project_namespace(&compose);
         crate::manifest::validate_offline(&compose, &namespace)?;
+        // Every worker registers in the project's namespace: no edit of one worker moves it. A
+        // project this call loads reads the namespace from this file.
+        if applying && let Some(loaded) = self.loaded_project(file).await {
+            if loaded.project_namespace != namespace {
+                return Err(ComposeError::ProjectRestartRequired {
+                    path: loaded.file_path().to_path_buf(),
+                    change: format!(
+                        "the project namespace changed from '{}' to '{namespace}'",
+                        loaded.project_namespace
+                    ),
+                });
+            }
+            // Also when the engine policy takes no section, as with an engine URL given on the
+            // command line: the section still names the sandbox adapter.
+            if loaded.held_engine().await != compose.engine {
+                return Err(ComposeError::EngineRestartRequired {
+                    path: loaded.file_path().to_path_buf(),
+                });
+            }
+        }
         let package_cache = crate::state::StateStore::package_cache()?;
         let mut edited = text.clone();
         // Declarations the held project takes whole: what the explicit VM mode rewrote.
@@ -1286,7 +1353,7 @@ impl Daemon {
         project
             .commit_prepared_packages(&compose, &prepared, &rewritten)
             .await?;
-        Ok((project, updated_adapter))
+        Ok((project, updated_adapter, compose))
     }
 
     /// The project `file` declares, loading it if this is the first time.
@@ -1403,6 +1470,10 @@ impl Daemon {
 
     /// Brings a project up, loading its file if this is the first time.
     ///
+    /// A project already loaded reads its file again: the edit since the file it holds applies
+    /// first ([`Project::up_declared_until_shutdown`]), and a file that does not load, or a change
+    /// of the whole project, is refused before anything stops.
+    ///
     /// Only `up` falls back to the compose file in the daemon's own directory:
     /// starting compose inside a project and saying `up` should be enough.
     pub async fn up(
@@ -1458,16 +1529,16 @@ impl Daemon {
         else {
             return Ok(None);
         };
-        // Drop only preparation; lifecycle startup must roll back owned children.
-        let project = crate::operation::reporting_downloads(
-            crate::operation::active(&operation_id),
-            self.prepare_start_project(file, frozen, &shutdown),
-        )
-        .await;
+        // Drop only preparation; lifecycle startup must roll back owned children. Boxed as a
+        // `dyn` future: the type of the whole preparation is too deep to check `Send` through.
+        let prepare: PreparingUp<'_> = Box::pin(self.prepare_up_project(file, frozen, &shutdown));
+        let prepared =
+            crate::operation::reporting_downloads(crate::operation::active(&operation_id), prepare)
+                .await;
         if shutdown.requested() {
             return Ok(None);
         }
-        let project = project?;
+        let (project, declared) = prepared?;
         if shutdown.requested() {
             return Ok(None);
         }
@@ -1475,9 +1546,40 @@ impl Daemon {
             crate::report::containers_starting();
         })
         .await;
-        Ok(project
-            .up_until_shutdown(container, operation_id, shutdown)
-            .await)
+        // Spec 5.3, as for `compose::add`: a worker whose package changed is rebuilt while it
+        // still runs. One whose build fails keeps running on its old build and is not restarted.
+        let Some(edit) = Box::pin(project.pending_edit(&declared, container, &shutdown)).await
+        else {
+            return Ok(None);
+        };
+        let cascaded = project.vms_restarting_with(&edit.restart).await;
+        let rebuilt = Box::pin(self.rebuild_changed_packages(
+            &project,
+            &declared,
+            &edit.restart,
+            "up",
+            &operation_id,
+            &cascaded,
+        ))
+        .await;
+        // A cancel during the rebuild answers what it already rebuilt.
+        let rebuilt = rebuilt?;
+        if shutdown.requested() {
+            return Ok(None);
+        }
+        let held_back: BTreeSet<String> =
+            rebuilt.failed.iter().map(|(key, _)| key.clone()).collect();
+        let unbuilt = Self::rebuild_failures(&rebuilt.failed, &operation_id);
+        // The file was read again and validated whole: its edit applies before the start.
+        Ok(Box::pin(project.up_declared_until_shutdown(
+            declared,
+            container,
+            &held_back,
+            unbuilt,
+            operation_id,
+            shutdown,
+        ))
+        .await)
     }
 
     /// Adds containers to a project's file, then reconciles the project once.
@@ -2748,10 +2850,16 @@ impl Daemon {
                     self.lock_mutation(path, "compose::restart", &operation_id),
                 )
                 .await?;
-            let project = self
-                .prepare_start_project(path, false, &self.cancellation(&operation_id))
+            let (project, declared) = self
+                .prepare_declared_project(path, false, false, &self.cancellation(&operation_id))
                 .await?;
+            // iii fx: an author that left `fx.trust.authors` counts no more from this start on.
+            project.adopt_trusted_authors(&declared, key).await;
+            let operation = crate::operation::active(&operation_id);
             let result = project.restart_one(key, operation_id).await;
+            for worker in project.with_outdated_trust().await {
+                crate::fx::trust::warn_outdated(&worker, operation.as_deref()).await;
+            }
             return Ok(MutationOutcome::from_operations(
                 result.status,
                 result.changed,
@@ -2795,6 +2903,10 @@ impl Daemon {
     ) -> Result<(OpResult, OpResult)> {
         let gate = self.build_gate(path).await;
         let _stopping = gate.stop(None).await;
+        // `compose::status` waits for the whole restart, as for one change that holds the
+        // project: it never shows the `stopped` between the stop and the start.
+        let (_, entry) = self.mutation_lock(path).await;
+        let _restarting = entry.restart.write().await;
         let project = self.project(path).await?;
         let down = project
             .down(container, format!("{operation_id}-down"))
@@ -2805,7 +2917,11 @@ impl Daemon {
         let project = self
             .prepare_start_project(path, false, &self.shutdown.signal())
             .await?;
-        let up = project.up(container, format!("{operation_id}-up")).await;
+        // iii fx: a worker whose sealed stop `down` did not confirm, and what starts after it, stay
+        // stopped.
+        let up = project
+            .up_after_down(container, &down, format!("{operation_id}-up"))
+            .await;
         Ok((down, up))
     }
 
@@ -3164,11 +3280,16 @@ impl Daemon {
         // resolved and installed the whole file's packages too, so a broken one failed it already.
         // On top, this loads the project when it is not loaded and puts back a package gone from
         // the cache; like `compose::up`, the outcome counts none of that as a change.
-        let project = self.prepare_start_project(path, false, &shutdown).await;
+        let prepared = self
+            .prepare_declared_project(path, false, false, &shutdown)
+            .await;
         if shutdown.requested() {
             return Err(cancelled());
         }
-        let project = project?;
+        let (project, declared) = prepared?;
+        project
+            .adopt_trusted_authors(&declared, &not_running[0])
+            .await;
         crate::report::containers_starting();
         let Some(up) = project
             .up_targets_until_shutdown(&not_running, format!("{operation_id}-up"), shutdown)
@@ -3445,6 +3566,100 @@ impl Daemon {
         let path = path.as_path();
         self.validate_engine_policy_file(path)?;
         self.project(path).await
+    }
+
+    /// `compose::status` of `file`: its project and a current snapshot of it
+    /// ([`Self::current_status`]). A whole-project restart is one change for the snapshot: it
+    /// waits for the restart's end. The two waits share one [`STATUS_BUSY_AFTER`], past which
+    /// the answer is `PROJECT_BUSY`.
+    pub(crate) async fn status_snapshot(
+        &self,
+        file: Option<&Path>,
+    ) -> Result<(Arc<Project>, Vec<crate::project::ContainerStatus>)> {
+        let deadline = tokio::time::Instant::now() + STATUS_BUSY_AFTER;
+        let path = self.resolve_file(file).await?;
+        let (_, entry) = self.mutation_lock(&path).await;
+        let Ok(_restart) = tokio::time::timeout_at(deadline, entry.restart.read()).await else {
+            return Err(ComposeError::ProjectBusy(Box::new(self.busy(&path).await)));
+        };
+        let project = self.status(Some(&path)).await?;
+        let containers = self.current_status(&project, deadline).await?;
+        Ok((project, containers))
+    }
+
+    /// The current state of every declared container of `project`, for `compose::status`.
+    ///
+    /// Waits [`STATUS_BUSY_AFTER`] at most for a current snapshot, never for persisted state:
+    /// an `up`, a change or a supervised restart can hold the project for minutes (a build, an
+    /// image pull). Past it, the answer is `PROJECT_BUSY`, which names what holds the project and
+    /// where each worker of its operation is, so the caller sees what the project waits on.
+    pub(crate) async fn current_status(
+        &self,
+        project: &Project,
+        deadline: tokio::time::Instant,
+    ) -> Result<Vec<crate::project::ContainerStatus>> {
+        if let Ok(statuses) = tokio::time::timeout_at(deadline, project.status()).await {
+            return statuses;
+        }
+        let busy = self.busy(project.file_path()).await;
+        // What held the project may have let go while `busy` looked: then the snapshot is
+        // there, and it is the answer.
+        if let Some(statuses) = futures::FutureExt::now_or_never(project.status()) {
+            return statuses;
+        }
+        Err(ComposeError::ProjectBusy(Box::new(busy)))
+    }
+
+    /// What holds `file`'s project, as far as this daemon knows: the change that holds its
+    /// mutation lock, with each worker's latest phase when a client can follow its operation.
+    async fn busy(&self, file: &Path) -> crate::error::BusyProject {
+        let key = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
+        // Looked up, not created: a project that no change or status call named has none yet.
+        let entry = self.mutations.lock().await.get(&key).cloned();
+        let holder = match &entry {
+            Some(entry) => self.mutation_holder(entry).await,
+            None => None,
+        };
+        let operation = match holder
+            .as_ref()
+            .and_then(|holder| holder.operation_id.as_deref())
+        {
+            Some(id) => self.operations.get(id).await,
+            None => None,
+        };
+        let (elapsed_ms, containers) = match &operation {
+            Some(operation) => (
+                Some(u64::try_from(operation.elapsed().as_millis()).unwrap_or(u64::MAX)),
+                operation
+                    .latest_by_container()
+                    .await
+                    .into_iter()
+                    .filter_map(|event| {
+                        // Only a download's counts are bytes: a `waiting` event's `total` is its
+                        // depth in the plan.
+                        let bytes = event.phase == crate::operation::DOWNLOADING_PHASE;
+                        Some(crate::error::BusyContainer {
+                            container: event.container?,
+                            elapsed_ms: event.elapsed_ms,
+                            current: event.current.filter(|_| bytes),
+                            total: event.total.filter(|_| bytes),
+                            phase: event.phase,
+                            detail: event.detail,
+                        })
+                    })
+                    .collect(),
+            ),
+            None => (None, Vec::new()),
+        };
+        crate::error::BusyProject {
+            file: key,
+            function: holder.as_ref().map(|holder| holder.kind),
+            operation_id: operation
+                .as_ref()
+                .map(|operation| operation.id().to_string()),
+            elapsed_ms,
+            containers,
+        }
     }
 
     pub async fn logs(
@@ -3809,10 +4024,18 @@ fn write_atomically(path: &Path, text: &str) -> Result<()> {
     })
 }
 
+/// The preparation of a `compose::up`, as a `dyn` future: see [`Daemon::up_until_shutdown`].
+type PreparingUp<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<(Arc<Project>, ComposeFile)>> + Send + 'a>,
+>;
+
 /// The `requested` workers of `file`, dependents first. A VM container starts after its adapter
 /// (`start_after`, spec 7.1), so it goes before the adapter it boots through: removing the VM
 /// still finds the adapter running, never restarting one this removal took.
-fn removal_order(file: &crate::ComposeFile, requested: &BTreeSet<&str>) -> Result<Vec<String>> {
+pub(crate) fn removal_order(
+    file: &crate::ComposeFile,
+    requested: &BTreeSet<&str>,
+) -> Result<Vec<String>> {
     // A 0.26 VM need not list its adapter in `start_after`: ordered as if it did, the VM stops
     // before the adapter, so its cleanup does not find the adapter stopped and start it again,
     // and the adapter still stops before what it starts after. An edge that would close a cycle
@@ -4592,6 +4815,234 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.code(), "OPERATION_CANCELLED");
+        daemon.shutdown().await;
+    }
+
+    /// F24: a first `--up` held the project for minutes (a stalled image pull), and every
+    /// `compose::status` timed out without saying what the start waited on.
+    #[tokio::test]
+    async fn status_answers_project_busy_naming_what_holds_the_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker-compose.yaml");
+        std::fs::write(
+            &path,
+            "containers:\n  state:\n    worker: path://.\n    scripts: { run: echo ready }\n  \
+             fxbare:\n    worker: path://.\n    scripts: { run: echo ready }\n",
+        )
+        .unwrap();
+        let daemon = Daemon::start(
+            "ws://127.0.0.1:1/ws".to_string(),
+            format!("busy-status-{}", uuid::Uuid::new_v4()),
+            None,
+            EnginePolicy::External,
+        );
+        let project = daemon.status(Some(&path)).await.unwrap();
+        assert_eq!(
+            daemon
+                .current_status(&project, tokio::time::Instant::now() + STATUS_BUSY_AFTER)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // The first `--up` holds the project through a long build, under its operation.
+        let operation = daemon.operations.create(1).await;
+        // A `waiting` event's `total` is its depth in the plan, never bytes.
+        operation
+            .emit_tree("api", 2, "waiting for dependencies")
+            .await;
+        operation.emit_download("cache", 10, Some(40)).await;
+        operation
+            .emit(Some("fxbare"), "ready", "registered with engine")
+            .await;
+        operation
+            .emit(
+                Some("state"),
+                "building",
+                "no build yet; running scripts.build",
+            )
+            .await;
+        let mutation = daemon
+            .lock_mutation(&path, "compose::up", operation.id())
+            .await;
+        let held = project.hold_as_lifecycle().await;
+
+        let busy = || async {
+            let began = std::time::Instant::now();
+            let error = tokio::time::timeout(
+                STATUS_BUSY_AFTER + Duration::from_secs(3),
+                daemon.current_status(&project, tokio::time::Instant::now() + STATUS_BUSY_AFTER),
+            )
+            .await
+            .expect("a held project answers within the bound")
+            .unwrap_err();
+            // It waited for a current snapshot first: no rows older than one.
+            assert!(began.elapsed() >= STATUS_BUSY_AFTER, "{error}");
+            assert_eq!(error.code(), "PROJECT_BUSY", "{error}");
+            (
+                error.to_string(),
+                serde_json::Value::Object(error.details().expect("PROJECT_BUSY has details")),
+            )
+        };
+
+        let (message, details) = busy().await;
+        let file = path.canonicalize().unwrap();
+        assert_eq!(details["file"], file.display().to_string());
+        assert_eq!(details["function"], "compose::up");
+        assert_eq!(details["operation_id"], operation.id());
+        assert!(details["elapsed_ms"].is_u64(), "{details}");
+        let phases = details["containers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                assert!(row["elapsed_ms"].is_u64(), "{row}");
+                (
+                    row["container"].as_str().unwrap(),
+                    row["phase"].as_str().unwrap(),
+                    row["detail"].as_str().unwrap(),
+                    row.get("current").cloned(),
+                    row.get("total").cloned(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            phases,
+            [
+                ("api", "waiting", "waiting for dependencies", None, None),
+                (
+                    "cache",
+                    "downloading",
+                    "Downloading cache",
+                    Some(serde_json::json!(10)),
+                    Some(serde_json::json!(40))
+                ),
+                ("fxbare", "ready", "registered with engine", None, None),
+                (
+                    "state",
+                    "building",
+                    "no build yet; running scripts.build",
+                    None,
+                    None
+                ),
+            ]
+        );
+        assert_eq!(
+            message,
+            format!(
+                "compose::up is running on {} (operation {}): api waiting, cache downloading, \
+                 fxbare ready, state building; call compose::status again, or follow the \
+                 operation with compose::operation",
+                file.display(),
+                operation.id()
+            )
+        );
+
+        // A supervised restart holds the project with no change running: nothing to name.
+        drop(mutation);
+        let (message, details) = busy().await;
+        assert_eq!(
+            details,
+            serde_json::json!({ "file": file.display().to_string(), "containers": [] })
+        );
+        assert_eq!(
+            message,
+            format!(
+                "a task of this daemon holds {}, such as a restart after a worker exited; call \
+                 compose::status again",
+                file.display()
+            )
+        );
+
+        // Let go, the current snapshot answers again.
+        drop(held);
+        assert_eq!(
+            daemon
+                .current_status(&project, tokio::time::Instant::now() + STATUS_BUSY_AFTER)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        daemon.shutdown().await;
+    }
+
+    /// A whole-project `compose::restart` whose start fails shows `failed` to every
+    /// `compose::status` reader, never the `stopped` between its stop and its start.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_restart_whose_start_fails_shows_no_stopped_between() {
+        use crate::state::ChildStatus;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("api")).unwrap();
+        let path = root.join("worker-compose.yaml");
+        let file = |run: &str| {
+            format!(
+                "startup_timeout: 5s\nstop_timeout: 100ms\ncontainers:\n  \
+                 api: {{worker: path://./api, scripts: {{run: '{run}'}}}}\n"
+            )
+        };
+        // `$$` is the file's escape of `$`: the shell gets `$$`.
+        let runs = format!("echo $$$$ > {}/api/pid; exec sleep 60", root.display());
+        std::fs::write(&path, file(&runs)).unwrap();
+        let daemon = connected_daemon("restart-fails", pid_engine(&root).await).await;
+        let cache_dir = tempfile::tempdir().unwrap();
+        let cache = cache_dir.path().to_path_buf();
+        let up = crate::state::TEST_PACKAGE_CACHE
+            .scope(cache.clone(), daemon.up(Some(&path), None, "up".into()))
+            .await
+            .unwrap();
+        assert_eq!(up.status, OpStatus::Ok, "{up:?}");
+        // The restart reads the file again: its start fails. It removes the pid of the stopped
+        // run first, which a new process could reuse.
+        std::fs::write(
+            &path,
+            file(&format!("rm -f {}/api/pid; exit 3", root.display())),
+        )
+        .unwrap();
+
+        let done = Arc::new(AtomicBool::new(false));
+        let reader = tokio::spawn(crate::state::TEST_PACKAGE_CACHE.scope(cache.clone(), {
+            let (daemon, path, done) = (daemon.clone(), path.clone(), done.clone());
+            async move {
+                let mut seen: Vec<(ChildStatus, Option<String>)> = Vec::new();
+                loop {
+                    let last = done.load(Ordering::SeqCst);
+                    // PROJECT_BUSY is no state: the caller asks again.
+                    if let Ok((_, containers)) = daemon.status_snapshot(Some(&path)).await {
+                        let api = containers.into_iter().find(|row| row.container == "api");
+                        let now = api.map(|row| (row.state, row.last_error)).unwrap();
+                        if seen.last() != Some(&now) {
+                            seen.push(now);
+                        }
+                    }
+                    if last {
+                        return seen;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }
+        }));
+        tokio::task::yield_now().await;
+        let restart = crate::state::TEST_PACKAGE_CACHE
+            .scope(
+                cache.clone(),
+                daemon.restart(Some(&path), None, "restart".into()),
+            )
+            .await
+            .unwrap();
+        done.store(true, Ordering::SeqCst);
+        let seen = reader.await.unwrap();
+        assert!(
+            !seen.iter().any(|(state, _)| *state == ChildStatus::Stopped),
+            "{seen:?} {restart:?}"
+        );
+        let (state, error) = seen.last().unwrap();
+        assert_eq!(*state, ChildStatus::Failed, "{seen:?}");
+        assert!(error.is_some(), "{seen:?}");
         daemon.shutdown().await;
     }
 
@@ -5716,6 +6167,97 @@ containers:
         assert!(requests.iter().all(|request| request.method == "POST"));
     }
 
+    /// iii fx: an update that would only record the author of a package says so: the lock changes
+    /// and no worker moves. With the author in the lock, the check answers that nothing changes.
+    #[tokio::test]
+    async fn update_check_tells_that_an_update_would_record_the_author() {
+        use crate::update_plan::{StayReason, WorkerChange};
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
+        let registry = |author: Option<&'static str>| async move {
+            let server = MockServer::start().await;
+            let mut node = serde_json::json!({
+                "name": "tool", "version": "1.1.0", "type": "binary",
+                "binaries": { (crate::registry::host_target()): {
+                    "sha256": "a".repeat(64), "url": "https://example.test/tool"
+                }},
+            });
+            if let Some(handle) = author {
+                node["author"] = serde_json::json!({ "handle": handle });
+            }
+            Mock::given(matchers::method("POST"))
+                .and(matchers::path("/resolve"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({ "graph": [node], "edges": [] })),
+                )
+                .mount(&server)
+                .await;
+            server
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker-compose.yaml");
+        let text = "containers:\n  tool: {worker: package://tool, version: 1.1.0}\n";
+        std::fs::write(&path, text).unwrap();
+        let locked = |author: Option<&'static str>| {
+            let path = path.clone();
+            async move {
+                let _ = std::fs::remove_file(crate::lockfile::lock_path(&path));
+                let server = registry(author).await;
+                crate::registry::TEST_REGISTRY
+                    .scope(server.uri(), async {
+                        let mut compose = crate::ComposeFile::parse(text, &path).unwrap();
+                        let mut prepared =
+                            crate::lockfile::prepare_metadata(&mut compose, &BTreeSet::new())
+                                .await
+                                .unwrap();
+                        // As an add or an update leaves it: only the author can differ.
+                        prepared.replace_graph("tool", BTreeSet::from(["tool".to_string()]));
+                        prepared.write_if_changed().unwrap();
+                    })
+                    .await;
+            }
+        };
+        let daemon = Daemon::start(
+            "ws://127.0.0.1:1/ws".into(),
+            format!("update-check-author-{}", uuid::Uuid::new_v4()),
+            None,
+            EnginePolicy::External,
+        );
+        let released = registry(Some("acme")).await;
+        for (before, records) in [(None, true), (Some("acme"), false)] {
+            locked(before).await;
+            let lock = std::fs::read(crate::lockfile::lock_path(&path)).unwrap();
+            let plan = crate::registry::TEST_REGISTRY
+                .scope(
+                    released.uri(),
+                    daemon.update_check(Some(&path), &["tool".into()]),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                (
+                    plan.changed,
+                    plan.lock_changed,
+                    plan.file_changed,
+                    plan.restart
+                ),
+                (records, records, false, false),
+                "{before:?}: {plan:?}"
+            );
+            let tool = &plan.workers[0];
+            assert_eq!(
+                (tool.change, tool.reason),
+                (WorkerChange::None, Some(StayReason::Pinned)),
+                "{before:?}: {plan:?}"
+            );
+            assert_eq!(
+                std::fs::read(crate::lockfile::lock_path(&path)).unwrap(),
+                lock
+            );
+        }
+        daemon.shutdown().await;
+    }
+
     #[test]
     fn update_without_a_selector_keeps_an_exact_version() {
         assert_eq!(update_selector(None, "0.22.8"), "0.22.8");
@@ -6536,6 +7078,7 @@ containers:
                     .to_string();
                 ResponseTemplate::new(200).set_body_json(serde_json::json!({ "graph": [{
                     "name": name, "version": version, "type": "bundle",
+                    "author": { "handle": "acme" },
                     "archive_url": format!("{uri}/bundle/{name}/{version}"),
                     "sha256": hex::encode(Sha256::digest(bundle(&name, &version))),
                 }]}))
@@ -6803,6 +7346,238 @@ containers:
         }
     }
 
+    /// F5 and spec 5.3: a hand edit of a package `version` is rebuilt by `compose::up` while the
+    /// worker still runs. A failed build leaves it running and fails the call; the next `up`
+    /// rebuilds it and restarts it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn up_rebuilds_an_edited_package_before_it_restarts_the_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let cache = tempfile::tempdir().unwrap();
+        crate::state::TEST_PACKAGE_CACHE
+            .scope(cache.path().to_path_buf(), async {
+                let (server, path, daemon, _project) =
+                    running_package_project(&root, &["web"]).await;
+                let up = || {
+                    let (daemon, path) = (Arc::clone(&daemon), path.clone());
+                    crate::registry::TEST_REGISTRY.scope(server.uri(), async move {
+                        daemon.up(Some(&path), None, "up".into()).await.unwrap()
+                    })
+                };
+                let before = pid_of(&root, "web");
+                let text = std::fs::read_to_string(&path).unwrap();
+                std::fs::write(
+                    &path,
+                    text.replace("version: \"0.1.0\"", "version: \"0.2.0\""),
+                )
+                .unwrap();
+                std::fs::write(root.join("fail-web"), "").unwrap();
+
+                let failed = up().await;
+
+                assert_eq!(failed.status, OpStatus::Failed, "{failed:?}");
+                let error = failed.primary_error.as_ref().expect("an error");
+                assert_eq!(error.code, "BUILD_FAILED", "{failed:?}");
+                assert!(error.message.contains("retry the up"), "{error:?}");
+                assert_eq!(pid_of(&root, "web"), before, "the up stopped web");
+                assert!(crate::process::is_running(before));
+
+                std::fs::remove_file(root.join("fail-web")).unwrap();
+                let finished = up().await;
+
+                assert_eq!(finished.status, OpStatus::Ok, "{finished:?}");
+                assert!(finished.changed, "{finished:?}");
+                assert_ne!(pid_of(&root, "web"), before, "the up did not restart web");
+                daemon.shutdown().await;
+            })
+            .await;
+    }
+
+    /// The `III_FX` that container `key` runs with.
+    #[cfg(target_os = "linux")]
+    fn fx_env_of(root: &Path, key: &str) -> String {
+        let path = format!("/proc/{}/environ", pid_of(root, key));
+        // Linux gives no bytes in the middle of an exec.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut environ = std::fs::read(&path).unwrap();
+        while environ.is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+            environ = std::fs::read(&path).unwrap();
+        }
+        assert!(!environ.is_empty(), "the environment stays empty");
+        environ
+            .split(|byte| *byte == 0)
+            .find_map(|entry| entry.strip_prefix(b"III_FX="))
+            .map(|value| String::from_utf8_lossy(value).into_owned())
+            .expect("the worker has no III_FX")
+    }
+
+    #[cfg(target_os = "linux")]
+    const TRUSTED: &str = r#"{"ceiling":"confirmed"}"#;
+    #[cfg(target_os = "linux")]
+    const UNTRUSTED: &str = r#"{"ceiling":"self-declared"}"#;
+
+    /// `web` and `job` of the author `acme`, both running with the trust of `fx.trust.authors`.
+    /// Returns the text of the file without that trust too.
+    #[cfg(target_os = "linux")]
+    async fn running_trusted_project(
+        root: &Path,
+    ) -> (
+        wiremock::MockServer,
+        PathBuf,
+        Arc<Daemon>,
+        Arc<Project>,
+        String,
+    ) {
+        let (server, path, daemon, _) = running_package_project(root, &["web", "job"]).await;
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lock = crate::lockfile::lock_path(&path);
+        let locked = std::fs::read_to_string(&lock).unwrap();
+        let author = "      type: bundle\n      author: acme\n";
+        std::fs::write(&lock, locked.replace("      type: bundle\n", author)).unwrap();
+        std::fs::write(&path, format!("{text}fx: {{trust: {{authors: [acme]}}}}\n")).unwrap();
+        let done = daemon.restart(Some(&path), None, "restart".into());
+        let done = crate::registry::TEST_REGISTRY
+            .scope(server.uri(), done)
+            .await;
+        assert_eq!(done.as_ref().unwrap().status, OpStatus::Ok, "{done:?}");
+        assert_eq!(fx_env_of(root, "web"), TRUSTED);
+        assert_eq!(fx_env_of(root, "job"), TRUSTED);
+        let project = daemon.project(&path).await.unwrap();
+        (server, path, daemon, project, text)
+    }
+
+    /// iii fx: a restart of one worker applies an author that left `fx.trust.authors`. Another
+    /// running worker of that author keeps its ceiling until its own restart or `compose::up`,
+    /// and the restart names it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_restart_applies_a_trust_that_left_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let cache = tempfile::tempdir().unwrap();
+        crate::state::TEST_PACKAGE_CACHE
+            .scope(cache.path().to_path_buf(), async {
+                let (server, path, daemon, project, text) = running_trusted_project(&root).await;
+                std::fs::write(&path, &text).unwrap();
+                let registry = &crate::registry::TEST_REGISTRY;
+
+                // A call that restarts nothing takes nothing of the file.
+                let typo = daemon.restart(Some(&path), Some("typo"), "typo".into());
+                let typo = registry.scope(server.uri(), typo).await;
+                assert!(typo.is_err() || typo.as_ref().unwrap().status == OpStatus::Failed);
+                let held = project.held_file().await;
+                assert!(held.fx.trusted_authors.contains("acme"));
+
+                let web = daemon.restart(Some(&path), Some("web"), "restart".into());
+                let web = registry.scope(server.uri(), web);
+                let (done, lines) = crate::report::capture_daemon_lines(web).await;
+                assert_eq!(done.as_ref().unwrap().status, OpStatus::Ok, "{done:?}");
+                assert_eq!(fx_env_of(&root, "web"), UNTRUSTED);
+                assert_eq!(fx_env_of(&root, "job"), TRUSTED, "job restarted");
+                let waits = |key: &str| {
+                    let text = format!("container '{key}' still runs with the trust");
+                    lines.iter().any(|line| line.contains(&text))
+                };
+                assert!(waits("job") && !waits("web"), "{lines:?}");
+
+                let web = pid_of(&root, "web");
+                let up = daemon.up(Some(&path), None, "up".to_string());
+                let up = registry.scope(server.uri(), up).await;
+                assert_eq!(up.as_ref().unwrap().status, OpStatus::Ok, "{up:?}");
+                assert_eq!(fx_env_of(&root, "job"), UNTRUSTED);
+                assert_eq!(pid_of(&root, "web"), web, "the up restarted web again");
+                daemon.shutdown().await;
+            })
+            .await;
+    }
+
+    /// iii fx: `compose::add` of a worker that is there and stopped starts it with the trust of the
+    /// file.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_add_starts_a_stopped_worker_with_the_trust_of_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let cache = tempfile::tempdir().unwrap();
+        crate::state::TEST_PACKAGE_CACHE
+            .scope(cache.path().to_path_buf(), async {
+                let (server, path, daemon, project, text) = running_trusted_project(&root).await;
+                let web = ["web@0.1.0".to_string()];
+                // The first add completes the lock, so the second one changes nothing.
+                for (trust, ceiling) in [(true, TRUSTED), (false, UNTRUSTED)] {
+                    let down = project.down(Some("web"), "down".into()).await;
+                    assert_eq!(down.status, OpStatus::Ok, "{down:?}");
+                    if !trust {
+                        std::fs::write(&path, &text).unwrap();
+                    }
+                    let add = daemon.add(Some(&path), &web, "add".into());
+                    let registry = &crate::registry::TEST_REGISTRY;
+                    let added = registry.scope(server.uri(), add).await;
+                    assert_eq!(added.as_ref().unwrap().status, OpStatus::Ok, "{added:?}");
+                    assert_eq!(fx_env_of(&root, "web"), ceiling);
+                }
+                daemon.shutdown().await;
+            })
+            .await;
+    }
+
+    /// iii fx: whichever call read the file or the lock first, the next `compose::up` restarts a
+    /// worker that still runs with a trust that is gone.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_up_restarts_each_worker_with_a_trust_that_is_gone() {
+        for read_by in ["compose::remove", "an edit", "the lock"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().to_path_buf();
+            let cache = tempfile::tempdir().unwrap();
+            crate::state::TEST_PACKAGE_CACHE
+                .scope(cache.path().to_path_buf(), async {
+                    let (server, path, daemon, _, text) = running_trusted_project(&root).await;
+                    let registry = &crate::registry::TEST_REGISTRY;
+                    match read_by {
+                        "compose::remove" => {
+                            std::fs::write(&path, &text).unwrap();
+                            let job = ["job".to_string()];
+                            let remove = daemon.remove(Some(&path), &job, "rm".into(), false);
+                            let done = registry.scope(server.uri(), remove).await;
+                            assert_eq!(done.as_ref().unwrap().status, OpStatus::Ok, "{done:?}");
+                        }
+                        "an edit" => {
+                            std::fs::write(&path, &text).unwrap();
+                            let signal = daemon.cancellation("edit");
+                            let declared =
+                                daemon.prepare_declared_project(&path, false, false, &signal);
+                            let (project, declared) =
+                                registry.scope(server.uri(), declared).await.unwrap();
+                            let edit = project.reconcile_file(declared, &[], "edit".into());
+                            let (_, up, _) = registry.scope(server.uri(), edit).await;
+                            assert_eq!(up.status, OpStatus::Ok, "{up:?}");
+                        }
+                        _ => {
+                            let lock = crate::lockfile::lock_path(&path);
+                            let locked = std::fs::read_to_string(&lock).unwrap();
+                            std::fs::write(&lock, locked.replace("author: acme", "author: other"))
+                                .unwrap();
+                        }
+                    }
+                    assert_eq!(fx_env_of(&root, "web"), TRUSTED, "{read_by}");
+
+                    let up = daemon.up(Some(&path), None, "up".to_string());
+                    let up = registry.scope(server.uri(), up).await;
+                    assert_eq!(up.as_ref().unwrap().status, OpStatus::Ok, "{up:?}");
+                    assert_eq!(fx_env_of(&root, "web"), UNTRUSTED, "{read_by}");
+                    let web = pid_of(&root, "web");
+                    let up = daemon.up(Some(&path), None, "again".to_string());
+                    registry.scope(server.uri(), up).await.unwrap();
+                    assert_eq!(pid_of(&root, "web"), web, "{read_by}: restarted twice");
+                    daemon.shutdown().await;
+                })
+                .await;
+        }
+    }
+
     /// Spec 3.3: `compose::remove` takes the container's `.iii/build/` and `.iii/workers/` along.
     #[cfg(unix)]
     #[tokio::test]
@@ -7044,6 +7819,255 @@ containers:
         assert!(text.contains("    version: \"0.5.0\"\n"), "{text}");
         assert_eq!(pids(), 2, "the adapter was not restarted");
         assert_eq!(started(), 2, "app did not follow its adapter");
+        daemon.shutdown().await;
+    }
+
+    /// A compose file of host workers on [`pid_engine`]: `(key, start_after, LABEL)` each. A
+    /// worker writes its pid to `<root>/<key>/pid` and its `LABEL` to `<root>/<key>/label`.
+    #[cfg(unix)]
+    fn label_project(root: &Path, head: &str, workers: &[(&str, &str, &str)]) -> String {
+        let mut text = format!("{head}startup_timeout: 5s\nstop_timeout: 100ms\ncontainers:\n");
+        for (key, start_after, label) in workers {
+            std::fs::create_dir_all(root.join(key)).unwrap();
+            text.push_str(&format!(
+                "  {key}:\n    worker: path://./{key}\n    start_after: [{start_after}]\n    \
+                 environment: {{LABEL: {label}}}\n    scripts:\n      run: echo $$LABEL > \
+                 {root}/{key}/label; echo $$$$ > {root}/{key}/pid; exec sleep 60\n",
+                root = root.display()
+            ));
+        }
+        text
+    }
+
+    #[cfg(unix)]
+    fn label_of(root: &Path, key: &str) -> String {
+        std::fs::read_to_string(root.join(key).join("label"))
+            .unwrap()
+            .trim()
+            .to_string()
+    }
+
+    /// F5, smoke case 58: `compose::up` reads the compose file again and applies an edit. Only
+    /// the worker whose declaration changed restarts, with its new value; the others keep their
+    /// process. A `compose::restart` of one worker still starts the declaration Compose holds,
+    /// and an `up` of one container applies the whole edit too.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn up_restarts_only_the_worker_whose_declaration_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("worker-compose.yaml");
+        let write = |a: &str, b: &str| {
+            std::fs::write(
+                &path,
+                label_project(&root, "", &[("a", "", a), ("b", "a", b)]),
+            )
+            .unwrap();
+        };
+        write("v1", "v1");
+        let daemon = connected_daemon("up-applies-edit", pid_engine(&root).await).await;
+        let cache = tempfile::tempdir().unwrap();
+        crate::state::TEST_PACKAGE_CACHE
+            .scope(cache.path().to_path_buf(), async {
+                let up = daemon.up(Some(&path), None, "first".into()).await.unwrap();
+                assert_eq!(up.status, OpStatus::Ok, "{up:?}");
+                let (a, b) = (pid_of(&root, "a"), pid_of(&root, "b"));
+                assert_eq!(label_of(&root, "a"), "v1");
+
+                write("v2", "v1");
+                let up = daemon.up(Some(&path), None, "edit".into()).await.unwrap();
+                assert_eq!(up.status, OpStatus::Ok, "{up:?}");
+                assert!(up.changed, "{up:?}");
+                assert_ne!(pid_of(&root, "a"), a, "a did not restart");
+                assert_eq!(label_of(&root, "a"), "v2");
+                assert!(!crate::process::is_running(a), "the old a still runs");
+                assert_eq!(pid_of(&root, "b"), b, "b restarted");
+                assert!(crate::process::is_running(b));
+                let a = pid_of(&root, "a");
+
+                // Compose now holds the edited file: the same file again changes nothing.
+                let up = daemon.up(Some(&path), None, "again".into()).await.unwrap();
+                assert_eq!(up.status, OpStatus::Ok, "{up:?}");
+                assert!(!up.changed, "{up:?}");
+                assert_eq!((pid_of(&root, "a"), pid_of(&root, "b")), (a, b));
+
+                // A restart of one worker starts the declaration Compose holds, as before.
+                write("v3", "v1");
+                let restarted = daemon
+                    .restart(Some(&path), Some("a"), "restart-a".into())
+                    .await
+                    .unwrap();
+                assert!(!restarted.is_failed(), "{restarted:?}");
+                assert_ne!(pid_of(&root, "a"), a, "a did not restart");
+                assert_eq!(label_of(&root, "a"), "v2", "a restart applied the edit");
+                let a = pid_of(&root, "a");
+
+                // An `up` of one container restarts only what it starts: `b` depends on `a`, so
+                // it keeps its previous declaration until an `up` that starts it.
+                write("v3", "v2");
+                let up = daemon
+                    .up(Some(&path), Some("a"), "up-a".into())
+                    .await
+                    .unwrap();
+                assert_eq!(up.status, OpStatus::Ok, "{up:?}");
+                assert_ne!(pid_of(&root, "a"), a, "a did not restart");
+                assert_eq!(label_of(&root, "a"), "v3");
+                assert_eq!(pid_of(&root, "b"), b, "b restarted");
+                assert_eq!(label_of(&root, "b"), "v1");
+                let a = pid_of(&root, "a");
+
+                let up = daemon.up(Some(&path), None, "up-all".into()).await.unwrap();
+                assert_eq!(up.status, OpStatus::Ok, "{up:?}");
+                assert_eq!(pid_of(&root, "a"), a, "a restarted again");
+                assert_ne!(pid_of(&root, "b"), b, "b did not restart");
+                assert_eq!(label_of(&root, "b"), "v2");
+            })
+            .await;
+        daemon.shutdown().await;
+    }
+
+    /// F5: a file that does not load, and a change that is the whole project's, are refused
+    /// before anything stops: every worker keeps its process and Compose keeps the file it held.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn up_refuses_an_edit_it_cannot_apply_before_it_stops_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("worker-compose.yaml");
+        let valid = label_project(&root, "", &[("a", "", "v1"), ("b", "a", "v1")]);
+        std::fs::write(&path, &valid).unwrap();
+        let daemon = connected_daemon("up-refuses-edit", pid_engine(&root).await).await;
+        let cache = tempfile::tempdir().unwrap();
+        crate::state::TEST_PACKAGE_CACHE
+            .scope(cache.path().to_path_buf(), async {
+                let up = daemon.up(Some(&path), None, "first".into()).await.unwrap();
+                assert_eq!(up.status, OpStatus::Ok, "{up:?}");
+                let pids = || (pid_of(&root, "a"), pid_of(&root, "b"));
+                let before = pids();
+                let project = daemon.loaded_project(&path).await.unwrap();
+                let held = || async {
+                    project.held_file().await.containers["a"]
+                        .environment
+                        .clone()
+                };
+
+                // a changes, but b names a worker the file does not declare.
+                let unknown = label_project(&root, "", &[("a", "", "v2"), ("b", "missing", "v1")]);
+                // Not YAML.
+                let broken = format!("{}\n  : [\n", label_project(&root, "", &[("a", "", "v2")]));
+                // The project namespace moves.
+                let moved = label_project(
+                    &root,
+                    "namespace: other\n",
+                    &[("a", "", "v2"), ("b", "a", "v1")],
+                );
+                for (text, code) in [
+                    (unknown, "UNKNOWN_DEPENDENCY"),
+                    (broken, "INVALID_COMPOSE_FILE"),
+                    (moved, "PROJECT_RESTART_REQUIRED"),
+                ] {
+                    std::fs::write(&path, &text).unwrap();
+                    let error = daemon
+                        .up(Some(&path), None, "edit".into())
+                        .await
+                        .expect_err("the edit was applied");
+                    assert_eq!(error.code(), code, "{error}");
+                    if code == "PROJECT_RESTART_REQUIRED" {
+                        assert!(error.to_string().contains("compose::restart"), "{error}");
+                    }
+                    assert_eq!(pids(), before, "a worker stopped");
+                    assert!(crate::process::is_running(before.0));
+                    assert!(crate::process::is_running(before.1));
+                    assert_eq!(held().await["LABEL"], "v1");
+                }
+            })
+            .await;
+        daemon.shutdown().await;
+    }
+
+    /// F5: `compose::up` starts a worker that is new in the file, and removes one the file no
+    /// longer declares, as `compose::remove` does. A worker that did not change keeps running.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn up_starts_a_new_worker_and_removes_one_the_file_no_longer_declares() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("worker-compose.yaml");
+        std::fs::write(
+            &path,
+            label_project(&root, "", &[("a", "", "v1"), ("b", "a", "v1")]),
+        )
+        .unwrap();
+        let daemon = connected_daemon("up-adds-removes", pid_engine(&root).await).await;
+        let cache = tempfile::tempdir().unwrap();
+        crate::state::TEST_PACKAGE_CACHE
+            .scope(cache.path().to_path_buf(), async {
+                let up = daemon.up(Some(&path), None, "first".into()).await.unwrap();
+                assert_eq!(up.status, OpStatus::Ok, "{up:?}");
+                let (a, b) = (pid_of(&root, "a"), pid_of(&root, "b"));
+
+                std::fs::write(
+                    &path,
+                    label_project(&root, "", &[("a", "", "v1"), ("c", "a", "v1")]),
+                )
+                .unwrap();
+                let up = daemon.up(Some(&path), None, "edit".into()).await.unwrap();
+                assert_eq!(up.status, OpStatus::Ok, "{up:?}");
+                assert_eq!(pid_of(&root, "a"), a, "a restarted");
+                assert!(!crate::process::is_running(b), "the removed b still runs");
+                assert!(
+                    crate::process::is_running(pid_of(&root, "c")),
+                    "c did not start"
+                );
+                let project = daemon.loaded_project(&path).await.unwrap();
+                let listed: Vec<String> = project
+                    .status()
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|status| status.container)
+                    .collect();
+                assert_eq!(listed, ["a", "c"]);
+            })
+            .await;
+        daemon.shutdown().await;
+    }
+
+    /// F5: a required worker whose restart fails fails the `up`, and a new worker that starts
+    /// after it does not start, as after the required failure of any `up`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn up_starts_nothing_after_a_required_worker_whose_restart_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("worker-compose.yaml");
+        let head = "required_default: true\n";
+        std::fs::write(&path, label_project(&root, head, &[("a", "", "v1")])).unwrap();
+        let daemon = connected_daemon("up-required-restart", pid_engine(&root).await).await;
+        let cache = tempfile::tempdir().unwrap();
+        crate::state::TEST_PACKAGE_CACHE
+            .scope(cache.path().to_path_buf(), async {
+                let up = daemon.up(Some(&path), None, "first".into()).await.unwrap();
+                assert_eq!(up.status, OpStatus::Ok, "{up:?}");
+                std::fs::create_dir_all(root.join("b")).unwrap();
+                std::fs::write(
+                    &path,
+                    format!(
+                        "{head}startup_timeout: 5s\nstop_timeout: 100ms\ncontainers:\n  \
+                         a: {{worker: path://./a, restart: 'no', scripts: {{run: exit 3}}}}\n  \
+                         b: {{worker: path://./b, start_after: [a], scripts: {{run: echo $$$$ > \
+                         {root}/b/pid; exec sleep 60}}}}\n",
+                        root = root.display()
+                    ),
+                )
+                .unwrap();
+
+                let up = daemon.up(Some(&path), None, "edit".into()).await.unwrap();
+
+                assert_eq!(up.status, OpStatus::Failed, "{up:?}");
+                assert!(!root.join("b/pid").exists(), "b started: {up:?}");
+            })
+            .await;
         daemon.shutdown().await;
     }
 

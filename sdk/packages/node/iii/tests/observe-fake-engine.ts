@@ -88,6 +88,17 @@ export class FakeSocket extends EventEmitter {
     }
   }
 
+  /** Echo the identity of the latest actual registration, never invent one from its name. */
+  publicationId(id: string): string {
+    const token = this.framesOf('registerfunction').reverse().find((frame) => frame.id === id)?.publication_id
+    if (typeof token !== 'string') throw new Error(`No negotiated registration for ${id}`)
+    return token
+  }
+
+  accept(id: string, opts?: Parameters<typeof functionRegistered>[2]): void {
+    this.deliver({ ...functionRegistered(id, [], opts), publication_id: this.publicationId(id) })
+  }
+
   /** Delivers one engine → worker frame. */
   deliver(frame: Frame): void {
     this.emit('message', JSON.stringify(frame))

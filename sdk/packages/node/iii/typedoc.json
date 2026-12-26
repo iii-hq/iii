@@ -8,7 +8,8 @@
     "src/engine.ts",
     "src/protocol.ts",
     "src/internal.ts",
-    "src/helpers.ts"
+    "src/helpers.ts",
+    "src/fx.ts"
   ],
   "json": "api-docs.json",
   "tsconfig": "tsconfig.json",

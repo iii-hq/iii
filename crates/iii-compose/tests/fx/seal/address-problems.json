@@ -1,0 +1,89 @@
+{
+  "about": "Another scheme with no port, and values that are not addresses.",
+  "interface": {
+    "worker": "w",
+    "functions": [
+      {
+        "id": "w::c",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "connect",
+            "name": "w:C",
+            "place": {
+              "env": "C"
+            },
+            "evidence": "seen"
+          }
+        ]
+      },
+      {
+        "id": "w::d",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "get",
+            "name": "w:D",
+            "place": {
+              "env": "D"
+            },
+            "evidence": "seen"
+          }
+        ]
+      },
+      {
+        "id": "w::e",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "get",
+            "name": "w:E",
+            "place": {
+              "env": "E"
+            },
+            "evidence": "seen"
+          }
+        ]
+      }
+    ]
+  },
+  "env": {
+    "C": "amqp://CANARY.mq.example",
+    "D": "https://",
+    "E": "CANARY-host:abc"
+  },
+  "expected": {
+    "diagnostics": [
+      {
+        "code": "no_port",
+        "function": "w::c",
+        "item": 0,
+        "effect": "w:C",
+        "key": {
+          "env": "C"
+        }
+      },
+      {
+        "code": "not_an_address",
+        "function": "w::d",
+        "item": 0,
+        "effect": "w:D",
+        "key": {
+          "env": "D"
+        }
+      },
+      {
+        "code": "not_an_address",
+        "function": "w::e",
+        "item": 0,
+        "effect": "w:E",
+        "key": {
+          "env": "E"
+        }
+      }
+    ]
+  }
+}

@@ -43,10 +43,14 @@ that click. What a function returns is what its observers receive, so every list
 `{ id, code, clicked_at }` for each click. `click-streamer` runs the feed each time
 `link::record_click` runs, by observing it.
 
+The `iii.worker.yaml` of `click-streamer` has `name: click-streamer`, so `fn(announce)` defines
+`click-streamer::announce`. The name `onClick` does not make `click-streamer::on-click`, so `fn`
+takes that id as `function_id`.
+
 Create `click-streamer/src/index.ts`:
 
 ```typescript click-streamer/src/index.ts
-import { ObserveRejection, registerWorker } from "iii-sdk";
+import { fn, ObserveRejection, registerWorker } from "iii-sdk";
 import { Logger } from "@iii-dev/helpers/observability";
 
 const worker = registerWorker(process.env.III_URL ?? "ws://localhost:49134", {
@@ -58,25 +62,22 @@ type Click = { id: number; code: string; clicked_at: string };
 
 // The live feed. Each call is one click, and the click it returns is what
 // every listener receives.
-const onClick = worker.registerFunction(
-  "click-streamer::on-click",
-  async (click: Click): Promise<Click> => ({
-    id: click.id,
-    code: click.code,
-    clicked_at: click.clicked_at,
-  }),
-  {
-    description: "Runs once per recorded click. Observers receive { id, code, clicked_at }.",
-    // Only click-streamer calls the feed. Any worker may observe it.
-    private: true,
-  },
-);
+async function onClick(click: Click): Promise<Click> {
+  return { id: click.id, code: click.code, clicked_at: click.clicked_at };
+}
+
+const feed = fn(onClick, {
+  function_id: "click-streamer::on-click",
+  description: "Runs once per recorded click. Observers receive { id, code, clicked_at }.",
+  // Only click-streamer calls the feed. Any worker may observe it.
+  private: true,
+});
 
 // iii accepts every observer by default. Cap the listeners: a throw rejects
 // the new observer, and the worker that asked sees the error.
 const MAX_LISTENERS = 256;
-onClick.onObserverAdded(() => {
-  if (onClick.observers().length >= MAX_LISTENERS) {
+feed.onObserverAdded(() => {
+  if (feed.observers().length >= MAX_LISTENERS) {
     throw new ObserveRejection(
       "TOO_MANY_LISTENERS",
       "click-streamer::on-click: too many listeners",
@@ -85,10 +86,12 @@ onClick.onObserverAdded(() => {
 });
 
 // Runs each time link::record_click runs, with the click it returned as `output`.
-worker.registerFunction("click-streamer::announce", async ({ output: click }: { output: Click }) => {
+async function announce({ output: click }: { output: Click }) {
   await worker.call({ function_id: "click-streamer::on-click", payload: click });
   return null;
-});
+}
+
+fn(announce);
 worker.observe(
   { function_id: "link::record_click", capture: ["output"] },
   "click-streamer::announce",
@@ -110,34 +113,26 @@ Each part of that file has one job:
   observer is rejected.
 - **`announce` connects the feed to `link`.** It observes `link::record_click` with
   `capture: ["output"]`, so it runs after each successful call of `link::record_click` and receives
-  what that call returned as the payload's `output`. It then calls the feed with the click.
+  what that call returned as the payload's `output`. It then calls the feed with the click, with
+  `worker.call`, because the feed is a function of the same worker.
 
 ## Return the click from `link`
 
 `click-streamer::announce` receives what `link::record_click` returns, so have it return the click
 it recorded. `database::execute` returns the new row's id as `last_insert_id`; it travels with the
-click so listeners can tell a new click from one they have already counted. Replace
-`link::record_click` in `link/src/index.ts`:
+click so listeners can tell a new click from one they have already counted. Replace `recordClick` in
+`link/src/index.ts` and keep its `fn` line:
 
-```typescript link/src/index.ts {4-7,15-16}
-worker.registerFunction(
-  "link::record_click",
-  async (payload: { code: string; clicked_at: string }) => {
-    const { last_insert_id } = await worker.call<
-      { db: string; sql: string; params: string[] },
-      { last_insert_id: string | null }
-    >({
-      function_id: "database::execute",
-      payload: {
-        db: DB,
-        sql: "INSERT INTO clicks (code, clicked_at) VALUES (?, ?)",
-        params: [payload.code, payload.clicked_at],
-      },
-    });
-    // The row is committed. Observers of link::record_click receive this click.
-    return { id: Number(last_insert_id), code: payload.code, clicked_at: payload.clicked_at };
-  },
-);
+```typescript link/src/index.ts {2-6,8}
+async function recordClick(payload: { code: string; clicked_at: string }) {
+  const { last_insert_id } = await database.execute({
+    db: DB,
+    sql: "INSERT INTO clicks (code, clicked_at) VALUES (?, ?)",
+    params: [payload.code, payload.clicked_at],
+  });
+  // The row is committed. Observers of link::record_click receive this click.
+  return { id: Number(last_insert_id), code: payload.code, clicked_at: payload.clicked_at };
+}
 ```
 
 The `link` worker stays focused on links: it records the click and returns it, and `click-streamer`
@@ -157,16 +152,16 @@ number of clicks and the highest click id, so a listener knows which notificatio
 included in the total.
 
 ```typescript link/src/index.ts
-worker.registerFunction("link::click_summary", async () => {
-  const { rows } = await worker.call<
-    { db: string; sql: string },
-    { rows: Array<{ total: number; last_id: number | null }> }
-  >({
-    function_id: "database::query",
-    payload: { db: DB, sql: "SELECT COUNT(*) AS total, MAX(id) AS last_id FROM clicks" },
+async function clickSummary() {
+  const { rows } = await database.query({
+    db: DB,
+    sql: "SELECT COUNT(*) AS total, MAX(id) AS last_id FROM clicks",
   });
-  return { total: rows[0]?.total ?? 0, last_id: rows[0]?.last_id ?? 0 };
-});
+  const row = rows[0] as { total: number; last_id: number | null } | undefined;
+  return { total: row?.total ?? 0, last_id: row?.last_id ?? 0 };
+}
+
+fn(clickSummary, { function_id: "link::click_summary" });
 ```
 
 Restart Compose so it picks up the change:
@@ -181,10 +176,12 @@ The browser you build in Chapter 7 observes `click-streamer::on-click` and count
 
 A listener is any worker that observes `click-streamer::on-click`. The scaffold ships a small one
 that prints each click, commented out in `click-streamer/watch.ts`: uncomment its Ch. 5 block (a
-fully commented file runs, prints nothing and exits). The code:
+fully commented file runs, prints nothing and exits). The script runs in the `click-streamer`
+folder, and its own name is `click-watcher`, so `fn` takes the id as `function_id`. It calls
+`link::click_summary` with `worker.call`, because the project has no library for `link`. The code:
 
 ```typescript click-streamer/watch.ts
-import { registerWorker } from "iii-sdk";
+import { fn, registerWorker } from "iii-sdk";
 
 const worker = registerWorker(process.env.III_URL ?? "ws://127.0.0.1:49134", {
   workerName: "click-watcher",
@@ -194,10 +191,12 @@ const worker = registerWorker(process.env.III_URL ?? "ws://127.0.0.1:49134", {
 
 type Click = { id: number; code: string; clicked_at: string };
 
-worker.registerFunction("click-watcher::print", async ({ output: click }: { output: Click }) => {
+async function print({ output: click }: { output: Click }) {
   console.log(`click #${click.id}: ${click.code} at ${click.clicked_at}`);
   return null;
-});
+}
+
+fn(print, { function_id: "click-watcher::print" });
 
 // Observe first, then read the total, so no click falls between the two.
 // capture: ["output"] hands click-watcher::print the click the feed returned, as `output`.
@@ -214,10 +213,10 @@ console.log(`watching clicks, ${summary.total} recorded so far`);
 
 `ready()` resolves once the observer is active, so every click after that line reaches the watcher.
 
-Run it from the `click-streamer` folder and leave it running:
+Run it from the `click-streamer` folder with Node 22.18 or later, and leave it running:
 
 ```bash
-cd click-streamer && npm install && npx tsx watch.ts
+cd click-streamer && npm install && node watch.ts
 ```
 
 In a second terminal, create a few links and follow each:

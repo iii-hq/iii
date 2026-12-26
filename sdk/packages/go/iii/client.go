@@ -60,7 +60,7 @@ type Client struct {
 	// outbound carries connection-AGNOSTIC frames (registrations + offline-buffered
 	// invokes) to the single writer goroutine. It is shared across the client's lifetime
 	// and its contents are meant to (re)send on whichever connection is live.
-	outbound chan []byte
+	outbound chan outboundFrame
 
 	// reply is the per-connection channel for connection-SCOPED frames (pong,
 	// InvocationResult, observer acks, reports, calls through an observer): frames that
@@ -84,7 +84,8 @@ type Client struct {
 	// observeOut carries observe / unobserve frames stamped with the connection they
 	// are meant for; the writer drops (or, for an unobserve, re-routes) a frame of
 	// another connection.
-	observeOut chan observeFrame
+	observeOut   chan observeFrame
+	observeSpace chan struct{} // wakes a pump waiting for room in observeOut
 
 	mu    sync.Mutex
 	state ConnectionState
@@ -93,7 +94,8 @@ type Client struct {
 	// a Shutdown out of time uses it to end the close handshake at once. Set and cleared
 	// with conn.
 	connCancel context.CancelFunc
-	writerWG   sync.WaitGroup
+	writerDone <-chan struct{}
+	replayDone <-chan struct{}
 
 	// workerID/reattachToken are the engine-assigned identity from the last
 	// WorkerRegistered frame, presented back via a Reattach frame on reconnect so
@@ -127,10 +129,29 @@ type Client struct {
 	// will be delivered on. Guarded by mu.
 	pending map[uuid.UUID]chan invocationOutcome
 
-	// offline buffers invoke/result frames sent while disconnected; flushed after
-	// registrations on reconnect. Registration frames are NOT buffered here: they are
-	// replayed from the registries above. Mirrors the Node SDK's messagesToSend.
-	offline [][]byte
+	// offline buffers invoke frames sent while disconnected, and calls to this worker's
+	// own functions made before the connection's WorkerRegistered. On connect the
+	// others go out; these wait for WorkerRegistered and follow the registrations.
+	// Registration frames are NOT buffered here: they are replayed from the
+	// registries above. Mirrors the Node SDK's messagesToSend.
+	offline []offlineFrame
+	// helloFrames are the ordinary registrations of connection helloEpoch's
+	// WorkerRegistered and the calls held for them, guarded by mu. The writer
+	// writes them before any other frame; helloPending says some are waiting.
+	helloFrames  []observeFrame
+	helloEpoch   uint64
+	helloPending atomic.Bool
+	helloReady   chan struct{} // wakes the writer for helloFrames
+
+	// Policy call admission and pending function changes, guarded by mu. Enqueueing
+	// frames also holds observeMu, which serializes lifecycle changes and replay.
+	heldPolicyInvokes  []*orderedInvoke
+	orderedInvokes     int
+	callSeq            uint64                          // admission order of calls in the namespace
+	functionOrder      map[string]int                  // current epoch; outstanding FIFO frames per ID
+	publishedFunctions map[string]*functionPublication // current queued or sent attempt
+	publicationByToken map[string]*functionPublication // negotiated attempts on this socket
+	publicationByID    map[string]*functionPublication // effective IDs learned from receipts
 
 	// Unpublished sockets stop immediately on shutdown; live sockets may still flush.
 	setupCtx  context.Context
@@ -221,6 +242,12 @@ type Client struct {
 	connStateDelivering bool
 	// otel is the client's OpenTelemetry pipeline (otel_client.go).
 	otel otelState
+
+	// iface is the interface.json of the worker (iii fx), read once in New.
+	iface *fxInterface
+	// fx is the resolved worker registration configuration, immutable after New.
+	fx          *workerFx
+	fxOptionErr error // invalid input supplied to WithFx
 }
 
 // Handler is a registered function's implementation. data is the raw JSON the engine
@@ -233,14 +260,19 @@ type Client struct {
 // signature (so adding it is non-breaking): read it with [MetadataFromContext].
 type Handler func(ctx context.Context, data json.RawMessage) (any, error)
 
-// RegisterFunctionOptions configures a function registration. The zero value preserves
-// the default registration shape. [FunctionOptions] is the same type.
+// RegisterFunctionOptions configures a function registration, and a function defined
+// with [Fn]. The zero value preserves the default registration shape. [FunctionOptions]
+// is the same type.
 //
 // ArgsFormat, Private and Observable false need an engine with observe.v2, as a match or
 // deliver hook does: against an older one the function stays unregistered, and the SDK
 // logs UNSUPPORTED once. What the worker does when the function is observed is set with
 // hooks ([FunctionRef.OnObserverAdded] and its siblings).
 type RegisterFunctionOptions struct {
+	// FunctionID sets the id of a function defined with [Fn], in place of the id that Fn
+	// infers. A registration call takes its id as an argument: there FunctionID must be
+	// empty or that id.
+	FunctionID string
 	// Metadata is arbitrary JSON attached to the function registration. It is stored
 	// with the function and is distinct from the per-invocation metadata passed to
 	// handlers.
@@ -248,20 +280,23 @@ type RegisterFunctionOptions struct {
 	// LocalDispatch false keeps every Call of this function on the engine path; nil or
 	// true lets Call run it in-process once the engine confirms it (see [Client.Call]:
 	// observers see snapshots of the payload and metadata taken at call start, and a
-	// handler may outlive a caller whose deadline passed).
+	// handler may outlive a caller whose deadline passed). Function policy (a bound or
+	// a marked request schema) always requires routing through the engine.
 	LocalDispatch *bool
 	// Description is a human/LLM-readable summary of the function, sent as
 	// "description" and surfaced by engine::functions::list and
 	// engine::functions::info. Empty omits it.
 	Description string
 	// RequestFormat is the JSON Schema of the function's request, sent as
-	// "request_format". It must be valid JSON; nil omits it. With
-	// [RegisterFunctionTyped] it replaces the schema inferred from Req.
+	// "request_format". It must be valid JSON. With [RegisterFunctionTyped] and [Fn] it
+	// replaces the schema inferred from Req. nil takes the schema inferred from Req, else
+	// the "request" of the function's entry in interface.json, else omits it.
 	RequestFormat json.RawMessage
 	// ResponseFormat is the JSON Schema of the function's response, sent as
 	// "response_format": the handler's return value, which is what observers observe.
-	// It must be valid JSON; nil omits it. With [RegisterFunctionTyped] it replaces the
-	// schema inferred from Resp.
+	// It must be valid JSON. With [RegisterFunctionTyped] and [Fn] it replaces the
+	// schema inferred from Resp. nil takes the schema inferred from Resp, else the
+	// "response" of the function's entry in interface.json, else omits it.
 	ResponseFormat json.RawMessage
 	// ArgsFormat is the JSON Schema of the observers' args, sent as "args_format": the
 	// engine validates every observer's args against it (INVALID_ARGS), and refuses a
@@ -300,8 +335,9 @@ type RegisterFunctionOptions struct {
 	// in it records nothing, and the call proceeds. What is still recorded is as for
 	// TracePayloads. Admit what is known to be safe rather than exclude what is not, so
 	// an input that names nothing records nothing. It runs on the dispatch path of every
-	// recorded call, concurrently for concurrent calls: keep it cheap, with no I/O. Set
-	// at most one of TracePayloads and TracePayloadsWhen.
+	// recorded call, concurrently for concurrent calls: keep it cheap, with no I/O. It
+	// gets no context, so it must only look at its input and must not call a function.
+	// Set at most one of TracePayloads and TracePayloadsWhen.
 	TracePayloadsWhen func(input json.RawMessage) bool
 }
 
@@ -326,6 +362,9 @@ func resolveRegisterFunctionOptions(name, id string, opts []RegisterFunctionOpti
 	if len(opts) > 1 {
 		return RegisterFunctionOptions{}, fmt.Errorf("iii: %s(%q): expected at most one RegisterFunctionOptions, got %d", name, id, len(opts))
 	}
+	if opts[0].FunctionID != "" && opts[0].FunctionID != id {
+		return RegisterFunctionOptions{}, fmt.Errorf("iii: %s(%q): FunctionID %q is not the id", name, id, opts[0].FunctionID)
+	}
 	return opts[0], nil
 }
 
@@ -333,6 +372,7 @@ type registeredFunction struct {
 	message *RegisterFunctionMessage
 	handler Handler
 	observe *functionObservers
+	policy  bool // bound or marked request schema; requires socket negotiation
 	// tracePayloads decides from a call's input whether its payloads are recorded on
 	// the call's span (RegisterFunctionOptions.TracePayloads); nil: all of them.
 	tracePayloads func(json.RawMessage) bool
@@ -429,28 +469,39 @@ func WithNamespace(namespace string) Option {
 // means [EngineURLFromEnv]: III_URL when set, else DefaultEngineURL. It does not
 // connect; call [Client.Connect] to start the connection lifecycle, or use
 // [RegisterWorker] to create and connect in one step.
+//
+// New reads III_FX once. A nonempty value must be a JSON object with a grade
+// "ceiling", dispatch "tiers", or both. [WithFx] can also supply tiers. The
+// client fails at once and never dials if either source is invalid:
+// [Client.Connect] returns the reason and [Client.FatalError] reports it.
 func New(url string, opts ...Option) *Client {
 	if url == "" {
 		url = EngineURLFromEnv()
 	}
 	c := &Client{
-		url:               url,
-		reconnect:         DefaultReconnectConfig(),
-		keepaliveInterval: 20 * time.Second,
-		keepaliveTimeout:  60 * time.Second,
-		name:              defaultWorkerName(),
-		outbound:          make(chan []byte, 64),
-		observeOut:        make(chan observeFrame, 64),
-		state:             StateDisconnected,
-		functions:         map[string]registeredFunction{},
-		functionHooks:     map[string]*observerHooks{},
-		hookIDWarned:      map[string]bool{},
-		hookQueues:        map[string]*hookQueue{},
-		pending:           map[uuid.UUID]chan invocationOutcome{},
-		shutdown:          make(chan struct{}),
-		connected:         make(chan struct{}),
-		failed:            make(chan struct{}),
-		fatal:             make(chan struct{}),
+		url:                url,
+		reconnect:          DefaultReconnectConfig(),
+		keepaliveInterval:  20 * time.Second,
+		keepaliveTimeout:   60 * time.Second,
+		name:               defaultWorkerName(),
+		outbound:           make(chan outboundFrame, 64),
+		observeOut:         make(chan observeFrame, 64),
+		observeSpace:       make(chan struct{}, 1),
+		helloReady:         make(chan struct{}, 1),
+		state:              StateDisconnected,
+		functions:          map[string]registeredFunction{},
+		functionOrder:      map[string]int{},
+		publishedFunctions: map[string]*functionPublication{},
+		publicationByToken: map[string]*functionPublication{},
+		publicationByID:    map[string]*functionPublication{},
+		functionHooks:      map[string]*observerHooks{},
+		hookIDWarned:       map[string]bool{},
+		hookQueues:         map[string]*hookQueue{},
+		pending:            map[uuid.UUID]chan invocationOutcome{},
+		shutdown:           make(chan struct{}),
+		connected:          make(chan struct{}),
+		failed:             make(chan struct{}),
+		fatal:              make(chan struct{}),
 
 		engineFeatures:    map[string]bool{},
 		observers:         map[string]*ObserverHandle{},
@@ -463,8 +514,6 @@ func New(url string, opts ...Option) *Client {
 	c.setupCtx, c.stopSetup = context.WithCancel(context.Background())
 	c.lifeCtx, c.lifeCancel = context.WithCancel(context.Background())
 	c.reporter = newReporter(c, defaultReporterLimits)
-	// A stream received outside any call binds to the only client alive (streams.go).
-	addLiveClient(c)
 	for _, opt := range opts {
 		opt(c)
 	}
@@ -472,6 +521,30 @@ func New(url string, opts ...Option) *Client {
 	// name embedded in worker code cannot hide the process from the supervisor.
 	if managedName := os.Getenv("III_WORKER_NAME"); managedName != "" {
 		c.name = managedName
+	}
+	// Validate both sources before resolving precedence or starting the lifecycle.
+	fx, err := parseFxEnv(os.Getenv(fxEnv))
+	if err == nil {
+		err = c.fxOptionErr
+	}
+	if err != nil {
+		err = fmt.Errorf("iii: %w", err)
+		log.Print(err)
+		c.failFatally(err)
+	} else if fx != nil {
+		if c.fx != nil {
+			if len(fx.Tiers) != 0 {
+				log.Print(`iii: III_FX "tiers" take precedence over WithFx tiers`)
+			} else {
+				fx.Tiers = c.fx.Tiers
+			}
+		}
+		c.fx = fx
+	}
+	iface, warning := interfaceFromEnv()
+	c.iface = iface
+	if warning != "" {
+		log.Print("iii: " + warning)
 	}
 	if c.namespaceSet {
 		// Refused rather than read as absent, and refused here so nothing is
@@ -494,6 +567,10 @@ func New(url string, opts ...Option) *Client {
 			c.namespace = managed
 		}
 	}
+	// A stream received outside any call binds to the only client alive (streams.go).
+	// The client joins the process and takes the functions defined with Fn in one
+	// step, so a definition made meanwhile registers on it once (fn.go).
+	joinProcess(c)
 	return c
 }
 
@@ -607,6 +684,7 @@ func registerFunctionMessage(name, id string, cfg RegisterFunctionOptions) (*Reg
 		{"RequestFormat", cfg.RequestFormat},
 		{"ResponseFormat", cfg.ResponseFormat},
 		{"ArgsFormat", cfg.ArgsFormat},
+		{"Metadata", cfg.Metadata},
 	} {
 		if len(format.data) > 0 && !json.Valid(format.data) {
 			return nil, fmt.Errorf("iii: %s(%q): %s must contain valid JSON", name, id, format.field)
@@ -617,7 +695,7 @@ func registerFunctionMessage(name, id string, cfg RegisterFunctionOptions) (*Reg
 		RequestFormat:  bytes.Clone(cfg.RequestFormat),
 		ResponseFormat: bytes.Clone(cfg.ResponseFormat),
 		ArgsFormat:     bytes.Clone(cfg.ArgsFormat),
-		Metadata:       cfg.Metadata,
+		Metadata:       bytes.Clone(cfg.Metadata),
 		Private:        cfg.Private,
 	}
 	if cfg.Description != "" {
@@ -643,11 +721,37 @@ func (c *Client) storeFunction(name, id string, msg *RegisterFunctionMessage, ha
 	if err != nil {
 		return nil, err
 	}
-	if _, err := prepareJSON(msg); err != nil {
+	// iii fx: the function's entry of interface.json, the only source of
+	// Effects, and the last source of the schemas. A reconnect sends this same
+	// message again.
+	effects, warning := c.iface.effects(id)
+	if warning != "" {
+		log.Print("iii: " + warning)
+	}
+	msg.Effects = effects
+	request, response := c.iface.schemas(id)
+	if len(msg.RequestFormat) == 0 {
+		msg.RequestFormat = request
+	}
+	if len(msg.ResponseFormat) == 0 {
+		msg.ResponseFormat = response
+	}
+	frame, err := prepareJSON(msg)
+	if err != nil {
 		return nil, err
 	}
+	// After the hello of an engine with fx.publication.v1 this frame goes out only
+	// with a publication_id: it must fit with one.
+	if _, err := publicationFrame(frame, uuid.Nil.String()); err != nil {
+		return nil, err
+	}
+	policy := len(msg.Bound) != 0 || hasFunctionRefSchema(msg.RequestFormat)
+	// Policy-bearing functions must reach the engine to check their input contract.
 	// A function without a local handler (RegisterHTTPFunction) never runs in-process.
-	localDispatch := handler != nil && (cfg.LocalDispatch == nil || *cfg.LocalDispatch)
+	if policy && msg.Invocation != nil {
+		return nil, errors.New("iii: function policy requires a worker handler")
+	}
+	localDispatch := !policy && handler != nil && (cfg.LocalDispatch == nil || *cfg.LocalDispatch)
 	observe := newFunctionObservers(c, id, localDispatch, msg.Private)
 	// No observer of the function is acked before this call returns: its hook queue
 	// waits for the return from before the function is visible, so also when a
@@ -655,20 +759,33 @@ func (c *Client) storeFunction(name, id string, msg *RegisterFunctionMessage, ha
 	registered := make(chan struct{})
 	defer close(registered)
 	observe.enqueue(func() { <-registered })
+	// Insertion and ordered publication must be atomic with call admission and replay.
+	c.observeMu.Lock()
 	c.mu.Lock()
 	if _, exists := c.functions[id]; exists {
 		c.mu.Unlock()
+		c.observeMu.Unlock()
 		return nil, fmt.Errorf("iii: %s(%q): function id already registered", name, id)
 	}
-	fn := registeredFunction{message: msg, handler: handler, observe: observe, tracePayloads: tracePayloads}
+	fn := registeredFunction{message: msg, handler: handler, observe: observe, policy: policy, tracePayloads: tracePayloads}
 	c.functions[id] = fn
+	if policy {
+		c.promoteOfflineLocked(fn)
+	}
 	c.observeByID.Store(id, observe)
 	if h := c.functionHooks[id]; h != nil {
 		// before the registration is sent: no call reaches the function without them
 		observe.installHooks(h)
 	}
+	sendOrdinary, feature, warn := c.publishFunctionLocked(fn, frame)
 	c.mu.Unlock()
-	c.sendFunction(fn)
+	c.observeMu.Unlock()
+	if warn {
+		logUnsupported(id, feature)
+	}
+	if sendOrdinary.data != nil {
+		c.sendOrdinaryRegistration(sendOrdinary)
+	}
 	if hook := c.beforeRegisterReturn; hook != nil {
 		hook(id)
 	}
@@ -687,30 +804,44 @@ func (c *Client) needsV2Locked(fn registeredFunction) bool {
 	return h != nil && (h.match != nil || h.deliver != nil)
 }
 
-// sendFunction sends a registration on the live connection, or leaves it to the next
-// connection's replay. A function that needs observe.v2 waits for WorkerRegistered, and
-// stays unregistered (UNSUPPORTED, logged once) when the engine lacks observe.v2.
-func (c *Client) sendFunction(fn registeredFunction) {
-	c.mu.Lock()
-	if c.state != StateConnected {
-		c.mu.Unlock()
-		return
+// missingFunctionFeatureLocked returns the missing feature that blocks registration.
+// The caller holds mu and has observed WorkerRegistered on this connection.
+func (c *Client) missingFunctionFeatureLocked(fn registeredFunction) string {
+	if fn.policy && !c.engineFeatures[featureFXFunctionPolicy] {
+		return featureFXFunctionPolicy
 	}
-	needsV2 := c.needsV2Locked(fn)
-	if needsV2 && !c.registeredOnConnection {
-		c.mu.Unlock()
-		return // onWorkerRegistered sends it
+	if fn.policy && !c.engineFeatures[featureFXPublication] {
+		return featureFXPublication
 	}
-	unsupported := needsV2 && !c.engineFeatures[FeatureObserveV2]
-	warn := unsupported && c.markUnsupportedLocked(fn)
-	c.mu.Unlock()
-	if warn {
-		logUnsupported(fn.message.ID)
+	if c.needsV2Locked(fn) && !c.engineFeatures[FeatureObserveV2] {
+		return FeatureObserveV2
 	}
-	if !unsupported {
-		// registration frames are not buffered: the replay on reconnect covers them
-		c.sendRegistration(fn.message)
+	return ""
+}
+
+// publishFunctionLocked queues an ordered registration or asks the caller to send
+// an ordinary registration after releasing observeMu and mu. Before this
+// connection's WorkerRegistered nothing goes out: onWorkerRegistered sends it.
+func (c *Client) publishFunctionLocked(fn registeredFunction, frame []byte) (ordinary outboundFrame, feature string, warn bool) {
+	if c.terminating || c.state != StateConnected || !c.registeredOnConnection {
+		return ordinary, "", false
 	}
+	if feature := c.missingFunctionFeatureLocked(fn); feature != "" {
+		return ordinary, feature, c.markUnsupportedLocked(fn)
+	}
+	id := fn.message.ID
+	if c.publishedFunctions[id] != nil {
+		return ordinary, "", false
+	}
+	p, frame := c.recordPublicationLocked(fn, frame)
+	if p == nil {
+		return ordinary, "", false
+	}
+	if fn.policy || c.functionOrder[id] != 0 || c.needsV2Locked(fn) {
+		c.queueFunctionFrameLocked(id, observeFrame{data: frame, publication: p})
+		return ordinary, "", false
+	}
+	return outboundFrame{data: frame, epoch: c.epoch, publication: p}, "", false
 }
 
 // markUnsupportedLocked records that fn stays unregistered on the current connection,
@@ -726,7 +857,11 @@ func (c *Client) markUnsupportedLocked(fn registeredFunction) bool {
 	return true
 }
 
-func logUnsupported(functionID string) {
+func logUnsupported(functionID, feature string) {
+	if feature == featureFXPublication || feature == featureFXFunctionPolicy {
+		log.Printf("iii: UNSUPPORTED: function %q has a bound or a marked request schema; it stays unregistered until the worker connects to an engine with %s", functionID, feature)
+		return
+	}
 	log.Printf("iii: UNSUPPORTED: function %q declares args_format, private or observable: false, or sets OnObservationMatch or OnObservationDeliver, "+
 		"which need an engine with observe.v2; it stays unregistered until the worker connects to one", functionID)
 }
@@ -736,36 +871,44 @@ func logUnsupported(functionID string) {
 // unregisters it (UNSUPPORTED), and removing the one that kept a function unregistered
 // registers it.
 func (c *Client) reconsiderRegistration(functionID string) {
+	c.observeMu.Lock()
 	c.mu.Lock()
 	fn, ok := c.functions[functionID]
-	if !ok || c.state != StateConnected || !c.registeredOnConnection || c.engineFeatures[FeatureObserveV2] {
+	epoch := c.epoch
+	if !ok || !c.registeredLocked(epoch) || c.engineFeatures[FeatureObserveV2] || (fn.policy && (!c.engineFeatures[featureFXFunctionPolicy] || !c.engineFeatures[featureFXPublication])) {
 		c.mu.Unlock()
+		c.observeMu.Unlock()
 		return
 	}
 	needsV2 := c.needsV2Locked(fn)
-	fn.observe.mu.Lock()
-	unsupportedHere := fn.observe.unsupportedEpoch == int64(c.epoch)
-	fn.observe.mu.Unlock()
+	unsupportedHere := fn.observe.heldOn(epoch)
 	warn := false
+	var ordinary outboundFrame
 	switch {
 	case needsV2 && !unsupportedHere:
 		warn = c.markUnsupportedLocked(fn)
+		ordinary = c.withdrawFunctionLocked(fn)
 	case !needsV2 && unsupportedHere:
-		fn.observe.mu.Lock()
-		fn.observe.unsupportedEpoch = -1
-		fn.observe.mu.Unlock()
+		if frame, err := prepareJSON(fn.message); err == nil {
+			fn.observe.mu.Lock()
+			fn.observe.unsupportedEpoch = -1
+			fn.observe.mu.Unlock()
+			if send, _, _ := c.publishFunctionLocked(fn, frame); send.data != nil {
+				ordinary = send
+			}
+		}
 	}
 	c.mu.Unlock()
-	switch {
-	case needsV2 && !unsupportedHere:
+	c.observeMu.Unlock()
+	if needsV2 && !unsupportedHere {
 		if warn {
-			logUnsupported(functionID)
+			logUnsupported(functionID, FeatureObserveV2)
 		}
 		fn.observe.release()
 		c.reporter.discardFunction(functionID)
-		c.sendUnregistration(&UnregisterFunctionMessage{ID: functionID})
-	case !needsV2 && unsupportedHere:
-		c.sendRegistration(fn.message)
+	}
+	if ordinary.data != nil {
+		c.sendOrdinaryRegistration(ordinary)
 	}
 }
 
@@ -891,6 +1034,22 @@ const maxLocalDepth = 64
 // still counted and delivered. A handler that can block for long should honor its ctx
 // (cancelled on Close), or opt out with [RegisterFunctionOptions].LocalDispatch.
 func (c *Client) Call(ctx context.Context, req CallRequest) (json.RawMessage, error) {
+	deadline := time.Now().Add(c.callTimeout(req.Timeout))
+	parent := invocationFrom(ctx)
+	hasFX := parent != nil && parent.fx != nil
+	if hasFX {
+		c.mu.Lock()
+		valid := parent.fx.owner == c && c.registeredLocked(parent.fx.epoch) && c.engineFeatures[featureFXContext]
+		c.mu.Unlock()
+		if !valid {
+			release(req.payload())
+			return nil, errFXConnection
+		}
+		if err := ctx.Err(); err != nil {
+			release(req.payload())
+			return nil, err
+		}
+	}
 	// JSON null metadata is no metadata, local or routed (decision 54).
 	req.Metadata = presentMetadata(req.Metadata)
 	// Streams: refused in an enqueued call, sent once, never in metadata. Checked the
@@ -905,14 +1064,13 @@ func (c *Client) Call(ctx context.Context, req CallRequest) (json.RawMessage, er
 	// Received refs the payload passes on as raw JSON are the callee's now: their guards
 	// leave them alone. Only a call that passed every check gets them.
 	markTransferred(req.payload())
-	// The call's timeout bounds its wait for the sinks it passes, too.
-	deadline := time.Now().Add(c.callTimeout(req.Timeout))
 	if req.Observer != nil {
 		return c.callThroughObserver(ctx, req, deadline)
 	}
 	namespace := invocationNamespace(req.FunctionID, req.Namespace, c.namespace)
-	if req.Dispatch != DispatchRemote && (req.Action == nil || req.Action.Type != "enqueue") {
-		if parent := invocationFrom(ctx); parent == nil || parent.localDepth < maxLocalDepth {
+	// Only the engine can apply the inherited effect scope to the next function.
+	if !hasFX && req.Dispatch != DispatchRemote && (req.Action == nil || req.Action.Type != "enqueue") {
+		if parent == nil || parent.localDepth < maxLocalDepth {
 			if fn, st, ok := c.localTarget(req.FunctionID, namespace); ok {
 				return c.invokeLocal(ctx, fn, st, req, deadline)
 			}
@@ -925,8 +1083,11 @@ func (c *Client) Call(ctx context.Context, req CallRequest) (json.RawMessage, er
 // takes its place, and the call returns once every sink it passed got its stream, by
 // deadline. A void call does not wait: its pumps run on their own. The refs in the
 // result are tracked, so a stream unmarshalled from it is bound to c.
-func (c *Client) callRemote(ctx context.Context, req CallRequest, namespace string, activation *Activation, deadline time.Time) (json.RawMessage, error) {
+func (c *Client) callRemote(ctx context.Context, req CallRequest, namespace string, activation *Activation, settleDeadline time.Time) (json.RawMessage, error) {
 	detach := req.Action != nil && req.Action.Type == "void"
+	// Stream setup may yield to a replacement of the registration. Keep the
+	// policy definition selected before preparing the payload.
+	policy := c.ownedPolicy(req.FunctionID, namespace, activation)
 	payload, started, err := c.prepareStreams(ctx, req.payload())
 	if err != nil {
 		return nil, err
@@ -934,8 +1095,11 @@ func (c *Client) callRemote(ctx context.Context, req CallRequest, namespace stri
 	if started != nil {
 		req.Payload, req.Data = payload, nil
 	}
-	res, err := c.invokeRemote(ctx, req, namespace, activation)
-	if res, err = started.settle(ctx, res, err, detach, deadline); err != nil {
+	// Enqueue and result wait share a budget that starts after stream preparation.
+	sendCtx, cancel := context.WithTimeoutCause(ctx, c.callTimeout(req.Timeout), ErrTimeout)
+	defer cancel()
+	res, err := c.invokeRemote(sendCtx, req, namespace, activation, policy, started)
+	if res, err = started.settle(ctx, res, err, detach, settleDeadline); err != nil {
 		return nil, err
 	}
 	c.trackResult(res)
@@ -987,10 +1151,9 @@ func (c *Client) callThroughObserver(ctx context.Context, req CallRequest, deadl
 
 // invokeRemote is the routed path: an InvokeFunction through the engine. Inside a
 // handler (ctx), and when the engine supports observe, it carries caller and
-// observe_depth. activation marks a call through an observer: it goes on the current
-// connection's own channel, behind the observer acks sent on it, and fails with
-// ErrNotConnected without one.
-func (c *Client) invokeRemote(ctx context.Context, req CallRequest, namespace string, activation *Activation) (json.RawMessage, error) {
+// observe_depth. Observer activations and inherited FX are scoped to a socket and
+// cannot be buffered for reconnect.
+func (c *Client) invokeRemote(ctx context.Context, req CallRequest, namespace string, activation *Activation, policy policyTarget, started *pumps) (json.RawMessage, error) {
 	// The engine refused this worker for good: nothing reaches it.
 	if err := c.FatalError(); err != nil {
 		return nil, err
@@ -1005,36 +1168,38 @@ func (c *Client) invokeRemote(ctx context.Context, req CallRequest, namespace st
 	if inv := invocationFrom(ctx); inv != nil && c.engineSupportsObserve() {
 		caller, depth = callerFor(inv), inv.observeDepth
 	}
-	send := func(frame []byte) bool {
-		c.enqueueOutbound(frame)
-		return true
-	}
+	var epoch *uint64
 	if activation != nil {
-		epoch := c.currentEpoch()
-		send = func(frame []byte) bool { return c.sendOnEpoch(epoch, frame) }
+		current := c.currentEpoch()
+		epoch = &current
 	}
-
+	var fx *string
+	if inv := invocationFrom(ctx); inv != nil && inv.fx != nil {
+		if inv.fx.owner != c {
+			return nil, errFXConnection
+		}
+		fx, epoch = &inv.fx.ref, &inv.fx.epoch
+	}
+	msg := &InvokeFunctionMessage{
+		FunctionID:   req.FunctionID,
+		Data:         data,
+		Metadata:     req.Metadata,
+		Action:       req.Action,
+		Traceparent:  tc.traceparent,
+		Baggage:      tc.baggage,
+		Namespace:    namespace,
+		Caller:       caller,
+		ObserveDepth: depth,
+		Activation:   activation,
+		FXContext:    fx,
+	}
 	// Void: fire-and-forget, no invocation_id, no pending entry, return immediately.
 	if req.Action != nil && req.Action.Type == "void" {
-		frame, err := prepareJSON(&InvokeFunctionMessage{
-			FunctionID:   req.FunctionID,
-			Data:         data,
-			Metadata:     req.Metadata,
-			Action:       req.Action,
-			Traceparent:  tc.traceparent,
-			Baggage:      tc.baggage,
-			Namespace:    namespace,
-			Caller:       caller,
-			ObserveDepth: depth,
-			Activation:   activation,
-		})
+		frame, err := prepareJSON(msg)
 		if err != nil {
 			return nil, err
 		}
-		if !send(frame) {
-			return nil, ErrNotConnected
-		}
-		return nil, nil
+		return nil, c.sendInvoke(ctx, msg, frame, epoch, policy, started)
 	}
 
 	// Await / enqueue: generate an id, register a pending channel, send, then wait for
@@ -1051,49 +1216,42 @@ func (c *Client) invokeRemote(ctx context.Context, req CallRequest, namespace st
 	c.pending[id] = resultCh
 	c.mu.Unlock()
 
-	frame, err := prepareJSON(&InvokeFunctionMessage{
-		InvocationID: &id,
-		FunctionID:   req.FunctionID,
-		Data:         data,
-		Metadata:     req.Metadata,
-		Action:       req.Action,
-		Traceparent:  tc.traceparent,
-		Baggage:      tc.baggage,
-		Namespace:    namespace,
-		Caller:       caller,
-		ObserveDepth: depth,
-		Activation:   activation,
-	})
+	msg.InvocationID = &id
+	frame, err := prepareJSON(msg)
+	if err == nil {
+		err = c.sendInvoke(ctx, msg, frame, epoch, policy, started)
+	}
 	if err != nil {
 		c.clearPending(id)
 		return nil, err
 	}
-	if !send(frame) {
-		c.clearPending(id)
-		return nil, ErrNotConnected
-	}
-
-	timer := time.NewTimer(c.callTimeout(req.Timeout))
-	defer timer.Stop()
 
 	select {
 	case outcome := <-resultCh:
 		return outcome.result, outcome.err
-	case <-timer.C:
-		c.clearPending(id)
-		return nil, ErrTimeout
 	case <-ctx.Done():
 		c.clearPending(id)
-		return nil, ctx.Err()
+		return nil, remoteContextError(ctx)
 	case <-c.shutdown:
 		c.clearPending(id)
 		return nil, ErrNotConnected
 	}
 }
 
+// Preserve the caller's context error, distinguishing the SDK's own timeout.
+func remoteContextError(ctx context.Context) error {
+	if ctx.Err() == context.DeadlineExceeded && context.Cause(ctx) == ErrTimeout {
+		return ErrTimeout
+	}
+	return ctx.Err()
+}
+
 func (c *Client) clearPending(id uuid.UUID) {
 	c.mu.Lock()
 	delete(c.pending, id)
+	c.discardHeldPolicyInvokesLocked(func(call *orderedInvoke) bool { return call.id == id }, nil)
+	c.discardOfflineCandidatesLocked(func(call *orderedInvoke) bool { return call.id == id }, nil)
+	c.discardOfflineCallLocked(id)
 	c.mu.Unlock()
 }
 
@@ -1106,25 +1264,23 @@ func (c *Client) callTimeout(requested time.Duration) time.Duration {
 	return c.invocationTimeout
 }
 
-// sendRegistration sends a registration frame if connected, and drops it otherwise:
-// registrations are replayed from the in-memory registries on the next connect, so
-// buffering them too would double-send. Mirrors the Node SDK's skipIfClosed=true.
-func (c *Client) sendRegistration(msg any) {
-	frame, err := prepareJSON(msg)
-	if err != nil {
+func (c *Client) sendOrdinaryRegistration(frame outboundFrame) {
+	c.mu.Lock()
+	done, current := c.writerDone, c.epoch == frame.epoch
+	c.mu.Unlock()
+	if !current {
 		return
 	}
-	c.mu.Lock()
-	connected := c.state == StateConnected
-	c.mu.Unlock()
-	if connected {
-		c.enqueueOutbound(frame)
+	select {
+	case c.outbound <- frame:
+	case <-done:
+	case <-c.shutdown:
 	}
 }
 
 // enqueueOutbound hands a frame to the writer goroutine when connected, or buffers it
 // for the next connection otherwise. Only invoke/result frames reach here for buffering;
-// registrations are gated by sendRegistration.
+// registrations use the function registry instead.
 func (c *Client) enqueueOutbound(frame []byte) {
 	var err error
 	frame, err = prepareFrame(frame)
@@ -1134,14 +1290,14 @@ func (c *Client) enqueueOutbound(frame []byte) {
 	}
 	c.mu.Lock()
 	if c.state != StateConnected {
-		c.offline = append(c.offline, frame)
+		c.offline = append(c.offline, offlineFrame{data: frame})
 		c.mu.Unlock()
 		return
 	}
 	c.mu.Unlock()
 
 	select {
-	case c.outbound <- frame:
+	case c.outbound <- outboundFrame{data: frame}:
 	case <-c.shutdown:
 	}
 }
@@ -1150,6 +1306,11 @@ func (c *Client) enqueueOutbound(frame []byte) {
 // times Connect (or RegisterWorker) is called, so there is never more than one goroutine
 // driving the socket.
 func (c *Client) startSupervisor() {
+	// A client that failed in New (bad FX configuration or a blank namespace) starts nothing:
+	// no socket, no telemetry, no reporter.
+	if c.FatalError() != nil {
+		return
+	}
 	c.superviseOnce.Do(func() {
 		c.started.Store(true)
 		c.startTelemetry() // otel_client.go: OpenTelemetry starts with the lifecycle
@@ -1212,6 +1373,9 @@ func (c *Client) supervise() {
 		select {
 		case <-c.shutdown:
 			return
+		case <-c.fatal:
+			// Failed in New (bad FX configuration or a blank namespace): nothing is dialled.
+			return
 		default:
 		}
 
@@ -1243,7 +1407,11 @@ func (c *Client) supervise() {
 		}
 		attempt++
 		if c.reconnect.MaxRetries != -1 && attempt > c.reconnect.MaxRetries {
-			c.setState(StateFailed)
+			c.mu.Lock()
+			c.setStateLocked(StateFailed)
+			c.discardHeldPolicyInvokesLocked(func(*orderedInvoke) bool { return true }, ErrNotConnected)
+			c.discardOfflineCandidatesLocked(func(*orderedInvoke) bool { return true }, ErrNotConnected)
+			c.mu.Unlock()
 			// Unblock any Connect callers waiting on the first connection.
 			c.failOnce.Do(func() { close(c.failed) })
 			return
@@ -1294,6 +1462,7 @@ func (c *Client) runConnection() (bool, error) {
 	replyDone := make(chan struct{})
 	replyQueued := new(atomic.Int64)
 	replySenders := new(sync.WaitGroup)
+	writerDone, replayDone := make(chan struct{}), make(chan struct{})
 	c.mu.Lock()
 	if c.terminating {
 		c.mu.Unlock()
@@ -1313,25 +1482,26 @@ func (c *Client) runConnection() (bool, error) {
 	c.replyMu.Unlock()
 	c.conn = conn
 	c.connCancel = cancel
+	c.writerDone, c.replayDone = writerDone, replayDone
 	c.setStateLocked(StateConnected)
 	c.mu.Unlock()
 
 	// Start the single writer for this connection. It drains the shared outbound channel
 	// and this connection's own reply channel.
-	writerDone := make(chan struct{})
-	c.writerWG.Add(1)
 	go c.writeLoop(connCtx, conn, reply, replyQueued, epoch, writerDone)
 	keepaliveDone := make(chan struct{})
 	go c.keepaliveLoop(connCtx, conn, keepaliveDone)
+	go c.warnIfNoHello(connCtx, epoch)
 
 	// Signal the first successful connection to Connect's caller.
 	c.connOnce.Do(func() { close(c.connected) })
 
 	// Replay registrations and flush the offline buffer.
 	c.onConnect(writerDone)
+	close(replayDone)
 
 	// Read loop runs until the socket errors or closes.
-	readErr := c.readLoop(connCtx, conn)
+	readErr := c.readLoop(connCtx, conn, epoch)
 
 	// Tear down this connection: stop the writer, close the socket, clear conn. Detach the
 	// reply channel first so any reply enqueued during teardown is dropped (it has no live
@@ -1345,10 +1515,18 @@ func (c *Client) runConnection() (bool, error) {
 	// INACTIVE (no new send can start on the detached channel).
 	c.discardUnwritten(reply, replySenders)
 	_ = conn.CloseNow()
+	c.observeMu.Lock()
 	c.mu.Lock()
 	c.conn = nil
 	c.connCancel = nil
+	c.writerDone, c.replayDone = nil, nil
 	registered := c.registeredOnConnection
+	c.discardHeldPolicyInvokesLocked(func(call *orderedInvoke) bool { return call.epoch == epoch }, ErrNotConnected)
+	c.discardObserveFramesLocked(!c.terminating && c.fatalErr == nil)
+	clear(c.functionOrder)
+	clear(c.publishedFunctions)
+	clear(c.publicationByToken)
+	clear(c.publicationByID)
 	// Local dispatch and the compiled observer sets survive; what was sent on this
 	// connection is replayed on the next one, except a refused observe.
 	c.registeredOnConnection = false
@@ -1357,6 +1535,7 @@ func (c *Client) runConnection() (bool, error) {
 		c.setStateLocked(StateDisconnected)
 	}
 	c.mu.Unlock()
+	c.observeMu.Unlock()
 
 	c.stopMetricsReporting() // otel_client.go: the gauges stop with the connection
 
@@ -1454,56 +1633,128 @@ func (c *Client) keepaliveLoop(ctx context.Context, conn *websocket.Conn, done c
 	}
 }
 
-// onConnect replays the in-memory registry and flushes buffered frames in the order
-// the engine expects: functions, then the offline buffer. Functions
-// that need observe.v2 wait for WorkerRegistered (onWorkerRegistered), which says
-// whether this engine has it.
-func (c *Client) onConnect(writerDone <-chan struct{}) {
-	c.mu.Lock()
-	var frames [][]byte
-	for _, fn := range c.functions {
-		if c.needsV2Locked(fn) {
-			continue
-		}
-		if f, err := prepareJSON(fn.message); err == nil {
-			frames = append(frames, f)
-		}
+// helloWarnAfter is the time after the socket opens before a missing engine
+// hello is logged. The same in every SDK.
+var helloWarnAfter = 10 * time.Second
+
+// warnIfNoHello logs once if this connection's WorkerRegistered does not come:
+// until it does, no function registers.
+func (c *Client) warnIfNoHello(ctx context.Context, epoch uint64) {
+	timer := time.NewTimer(helloWarnAfter)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return
+	case <-timer.C:
 	}
-	// Drain the offline buffer after registrations. Observe-family frames wait for
-	// WorkerRegistered, which says whether this engine supports observe: observes are
-	// replayed from the registry then, and unobserves sent only if it does.
-	registrationCount := len(frames)
+	c.mu.Lock()
+	missing := ctx.Err() == nil && c.epoch == epoch && !c.registeredOnConnection
+	c.mu.Unlock()
+	if missing {
+		log.Printf("iii: the engine sent no WorkerRegistered within %d s of the connection; functions stay unregistered until it does", int(helloWarnAfter/time.Second))
+	}
+}
+
+// onConnect flushes the offline buffer on a new connection. Registrations wait for
+// this connection's WorkerRegistered (onWorkerRegistered), and so does a buffered
+// call to a function of this worker: before it only the other calls go out (the
+// Node SDK's flushQueuedMessages).
+func (c *Client) onConnect(writerDone <-chan struct{}) {
+	c.observeMu.Lock()
+	c.mu.Lock()
+	if c.terminating {
+		c.mu.Unlock()
+		c.observeMu.Unlock()
+		return
+	}
+	var frames []offlineFrame
+	held := c.offline[:0]
 	for _, f := range c.offline {
-		if family, unobserveID := isObserveFrame(f); family {
+		if call := f.candidate; call != nil {
+			if !c.orderedInvokeLiveLocked(call) {
+				c.releaseOrderedInvokeLocked(call, nil)
+				continue
+			}
+		}
+		if family, unobserveID := isObserveFrame(f.data); family {
 			if unobserveID != "" {
 				c.pendingUnobserve = append(c.pendingUnobserve, unobserveID)
 			}
 			continue
 		}
-		frames = append(frames, f)
-	}
-	c.offline = nil
-	c.mu.Unlock()
-
-	for i, f := range frames {
-		checked, err := prepareFrame(f)
-		if err != nil {
-			c.rejectFrame(f, err)
+		if c.waitsForRegistrationLocked(f) {
+			if call := f.candidate; call != nil && !call.held {
+				// Its target became this worker's: its deadline bounds the wait.
+				call.held = true
+				c.watchHeldVoidLocked(call)
+			}
+			held = append(held, f)
 			continue
 		}
-		f = checked
-		select {
-		case c.outbound <- f:
-		case <-writerDone:
-			// Registrations replay from the registry. Keep only the offline
-			// calls that were never handed to this or any other writer.
-			c.mu.Lock()
-			c.offline = append(frames[max(i, registrationCount):], c.offline...)
-			c.mu.Unlock()
-			return
-		case <-c.shutdown:
-			return
+		frames = append(frames, f)
+	}
+	clear(c.offline[len(held):])
+	c.offline = held
+	c.mu.Unlock()
+	c.observeMu.Unlock()
+
+	for i, f := range frames {
+		checked, err := prepareFrame(f.data)
+		if err != nil {
+			c.rejectFrame(f.data, err)
+			if f.candidate != nil {
+				c.mu.Lock()
+				c.releaseOrderedInvokeLocked(f.candidate, nil)
+				c.mu.Unlock()
+			}
+		} else {
+			select {
+			// The call goes with its frame: its expiry stays armed in case the
+			// writer holds it for a registration.
+			case c.outbound <- outboundFrame{data: checked, target: f.target, invoke: f.candidate}:
+			case <-writerDone:
+				c.restoreOfflineFrames(frames[i:])
+				return
+			case <-c.shutdown:
+				c.restoreOfflineFrames(frames[i:])
+				return
+			}
 		}
+	}
+}
+
+func (c *Client) restoreOfflineFrames(frames []offlineFrame) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.restoreOfflineFramesLocked(frames)
+}
+
+// restoreOfflineFramesLocked puts unsent frames back at the head of the offline
+// buffer. The caller holds mu.
+func (c *Client) restoreOfflineFramesLocked(frames []offlineFrame) {
+	kept := frames[:0]
+	var promoted []*orderedInvoke
+	for _, f := range frames {
+		if c.terminating || (f.candidate != nil && !c.orderedInvokeLiveLocked(f.candidate)) {
+			if f.candidate != nil {
+				c.releaseOrderedInvokeLocked(f.candidate, ErrNotConnected)
+			}
+			continue
+		}
+		// A registration may have appeared while these frames were detached
+		// from the offline buffer. Never replay them past that policy.
+		if call := f.candidate; call != nil && c.functions[call.functionID].policy {
+			c.promoteInvokeLocked(call, c.functions[call.functionID])
+			promoted = append(promoted, call)
+			continue
+		}
+		kept = append(kept, f)
+	}
+	if len(promoted) > 0 {
+		c.heldPolicyInvokes = append(promoted, c.heldPolicyInvokes...)
+	}
+	if len(kept) > 0 {
+		c.offline = append(kept[:len(kept):len(kept)], c.offline...)
 	}
 }
 
@@ -1519,6 +1770,7 @@ func (c *Client) writeWorkerMetadata(ctx context.Context, conn *websocket.Conn) 
 		OS:          fmt.Sprintf("%s %s", runtime.GOOS, runtime.GOARCH),
 		PID:         &pid,
 		Isolation:   isolationFromEnv(),
+		FX:          c.fx,
 		Telemetry:   c.resolveTelemetry(),
 		// Opts this connection into the observe messages.
 		Features: sdkFeatures,
@@ -1541,7 +1793,8 @@ func (c *Client) writeWorkerMetadata(ctx context.Context, conn *websocket.Conn) 
 // workerMetadata is the payload sent to engine::workers::register, built like the Node
 // SDK's registerWorkerMetadata (sdk/packages/node/iii/src/iii.ts). Optional fields use
 // omitempty to match the engine's skip_serializing_if discipline, except isolation,
-// which Node always sends (null when III_ISOLATION is unset).
+// which Node always sends (null when III_ISOLATION is unset). fx carries the
+// resolved grade ceiling and/or dispatch tiers and is absent when unconfigured.
 type workerMetadata struct {
 	Runtime     string          `json:"runtime"`
 	Version     string          `json:"version"`
@@ -1551,6 +1804,7 @@ type workerMetadata struct {
 	OS          string          `json:"os"`
 	PID         *int            `json:"pid,omitempty"`
 	Isolation   *string         `json:"isolation"`
+	FX          *workerFx       `json:"fx,omitempty"`
 	Telemetry   workerTelemetry `json:"telemetry"`
 	Features    []string        `json:"features,omitempty"`
 }
@@ -1566,7 +1820,6 @@ const sdkVersion = "0.28.1"
 // even if a reconnect swaps c.reply. Routing every send through here keeps the socket
 // single-writer, as coder/websocket requires.
 func (c *Client) writeLoop(ctx context.Context, conn *websocket.Conn, reply <-chan []byte, queued *atomic.Int64, epoch uint64, done chan struct{}) {
-	defer c.writerWG.Done()
 	defer close(done)
 	// write reports false when the connection is over (an oversized frame is rejected
 	// and the loop goes on).
@@ -1581,18 +1834,69 @@ func (c *Client) writeLoop(ctx context.Context, conn *websocket.Conn, reply <-ch
 		}
 		return true
 	}
+	// flushHello writes this connection's WorkerRegistered frames (ordinary
+	// registrations, then the calls held for them) before any other frame.
+	flushHello := func() bool {
+		if !c.helloPending.Load() {
+			return true
+		}
+		frames := c.takeHelloFrames(epoch)
+		for i, f := range frames {
+			if !c.beginFunctionFrame(f) {
+				continue
+			}
+			if !write(f.data) {
+				c.finishObserveFrame(f, ErrNotConnected)
+				c.giveBackHelloFrames(frames[i+1:]...)
+				return false
+			}
+			c.finishObserveFrame(f, nil)
+		}
+		return true
+	}
+	writeOutbound := func(f outboundFrame) bool {
+		if f.epoch != 0 && f.epoch != epoch {
+			return true
+		}
+		// A call not sent on this registered connection must not pass the
+		// registration of the own function it calls.
+		if f.target != "" && f.origin != epoch && c.holdForRegistration(epoch, f) {
+			return true
+		}
+		if !flushHello() {
+			if f.invoke != nil || f.target != "" {
+				// Not tried: teardown returns the call to the offline buffer.
+				c.giveBackHelloFrames(observeFrame{data: f.data, invoke: f.invoke, target: f.target, buffered: true})
+			}
+			return false
+		}
+		c.beginPublication(f.publication)
+		return write(f.data)
+	}
+	// unwritten ends a lane frame the writer took and stops before writing.
+	unwritten := func(f observeFrame) {
+		if f.buffered {
+			c.giveBackHelloFrames(f)
+		} else {
+			c.missedObserveFrame(f)
+		}
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-c.shutdown:
 			return
+		case <-c.helloReady:
+			if !flushHello() {
+				return
+			}
 		case frame := <-c.outbound:
-			if !write(frame) {
+			if !writeOutbound(frame) {
 				return
 			}
 		case frame := <-reply:
-			ok := write(frame)
+			ok := flushHello() && write(frame)
 			if queued != nil && bytes.HasPrefix(frame, reportFrameHead) {
 				queued.Add(-int64(len(frame)))
 				c.reporter.written()
@@ -1604,19 +1908,20 @@ func (c *Client) writeLoop(ctx context.Context, conn *websocket.Conn, reply <-ch
 				return
 			}
 		case f := <-c.observeOut:
-			// What outbound already holds (the registration replay) goes first: local
+			c.wakeObservePump()
+			// What outbound already holds (ordinary registrations) goes first: local
 			// targets exist before the observers that name them.
 			for n := len(c.outbound); n > 0; n-- {
-				var frame []byte
+				var frame outboundFrame
 				select {
 				case frame = <-c.outbound:
 				default:
 				}
-				if frame == nil {
+				if frame.data == nil {
 					break
 				}
-				if !write(frame) {
-					c.missedObserveFrame(f)
+				if !writeOutbound(frame) {
+					unwritten(f)
 					return
 				}
 			}
@@ -1624,16 +1929,24 @@ func (c *Client) writeLoop(ctx context.Context, conn *websocket.Conn, reply <-ch
 				c.missedObserveFrame(f) // meant for a connection that is gone
 				continue
 			}
+			if !flushHello() {
+				unwritten(f)
+				return
+			}
+			if !c.beginFunctionFrame(f) {
+				continue
+			}
 			if !write(f.data) {
 				c.missedObserveFrame(f)
 				return
 			}
+			c.finishObserveFrame(f, nil)
 		}
 	}
 }
 
 // readLoop reads and dispatches frames until the socket errors or closes.
-func (c *Client) readLoop(ctx context.Context, conn *websocket.Conn) error {
+func (c *Client) readLoop(ctx context.Context, conn *websocket.Conn, epoch uint64) error {
 	for {
 		typ, data, err := conn.Read(ctx)
 		if err != nil {
@@ -1642,20 +1955,20 @@ func (c *Client) readLoop(ctx context.Context, conn *websocket.Conn) error {
 		if typ != websocket.MessageText {
 			continue
 		}
-		dec, err := UnmarshalMessage(data)
+		dec, token, err := decodeWireMessage(data)
 		if err != nil {
 			continue // ignore undecodable frames rather than tearing down the socket
 		}
-		c.dispatch(ctx, dec)
+		c.dispatch(ctx, epoch, token, dec)
 	}
 }
 
 // dispatch routes one decoded inbound frame. Handler execution is offloaded to its own
 // goroutine so the read loop is never blocked by user code.
-func (c *Client) dispatch(ctx context.Context, dec *DecodedMessage) {
+func (c *Client) dispatch(ctx context.Context, epoch uint64, token string, dec *DecodedMessage) {
 	switch dec.Type {
 	case MsgInvokeFunction:
-		go c.handleInvoke(ctx, c.currentEpoch(), dec.InvokeFunction)
+		c.dispatchInvoke(ctx, epoch, token, dec.InvokeFunction)
 	case MsgInvocationResult:
 		c.handleInvocationResult(dec.InvocationResult)
 	case MsgPing:
@@ -1670,11 +1983,14 @@ func (c *Client) dispatch(ctx context.Context, dec *DecodedMessage) {
 			c.signalRegistered()
 			c.startMetricsReporting() // otel_client.go: worker gauges once the worker id is known
 		}
-	case MsgFunctionRegistered, MsgObserverAdded, MsgObserverRemoved, MsgObserveResult, MsgObserverStateChanged:
+	case MsgFunctionRegistered:
+		c.warnLegacyViews(dec.FunctionRegistered.Observers...)
+		c.onFunctionRegistered(epoch, token, dec.FunctionRegistered)
+	case MsgObserverAdded, MsgObserverRemoved, MsgObserveResult, MsgObserverStateChanged:
 		// Applied in order on the read loop; observe hooks run on per-function queues.
 		c.dispatchObserve(dec)
 	case MsgRegistrationRejected:
-		c.handleRegistrationRejected(dec.RegistrationRejected)
+		c.handleRegistrationRejected(epoch, token, dec.RegistrationRejected)
 	default:
 		// Unknown/unhandled inbound type; ignore.
 	}
@@ -1687,12 +2003,14 @@ func (c *Client) dispatch(ctx context.Context, dec *DecodedMessage) {
 // WORKER_NAMESPACE_CONFLICT) is terminal: record the typed error, fail pending
 // invocations, and stop the supervisor so it does not reconnect into the same
 // rejection forever (the default MaxRetries of -1 would otherwise loop).
-func (c *Client) handleRegistrationRejected(msg *RegistrationRejectedMessage) {
+func (c *Client) handleRegistrationRejected(epoch uint64, token string, msg *RegistrationRejectedMessage) {
 	if msg == nil {
 		return
 	}
 	if msg.FunctionID != "" {
-		c.rejectFunction(msg)
+		if c.applyFunctionRejection(epoch, token, msg) {
+			log.Printf("iii: function registration rejected (%s): %q in namespace %q; staying connected and serving the rest", msg.Code, msg.FunctionID, msg.Namespace)
+		}
 		return
 	}
 
@@ -1710,6 +2028,8 @@ func (c *Client) handleRegistrationRejected(msg *RegistrationRejectedMessage) {
 	c.fatalErr = err
 	c.setStateLocked(StateFailed)
 	conn := c.conn
+	c.discardHeldPolicyInvokesLocked(func(*orderedInvoke) bool { return true }, nil)
+	c.discardOfflineCandidatesLocked(func(*orderedInvoke) bool { return true }, nil)
 	for id, ch := range c.pending {
 		ch <- invocationOutcome{err: err}
 		delete(c.pending, id)
@@ -1724,27 +2044,6 @@ func (c *Client) handleRegistrationRejected(msg *RegistrationRejectedMessage) {
 	if conn != nil {
 		_ = conn.CloseNow()
 	}
-}
-
-// rejectFunction handles the rejection of one function's registration: the engine
-// refused it, so no local dispatch, no observers for it here, and its held reports can
-// never be confirmed.
-func (c *Client) rejectFunction(msg *RegistrationRejectedMessage) {
-	c.mu.Lock()
-	fn, ok := c.functions[msg.FunctionID]
-	epoch := c.epoch
-	c.mu.Unlock()
-	if ok {
-		fn.observe.onRegistrationRejected(epoch)
-		c.reporter.discardFunction(msg.FunctionID)
-	}
-	if msg.Code == "FUNCTION_NAMESPACE_CONFLICT" {
-		log.Printf("iii: function registration rejected (%s): %q in namespace %q already owned by worker %s; staying connected and serving the rest",
-			msg.Code, msg.FunctionID, msg.Namespace, msg.OwnerWorkerID)
-		return
-	}
-	log.Printf("iii: function registration rejected (%s): %q in namespace %q; staying connected and serving the rest",
-		msg.Code, msg.FunctionID, msg.Namespace)
 }
 
 // failFatally puts the client in the terminal failed state without a
@@ -1803,15 +2102,33 @@ func (c *Client) enqueueOutboundDirect(frame []byte) {
 // hook answers with what the hook returns and delivered, one with a match hook lists in
 // matched the observers the hook matched, and any other answers with the handler's
 // result alone.
-func (c *Client) handleInvoke(ctx context.Context, epoch uint64, msg *InvokeFunctionMessage) {
+func (c *Client) dispatchInvoke(ctx context.Context, epoch uint64, token string, msg *InvokeFunctionMessage) {
 	c.mu.Lock()
-	fn, ok := c.functions[msg.FunctionID]
-	runsHooks := msg.InvocationID != nil && c.epoch == epoch && c.registeredOnConnection && c.engineFeatures[FeatureObserveV2]
+	fn := c.wireFunctionLocked(msg.FunctionID)
+	negotiated := c.registeredLocked(epoch)
+	runsHooks := negotiated && c.engineFeatures[FeatureObserveV2] && msg.InvocationID != nil
+	var refusal *ErrorBody
+	if token != "" || msg.FXContext != nil || fn.policy {
+		if !c.matchesDeliveryLocked(epoch, token, msg, fn) {
+			refusal = &ErrorBody{Code: "FX_DENIED", Message: "delivery does not match the current function publication"}
+		}
+	}
 	c.mu.Unlock()
+	// Capture the target on the reader, before asynchronous work. No later
+	// lookup by name can move this invocation onto a replacement handler.
+	go c.handleInvoke(ctx, epoch, msg, fn, runsHooks, refusal)
+}
 
+func (c *Client) handleInvoke(ctx context.Context, epoch uint64, msg *InvokeFunctionMessage, fn registeredFunction, runsHooks bool, refusal *ErrorBody) {
 	tc := traceContext{traceparent: msg.Traceparent, baggage: msg.Baggage}
-
-	if !ok {
+	if refusal != nil {
+		if msg.InvocationID == nil {
+			log.Print("iii: FX_DENIED: discarded unconfirmed void delivery")
+		}
+		c.replyInvocation(epoch, msg, nil, refusal, tc, routedAnswer{})
+		return
+	}
+	if fn.observe == nil {
 		c.replyInvocation(epoch, msg, nil, &ErrorBody{
 			Code:    "function_not_found",
 			Message: fmt.Sprintf("no handler registered for %q", msg.FunctionID),
@@ -1840,6 +2157,10 @@ func (c *Client) handleInvoke(ctx context.Context, epoch uint64, msg *InvokeFunc
 		observeDepth: msg.ObserveDepth,
 		metadata:     metadata,
 		trace:        tc,
+		client:       c,
+	}
+	if msg.FXContext != nil {
+		inv.fx = &fxContinuation{owner: c, epoch: epoch, ref: *msg.FXContext}
 	}
 	if msg.InvocationID != nil {
 		inv.invocationID = msg.InvocationID.String()
@@ -1954,7 +2275,7 @@ func callHandler(ctx context.Context, h Handler, data json.RawMessage) (result a
 func errorBodyFromHandlerError(err error) *ErrorBody {
 	var ie *InvocationError
 	if errors.As(err, &ie) {
-		body := &ErrorBody{Code: ie.Code, Message: ie.Message}
+		body := &ErrorBody{Code: ie.Code, Message: ie.Message, Details: ie.Details}
 		if ie.Stacktrace != "" {
 			s := ie.Stacktrace
 			body.Stacktrace = &s
@@ -2048,7 +2369,9 @@ func (c *Client) handleInvocationResult(msg *InvocationResultMessage) {
 //
 // Close is idempotent and implements io.Closer; it always returns nil. Called while a
 // Shutdown runs, it cuts that Shutdown short (as http.Server.Close does) and returns
-// once it has finished.
+// once it has finished. The client leaves the clients of the process: out of a handler,
+// [CurrentClient] no longer gives it. A handler of it that still runs (or work given the
+// handler's ctx) keeps it.
 func (c *Client) Close() error {
 	ctx, cancel := context.WithTimeout(context.Background(), otelShutdownTimeout)
 	defer cancel()
@@ -2068,7 +2391,8 @@ func (c *Client) Close() error {
 // everything was delivered. A [Client.Close] called meanwhile cuts it short the same
 // way, and Shutdown then returns context.Canceled. Like Close it does not send
 // unregister frames. Shutdown is idempotent: a later Shutdown returns once the first
-// shutdown has finished, or ctx.Err() if its own ctx ends first.
+// shutdown has finished, or ctx.Err() if its own ctx ends first. The client leaves the
+// clients of the process, as with Close.
 func (c *Client) Shutdown(ctx context.Context) error {
 	return c.terminate(ctx, true)
 }
@@ -2114,6 +2438,8 @@ func (c *Client) terminate(ctx context.Context, graceful bool) error {
 		defer stop()
 	}
 	defer close(c.shutDone)
+	// CurrentClient and stream binding no longer give this client.
+	removeLiveClient(c)
 	c.mu.Lock()
 	c.terminating = true
 	c.stopSetup()
@@ -2145,15 +2471,18 @@ func (c *Client) terminate(ctx context.Context, graceful bool) error {
 	c.stopTelemetry(ctx) // otel_client.go: stop the worker gauges, flush and stop exporters
 	close(c.shutdown)
 	c.lifeCancel()
-	removeLiveClient(c)
 
 	// Cancel all pending invocations.
 	c.mu.Lock()
+	c.discardHeldPolicyInvokesLocked(func(*orderedInvoke) bool { return true }, nil)
+	c.discardOfflineCandidatesLocked(func(*orderedInvoke) bool { return true }, nil)
+	c.offline = nil
 	for id, ch := range c.pending {
 		ch <- invocationOutcome{err: ErrNotConnected}
 		delete(c.pending, id)
 	}
 	conn, connCancel := c.conn, c.connCancel
+	writerDone, replayDone := c.writerDone, c.replayDone
 	c.setStateLocked(StateDisconnected)
 	c.mu.Unlock()
 
@@ -2180,6 +2509,23 @@ func (c *Client) terminate(ctx context.Context, graceful bool) error {
 			_ = conn.CloseNow()
 		}
 	}
+	if connCancel != nil {
+		connCancel()
+	}
+	if writerDone != nil {
+		<-writerDone
+		<-replayDone
+	}
+	c.observeMu.Lock()
+	c.mu.Lock()
+	c.discardObserveFramesLocked(false)
+	c.pendingUnobserve = nil
+	clear(c.functionOrder)
+	clear(c.publishedFunctions)
+	clear(c.publicationByToken)
+	clear(c.publicationByID)
+	c.mu.Unlock()
+	c.observeMu.Unlock()
 	if graceful {
 		return ctx.Err()
 	}

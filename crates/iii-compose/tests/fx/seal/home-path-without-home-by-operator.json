@@ -1,0 +1,40 @@
+{
+  "about": "A ~/ path that the operator set, with no HOME in the container env: refused.",
+  "interface": {
+    "worker": "w",
+    "functions": [
+      {
+        "id": "w::f",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "read",
+            "name": "w:Notes",
+            "place": {
+              "folder": "/srv/x",
+              "env": "NOTES_DIR"
+            },
+            "evidence": "seen"
+          }
+        ]
+      }
+    ]
+  },
+  "env": {
+    "NOTES_DIR": "~/CANARY"
+  },
+  "expected": {
+    "diagnostics": [
+      {
+        "code": "path_relative_home",
+        "function": "w::f",
+        "item": 0,
+        "effect": "w:Notes",
+        "key": {
+          "env": "NOTES_DIR"
+        }
+      }
+    ]
+  }
+}

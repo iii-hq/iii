@@ -139,12 +139,35 @@ pub fn parse_collecting(
     singular: &str,
     plural: &str,
 ) -> Result<Value> {
+    collect_with(kv_tokens, json_override, singular, plural, decode_value)
+}
+
+/// [`parse_collecting`] for a list of names: each collected value is a string
+/// as written (`worker=123` is `"123"`). Other keys keep the [`parse`] rules.
+pub fn parse_collecting_text(
+    kv_tokens: &[String],
+    json_override: Option<&str>,
+    singular: &str,
+    plural: &str,
+) -> Result<Value> {
+    collect_with(kv_tokens, json_override, singular, plural, |value| {
+        Value::String(value.to_string())
+    })
+}
+
+fn collect_with(
+    kv_tokens: &[String],
+    json_override: Option<&str>,
+    singular: &str,
+    plural: &str,
+    value_of: fn(&str) -> Value,
+) -> Result<Value> {
     let mut remaining = Vec::with_capacity(kv_tokens.len());
     let mut collected = Vec::new();
 
     for token in kv_tokens {
         match token.split_once('=') {
-            Some((key, value)) if key == singular => collected.push(decode_value(value)),
+            Some((key, value)) if key == singular => collected.push(value_of(value)),
             _ => remaining.push(token.clone()),
         }
     }

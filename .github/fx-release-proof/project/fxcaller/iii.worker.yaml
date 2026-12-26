@@ -1,0 +1,5 @@
+# Host process (no runtime.base_image, no VM scripts). Compose runs `scripts.run` of its container.
+name: fxcaller
+language: python
+scripts:
+  start: "python -B main.py"

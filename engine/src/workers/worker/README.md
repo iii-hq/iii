@@ -78,6 +78,16 @@ registrations instead of continuing in the wrong namespace.
 
 `iii-worker-manager` is a `mandatory` worker. Multiple entries are supported and each opens a separate listener with its own port, host, middleware, and RBAC config. The typical production shape is one internal listener on `49134` for trusted workers and one external RBAC listener on a different port for untrusted clients.
 
+### Sealed listener
+
+An engine that Compose manages can open one more listener, the sealed listener, from the private
+bootstrap line on its stdin. It has no `config.yaml` key. Only sealed workers connect to it, each
+with the run token of a sealed run as `Authorization: Bearer`. A request without such a token gets
+HTTP 401 `FX_SEAL_UNBOUND`, and one with a token and an `Origin` gets 403. The session of a bound connection allows only its own namespace, the
+SDK functions in `default`, `engine::workers::list`, `engine::observers::list` for a function that
+its run registered, and its own configuration entry (read, seed, and observe). See "Engine evidence
+path" in `engine/src/workers/sandbox/README.md`.
+
 ## Middleware
 
 When `middleware_function_id` is set, every invocation routed through this listener is delivered to the middleware instead of the target function. The middleware decides whether to invoke the target (via `iii.call`) and what to return.

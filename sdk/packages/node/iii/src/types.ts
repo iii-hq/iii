@@ -1,6 +1,6 @@
 import type { HttpInvocationConfig } from '@iii-dev/helpers/http'
 import type { InputStream, OutputStream } from './call-streams'
-import type { RegistrationRejectedError } from './errors'
+import type { InvocationError, RegistrationRejectedError } from './errors'
 import type { IIIConnectionState } from './iii-constants'
 import type { CallRequest, JsonValue, RegisterFunctionMessage } from './iii-types'
 import type { FunctionObservers } from './observable'
@@ -83,8 +83,12 @@ export type RemoteFunctionData = {
   handler?: InternalFunctionHandler
   /** Observers of this function as the engine pushed them, and local dispatch state. */
   observe: FunctionObservers
-  /** The connection (`epoch`) the registration was sent on; registrations that need `observe.v2` wait for it. */
+  /** Whether this registration requires engine-side FX policy. */
+  requiresFunctionPolicy: boolean
+  /** The connection (`epoch`) the registration was sent on. */
   sentEpoch?: number
+  /** Current socket's wire attempt. Only an exact receipt supplies its effective name. */
+  publication?: { token: string; effectiveId?: string; rejection?: InvocationError }
 }
 
 export type RemoteServiceFunctionData = {
@@ -92,7 +96,7 @@ export type RemoteServiceFunctionData = {
   handler: RemoteFunctionHandler
 }
 
-export type RegisterFunctionInput = Omit<RegisterFunctionMessage, 'message_type'>
+export type RegisterFunctionInput = Omit<RegisterFunctionMessage, 'message_type' | 'effects' | 'publication_id'>
 /**
  * Options of {@link IIIClient.registerFunction}: what describes the function
  * to the engine (description, formats, metadata, `args_format`, `private`,
@@ -100,7 +104,7 @@ export type RegisterFunctionInput = Omit<RegisterFunctionMessage, 'message_type'
  * `tracePayloads`). What the worker does when the function is observed is set
  * with hooks.
  */
-export type RegisterFunctionOptions = Omit<RegisterFunctionMessage, 'message_type' | 'id'> & {
+export type RegisterFunctionOptions = Omit<RegisterFunctionMessage, 'message_type' | 'id' | 'effects' | 'publication_id'> & {
   /**
    * Calls this worker makes to its own function run in-process once the
    * engine confirmed it (default `true`). Set `false` for a handler that must
@@ -114,8 +118,8 @@ export type RegisterFunctionOptions = Omit<RegisterFunctionMessage, 'message_typ
    * are a person's own data; a predicate decides per call from the call's
    * input. Default `true`, unless the process sets
    * `III_DISABLE_TRACE_PAYLOADS`, which turns them off for every function;
-   * `true` does not override it. Stays on this worker: it is not sent to the
-   * engine.
+   * `true` does not override it. Any other value is refused with a
+   * `TypeError`. Stays on this worker: it is not sent to the engine.
    *
    * The predicate runs before the handler, on the input the handler gets, and
    * only while payloads are recorded at all (a recording span, without
@@ -175,6 +179,10 @@ export interface IIIClient {
    * with `observe.v2`: it is registered once the connection's engine
    * advertised it, and against an older engine it stays unregistered (logged
    * once, `UNSUPPORTED`).
+   *
+   * A function's request and response schemas are `request_format` and
+   * `response_format` of the options. Without one, the SDK sends the
+   * `request` or `response` of the function's entry in `interface.json`.
    *
    * @param functionId - Unique identifier for the function.
    * @param handler - Handler for local execution, or an HTTP invocation config for external functions (Lambda, Cloudflare Workers, etc.).

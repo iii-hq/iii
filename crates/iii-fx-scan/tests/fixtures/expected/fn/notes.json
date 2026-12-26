@@ -1,0 +1,148 @@
+{
+  "calls": [],
+  "types": [
+    {
+      "file": "src/main.rs",
+      "line": 50,
+      "lines": [
+        45,
+        50
+      ],
+      "text": "Read<Notes>",
+      "effect": {
+        "kind": "read",
+        "memory": "notes"
+      },
+      "why": "",
+      "functions": [
+        "notes::get"
+      ]
+    },
+    {
+      "file": "src/main.rs",
+      "line": 74,
+      "lines": [
+        70,
+        74
+      ],
+      "text": "Write<Notes>",
+      "effect": {
+        "kind": "write",
+        "memory": "notes"
+      },
+      "why": "",
+      "functions": [
+        "notes::save"
+      ]
+    },
+    {
+      "file": "src/main.rs",
+      "line": 95,
+      "lines": [
+        91,
+        95
+      ],
+      "text": "Delete<Notes>",
+      "effect": {
+        "kind": "delete",
+        "memory": "notes"
+      },
+      "why": "",
+      "functions": [
+        "notes::delete"
+      ]
+    },
+    {
+      "file": "src/main.rs",
+      "line": 138,
+      "lines": [
+        136,
+        139
+      ],
+      "text": "Get<Feed>",
+      "effect": {
+        "kind": "get",
+        "env": "FEED_URL"
+      },
+      "why": "",
+      "functions": [
+        "notes::pull"
+      ]
+    },
+    {
+      "file": "src/main.rs",
+      "line": 151,
+      "lines": [
+        150,
+        152
+      ],
+      "text": "Write<Pulled>",
+      "effect": {
+        "kind": "write",
+        "file": "/work/pulled.txt"
+      },
+      "why": "",
+      "functions": [
+        "notes::pull"
+      ]
+    }
+  ],
+  "functions": {
+    "notes::delete": [
+      [
+        "src/fx.rs",
+        90,
+        92
+      ],
+      [
+        "src/main.rs",
+        90,
+        102
+      ]
+    ],
+    "notes::get": [
+      [
+        "src/fx.rs",
+        90,
+        92
+      ],
+      [
+        "src/main.rs",
+        44,
+        56
+      ]
+    ],
+    "notes::pull": [
+      [
+        "src/fx.rs",
+        90,
+        92
+      ],
+      [
+        "src/main.rs",
+        134,
+        157
+      ]
+    ],
+    "notes::save": [
+      [
+        "src/fx.rs",
+        90,
+        92
+      ],
+      [
+        "src/main.rs",
+        60,
+        79
+      ],
+      [
+        "src/main.rs",
+        178,
+        183
+      ]
+    ]
+  },
+  "observers": [],
+  "private": [],
+  "laws": {}
+}

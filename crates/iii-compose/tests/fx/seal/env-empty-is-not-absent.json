@@ -1,0 +1,40 @@
+{
+  "about": "An empty env value exists: no default, a diagnostic.",
+  "interface": {
+    "worker": "w",
+    "functions": [
+      {
+        "id": "w::f",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "post",
+            "name": "w:API_URL",
+            "place": {
+              "env": "API_URL",
+              "default": "https://CANARY-default.example"
+            },
+            "evidence": "seen"
+          }
+        ]
+      }
+    ]
+  },
+  "env": {
+    "API_URL": ""
+  },
+  "expected": {
+    "diagnostics": [
+      {
+        "code": "value_empty",
+        "function": "w::f",
+        "item": 0,
+        "effect": "w:API_URL",
+        "key": {
+          "env": "API_URL"
+        }
+      }
+    ]
+  }
+}

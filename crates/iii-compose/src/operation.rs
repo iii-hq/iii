@@ -302,6 +302,17 @@ fn keep(trail: &mut std::collections::VecDeque<ProgressEvent>, event: &ProgressE
     }
 }
 
+/// Keeps `event` as its worker's latest phase: the trail drops old events, and this never does.
+/// A warning is no phase of the worker, and an event of the whole operation names none.
+fn note_latest(latest: &mut BTreeMap<String, ProgressEvent>, event: &ProgressEvent) {
+    if event.phase == "warning" {
+        return;
+    }
+    if let Some(container) = &event.container {
+        latest.insert(container.clone(), event.clone());
+    }
+}
+
 fn active_operations() -> &'static Mutex<BTreeMap<String, Weak<Operation>>> {
     static ACTIVE: OnceLock<Mutex<BTreeMap<String, Weak<Operation>>>> = OnceLock::new();
     ACTIVE.get_or_init(|| Mutex::new(BTreeMap::new()))
@@ -334,6 +345,8 @@ struct State {
     last_event: Option<ProgressEvent>,
     /// The events so far, for `compose::operation` with `events: true` ([`keep`]).
     trail: std::collections::VecDeque<ProgressEvent>,
+    /// Each worker's latest event, for a `PROJECT_BUSY` answer ([`note_latest`]).
+    latest: BTreeMap<String, ProgressEvent>,
     warnings: BTreeSet<String>,
     results: Option<serde_json::Value>,
 }
@@ -391,12 +404,14 @@ impl Operation {
         let now = Instant::now();
         // An event past `last_sequence` is sent again, under its own sequence.
         let mut trail = std::collections::VecDeque::new();
+        let mut latest = BTreeMap::new();
         for event in from
             .events
             .iter()
             .filter(|event| event.sequence <= from.last_sequence)
         {
             keep(&mut trail, event);
+            note_latest(&mut latest, event);
         }
         Arc::new(Self {
             id,
@@ -410,6 +425,7 @@ impl Operation {
                 sequence: from.last_sequence,
                 last_event: from.last_event,
                 trail,
+                latest,
                 warnings: BTreeSet::new(),
                 results: None,
             }),
@@ -484,6 +500,24 @@ impl Operation {
         });
     }
 
+    /// Lines that each subscriber gets, however far behind it is: a final report,
+    /// whose size the caller bounds. Ordinary output goes through [`Self::output`].
+    pub fn output_whole(&self, container: &str, lines: &[String]) {
+        let mut subscribers = self
+            .subscribers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        subscribers.list.retain_mut(|subscriber| {
+            lines.iter().all(|line| {
+                subscriber.backlog.fetch_add(1, Ordering::AcqRel);
+                subscriber.send(Delivery::Output {
+                    container: container.to_string(),
+                    line: line.clone(),
+                })
+            })
+        });
+    }
+
     pub fn cancellation(&self) -> watch::Receiver<bool> {
         self.cancel.subscribe()
     }
@@ -539,6 +573,7 @@ impl Operation {
                 results: None,
             };
             keep(&mut state.trail, &event);
+            note_latest(&mut state.latest, &event);
             state.last_event = Some(event.clone());
             self.deliver(&event);
             event
@@ -686,6 +721,11 @@ impl Operation {
     /// The events so far, oldest first ([`TRAIL_LIMIT`]).
     pub async fn events(&self) -> Vec<ProgressEvent> {
         self.state.read().await.trail.iter().cloned().collect()
+    }
+
+    /// Each worker's latest event, by worker key: what each one does now, or where it ended.
+    pub async fn latest_by_container(&self) -> Vec<ProgressEvent> {
+        self.state.read().await.latest.values().cloned().collect()
     }
 }
 
@@ -955,6 +995,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn each_worker_keeps_its_latest_phase_past_the_trail_and_its_warnings() {
+        let client = IIIClient::new("ws://127.0.0.1:1/ws");
+        let manager = OperationManager::new(&client);
+        let operation = manager.create(1).await;
+        operation
+            .emit(Some("fxbare"), "starting", "starting worker")
+            .await;
+        operation
+            .emit(Some("fxbare"), "sealing", "starting the sealed run")
+            .await;
+        operation
+            .emit(Some("fxbare"), "ready", "registered with engine")
+            .await;
+        operation
+            .emit(
+                Some("state"),
+                "building",
+                "no build yet; running scripts.build",
+            )
+            .await;
+        // A warning is no phase: the worker still builds.
+        operation
+            .emit(Some("state"), "warning", "state is an alias")
+            .await;
+        operation.emit(None, "resolving", "resolving").await;
+        // The trail drops the oldest events; the latest phase of a worker stays.
+        for index in 0..TRAIL_LIMIT {
+            operation
+                .emit_download("api", index as u64, Some(TRAIL_LIMIT as u64))
+                .await;
+            operation.emit(Some("other"), "waiting", "for api").await;
+        }
+        assert!(
+            !operation
+                .events()
+                .await
+                .iter()
+                .any(|event| event.container.as_deref() == Some("fxbare")),
+            "the trail no longer holds fxbare"
+        );
+
+        let latest = operation
+            .latest_by_container()
+            .await
+            .into_iter()
+            .map(|event| {
+                (
+                    event.container.unwrap(),
+                    event.phase,
+                    event.detail,
+                    event.current,
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            latest,
+            [
+                (
+                    "api".to_string(),
+                    DOWNLOADING_PHASE.to_string(),
+                    "Downloading api".to_string(),
+                    Some(TRAIL_LIMIT as u64 - 1),
+                ),
+                (
+                    "fxbare".to_string(),
+                    "ready".to_string(),
+                    "registered with engine".to_string(),
+                    None,
+                ),
+                (
+                    "other".to_string(),
+                    "waiting".to_string(),
+                    "for api".to_string(),
+                    None,
+                ),
+                (
+                    "state".to_string(),
+                    "building".to_string(),
+                    "no build yet; running scripts.build".to_string(),
+                    None,
+                ),
+            ]
+        );
+        client.shutdown_async().await;
+    }
+
+    #[tokio::test]
     async fn nothing_is_emitted_after_the_terminal_event() {
         let client = IIIClient::new("ws://127.0.0.1:1/ws");
         let operation = OperationManager::new(&client).create(1).await;
@@ -982,6 +1109,30 @@ mod tests {
                 .await
                 .is_none()
         );
+        client.shutdown_async().await;
+    }
+
+    #[tokio::test]
+    async fn a_whole_report_reaches_a_subscriber_that_fell_behind() {
+        let client = IIIClient::new("ws://127.0.0.1:1/ws");
+        let operation = OperationManager::new(&client).create(1).await;
+        let mut subscription = operation.subscribe();
+        for index in 0..OUTPUT_BACKLOG + 5 {
+            operation.output("web", &index.to_string());
+        }
+        operation.output_whole("web", &["a".to_string(), "summary".to_string()]);
+        operation.finish(OperationStatus::Succeeded, "done").await;
+
+        let mut out = Vec::new();
+        while let Some(delivery) = subscription.recv().await {
+            match delivery {
+                Delivery::Output { line, .. } => out.push(line),
+                Delivery::Omitted { lines } => out.push(format!("({lines} omitted)")),
+                Delivery::Event(_) => {}
+            }
+        }
+        assert_eq!(out.len(), OUTPUT_BACKLOG + 3);
+        assert_eq!(out[OUTPUT_BACKLOG..], ["(5 omitted)", "a", "summary"]);
         client.shutdown_async().await;
     }
 
@@ -1030,6 +1181,44 @@ mod tests {
         let next = Operation::new("compose:next-alias-warning".into(), 1, emitter);
         crate::registry::warn_alias("shell", "console", Some("shell"), Some(&next)).await;
         assert_eq!(next.snapshot().await.last_sequence, 1);
+    }
+
+    /// iii fx: a package of the default registry whose lock entry records no author is warned
+    /// about once, with what records it; one with an author is not.
+    #[tokio::test]
+    async fn a_package_without_an_author_is_warned_about_once() {
+        let emitter = ProgressEmitter::register(&IIIClient::new("ws://127.0.0.1:1/ws"));
+        let operation = Operation::new("compose:author-warning".into(), 1, emitter);
+        let mut file = crate::ComposeFile::parse(
+            "containers:\n  state: {worker: package://state, version: 1.0.0}\n  queue: {worker: package://queue, version: 1.0.0}\n",
+            "/srv/app/worker-compose.yaml",
+        )
+        .unwrap();
+        for (key, author) in [("state", None), ("queue", Some("iii"))] {
+            let mut package: crate::registry::ResolvedPackage = serde_yaml::from_str(&format!(
+                "{{name: {key}, version: 1.0.0, type: binary, artifacts: {{}}}}"
+            ))
+            .unwrap();
+            package.author = author.map(str::to_string);
+            file.containers[key].resolved_package = Some(package);
+        }
+        for key in ["state", "state", "queue"] {
+            crate::fx::trust::warn_unrecorded_author(key, &file.containers[key], Some(&operation))
+                .await;
+        }
+        let snapshot = operation.snapshot().await;
+        assert_eq!(snapshot.last_sequence, 1);
+        let event = snapshot.last_event.unwrap();
+        assert_eq!(event.phase, "warning");
+        assert_eq!(event.container.as_deref(), Some("state"));
+        assert!(
+            event.detail.contains("self-declared")
+                && event
+                    .detail
+                    .contains("iii call compose::update worker=state"),
+            "{}",
+            event.detail
+        );
     }
 
     #[test]

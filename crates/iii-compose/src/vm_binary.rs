@@ -149,6 +149,7 @@ mod tests {
             name: "tool".to_string(),
             alias_of: None,
             registry: crate::registry::DEFAULT_REGISTRY.to_string(),
+            author: None,
             version: "1.0.0".to_string(),
             kind: kind.to_string(),
             artifacts: BTreeMap::from([(

@@ -492,11 +492,15 @@ fn register_matching(daemon: &Arc<Daemon>, include: impl Fn(Operation) -> bool) 
         let daemon = Arc::clone(daemon);
         let function = format!("compose::{name}");
         let guard_name = name.to_string();
+        let function_id = function.clone();
 
-        let registration = RegisterFunction::new_async(move |request: ComposeRequest| {
+        let registration = RegisterFunction::new_async(move |input: Value| {
             let daemon = Arc::clone(&daemon);
             let guard_name = guard_name.clone();
+            let request = crate::request::decode::<ComposeRequest>(&function_id, input)
+                .map_err(invalid_request);
             async move {
+                let request = request?;
                 let Some(op) = reported_op(kind) else {
                     return dispatch(daemon, kind, guard_name, request).await;
                 };
@@ -690,6 +694,7 @@ async fn dispatch(
                 daemon.daemon_namespace
             ),
             stacktrace: None,
+            details: None,
         });
     }
 
@@ -1076,19 +1081,13 @@ async fn dispatch(
         }
         Operation::Status => {
             // Loading can adopt/reap recovered children: do not add a new
-            // cancellation point to that lifecycle work. Only snapshot
-            // acquisition below is safe to drop at the existing read deadline.
-            let project = daemon
-                .status(file.as_deref())
+            // cancellation point to that lifecycle work. Only the wait for a
+            // restart and the snapshot are safe to drop, at their PROJECT_BUSY
+            // bound: a project held past it answers PROJECT_BUSY, never older rows.
+            let (project, containers) = daemon
+                .status_snapshot(file.as_deref())
                 .await
                 .map_err(|err| compose_error(&err))?;
-            let containers = tokio::time::timeout(
-                std::time::Duration::from_millis(op_metadata("compose::status").0),
-                project.status(),
-            )
-            .await
-            .map_err(read_timeout)?
-            .map_err(|err| compose_error(&err))?;
             Ok(with_host_targets(json!({
                 "namespace": project.project_namespace,
                 "file": project.file_path(),
@@ -1266,6 +1265,7 @@ async fn admit_mutation(
             code: "OPERATION_ID_ALREADY_EXISTS".to_string(),
             message: format!("compose operation '{operation_id}' already exists"),
             stacktrace: None,
+            details: None,
         })?;
     operation.emit(None, "accepted", detail).await;
     let accepted = OperationAcceptedOutcome {
@@ -1589,6 +1589,7 @@ fn drawn_answer(
                     code: code.to_string(),
                     message,
                     stacktrace: None,
+                    details: None,
                 }),
             )
         }
@@ -1678,6 +1679,7 @@ async fn finish_build(
                         code,
                         message: detail,
                         stacktrace: None,
+                        details: None,
                     }),
                 );
             }
@@ -1928,7 +1930,7 @@ fn insert_host_targets(answer: &mut Value, target: &str, targets: &[&str]) {
 }
 
 /// Serialize the generated root schema into the value carried over the wire.
-fn schema_for_value<T: JsonSchema>() -> Option<Value> {
+pub(crate) fn schema_for_value<T: JsonSchema>() -> Option<Value> {
     serde_json::to_value(schema_for!(T)).ok()
 }
 
@@ -2080,7 +2082,7 @@ const PROGRESS_STREAM: &str = "A stream the progress is drawn into. With it, the
                                binds its own standard error to it.";
 
 /// Adds the `stderr` progress stream and the `terminal` it is drawn for to a request schema.
-fn with_progress(schema: Option<Value>) -> Option<Value> {
+pub(crate) fn with_progress(schema: Option<Value>) -> Option<Value> {
     let mut schema = schema?;
     let properties = schema.pointer_mut("/properties")?.as_object_mut()?;
     properties.insert("stderr".to_string(), output_stream_schema(PROGRESS_STREAM));
@@ -2165,7 +2167,10 @@ fn op_description(function_id: &str) -> &'static str {
     match function_id {
         "compose::up" => {
             "Start a compose project, or one container and its dependencies. \
-             Repeated calls leave ready containers running. A container whose \
+             Reads the compose file again first and applies its edit: a container \
+             whose declaration changed restarts, a new one starts, and one the file \
+             no longer declares is removed. Repeated calls leave ready containers \
+             that did not change running. A container whose \
              effective required value is false is named in \
              not_required_failures when it fails, and the operation still \
              returns ok. Frozen mode requires the selected compose file's lock to match and \
@@ -2186,8 +2191,19 @@ fn op_description(function_id: &str) -> &'static str {
              of every declared container, with a package's declared version \
              selector as 'requested'. A container declaring a 'restart' policy \
              reports as 'restarting' while it waits for the supervisor's next \
-             attempt. Waits for a current snapshot; cancellation or the request \
-             deadline returns an error, never persisted fallback state."
+             attempt. A live sealed worker reports its 'boundary', vm or jail; \
+             in a jail, 'vm_unavailable' says why it is not in a VM. Its \
+             'seal_left_out' lists each place of interface.json that the seal does not open, \
+             because the operator did not choose it and it gives no grant: its effect, \
+             functions, key, reason, and what opens it. It has at most 100 places; \
+             'seal_left_out_more' counts the others. \
+             A worker that had a sealed run reports its last one that became \
+             ready as 'sealed_run' (vm_id, instance, seal_id), also after it ended. \
+             Waits up to 2 seconds for a current snapshot, never persisted fallback \
+             state. A project that an up, another change or a supervised restart still \
+             holds then answers PROJECT_BUSY: its details name the running function and \
+             operation and each worker's latest phase; call again later. Cancellation \
+             returns an error."
         }
         "compose::ps" => {
             "List the operating-system processes of this daemon's projects, or of \
@@ -2467,6 +2483,17 @@ fn compose_error(error: &ComposeError) -> Error {
         code: error.code().to_string(),
         message: error.to_string(),
         stacktrace: None,
+        details: error.details().map(Box::new),
+    }
+}
+
+/// A `compose::*` request that does not decode. As a Remote error it carries no stacktrace.
+fn invalid_request(message: String) -> Error {
+    Error::Remote {
+        code: "INVALID_REQUEST".to_string(),
+        message,
+        stacktrace: None,
+        details: None,
     }
 }
 
@@ -2476,6 +2503,7 @@ fn read_timeout(_: tokio::time::error::Elapsed) -> Error {
         code: "TIMEOUT".to_string(),
         message: Error::Timeout.to_string(),
         stacktrace: None,
+        details: None,
     }
 }
 
@@ -2963,6 +2991,58 @@ mod tests {
         assert_eq!(answer, json!({ "daemon_pid": 1 }));
     }
 
+    /// F24: during a long `up` the call timed out at its 10 s read deadline, or at a shorter one
+    /// of its caller, and said nothing. It now answers PROJECT_BUSY with details, well before.
+    #[tokio::test]
+    async fn status_answers_project_busy_while_a_lifecycle_operation_holds_the_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("worker-compose.yaml");
+        std::fs::write(
+            &file,
+            "containers:\n  state:\n    worker: path://.\n    scripts: { run: echo ready }\n",
+        )
+        .unwrap();
+        let daemon = selector_daemon();
+        let project = daemon.status(Some(&file)).await.unwrap();
+        let held = project.hold_as_lifecycle().await;
+
+        // The smoke tests and the release proof give one call 5 s.
+        let answer = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            dispatch(
+                Arc::clone(&daemon),
+                Operation::Status,
+                "status".to_string(),
+                ComposeRequest {
+                    file: Some(file.to_string_lossy().into_owned()),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .expect("compose::status answers a held project within 5 s");
+        let error = answer
+            .unwrap_err()
+            .invocation_error()
+            .expect("a structured remote error");
+        assert_eq!(error.code, "PROJECT_BUSY", "{error}");
+        assert_eq!(
+            error.details,
+            json!({
+                "file": file.canonicalize().unwrap().display().to_string(),
+                "containers": [],
+            })
+            .as_object()
+            .cloned()
+        );
+        assert_eq!(error.stacktrace, None);
+
+        drop(held);
+        let status = status_of(&daemon, &file).await;
+        assert_eq!(status["containers"][0]["state"], "stopped", "{status}");
+        daemon.shutdown().await;
+    }
+
     #[tokio::test]
     async fn status_and_list_answers_match_their_published_schemas() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3020,7 +3100,42 @@ mod tests {
                 .as_array()
                 .unwrap();
             assert!(!container_required.contains(&json!("requested")));
+            // iii fx: the boundary of a live sealed run; absent for every other worker.
+            assert!(container.contains_key("boundary"));
+            assert!(!container_required.contains(&json!("boundary")));
+            // iii fx: why a live sealed run in a jail is not in a VM; absent for every other.
+            assert!(container.contains_key("vm_unavailable"));
+            assert!(!container_required.contains(&json!("vm_unavailable")));
+            // iii fx: the places that a live seal leaves out; absent for every other worker.
+            assert!(container.contains_key("seal_left_out"));
+            assert!(!container_required.contains(&json!("seal_left_out")));
+            assert!(container.contains_key("seal_left_out_more"));
+            assert!(!container_required.contains(&json!("seal_left_out_more")));
+            // iii fx: the run of the last sealed start; absent for every other worker.
+            assert!(container.contains_key("sealed_run"));
+            assert!(!container_required.contains(&json!("sealed_run")));
         }
+        // A row with a sealed run matches the schema, and one with a run that does not read
+        // does not.
+        let schema = schema_entry("compose::status").2.as_ref().unwrap();
+        let validator = jsonschema::Validator::new(schema).unwrap();
+        let mut sealed = status.clone();
+        sealed["containers"][0]["sealed_run"] = json!({
+            "vm_id": "b6b82929744650a92fefb24c5ba3b94f",
+            "instance": 1,
+            "seal_id": "f788b7d38785c6c81760f4da86a74bfc",
+        });
+        assert!(validator.is_valid(&sealed), "{sealed}");
+        sealed["containers"][0]["seal_left_out"] = json!([
+            {
+                "effect": "api:Cache", "functions": ["api::f"], "key": {"env": "CACHE_URL"},
+                "host": "localhost", "port": 6379, "reason": "why", "to_open": "set it",
+            },
+            {"effect": "api:Bucket", "functions": ["api::f"], "reason": "why"},
+        ]);
+        assert!(validator.is_valid(&sealed), "{sealed}");
+        sealed["containers"][0]["sealed_run"]["seal_id"] = json!("not hex");
+        assert!(!validator.is_valid(&sealed), "{sealed}");
     }
 
     #[test]
@@ -3108,6 +3223,40 @@ mod tests {
             .iter()
             .find(|(entry_id, _, _)| *entry_id == id)
             .unwrap_or_else(|| panic!("schema_table is missing {id}"))
+    }
+
+    /// The payload as the engine delivers it decodes, and one that does not decode is
+    /// `INVALID_REQUEST` with no stacktrace.
+    #[test]
+    fn a_compose_request_decodes_with_the_engine_caller_field() {
+        let caller = crate::request::ENGINE_CALLER_FIELD;
+        let request: ComposeRequest =
+            crate::request::decode("compose::ps", json!({ "file": "a.yaml", caller: "w" }))
+                .unwrap();
+        assert_eq!(request.file.as_deref(), Some("a.yaml"));
+
+        let error = crate::request::decode::<ComposeRequest>(
+            "compose::ps",
+            json!({ "tail": "abc", caller: "w" }),
+        )
+        .map_err(invalid_request)
+        .unwrap_err();
+        match error {
+            Error::Remote {
+                code,
+                message,
+                stacktrace,
+                ..
+            } => {
+                assert_eq!(code, "INVALID_REQUEST");
+                assert!(
+                    message.starts_with("the request of compose::ps is not valid: "),
+                    "{message}"
+                );
+                assert_eq!(stacktrace, None);
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
@@ -3563,6 +3712,7 @@ mod tests {
                 code: "OPERATION_CANCELLED".to_string(),
                 message: "a message that must never be reported".to_string(),
                 stacktrace: None,
+                details: None,
             }),
             elapsed,
         );

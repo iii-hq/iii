@@ -1,0 +1,1 @@
+import os; exec(open(os.environ['III_FX_COVERAGE']).read(), {'__name__': 'iii_fx_coverage'}) if os.environ.get('III_FX_COVERAGE') else None

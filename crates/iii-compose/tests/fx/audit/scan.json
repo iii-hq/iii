@@ -1,0 +1,144 @@
+{
+  "calls": [
+    {
+      "file": "worker.py",
+      "line": 31,
+      "target": "notes::get",
+      "how": "binding",
+      "text": "notes.get",
+      "functions": ["audit::log"]
+    },
+    {
+      "file": "worker.py",
+      "line": 58,
+      "target": "configuration::get",
+      "how": "fixed text",
+      "text": "\"configuration::get\"",
+      "functions": ["start"]
+    }
+  ],
+  "types": [
+    {
+      "file": "worker.py",
+      "line": 32,
+      "lines": [32, 33],
+      "text": "Write[AuditLog]",
+      "effect": {
+        "kind": "write",
+        "file": "/work/audit.log"
+      },
+      "why": "",
+      "functions": ["audit::log"]
+    },
+    {
+      "file": "worker.py",
+      "line": 38,
+      "lines": [38, 39],
+      "text": "Write[AuditLog]",
+      "effect": {
+        "kind": "write",
+        "file": "/work/audit.log"
+      },
+      "why": "",
+      "functions": ["audit::record"]
+    },
+    {
+      "file": "worker.py",
+      "line": 66,
+      "lines": [66, 67],
+      "text": "Post[LogService]",
+      "effect": {
+        "kind": "post",
+        "config": "log_service.url"
+      },
+      "why": "",
+      "functions": ["audit::ship"]
+    }
+  ],
+  "functions": {
+    "audit::log": [
+      ["worker.py", 28, 34],
+      ["worker.py", 43, 43]
+    ],
+    "audit::record": [
+      ["worker.py", 37, 40],
+      ["worker.py", 44, 44]
+    ],
+    "audit::ship": [
+      ["worker.py", 63, 67],
+      ["worker.py", 70, 70]
+    ]
+  },
+  "observers": [
+    {
+      "file": "worker.py",
+      "line": 47,
+      "source": "notes::save",
+      "target": "audit::record",
+      "args": "",
+      "functions": ["start"]
+    },
+    {
+      "file": "worker.py",
+      "line": 49,
+      "source": "stock::on-reserved",
+      "target": "audit::record",
+      "args": "",
+      "functions": ["start"]
+    }
+  ],
+  "private": [],
+  "laws": {},
+  "risks": {
+    "worker.py": [
+      {"line": 1, "column": 1, "what": "`(event)`", "is_call": false, "own": []},
+      {"line": 1, "column": 1, "what": "`(event)`", "is_call": false, "own": []},
+      {"line": 1, "column": 1, "what": "`(event)`", "is_call": false, "own": []},
+      {"line": 1, "column": 1, "what": "`def log(event):`", "is_call": false, "own": []},
+      {"line": 1, "column": 1, "what": "`def record(event):`", "is_call": false, "own": []},
+      {"line": 1, "column": 1, "what": "`def ship(event):`", "is_call": false, "own": []},
+      {"line": 28, "column": 1, "what": "`def log(event):`", "is_call": false, "own": []},
+      {"line": 28, "column": 8, "what": "`(event)`", "is_call": false, "own": []},
+      {"line": 29, "column": 8, "what": "`event.get(\"event\")`", "is_call": false, "own": []},
+      {"line": 30, "column": 45, "what": "`event.get(\"tenant\")`", "is_call": false, "own": []},
+      {"line": 30, "column": 72, "what": "`event.get(\"id\")`", "is_call": false, "own": []},
+      {"line": 31, "column": 16, "what": "`notes.get(payload)`", "is_call": false, "own": []},
+      {"line": 32, "column": 5, "what": "`with fx[Write[AuditLog]](open(\"audit.log..`", "is_call": false, "own": []},
+      {"line": 32, "column": 10, "what": "`fx[Write[AuditLog]](open(\"audit.log\", \"a..`", "is_call": false, "own": []},
+      {"line": 32, "column": 10, "what": "`fx[Write[AuditLog]](open(\"audit.log\", \"a..`", "is_call": false, "own": []},
+      {"line": 32, "column": 10, "what": "`fx[Write[AuditLog]](open(\"audit.log\", \"a..`", "is_call": false, "own": []},
+      {"line": 32, "column": 10, "what": "`fx[Write[AuditLog]]`", "is_call": false, "own": []},
+      {"line": 32, "column": 13, "what": "`Write[AuditLog]`", "is_call": false, "own": []},
+      {"line": 32, "column": 30, "what": "`open(\"audit.log\", \"a\")`", "is_call": false, "own": []},
+      {"line": 33, "column": 9, "what": "`file.write(json.dumps(event) + \"\\n\")`", "is_call": false, "own": []},
+      {"line": 33, "column": 20, "what": "`json.dumps(event) + \"\\n\"`", "is_call": false, "own": []},
+      {"line": 33, "column": 20, "what": "`json.dumps(event)`", "is_call": false, "own": []},
+      {"line": 37, "column": 1, "what": "`def record(event):`", "is_call": false, "own": []},
+      {"line": 37, "column": 11, "what": "`(event)`", "is_call": false, "own": []},
+      {"line": 38, "column": 5, "what": "`with fx[Write[AuditLog]](open(\"audit.log..`", "is_call": false, "own": []},
+      {"line": 38, "column": 10, "what": "`fx[Write[AuditLog]](open(\"audit.log\", \"a..`", "is_call": false, "own": []},
+      {"line": 38, "column": 10, "what": "`fx[Write[AuditLog]](open(\"audit.log\", \"a..`", "is_call": false, "own": []},
+      {"line": 38, "column": 10, "what": "`fx[Write[AuditLog]](open(\"audit.log\", \"a..`", "is_call": false, "own": []},
+      {"line": 38, "column": 10, "what": "`fx[Write[AuditLog]]`", "is_call": false, "own": []},
+      {"line": 38, "column": 13, "what": "`Write[AuditLog]`", "is_call": false, "own": []},
+      {"line": 38, "column": 30, "what": "`open(\"audit.log\", \"a\")`", "is_call": false, "own": []},
+      {"line": 39, "column": 9, "what": "`file.write(json.dumps(event) + \"\\n\")`", "is_call": false, "own": []},
+      {"line": 39, "column": 20, "what": "`json.dumps(event) + \"\\n\"`", "is_call": false, "own": []},
+      {"line": 39, "column": 20, "what": "`json.dumps(event)`", "is_call": false, "own": []},
+      {"line": 63, "column": 1, "what": "`def ship(event):`", "is_call": false, "own": []},
+      {"line": 63, "column": 9, "what": "`(event)`", "is_call": false, "own": []},
+      {"line": 64, "column": 14, "what": "`config['log_service']['url']`", "is_call": false, "own": []},
+      {"line": 64, "column": 14, "what": "`config['log_service']`", "is_call": false, "own": []},
+      {"line": 65, "column": 15, "what": "`urllib.request.Request(url, data=json.du..`", "is_call": false, "own": []},
+      {"line": 65, "column": 48, "what": "`json.dumps(event).encode()`", "is_call": false, "own": []},
+      {"line": 65, "column": 48, "what": "`json.dumps(event)`", "is_call": false, "own": []},
+      {"line": 66, "column": 5, "what": "`with fx[Post[LogService]](urllib.request..`", "is_call": false, "own": []},
+      {"line": 66, "column": 10, "what": "`fx[Post[LogService]](urllib.request.urlo..`", "is_call": false, "own": []},
+      {"line": 66, "column": 10, "what": "`fx[Post[LogService]](urllib.request.urlo..`", "is_call": false, "own": []},
+      {"line": 66, "column": 10, "what": "`fx[Post[LogService]](urllib.request.urlo..`", "is_call": false, "own": []},
+      {"line": 66, "column": 10, "what": "`fx[Post[LogService]]`", "is_call": false, "own": []},
+      {"line": 66, "column": 13, "what": "`Post[LogService]`", "is_call": false, "own": []},
+      {"line": 66, "column": 31, "what": "`urllib.request.urlopen(request, timeout=..`", "is_call": false, "own": []}
+    ]
+  }
+}

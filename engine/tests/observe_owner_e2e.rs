@@ -1166,6 +1166,58 @@ async fn a_call_through_an_observer_whose_target_never_answers_times_out() {
 }
 
 #[tokio::test]
+async fn an_idless_call_through_an_observer_releases_legacy_depth_on_timeout() {
+    let t = spawn_engine(ObserversConfig {
+        activation_timeout_ms: 150,
+        ..ObserversConfig::default()
+    })
+    .await;
+    let mut http = http_owner(&t).await;
+    let mut users = host_with(&t, "users", &[], &["users::get"]).await;
+    users
+        .observe_active(route("route", "/users/:id", "users::get"))
+        .await;
+    let target = t
+        .engine
+        .worker_registry
+        .get_worker(&users.worker_id)
+        .unwrap();
+
+    http.send(json!({
+        "type": "invokefunction",
+        "function_id": "users::get",
+        "data": {},
+        "activation": { "observer_id": "route" },
+    }))
+    .await;
+    users.invoked("users::get").await; // never answered
+    assert!(
+        eventually(|| {
+            t.engine
+                .observers
+                .get_info(&t.engine, None, "route")
+                .is_ok_and(|info| info.activation_failures.get("TIMEOUT") == Some(&1))
+        })
+        .await
+    );
+    assert_eq!(target.inflight_depth(), None);
+
+    // A caller-selected ID must still be reserved until a late reply.
+    let requested = http
+        .call_with(
+            "users::get",
+            json!({}),
+            json!({ "activation": { "observer_id": "route" } }),
+        )
+        .await;
+    let delivery = users.invoked("users::get").await;
+    assert_eq!(http.result(requested).await["error"]["code"], "TIMEOUT");
+    assert_eq!(target.inflight_depth(), Some(1));
+    users.reply(&delivery, Value::Null).await;
+    assert!(eventually(|| target.inflight_depth().is_none()).await);
+}
+
+#[tokio::test]
 async fn local_dispatch_is_off_under_rbac_middleware() {
     let t = spawn(Setup {
         middleware_function_id: Some("test::middleware".to_string()),
@@ -2881,7 +2933,11 @@ async fn only_the_host_calls_a_private_function() {
     );
     let refused = t
         .engine
-        .call("http::on-request", json!({ "path": "/engine" }))
+        .call(
+            iii::engine::Cause::unknown(),
+            "http::on-request",
+            json!({ "path": "/engine" }),
+        )
         .await
         .unwrap_err();
     assert_eq!(refused.code, "FORBIDDEN", "the engine itself too");

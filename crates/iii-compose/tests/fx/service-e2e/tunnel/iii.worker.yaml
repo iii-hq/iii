@@ -1,0 +1,8 @@
+iii: v1
+name: tunnel
+language: typescript
+manifest: package.json
+description: A Redis that only an SSH server reaches, with two services of the cases of fx::check.
+
+scripts:
+  start: node src/worker.ts

@@ -122,6 +122,15 @@ impl HttpFunctionsWorker {
         namespace: &str,
         config: HttpFunctionConfig,
     ) -> Result<(), ErrorBody> {
+        let auth = self.prepare_http_function(&config).await?;
+        self.publish_http_function(namespace, config, auth);
+        Ok(())
+    }
+
+    pub(crate) async fn prepare_http_function(
+        &self,
+        config: &HttpFunctionConfig,
+    ) -> Result<Option<HttpAuth>, ErrorBody> {
         self.http_invoker
             .url_validator()
             .validate(&config.url)
@@ -130,10 +139,18 @@ impl HttpFunctionsWorker {
                 code: "url_validation_failed".into(),
                 message: e.to_string(),
                 stacktrace: None,
+                details: None,
             })?;
 
-        let auth = config.auth.as_ref().map(resolve_auth_ref).transpose()?;
+        config.auth.as_ref().map(resolve_auth_ref).transpose()
+    }
 
+    pub(crate) fn publish_http_function(
+        &self,
+        namespace: &str,
+        config: HttpFunctionConfig,
+        auth: Option<HttpAuth>,
+    ) {
         let handler = self.create_handler_wrapper(config.clone(), auth);
 
         self.engine.register_function_handler_ns(
@@ -152,8 +169,6 @@ impl HttpFunctionsWorker {
             (namespace.to_string(), config.function_path.clone()),
             config,
         );
-
-        Ok(())
     }
 
     /// Removes an HTTP-invocation function from `namespace`. Must be given the
@@ -450,7 +465,11 @@ mod tests {
         );
 
         let result = engine
-            .call("remote.echo", json!({ "hello": "world" }))
+            .call(
+                crate::engine::Cause::unknown(),
+                "remote.echo",
+                json!({ "hello": "world" }),
+            )
             .await
             .expect("invoke remote http function")
             .expect("http function should return a body");
@@ -499,7 +518,13 @@ mod tests {
             )
             .await
             .expect("register invalid response function");
-        let invalid_result = engine.call("remote.invalid", json!({ "test": true })).await;
+        let invalid_result = engine
+            .call(
+                crate::engine::Cause::unknown(),
+                "remote.invalid",
+                json!({ "test": true }),
+            )
+            .await;
         match invalid_result {
             Err(err) => assert_eq!(err.code, "invalid_response"),
             _ => panic!("expected invalid_response error"),
@@ -512,7 +537,13 @@ mod tests {
             )
             .await
             .expect("register upstream error function");
-        let error_result = engine.call("remote.error", json!({ "test": true })).await;
+        let error_result = engine
+            .call(
+                crate::engine::Cause::unknown(),
+                "remote.error",
+                json!({ "test": true }),
+            )
+            .await;
         match error_result {
             Err(err) => {
                 assert_eq!(err.code, "UPSTREAM_ERROR");
@@ -529,7 +560,11 @@ mod tests {
             .await
             .expect("register empty response function");
         let empty_result = engine
-            .call("remote.empty", json!({ "test": true }))
+            .call(
+                crate::engine::Cause::unknown(),
+                "remote.empty",
+                json!({ "test": true }),
+            )
             .await
             .expect("invoke empty response function");
         assert!(empty_result.is_none());
@@ -582,7 +617,11 @@ mod tests {
             .expect("register auth protected function");
 
         let result = engine
-            .call("remote.auth", json!({ "secure": true }))
+            .call(
+                crate::engine::Cause::unknown(),
+                "remote.auth",
+                json!({ "secure": true }),
+            )
             .await
             .expect("invoke auth protected function");
         assert!(result.is_some());

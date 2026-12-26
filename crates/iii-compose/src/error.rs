@@ -46,7 +46,8 @@ pub enum ComposeError {
     #[error(
         "engine worker '{worker}' is not configurable inside worker-compose.yaml. Move project \
          workers under containers; engine.workers accepts configuration, iii-worker-manager, \
-         iii-http-functions and iii-stream. Sandboxes are configured under engine.sandbox"
+         iii-http-functions, iii-stream and iii-calls-record. Sandboxes are configured under \
+         engine.sandbox"
     )]
     UnsupportedEngineWorker { worker: String },
 
@@ -96,6 +97,14 @@ pub enum ComposeError {
          managed-engine configuration"
     )]
     EngineRestartRequired { path: PathBuf },
+
+    #[error(
+        "{path}: {change}. compose::up applies an edit worker by worker, and this change is the \
+         whole project's: nothing was stopped. To apply it, restart the whole project with \
+         `iii call compose::restart file={}`",
+        shell_arg(path)
+    )]
+    ProjectRestartRequired { path: PathBuf, change: String },
 
     #[error(
         "{path} declares engine:, but this daemon's engine belongs to {owner}. To act on that \
@@ -191,6 +200,19 @@ pub enum ComposeError {
         range: String,
     },
 
+    /// iii fx: the `interface.json` of a `path://` worker is older than its source, or the
+    /// compare cannot run, and its `fx.stale` is `refuse`.
+    #[error(
+        "container '{container}' does not start: {reason}. Its fx.stale is refuse: run `{command}` \
+         to write the file again, or set fx.stale to warn"
+    )]
+    InterfaceStale {
+        container: String,
+        reason: String,
+        /// The `iii call fx::check` that writes the file again.
+        command: String,
+    },
+
     #[error(
         "container '{container}': runtime.base_image is not an image reference, such as \
          docker.io/library/alpine:3.20"
@@ -214,6 +236,39 @@ pub enum ComposeError {
          names no image for its VM. Set runtime.base_image, such as docker.io/library/alpine:3.20"
     )]
     SandboxBinaryWithoutBaseImage { container: String, package: String },
+
+    /// iii fx: `fx.sealed` on a container that does not run in a VM.
+    #[error(
+        "container '{container}': fx.sealed runs a worker only in a sandbox: set scripts.build to \
+         `iii call sandbox::build worker={container}` and scripts.run to \
+         `iii call sandbox::start worker={container}`, or remove fx.sealed"
+    )]
+    FxSealedNeedsVm { container: String },
+
+    /// iii fx: `fx.sealed` on the sandbox adapter container.
+    #[error(
+        "container '{container}' is the sandbox adapter, which runs on the host: remove its \
+         fx.sealed"
+    )]
+    FxSealedAdapter { container: String },
+
+    /// iii fx: a sealed container sets an `III_*` variable, which Compose and the adapter set
+    /// for the guest and the seal drops from `environment`.
+    #[error(
+        "container '{container}': {name} is reserved for a sealed worker (Compose and the \
+         adapter set every III_* variable of the guest): remove it from environment"
+    )]
+    FxSealedReservedEnv { container: String, name: String },
+
+    /// iii fx: a sealed start does not go on, or a sealed run ended. `code` is an `FX_SEAL_*`
+    /// code of Compose or of the engine; `reason` holds no value of the seal, but the host and
+    /// port of each destination of an `FX_SEAL_OPERATOR_PLANE` refusal.
+    #[error("container '{container}': sealed start: {code}: {reason}")]
+    SealRefused {
+        container: String,
+        code: &'static str,
+        reason: String,
+    },
 
     #[error(
         "container '{container}': scripts.run is iii call sandbox::start, but it is neither a bundle \
@@ -640,6 +695,21 @@ pub enum ComposeError {
         expected: String,
     },
 
+    /// iii fx: the worker has `fx.tiers` and registered, but the engine holds no tiers for it:
+    /// its SDK does not read `III_FX`. Compose stops it rather than let it run without them.
+    #[error(
+        "container '{container}': {code}: worker {container} has fx.tiers [{}] but did not apply \
+         them: its iii SDK is too old. Update the worker to an iii SDK with iii fx, or remove \
+         fx.tiers.",
+        .tiers.join(", "),
+        code = crate::fx::trust::TIERS_NOT_APPLIED
+    )]
+    FxTiersNotApplied {
+        container: String,
+        /// The names of its `fx.tiers`, in assignment order.
+        tiers: Vec<String>,
+    },
+
     /// The child died on its way up. The exit code alone names nothing an
     /// operator can act on — a worker that refused its configuration and one
     /// that could not bind a port both exit non-zero — so what it printed
@@ -822,6 +892,11 @@ pub enum ComposeError {
         holder: Option<MutationHolder>,
     },
 
+    /// `compose::status` waited for a current snapshot of the project, and a change or a
+    /// supervised restart still held it: names what holds it, as far as that is known.
+    #[error("{0}")]
+    ProjectBusy(Box<BusyProject>),
+
     /// An engine update runs in this daemon: names its operation once it has one.
     #[error(
         "an engine update is running{}; try again once it finished",
@@ -890,6 +965,7 @@ impl ComposeError {
                 "ENGINE_SECTION_REQUIRES_MANAGED_START"
             }
             Self::EngineRestartRequired { .. } => "ENGINE_RESTART_REQUIRED",
+            Self::ProjectRestartRequired { .. } => "PROJECT_RESTART_REQUIRED",
             Self::EngineAlreadyOwned { .. } => "ENGINE_ALREADY_OWNED",
             Self::UnknownDependency { .. } => "UNKNOWN_DEPENDENCY",
             Self::SelfDependency { .. } => "SELF_DEPENDENCY",
@@ -906,6 +982,11 @@ impl ComposeError {
                 "VM_SCRIPTS_MISSING"
             }
             Self::SandboxAdapterTooOld { .. } => "SANDBOX_ADAPTER_TOO_OLD",
+            Self::InterfaceStale { .. } => "INTERFACE_STALE",
+            Self::FxSealedNeedsVm { .. } => "FX_SEALED_NEEDS_VM",
+            Self::FxSealedAdapter { .. } => "FX_SEALED_ADAPTER",
+            Self::FxSealedReservedEnv { .. } => crate::fx::seal::checks::RESERVED_ENV,
+            Self::SealRefused { code, .. } => code,
             Self::SandboxRunNotAVmWorker { .. } => "SANDBOX_RUN_NOT_A_VM_WORKER",
             Self::SandboxBuildWithoutRun { .. } => "SANDBOX_BUILD_WITHOUT_RUN",
             Self::SandboxRunWithoutBuild { .. } => "SANDBOX_RUN_WITHOUT_BUILD",
@@ -960,6 +1041,7 @@ impl ComposeError {
             Self::FunctionsInWrongNamespace { .. } => "FUNCTIONS_IN_WRONG_NAMESPACE",
             Self::ReadinessTimeout { .. } => "STARTUP_TIMEOUT",
             Self::WorkerIgnoredNamespace { .. } => "WORKER_IGNORED_NAMESPACE",
+            Self::FxTiersNotApplied { .. } => crate::fx::trust::TIERS_NOT_APPLIED,
             Self::WorkerNameMismatch { .. } => "WORKER_NAME_MISMATCH",
             Self::ChildExitedBeforeReady { .. } => "CHILD_EXITED_BEFORE_REGISTRATION",
             Self::SpawnFailed { .. } => "SPAWN_FAILED",
@@ -986,6 +1068,7 @@ impl ComposeError {
             Self::EngineReleaseUnavailable { .. } => "ENGINE_RELEASE_UNAVAILABLE",
             Self::EngineVersionUnsupported { .. } => "ENGINE_VERSION_UNSUPPORTED",
             Self::MutationInProgress { .. } => "MUTATION_IN_PROGRESS",
+            Self::ProjectBusy(_) => "PROJECT_BUSY",
             Self::EngineUpdateRunning { .. } | Self::EngineUpdateInProgress { .. } => {
                 "ENGINE_UPDATE_RUNNING"
             }
@@ -993,9 +1076,86 @@ impl ComposeError {
             Self::EngineUpdateWorkersRefused { .. } => "INVALID_WORKER_SPEC",
         }
     }
+
+    /// The structured `details` of the error a `compose::*` call answers, for the errors that
+    /// carry more than their message.
+    pub fn details(&self) -> Option<serde_json::Map<String, serde_json::Value>> {
+        match self {
+            Self::ProjectBusy(busy) => match serde_json::to_value(busy) {
+                Ok(serde_json::Value::Object(details)) => Some(details),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, ComposeError>;
+
+/// What holds a project that `compose::status` could not read in time (`PROJECT_BUSY`), as its
+/// `details` show it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct BusyProject {
+    /// The project's compose file.
+    pub file: PathBuf,
+    /// The change that runs on the project (the holder of its mutation lock), such as
+    /// `compose::up`. Absent when none does: a supervised restart holds the project, say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub function: Option<&'static str>,
+    /// Its operation, when a client can follow it with `compose::operation`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
+    /// How long that operation has run, in milliseconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+    /// Each worker's latest phase in that operation, by worker key. Empty without one.
+    pub containers: Vec<BusyContainer>,
+}
+
+/// One worker's latest progress event in the operation that holds the project.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct BusyContainer {
+    pub container: String,
+    /// What the worker does, or where it ended: a phase of the progress events.
+    pub phase: String,
+    pub detail: String,
+    /// When the worker's latest event was sent, in milliseconds after the operation began.
+    pub elapsed_ms: u64,
+    /// For `downloading`, the bytes received and the artifact's length.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total: Option<u64>,
+}
+
+impl std::fmt::Display for BusyProject {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let file = self.file.display();
+        match self.function {
+            Some(function) => write!(
+                f,
+                "{function} is running on {file}{}",
+                named_operation(self.operation_id.as_deref())
+            )?,
+            None => write!(
+                f,
+                "a task of this daemon holds {file}, such as a restart after a worker exited"
+            )?,
+        }
+        for (index, container) in self.containers.iter().enumerate() {
+            let lead = if index == 0 { ": " } else { ", " };
+            write!(f, "{lead}{} {}", container.container, container.phase)?;
+        }
+        if self.operation_id.is_some() {
+            write!(
+                f,
+                "; call compose::status again, or follow the operation with compose::operation"
+            )
+        } else {
+            write!(f, "; call compose::status again")
+        }
+    }
+}
 
 /// What holds a project's mutation lock, as a `MUTATION_IN_PROGRESS` refusal names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1028,9 +1188,39 @@ fn mutation_in_progress(path: &std::path::Path, holder: Option<&MutationHolder>)
     }
 }
 
+/// `path` as one shell word: as it is when every character is safe, else in single quotes.
+fn shell_arg(path: &std::path::Path) -> String {
+    let text = path.display().to_string();
+    let safe = |c: char| c.is_ascii_alphanumeric() || "/._-+:=@%,".contains(c);
+    if !text.is_empty() && text.chars().all(safe) {
+        text
+    } else {
+        format!("'{}'", text.replace('\'', "'\\''"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_whole_project_restart_names_the_file_as_one_shell_word() {
+        let message = |path: &str| {
+            ComposeError::ProjectRestartRequired {
+                path: PathBuf::from(path),
+                change: "the project namespace changed".into(),
+            }
+            .to_string()
+        };
+        assert!(
+            message("/srv/app/iii.yaml")
+                .ends_with("`iii call compose::restart file=/srv/app/iii.yaml`")
+        );
+        assert!(
+            message("/srv/My Project/it's.yaml")
+                .ends_with("`iii call compose::restart file='/srv/My Project/it'\\''s.yaml'`")
+        );
+    }
 
     #[test]
     fn the_refusals_name_the_running_operation_when_they_know_it() {

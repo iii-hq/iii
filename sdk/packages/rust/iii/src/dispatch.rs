@@ -46,7 +46,7 @@ use iii_helpers::observability::opentelemetry::Context as OtelContext;
 use serde_json::{Value, json, value::to_raw_value};
 
 use crate::{
-    context::{Frame, InvocationCtx, local_depth, scope_frame, with_current},
+    context::{Frame, InvocationCtx, in_frame, local_depth, scope_frame, with_current},
     error::Error,
     hooks::{Call, ErasedDeliverHook, same_json},
     iii::{
@@ -61,15 +61,14 @@ use crate::{
         LocalFunctionStats, Message, observe_codes,
     },
     reporter::{CaptureMask, Gate, PendingItem, STATS_INTERVAL},
-    streams::StreamGuard,
+    streams::{Pumps, StreamGuard},
     types::{RemoteFunctionHandlerWithMetadata, TracePayloads},
 };
 
 /// What running a handler produced.
 pub(crate) struct Executed {
+    pub pumps: Pumps,
     pub result: Result<Value, Error>,
-    /// The stacktrace recorded on the span for a non-`Remote` error.
-    pub stacktrace: Option<String>,
     /// The `execute <fn>` span's context, for the reply's trace headers.
     pub otel_cx: OtelContext,
     /// The invocation the handler ran as, its trace context filled in.
@@ -126,6 +125,7 @@ pub(crate) async fn execute(
     metadata: Option<Value>,
     handler: RemoteFunctionHandlerWithMetadata,
     mut ctx: InvocationCtx,
+    fx: Option<crate::context::FxBinding>,
     local_depth: u32,
     answered: bool,
     trace_payloads_rule: Option<&TracePayloads>,
@@ -169,17 +169,25 @@ pub(crate) async fn execute(
     }
     let frame = Arc::new(Frame {
         ctx: Some(ctx),
+        fx,
         local_depth,
         client: Some(client.clone()),
         streams: Some(streams.clone()),
     });
 
-    let trace_payloads = records_payloads(
-        otel_cx.span().is_recording(),
-        trace_payloads_enabled(),
-        trace_payloads_rule,
-        &data,
-    );
+    // The rule runs inside the scope and the span, as the handler: a call
+    // that it makes keeps the limits of this invocation.
+    let trace_payloads = {
+        let _span = otel_cx.clone().attach();
+        in_frame(frame.clone(), || {
+            records_payloads(
+                otel_cx.span().is_recording(),
+                trace_payloads_enabled(),
+                trace_payloads_rule,
+                &data,
+            )
+        })
+    };
     let payload_max_bytes = if trace_payloads {
         iii_helpers::observability::resolve_max_bytes_from_env()
     } else {
@@ -209,12 +217,13 @@ pub(crate) async fn execute(
                 panic_message(&panic)
             )))
         });
+    let mut result_pumps = Pumps::default();
     // The streams in the result are sent: they get their pipes (and pumps)
     // first, so the guard leaves them alone. Nobody reads a void call's.
     if let Ok(value) = &mut result {
         if answered {
-            match crate::streams::prepare(client, value).await {
-                Ok(pumps) => drop(pumps),
+            match scope_frame(frame.clone(), crate::streams::prepare(client, value)).await {
+                Ok(pumps) => result_pumps = pumps,
                 Err(error) => result = Err(error),
             }
         } else {
@@ -251,7 +260,6 @@ pub(crate) async fn execute(
     }
 
     // Record span status based on result
-    let mut stacktrace = None;
     {
         let span = otel_cx.span();
         match &result {
@@ -262,6 +270,7 @@ pub(crate) async fn execute(
                         code,
                         message,
                         stacktrace,
+                        ..
                     } => (
                         code.clone(),
                         message.clone(),
@@ -281,20 +290,16 @@ pub(crate) async fn execute(
                     vec![
                         KeyValue::new("exception.type", exc_type),
                         KeyValue::new("exception.message", exc_message),
-                        KeyValue::new("exception.stacktrace", trace.clone()),
+                        KeyValue::new("exception.stacktrace", trace),
                     ],
                 );
-                // Consumed only by the non-`Remote` fallback arm of
-                // `error_body`; `Remote` passes its own (possibly absent)
-                // stacktrace through.
-                stacktrace = Some(trace);
             }
         }
     }
 
     Executed {
+        pumps: result_pumps,
         result,
-        stacktrace,
         otel_cx,
         frame,
     }
@@ -302,12 +307,13 @@ pub(crate) async fn execute(
 
 /// The wire error of a failed handler: a `Remote` error keeps its code;
 /// anything else is `invocation_failed`.
-pub(crate) fn error_body(error: Error, stacktrace: Option<String>) -> ErrorBody {
+pub(crate) fn error_body(error: Error) -> ErrorBody {
     match error {
         Error::Remote {
             code,
             message,
             stacktrace,
+            details,
         } => ErrorBody {
             code,
             message,
@@ -315,6 +321,7 @@ pub(crate) fn error_body(error: Error, stacktrace: Option<String>) -> ErrorBody 
             // respect `stacktrace: None` instead of backfilling the dispatch
             // loop's backtrace, which points at the SDK, not the error site.
             stacktrace,
+            details: details.map(|details| *details),
         },
         // A stream error keeps its code: the caller can tell an abort apart.
         error @ (Error::StreamAborted { .. }
@@ -324,12 +331,15 @@ pub(crate) fn error_body(error: Error, stacktrace: Option<String>) -> ErrorBody 
             code: error.code().unwrap_or_default().to_string(),
             message: error.to_string(),
             stacktrace: None,
+            details: None,
         },
         other => ErrorBody {
             code: "invocation_failed".to_string(),
             message: other.to_string(),
-            stacktrace: stacktrace
-                .or_else(|| Some(std::backtrace::Backtrace::force_capture().to_string())),
+            details: None,
+            // The SDK's own backtrace points at the dispatch loop, not at the
+            // error site; it stays on the span, not on the wire.
+            stacktrace: None,
         },
     }
 }
@@ -343,8 +353,9 @@ pub(crate) fn deliver_error_body(error: Error) -> ErrorBody {
             code: TIMEOUT.to_string(),
             message: Error::Timeout.to_string(),
             stacktrace: None,
+            details: None,
         },
-        other => error_body(other, None),
+        other => error_body(other),
     }
 }
 
@@ -396,6 +407,7 @@ pub(crate) struct Hosted {
     pub handler: RemoteFunctionHandlerWithMetadata,
     pub entry: Arc<FunctionEntry>,
     pub ctx: InvocationCtx,
+    pub fx: Option<crate::context::FxBinding>,
     pub local_depth: u32,
     pub parent_cx: OtelContext,
     pub payload: Value,
@@ -406,6 +418,7 @@ pub(crate) struct Hosted {
 
 /// What a call of a function this worker hosts produced, once delivered.
 pub(crate) struct Answer {
+    pub pumps: Pumps,
     /// What the caller gets: the handler's outcome, or its deliver hook's.
     pub result: Result<Value, ErrorBody>,
     /// How a routed call is delivered, which its `invocationresult` says.
@@ -680,6 +693,7 @@ impl IIIClient {
         mut request: CallRequest,
         metadata: Option<Value>,
     ) -> Result<Value, Error> {
+        crate::streams::mark_transferred(&request.payload);
         let ctx = self.local_ctx(&request.function_id, metadata);
         let is_void = matches!(request.action, Some(CallAction::Void));
         // The sources the caller passes are the handler's now: sending one
@@ -757,11 +771,12 @@ impl IIIClient {
         payload: Value,
         answered: bool,
     ) -> Result<Value, Error> {
-        let hosted = self
+        let mut hosted = self
             .run_hosted(Hosted {
                 handler,
                 entry,
                 ctx,
+                fx: None,
                 local_depth,
                 parent_cx,
                 payload,
@@ -769,10 +784,12 @@ impl IIIClient {
                 answered,
             })
             .await;
+        hosted.pumps.mark_dispatched();
         hosted.result.map_err(|body| Error::Remote {
             code: body.code,
             message: body.message,
             stacktrace: body.stacktrace,
+            details: body.details.map(Box::new),
         })
     }
 
@@ -785,6 +802,7 @@ impl IIIClient {
             handler,
             entry,
             ctx,
+            fx,
             local_depth,
             parent_cx,
             payload,
@@ -813,6 +831,7 @@ impl IIIClient {
                 metadata,
                 handler,
                 ctx,
+                fx,
                 local_depth,
                 answered,
                 entry.trace_payloads(),
@@ -824,9 +843,8 @@ impl IIIClient {
                     .record(executed.result.is_ok(), started.elapsed());
             }
             return Answer {
-                result: executed
-                    .result
-                    .map_err(|error| error_body(error, executed.stacktrace)),
+                pumps: executed.pumps,
+                result: executed.result.map_err(error_body),
                 delivery,
                 otel_cx: executed.otel_cx,
             };
@@ -844,8 +862,8 @@ impl IIIClient {
         let started = Instant::now();
         let metadata = ctx.metadata.clone();
         let Executed {
+            mut pumps,
             result,
-            stacktrace,
             otel_cx,
             frame,
         } = execute(
@@ -855,6 +873,7 @@ impl IIIClient {
             metadata,
             handler,
             ctx,
+            fx,
             local_depth,
             answered,
             entry.trace_payloads(),
@@ -864,7 +883,7 @@ impl IIIClient {
         if local {
             entry.stats.record(result.is_ok(), elapsed);
         }
-        let result = result.map_err(|error| error_body(error, stacktrace));
+        let result = result.map_err(error_body);
         let invocation = frame.invocation();
         let report = ReportCtx {
             entry: &entry,
@@ -889,6 +908,7 @@ impl IIIClient {
             };
             self.report(&report, &view, select_compiled(&entry.id, &view, &snapshot));
             return Answer {
+                pumps,
                 result,
                 delivery: Delivery::Every,
                 otel_cx,
@@ -910,6 +930,7 @@ impl IIIClient {
             input: input.unwrap_or(Value::Null),
             output,
             error: handler_error.as_ref().map(observed_error),
+            handler_error,
             caller: invocation.caller.clone(),
             metadata: invocation.metadata.clone(),
         };
@@ -934,11 +955,12 @@ impl IIIClient {
             } else {
                 Delivery::Matched(matched.iter().map(|obs| obs.id().to_string()).collect())
             };
-            let result = match handler_error {
+            let result = match call.handler_error {
                 Some(body) => Err(body),
                 None => Ok(call.output.take().unwrap_or(Value::Null)),
             };
             return Answer {
+                pumps,
                 result,
                 delivery,
                 otel_cx,
@@ -946,17 +968,23 @@ impl IIIClient {
         };
 
         // The hook delivers the call itself: iii delivers nothing for it.
-        let answer = run_deliver_hook(hook, call, matched, frame.clone(), &otel_cx).await;
-        let result = answer.map_err(|error| match (&handler_error, &error) {
-            // the handler's own error, rethrown: its body, stacktrace included
-            (Some(body), Error::Remote { code, message, .. })
-                if body.code == *code && body.message == *message =>
-            {
-                body.clone()
+        // The hook receives the handler's stream references and may forward them.
+        pumps.mark_dispatched();
+        let mut hook_pumps = Pumps::default();
+        let mut answer = run_deliver_hook(hook, call, matched, frame.clone(), &otel_cx).await;
+        if let Ok(value) = &mut answer {
+            if answered {
+                match scope_frame(frame, crate::streams::prepare(self, value)).await {
+                    Ok(pumps) => hook_pumps = pumps,
+                    Err(error) => answer = Err(error),
+                }
+            } else {
+                crate::streams::release(value);
             }
-            _ => deliver_error_body(error),
-        });
+        }
+        let result = answer.map_err(deliver_error_body);
         Answer {
+            pumps: hook_pumps,
             result,
             delivery: Delivery::Delivered,
             otel_cx,

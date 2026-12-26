@@ -34,6 +34,7 @@ For an Electron app, see the [desktop palette example](../iii-example/src/electr
 | ------------------------ | ----------------------------------------------------------------------------- | --------------------------------------------------------------- |
 | Initialize               | `registerWorker(url, options?)`                                               | Create and connect to the engine. Returns an `IIIClient`        |
 | Register function        | `iii.registerFunction(id, handler, options?)`                                 | Register a function that can be called by id and observed       |
+| Define function          | `fn(handler, options?)`                                                       | Define a function at module level: each client registers it; the id is `<worker name>::<handler name>` or `function_id` |
 | Call (await)             | `await iii.call({ function_id, payload })`                                    | Call a function and wait for the result                         |
 | Call (fire-and-forget)   | `iii.call({ function_id, payload, action: CallAction.Void() })`               | Call without waiting                                            |
 | Call (enqueue)           | `iii.call({ function_id, payload, action: CallAction.Enqueue({ queue }) })`   | Route the call through a named queue                            |
@@ -41,6 +42,7 @@ For an Electron app, see the [desktop palette example](../iii-example/src/electr
 | Observer hooks           | `onObserverAdded`, `onObserverRemoved`, `onObservationMatch`, `onObservationDeliver` | Change what observing a function this worker hosts means       |
 | Call through an observer | `await iii.call({ observer, payload })`                                       | Run an observer's target from a deliver hook                    |
 | Current invocation       | `iii.currentInvocation()`                                                     | The invocation the running handler serves (caller, activation)  |
+| Current client           | `currentClient()`                                                             | The client of the running handler, else the only client of the process |
 
 `iii.trigger`, `TriggerAction` and `TriggerRequest` are deprecated aliases of
 `iii.call`, `CallAction` and `CallRequest`: the same function, object and type.

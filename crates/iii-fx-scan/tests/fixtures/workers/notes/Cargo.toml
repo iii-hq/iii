@@ -1,0 +1,19 @@
+[package]
+name = "notes"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+# The Rust SDK of the prototype: the branch `demo/earned-effects` of iii-hq/iii.
+# The test builds the worker with the SDK of the iii checkout that it uses.
+iii-sdk = { git = "https://github.com/iii-hq/iii", branch = "demo/earned-effects" }
+schemars = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The HTTP client of most Rust workers, with the same features: its list of
+# root certificates is in the binary.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "signal", "sync"] }
+
+[workspace]

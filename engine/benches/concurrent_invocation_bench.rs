@@ -13,7 +13,8 @@ use tokio::runtime::Runtime;
 
 async fn run_parallel_batch(engine: &Engine, concurrency: usize) {
     let payload = common::benchmark_payload();
-    let futures = (0..concurrency).map(|_| engine.call("bench.echo", payload.clone()));
+    let futures = (0..concurrency)
+        .map(|_| engine.call(iii::engine::Cause::unknown(), "bench.echo", payload.clone()));
     let results = join_all(futures).await;
 
     for result in results {

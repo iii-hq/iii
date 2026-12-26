@@ -1,0 +1,184 @@
+{
+  "worker": "notes",
+  "note": "Written by the boundary test. Each effect comes from a type in the source, or from a call to another worker (`by`: what that function does). name: the worker and the type. evidence of an effect: seen (the test saw it), ran (its line ran), in code (its line did not run, or its key has no value in the test). grade of a function: confirmed (the cases ran each line of it, and the test knows the place of each effect), declared (else). laws: what the author states on the registration; no test proves a law. not_reached: the lines of the function that no case ran.",
+  "functions": {
+    "start": {
+      "effects": []
+    },
+    "notes::save": {
+      "grade": "confirmed",
+      "laws": ["idempotent"],
+      "effects": [
+        {
+          "kind": "write",
+          "memory": "notes",
+          "name": "notes:Notes",
+          "type": "Write<Notes>",
+          "at": "src/main.rs:69",
+          "evidence": "ran"
+        },
+        {
+          "kind": "call",
+          "function": "state::get",
+          "type": null,
+          "at": "src/main.rs:62",
+          "evidence": "seen"
+        },
+        {
+          "kind": "unknown",
+          "function": "state::get",
+          "by": "state::get"
+        }
+      ],
+      "cases": 2,
+      "stopped": false,
+      "lines": {
+        "src/main.rs": "55-56,58-60,62-65,67-68,70-72,74,115,201-204,206"
+      }
+    },
+    "notes::get": {
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "read",
+          "memory": "notes",
+          "name": "notes:Notes",
+          "type": "Read<Notes>",
+          "at": "src/main.rs:47",
+          "evidence": "ran"
+        }
+      ],
+      "cases": 1,
+      "stopped": false,
+      "lines": {
+        "src/main.rs": "41-42,44-45,48-51,53,106"
+      }
+    },
+    "notes::delete": {
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "delete",
+          "memory": "notes",
+          "name": "notes:Notes",
+          "type": "Delete<Notes>",
+          "at": "src/main.rs:88",
+          "evidence": "ran"
+        },
+        {
+          "kind": "call",
+          "function": "audit::record",
+          "type": null,
+          "at": "src/main.rs:90",
+          "evidence": "seen"
+        },
+        {
+          "file": "/work/audit.log",
+          "kind": "write",
+          "name": "audit:AuditLog",
+          "by": "audit::record"
+        }
+      ],
+      "cases": 2,
+      "stopped": false,
+      "lines": {
+        "src/main.rs": "83-84,86-87,89-93,95,123"
+      }
+    },
+    "notes::pull": {
+      "grade": "declared",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "get",
+          "env": "FEED_URL",
+          "host": "feed.notes.example",
+          "port": 443,
+          "name": "notes:FEED_URL",
+          "type": "Get<Feed>",
+          "at": "src/main.rs:161",
+          "evidence": "seen"
+        },
+        {
+          "kind": "write",
+          "file": "/work/pulled.txt",
+          "name": "notes:Pulled",
+          "type": "Write<Pulled>",
+          "at": "src/main.rs:174",
+          "evidence": "seen"
+        }
+      ],
+      "cases": 2,
+      "stopped": true,
+      "lines": {
+        "src/main.rs": "129,157-160,162-163,168-169,171,173,176-178,180"
+      },
+      "mocks": {
+        "given": 2,
+        "used": 2,
+        "new_lines": {
+          "src/main.rs": "163,168-169,171,173,176-178"
+        }
+      },
+      "with_faults": [
+        {
+          "case": "`the feed does not have the note`",
+          "file": "src/main.rs",
+          "lines": "164-166"
+        }
+      ],
+      "not_reached": {
+        "src/main.rs": "172,175"
+      }
+    }
+  },
+  "coverage": {
+    "tool": "llvm",
+    "files": {
+      "src/fx.rs": {
+        "lines": 0,
+        "ran": 0,
+        "partly": [],
+        "not_run": []
+      },
+      "src/main.rs": {
+        "lines": 75,
+        "ran": 68,
+        "partly": [
+          {
+            "line": 62,
+            "code": "let kept = state::get(request).await?;"
+          },
+          {
+            "line": 90,
+            "code": "audit::record(event).await?;"
+          }
+        ],
+        "not_run": [
+          {
+            "line": 164,
+            "code": "return Ok(PullOutput {"
+          },
+          {
+            "line": 165,
+            "code": "id: input.id,"
+          },
+          {
+            "line": 166,
+            "code": "pulled: false,"
+          },
+          {
+            "line": 172,
+            "code": ".map_err(|e| Error::Handler(e.to_string()))?;"
+          },
+          {
+            "line": 175,
+            "code": ".map_err(|e| Error::Handler(e.to_string()))?;"
+          }
+        ]
+      }
+    }
+  }
+}

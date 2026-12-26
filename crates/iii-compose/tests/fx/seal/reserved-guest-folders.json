@@ -1,0 +1,63 @@
+{
+  "about": "Guest path = host path, so a path of the type under a reserved guest folder is left out.",
+  "interface": {
+    "worker": "w",
+    "functions": [
+      {
+        "id": "w::f",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "write",
+            "name": "w:Log",
+            "place": {
+              "file": "/tmp/CANARY.log"
+            },
+            "evidence": "seen"
+          },
+          {
+            "kind": "write",
+            "name": "w:Cache",
+            "place": {
+              "folder": "/workspace/CANARY"
+            },
+            "evidence": "seen"
+          }
+        ]
+      }
+    ]
+  },
+  "expected": {
+    "seal": {
+      "network": [
+        {
+          "host": "100.96.0.1",
+          "port": 49134
+        }
+      ],
+      "left_out": [
+        {
+          "effect": "w:Cache",
+          "functions": [
+            "w::f"
+          ],
+          "path": "/workspace/CANARY",
+          "reason": "the path of the folder \"/workspace/CANARY\" is at or under /workspace, which a sealed guest keeps for itself"
+        },
+        {
+          "effect": "w:Log",
+          "functions": [
+            "w::f"
+          ],
+          "path": "/tmp/CANARY.log",
+          "reason": "the path of the file \"/tmp/CANARY.log\" is at or under /tmp, which a sealed guest keeps for itself"
+        }
+      ],
+      "mounts": [],
+      "digest": "sha256:473b56e8dbb0331f758d3ad543d43727c770965e323b7dde31f4ddfa45ddddc9",
+      "source": "interface",
+      "notes": []
+    }
+  }
+}

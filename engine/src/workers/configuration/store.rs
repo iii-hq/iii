@@ -33,8 +33,10 @@ use crate::workers::configuration::structs::{
 /// `[^}:]+` / `[^}]*` mirrors `EngineConfig::expand_env_vars`
 /// (`engine/src/workers/config.rs`) and the console's `env-template.ts`
 /// parser, so all three readers agree on the grammar.
+/// The grammar is the sealed-run contract's: a sealed run's read expands only the references
+/// that its operator lists, by this same pattern (iii fx).
 static ENV_VAR_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\$\{([^}:]+)(?::([^}]*))?\}").unwrap());
+    LazyLock::new(|| Regex::new(iii_sandbox_contract::CONFIG_REFERENCE_PATTERN).unwrap());
 
 /// Matches a string that is a single whole `${...}` placeholder (optionally
 /// padded by whitespace) and nothing else. Only such "lone" placeholders get
@@ -131,6 +133,17 @@ fn expand_value_inner(v: &Value, missing: &mut Vec<String>) -> Value {
             Value::Object(out)
         }
         other => other.clone(),
+    }
+}
+
+/// Whether a string leaf of `v` holds a `${VAR}` reference: what [`expand_value`] would
+/// fill from the engine's environment.
+pub(crate) fn holds_placeholder(v: &Value) -> bool {
+    match v {
+        Value::String(s) => ENV_VAR_RE.is_match(s),
+        Value::Array(items) => items.iter().any(holds_placeholder),
+        Value::Object(map) => map.values().any(holds_placeholder),
+        _ => false,
     }
 }
 
@@ -574,6 +587,10 @@ impl ConfigurationStore {
         // Only a successful explicit save supersedes execution-time injection.
         if let Some(active) = self.runtime_values.write().await.remove(id) {
             outcome.old_value = Some(active);
+        } else {
+            // The adapter's copy can hold a value that `get` never gave: a file edit that the
+            // schema refused, or a newer value of the remote.
+            outcome.old_value = Some(entry.value);
         }
         self.entries
             .write()
@@ -1785,9 +1802,12 @@ mod tests {
         async fn register(&self, _entry: ConfigurationEntry) -> anyhow::Result<RegisterOutcome> {
             panic!("delegated ensure must never fall back to register");
         }
-        /// Initialization is not allowed to use unconditional set as an alternative write path.
-        async fn set(&self, _id: &str, _value: Value) -> anyhow::Result<SetOutcome> {
-            unreachable!()
+        /// A remote that held another value than the local mirror.
+        async fn set(&self, id: &str, value: Value) -> anyhow::Result<SetOutcome> {
+            Ok(SetOutcome {
+                entry: mk_entry(id, value),
+                old_value: Some(json!({ "port": 1 })),
+            })
         }
         /// Model an empty local mirror without supplying authority for the remote seed decision.
         async fn get(&self, _id: &str) -> anyhow::Result<Option<ConfigurationEntry>> {
@@ -1817,6 +1837,22 @@ mod tests {
             value,
             metadata: None,
         }
+    }
+
+    /// `set` answers with the value that `get` gave, never with one that only the remote holds.
+    #[tokio::test]
+    async fn a_delegated_set_answers_with_the_value_of_get() {
+        let reply = mk_entry("demo", json!({ "port": 5000 }));
+        let adapter = RecordingDelegatedAdapter::new(reply, EnsureAction::Preserved);
+        let store = ConfigurationStore::new(adapter as Arc<dyn ConfigurationAdapter>);
+        let schema = any_object_schema();
+        store
+            .ensure("demo".into(), "d".into(), "".into(), schema, None, None)
+            .await
+            .unwrap();
+        let written = store.set("demo", json!({ "port": 6000 })).await.unwrap();
+        assert_eq!(written.old_value, Some(json!({ "port": 5000 })));
+        assert_eq!(written.entry.value, json!({ "port": 6000 }));
     }
 
     /// Preserve the remote decision even when the local cache contains a conflicting stale value.

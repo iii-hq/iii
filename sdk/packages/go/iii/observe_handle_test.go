@@ -358,7 +358,7 @@ func TestOfflineObserveFramesWaitForTheEngineFeatures(t *testing.T) {
 		gone, _ := prepareJSON(&UnobserveMessage{ID: "gone"})
 		ack, _ := prepareJSON(&ObserverAckMessage{FunctionID: "f", ID: "x", Revision: 1})
 		c.mu.Lock()
-		c.offline = append(c.offline, stale, gone, ack)
+		c.offline = append(c.offline, offlineFrame{data: stale}, offlineFrame{data: gone}, offlineFrame{data: ack})
 		c.mu.Unlock()
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()

@@ -14,6 +14,18 @@ type: "reference"
 pip install iii-sdk
 ```
 
+## Function bounds and payload references
+
+`@fn` and `register_function` accept `bound="read-only"` or an inline dictionary with explicit
+`grade` and `effects`. Omit the argument for an unbounded registration; `None` is not a bound.
+The existing `FunctionRef` registration handle is unchanged. Policy-bearing registrations wait
+for engine support on every connection and do not use local dispatch.
+
+Annotate a Pydantic field with `PayloadFunctionRef[Input, Output]` to describe a function ID in
+request data. The reference serializes as its ID string; `ref.call(...)` and
+`await ref.call_async(...)` use the current client and route with its invocation context. See
+[function bounds and payload references](./engine-protocol#function-bounds-and-payload-references).
+
 ## Initialization
 
 ### register_worker
@@ -23,8 +35,14 @@ Register the worker with a iii instance, returns a connected worker client.
 Blocks up to 30 seconds for the WebSocket connection to be established.
 If the engine is not reachable in time, a warning is logged and the
 client is returned anyway; it keeps retrying in the background and
-flushes registrations once connected. Use
+flushes registrations once the engine accepted the connection. Use
 ``add_connection_state_listener`` to observe the actual transition.
+
+The SDK reads `III_FX` once and sends it to the engine as `fx`. A nonempty value is a JSON object
+with `ceiling` and/or `tiers`. A manually started worker may pass `InitOptions(fx={"tiers": [...]})`.
+The environment alone sets the ceiling, and its tiers override option tiers with a warning.
+Invalid configuration raises `ValueError` before connecting. See
+[worker tiers](./engine-protocol#worker-tiers) for the tier block format.
 
 **Signature**
 
@@ -1095,7 +1113,9 @@ Gracefully shut down the client, releasing all resources.
 Cancels any pending reconnection attempts, rejects all in-flight
 invocations with an error, closes the WebSocket connection, and
 stops the background event-loop thread.  After this call the
-instance must not be reused.
+instance must not be reused. The client leaves the clients of the
+process: out of a handler, ``current_client()`` no longer gives it. A
+handler of it that still runs (or work that has its context) keeps it.
 
 **Signature**
 
@@ -1121,7 +1141,9 @@ Gracefully shut down the client, releasing all resources.
 Cancels any pending reconnection attempts, rejects all in-flight
 invocations with an error, closes the WebSocket connection, and
 stops the background event-loop thread.  After this call the
-instance must not be reused.
+instance must not be reused. The client leaves the clients of the
+process: out of a handler, ``current_client()`` no longer gives it. A
+handler of it that still runs (or work that has its context) keeps it.
 
 **Signature**
 

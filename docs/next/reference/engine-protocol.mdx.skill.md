@@ -37,12 +37,15 @@ The [console](../using-iii/ade) UI (ADE) runs on `3113` by default. Add it to a 
 
 A worker opens the SDK WebSocket (default `ws://127.0.0.1:49134`). On connect the engine assigns the
 worker a UUID and sends a `WorkerRegistered { worker_id, reattach_token, features }` frame carrying
-it. The worker sends the registrations it holds in memory (each `RegisterFunction` it intends to
-expose, then each `Observe` it owns) and calls `engine::workers::register` to publish its own
+it, before any other frame. The worker calls `engine::workers::register` to publish its own
 metadata (runtime, version, OS, PID, isolation, optional `namespace`, an optional one-line
-`description`, and the protocol `features` it supports), which the engine acknowledges with a
-`RegisterWorkerResult`. See [Feature negotiation](#feature-negotiation) for what `features` turns
-on.
+`description`, the protocol `features` it supports, and an optional `fx` ceiling), which the engine
+acknowledges with a `RegisterWorkerResult`. The SDKs send no `RegisterFunction` on a connection
+before they have read its `WorkerRegistered`. Then they send the registrations they hold in memory,
+each `RegisterFunction` at most once per connection, then each `Observe` they own. Until then they also
+hold calls to their own functions, so a call does not reach the engine before the registration of
+its target. An SDK that reads no `WorkerRegistered` sends no registration on that connection. See [Feature negotiation](#feature-negotiation) for what
+`features` turns on, and [Effects grade](#effects-grade) for `fx`.
 
 The engine answers every request on the worker listener (`/`, `/otel`, `/ws/channels/{id}`),
 including the WebSocket upgrade, with an `x-iii-capabilities` response header: optional transport
@@ -260,6 +263,7 @@ Every frame is a JSON object discriminated by `type` (the lowercased variant nam
 | `args_format`             | none    | JSON Schema the engine validates each observer's `args` against (`INVALID_ARGS`). A function without it takes no args. A value that is not a valid JSON Schema is refused with `INVALID_ARGS_FORMAT`.       |
 | `private`                 | `false` | `true`: the engine accepts an `InvokeFunction` of the function only from the connection that hosts it. Other workers may observe it. A private function cannot be an observer's target. Needs `observe.v2`. |
 | `observable`              | `true`  | `false`: every `Observe` of the function fails with `NOT_OBSERVABLE`.                                                                                                                                       |
+| `effects`                 | none    | iii fx: the function's entry of the worker's `interface.json`, `{ list, grade, laws }`, which the SDK sends. `grade` is `unknown`, `self-declared`, `declared`, or `confirmed`. `list` and `laws` are `null` for a function with no source: nothing is known (`list: []` is no effects). `engine::functions::info` shows it as sent, with the grade that counts beside it ([Effects grade](#effects-grade)). A malformed value registers the function without it. |
 | `invocation`              | none    | Reserved for external HTTP functions (`HttpInvocationRef`). Leave it out for in-process handlers.                                                                                                           |
 
 A field that is not set is left out, and so are `private: false` and `observable: true`. The engine
@@ -563,6 +567,12 @@ Failure:
 }
 ```
 
+`error.details` is an optional JSON object with data for the caller. It is absent when the error has
+none. The engine never reads it as an authorization input and does not record it as a telemetry
+attribute. It is set, for example, on `FX_DENIED` (see [Worker tiers](#worker-tiers)) and on
+`WORKER_EXITED` (`exit_code` or `signal`; it is `{}` when the adapter cannot report how the VM ended). An HTTP function's error keeps `details` only when it is
+an object. A handler sets it on an `InvocationError` (Node, Python, Go) or on `Error::Remote` (Rust).
+
 `"result": null` is a function that returned `null`. `result` is absent when the function returned
 nothing, and on an answer that carries `error`.
 
@@ -668,13 +678,14 @@ field. For a conflict with a live worker in `namespace`, `owner_worker_id` ident
 that owns the identity; on every other rejection it is `""`. `code` specifies the cause and the
 severity:
 
-| `code`                        | Identity field | Connection           | Severity                                                                                                                                                                      |
-| ----------------------------- | -------------- | -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `WORKER_NAMESPACE_CONFLICT`   | `worker_name`  | closed by the engine | Fatal. The SDK stops the worker and does not reconnect.                                                                                                                       |
-| `FUNCTION_NAMESPACE_CONFLICT` | `function_id`  | stays open           | Non-fatal. The engine refuses one function registration. The worker serves its other functions.                                                                               |
-| `INVALID_ARGS_FORMAT`         | `function_id`  | stays open           | Non-fatal. The function's `args_format` is not a valid JSON Schema; the function is not registered.                                                                           |
-| `UNSUPPORTED`                 | `function_id`  | stays open           | Non-fatal. A 0.25 SDK's [`observe` object](#registrations-from-older-sdks) asks for `delivery: "owner"`, or a value the engine does not know; the function is not registered. |
-| `NAMESPACE_FORBIDDEN`         | `worker_name`  | closed by the engine | Fatal. The session's auth scope does not permit the namespace the worker declared. `owner_worker_id` is empty.                                                                |
+| `code`                        | Identity field | Connection           | Severity                                                                                                                                                                                    |
+| ----------------------------- | -------------- | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `WORKER_NAMESPACE_CONFLICT`   | `worker_name`  | closed by the engine | Fatal. The SDK stops the worker and does not reconnect.                                                                                                                                     |
+| `FUNCTION_NAMESPACE_CONFLICT` | `function_id`  | stays open           | Non-fatal. The engine refuses one function registration. The worker serves its other functions.                                                                                             |
+| `INVALID_ARGS_FORMAT`         | `function_id`  | stays open           | Non-fatal. The function's `args_format` is not a valid JSON Schema; the function is not registered.                                                                                         |
+| `UNSUPPORTED`                 | `function_id`  | stays open           | Non-fatal. A 0.25 SDK's [`observe` object](#registrations-from-older-sdks) asks for `delivery: "owner"`, or a value the engine does not know; the function is not registered.               |
+| `NAMESPACE_FORBIDDEN`         | `worker_name`  | closed by the engine | Fatal. The session's auth scope does not permit the namespace the worker declared. `owner_worker_id` is empty.                                                                              |
+| `FORBIDDEN`                   | `function_id`  | stays open           | Non-fatal. A sealed connection registers an HTTP function or an id of the operator plane (`compose::*`, `sandbox::*`, `<x>::adapter::*`, `<x>::worker::*`); the function is not registered. |
 
 On a listener with `worker_name_conflict: wait`, the engine sends no `WORKER_NAMESPACE_CONFLICT`.
 It holds the worker's `engine::workers::register` until the owner's connection closes, then
@@ -1423,10 +1434,10 @@ lifecycle. Defined in
 | ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `engine::channels::create`   | Create a streaming-channel reader / writer pair.                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | `engine::functions::list`    | List every registered function (filterable by `include_internal`). Each row carries `args_format`, `private`, `observable`, and `observer_count`.                                                                                                                                                                                                                                                                                                                                                                             |
-| `engine::functions::info`    | Inspect one or more functions (a single `function_id`, or up to 32 `function_ids`): schemas, host, `args_format`, `private`, `observable`, and `observer_count`. Accepts an optional `namespace`.                                                                                                                                                                                                                                                                                                                             |
+| `engine::functions::info`    | Inspect one or more functions (a single `function_id`, or up to 32 `function_ids`): schemas, host, `args_format`, `private`, `observable`, `effects`, `grade` (the grade that counts), and `observer_count`. Accepts an optional `namespace`.                                                                                                                                                                                                                                                                                                                  |
 | `engine::workers::list`      | List every connected worker with metrics.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| `engine::workers::info`      | Inspect one connected worker's full surface: the `functions` it hosts and the `observers` it created. Takes `name` plus an optional `namespace`.                                                                                                                                                                                                                                                                                                                                                                              |
-| `engine::workers::register`  | Publish the calling worker's metadata (runtime, version, OS, PID, isolation, optional `namespace`, optional `description`, and `features`).                                                                                                                                                                                                                                                                                                                                                                                   |
+| `engine::workers::info`      | Inspect one connected worker's full surface: the `functions` it hosts, the `observers` it created (in an `fx::check`, of all its connections), and its `fx` when it sent one. Takes `name` plus an optional `namespace`.                                                                                                                                                                                                                                                                                                                                                                              |
+| `engine::workers::register`  | Publish the calling worker's metadata (runtime, version, OS, PID, isolation, optional `namespace`, optional `description`, `features`, and optional `fx`).                                                                                                                                                                                                                                                                                                                                                                                   |
 | `engine::observers::list`    | List observers. Optional filters: `function_id`, `namespace`, and `worker` (the observing worker's name or connection id). Returns `{ observers: [...] }`: id, function, `args`, normalized `filters`, `target`, `capture`, `fires_on` (the outcomes that fire it), observing worker, `state`, `reason`, `fires` (the number of activations), drops and activation failures by reason, the policy (`max_fires`, `expires_in_ms`, `max_in_flight`), and `created_at_ms`. Never the observer's metadata. Under RBAC, only observers of functions the caller may invoke are listed. |
 | `engine::observers::get`     | Inspect one observer by `id`, in the same shape. An observer the caller may not see fails with `OBSERVER_NOT_FOUND`.                                                                                                                                                                                                                                                                                                                                                                                                          |
 | `engine::observers::dispose` | Dispose an observer by `id`; returns `{ disposed: true }`. Only the observing worker or an unrestricted caller (an in-process engine call, or a connection without an `rbac` section) may dispose it; anyone else gets `FORBIDDEN`.                                                                                                                                                                                                                                                                                           |
@@ -1435,6 +1446,446 @@ Every row returned by `engine::functions::list`, `engine::functions::info`, `eng
 and `engine::workers::info` carries a `namespace` field naming the registry key under which the
 entry is registered. It distinguishes two rows that share a `function_id` or a worker `name`.
 Neither `list` function takes a `namespace` filter; both return every namespace.
+
+## Effects grade
+
+iii fx gives each function a grade. The order is `unknown` < `self-declared` < `declared` <
+`confirmed`. A worker that compose starts gets a ceiling in the env `III_FX`. Its SDK sends the
+ceiling as `fx` on `engine::workers::register`:
+
+```json
+{
+  "type": "invokefunction",
+  "function_id": "engine::workers::register",
+  "data": {
+    "runtime": "node",
+    "name": "notes",
+    "isolation": "libkrun",
+    "fx": { "ceiling": "self-declared" }
+  },
+  "action": { "type": "void" }
+}
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `fx` | none | When present, an object with at least one of `ceiling` and `tiers`. Omit it if neither is set. |
+| `fx.ceiling` | none | Caps the worker's earned grades at `unknown`, `self-declared`, `declared`, or `confirmed`. |
+| `fx.tiers` | none | A nonempty list of named tier blocks; tier names must be unique. A ceiling by itself does not impose a tier. |
+
+An invalid `fx` object (including `null`, unrecognized keys, or malformed tier blocks) causes the
+engine to reject the registration and close the connection. Buffered function registrations are not
+released. `INVALID_FX` is the engine's rejection code; the close can occur before a result is sent.
+The SDK announcement shown above uses `void` and does not expect an invocation result.
+
+The engine keeps the ceiling with the connection. The grade that counts for a function is the lower
+of two grades: the `effects.grade` that the function registered, and the ceiling of the worker that
+hosts it. With no ceiling, the `effects.grade` counts. A `null` `list`, or an item that the check
+cannot read, makes the grade `unknown`. The engine computes the grade when a call reads it, so the
+order of `RegisterFunction` and `engine::workers::register` does not change it.
+
+A function whose grade that counts is `confirmed` counts as `enforced` while the connection that
+registered it has a live seal (`fx.sealed: true`) and its worker has no recorded breach. Only the
+engine earns `enforced`: an `interface.json` grade or an `fx.ceiling` cannot be `enforced`. When the
+seal is lost, the grade goes back to `confirmed` and the engine checks the observers of the
+namespace again. While a worker has a recorded breach, its ceiling is `unknown`: every function it
+registers counts as `unknown`, sealed or not. The kind of sealed boundary does not change any grade
+or decision.
+
+| Surface                      | Field       | Meaning                                                                                                                                                                                                                                                                                                 |
+| ---------------------------- | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `engine::functions::info`    | `grade`     | The grade that counts for this function: `unknown` to `confirmed`, or `enforced` under a live seal. A call can count lower when a function it calls counts lower. Absent when the function has no `effects`, or when it was replaced or removed during the call. `effects` stays as the worker sent it. |
+| `engine::workers::info`      | `worker.fx` | The `fx` that the worker sent. Absent when it sent none.                                                                                                                                                                                                                                                |
+| `iii call <function> --help` | `Effects`   | The grade that counts. When it is lower than `effects.grade`: both, as `self-declared (file: confirmed, ceiling: self-declared)`; for `unknown`: `unknown (file: confirmed; a ceiling, a recorded breach, or an item the check cannot read)`. Under a live seal: `enforced (file: confirmed, sealed)`.  |
+
+The engine validates the registration but does not independently verify that a worker's declarations
+are true. A worker tier is a guard on routed iii calls, not an OS sandbox or a seal.
+
+### Breaches
+
+A sealed worker is breached when its sandbox refuses a connection outside its seal, or loses refusal
+events. An address that Compose left out of the seal is outside it (see
+[Places left out of the seal](../using-iii/compose#places-left-out-of-the-seal)).
+A breach applies to the worker name in its namespace. While a worker is breached, every
+function of every connection of that worker counts as `unknown`, sealed or not. The `grade` of
+`engine::functions::info` and the tier checks read `unknown`. When a breached function sets the
+`unknown` grade of a refused call, the `FX_DENIED` message names that function. It also names a
+breached copy source that keeps a chain at `confirmed` when the tier requires `enforced`, and its
+`change` gives the breach recovery, not the `fx.sealed` advice.
+
+A breach ends when one of these occurs:
+
+| Clear         | When                                                                                                       |
+| ------------- | ---------------------------------------------------------------------------------------------------------- |
+| `new-package` | A sealed start of the worker whose package, before the start and after it, is not a package of the breach. |
+| `operator`    | A call of `engine::fx::clear-breach`.                                                                      |
+
+A restart from the same package, a reconnection, or a configuration change does not end a breach.
+The engine keeps breaches in a table in the Compose project state, so a breach stays after an engine
+restart. If the engine cannot read that table at start, it keeps a copy of the file as
+`<file>.corrupt-<ms>` and writes a new table in its place. Every worker then counts as breached
+until an operator clear names it. If the new table cannot be written, the unreadable file stays in
+place, so the next start also counts every worker as breached. If the engine cannot keep a copy, it
+never writes over the file: each later write fails, a clear included, until the file is moved aside
+and the engine starts again.
+
+When the engine cannot write a breach that it records, it keeps the breach in memory, and the
+control call that brought the breach fails with `FX_BREACH_NOT_PERSISTED`. This is also true when
+the engine refuses that page for another reason. A failed write of the table, a clear included,
+leaves the table empty and so unreadable: the next start counts every worker as breached because the
+table write failed. A file that already does not read as a table stays as it is: it can be the
+unreadable file kept aside. The operator then clears each worker with
+`iii call engine::fx::clear-breach --json '{"namespace":"<namespace>","worker":"<worker>"}'`. The
+payload is JSON, so a worker name such as `123` stays a string. The `change` of an `FX_DENIED`
+refusal that names a function of such a worker gives this command. The engine empties the table file
+in place, then syncs the folder, so the emptied file survives a crash. When the file exists, this
+needs no write access to the folder. When the file does not exist, the engine must create it empty,
+and that needs write access to the folder.
+
+If the host can neither write nor truncate the table, a breach survives only until the engine
+restarts. This is also true when the engine cannot read the table back after a failed write (the
+engine never empties a table it cannot read), and when it cannot sync the folder of the emptied
+table. The engine then logs the error code, and `engine::fx::breaches` returns
+`not_persisted: true`. It returns `false` again after a later write of the whole table succeeds, or
+after a later failed write empties the table and syncs its folder. Until then, every page of a
+worker whose breach changed after the table fell behind fails with `FX_BREACH_NOT_PERSISTED`, also a
+page with nothing new and a page that the engine refuses for another reason. So when the answer to
+one page is lost, the next page gives the same code. `engine::fx::seal::arm` for such a worker also
+fails with `FX_BREACH_NOT_PERSISTED`: no new run of it starts, and a live run whose control
+connection was lost cannot be armed again, so it ends. The engine first writes the table again. When
+that write succeeds, or a failed write empties the table as above, the arm goes on, and the breach
+stays.
+
+| Function                   | Input                     | Output                                                       |
+| -------------------------- | ------------------------- | ------------------------------------------------------------ |
+| `engine::fx::breaches`     | `{ namespace?, worker? }` | `{ breaches, clears, unreadable_since_ms?, not_persisted? }` |
+| `engine::fx::clear-breach` | `{ namespace, worker }`   | `{ cleared, reason: "operator" }`                            |
+
+`engine::fx::breaches` lists the active breaches and the last clear of each worker. Both filters are
+optional. `unreadable_since_ms` is the time the engine found the table unreadable. `not_persisted`
+is `true` when a write of the table failed and the engine could not empty the table either, or could
+not read it back, and when the engine does not write over an unreadable table that it could not keep
+aside.
+
+| Breach field     | Meaning                                                               |
+| ---------------- | --------------------------------------------------------------------- |
+| `namespace`      | The namespace of the worker.                                          |
+| `worker`         | The worker name (the Compose container key).                          |
+| `packages`       | The package identities of the breached starts.                        |
+| `count`          | The refused connections recorded.                                     |
+| `dropped`        | The refusal events that the sandbox lost.                             |
+| `first`, `last`  | `{ at_ms, host, port }` of the first and the last refused connection. |
+| `recorded_at_ms` | The time of the last change.                                          |
+
+| Clear field | Meaning                                                                                                               |
+| ----------- | --------------------------------------------------------------------------------------------------------------------- |
+| `reason`    | `operator` or `new-package`.                                                                                          |
+| `package`   | The new package identity, for `new-package`.                                                                          |
+| `by`        | For `operator`: `<worker name> (<connection id>)`, else the connection id. Through an observer, the observing worker. |
+| `at_ms`     | The time of the clear.                                                                                                |
+
+`engine::fx::clear-breach` returns `cleared: false` when the worker is not breached. These callers
+get `FORBIDDEN`, and the breach stays:
+
+- A connection of a sealed worker.
+- The breached worker itself: a connection whose worker name and namespace are the `worker` and
+  `namespace` of the request.
+- A call with no caller that the engine can record as `by`.
+- On an RBAC listener, a session without a grant for `engine::fx::clear-breach` in the `namespace`
+  of the request.
+
+When the engine cannot write the breach table, the call fails with `FX_BREACH_NOT_PERSISTED` and the
+breach stays in memory. When the write failed after the cleared table was in place, and the engine
+could not then empty that table, the next start of the engine loads the cleared table.
+
+Every session that is not sealed and that may call `engine::fx::clear-breach` counts as the
+operator. A listener without RBAC is the trust domain of the operator: any connection there that is
+not sealed can clear the breach of another worker. On an RBAC listener, a session may call it only
+with a grant from the auth function or a match in `expose_functions`, and `forbidden_functions`
+denies it. The grant must also cover the `namespace` of the request. A call through an observer runs
+as the observing worker, with its session, as they were when the activation started. This stays true
+when the observer is disposed, or another connection takes its id, before the call runs. The `by`
+field of an operator clear is the audit record of who cleared the breach. See
+[Trusted and RBAC listeners](../creating-workers/worker-manager#trusted-and-rbac-listeners).
+
+## Worker tiers
+
+In `worker-compose.yaml`, define custom tiers under the top-level `fx.tiers` map and assign
+one or more tier names under a container's `fx.tiers`:
+
+```yaml
+fx:
+  tiers:
+    support-desk:
+      grade: confirmed
+      effects: { write: [support:Ticket], connects: all }
+containers:
+  support:
+    worker: path://./support
+    fx:
+      tiers: [read-only, support-desk]
+```
+
+Compose ships `read-only` (reads at `declared` or above) and `enforced` (all effects at `enforced`
+or above). Both allow all connections. The built-in names cannot be redefined. An assignment must be
+nonempty, with no duplicate or undefined names. Compose validates the config before launch and puts
+the resolved, ordered blocks in `III_FX` beside the existing trust ceiling. Host starts, VM starts,
+and restarts use the same configuration. Without an assignment, Compose still sends only the
+ceiling. After a worker with an assignment registers, Compose checks that the engine holds tiers for
+it. It stops a worker whose SDK ignores `III_FX` with `FX_TIERS_NOT_APPLIED`. See
+[Compose worker tiers](../using-iii/compose#worker-tiers).
+
+For a manually started worker, give the SDK a tiers-only `fx` option or set `III_FX` with `tiers` and/or
+`ceiling`. For example, this tier grants reads, requires at least `declared` evidence, and permits
+named or unnamed connections without granting the separate `io` effect:
+
+```json
+{"tiers":[{"name":"read-only","grade":"declared","effects":{"read":"all","connects":"all"}}]}
+```
+
+Each tier has `name`, `grade`, and `effects`, with optional `unknown` (function IDs or `"all"`).
+An entry under `unknown` is for a direct call only: a call of a function whose effects are not known,
+in a tier with `connects: "all"`. Each tier refuses a chain that has a known effect and a function
+whose effects are not known, also with `unknown: "all"`. So an entry can close: while the engine
+knows that the function called one with a known effect, each tier refuses it.
+`effects` can grant `read`, `write`, `delete`, `connects`, and `io: true`. A resource grant is `"all"`
+or a list of workers or `worker:Type` selectors; connections are `"all"` or a list of
+`worker:VARIABLE` names. A function has the `io` effect when it sends an HTTP request (`Get`, `Post`),
+or when it has a `Connect` and its own items (those with no `from`) state no read, write, or delete.
+A `Connect` beside an own read, write, or delete needs only `connects`. Omitted grants are closed. Within a worker the tiers combine per effect;
+across workers the limits intersect. `enforced` and `proven` are valid requirements. A function
+earns `enforced` only at run time, under a live seal (see [Effects grade](#effects-grade)); no
+function earns `proven`. A tier requires a grade, never a kind of boundary.
+
+The engine checks the effective graph at the entry and current own effects at subsequent routed
+hops. A refusal returns `FX_DENIED` before delivery; policy diagnostics can include `tier`,
+`tier_from`, the required and found grades, missing effects or connections, the call path, a suggested
+change, and `graph_version`. When a tier requires `enforced` and the chain is `confirmed`, the
+refusal says that a function on the chain does not run under a live seal. The engine exempts its
+own hosted functions, not any ID prefix, and
+still applies existing access control. The same rules apply to `void` calls.
+
+When a call with the `enqueue` action has limits on its path, the engine checks the named function
+against them, and then the queue provider that writes the job (`engine::queue::enqueue`, in the
+namespace of the named function). Both must pass before the provider gets the job. A caller whose
+tiers do not admit the write of the provider cannot queue a function, as it cannot call the provider
+itself. A provider whose effects are not known needs an entry under `unknown` in a tier of the caller,
+with the limits of such an entry (see `unknown` above).
+The limits of the caller stop at the queue: the call that the queue makes later starts a new chain.
+If the worker of the provider registers it again between this check and the job, the `enqueue` can
+fail with the code `enqueue_error` and a message that starts with `FX_DENIED`. The provider then does
+not get the job, and a new `enqueue` is checked against the new registration.
+
+A direct call of `engine::queue::enqueue` with limits on its path gets the same two checks. The named
+function is the `function_id` of its input, in the `namespace` of its input (`default` with none). An
+input that names no function is refused. When the job calls `engine::queue::enqueue` again, the
+function that its `data` names is checked too. The same applies to an observer whose target is
+`engine::queue::enqueue`: an event with an input that is too large or too deep for the engine to
+read these names is not delivered.
+
+Observer creation checks read access for an available source worker (not merely a resource type) and
+coverage for an available target. An absent or still-publishing endpoint can stay pending; a known
+denial refuses creation. If a pending observer's endpoint becomes available but does not pass FX, it
+stays pending with an `FX_DENIED` reason until the endpoint or creator policy changes. Before
+queueing and again before delivery, the engine checks the creator's current limit against the target
+and the worker that actually produced the event, not a later owner of the same source function. The
+target contributes no effects to the source function's graph. Worker middleware and legacy executors
+that cannot preserve a restricted delivery are refused; unrestricted calls remain compatible.
+
+### Function bounds and payload references
+
+A WebSocket worker may include `bound` on `registerfunction`. A name resolves to a built-in or a
+named tier already assigned to that connection. An inline bound requires `grade` and `effects`,
+and may include `unknown`. For example:
+
+```json
+{"type":"registerfunction","id":"support::read","bound":{"grade":"declared","effects":{"read":"all","connects":"all"}}}
+```
+
+Omit `bound` for an unbounded function. `null`, invalid blocks, and unresolved tier names refuse
+the registration. Resolving a name does not assign a worker tier. A bound starts a restricted
+call tree when none exists, or intersects the existing scopes. The bound remains in the tree
+when a downstream handler runs. Hosted functions retain their existing behavior.
+
+A `PayloadFunctionRef` encodes as a plain function ID string. A receiving function declares the
+reference in its request schema with `{"type":"string","x-iii-function-ref":true}`. The engine
+resolves the actual value in the target namespace and joins the referenced function's entry
+effects before a restricted delivery. Mentioning a function neither grants permission to invoke
+it nor adds its own bound to the tree. A required missing reference or a supplied value that
+cannot be resolved is not permission. An absent optional field contributes nothing. Unmarked
+strings are unaffected. Unambiguous property paths and acyclic local schema definitions are
+supported; marked arrays, ambiguous unions, and external indirection are refused on registration.
+
+An `args_format` declares the function IDs in the args of an observer with the same mark, for example
+the middleware of an HTTP route. There, the items of an array can also have the mark. The host of the
+source calls these functions itself. When the worker that observes has a tier, the tier must allow
+each of them as it must allow the target, with the calls that the function declares:
+
+- The engine checks them when it makes the observer, and refuses the observer with `FX_DENIED`. The
+  message names the function and the field of the args.
+- The engine checks them again when the tier or one of the functions changes. While the tier refuses
+  one, or while one is not registered, the observer is `pending` and its host does not have it.
+- An ID that starts with `engine::` or `configuration::` is in `default`. Each other ID is in the
+  namespace of the source. `null` names no function.
+- `engine::workers::register` and `engine::channels::create` act on the connection that calls them,
+  so they are always refused here.
+
+A sealed worker gives here only functions that its seal opens, and each other one is refused with
+`FORBIDDEN`. A worker with no tier and no seal observes as before. A mark that has no clear path in
+the schema refuses the registration with `INVALID_ARGS_FORMAT`.
+
+The four server SDKs wait for `fx.function-policy.v1` on the current connection before publishing a
+definition with a bound or a marked schema. They also negotiate `fx.publication.v1`: each wire
+registration attempt gets a fresh `publication_id` (a UUID), even when the function name stays the
+same. Because no registration goes out before the connection's `WorkerRegistered`, a registration
+is sent at most once per connection: with a `publication_id` when `WorkerRegistered` lists
+`fx.publication.v1`, and without one when it does not. A function that needs a feature the engine
+did not list stays unsent. The engine echoes that ID in the registration outcome alongside the effective function name
+and namespace. This lets the SDK recognize its registration even when the session adds a prefix.
+
+For a delivery whose FX decision depends on the selected registration, `invokefunction` carries that
+registration's `publication_id`. The SDK checks it before running a hook or handler. If A was
+selected and the worker has since replaced A with B, the SDK returns `FX_DENIED` without running B.
+A fresh call is checked against B normally. Callers do not select the publication, and the UUID does
+not grant permission. A restricted call also requires `fx.context.v1` to preserve the limit on
+subsequent hops. A target that cannot provide the required guarantee does not receive that call.
+Ordinary legacy calls keep their wire shape; the Browser does not advertise these FX capabilities.
+`engine::functions::info` can report `bound` and `bound_owner_id` for an exact public publication;
+neither field is emitted for a private function.
+
+### Inspect calls without running them
+
+`engine::fx::check` takes `{ "calls": [{ "function_id": "orders::get" }] }`. Each request entry
+can specify an exact `namespace`; otherwise it uses `default`, just like an ordinary routed call.
+Omit `calls` or pass `[]` to see only the current scopes. Each request accepts up to 256 calls;
+split larger lists into smaller batches. Pass the actual `payload` to check marked function
+references. A preview cannot allow an unresolved required reference, even without a worker tier.
+
+The result contains `scopes` and ordered `decisions`. Each scope has `origin` and the full `tiers`.
+Each decision has `function_id`, `namespace`, `allowed`, and, when not allowed, an `error`. The
+check uses the caller's actual context and existing access controls. For a policy denial it gives
+the same structured error the routed call would see. `route_undetermined` means middleware must
+run to determine the outcome, not that the policy denied the call. The check invokes no target,
+learns no call edges, and issues no authorization token. Dispatch always checks again.
+
+A request has no `action`. To preview the limits of an `enqueue`, send two requests in the same
+namespace: one for the named function with its data, and one for `engine::queue::enqueue` with the
+input that the engine gives to the provider. For example, for an `enqueue` of `orders::get` on the
+queue `orders`:
+
+```json
+{
+  "calls": [
+    { "function_id": "orders::get", "namespace": "shop", "payload": { "id": "o-1" } },
+    {
+      "function_id": "engine::queue::enqueue",
+      "namespace": "shop",
+      "payload": {
+        "queue": "orders",
+        "function_id": "orders::get",
+        "namespace": "shop",
+        "data": { "id": "o-1" },
+        "messageReceiptId": "preview",
+        "traceparent": null,
+        "baggage": null
+      }
+    }
+  ]
+}
+```
+
+For a real `enqueue`, the engine makes `messageReceiptId` and fills in `traceparent` and `baggage`.
+In the namespace `default`, the input of the provider has no `namespace`. The preview applies the
+access control of the session to both. An `enqueue` applies it only to the named function: for a
+session that cannot call the provider, the preview gives `FORBIDDEN`, and the `enqueue` can pass.
+
+`fx::tiers` is the offline counterpart served by Compose. For example:
+
+```sh
+iii call fx::tiers file=./worker-compose.yaml container=support
+```
+
+Omit `file` to use the daemon's Compose file and `container` to show all containers. Filtering
+the report does not filter the dependency graph. Each worker result lists its trust `ceiling`,
+ordered `tiers`, and declared calls grouped by their source function. The decision uses the
+local target's entry effects, including its transitive calls. The inspector reads the local
+Compose file, lock, and available `interface.json` files without launching another engine or
+resolving or downloading packages. It reads package receipts and their interfaces under the same
+installation lock. If it cannot take that lock immediately, those packages cannot supply evidence
+for a decision. For local workers, any source fingerprint is checked against the same interface
+used to evaluate the effects.
+
+An offline decision is `allowed`, `requires-seal`, `denied` (with structured `FX_DENIED` details and
+no live `graph_version`), or `unknown` (with a reason). `requires-seal` lists in `workers` the
+containers with `fx.sealed: true` whose seal the call needs: the call is allowed only while each of
+them runs under a live seal. The inspector reads files and never reports `enforced` as earned. It
+does not read the breach table: for a breached worker it can still report `allowed` or
+`requires-seal`, while the engine counts that worker's functions as `unknown`. Missing, ambiguous, malformed, or stale evidence
+does not become an allow. A recorded `unknown` grade is evaluated normally if evidence is present.
+The inspector applies recorded source and immediate target bounds. Where a decision needs the
+actual payload, a private or unresolved bound, or a deeper hop's exact context, it reports
+`unknown` unless it can already prove a static refusal. An offline allow does not establish live
+route availability, permissions, or upstream scopes.
+Neither inspector replaces [`fx::check`](./fx-check), which runs a worker's cases and produces
+its `interface.json`.
+
+## Call record
+
+`iii-calls-record` is an engine worker that runs only when the engine config lists it. It is for an
+engine that runs tests. While it runs, the engine records what workers do through it, and a mock
+answers a call in place of its function. An engine that does not list it records nothing and has no
+`engine::calls::*` functions. Defined in
+[`engine/src/workers/calls_record/mod.rs`](https://github.com/iii-hq/iii/blob/main/engine/src/workers/calls_record/mod.rs).
+
+```yaml
+workers:
+  - name: iii-calls-record
+```
+
+| Function                | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `engine::calls::set`    | Replace the mocks. Takes `{ mocks: [...] }`; returns `{ mocks }`, the mocks now in force. An empty list removes every mock.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `engine::calls::events` | Read the record. Takes `{ after }` (default `0`); returns `{ events, next, dropped? }`, the events after `after` in the order the engine saw them. A reply holds the events that fit in 8 MiB, or one event when that event alone is larger; it has no events when no event comes after `after`. When one event is larger than what the reader can receive, the reply fails with `payload_too_large`. If no event after `after` was dropped, `after` one higher reads past that event. Events are numbered from 1; `next` is the number of the last event in the reply: call again with `after: next` for the rest. The engine keeps the last 50,000 events; `dropped` counts the events after `after` that it did not keep. |
+
+A mock:
+
+| Field             | Type          | Description                                                                                                                                                                                                                                                                                |
+| ----------------- | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `function_id`     | string        | The function the mock answers for.                                                                                                                                                                                                                                                         |
+| `request.payload` | any, optional | The mock answers a call whose payload has each key of this object at the same path, with the same value; a nested object matches the same way, and the payload can have more keys. A value that is not an object must be equal: `null` matches only a `null` payload. Absent: any payload. |
+| `response`        | object        | `{ result: <any> }` or `{ error: { code, message } }`.                                                                                                                                                                                                                                     |
+
+The engine tries the mocks in order, and the first that matches answers. A mock answers only an
+`InvokeFunction` that the engine lets through, to a function the engine does not host (a worker
+registered it, or no worker did): one whose namespace is not blank (an omitted namespace is
+`default`), to a function the worker's session may call, and to a private function only from its
+host. A mock never answers a function the engine hosts (`engine::*`), or a call that a listener's
+middleware intercepts: the middleware sees the call, and the call it forwards can get a mock. One
+exception: on the engine of an `fx::check`, a mock can answer a worker's call of
+`engine::workers::list`, `engine::workers::info`, `engine::functions::list` or
+`engine::functions::info` in `default`, and of `engine::observers::list` there with a `function_id`
+that this worker registered, and with no `namespace` or the one of the worker. A `void` call gets no
+answer. A call with an `enqueue` action, and a call through an observer, go on without a mock.
+
+Each event has a `kind` and `at_ms` (milliseconds since the Unix epoch):
+
+| `kind`     | Fields                                                                                                                            | When                                                                                                                                                                                                                                                                                                                                                                                               |
+| ---------- | --------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `register` | `namespace`, `function_id`, `worker`, `owner_id?`, `proof?`                                                                                              | A worker registered a function. `proof` is how the engine of an `fx::check` knows the connection: `run-token` (a worker, whose name is the one of its token) or `check-token` (the client of the check and its adapter). Absent on another engine.                                                                                                                                                                                                                                                                                                                                                                    |
+| `release` | `namespace`, `function_id`, `worker`, `proof?` | A worker has a function no more: it took it away, its connection ended, or the engine hosts the id now. A next owner registers after it. |
+| `observe` | `observer`, `worker`, `proof?`, `namespace`, `function_id`, `target_namespace`, `target_function_id`, `target_host?` | A worker made an observer of `function_id` that calls `target_function_id`. |
+| `call`     | `namespace`, `function_id`, `host?`, `payload`, `invocation_id?`, `caller: { worker, proof?, function_id?, invocation_id? }`, `observer?`, `observing?: { worker, proof? }`, `attempt?`, `mock?` | A worker sent `InvokeFunction`, also one the engine refuses or no function answers. `payload` is as the worker sent it; on the engine of an `fx::check` it has only its `id` and `function_id`, when they are texts, and its `namespace`, as a text, each one whole up to 4096 bytes, and a longer one as its start, its length and its hash. `caller.function_id` and `caller.invocation_id` are what its SDK says. Through an observer: `function_id` is the observer's target, `caller.function_id` the observed function, `observer` the observer id, `observing` the worker that made it, and `attempt` the number of its `attempt` event. A call through an observer has a `call` only when it goes to the target. `host` is who has the function at that time: `"engine"` or `{ "worker": <name> }`; absent, nobody has it. `mock` is the place in the list of the mock that answered. |
+| `attempt` | `attempt`, `observer?`, `why?`, `caller` as in `call` | A worker sent `InvokeFunction` with an `activation`, a call through an observer (`observer`), or a message for which the engine itself calls a function (`why`, as in `made`). The engine writes it when it reads the message, before it looks for the observer or the function. `attempt` is a number that the engine gives. One later event with the same number says what came of it: a `call`, a `made`, or a `denied`. |
+| `denied` | `attempt`, `code` | The engine refused the call of that `attempt`, and no function got it. `code` is the one of the refusal, such as `OBSERVER_NOT_ACTIVE`. |
+| `made` | `namespace`, `function_id`, `host?`, `why`, `caller?` as in `call`, `attempt?` | The engine itself called a function of a worker, or one that nobody has. `why` is `enqueue` (a call with an `enqueue` action: the engine calls `engine::queue::enqueue`), `middleware`, `register-hook` or `observe-hook` (a hook of a listener), `sandbox` (a function of the sandbox adapter), `stream` (a `stream::*` function that a worker replaces), or `unknown`. `caller` is the worker for which the engine calls it; absent, the engine does not know. The event comes before the function gets the call, also when the engine then refuses it. The call that the worker sent has its own `call` event. |
+| `unrouted` | `namespace`, `function_id`, `invocation_id?`, `worker`, `proof?` | The engine refused a `call` that a worker sent, because the function is private and the caller does not host it: `FORBIDDEN`, and no function got the call. `worker` and `proof` are the ones of `caller` in the `call`. It comes after the `call` and before the answer. A `FORBIDDEN` that a function or a mock answers, and a delivery of an observer that the engine refuses, have no such event. |
+| `deliver` | `namespace`, `function_id`, `host?`, `observer`, `observing: { worker, proof? }`, `source_function_id` | The engine called `function_id`, the target of an observer that a worker made. A target that is gone or private by then gets nothing, and has no event. A call that the host of the observed function sends is a `call`. |
+| `refused` | `namespace`, `action`, `worker?`, `function_id?`, `caller_function_id?`, `id?` | Only on the engine of an `fx::check`: the engine refused something that a worker of a check may not do. `action` is `call`, `observe`, `register` (an id of the engine, its sandbox, an adapter or Compose), `register-http` (an HTTP function), `name` (the name of another worker, in `function_id`), `namespace` (another namespace, in `namespace`), or `connect` (a connection with no token: no `worker`, and at most 8 of them). `id` is the `id` of the payload of a call; the rest of the payload is not kept. An id of more than 4096 bytes is its first 256 bytes, its length and its hash. |
+| `sent` | `worker`, `message`, `invocation_id?` | Only on the engine of an `fx::check`: a worker of the check sent a message that can have no other event. `message` is its `type`: `registerfunction`, `unregisterfunction`, `registerservice`, `observe`, `unobserve`, `invocationsobserved`, `invocationresult` or `observerack`; `close` for the end of the connection, or `unreadable` for a message that is too large or is not one of the protocol. The engine writes it when it reads the message, also when it then refuses it. `invokefunction` always has another event. `invocation_id` is the call that an `invocationresult` answers. `ping`, `pong`, `localinvocationstats`, `reattach` and telemetry have none. |
+| `rejected` | `namespace`, `worker`, `function_id?`, `code`                                                                                     | The engine sent `RegistrationRejected` to a worker, also at the WebSocket handshake. `worker` is the worker name the refusal is about, or else the name of the connection's worker. At the handshake, before the connection has an id, it is the peer address.                                                                                                                                     |
+
+`worker` is a worker's name, or its connection id before it has one. The calls of its own functions are
+not recorded and not mocked.
 
 ## Engine-hosted sources
 
@@ -1448,6 +1899,7 @@ with `FORBIDDEN`.
 | `engine::on-functions-changed`                              | `{ event: "functions_changed", functions: [{ function_id, namespace, worker_name, description?, metadata?, args_format?, private?, observable?, observer_count }] }`; `args_format`, `private: true`, and `observable: false` appear when the function sets them. Changes within about 100 ms are coalesced into one event. |
 | `engine::on-workers-changed`                                | `{ event, worker_id }`, `event` one of `worker_connected`, `worker_disconnected`, `worker_metadata_updated`.                                                                                                                                                                                                                |
 | `engine::on-observers-changed`                              | `{ observer_id, function_id, target, state, reason? }`: one call per observer state change.                                                                                                                                                                                                                                 |
+| `engine::on-fx-breach`                                      | `{ namespace, worker, host, port }`: one call per connection that the sandbox of a sealed worker refused. `{ namespace, worker, dropped }`: one call when the sandbox lost `dropped` refusal events. See [Breaches](#breaches).                                                                                             |
 | `configuration::on-updated`                                 | A configuration entry was registered, updated, or deleted; filter on `input.id` and `input.event_type`.                                                                                                                                                                                                                     |
 | `observability::on-log`                                     | One log record; filter on `input.severity_number`.                                                                                                                                                                                                                                                                          |
 | `observability::on-span`                                    | `{ trace_ids: [...] }`: the traces that recorded spans in one window of about 300 ms.                                                                                                                                                                                                                                       |

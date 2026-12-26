@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { createRequire } from 'node:module'
 import * as os from 'node:os'
 import { context, TraceFlags, trace } from '@opentelemetry/api'
@@ -30,8 +31,17 @@ import {
   streamInfoOf,
 } from './call-streams'
 import { streamInUseError } from './channels'
-import { InvocationError, isErrorBody, ObserveRejection, RegistrationRejectedError, StreamAbortedError } from './errors'
+import {
+  handlerErrorBody,
+  InvocationError,
+  isErrorBody,
+  ObserveRejection,
+  RegistrationRejectedError,
+  StreamAbortedError,
+} from './errors'
 import { compileFilter, FilterError } from './filter'
+import { forgetDefinitions, registerDefinitions } from './fn'
+import { FX_ENV, type FxOptions, type FxRegistration, parseFunctionBound, parseFxEnv, parseFxOptions } from './fx-env'
 import {
   DEFAULT_BRIDGE_RECONNECTION_CONFIG,
   DEFAULT_INVOCATION_TIMEOUT_MS,
@@ -42,6 +52,7 @@ import {
   WS_IDLE_TIMEOUT_MS,
   WS_PING_INTERVAL_MS,
 } from './iii-constants'
+import { hasPayloadFunctionRef } from './payload-function-ref'
 import { announceProcess } from './process-marker'
 
 // Main JSON outbound single-frame threshold: 16 MiB (16,777,216 bytes).
@@ -50,6 +61,13 @@ const MAX_JSON_FRAME_BYTES = 16 * 1024 * 1024
 const MAX_JSON_FRAGMENT_BYTES = 1024 * 1024
 // Main JSON message limit, outbound and inbound: 64 MiB (67,108,864 bytes).
 const MAX_JSON_MESSAGE_BYTES = 64 * 1024 * 1024
+// A publication_id of the length of every one, for the size check.
+const PUBLICATION_ID_SIZE_PROBE = '00000000-0000-0000-0000-000000000000'
+// Time after the socket opens before a missing engine hello is logged. The
+// same in every SDK.
+const HELLO_WARN_AFTER_MS = 10_000
+// Cap the number and total serialized bytes of self-calls held for policy registration.
+const MAX_DEFERRED_POLICY_CALLS = 256
 
 import type { HttpInvocationConfig } from '@iii-dev/helpers/http'
 import {
@@ -77,6 +95,9 @@ import {
   type CallerWire,
   type CallRequest,
   type ErrorBody,
+  FEATURE_FX_CONTEXT,
+  FEATURE_FX_FUNCTION_POLICY,
+  FEATURE_FX_PUBLICATION,
   FEATURE_OBSERVE_CAPTURE,
   FEATURE_OBSERVE_V1,
   FEATURE_OBSERVE_V2,
@@ -89,18 +110,20 @@ import {
   SDK_FEATURES,
   type StreamChannelRef,
 } from './iii-types'
+import { Interface } from './interface'
 import {
   type ActiveInvocation,
+  addClient,
   currentContext,
   MAX_LOCAL_DEPTH,
   publicContext,
+  removeClient,
   runInContext,
 } from './invocation-context'
 import {
   Delivery,
   type FunctionHooks,
   FunctionObservers,
-  handlerErrorBody,
   OBSERVE_HOOK_TIMEOUT_MS,
   type ObserveHost,
   type ObserverImpl,
@@ -149,7 +172,7 @@ import {
   mapStreams,
   wireRef,
 } from './stream-walk'
-import { recordsPayloads, tracePayloadsEnabled, tracePayloadsRule } from './trace-payloads'
+import { recordsPayloads, type TracePayloadsRule, tracePayloadsEnabled, tracePayloadsRule } from './trace-payloads'
 import type {
   FunctionRef,
   HandlerOutcome,
@@ -185,7 +208,11 @@ const FUNCTION_NAMESPACE_CONFLICT = 'FUNCTION_NAMESPACE_CONFLICT'
  * 11): its `args_format` is not a valid JSON Schema, or the engine does not
  * support what it declares. The connection stays open -- non-fatal.
  */
-const FUNCTION_REJECTIONS: ReadonlySet<string> = new Set(['INVALID_ARGS_FORMAT', 'UNSUPPORTED'])
+const FUNCTION_REJECTIONS: ReadonlySet<string> = new Set([
+  'INVALID_ARGS_FORMAT',
+  'INVALID_FUNCTION_POLICY',
+  'UNSUPPORTED',
+])
 
 /** Why `call` refuses a call through an observer that names metadata (v2 §4.6, decision 53); the same in every SDK. */
 const OBSERVER_CALL_METADATA =
@@ -341,6 +368,10 @@ const OBSERVE_FAMILY: ReadonlySet<MessageType> = new Set([
   MessageType.LocalInvocationStats,
 ])
 
+const fxStorage = new AsyncLocalStorage<
+  { socket: WebSocket | undefined; reference: string; active: boolean } | undefined
+>()
+
 const UNSUPPORTED_REASON = {
   code: 'UNSUPPORTED',
   message: 'the engine does not support observe (no observe.v1 in its features); upgrade it to 0.25 or later',
@@ -422,6 +453,8 @@ export type InitOptions = {
    * Surfaces in `engine::workers::list` / `engine::workers::info`.
    */
   workerDescription?: string
+  /** Effect tiers for this worker. `III_FX` tiers override these; only `III_FX` supplies a ceiling. */
+  fx?: FxOptions
   /** Enable worker metrics via OpenTelemetry. Defaults to `true`. */
   enableMetricsReporting?: boolean
   /** Default timeout for `worker.call()` invocations in milliseconds. Defaults to `30000`. */
@@ -454,13 +487,32 @@ export type InitOptions = {
 /** The upgrade guide the removed 0.25 trigger APIs point to. */
 const UPGRADE_GUIDE = 'https://iii.dev/docs/upgrading/from-0-25-x'
 
+type DeferredPolicyCall = {
+  functionId: string
+  registration: RemoteFunctionData
+  data: string
+  bytes: number
+  isVoid: boolean
+  onSent?: () => void
+}
+
 class Sdk implements IIIClient {
   private ws?: WebSocket
   private functions = new Map<string, RemoteFunctionData>()
+  // Both indexes contain only live attempts on this socket. Never correlate by reply order.
+  private publications = new Map<string, RemoteFunctionData>()
+  private effectiveFunctions = new Map<string, RemoteFunctionData>()
   private invocations = new Map<string, Invocation & { timeout?: NodeJS.Timeout }>()
   private messagesToSend: Record<string, unknown>[] = []
+  private deferredPolicyCalls = new Map<string, DeferredPolicyCall>()
+  private deferredPolicyBytes = 0
   private workerName: string
   private namespace?: string
+
+  /** @internal The namespace this worker resolves payload function references in. */
+  workerNamespace(): string {
+    return this.namespace ?? 'default'
+  }
   private workerDescription?: string
   private workerId?: string
   private reattachToken?: string
@@ -492,6 +544,7 @@ class Sdk implements IIIClient {
   private legacyOnWarned = false
   // `WorkerRegistered` arrived on the current connection.
   private registeredOnConnection = false
+  private helloWarnTimer: ReturnType<typeof setTimeout> | undefined
   // Bumped on every connection: `functionregistered` confirms a function on one.
   private connectionEpoch = 0
   // Observe-family frames that wait for the next connection's features.
@@ -509,6 +562,10 @@ class Sdk implements IIIClient {
   // Decision 22: a call to a private function this worker hosts freezes its input and result.
   private readonly freezePrivate = process.env.NODE_ENV === 'development'
   private readonly reporter: Reporter
+  /** iii fx: the `interface.json` of the worker, read once at the start. */
+  private readonly interface: Interface
+  /** iii fx: validated registration settings, resolved once at startup. */
+  private readonly fx?: FxRegistration
   private readonly observeHost: ObserveHost
   private removeProcessMarker: () => void
 
@@ -518,6 +575,10 @@ class Sdk implements IIIClient {
   ) {
     this.workerName = resolveWorkerName(options?.workerName)
     this.namespace = resolveNamespace(options?.namespace)
+    // Reject either malformed source before starting any services or dialing.
+    const envFx = parseFxEnv(process.env[FX_ENV])
+    const optionFx = parseFxOptions(options?.fx)
+    this.fx = envFx?.tiers === undefined && optionFx !== undefined ? { ...envFx, ...optionFx } : envFx
     this.workerDescription = options?.workerDescription
     this.metricsReportingEnabled = options?.enableMetricsReporting ?? true
     this.invocationTimeoutMs = options?.invocationTimeoutMs ?? DEFAULT_INVOCATION_TIMEOUT_MS
@@ -545,7 +606,10 @@ class Sdk implements IIIClient {
       options?.observe?.reporter,
     )
     this.observeHost = {
-      sendAck: (ack) => this.sendMessage(MessageType.ObserverAck, buildObserverAck(ack), true),
+      sendAck: (ack) => {
+        const id = this.functions.get(ack.function_id)?.publication?.effectiveId ?? ack.function_id
+        this.sendMessage(MessageType.ObserverAck, buildObserverAck({ ...ack, function_id: id }), true)
+      },
       reporter: this.reporter,
       hooks: (functionId) => this.hooksOf(functionId),
       logError: (message, error) => this.logError(message, error),
@@ -561,11 +625,26 @@ class Sdk implements IIIClient {
       engineWsHeaders: resolveHeaders(options?.headers),
     })
 
+    // iii fx: the `interface.json` of the worker, read once.
+    const { iface, warning } = Interface.fromEnv()
+    this.interface = iface
+    if (warning) this.logWarn(warning)
+    if (envFx?.tiers !== undefined && optionFx !== undefined) {
+      this.logWarn('III_FX tiers override options.fx.tiers')
+    }
+
     // Lets `iii ps` find this worker however it was started.
     this.removeProcessMarker = announceProcess(this.address, this.workerName)
 
     this.reporter.start()
     this.connect()
+
+    // The functions that `fn` defined in the process, sent once the socket
+    // opens. A definition this client refuses is logged: the client is made.
+    registerDefinitions(this, (id, error) => this.logError(`fn: ${id} did not register on this client`, error))
+
+    // Last: a constructor that throws (a bad URL) leaves no client in the process.
+    addClient(this)
   }
 
   /**
@@ -616,22 +695,40 @@ class Sdk implements IIIClient {
 
     // `localDispatch` and `tracePayloads` are this SDK's alone; `private: false`
     // and `observable: true` are the defaults and are not sent.
-    const { localDispatch, tracePayloads, private: isPrivate, observable, ...wireOptions } = options ?? {}
+    const {
+      localDispatch,
+      tracePayloads,
+      private: isPrivate,
+      observable,
+      bound: givenBound,
+      ...wireOptions
+    } = options ?? {}
+    const traceRule = tracePayloadsRule(tracePayloads)
+    const bound = parseFunctionBound(givenBound)
+    // iii fx: a schema of the options wins; else the one of `interface.json`.
+    const schemas = this.interface.schemas(functionId)
     const registration = {
       ...wireOptions,
+      ...(wireOptions.request_format == null && schemas.request ? { request_format: schemas.request } : {}),
+      ...(wireOptions.response_format == null && schemas.response ? { response_format: schemas.response } : {}),
       ...(isPrivate === true ? { private: true } : {}),
       ...(observable === false ? { observable: false } : {}),
     }
 
     const isHandler = typeof handlerOrInvocation === 'function'
+    // iii fx: the function's entry of `interface.json`, the only source of
+    // `effects`. A reconnect sends this same message again.
+    const { effects, warning } = this.interface.effects(functionId)
+    if (warning) this.logWarn(warning)
 
     const fullMessage: RegisterFunctionMessage = this.snapshotRegistration(
       isHandler
-        ? { ...registration, id: functionId, message_type: MessageType.RegisterFunction }
+        ? { ...registration, id: functionId, message_type: MessageType.RegisterFunction, effects }
         : {
             ...registration,
             id: functionId,
             message_type: MessageType.RegisterFunction,
+            effects,
             invocation: {
               url: handlerOrInvocation.url,
               method: handlerOrInvocation.method ?? 'POST',
@@ -641,18 +738,43 @@ class Sdk implements IIIClient {
             },
           },
     )
-    // Refused here when too large, before anything is retained.
+    // Never accept a wire identity from caller options (including a custom toJSON).
+    delete fullMessage.publication_id
+    const retainedBound = bound ?? parseFunctionBound(fullMessage.bound)
+    if (retainedBound !== undefined) fullMessage.bound = retainedBound
+    const requiresFunctionPolicy = retainedBound !== undefined || hasPayloadFunctionRef(fullMessage.request_format)
+    // The engine refuses a policy on an HTTP invocation; fail here, not in the logs.
+    if (!isHandler && requiresFunctionPolicy) {
+      throw new Error('Function policy is not supported for external HTTP invocations')
+    }
+    // Refused here when too large, before anything is retained. After the hello
+    // of an engine with fx.publication.v1 the frame goes out with a
+    // publication_id: it must fit with one.
     const frame = this.prepareJson(this.toWireFormat(MessageType.RegisterFunction, fullMessage))
+    this.prepareJson(
+      this.toWireFormat(MessageType.RegisterFunction, { ...fullMessage, publication_id: PUBLICATION_ID_SIZE_PROBE }),
+    )
 
-    const observe = new FunctionObservers(functionId, localDispatch !== false, isHandler, this.observeHost)
-    const fn: RemoteFunctionData = { message: fullMessage, observe }
+    // Calls to these functions must pass the engine's policy checks, even
+    // when the engine otherwise permits local dispatch for this worker.
+    const observe = new FunctionObservers(
+      functionId,
+      localDispatch !== false && !requiresFunctionPolicy,
+      isHandler,
+      this.observeHost,
+    )
+    const fn: RemoteFunctionData = { message: fullMessage, observe, requiresFunctionPolicy }
     if (isHandler) {
-      fn.handler = this.wrapHandler(functionId, handlerOrInvocation as RemoteFunctionHandler, tracePayloads)
+      fn.handler = this.wrapHandler(functionId, handlerOrInvocation as RemoteFunctionHandler, traceRule)
     }
     this.functions.set(functionId, fn)
     if (this.mayRegister(functionId, fn)) {
-      this.sendMessageRaw(frame)
-      fn.sentEpoch = this.connectionEpoch
+      try {
+        this.publishRegistration(fn, frame)
+      } catch (error) {
+        this.functions.delete(functionId)
+        throw error
+      }
     }
     if (
       this.registeredOnConnection &&
@@ -687,9 +809,15 @@ class Sdk implements IIIClient {
         // A stale ref (the id was unregistered and registered again) must not
         // touch the registration that replaced it: nothing to do.
         if (this.functions.get(functionId) !== fn) return
-        this.sendMessage(MessageType.UnregisterFunction, { id: functionId }, true)
+        if (fn.sentEpoch === this.connectionEpoch) {
+          this.sendMessage(MessageType.UnregisterFunction, { id: functionId }, true)
+        }
+        this.retirePublication(fn)
         this.functions.delete(functionId)
         observe.dispose()
+        for (const [id, call] of this.deferredPolicyCalls) {
+          if (call.registration === fn) this.invocations.get(id)?.reject(this.cancelledPolicyCall(functionId))
+        }
       },
     }
     return ref
@@ -699,14 +827,13 @@ class Sdk implements IIIClient {
    * The user handler wrapped for the SDK: its `execute <fn>` span, the payload
    * events, and `settle`, which runs inside them (the call's delivery). The
    * call's input and output are recorded on the span unless the process or the
-   * function's `tracePayloads` says no.
+   * function's `tracePayloads` (`rule`) says no.
    */
   private wrapHandler(
     functionId: string,
     handler: RemoteFunctionHandler,
-    tracePayloadsOption: RegisterFunctionOptions['tracePayloads'],
+    rule: TracePayloadsRule | undefined,
   ): RemoteFunctionData['handler'] {
-    const rule = tracePayloadsRule(tracePayloadsOption)
     return async (input, metadata, traceparent, baggage, settle) => {
       const runHandler = async () => {
         const tracePayloads = recordsPayloads(currentSpanIsRecording(), tracePayloadsEnabled(), rule, input)
@@ -805,39 +932,36 @@ class Sdk implements IIIClient {
     )
   }
 
-  /**
-   * Whether the function's `registerfunction` may go out on the current
-   * connection now. One that needs `observe.v2` waits for this connection's
-   * `WorkerRegistered`, and stays unregistered (`holdUnsupported`) when the
-   * engine does not advertise it (decision 41).
-   */
+  private missingRegistrationFeature(functionId: string, fn: RemoteFunctionData): string | undefined {
+    if (fn.requiresFunctionPolicy && !this.engineFeatures.has(FEATURE_FX_FUNCTION_POLICY)) {
+      return FEATURE_FX_FUNCTION_POLICY
+    }
+    if (fn.requiresFunctionPolicy && !this.engineFeatures.has(FEATURE_FX_PUBLICATION)) return FEATURE_FX_PUBLICATION
+    if (this.needsObserveV2(functionId, fn) && !this.engineFeatures.has(FEATURE_OBSERVE_V2)) {
+      return FEATURE_OBSERVE_V2
+    }
+  }
+
+  /** Every wire attempt waits for the capabilities of its own socket. */
   private mayRegister(functionId: string, fn: RemoteFunctionData): boolean {
-    if (!this.isOpen()) return false
-    if (!this.needsObserveV2(functionId, fn)) return true
-    if (!this.registeredOnConnection) return false
-    if (this.engineFeatures.has(FEATURE_OBSERVE_V2)) return true
-    this.holdUnsupported(functionId, fn)
+    if (!this.isOpen() || !this.registeredOnConnection) return false
+    const missing = this.missingRegistrationFeature(functionId, fn)
+    if (!missing) return true
+    this.holdUnsupported(functionId, fn, missing)
     return false
   }
 
-  /**
-   * A function that needs `observe.v2` on a connection whose engine does not
-   * advertise it: the engine does not hold it here, so what it kept from an
-   * earlier connection is released once per connection (local dispatch, its
-   * observers through `onObserverRemoved`, held reports), and `UNSUPPORTED`
-   * is logged once per function.
-   */
-  private holdUnsupported(functionId: string, fn: RemoteFunctionData): void {
+  /** Release local dispatch, observers and held reports once for this connection. */
+  private holdUnsupported(functionId: string, fn: RemoteFunctionData, feature: string): void {
     if (fn.observe.releasedEpoch !== this.connectionEpoch) fn.observe.onRegistrationRejected(this.connectionEpoch)
-    this.warnUnsupported(functionId)
+    this.warnUnsupported(functionId, feature)
   }
 
   /** Sends the registrations that may go out now and have not on this connection. */
   private sendRegistrations(): void {
     for (const [functionId, fn] of this.functions) {
       if (fn.sentEpoch === this.connectionEpoch || !this.mayRegister(functionId, fn)) continue
-      this.replayRegistration(MessageType.RegisterFunction, fn.message)
-      fn.sentEpoch = this.connectionEpoch
+      this.replayRegistration(fn)
     }
   }
 
@@ -852,20 +976,25 @@ class Sdk implements IIIClient {
     const fn = this.functions.get(functionId)
     if (!fn || !this.isOpen() || !this.registeredOnConnection) return
     const sent = fn.sentEpoch === this.connectionEpoch
-    const allowed = this.engineFeatures.has(FEATURE_OBSERVE_V2) || !this.needsObserveV2(functionId, fn)
-    if (sent && !allowed) {
+    const missing = this.missingRegistrationFeature(functionId, fn)
+    if (sent && missing) {
       this.sendMessage(MessageType.UnregisterFunction, { id: functionId }, true)
       fn.sentEpoch = undefined
-      this.holdUnsupported(functionId, fn)
-    } else if (!sent && allowed) {
-      this.replayRegistration(MessageType.RegisterFunction, fn.message)
-      fn.sentEpoch = this.connectionEpoch
+      this.retirePublication(fn)
+      this.holdUnsupported(functionId, fn, missing)
+    } else if (!sent && !missing && this.mayRegister(functionId, fn)) {
+      this.replayRegistration(fn)
     }
   }
 
-  private warnUnsupported(functionId: string): void {
-    if (this.unsupportedWarned.has(functionId)) return
-    this.unsupportedWarned.add(functionId)
+  private warnUnsupported(functionId: string, feature: string): void {
+    const key = `${feature}:${functionId}`
+    if (this.unsupportedWarned.has(key)) return
+    this.unsupportedWarned.add(key)
+    if (feature !== FEATURE_OBSERVE_V2) {
+      this.logWarn(`UNSUPPORTED: function "${functionId}" requires ${feature}; it stays unregistered on this engine.`)
+      return
+    }
     this.logWarn(
       `UNSUPPORTED: function "${functionId}" needs observe.v2 (args_format, private, observable: false, onObservationMatch or onObservationDeliver), which this engine does not advertise; it stays unregistered until the worker connects to an engine with observe.v2.`,
     )
@@ -1278,36 +1407,53 @@ class Sdk implements IIIClient {
       detach(entry.stream)
     }
     for (const entry of forwarded) markTransferred(entry.stream)
-    let pipes: Array<{ writer: StreamChannelRef; reader: StreamChannelRef }>
-    try {
-      pipes = await Promise.all(piped.map(() => this.createPipeRefs()))
-    } catch (error) {
-      // Nothing was sent, and nothing else holds what this call took: its sources are released, its sinks
-      // aborted, and so are the ends it would have forwarded (marked sent above, nobody else ends them).
-      for (const { stream } of piped) {
-        if (stream instanceof OutputStream) void stream.abort(errorText(error))
+    const binding = this.streamBinding()
+    const releasePipe = ({ ref, end }: Slot, reason: string) => {
+      if (!ref || !end) return
+      // Neither end has a peer: release the would-be recipient's end as well as the pump's.
+      const peer = ref.direction === 'read' ? inputFromRef(ref, binding) : outputFromRef(ref, binding)
+      void releaseUnsent(peer, reason)
+      void releaseUnsent(end, reason)
+    }
+    const releaseUnstarted = (reason: string) => {
+      for (const { stream } of forwarded) void releaseUnsent(stream, reason)
+      for (const entry of piped) {
+        const { stream } = entry
+        releasePipe(entry, reason)
+        if (stream instanceof OutputStream) void stream.abort(reason)
         else void releaseInput(stream)
       }
-      for (const { stream } of forwarded) void releaseUnsent(stream, errorText(error))
+    }
+    let preparationFailure: string | undefined
+    let replaced: unknown
+    try {
+      await Promise.all(
+        piped.map(async (entry) => {
+          const { reader, writer } = await this.createPipeRefs()
+          // A sink gets a writer ref and is fed from the reader end; a source gets the reverse.
+          const sink = entry.stream instanceof OutputStream
+          entry.ref = wireRef(sink ? writer : reader)
+          entry.end = sink ? inputFromRef(reader, binding) : outputFromRef(writer, binding)
+          // Another pipe may have failed while this one was still being allocated.
+          if (preparationFailure !== undefined) releasePipe(entry, preparationFailure)
+        }),
+      )
+      replaced = mapStreams(value, (slot, kind) => (kind === 'ref' ? slot : slots.get(slot)?.ref))
+    } catch (error) {
+      preparationFailure = errorText(error)
+      releaseUnstarted(preparationFailure)
       throw error
     }
-    const binding = this.streamBinding()
-    piped.forEach((entry, i) => {
-      const { reader, writer } = pipes[i]
-      // A sink gets the writer ref and is fed from the reader end; a source gets the reader ref and feeds the writer end.
-      const sink = entry.stream instanceof OutputStream
-      entry.ref = wireRef(sink ? writer : reader)
-      entry.end = sink ? inputFromRef(reader, binding) : outputFromRef(writer, binding)
-    })
-    const replaced = mapStreams(value, (slot, kind) => (kind === 'ref' ? slot : slots.get(slot)?.ref))
 
     const running: Array<{ pump: Promise<void>; stop: (error: unknown) => void; sink: boolean }> = []
+    let started = false
     return {
       value: replaced,
       sinks: piped
         .map((entry) => entry.stream)
         .filter((stream): stream is OutputStream => stream instanceof OutputStream),
       start: () => {
+        started = true
         for (const { stream, end } of piped) {
           if (stream instanceof OutputStream) {
             const input = end as InputStream
@@ -1344,13 +1490,8 @@ class Sdk implements IIIClient {
       },
       cancel: (error) => {
         for (const { stop } of running) stop(error)
-        // Not started: nothing reads the sources nor feeds the sinks; they are released here.
-        if (running.length === 0) {
-          for (const { stream } of piped) {
-            if (stream instanceof OutputStream) void stream.abort(errorText(error))
-            else void releaseInput(stream)
-          }
-        }
+        // No envelope left: neither forwarded ends nor the new pipes have a peer to clean them up.
+        if (!started) releaseUnstarted(errorText(error))
       },
     }
   }
@@ -1472,29 +1613,34 @@ class Sdk implements IIIClient {
     namespace: string | undefined,
     activation?: ActivationWire,
   ): Promise<TOutput> {
+    // Pipe creation yields to user code and to the engine. Keep the policy
+    // registration selected at call entry, not whichever one now owns the id.
+    const owned = !activation ? this.ownedRegistration(request.function_id, namespace) : undefined
+    const dependency = () =>
+      owned && (owned.requiresFunctionPolicy || !this.registeredOnConnection || owned.publication) ? owned : undefined
     if (!containsStreams(request.payload)) {
-      return this.inbound(await this.invokeRemote(request, namespace, activation)) as TOutput
+      return this.inbound(await this.invokeRemote(request, namespace, activation, dependency())) as TOutput
     }
     const outbound = await this.prepareOutbound(request.payload)
     // The call's timeout runs from here, as the invocation's own (invokeRemote starts it now).
     const timeoutMs = request.timeoutMs ?? this.invocationTimeoutMs
     const startedAt = performance.now()
-    let sent: Promise<unknown>
-    try {
-      sent = this.invokeRemote<unknown>({ ...request, payload: outbound.value }, namespace, activation)
-    } catch (error) {
-      // A fire-and-forget call is sent at once: one that cannot go out (too large) releases its streams.
-      outbound.cancel(error)
-      throw error
-    }
-    const sinks = outbound.start()
-    if (request.action?.type === 'void') {
-      for (const sink of sinks)
-        sink.catch((error) => this.logError(`Stream sink of ${request.function_id} failed`, error))
+    let sinks: Promise<void>[] = []
+    const start = () => {
+      sinks = outbound.start()
+      if (request.action?.type === 'void') {
+        for (const sink of sinks)
+          sink.catch((error) => this.logError(`Stream sink of ${request.function_id} failed`, error))
+      }
     }
     let result: unknown
     try {
-      result = await sent
+      if (!activation && this.ownedRegistration(request.function_id, namespace) !== owned) {
+        throw this.cancelledPolicyCall(request.function_id)
+      }
+      const policy = dependency()
+      const onSent = policy ? AsyncLocalStorage.bind(start) : start
+      result = await this.invokeRemote({ ...request, payload: outbound.value }, namespace, activation, policy, onSent)
     } catch (error) {
       outbound.cancel(error)
       // The caller's own sink failed: that is why the call failed (the function's writes failed after it).
@@ -1646,6 +1792,7 @@ class Sdk implements IIIClient {
    */
   // biome-ignore lint/suspicious/noExplicitAny: TOutput defaults to any so untyped calls type-check (the engine cannot express the return type statically)
   call = async <TInput = unknown, TOutput = any>(request: CallRequest<TInput>): Promise<TOutput> => {
+    const fxContext = this.#fxReference()
     // A queued job can run after its pipes expired, and a retry cannot read a stream again (R9).
     if (request.action?.type === 'enqueue' && containsStreams(request.payload)) {
       throw streamNotAllowed(request.function_id ?? request.observer?.target ?? '')
@@ -1675,9 +1822,9 @@ class Sdk implements IIIClient {
 
     // Local dispatch (sdk.md §3): a function this worker hosts, confirmed by
     // the engine for in-process calls, in the namespace it registered in.
-    // `enqueue` expects a queue receipt, so it always goes to the engine, and
-    // so does a call already MAX_LOCAL_DEPTH local calls deep.
-    if (req.dispatch !== 'remote' && action?.type !== 'enqueue') {
+    // FX-scoped calls need the engine's policy check even for ordinary local
+    // callees. Enqueues and calls at MAX_LOCAL_DEPTH also go to the engine.
+    if (fxContext === undefined && req.dispatch !== 'remote' && action?.type !== 'enqueue') {
       const fn = this.functions.get(function_id)
       const observe = fn?.observe
       if (
@@ -1727,82 +1874,191 @@ class Sdk implements IIIClient {
     return { caller: callerFor(cur), observe_depth: cur.observe_depth }
   }
 
+  #fxReference(): string | undefined {
+    const fx = fxStorage.getStore()
+    if (!fx) return undefined
+    if (
+      !fx.active ||
+      fx.socket !== this.ws ||
+      !this.isOpen() ||
+      !this.registeredOnConnection ||
+      !this.engineFeatures.has(FEATURE_FX_CONTEXT)
+    ) {
+      throw new Error('Restricted invocation context is unavailable on this connection')
+    }
+    return fx.reference
+  }
+
+  private cancelledPolicyCall(functionId: string): InvocationError {
+    return new InvocationError({
+      code: 'function_not_found',
+      message: 'The owned registration was removed before the call could be sent',
+      function_id: functionId,
+    })
+  }
+
+  private ownedRegistration(functionId: string, namespace: string | undefined): RemoteFunctionData | undefined {
+    if ((namespace ?? 'default') !== (this.namespace ?? 'default')) return undefined
+    return this.functions.get(functionId) ?? this.effectiveFunctions.get(functionId)
+  }
+
+  /** Try once on the current socket. Never send a held call to a replacement registration. */
+  private trySendPolicyCall(id: string, call: DeferredPolicyCall): boolean {
+    const { functionId, registration, data } = call
+    if (this.functions.get(registration.message.id) !== registration) throw this.cancelledPolicyCall(functionId)
+    if (this.isShuttingDown) throw new Error('iii is shutting down')
+    if (!this.isOpen() || !this.registeredOnConnection) return false
+    const missing = this.missingRegistrationFeature(registration.message.id, registration)
+    if (missing) {
+      throw new InvocationError({
+        code: 'UNSUPPORTED',
+        message: `Function requires ${missing}, which this engine does not advertise`,
+        function_id: functionId,
+      })
+    }
+    if (registration.sentEpoch !== this.connectionEpoch) return false // Ordering, never delivery identity.
+    const publication = registration.publication
+    if (publication?.rejection) throw publication.rejection
+    // External HTTP has no success receipt. A restricted HTTP registration, however,
+    // cannot be sent through as an ordinary call while its refusal is pending.
+    if ((registration.requiresFunctionPolicy || (registration.handler && publication)) && !publication?.effectiveId) {
+      return false
+    }
+    const wire =
+      publication?.effectiveId && publication.effectiveId !== functionId
+        ? this.prepareJson({ ...JSON.parse(data), function_id: publication.effectiveId })
+        : data
+    const invocation = this.invocations.get(id)
+    if (!invocation) return true // Serialization can run user code and cancel the invocation.
+    const written = call.isVoid
+      ? (error?: Error) => (error ? invocation.reject(error) : invocation.resolve(undefined))
+      : undefined
+    // Once attempted, do not queue the write again: the transport may have accepted part of it.
+    if (!this.sendMessageRaw(wire, written)) throw new Error('Failed to send policy-bearing invocation')
+    call.onSent?.()
+    return true
+  }
+
+  private removeDeferredPolicyCall(id: string): void {
+    const call = this.deferredPolicyCalls.get(id)
+    if (!call) return
+    this.deferredPolicyBytes -= call.bytes
+    this.deferredPolicyCalls.delete(id)
+  }
+
+  private flushPolicyCalls(): void {
+    for (const [id, call] of this.deferredPolicyCalls) {
+      const invocation = this.invocations.get(id)
+      if (!invocation) {
+        this.removeDeferredPolicyCall(id)
+        continue
+      }
+      try {
+        if (!this.trySendPolicyCall(id, call)) continue
+        this.removeDeferredPolicyCall(id)
+      } catch (error) {
+        invocation.reject(error)
+      }
+    }
+  }
+
   /** The routed path: an `InvokeFunction` through the engine. */
   private invokeRemote<TOutput>(
     request: { function_id: string; payload: unknown; action?: CallActionType; timeoutMs?: number; metadata?: unknown },
     namespace: string | undefined,
     activation?: ActivationWire,
+    policy?: RemoteFunctionData,
+    onSent?: () => void,
   ): Promise<TOutput> {
     // The engine refused this worker for good: nothing reaches it.
     if (this.fatalError) return Promise.reject(this.fatalError)
     const { function_id, payload, action, timeoutMs, metadata } = request
     const effectiveTimeout = timeoutMs ?? this.invocationTimeoutMs
-    const observeFields = this.outgoingObserveFields()
-
-    const traceparent = outgoingTraceparent()
-    const baggage = injectBaggage()
-
-    // Void is fire-and-forget, no invocation_id, no response
-    if (action?.type === 'void') {
-      this.sendMessage(
-        MessageType.InvokeFunction,
-        buildInvokeFunction({
+    const fx_context = this.#fxReference()
+    const isVoid = action?.type === 'void'
+    const send = (id?: string): void => {
+      const message = buildInvokeFunction({
+        fx_context,
+        invocation_id: isVoid ? undefined : id,
+        function_id,
+        data: payload,
+        traceparent: outgoingTraceparent(),
+        baggage: injectBaggage(),
+        action,
+        metadata,
+        namespace,
+        ...this.outgoingObserveFields(),
+        activation,
+      }) as Omit<IIIMessage, 'message_type'>
+      if (!policy && fx_context === undefined) {
+        this.sendMessage(MessageType.InvokeFunction, message)
+        onSent?.()
+        return
+      }
+      const data = this.prepareJson(this.toWireFormat(MessageType.InvokeFunction, message))
+      // Serialization can run user code. Recheck the scoped socket and never
+      // put a scoped envelope in either reconnect queue.
+      if (fx_context !== undefined) this.#fxReference()
+      const call = policy && {
+        functionId: function_id,
+        registration: policy,
+        data,
+        bytes: Buffer.byteLength(data),
+        isVoid,
+        onSent,
+      }
+      if (!call) {
+        if (!this.sendMessageRaw(data))
+          throw new Error('Restricted invocation context is unavailable on this connection')
+        onSent?.()
+        return
+      }
+      if (id === undefined) throw new Error('Policy-bearing invocation is not tracked')
+      if (this.trySendPolicyCall(id, call)) return
+      if (fx_context !== undefined) throw new Error('Restricted invocation context is unavailable on this connection')
+      if (
+        this.deferredPolicyCalls.size >= MAX_DEFERRED_POLICY_CALLS ||
+        this.deferredPolicyBytes + call.bytes > MAX_JSON_MESSAGE_BYTES
+      ) {
+        throw new InvocationError({
+          code: 'QUEUE_FULL',
+          message: 'Too many calls are waiting for a function registration',
           function_id,
-          data: payload,
-          traceparent,
-          baggage,
-          action,
-          metadata,
-          // Omitted only when this worker has no namespace either.
-          namespace,
-          ...observeFields,
-          activation,
-        }) as Omit<IIIMessage, 'message_type'>,
-      )
+        })
+      }
+      this.deferredPolicyCalls.set(id, call)
+      this.deferredPolicyBytes += call.bytes
+    }
+
+    // Ordinary void calls keep their fire-and-forget behavior. A policy void
+    // call tracks a local deadline while held, but never puts an id on the wire.
+    if (isVoid && !policy) {
+      send()
       return Promise.resolve(undefined as TOutput)
     }
 
-    // Enqueue and default: send invocation_id, await response
-    const invocation_id = crypto.randomUUID()
-
+    const id = crypto.randomUUID()
     return new Promise<TOutput>((resolve, reject) => {
-      const timeout = setTimeout(() => {
-        const invocation = this.invocations.get(invocation_id)
-        if (invocation) {
-          this.invocations.delete(invocation_id)
-          reject(this.timeoutError(function_id, effectiveTimeout))
-        }
-      }, effectiveTimeout)
-
-      this.invocations.set(invocation_id, {
-        resolve: (result: TOutput) => {
-          clearTimeout(timeout)
-          resolve(result)
-        },
-        reject: (error: unknown) => {
-          clearTimeout(timeout)
-          reject(error)
-        },
-        function_id,
-        timeout,
-      })
-
-      this.sendMessage(
-        MessageType.InvokeFunction,
-        buildInvokeFunction({
-          invocation_id,
-          function_id,
-          data: payload,
-          traceparent,
-          baggage,
-          action,
-          metadata,
-          // Omitted only when this worker has no namespace either.
-          namespace,
-          ...observeFields,
-          activation,
-        }) as Omit<IIIMessage, 'message_type'>,
-      )
+      const done = () => {
+        clearTimeout(timeout)
+        this.invocations.delete(id)
+        this.removeDeferredPolicyCall(id)
+      }
+      const fail = (error: unknown) => {
+        done()
+        reject(error)
+      }
+      const succeed = (result: TOutput) => {
+        done()
+        resolve(result)
+      }
+      const timeout = setTimeout(() => fail(this.timeoutError(function_id, effectiveTimeout)), effectiveTimeout)
+      this.invocations.set(id, { resolve: succeed, reject: fail, function_id, timeout })
+      try {
+        send(id)
+      } catch (error) {
+        fail(error)
+      }
     })
   }
 
@@ -1843,12 +2099,13 @@ class Sdk implements IIIClient {
       caller,
       observe_depth: parent?.observe_depth ?? 0,
       localDepth: (parent?.localDepth ?? 0) + 1,
+      client: this,
     }
 
     // The observers the call is delivered from: those active when it started.
     const snapshot = observe.compiled
     const activations = observe.activations
-    const hook = this.functionHooks.get(function_id)?.deliver
+    const hook = this.functionHooks.get(fn.message.id)?.deliver
     const delivering = hook !== undefined || snapshot.length > 0
     // The delivery's copy of the input is taken only when something reads it:
     // a deliver or match hook (worker code), or an observer that captures the
@@ -2067,6 +2324,7 @@ class Sdk implements IIIClient {
         os: getOsInfo(),
         pid: process.pid,
         isolation: process.env.III_ISOLATION || null,
+        ...(this.fx !== undefined ? { fx: this.fx } : {}),
         // Omit when absent so the engine falls back to its `default` namespace.
         ...(this.namespace !== undefined ? { namespace: this.namespace } : {}),
         telemetry: {
@@ -2127,6 +2385,8 @@ class Sdk implements IIIClient {
    * Gracefully shutdown the iii, cleaning up all resources.
    */
   shutdown = async (): Promise<void> => {
+    removeClient(this)
+    forgetDefinitions(this)
     this.isShuttingDown = true
     this.removeProcessMarker()
 
@@ -2148,6 +2408,7 @@ class Sdk implements IIIClient {
     // reaches onSocketClose: listeners are removed before close() below)
     this.clearReconnectTimeout()
     this.stopHeartbeat()
+    this.clearHelloWarn()
 
     // Reject all pending invocations
     for (const [_id, invocation] of this.invocations) {
@@ -2308,11 +2569,18 @@ class Sdk implements IIIClient {
     // Local dispatch and the compiled observer sets survive; what was sent on
     // this connection is replayed on the next one.
     this.registeredOnConnection = false
+    this.clearHelloWarn()
     this.observesSent.clear()
+    for (const fn of this.publications.values()) this.retirePublication(fn)
 
     this.setConnectionState('disconnected')
     this.stopMetricsReporting()
     this.scheduleReconnect()
+  }
+
+  private clearHelloWarn(): void {
+    if (this.helloWarnTimer) clearTimeout(this.helloWarnTimer)
+    this.helloWarnTimer = undefined
   }
 
   private onSocketOpen(): void {
@@ -2322,8 +2590,21 @@ class Sdk implements IIIClient {
     this.connectionEpoch++
     this.registeredOnConnection = false
     this.observesSent.clear()
+    this.clearHelloWarn()
+    const epoch = this.connectionEpoch
+    this.helloWarnTimer = setTimeout(() => {
+      if (this.connectionEpoch === epoch && !this.registeredOnConnection) {
+        this.logWarn(
+          `the engine sent no WorkerRegistered within ${HELLO_WARN_AFTER_MS / 1000}s of the connection; functions stay unregistered until it does`,
+        )
+      }
+    }, HELLO_WARN_AFTER_MS)
+    this.helloWarnTimer.unref?.()
 
-    this.ws?.on('message', this.onMessage.bind(this))
+    const socket = this.ws
+    socket?.on('message', (message) => {
+      if (this.ws === socket) this.onMessage(message)
+    })
 
     // Reset the idle deadline on any inbound frame (message/ping/pong), Rust SDK parity
     const touch = () => {
@@ -2354,15 +2635,26 @@ class Sdk implements IIIClient {
     // Announce worker metadata (carrying the namespace) before flushing any
     // registrations so the engine knows this connection's namespace up front.
     this.registerWorkerMetadata()
+    this.flushQueuedMessages()
+  }
 
-    // Functions that need observe.v2 wait for `WorkerRegistered`, and so do
-    // the observers, which follow the functions (so local targets exist first).
-    this.sendRegistrations()
-
+  private flushQueuedMessages(): void {
     // Optimized: swap with empty array instead of splice
     const pending = this.messagesToSend
     this.messagesToSend = []
     for (const message of pending) {
+      // A reply or an unrelated call can leave as soon as the socket opens.
+      // Replay registrations before sending anything that might depend on them.
+      if (!this.registeredOnConnection && message.type !== MessageType.InvocationResult) {
+        const independent = message.type === MessageType.InvokeFunction && !message.activation &&
+          typeof message.function_id === 'string' && !this.ownedRegistration(
+            message.function_id, typeof message.namespace === 'string' ? message.namespace : undefined,
+          )
+        if (!independent) {
+          this.messagesToSend.push(message)
+          continue
+        }
+      }
       // Observe frames wait for this engine's features (WorkerRegistered).
       if (OBSERVE_FAMILY.has(message.type as MessageType)) {
         this.observeQueue.push(message)
@@ -2390,9 +2682,42 @@ class Sdk implements IIIClient {
     return JSON.parse(JSON.stringify(message)) as T
   }
 
-  private replayRegistration(type: MessageType, message: Omit<IIIMessage, 'message_type'>): void {
+  private publishRegistration(fn: RemoteFunctionData, data?: string): void {
+    const token = this.engineFeatures.has(FEATURE_FX_PUBLICATION) ? crypto.randomUUID() : undefined
+    const sent =
+      token !== undefined || data === undefined
+        ? this.sendMessage(MessageType.RegisterFunction, { ...fn.message, publication_id: token }, true)
+        : this.sendMessageRaw(data)
+    if (!sent) return
+    fn.sentEpoch = this.connectionEpoch
+    if (token !== undefined) {
+      fn.publication = { token }
+      this.publications.set(token, fn)
+    }
+  }
+
+  private retirePublication(fn: RemoteFunctionData): void {
+    const attempt = fn.publication
+    if (!attempt) return
+    this.publications.delete(attempt.token)
+    if (attempt.effectiveId !== undefined && this.effectiveFunctions.get(attempt.effectiveId) === fn) {
+      this.effectiveFunctions.delete(attempt.effectiveId)
+    }
+    fn.publication = undefined
+  }
+
+  /** Outcomes are the authority for the effective id; only a live token in this namespace can bind it. */
+  private receipt(token: unknown, namespace: unknown, effectiveId: unknown): RemoteFunctionData | undefined {
+    if (namespace !== (this.namespace ?? 'default') || typeof effectiveId !== 'string' || !effectiveId || typeof token !== 'string') return undefined
+    const fn = this.publications.get(token)
+    if (!fn?.publication || fn.publication.rejection) return undefined
+    if (fn.publication.effectiveId !== undefined && fn.publication.effectiveId !== effectiveId) return undefined
+    return fn
+  }
+
+  private replayRegistration(fn: RemoteFunctionData): void {
     try {
-      this.sendMessage(type, message, true)
+      this.publishRegistration(fn)
     } catch (error) {
       if (!(error instanceof InvocationError) || error.code !== 'payload_too_large') throw error
       this.logError('Registration JSON envelope rejected', error)
@@ -2443,39 +2768,48 @@ class Sdk implements IIIClient {
     throw error
   }
 
-  private sendMessageRaw(data: string): void {
+  /** Whether the open socket accepted the write; ws sends frames in call order. */
+  private sendMessageRaw(data: string, onWritten?: (error?: Error) => void): boolean {
     // Reattach and queue flush bypass sendMessage.
     if (Buffer.byteLength(data, 'utf8') > MAX_JSON_MESSAGE_BYTES) {
       data = this.prepareJson(JSON.parse(data))
     }
-    if (this.ws && this.isOpen()) {
-      let offset = 0
-      try {
-        const size = Buffer.byteLength(data, 'utf8')
-        if (size <= MAX_JSON_FRAME_BYTES) {
-          this.ws.send(data, (err) => {
-            if (err) {
-              this.logError('Failed to send message', err)
-            }
-          })
-          return
-        }
-
-        const bytes = Buffer.from(data, 'utf8')
-        // Keep this loop synchronous: ws queues sends in call order, so no data
-        // frame from another message can appear between these fragments.
-        for (; offset < bytes.length; offset += MAX_JSON_FRAGMENT_BYTES) {
-          const end = Math.min(offset + MAX_JSON_FRAGMENT_BYTES, bytes.length)
-          this.ws.send(bytes.subarray(offset, end), { binary: false, fin: end === bytes.length }, (err) => {
-            if (err) {
-              this.logError('Failed to send message', err)
-            }
-          })
-        }
-      } catch (error) {
-        if (offset > 0) this.ws?.terminate()
-        this.logError('Exception while sending message', error)
+    const socket = this.ws
+    if (!socket || !this.isOpen()) return false
+    const size = Buffer.byteLength(data, 'utf8')
+    let pending = size <= MAX_JSON_FRAME_BYTES ? 1 : Math.ceil(size / MAX_JSON_FRAGMENT_BYTES)
+    let completed = false
+    const finish = (error?: Error) => {
+      if (completed) return
+      completed = true
+      onWritten?.(error)
+    }
+    const written = (error?: Error | null) => {
+      if (error) {
+        this.logError('Failed to send message', error)
+        finish(error)
+      } else if (--pending === 0) finish()
+    }
+    let offset = 0
+    try {
+      if (size <= MAX_JSON_FRAME_BYTES) {
+        socket.send(data, written)
+        return true
       }
+
+      const bytes = Buffer.from(data, 'utf8')
+      // Keep this loop synchronous: ws queues sends in call order, so no data
+      // frame from another message can appear between these fragments.
+      for (; offset < bytes.length; offset += MAX_JSON_FRAGMENT_BYTES) {
+        const end = Math.min(offset + MAX_JSON_FRAGMENT_BYTES, bytes.length)
+        socket.send(bytes.subarray(offset, end), { binary: false, fin: end === bytes.length }, written)
+      }
+      return true
+    } catch (error) {
+      if (offset > 0) socket.terminate()
+      this.logError('Exception while sending message', error)
+      finish(error instanceof Error ? error : new Error(errorText(error)))
+      return false
     }
   }
 
@@ -2484,14 +2818,16 @@ class Sdk implements IIIClient {
     return { type: messageType, ...rest } as Record<string, unknown>
   }
 
-  private sendMessage(messageType: MessageType, message: Omit<IIIMessage, 'message_type'>, skipIfClosed = false): void {
+  private sendMessage(
+    messageType: MessageType,
+    message: Omit<IIIMessage, 'message_type'>,
+    skipIfClosed = false,
+  ): boolean {
     const wireMessage = this.toWireFormat(messageType, message)
     const data = this.prepareJson(wireMessage)
-    if (this.isOpen()) {
-      this.sendMessageRaw(data)
-    } else if (!skipIfClosed) {
-      this.messagesToSend.push(JSON.parse(data))
-    }
+    if (this.isOpen()) return this.sendMessageRaw(data)
+    if (!skipIfClosed) this.messagesToSend.push(JSON.parse(data))
+    return false
   }
 
   private logError(message: string, error?: unknown): void {
@@ -2532,6 +2868,32 @@ class Sdk implements IIIClient {
     }
   }
 
+  private rejectFunctionRegistration(init: {
+    function_id?: string
+    namespace: string
+    code: string
+    publication_id?: unknown
+  }): boolean {
+    const id = init.function_id
+    if (id === undefined || init.namespace !== (this.namespace ?? 'default')) return false
+    const fn = this.engineFeatures.has(FEATURE_FX_PUBLICATION)
+      ? this.receipt(init.publication_id, init.namespace, id)
+      : init.publication_id === undefined ? this.functions.get(id) : undefined
+    if (!fn || fn.sentEpoch !== this.connectionEpoch) return false
+    if (fn.publication) {
+      fn.publication.effectiveId = id
+      if (!this.effectiveFunctions.has(id)) this.effectiveFunctions.set(id, fn)
+      fn.publication.rejection = new InvocationError({
+        code: init.code,
+        message: 'The engine rejected the owned registration',
+        function_id: id,
+      })
+    }
+    fn.observe.onRegistrationRejected(this.connectionEpoch)
+    this.flushPolicyCalls()
+    return true
+  }
+
   /**
    * Handle a `registrationrejected` from the engine. The `code` decides the
    * severity:
@@ -2549,6 +2911,7 @@ class Sdk implements IIIClient {
    * - Any other code: treated as fatal (safe default).
    */
   private onRegistrationRejected(init: {
+    publication_id?: unknown
     code: string
     namespace: string
     worker_name?: string
@@ -2556,16 +2919,14 @@ class Sdk implements IIIClient {
     owner_worker_id: string
   }): void {
     if (init.code === FUNCTION_NAMESPACE_CONFLICT) {
-      const fn = init.function_id !== undefined ? this.functions.get(init.function_id) : undefined
-      // The engine refused it: no local dispatch, no observers for it here.
-      fn?.observe.onRegistrationRejected(this.connectionEpoch)
+      if (!this.rejectFunctionRegistration(init) && this.engineFeatures.has(FEATURE_FX_PUBLICATION)) return
       this.logWarn(
         `Function registration rejected: function "${init.function_id ?? '<unknown>'}" in namespace "${init.namespace}" is already exported by worker ${init.owner_worker_id}. The worker stays connected and keeps serving its other functions.`,
       )
       return
     }
-    if (FUNCTION_REJECTIONS.has(init.code) && init.function_id !== undefined) {
-      this.functions.get(init.function_id)?.observe.onRegistrationRejected(this.connectionEpoch)
+    if (init.function_id !== undefined && (FUNCTION_REJECTIONS.has(init.code) || this.engineFeatures.has(FEATURE_FX_PUBLICATION))) {
+      if (!this.rejectFunctionRegistration(init) && this.engineFeatures.has(FEATURE_FX_PUBLICATION)) return
       this.logError(
         `Function registration rejected with ${init.code}: function "${init.function_id}" in namespace "${init.namespace}" is not registered. The worker stays connected and keeps serving its other functions.`,
       )
@@ -2587,6 +2948,7 @@ class Sdk implements IIIClient {
     this.isShuttingDown = true
     this.clearReconnectTimeout()
     this.stopHeartbeat()
+    this.clearHelloWarn()
 
     // Reject every in-flight invocation with the fatal error.
     for (const [, invocation] of this.invocations) {
@@ -2647,6 +3009,7 @@ class Sdk implements IIIClient {
         message: error.message,
         function_id,
         stacktrace: error.stacktrace,
+        details: error.details,
       })
     }
     // JSON.stringify(undefined) returns undefined (not "undefined"), which
@@ -2678,12 +3041,25 @@ class Sdk implements IIIClient {
     traceparent?: string,
     baggage?: string,
     observeFields: { caller?: CallerWire; observe_depth?: number; activation?: ActivationWire } = {},
+    reference?: string,
+    evidence?: Record<string, unknown>,
   ): Promise<unknown> {
-    const fn = this.functions.get(function_id)
+    // Resolve once. Validation, hooks and execution below all use this same entry.
+    const accepted = this.effectiveFunctions.get(function_id)
+    const fn = accepted ?? this.functions.get(function_id)
+    const token = evidence?.publication_id
+    const restricted = fn?.requiresFunctionPolicy || token !== undefined || evidence?.fx_context !== undefined || reference !== undefined
+    const denied = restricted && (
+      !this.isOpen() || !this.registeredOnConnection || !this.engineFeatures.has(FEATURE_FX_PUBLICATION) ||
+      evidence?.function_id !== function_id || typeof token !== 'string' ||
+      accepted?.publication?.token !== token || accepted.publication.rejection !== undefined ||
+      (evidence?.namespace !== undefined && evidence.namespace !== (this.namespace ?? 'default')) ||
+      (evidence?.fx_context !== undefined && (!reference || !this.engineFeatures.has(FEATURE_FX_CONTEXT)))
+    )
     const getResponseTraceparent = () => injectTraceparent() ?? traceparent
     const getResponseBaggage = () => injectBaggage() ?? baggage
 
-    if (fn?.handler) {
+    if (!denied && fn?.handler && !fn.publication?.rejection) {
       const handler = fn.handler
       // The invocation context every handler sees (`currentInvocation()`), and
       // what the calls it makes carry as their caller.
@@ -2691,6 +3067,7 @@ class Sdk implements IIIClient {
         function_id,
         invocation_id: invocation_id ?? crypto.randomUUID(),
         observe_depth: observeFields.observe_depth ?? 0,
+        client: this,
       }
       if (observeFields.caller) ctx.caller = observeFields.caller
       if (observeFields.activation) ctx.activation = observeFields.activation
@@ -2702,7 +3079,7 @@ class Sdk implements IIIClient {
       // `delivered`, `matched`, or neither for a function with no hook.
       const snapshot: readonly ObserverImpl[] = fn.observe.compiled
       const activations = fn.observe.activations
-      const hook = this.functionHooks.get(function_id)?.deliver
+      const hook = this.functionHooks.get(fn.message.id)?.deliver
       const startedAt = Date.now()
       const t0 = performance.now()
       let delivery: Delivery | undefined
@@ -2745,7 +3122,15 @@ class Sdk implements IIIClient {
       // An observer activation (an HTTP route target) keeps an untouched OutputStream open for a non-null result.
       const guard = { activation: observeFields.activation !== undefined }
       const resolvedInput = this.inbound(input, scope, isObservedEnvelope(input, observeFields.activation))
-      const run = () => runInContext(ctx, () => handler(resolvedInput, metadata, traceparent, baggage, settle))
+      const fx = reference === undefined ? undefined : { socket: this.ws, reference, active: true }
+      const run = () =>
+        fxStorage.run(fx, async () => {
+          try {
+            return await runInContext(ctx, () => handler(resolvedInput, metadata, traceparent, baggage, settle))
+          } finally {
+            if (fx) fx.active = false
+          }
+        })
 
       // Fire-and-forget (`void`, no invocation id): never answered. Activations
       // carry an id and are answered like any call.
@@ -2770,12 +3155,18 @@ class Sdk implements IIIClient {
       // Streams in the result travel as refs: their pipes first, their pumps once the answer is out.
       let outbound: OutboundStreams | undefined
       if (outcome.ok && containsStreams(outcome.value)) {
+        // Handler continuations retain their expired guard. Only result preparation gets a new
+        // guard, pinned to the original socket and expired before any background pump starts.
+        const preparation = fx && { ...fx, active: true }
         try {
-          outbound = await this.prepareOutbound(outcome.value)
+          const value = outcome.value
+          outbound = await fxStorage.run(preparation, () => runInContext(ctx, () => this.prepareOutbound(value)))
           outcome = { ok: true, value: outbound.value }
         } catch (error) {
           this.discardStreams(outcome.value)
           outcome = { ok: false, error }
+        } finally {
+          if (preparation) preparation.active = false
         }
       }
       // The guard starts its closes and cancels before the answer goes out (R2, R3).
@@ -2804,12 +3195,14 @@ class Sdk implements IIIClient {
         answer({ ok: false, error })
         return
       }
-      for (const sink of outbound?.start() ?? []) {
+      for (const sink of fxStorage.run(fx, () => outbound?.start()) ?? []) {
         sink.catch((error) => this.logError(`Stream sink returned by ${function_id} failed`, error))
       }
     } else {
-      const errorCode = fn ? 'function_not_invokable' : 'function_not_found'
-      const errorMessage = fn ? 'Function is HTTP-invoked and cannot be invoked locally' : 'Function not found'
+      const external = fn && !fn.handler
+      const errorCode = denied ? 'FX_DENIED' : external ? 'function_not_invokable' : 'function_not_found'
+      const errorMessage = denied ? 'Function publication does not match this delivery' : external ? 'Function is HTTP-invoked and cannot be invoked locally' : 'Function not found'
+      if (denied && !invocation_id) this.logWarn(`FX_DENIED: ${errorMessage}`)
       if (invocation_id) {
         this.sendMessage(
           MessageType.InvocationResult,
@@ -2817,6 +3210,7 @@ class Sdk implements IIIClient {
             invocation_id,
             function_id,
             error: { code: errorCode, message: errorMessage },
+            ...(denied && this.engineFeatures.has(FEATURE_OBSERVE_V2) ? { matched: [] } : {}),
             traceparent,
             baggage,
           }) as Omit<IIIMessage, 'message_type'>,
@@ -2827,19 +3221,21 @@ class Sdk implements IIIClient {
 
   /**
    * `WorkerRegistered` told this connection what the engine supports. The
-   * functions that need `observe.v2` go out now, or stay unregistered without
-   * it; without it, one sent earlier on this connection that has gained a
-   * match or deliver hook since is unregistered. With `observe.v1` the observers the
+   * functions that require negotiated features go out now if supported. An
+   * already sent function that since gained a hook needing unsupported `observe.v2`
+   * is unregistered. With `observe.v1` the observers the
    * engine has not refused are replayed (after the functions) and held reports flushed; without it
    * `observe()` fails with `UNSUPPORTED` and observer hooks are inactive.
    */
   private onEngineFeatures(features: string[]): void {
+    if (this.registeredOnConnection) return
     this.engineFeatures = new Set(features)
     this.registeredOnConnection = true
+    this.clearHelloWarn()
     this.sendRegistrations()
-    for (const [functionId, fn] of this.functions) {
-      if (fn.sentEpoch === this.connectionEpoch) this.reconcileRegistration(functionId)
-    }
+    this.flushQueuedMessages()
+    // Fail unsupported calls now; the receipt releases calls needing the effective id.
+    this.flushPolicyCalls()
     this.warnUnregisteredHookIds()
     const queued = this.observeQueue
     this.observeQueue = []
@@ -2965,33 +3361,58 @@ class Sdk implements IIIClient {
       const { invocation_id, result, error } = message as InvocationResultMessage
       this.onInvocationResult(invocation_id, result, error)
     } else if (msgType === MessageType.InvokeFunction) {
-      const { invocation_id, function_id, data, metadata, traceparent, baggage, caller, observe_depth, activation } =
-        decodeInvokeFunction(message)
-      this.onInvokeFunction(invocation_id, function_id, data, metadata, traceparent, baggage, {
+      const {
+        invocation_id,
+        function_id,
+        data,
+        metadata,
+        traceparent,
+        baggage,
         caller,
         observe_depth,
         activation,
-      })
+        fx_context,
+      } = decodeInvokeFunction(message)
+      this.onInvokeFunction(
+        invocation_id,
+        function_id,
+        data,
+        metadata,
+        traceparent,
+        baggage,
+        {
+          caller,
+          observe_depth,
+          activation,
+        },
+        fx_context,
+        message,
+      )
     } else if (msgType === MessageType.FunctionRegistered) {
       const msg = decodeFunctionRegistered(message)
-      this.noteLegacyViews(msg.observers)
-      const fn = this.functions.get(msg.id)
-      // Only a registration sent on this connection is confirmed: not one
-      // unregistered since (a match or deliver hook against an engine without observe.v2).
-      if (fn && fn.sentEpoch === this.connectionEpoch) {
-        // Its reports held across a reconnect are flushed once the set is acked.
-        fn.observe.onFunctionRegistered(msg, this.connectionEpoch)
+      if (msg.namespace !== (this.namespace ?? 'default')) return
+      const fn = this.engineFeatures.has(FEATURE_FX_PUBLICATION)
+        ? this.receipt(message.publication_id, message.namespace, message.id)
+        : message.publication_id === undefined ? this.functions.get(msg.id) : undefined
+      if (!fn?.handler || fn.sentEpoch !== this.connectionEpoch) return
+      if (fn.publication) {
+        fn.publication.effectiveId = msg.id
+        this.effectiveFunctions.set(msg.id, fn)
       }
+      this.noteLegacyViews(msg.observers)
+      fn.observe.onFunctionRegistered(msg, this.connectionEpoch)
+      this.flushPolicyCalls()
     } else if (msgType === MessageType.ObserverAdded) {
       const msg = decodeObserverAdded(message)
       this.noteLegacyViews([msg.observer])
-      const fn = this.functions.get(msg.function_id)
+      const fn = this.effectiveFunctions.get(msg.function_id) ?? this.functions.get(msg.function_id)
       // An observer of a registration this connection withdrew (or never
       // sent) is ignored, as its functionregistered is: no hook, no ack.
       if (fn && fn.sentEpoch === this.connectionEpoch) fn.observe.onObserverAdded(msg)
     } else if (msgType === MessageType.ObserverRemoved) {
       const msg = decodeObserverRemoved(message)
-      this.functions.get(msg.function_id)?.observe.onObserverRemoved(msg)
+      const fn = this.effectiveFunctions.get(msg.function_id) ?? this.functions.get(msg.function_id)
+      fn?.observe.onObserverRemoved(msg)
     } else if (msgType === MessageType.ObserveResult) {
       const msg = decodeObserveResult(message)
       if (msg.warnings && msg.warnings.length > 0) {
@@ -3009,7 +3430,9 @@ class Sdk implements IIIClient {
       this.startMetricsReporting()
       this.onEngineFeatures(features ?? [])
     } else if (msgType === MessageType.RegistrationRejected) {
-      this.onRegistrationRejected(decodeRegistrationRejected(message))
+      const rejection = decodeRegistrationRejected(message)
+      if (rejection.function_id !== undefined && typeof message.namespace !== 'string') return
+      this.onRegistrationRejected({ ...rejection, publication_id: message.publication_id })
     }
   }
 }
@@ -3063,10 +3486,16 @@ export const TriggerAction = CallAction
  * Register the worker with a iii instance, returns a connected worker client.
  * The WebSocket connection is established automatically.
  *
+ * The SDK reads `III_FX` once at startup. It accepts a JSON object with a
+ * `ceiling` (`unknown`, `self-declared`, `declared`, or `confirmed`), `tiers`,
+ * or both. If neither source supplies tiers, only the configured ceiling (if
+ * any) is sent. When both sources supply tiers, `III_FX` wins and a warning is logged.
+ *
  * @param address - WebSocket URL of the III engine. Omit to resolve it from
  *   `process.env.III_URL`, falling back to {@link DEFAULT_ENGINE_URL}.
  * @param options - Optional {@link InitOptions} for worker name, timeouts, reconnection, and OTel.
  * @returns A connected {@link IIIClient} instance.
+ * @throws When `III_FX` or `options.fx` is invalid, before opening a WebSocket.
  *
  * @example
  * ```typescript

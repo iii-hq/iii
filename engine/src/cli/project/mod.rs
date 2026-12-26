@@ -595,6 +595,8 @@ impl OpenState {
     /// A launch already running or done (the timer's) is left alone, so the
     /// two never open the URL twice. True once it is open, either way: the
     /// key reader stops then.
+    // `try_update` needs Rust 1.95; the documented minimum is 1.91.
+    #[allow(deprecated)]
     fn open_on_key(&self, url: &str) -> bool {
         match self
             .phase

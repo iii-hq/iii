@@ -1,0 +1,8 @@
+{
+  "name": "lo",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "iii-sdk": "0.28.0-alpha.3"
+  }
+}

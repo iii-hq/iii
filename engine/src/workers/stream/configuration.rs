@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 
 use super::{config::StreamModuleConfig, stream::StreamWorker};
 use crate::{
-    engine::{Engine, EngineTrait},
+    engine::{Cause, Engine, EngineTrait},
     workers::configuration::structs::ConfigurationEventType,
 };
 
@@ -62,7 +62,7 @@ pub async fn register_config(
     }
 
     engine
-        .call("configuration::register", payload)
+        .call(Cause::unknown(), "configuration::register", payload)
         .await
         .map_err(|err| {
             anyhow!(
@@ -101,7 +101,11 @@ pub async fn fetch_config(
 
 async fn try_get_value(engine: &Engine) -> anyhow::Result<Option<Value>> {
     match engine
-        .call("configuration::get", json!({ "id": CONFIG_ID }))
+        .call(
+            Cause::unknown(),
+            "configuration::get",
+            json!({ "id": CONFIG_ID }),
+        )
         .await
     {
         Ok(response) => Ok(response
@@ -215,6 +219,7 @@ mod tests {
                             message: format!("configuration '{CONFIG_ID}' not found"),
                             code: "NOT_FOUND".to_string(),
                             stacktrace: None,
+                            details: None,
                         }),
                     }
                 }

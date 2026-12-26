@@ -278,6 +278,32 @@ impl Supervised {
         status
     }
 
+    /// [`stop`](Self::stop) with no runtime, for a drop: SIGTERM the group,
+    /// up to `grace` for it to empty, then SIGKILL what is left. Blocks: run it
+    /// on a thread of its own.
+    pub fn stop_blocking(&self, grace: Duration) {
+        // The rule of the reaper: a live leader must still be the recorded
+        // process; a dead one's group holds only what was spawned into it.
+        let ours = || {
+            if is_running(self.pid) {
+                is_same_process(self.pid, &self.birth)
+            } else {
+                group_has_members(self.pgid)
+            }
+        };
+        if !ours() {
+            return;
+        }
+        signal_group(self.pgid, Signal::SIGTERM);
+        let deadline = std::time::Instant::now() + grace;
+        while group_has_members(self.pgid) && std::time::Instant::now() < deadline {
+            std::thread::sleep(SWEEP_POLL_INTERVAL);
+        }
+        if group_has_members(self.pgid) && ours() {
+            signal_group(self.pgid, Signal::SIGKILL);
+        }
+    }
+
     /// Ends whatever is still in the group after the leader is gone.
     ///
     /// Safe precisely because the leader's PID is free: a process group id is

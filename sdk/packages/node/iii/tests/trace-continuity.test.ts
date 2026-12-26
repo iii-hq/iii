@@ -142,3 +142,75 @@ it('does not forward invalid traceparents or take them from the payload', async 
   expect(calls).toHaveLength(invalid.length)
   for (const call of calls) expect(call).not.toHaveProperty('traceparent')
 })
+
+const fxFeatures = [...fake.ENGINE_FEATURES, 'fx.context.v1', 'fx.function-policy.v1', 'fx.publication.v1']
+
+it('keeps the trace and the fx context of concurrent calls together without a tracer', async () => {
+  const socket = fake.lastSocket()
+  let resume!: () => void
+  const paused = new Promise<void>((resolve) => {
+    resume = resolve
+  })
+  const notify = vi.fn(() => null)
+  sdk.registerFunction('orders::notify', notify)
+  sdk.registerFunction('orders::submit', async (id: number) => {
+    if (id === 1) await paused
+    await sdk.call({ function_id: 'events::send', payload: id, action: CallAction.Void() })
+    await sdk.call({ function_id: 'orders::notify', payload: id, action: CallAction.Void() })
+    return null
+  })
+  socket.open(fxFeatures)
+  socket.accept('orders::notify')
+  socket.accept('orders::submit')
+  const publication_id = socket.publicationId('orders::submit')
+  socket.clear()
+  socket.deliver({
+    ...fake.invokeFunction('orders::submit', 1, { traceparent: first }),
+    publication_id,
+    fx_context: 'ref-1',
+  })
+  socket.deliver({ ...fake.invokeFunction('orders::submit', 2, { traceparent: second }), publication_id })
+  await fake.settle()
+  // The call with no fx context runs the function in this process.
+  expect(notify).toHaveBeenCalledTimes(1)
+  resume()
+  await fake.settle()
+
+  const calls = socket.framesOf('invokefunction')
+  expect(calls.map((call) => [call.function_id, call.data, call.traceparent, call.fx_context])).toEqual([
+    ['events::send', 2, second, undefined],
+    ['events::send', 1, first, 'ref-1'],
+    ['orders::notify', 1, first, 'ref-1'],
+  ])
+  expect(notify).toHaveBeenCalledTimes(1)
+})
+
+it('sends a held call of a bound function with the trace of its caller', async () => {
+  const socket = fake.lastSocket()
+  const rule = vi.fn(() => true)
+  sdk.registerFunction('orders::bounded', () => null, { bound: 'read-only' })
+  sdk.registerFunction(
+    'orders::submit',
+    async (id: number) => {
+      await Promise.resolve()
+      return sdk.call({ function_id: 'orders::bounded', payload: id })
+    },
+    { tracePayloads: rule },
+  )
+  socket.open(fxFeatures)
+  socket.accept('orders::submit')
+  const publication_id = socket.publicationId('orders::submit')
+  const held = () => socket.framesOf('invokefunction').filter((call) => call.function_id === 'orders::bounded')
+  socket.deliver({ ...fake.invokeFunction('orders::submit', 1, { traceparent: first }), publication_id })
+  socket.deliver({ ...fake.invokeFunction('orders::submit', 2, { traceparent: second }), publication_id })
+  await fake.settle()
+  expect(held()).toEqual([])
+  // The engine's receipt comes out of any handler.
+  socket.accept('orders::bounded')
+  expect(held().map(({ data, traceparent }) => [data, traceparent])).toEqual([
+    [1, first],
+    [2, second],
+  ])
+  // The parent of another process is no span of this one: there is nothing to record on.
+  expect(rule).not.toHaveBeenCalled()
+})

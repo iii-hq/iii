@@ -8,7 +8,10 @@ use std::{
     borrow::Borrow,
     hash::{Hash, Hasher},
     pin::Pin,
-    sync::{Arc, RwLock},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use colored::Colorize;
@@ -54,6 +57,10 @@ pub struct Function {
     pub request_format: Option<Value>,
     pub response_format: Option<Value>,
     pub metadata: Option<Value>,
+    /// What the function does outside its process, as its worker registered
+    /// it (iii fx). `None`: the function registered no effects; it is
+    /// `unknown`.
+    pub effects: Option<Arc<crate::fx::FunctionEffects>>,
 }
 
 impl AsRef<HandlerFn> for Function {
@@ -122,6 +129,37 @@ pub enum FunctionChange {
 /// Called synchronously on every register/remove with
 /// `(change, namespace, function_id)`. Must not block.
 pub type FunctionChangeListener = dyn Fn(FunctionChange, &str, &str) + Send + Sync;
+type PublicationListener = dyn Fn(FunctionChange, &str, &str, &Arc<HandlerFn>) + Send + Sync;
+
+tokio::task_local! {
+    static PUBLISHING_HANDLER: Arc<PublishingHandler>;
+}
+
+struct PublishingHandler {
+    handler: Arc<HandlerFn>,
+    requires_fx_publication: bool,
+    in_progress: AtomicBool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FxMarker {
+    pub requires_policy: bool,
+    pub in_progress: bool,
+}
+
+struct PublicationGuard<'a> {
+    registry: &'a FunctionsRegistry,
+    key: (String, String),
+    marker: Arc<PublishingHandler>,
+}
+
+impl Drop for PublicationGuard<'_> {
+    fn drop(&mut self) {
+        self.registry
+            .publishing
+            .remove_if(&self.key, |_, current| Arc::ptr_eq(current, &self.marker));
+    }
+}
 
 // Borrow both key components without changing the registry's stored tuple keys.
 // Also how the observer registry looks up `(namespace, id)` without allocating.
@@ -169,9 +207,11 @@ pub struct FunctionsRegistry {
     pub functions: Arc<DashMap<(String, String), Function>>,
     pub(crate) active_scope: Arc<std::sync::Mutex<Option<crate::workers::reload::ScopeBuilder>>>,
     change_listener: Arc<RwLock<Option<Arc<FunctionChangeListener>>>>,
-    /// The observer registry's listener, kept apart from `change_listener`,
-    /// which `engine::on-functions-changed` replaces on every reload.
-    observer_listener: Arc<RwLock<Option<Arc<FunctionChangeListener>>>>,
+    /// The engine's internal publication listener also sees the exact handler
+    /// being installed or removed; it must not look the id up again.
+    observer_listener: Arc<RwLock<Option<Arc<PublicationListener>>>>,
+    // Only the currently exposed registration can be awaiting its listener.
+    publishing: DashMap<(String, String), Arc<PublishingHandler>>,
 }
 
 impl FunctionsRegistry {
@@ -196,6 +236,7 @@ impl FunctionsRegistry {
             active_scope: scope,
             change_listener: Arc::new(RwLock::new(None)),
             observer_listener: Arc::new(RwLock::new(None)),
+            publishing: DashMap::new(),
         }
     }
 
@@ -209,18 +250,39 @@ impl FunctionsRegistry {
 
     /// Installs the observer registry's listener. Told about every change
     /// before `change_listener`, so observers settle first.
-    pub(crate) fn set_observer_listener(&self, listener: Arc<FunctionChangeListener>) {
+    pub(crate) fn set_observer_listener(&self, listener: Arc<PublicationListener>) {
         if let Ok(mut slot) = self.observer_listener.write() {
             *slot = Some(listener);
         }
     }
 
-    fn notify_change(&self, change: FunctionChange, namespace: &str, function_id: &str) {
-        for slot in [&self.observer_listener, &self.change_listener] {
-            let listener = slot.read().ok().and_then(|slot| slot.clone());
-            if let Some(listener) = listener {
-                listener(change, namespace, function_id);
-            }
+    #[cfg(test)]
+    pub(crate) fn observer_listener_for_test(&self) -> Arc<PublicationListener> {
+        self.observer_listener.read().unwrap().clone().unwrap()
+    }
+
+    fn notify_change(
+        &self,
+        change: FunctionChange,
+        namespace: &str,
+        function_id: &str,
+        handler: &Arc<HandlerFn>,
+    ) {
+        let observer = self
+            .observer_listener
+            .read()
+            .ok()
+            .and_then(|slot| slot.clone());
+        if let Some(listener) = observer {
+            listener(change, namespace, function_id, handler);
+        }
+        let change_listener = self
+            .change_listener
+            .read()
+            .ok()
+            .and_then(|slot| slot.clone());
+        if let Some(listener) = change_listener {
+            listener(change, namespace, function_id);
         }
     }
 
@@ -233,6 +295,16 @@ impl FunctionsRegistry {
     }
 
     pub fn register_function_ns(&self, namespace: &str, function_id: String, function: Function) {
+        self.register_function_with_fx_ns(namespace, function_id, function, false);
+    }
+
+    pub(crate) fn register_function_with_fx_ns(
+        &self,
+        namespace: &str,
+        function_id: String,
+        function: Function,
+        requires_fx_publication: bool,
+    ) {
         tracing::info!(
             "{} Function {} in namespace {}",
             "[REGISTERED]".green(),
@@ -247,8 +319,36 @@ impl FunctionsRegistry {
                 namespace.purple()
             );
         }
-        self.functions.insert(key, function);
-        self.notify_change(FunctionChange::Registered, namespace, &function_id);
+        let handler = function.handler.clone();
+        let marker = Arc::new(PublishingHandler {
+            handler: handler.clone(),
+            requires_fx_publication,
+            in_progress: AtomicBool::new(true),
+        });
+        {
+            // Keep marker replacement and handler exposure in the same order.
+            // No registry lock goes into a listener.
+            let mut publishing = self
+                .publishing
+                .entry(key.clone())
+                .or_insert_with(|| marker.clone());
+            *publishing = marker.clone();
+            self.functions.insert(key.clone(), function);
+        }
+        let guard = PublicationGuard {
+            registry: self,
+            key,
+            marker,
+        };
+        PUBLISHING_HANDLER.sync_scope(guard.marker.clone(), || {
+            self.notify_change(
+                FunctionChange::Registered,
+                namespace,
+                &function_id,
+                &handler,
+            );
+        });
+        drop(guard);
 
         // `function_ids` holds bare ids, not `(ns, id)`. Scopes only ever
         // capture in-process/builtin workers, which register into
@@ -266,13 +366,94 @@ impl FunctionsRegistry {
         }
     }
 
+    /// The registry exposes this immutable flag with the exact handler, before
+    /// the listener can supply graph evidence. An old marker cannot vouch for
+    /// its replacement. The publishing guard pins the flag through the read.
+    pub(crate) fn publishing_without_fx_policy(
+        &self,
+        namespace: &str,
+        function_id: &str,
+        handler: &Arc<HandlerFn>,
+    ) -> bool {
+        self.publishing
+            .get(&(namespace, function_id) as &dyn FunctionKey)
+            .is_some_and(|marker| {
+                !marker.requires_fx_publication && Arc::ptr_eq(&marker.handler, handler)
+            })
+    }
+
+    /// Pin the marker (including its absence), then the visible function, as in
+    /// publication. The reader may inspect the graph, but not reenter the registry.
+    pub(crate) fn with_fx_marker<T>(
+        &self,
+        namespace: &str,
+        function_id: &str,
+        read: impl FnOnce(Option<&Function>, Option<FxMarker>) -> T,
+    ) -> T {
+        let entry = self
+            .publishing
+            .entry((namespace.to_owned(), function_id.to_owned()));
+        self.with_function(namespace, function_id, |function| {
+            let marker = match &entry {
+                dashmap::mapref::entry::Entry::Occupied(entry) => Some(entry.get()),
+                dashmap::mapref::entry::Entry::Vacant(_) => None,
+            };
+            let exact = marker.zip(function).and_then(|(marker, function)| {
+                Arc::ptr_eq(&marker.handler, &function.handler).then(|| FxMarker {
+                    requires_policy: marker.requires_fx_publication,
+                    in_progress: marker.in_progress.load(Ordering::Acquire),
+                })
+            });
+            read(function, exact)
+        })
+    }
+
+    /// Commits only the callback for the still-exposed registration. Pin both
+    /// the marker (against replacement) and the function (against removal)
+    /// through the commit. The closure may write the FX graph, but must not
+    /// acquire an owner lease or invoke listeners.
+    pub(crate) fn commit_fx_publication<T>(
+        &self,
+        namespace: &str,
+        function_id: &str,
+        handler: &Arc<HandlerFn>,
+        commit: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let key = &(namespace, function_id) as &dyn FunctionKey;
+        let current = self.publishing.get(key)?;
+        let exact_callback = PUBLISHING_HANDLER
+            .try_with(|marker| {
+                Arc::ptr_eq(&current, marker) && Arc::ptr_eq(&marker.handler, handler)
+            })
+            .unwrap_or(false);
+        if !exact_callback {
+            return None;
+        }
+        let function = self.functions.get(key)?;
+        Arc::ptr_eq(&function.handler, handler).then(commit)
+    }
+
+    /// FX finished its part of the synchronous registration listener, even
+    /// if it could not produce evidence. Observer callbacks run after this.
+    pub(crate) fn finish_fx_publication(handler: &Arc<HandlerFn>) {
+        let _ = PUBLISHING_HANDLER.try_with(|marker| {
+            if Arc::ptr_eq(&marker.handler, handler) {
+                marker.in_progress.store(false, Ordering::Release);
+            }
+        });
+    }
+
     pub fn remove(&self, namespace: &str, function_id: &str) {
         let removed = self
             .functions
-            .remove(&(namespace, function_id) as &dyn FunctionKey)
-            .is_some();
-        if removed {
-            self.notify_change(FunctionChange::Unregistered, namespace, function_id);
+            .remove(&(namespace, function_id) as &dyn FunctionKey);
+        if let Some((_, function)) = removed {
+            self.notify_change(
+                FunctionChange::Unregistered,
+                namespace,
+                function_id,
+                &function.handler,
+            );
         }
         // Prunes by bare id across namespaces — see the note in
         // `register_function_ns`; the scope only holds default-ns builtin ids
@@ -336,6 +517,28 @@ impl FunctionsRegistry {
         read(entry.as_deref())
     }
 
+    /// The error of a call whose function `namespace` does not have.
+    pub(crate) fn not_found(&self, namespace: &str, function_id: &str) -> ErrorBody {
+        let known = self.namespaces_for(function_id);
+        let message = if known.is_empty() {
+            crate::missing_function_hints::migration_message(function_id).unwrap_or_else(|| {
+                format!("Function {function_id} not found in namespace {namespace}.")
+            })
+        } else {
+            format!(
+                "Function {function_id} not found in namespace {namespace}. It is registered in \
+                 namespace(s): {}.",
+                known.join(", ")
+            )
+        };
+        ErrorBody {
+            code: "function_not_found".into(),
+            message,
+            stacktrace: None,
+            details: None,
+        }
+    }
+
     /// Every namespace that has `function_id` registered, sorted. Used to build
     /// the "did you mean" hint when a lookup misses in the caller's namespace.
     pub fn namespaces_for(&self, function_id: &str) -> Vec<String> {
@@ -372,7 +575,40 @@ mod tests {
             request_format: None,
             response_format: None,
             metadata: None,
+            effects: None,
         }
+    }
+
+    #[test]
+    fn publication_marker_names_only_the_current_unfinished_handler() {
+        let registry = Arc::new(FunctionsRegistry::new());
+        let old = make_function("test::route");
+        let new = make_function("test::route");
+        let old_handler = old.handler.clone();
+        let new_handler = new.handler.clone();
+        let registry_weak = Arc::downgrade(&registry);
+        let publishing =
+            |registry: &FunctionsRegistry, ns: &str, id: &str, handler: &Arc<HandlerFn>| {
+                registry.with_fx_marker(ns, id, |current, marker| {
+                    current.is_some_and(|f| Arc::ptr_eq(&f.handler, handler))
+                        && marker.is_some_and(|m| m.in_progress)
+                })
+            };
+        registry.set_observer_listener(Arc::new(move |_, ns, id, handler| {
+            let registry = registry_weak.upgrade().unwrap();
+            assert!(publishing(&registry, ns, id, handler));
+            if Arc::ptr_eq(handler, &old_handler) {
+                registry.register_function_ns(ns, id.to_owned(), new.clone());
+                assert!(!publishing(&registry, ns, id, handler));
+            } else {
+                assert!(Arc::ptr_eq(handler, &new_handler));
+                assert!(!publishing(&registry, ns, id, &old_handler));
+                FunctionsRegistry::finish_fx_publication(handler);
+                assert!(!publishing(&registry, ns, id, handler));
+            }
+        }));
+        registry.register_function(old._function_id.clone(), old);
+        assert!(registry.publishing.is_empty());
     }
 
     // =========================================================================
@@ -563,6 +799,7 @@ mod tests {
             request_format: None,
             response_format: None,
             metadata: None,
+            effects: None,
         };
         let func2 = Function {
             handler: Arc::new(|_, _, _, _| Box::pin(async { FunctionResult::Success(None) })),
@@ -572,6 +809,7 @@ mod tests {
             request_format: None,
             response_format: None,
             metadata: None,
+            effects: None,
         };
         reg.register_function("fn".to_string(), func1);
         reg.register_function("fn".to_string(), func2);
@@ -589,6 +827,7 @@ mod tests {
             request_format: Some(json!({"type": "object"})),
             response_format: Some(json!({"type": "string"})),
             metadata: Some(json!({"version": 1})),
+            effects: None,
         };
         assert!(func._description.is_none());
         assert_eq!(func.request_format, Some(json!({"type": "object"})));
@@ -631,6 +870,7 @@ mod tests {
             request_format: None,
             response_format: None,
             metadata: None,
+            effects: None,
         };
         let result = func
             .call_handler(Some(invocation_id), json!({}), None)
@@ -652,6 +892,7 @@ mod tests {
                         code: "test_error".to_string(),
                         message: "something failed".to_string(),
                         stacktrace: None,
+                        details: None,
                     })
                 })
             }),
@@ -661,6 +902,7 @@ mod tests {
             request_format: None,
             response_format: None,
             metadata: None,
+            effects: None,
         };
         let result = func.call_handler(None, json!({}), None).await;
         match result {

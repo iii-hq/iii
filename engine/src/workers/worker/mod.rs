@@ -209,6 +209,11 @@ pub struct WorkerManagerConfig {
     /// holds the same `(namespace, worker_name)`.
     #[serde(default)]
     pub worker_name_conflict: WorkerNameConflict,
+    /// The private sealed listener (iii fx): every connection must present the run
+    /// token of an armed or live sealed run. Never read from a config file; only the
+    /// Compose bootstrap opens this listener.
+    #[serde(skip)]
+    pub fx_sealed: bool,
     /// Browser origins this listener admits. An upgrade without `Origin`
     /// (every native SDK) is always admitted. Unset, a listener with `rbac`
     /// admits any origin and one without refuses every origin: see
@@ -258,6 +263,7 @@ impl Default for WorkerManagerConfig {
             handshake_timeout_ms: default_handshake_timeout_ms(),
             idle_timeout_ms: default_idle_timeout_ms(),
             worker_name_conflict: WorkerNameConflict::default(),
+            fx_sealed: false,
             allowed_origins: None,
         }
     }
@@ -343,90 +349,7 @@ impl Worker for WorkerManager {
                     } => {}
                 }
             };
-            tokio::pin!(shutdown);
-
-            // Fans shutdown out to every spawned connection task, mirroring
-            // what axum::serve did internally: sent when the accept loop
-            // exits, and if this task is aborted (`destroy()`), the dropped
-            // sender wakes subscribers the same way.
-            let (conn_shutdown_tx, _) = tokio::sync::watch::channel(false);
-
-            // Serve connections manually instead of via `axum::serve`:
-            // hyper's `header_read_timeout` is the handshake deadline that
-            // reaps sockets stalling before the WS upgrade completes
-            // (MOT-3967), and axum::serve exposes neither it nor the timer
-            // it requires. Established WS sessions are unaffected — the
-            // deadline only bounds reading request headers.
-            let mut make_service = app.into_make_service_with_connect_info::<SocketAddr>();
-            loop {
-                let (stream, peer) = tokio::select! {
-                    // Through accept_worker_connection: it sets TCP_NODELAY (MOT-5377).
-                    res = accept_worker_connection(&listener) => match res {
-                        Ok(conn) => conn,
-                        Err(err) => {
-                            // ECONNABORTED/RESET are normal client churn;
-                            // anything else (e.g. EMFILE) gets a pause so
-                            // the accept loop doesn't spin.
-                            if !is_connection_error(&err) {
-                                tracing::warn!(error = ?err, "worker listener accept error");
-                                tokio::time::sleep(Duration::from_secs(1)).await;
-                            }
-                            continue;
-                        }
-                    },
-                    _ = &mut shutdown => break,
-                };
-                let service = match make_service.call(peer).await {
-                    Ok(service) => service,
-                    Err(infallible) => match infallible {},
-                };
-                let mut conn_shutdown_rx = conn_shutdown_tx.subscribe();
-                tokio::spawn(async move {
-                    let conn = http1::Builder::new()
-                        .timer(TokioTimer::new())
-                        .header_read_timeout(handshake_timeout)
-                        .serve_connection(TokioIo::new(stream), TowerToHyperService::new(service))
-                        .with_upgrades();
-                    tokio::pin!(conn);
-                    // Completes on shutdown send or sender drop (abort).
-                    let conn_shutdown = async move {
-                        while conn_shutdown_rx.changed().await.is_ok() {
-                            if *conn_shutdown_rx.borrow() {
-                                break;
-                            }
-                        }
-                    };
-                    tokio::pin!(conn_shutdown);
-                    let mut graceful_sent = false;
-                    loop {
-                        tokio::select! {
-                            res = conn.as_mut() => {
-                                if let Err(err) = res {
-                                    if err.is_timeout() {
-                                        tracing::warn!(
-                                            peer = %peer,
-                                            timeout_ms = handshake_timeout.as_millis() as u64,
-                                            "closed worker socket: WS upgrade not completed within handshake deadline"
-                                        );
-                                    } else {
-                                        tracing::debug!(peer = %peer, error = ?err, "worker connection error");
-                                    }
-                                }
-                                break;
-                            }
-                            // Close idle keep-alive connections immediately
-                            // and mark in-flight ones close-after-response,
-                            // then keep polling the connection to completion.
-                            _ = &mut conn_shutdown, if !graceful_sent => {
-                                conn.as_mut().graceful_shutdown();
-                                graceful_sent = true;
-                            }
-                        }
-                    }
-                });
-            }
-
-            let _ = conn_shutdown_tx.send(true);
+            serve_worker_listener(listener, app, handshake_timeout, shutdown).await;
         });
 
         *self
@@ -453,6 +376,98 @@ impl Worker for WorkerManager {
         }
         Ok(())
     }
+}
+
+/// Accepts and serves worker connections on `listener` until `shutdown` completes. Every
+/// listener of the engine runs this loop: the main one and the private sealed one.
+pub(crate) async fn serve_worker_listener(
+    listener: TcpListener,
+    app: Router,
+    handshake_timeout: Duration,
+    shutdown: impl std::future::Future<Output = ()>,
+) {
+    tokio::pin!(shutdown);
+    // Fans shutdown out to every spawned connection task, mirroring
+    // what axum::serve did internally: sent when the accept loop
+    // exits, and if this task is aborted (`destroy()`), the dropped
+    // sender wakes subscribers the same way.
+    let (conn_shutdown_tx, _) = tokio::sync::watch::channel(false);
+
+    // Serve connections manually instead of via `axum::serve`:
+    // hyper's `header_read_timeout` is the handshake deadline that
+    // reaps sockets stalling before the WS upgrade completes
+    // (MOT-3967), and axum::serve exposes neither it nor the timer
+    // it requires. Established WS sessions are unaffected — the
+    // deadline only bounds reading request headers.
+    let mut make_service = app.into_make_service_with_connect_info::<SocketAddr>();
+    loop {
+        let (stream, peer) = tokio::select! {
+            // Through accept_worker_connection: it sets TCP_NODELAY (MOT-5377).
+            res = accept_worker_connection(&listener) => match res {
+                Ok(conn) => conn,
+                Err(err) => {
+                    // ECONNABORTED/RESET are normal client churn;
+                    // anything else (e.g. EMFILE) gets a pause so
+                    // the accept loop doesn't spin.
+                    if !is_connection_error(&err) {
+                        tracing::warn!(error = ?err, "worker listener accept error");
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                    continue;
+                }
+            },
+            _ = &mut shutdown => break,
+        };
+        let service = match make_service.call(peer).await {
+            Ok(service) => service,
+            Err(infallible) => match infallible {},
+        };
+        let mut conn_shutdown_rx = conn_shutdown_tx.subscribe();
+        tokio::spawn(async move {
+            let conn = http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(handshake_timeout)
+                .serve_connection(TokioIo::new(stream), TowerToHyperService::new(service))
+                .with_upgrades();
+            tokio::pin!(conn);
+            // Completes on shutdown send or sender drop (abort).
+            let conn_shutdown = async move {
+                while conn_shutdown_rx.changed().await.is_ok() {
+                    if *conn_shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+            };
+            tokio::pin!(conn_shutdown);
+            let mut graceful_sent = false;
+            loop {
+                tokio::select! {
+                    res = conn.as_mut() => {
+                        if let Err(err) = res {
+                            if err.is_timeout() {
+                                tracing::warn!(
+                                    peer = %peer,
+                                    timeout_ms = handshake_timeout.as_millis() as u64,
+                                    "closed worker socket: WS upgrade not completed within handshake deadline"
+                                );
+                            } else {
+                                tracing::debug!(peer = %peer, error = ?err, "worker connection error");
+                            }
+                        }
+                        break;
+                    }
+                    // Close idle keep-alive connections immediately
+                    // and mark in-flight ones close-after-response,
+                    // then keep polling the connection to completion.
+                    _ = &mut conn_shutdown, if !graceful_sent => {
+                        conn.as_mut().graceful_shutdown();
+                        graceful_sent = true;
+                    }
+                }
+            }
+        });
+    }
+    let _ = conn_shutdown_tx.send(true);
 }
 
 #[derive(Clone)]
@@ -482,7 +497,38 @@ fn is_connection_error(e: &io::Error) -> bool {
 ///
 /// The header is static, so this router must only be served through
 /// [`accept_worker_connection`], which sets the `TCP_NODELAY` it promises.
+///
+/// On the engine of an `fx::check`, each request needs the token of the check.
+///
+/// The token is checked before the `Origin` (the last layer runs first): a check records
+/// each connection without its token, and an `Origin` header must not hide one.
 fn worker_router(state: AppState) -> Router {
+    let engine = state.engine.clone();
+    worker_routes(&state)
+        .layer(axum::middleware::from_fn_with_state(
+            engine,
+            crate::fx::seal::check::require_check_token,
+        ))
+        .layer(axum::middleware::map_response(advertise_capabilities))
+        .with_state(state)
+}
+
+/// [`worker_router`] for the private sealed listener: a request without the run token of
+/// an armed or live sealed run is refused before any upgrade, and before its `Origin` is read.
+pub(crate) fn sealed_worker_router(state: AppState) -> Router {
+    let engine = state.engine.clone();
+    worker_routes(&state)
+        .layer(axum::middleware::from_fn_with_state(
+            engine,
+            crate::fx::seal::listener::require_run_token,
+        ))
+        .layer(axum::middleware::map_response(advertise_capabilities))
+        .with_state(state)
+}
+
+/// The routes of every worker listener, behind its [`origin`] check. A new listener starts
+/// from here, so none is without the check.
+fn worker_routes(state: &AppState) -> Router<AppState> {
     Router::new()
         .route("/", get(ws_handler))
         .route("/otel", get(otel_ws_handler))
@@ -491,8 +537,6 @@ fn worker_router(state: AppState) -> Router {
             state.clone(),
             origin::refuse_unlisted_origin,
         ))
-        .layer(axum::middleware::map_response(advertise_capabilities))
-        .with_state(state)
 }
 
 // `from_static` is a const fn, so an invalid name or value fails the build.

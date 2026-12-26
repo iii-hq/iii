@@ -1,0 +1,23 @@
+[package]
+name = "iii-sdk-macros"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.85"
+license = "Apache-2.0"
+authors.workspace = true
+description = "The macros of iii-sdk: #[iii_sdk::function]. Use them through iii-sdk."
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+keywords = ["iii", "sdk", "macros"]
+categories = ["development-tools::procedural-macro-helpers"]
+
+[lib]
+name = "iii_sdk_macros"
+path = "src/lib.rs"
+proc-macro = true
+
+[dependencies]
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full"] }

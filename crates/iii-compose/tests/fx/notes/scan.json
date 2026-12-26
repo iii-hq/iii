@@ -1,0 +1,144 @@
+{
+  "calls": [
+    {
+      "file": "src/main.rs",
+      "line": 62,
+      "target": "state::get",
+      "how": "binding",
+      "text": "state::get",
+      "functions": ["notes::save"]
+    },
+    {
+      "file": "src/main.rs",
+      "line": 90,
+      "target": "audit::record",
+      "how": "binding",
+      "text": "audit::record",
+      "functions": ["notes::delete"]
+    }
+  ],
+  "types": [
+    {
+      "file": "src/main.rs",
+      "line": 47,
+      "lines": [42, 47],
+      "text": "Read<Notes>",
+      "effect": {
+        "kind": "read",
+        "memory": "notes"
+      },
+      "why": "",
+      "functions": ["notes::get"]
+    },
+    {
+      "file": "src/main.rs",
+      "line": 69,
+      "lines": [65, 69],
+      "text": "Write<Notes>",
+      "effect": {
+        "kind": "write",
+        "memory": "notes"
+      },
+      "why": "",
+      "functions": ["notes::save"]
+    },
+    {
+      "file": "src/main.rs",
+      "line": 88,
+      "lines": [84, 88],
+      "text": "Delete<Notes>",
+      "effect": {
+        "kind": "delete",
+        "memory": "notes"
+      },
+      "why": "",
+      "functions": ["notes::delete"]
+    },
+    {
+      "file": "src/main.rs",
+      "line": 161,
+      "lines": [159, 162],
+      "text": "Get<Feed>",
+      "effect": {
+        "kind": "get",
+        "env": "FEED_URL"
+      },
+      "why": "",
+      "functions": ["notes::pull"]
+    },
+    {
+      "file": "src/main.rs",
+      "line": 174,
+      "lines": [173, 175],
+      "text": "Write<Pulled>",
+      "effect": {
+        "kind": "write",
+        "file": "/work/pulled.txt"
+      },
+      "why": "",
+      "functions": ["notes::pull"]
+    }
+  ],
+  "functions": {
+    "notes::delete": [
+      ["src/fx.rs", 90, 92],
+      ["src/main.rs", 83, 95],
+      ["src/main.rs", 123, 124]
+    ],
+    "notes::get": [
+      ["src/fx.rs", 90, 92],
+      ["src/main.rs", 41, 53],
+      ["src/main.rs", 106, 107]
+    ],
+    "notes::pull": [
+      ["src/fx.rs", 90, 92],
+      ["src/main.rs", 129, 130],
+      ["src/main.rs", 157, 180]
+    ],
+    "notes::save": [
+      ["src/fx.rs", 90, 92],
+      ["src/main.rs", 55, 74],
+      ["src/main.rs", 115, 117],
+      ["src/main.rs", 201, 206]
+    ]
+  },
+  "observers": [],
+  "private": [],
+  "laws": {
+    "notes::save": ["idempotent"]
+  },
+  "risks": {
+    "src/fx.rs": [],
+    "src/main.rs": [
+      {"line": 43, "column": 10, "what": ".lock", "is_call": true, "own": []},
+      {"line": 45, "column": 10, "what": ".get", "is_call": true, "own": []},
+      {"line": 46, "column": 10, "what": ".cloned", "is_call": true, "own": []},
+      {"line": 60, "column": 28, "what": ".into", "is_call": true, "own": []},
+      {"line": 62, "column": 27, "what": "state::get", "is_call": true, "own": []},
+      {"line": 63, "column": 26, "what": "Saved::kept", "is_call": true, "own": [["src/main.rs", 201, 206]]},
+      {"line": 66, "column": 10, "what": ".lock", "is_call": true, "own": []},
+      {"line": 68, "column": 10, "what": ".insert", "is_call": true, "own": []},
+      {"line": 85, "column": 10, "what": ".lock", "is_call": true, "own": []},
+      {"line": 87, "column": 10, "what": ".remove", "is_call": true, "own": []},
+      {"line": 90, "column": 12, "what": "audit::record", "is_call": true, "own": []},
+      {"line": 106, "column": 27, "what": "RegisterFunction::new_async", "is_call": true, "own": []},
+      {"line": 106, "column": 60, "what": "get", "is_call": true, "own": [["src/main.rs", 41, 53]]},
+      {"line": 107, "column": 14, "what": ".description", "is_call": true, "own": []},
+      {"line": 115, "column": 27, "what": "RegisterFunction::new_async", "is_call": true, "own": []},
+      {"line": 115, "column": 61, "what": "save", "is_call": true, "own": [["src/main.rs", 55, 74]]},
+      {"line": 116, "column": 14, "what": ".description", "is_call": true, "own": []},
+      {"line": 123, "column": 27, "what": "RegisterFunction::new_async", "is_call": true, "own": []},
+      {"line": 123, "column": 63, "what": "delete", "is_call": true, "own": [["src/main.rs", 83, 95]]},
+      {"line": 124, "column": 14, "what": ".description", "is_call": true, "own": []},
+      {"line": 129, "column": 27, "what": "RegisterFunction::new_async", "is_call": true, "own": []},
+      {"line": 129, "column": 56, "what": "pull", "is_call": true, "own": [["src/main.rs", 157, 180]]},
+      {"line": 130, "column": 14, "what": ".description", "is_call": true, "own": []},
+      {"line": 158, "column": 26, "what": "std::env::var", "is_call": true, "own": []},
+      {"line": 158, "column": 42, "what": ".unwrap_or_default", "is_call": true, "own": []},
+      {"line": 159, "column": 24, "what": "reqwest::get", "is_call": true, "own": []},
+      {"line": 163, "column": 13, "what": ".status", "is_call": true, "own": []},
+      {"line": 163, "column": 22, "what": ".is_success", "is_call": true, "own": []},
+      {"line": 170, "column": 10, "what": ".text", "is_call": true, "own": []}
+    ]
+  }
+}

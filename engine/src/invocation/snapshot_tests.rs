@@ -34,6 +34,7 @@ async fn call(
             None,
             None,
             InvocationCtx::engine_internal(),
+            None,
         )
         .await
 }
@@ -67,6 +68,7 @@ async fn outcome_paths_keep_counts_and_first_user_semantics() {
                 code: "TEST".into(),
                 message: "test".into(),
                 stacktrace: None,
+                details: None,
             })
         })
     });

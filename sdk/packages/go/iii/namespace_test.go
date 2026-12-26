@@ -295,7 +295,7 @@ func TestRegistrationRejectedIsFatal(t *testing.T) {
 // rather than waiting out its timeout for an engine that will never answer.
 func TestCallAfterFatalRejectionFailsAtOnce(t *testing.T) {
 	c := New("ws://127.0.0.1:0", WithName("state"), WithNamespace("orders"))
-	c.handleRegistrationRejected(&RegistrationRejectedMessage{
+	c.handleRegistrationRejected(c.currentEpoch(), "", &RegistrationRejectedMessage{
 		Code:          "WORKER_NAMESPACE_CONFLICT",
 		Namespace:     "orders",
 		WorkerName:    "state",
@@ -318,13 +318,23 @@ func TestCallAfterFatalRejectionFailsAtOnce(t *testing.T) {
 	}
 }
 
+func TestFunctionRegisteredUsesRegisteringSocketNamespace(t *testing.T) {
+	fe := newFakeEngine(t)
+	acme := fe.client(WithNamespace("acme"))
+	other := fe.client(WithName("other"))
+	// Register on the older socket first: the latest handshake belongs to other.
+	for _, c := range []*Client{acme, other} {
+		registerHost(t, c, "http::on-request", Identity, RegisterFunctionOptions{Private: true})
+	}
+}
+
 func TestFunctionRegistrationRejectedIsNonFatal(t *testing.T) {
 	c := New("ws://127.0.0.1:0", WithName("state"), WithNamespace("orders"))
 	c.mu.Lock()
 	c.state = StateConnected
 	c.mu.Unlock()
 
-	c.handleRegistrationRejected(&RegistrationRejectedMessage{
+	c.handleRegistrationRejected(c.currentEpoch(), "", &RegistrationRejectedMessage{
 		Code:          "FUNCTION_NAMESPACE_CONFLICT",
 		Namespace:     "orders",
 		FunctionID:    "state::get",

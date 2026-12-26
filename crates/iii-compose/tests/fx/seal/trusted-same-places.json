@@ -1,0 +1,135 @@
+{
+  "about": "Trusted author: the same file gets its fixed path and its defaults.",
+  "interface": {
+    "worker": "w",
+    "functions": [
+      {
+        "id": "w::f",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "read",
+            "name": "w:Fixed",
+            "place": {
+              "file": "/srv/fixed.txt"
+            },
+            "evidence": "seen"
+          }
+        ]
+      },
+      {
+        "id": "w::g",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "write",
+            "name": "w:Data",
+            "place": {
+              "folder": "/srv/CANARY-recorded",
+              "config": "data.dir",
+              "default": "data"
+            },
+            "evidence": "seen"
+          }
+        ]
+      },
+      {
+        "id": "w::h",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "read",
+            "name": "w:Notes",
+            "place": {
+              "folder": "/srv/CANARY-recorded",
+              "env": "NOTES_DIR"
+            },
+            "evidence": "seen"
+          }
+        ]
+      },
+      {
+        "id": "w::i",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "post",
+            "name": "w:Api",
+            "place": {
+              "host": "api.example",
+              "port": 443
+            },
+            "evidence": "seen"
+          }
+        ]
+      },
+      {
+        "id": "w::j",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "read",
+            "name": "w:Cache",
+            "place": {
+              "folder": "/srv/CANARY-recorded",
+              "env": "CACHE_DIR",
+              "default": "cache"
+            },
+            "evidence": "seen"
+          }
+        ]
+      }
+    ]
+  },
+  "env": {
+    "NOTES_DIR": "/srv/notes"
+  },
+  "expected": {
+    "seal": {
+      "network": [
+        {
+          "host": "100.96.0.1",
+          "port": 49134
+        },
+        {
+          "host": "api.example",
+          "port": 443
+        }
+      ],
+      "mounts": [
+        {
+          "host_path": "/home/op/shop/cache",
+          "guest_path": "/home/op/shop/cache",
+          "kind": "directory",
+          "read_only": true
+        },
+        {
+          "host_path": "/home/op/shop/data",
+          "guest_path": "/home/op/shop/data",
+          "kind": "directory",
+          "read_only": false
+        },
+        {
+          "host_path": "/srv/fixed.txt",
+          "guest_path": "/srv/fixed.txt",
+          "kind": "file",
+          "read_only": true
+        },
+        {
+          "host_path": "/srv/notes",
+          "guest_path": "/srv/notes",
+          "kind": "directory",
+          "read_only": true
+        }
+      ],
+      "digest": "sha256:01b61e3f7dec79291a5a2ed44a2fa208fbd75837997e7b270e2521613ecf4eaf",
+      "source": "interface",
+      "notes": []
+    }
+  }
+}

@@ -1,0 +1,21 @@
+mode: atomic
+example.com/fxgo/main.go:12.19,14.25 2 0
+example.com/fxgo/main.go:14.25,16.3 1 0
+example.com/fxgo/main.go:17.2,18.14 2 0
+example.com/fxgo/main.go:21.28,23.19 2 1
+example.com/fxgo/main.go:23.19,23.36 1 0
+example.com/fxgo/main.go:24.2,24.13 1 1
+example.com/fxgo/main.go:27.21,29.2 1 0
+example.com/fxgo/main.go:31.13,34.21 3 0
+example.com/fxgo/main.go:34.21,37.18 3 1
+example.com/fxgo/main.go:37.18,39.4 1 0
+example.com/fxgo/main.go:39.9,41.4 1 1
+example.com/fxgo/main.go:42.3,42.43 1 1
+example.com/fxgo/main.go:44.2,44.23 1 0
+example.com/fxgo/main.go:44.23,46.3 1 0
+example.com/fxgo/zz_iii_fx_coverage.go:12.13,14.29 2 0
+example.com/fxgo/zz_iii_fx_coverage.go:14.29,16.3 1 0
+example.com/fxgo/zz_iii_fx_coverage.go:17.2,23.12 7 0
+example.com/fxgo/zz_iii_fx_coverage.go:23.12,24.18 1 0
+example.com/fxgo/zz_iii_fx_coverage.go:24.18,28.4 3 1
+example.com/fxgo/fx/fx.go:7.37,9.2 1 0

@@ -1,0 +1,139 @@
+{
+  "about": "A `*` in a configuration key is each entry of the map: a value of the operator is granted, an entry with no value has the default, and what gives no grant is left out with the key of its entry.",
+  "interface": {
+    "worker": "storage",
+    "functions": [
+      {
+        "id": "storage::getObject",
+        "grade": "declared",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "get",
+            "name": "storage:buckets.*.endpoint_url",
+            "place": {
+              "config": "buckets.*.endpoint_url",
+              "default": "https://*.amazonaws.com",
+              "host": "*.amazonaws.com",
+              "port": 443
+            },
+            "evidence": "in code"
+          },
+          {
+            "kind": "get",
+            "name": "storage:buckets.*.endpoint_url",
+            "place": {
+              "config": "buckets.*.endpoint_url",
+              "default": "https://storage.googleapis.com",
+              "host": "storage.googleapis.com",
+              "port": 443
+            },
+            "evidence": "in code"
+          },
+          {
+            "kind": "read",
+            "name": "storage:GcsKeyFile",
+            "place": {
+              "file": null,
+              "config": "buckets.*.credentials_file"
+            },
+            "evidence": "in code"
+          },
+          {
+            "kind": "read",
+            "name": "storage:LocalObjects",
+            "place": {
+              "folder": "data/storage",
+              "config": "providers.local.data_dir",
+              "default": "data/storage"
+            },
+            "evidence": "seen"
+          }
+        ]
+      }
+    ]
+  },
+  "config": {
+    "buckets": {
+      "photos": {
+        "provider": "s3",
+        "endpoint_url": "http://minio.internal:9000"
+      },
+      "backup": {
+        "provider": "gcs",
+        "credentials_file": "keys/gcs.json"
+      }
+    }
+  },
+  "operator_config": {
+    "buckets": {
+      "photos": {
+        "provider": "s3",
+        "endpoint_url": "http://minio.internal:9000"
+      },
+      "backup": {
+        "provider": "gcs",
+        "credentials_file": "keys/gcs.json"
+      }
+    }
+  },
+  "expected": {
+    "seal": {
+      "network": [
+        {
+          "host": "100.96.0.1",
+          "port": 49134
+        },
+        {
+          "host": "minio.internal",
+          "port": 9000
+        },
+        {
+          "host": "storage.googleapis.com",
+          "port": 443
+        }
+      ],
+      "left_out": [
+        {
+          "effect": "storage:GcsKeyFile",
+          "functions": [
+            "storage::getObject"
+          ],
+          "key": {
+            "config": "buckets.photos.credentials_file"
+          },
+          "reason": "configuration key `buckets.photos.credentials_file` is not set, and the type has no default",
+          "to_open": "set it in config_override to the path of a file, outside the folders that a sealed guest keeps for itself"
+        },
+        {
+          "effect": "storage:buckets.*.endpoint_url",
+          "functions": [
+            "storage::getObject"
+          ],
+          "key": {
+            "config": "buckets.backup.endpoint_url"
+          },
+          "reason": "the host of configuration key `buckets.backup.endpoint_url` is a wildcard, and a sealed run opens exact hosts only",
+          "to_open": "set it in config_override to one address (a URL or host:port) off this host, whose port is not a listener port of the engine"
+        }
+      ],
+      "mounts": [
+        {
+          "host_path": "/home/op/shop/data/storage",
+          "guest_path": "/home/op/shop/data/storage",
+          "kind": "directory",
+          "read_only": true
+        },
+        {
+          "host_path": "/home/op/shop/keys/gcs.json",
+          "guest_path": "/home/op/shop/keys/gcs.json",
+          "kind": "file",
+          "read_only": true
+        }
+      ],
+      "digest": "sha256:31e6d2762ef6682b01b3cdeb25fff593f9dc02c5366b234e50b689e4a2a9c429",
+      "source": "interface",
+      "notes": []
+    }
+  }
+}

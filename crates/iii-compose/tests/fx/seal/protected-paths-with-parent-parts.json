@@ -1,0 +1,51 @@
+{
+  "about": "A protected path with a parent part, or a relative one, still protects its place.",
+  "interface": {
+    "worker": "w",
+    "functions": [
+      {
+        "id": "w::f",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "read",
+            "name": "w:Secrets",
+            "place": {
+              "file": "/home/op/secrets.env"
+            },
+            "evidence": "seen"
+          },
+          {
+            "kind": "read",
+            "name": "w:Env",
+            "place": {
+              "file": ".env"
+            },
+            "evidence": "seen"
+          }
+        ]
+      }
+    ]
+  },
+  "protected": [
+    "/home/op/shop/../secrets.env",
+    ".env"
+  ],
+  "expected": {
+    "diagnostics": [
+      {
+        "code": "path_protected",
+        "function": "w::f",
+        "item": 0,
+        "effect": "w:Secrets"
+      },
+      {
+        "code": "path_protected",
+        "function": "w::f",
+        "item": 1,
+        "effect": "w:Env"
+      }
+    ]
+  }
+}

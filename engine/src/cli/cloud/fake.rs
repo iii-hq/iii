@@ -196,6 +196,7 @@ pub fn refusal(status: u16, code: &str, message: &str, fix: &str) -> iii_sdk::Er
     iii_sdk::Error::Remote {
         code: code.to_owned(),
         message: format!("{message} {fix}").trim_end().to_owned(),
+        details: None,
         stacktrace: Some(
             json!({"status": status, "body": {"code": code, "message": message, "fix": fix}})
                 .to_string(),

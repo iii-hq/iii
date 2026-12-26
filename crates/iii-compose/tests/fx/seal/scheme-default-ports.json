@@ -1,0 +1,164 @@
+{
+  "about": "With no port, a URL has the port of its scheme.",
+  "interface": {
+    "worker": "w",
+    "functions": [
+      {
+        "id": "w::a",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "get",
+            "name": "w:A",
+            "place": {
+              "env": "A"
+            },
+            "evidence": "seen"
+          }
+        ]
+      },
+      {
+        "id": "w::b",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "get",
+            "name": "w:B",
+            "place": {
+              "env": "B"
+            },
+            "evidence": "seen"
+          }
+        ]
+      },
+      {
+        "id": "w::c",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "connect",
+            "name": "w:C",
+            "place": {
+              "env": "C"
+            },
+            "evidence": "seen"
+          }
+        ]
+      },
+      {
+        "id": "w::d",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "connect",
+            "name": "w:D",
+            "place": {
+              "env": "D"
+            },
+            "evidence": "seen"
+          }
+        ]
+      },
+      {
+        "id": "w::e",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "connect",
+            "name": "w:E",
+            "place": {
+              "env": "E"
+            },
+            "evidence": "seen"
+          }
+        ]
+      },
+      {
+        "id": "w::f",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "connect",
+            "name": "w:F",
+            "place": {
+              "env": "F"
+            },
+            "evidence": "seen"
+          }
+        ]
+      },
+      {
+        "id": "w::g",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "connect",
+            "name": "w:G",
+            "place": {
+              "env": "G"
+            },
+            "evidence": "seen"
+          }
+        ]
+      }
+    ]
+  },
+  "env": {
+    "A": "http://a.example",
+    "B": "https://b.example/path",
+    "C": "mysql://u@c.example/x",
+    "D": "postgres://d.example/x",
+    "E": "postgresql://e.example",
+    "F": "redis://f.example",
+    "G": "rediss://g.example/0"
+  },
+  "expected": {
+    "seal": {
+      "network": [
+        {
+          "host": "100.96.0.1",
+          "port": 49134
+        },
+        {
+          "host": "a.example",
+          "port": 80
+        },
+        {
+          "host": "b.example",
+          "port": 443
+        },
+        {
+          "host": "c.example",
+          "port": 3306
+        },
+        {
+          "host": "d.example",
+          "port": 5432
+        },
+        {
+          "host": "e.example",
+          "port": 5432
+        },
+        {
+          "host": "f.example",
+          "port": 6379
+        },
+        {
+          "host": "g.example",
+          "port": 6379
+        }
+      ],
+      "mounts": [],
+      "digest": "sha256:ceca467a9ec78711399b4fa761d26f2e73eb41f6df33d5316bf2abcac6db3864",
+      "source": "interface",
+      "notes": []
+    }
+  }
+}

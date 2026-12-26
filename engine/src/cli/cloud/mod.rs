@@ -456,6 +456,7 @@ impl Cloud {
                 // (`III_WORKER_NAME`, `III_NAMESPACE`): the cloud's functions are in `default`.
                 identity: WorkerIdentityMode::Explicit,
                 namespace: Some("default".into()),
+                fx: None,
                 // The SDK exports spans to `<cloud>/_iii/ws/otel` with the Bearer: not for a CLI.
                 otel: Some(OtelConfig {
                     enabled: Some(false),
@@ -842,6 +843,7 @@ mod tests {
             Err::<(), _>(Error::Remote {
                 code: "X".into(),
                 message: "no".into(),
+                details: None,
                 stacktrace: None,
             })
         })
@@ -865,6 +867,7 @@ mod tests {
         let remote = |status: u64, message: &str| Error::Remote {
             code: if status == 422 { "PLAN_BLOCKED" } else { "X" }.into(),
             message: message.into(),
+            details: None,
             stacktrace: Some(format!(r#"{{"status":{status},"body":{{}}}}"#)),
         };
         let revoked = api_error(remote(401, "This API key was revoked."));
@@ -881,6 +884,7 @@ mod tests {
         let malformed = api_error(Error::Remote {
             code: "VALIDATION_FAILED".into(),
             message: "commit is not a SHA.".into(),
+            details: None,
             stacktrace: Some(r#"{"status":422,"body":{}}"#.into()),
         });
         assert_eq!(malformed.code, 2);
@@ -888,6 +892,7 @@ mod tests {
         let commit = api_error(Error::Remote {
             code: "UPLOAD_REQUIRED".into(),
             message: "This project has no repository.".into(),
+            details: None,
             stacktrace: Some(r#"{"status":422,"body":{}}"#.into()),
         });
         assert_eq!(commit.code, 2);

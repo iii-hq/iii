@@ -20,10 +20,20 @@ from pathlib import Path
 _announced = itertools.count(1)
 
 
+def _marker_dir() -> Path | None:
+    # An empty HOME reads as "/", a relative one as a folder under the current one.
+    if os.name != "nt" and not os.path.isabs(os.environ.get("HOME", "/")):
+        return None
+    home = Path.home()
+    return home / ".iii" / "run" if home.is_absolute() else None
+
+
 def announce_process(url: str, name: str, directory: Path | None = None) -> Callable[[], None]:
     """Write this process's marker and return a function that removes it."""
     try:
-        directory = directory or Path.home() / ".iii" / "run"
+        directory = directory or _marker_dir()
+        if directory is None:
+            return lambda: None
         pid = os.getpid()
         marker = directory / f"worker-{pid}-{next(_announced)}.json"
         directory.mkdir(parents=True, exist_ok=True)

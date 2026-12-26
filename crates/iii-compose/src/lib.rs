@@ -32,6 +32,7 @@ pub mod engine;
 pub mod engine_compat;
 pub mod engine_update;
 pub mod error;
+pub mod fx;
 pub mod hooks;
 pub mod interpolate;
 pub mod lifecycle;
@@ -49,6 +50,7 @@ pub mod ps;
 pub mod registry;
 pub mod remote;
 pub mod report;
+mod request;
 mod restart;
 pub mod sandbox;
 mod shutdown;
@@ -772,6 +774,10 @@ async fn serve_daemon(
         engine_policy,
         shutdown::ShutdownController::with_parent(shutdown.clone()),
     );
+    // iii fx: a sealed start needs the engine Compose manages, and its control.
+    if let Some(control) = managed_engine.and_then(managed_engine::ManagedEngine::seal_control) {
+        daemon.engine().set_seal_control(control.clone());
+    }
 
     // Announce only once the engine has accepted this daemon. A rejection
     // arrives within a round trip, and printing "serving" before hearing it
@@ -1117,6 +1123,9 @@ async fn serve_daemon(
     // remote mutation during initial --up would replace that block and interleave
     // two operations' cursor movement.
     remote::register_mutations(&daemon);
+    fx::register(&daemon);
+    fx::generate::register(&daemon);
+    fx::tiers::register(&daemon);
 
     // Serve until asked to stop, or until the engine refuses this identity.
     //

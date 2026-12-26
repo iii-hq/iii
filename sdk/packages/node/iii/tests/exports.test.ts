@@ -82,6 +82,20 @@ describe('Package Exports', () => {
     expect(pkg.exports['./protocol']).toBeDefined()
   })
 
+  it('has the iii-sdk/fx subpath, with types only', async () => {
+    const pkg = (await import('../package.json', { with: { type: 'json' } })).default as {
+      exports: Record<string, unknown>
+    }
+    expect(pkg.exports['./fx']).toEqual({
+      types: './dist/fx.d.ts',
+      import: './dist/fx.mjs',
+      require: './dist/fx.cjs',
+    })
+    // The effect types are erased: nothing of the module runs.
+    const fx = (await import('../src/fx')) as Record<string, unknown>
+    expect(Object.keys(fx)).toEqual([])
+  })
+
   it('should import the runtime subpath module', async () => {
     await expect(import('../src/runtime')).resolves.toBeDefined()
   })

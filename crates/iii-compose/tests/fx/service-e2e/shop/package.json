@@ -1,0 +1,10 @@
+{
+  "name": "shop",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "amqplib": "2.4.4",
+    "iii-sdk": "0.28.0-alpha.3",
+    "mysql2": "3.27.0"
+  }
+}
