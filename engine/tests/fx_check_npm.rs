@@ -104,8 +104,9 @@ fn project(root: &Path, library: &str, home: &OsString) {
 /// The check of `orders`, whose run starts each worker of the project.
 fn check(library: &str) {
     let dir = tempfile::tempdir().expect("a temp root");
-    // Two folders down, so that a link can go out of the project.
+    // A project of a repository, two folders down: a link can go out of the project.
     let root = std::fs::canonicalize(dir.path()).expect("canonical");
+    std::fs::create_dir(root.join(".git")).expect("mkdir");
     let root = root.join("apps/shop");
     std::fs::create_dir_all(&root).expect("mkdir");
     // The HOME of this process moves: only the first check has the one of the user.
