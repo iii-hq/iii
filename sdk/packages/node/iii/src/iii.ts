@@ -1920,6 +1920,17 @@ class Sdk implements IIIClient {
     return fn?.requiresFunctionPolicy ? fn : undefined
   }
 
+  /**
+   * The name of a function in a frame that goes out now. A listener can rename
+   * what a worker registers: a function of this worker has the name that the
+   * engine last gave it, also on a reconnect. No call waits to learn it.
+   */
+  private engineName(functionId: string, namespace: string | undefined): string {
+    if ((namespace ?? 'default') !== (this.namespace ?? 'default')) return functionId
+    const fn = this.functions.get(functionId)
+    return fn?.publication && !fn.publication.rejection ? (fn.engineName ?? functionId) : functionId
+  }
+
   /** Try once on the current socket. Never send a held call to a replacement registration. */
   private trySendPolicyCall(id: string, call: DeferredPolicyCall): boolean {
     const { functionId, registration, data } = call
@@ -1991,10 +2002,12 @@ class Sdk implements IIIClient {
     const fx_context = this.#fxReference()
     const isVoid = action?.type === 'void'
     const send = (id?: string): void => {
+      // A call that waits gets the engine's name when it goes out.
+      const named = !policy && !activation && this.isOpen() && !this.framesWait
       const message = buildInvokeFunction({
         fx_context,
         invocation_id: isVoid ? undefined : id,
-        function_id,
+        function_id: named ? this.engineName(function_id, namespace) : function_id,
         data: payload,
         traceparent: outgoingTraceparent(),
         baggage: injectBaggage(),
@@ -2683,6 +2696,10 @@ class Sdk implements IIIClient {
         !this.invocations.has(message.invocation_id)
       ) {
         continue
+      }
+      if (message.type === MessageType.InvokeFunction && !message.activation) {
+        const { function_id, namespace } = message as { function_id: string; namespace?: string }
+        message.function_id = this.engineName(function_id, namespace)
       }
       const handle = message.handle as ObserverHandleImpl | undefined
       try {
@@ -3418,6 +3435,7 @@ class Sdk implements IIIClient {
       if (!fn?.handler || fn.sentEpoch !== this.connectionEpoch) return
       if (fn.publication) {
         fn.publication.effectiveId = msg.id
+        fn.engineName = msg.id
         this.effectiveFunctions.set(msg.id, fn)
       }
       this.noteLegacyViews(msg.observers)

@@ -235,6 +235,91 @@ it('a void call after the engine refused the worker rejects, and ends no process
   expect(unhandled).toEqual([])
 })
 
+describe('a call of an own function that the listener renames', () => {
+  /** The engine's answer to a registration: it holds the function as `tenant::…`, and routes the calls. */
+  const rename = (socket: FakeSocket, id: string, engineId = `tenant::${id}`) =>
+    socket.deliver({
+      ...fake.functionRegistered(engineId, [], { local_dispatch: false }),
+      publication_id: socket.publicationId(id),
+    })
+  const names = (socket: FakeSocket) => calls(socket).map((f) => f.function_id)
+
+  it('uses the name of the engine once it is known, and the first call waits for nothing', async () => {
+    const { sdk, socket } = worker()
+    sdk.registerFunction('orders::created', handler)
+    socket.open(PUBLICATION)
+    const request = { function_id: 'orders::created', payload: null }
+    void sdk.call({ ...request, ...VOID })
+    expect(names(socket)).toEqual(['orders::created'])
+
+    rename(socket, 'orders::created')
+    void sdk.call({ ...request, ...VOID })
+    void sdk.call({ ...request, action: CallAction.Enqueue({ queue: 'jobs' }) }).catch(() => undefined)
+    const answer = sdk.call(request)
+    // Another namespace has other functions.
+    void sdk.call({ ...request, namespace: 'elsewhere', ...VOID })
+    expect(names(socket).slice(1)).toEqual([...Array(3).fill('tenant::orders::created'), 'orders::created'])
+    const { invocation_id } = calls(socket)[3]
+    socket.deliver({ type: 'invocationresult', invocation_id, result: 'ok' })
+    await expect(answer).resolves.toBe('ok')
+  })
+
+  it('uses the last known name for the calls of a reconnect, right after the registrations', async () => {
+    fake.fakeClock()
+    const { sdk, socket } = worker()
+    sdk.registerFunction('orders::created', handler)
+    // Its own name is the one that the engine gave to the other function.
+    sdk.registerFunction('tenant::orders::created', handler)
+    socket.open(PUBLICATION)
+    rename(socket, 'orders::created')
+    rename(socket, 'tenant::orders::created')
+    socket.drop()
+    void sdk.call({ function_id: 'orders::created', payload: null, ...VOID })
+    await fake.elapse(30)
+    const next = fake.lastSocket()
+    next.open(PUBLICATION)
+    expect(wire(next).slice(-3)).toEqual([
+      'registerfunction orders::created',
+      'registerfunction tenant::orders::created',
+      'invokefunction tenant::orders::created',
+    ])
+    rename(next, 'orders::created', 'other::orders::created')
+    void sdk.call({ function_id: 'orders::created', payload: null, ...VOID })
+    expect(names(next).slice(1)).toEqual(['other::orders::created'])
+  })
+
+  it('uses the name of the code when the engine refused the registration', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const { sdk, socket } = worker()
+    socket.open(PUBLICATION)
+    sdk.registerFunction('orders::created', handler)
+    socket.deliver({
+      type: 'registrationrejected',
+      code: 'FUNCTION_NAMESPACE_CONFLICT',
+      namespace: 'default',
+      function_id: 'tenant::orders::created',
+      owner_worker_id: 'worker-a',
+      publication_id: socket.publicationId('orders::created'),
+    })
+    void sdk.call({ function_id: 'orders::created', payload: null, ...VOID })
+    expect(names(socket)).toEqual(['orders::created'])
+  })
+
+  it('uses the name of the engine from a handler that was called with limits', async () => {
+    const { sdk, socket } = worker()
+    sdk.registerFunction('orders::created', handler)
+    sdk.registerFunction('orders::run', () => sdk.call({ function_id: 'orders::created', payload: null, ...VOID }))
+    socket.open(PUBLICATION)
+    rename(socket, 'orders::created')
+    rename(socket, 'orders::run')
+    const publication_id = socket.publicationId('orders::run')
+    const run = fake.invokeFunction('tenant::orders::run', null, { invocation_id: 'run' })
+    socket.deliver({ ...run, publication_id, fx_context: 'limits' })
+    await fake.settle()
+    expect(calls(socket)).toMatchObject([{ function_id: 'tenant::orders::created', fx_context: 'limits' }])
+  })
+})
+
 describe('the order of the frames on a connection', () => {
   it('sends what the user code did before the hello after the registrations, in its order', async () => {
     fake.fakeClock()
