@@ -4796,26 +4796,12 @@ impl IIIClient {
             None
         };
         let idle_timeout = self.inner.timings.lock_or_recover().idle_timeout;
-        for (index, frame) in outbound_ws_frames(stamped.as_ref().unwrap_or(message))
-            .into_iter()
-            .enumerate()
-        {
-            let timeout = if let Some(deadline) = message.call_deadline {
-                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                if remaining.is_zero() {
-                    // No fragment has been sent yet, or the socket must be
-                    // closed so a later frame cannot follow a partial message.
-                    return if index == 0 {
-                        Ok(())
-                    } else {
-                        Err(Error::Timeout)
-                    };
-                }
-                idle_timeout.min(remaining)
-            } else {
-                idle_timeout
-            };
-            if let Err(error) = self.send_ws_frame(ws_tx, frame, timeout).await {
+        // The deadline of the call stops a message only above, before its first
+        // frame. From here on the message goes out whole: to stop it would take
+        // the connection of every other call and function with it. An error
+        // closes the socket, so no later frame follows a partial message.
+        for frame in outbound_ws_frames(stamped.as_ref().unwrap_or(message)) {
+            if let Err(error) = self.send_ws_frame(ws_tx, frame, idle_timeout).await {
                 if let Some(id) = void_receipt {
                     self.complete_pending_call(id, Err(error.clone()));
                 }
