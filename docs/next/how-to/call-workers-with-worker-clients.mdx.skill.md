@@ -105,6 +105,15 @@ library exists for JavaScript and TypeScript, Python, Rust, and Go.
 
         For a VM worker, also add the line `../../worker-clients/python` to its
         `requirements.txt`.
+
+        With a venv on the host, use this start: [`fx::check`](../reference/fx-check#worker-kinds)
+        has the coverage of the `python` of the image, and not of a venv.
+
+        ```yaml iii.worker.yaml
+        scripts:
+          install: pip install -r requirements.txt
+          start: if [ -f .venv/bin/activate ]; then . .venv/bin/activate; fi; python main.py
+        ```
       </Tab>
       <Tab title="Rust">
         ```bash
