@@ -95,7 +95,6 @@ type Client struct {
 	// with conn.
 	connCancel context.CancelFunc
 	writerDone <-chan struct{}
-	replayDone <-chan struct{}
 
 	// workerID/reattachToken are the engine-assigned identity from the last
 	// WorkerRegistered frame, presented back via a Reattach frame on reconnect so
@@ -129,15 +128,15 @@ type Client struct {
 	// will be delivered on. Guarded by mu.
 	pending map[uuid.UUID]chan invocationOutcome
 
-	// offline buffers invoke frames sent while disconnected, and calls to this worker's
-	// own functions made before the connection's WorkerRegistered. On connect the
-	// others go out; these wait for WorkerRegistered and follow the registrations.
-	// Registration frames are NOT buffered here: they are replayed from the
-	// registries above. Mirrors the Node SDK's messagesToSend.
+	// offline buffers invoke frames sent while disconnected or before the
+	// connection's WorkerRegistered: they follow the registrations, since a call can
+	// make the engine call a function of this worker. Registration frames are NOT
+	// buffered here: they are replayed from the registries above. Mirrors the Node
+	// SDK's messagesToSend.
 	offline []offlineFrame
-	// helloFrames are the ordinary registrations of connection helloEpoch's
-	// WorkerRegistered and the calls held for them, guarded by mu. The writer
-	// writes them before any other frame; helloPending says some are waiting.
+	// helloFrames are the registrations of connection helloEpoch's WorkerRegistered
+	// and what waited for them, guarded by mu. The writer writes them before any
+	// other frame; helloPending says some are not written yet.
 	helloFrames  []observeFrame
 	helloEpoch   uint64
 	helloPending atomic.Bool
@@ -147,7 +146,7 @@ type Client struct {
 	// frames also holds observeMu, which serializes lifecycle changes and replay.
 	heldPolicyInvokes  []*orderedInvoke
 	orderedInvokes     int
-	callSeq            uint64                          // admission order of calls in the namespace
+	callSeq            uint64                          // order of calls and observes
 	functionOrder      map[string]int                  // current epoch; outstanding FIFO frames per ID
 	publishedFunctions map[string]*functionPublication // current queued or sent attempt
 	publicationByToken map[string]*functionPublication // negotiated attempts on this socket
@@ -195,10 +194,11 @@ type Client struct {
 	legacyOnWarned bool
 	// registeredOnConnection: WorkerRegistered arrived on the current connection.
 	registeredOnConnection bool
+	// helloOverdue: it did not within helloWarnAfter, so calls stop waiting for it.
+	helloOverdue bool
 	// observers this worker created, replayed (same id) on every connection: each
 	// holds its id until it is disposed (decision 56).
-	observers   map[string]*ObserverHandle
-	observerSeq uint64
+	observers map[string]*ObserverHandle
 	// observeSent lists, per id, the handles whose observe went out on the current
 	// connection, oldest first; a refused one leaves when its refusal arrives. The
 	// engine's answers name an observer by id only; their order tells the observers
@@ -837,7 +837,7 @@ func (c *Client) publishFunctionLocked(fn registeredFunction, frame []byte) (ord
 	if p == nil {
 		return ordinary, "", false
 	}
-	if fn.policy || c.functionOrder[id] != 0 || c.needsV2Locked(fn) {
+	if fn.policy || c.functionOrder[id] != 0 {
 		c.queueFunctionFrameLocked(id, observeFrame{data: frame, publication: p})
 		return ordinary, "", false
 	}
@@ -1251,7 +1251,6 @@ func (c *Client) clearPending(id uuid.UUID) {
 	delete(c.pending, id)
 	c.discardHeldPolicyInvokesLocked(func(call *orderedInvoke) bool { return call.id == id }, nil)
 	c.discardOfflineCandidatesLocked(func(call *orderedInvoke) bool { return call.id == id }, nil)
-	c.discardOfflineCallLocked(id)
 	c.mu.Unlock()
 }
 
@@ -1278,8 +1277,14 @@ func (c *Client) sendOrdinaryRegistration(frame outboundFrame) {
 	}
 }
 
-// enqueueOutbound hands a frame to the writer goroutine when connected, or buffers it
-// for the next connection otherwise. Only invoke/result frames reach here for buffering;
+// waitsForHelloLocked reports whether calls wait in the offline buffer: there is no
+// connection, or its registrations are not out yet. The caller holds mu.
+func (c *Client) waitsForHelloLocked() bool {
+	return c.state != StateConnected || (!c.registeredOnConnection && !c.helloOverdue)
+}
+
+// enqueueOutbound hands a frame to the writer goroutine once the registrations are
+// out, or buffers it otherwise. Only invoke/result frames reach here for buffering;
 // registrations use the function registry instead.
 func (c *Client) enqueueOutbound(frame []byte) {
 	var err error
@@ -1289,7 +1294,7 @@ func (c *Client) enqueueOutbound(frame []byte) {
 		return
 	}
 	c.mu.Lock()
-	if c.state != StateConnected {
+	if c.waitsForHelloLocked() {
 		c.offline = append(c.offline, offlineFrame{data: frame})
 		c.mu.Unlock()
 		return
@@ -1462,7 +1467,7 @@ func (c *Client) runConnection() (bool, error) {
 	replyDone := make(chan struct{})
 	replyQueued := new(atomic.Int64)
 	replySenders := new(sync.WaitGroup)
-	writerDone, replayDone := make(chan struct{}), make(chan struct{})
+	writerDone := make(chan struct{})
 	c.mu.Lock()
 	if c.terminating {
 		c.mu.Unlock()
@@ -1471,7 +1476,7 @@ func (c *Client) runConnection() (bool, error) {
 	}
 	c.epoch++
 	epoch := c.epoch
-	c.registeredOnConnection = false
+	c.registeredOnConnection, c.helloOverdue = false, false
 	c.observeSent = nil
 	c.replyMu.Lock()
 	c.reply = reply
@@ -1482,7 +1487,7 @@ func (c *Client) runConnection() (bool, error) {
 	c.replyMu.Unlock()
 	c.conn = conn
 	c.connCancel = cancel
-	c.writerDone, c.replayDone = writerDone, replayDone
+	c.writerDone = writerDone
 	c.setStateLocked(StateConnected)
 	c.mu.Unlock()
 
@@ -1495,10 +1500,6 @@ func (c *Client) runConnection() (bool, error) {
 
 	// Signal the first successful connection to Connect's caller.
 	c.connOnce.Do(func() { close(c.connected) })
-
-	// Replay registrations and flush the offline buffer.
-	c.onConnect(writerDone)
-	close(replayDone)
 
 	// Read loop runs until the socket errors or closes.
 	readErr := c.readLoop(connCtx, conn, epoch)
@@ -1519,7 +1520,7 @@ func (c *Client) runConnection() (bool, error) {
 	c.mu.Lock()
 	c.conn = nil
 	c.connCancel = nil
-	c.writerDone, c.replayDone = nil, nil
+	c.writerDone = nil
 	registered := c.registeredOnConnection
 	c.discardHeldPolicyInvokesLocked(func(call *orderedInvoke) bool { return call.epoch == epoch }, ErrNotConnected)
 	c.discardObserveFramesLocked(!c.terminating && c.fatalErr == nil)
@@ -1579,7 +1580,7 @@ func (c *Client) openWorkerSocket() (*websocket.Conn, error) {
 
 	// Reconnect: present the previous engine-assigned identity as the very
 	// first frame (written directly here, before the writer goroutine,
-	// StateConnected, or onConnect expose this socket to any other traffic),
+	// or StateConnected expose this socket to any other traffic),
 	// so the engine retires the old connection before anything can hit its
 	// stale registrations. The token proves we ARE that worker (ids alone
 	// are publicly listable).
@@ -1634,11 +1635,11 @@ func (c *Client) keepaliveLoop(ctx context.Context, conn *websocket.Conn, done c
 }
 
 // helloWarnAfter is the time after the socket opens before a missing engine
-// hello is logged. The same in every SDK.
+// hello is logged and calls stop waiting for it. The same in every SDK.
 var helloWarnAfter = 10 * time.Second
 
-// warnIfNoHello logs once if this connection's WorkerRegistered does not come:
-// until it does, no function registers.
+// warnIfNoHello logs once if this connection's WorkerRegistered does not come, and
+// lets the calls go out: until it does, no function registers.
 func (c *Client) warnIfNoHello(ctx context.Context, epoch uint64) {
 	timer := time.NewTimer(helloWarnAfter)
 	defer timer.Stop()
@@ -1647,86 +1648,18 @@ func (c *Client) warnIfNoHello(ctx context.Context, epoch uint64) {
 		return
 	case <-timer.C:
 	}
+	c.observeMu.Lock()
 	c.mu.Lock()
 	missing := ctx.Err() == nil && c.epoch == epoch && !c.registeredOnConnection
+	if missing {
+		c.helloOverdue = true
+		c.releaseWaitingLocked()
+	}
 	c.mu.Unlock()
+	c.observeMu.Unlock()
 	if missing {
 		log.Printf("iii: the engine sent no WorkerRegistered within %d s of the connection; functions stay unregistered until it does", int(helloWarnAfter/time.Second))
 	}
-}
-
-// onConnect flushes the offline buffer on a new connection. Registrations wait for
-// this connection's WorkerRegistered (onWorkerRegistered), and so does a buffered
-// call to a function of this worker: before it only the other calls go out (the
-// Node SDK's flushQueuedMessages).
-func (c *Client) onConnect(writerDone <-chan struct{}) {
-	c.observeMu.Lock()
-	c.mu.Lock()
-	if c.terminating {
-		c.mu.Unlock()
-		c.observeMu.Unlock()
-		return
-	}
-	var frames []offlineFrame
-	held := c.offline[:0]
-	for _, f := range c.offline {
-		if call := f.candidate; call != nil {
-			if !c.orderedInvokeLiveLocked(call) {
-				c.releaseOrderedInvokeLocked(call, nil)
-				continue
-			}
-		}
-		if family, unobserveID := isObserveFrame(f.data); family {
-			if unobserveID != "" {
-				c.pendingUnobserve = append(c.pendingUnobserve, unobserveID)
-			}
-			continue
-		}
-		if c.waitsForRegistrationLocked(f) {
-			if call := f.candidate; call != nil && !call.held {
-				// Its target became this worker's: its deadline bounds the wait.
-				call.held = true
-				c.watchHeldVoidLocked(call)
-			}
-			held = append(held, f)
-			continue
-		}
-		frames = append(frames, f)
-	}
-	clear(c.offline[len(held):])
-	c.offline = held
-	c.mu.Unlock()
-	c.observeMu.Unlock()
-
-	for i, f := range frames {
-		checked, err := prepareFrame(f.data)
-		if err != nil {
-			c.rejectFrame(f.data, err)
-			if f.candidate != nil {
-				c.mu.Lock()
-				c.releaseOrderedInvokeLocked(f.candidate, nil)
-				c.mu.Unlock()
-			}
-		} else {
-			select {
-			// The call goes with its frame: its expiry stays armed in case the
-			// writer holds it for a registration.
-			case c.outbound <- outboundFrame{data: checked, target: f.target, invoke: f.candidate}:
-			case <-writerDone:
-				c.restoreOfflineFrames(frames[i:])
-				return
-			case <-c.shutdown:
-				c.restoreOfflineFrames(frames[i:])
-				return
-			}
-		}
-	}
-}
-
-func (c *Client) restoreOfflineFrames(frames []offlineFrame) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.restoreOfflineFramesLocked(frames)
 }
 
 // restoreOfflineFramesLocked puts unsent frames back at the head of the offline
@@ -1834,23 +1767,25 @@ func (c *Client) writeLoop(ctx context.Context, conn *websocket.Conn, reply <-ch
 		}
 		return true
 	}
-	// flushHello writes this connection's WorkerRegistered frames (ordinary
-	// registrations, then the calls held for them) before any other frame.
+	// flushHello writes this connection's WorkerRegistered frames (the registrations,
+	// then what waited for them) before any other frame.
 	flushHello := func() bool {
-		if !c.helloPending.Load() {
-			return true
-		}
-		frames := c.takeHelloFrames(epoch)
-		for i, f := range frames {
-			if !c.beginFunctionFrame(f) {
-				continue
+		for c.helloPending.Load() {
+			frames := c.takeHelloFrames(epoch)
+			if len(frames) == 0 {
+				return true
 			}
-			if !write(f.data) {
-				c.finishObserveFrame(f, ErrNotConnected)
-				c.giveBackHelloFrames(frames[i+1:]...)
-				return false
+			for i, f := range frames {
+				if !c.beginFunctionFrame(f) {
+					continue
+				}
+				if !write(f.data) {
+					c.missedObserveFrame(f)
+					c.giveBackHelloFrames(frames[i+1:]...)
+					return false
+				}
+				c.finishObserveFrame(f, nil)
 			}
-			c.finishObserveFrame(f, nil)
 		}
 		return true
 	}
@@ -1858,13 +1793,12 @@ func (c *Client) writeLoop(ctx context.Context, conn *websocket.Conn, reply <-ch
 		if f.epoch != 0 && f.epoch != epoch {
 			return true
 		}
-		// A call not sent on this registered connection must not pass the
-		// registration of the own function it calls.
-		if f.target != "" && f.origin != epoch && c.holdForRegistration(epoch, f) {
+		// A frame from an earlier connection must not pass the registrations.
+		if f.epoch == 0 && f.origin != epoch && c.holdForRegistration(epoch, f) {
 			return true
 		}
 		if !flushHello() {
-			if f.invoke != nil || f.target != "" {
+			if f.epoch == 0 {
 				// Not tried: teardown returns the call to the offline buffer.
 				c.giveBackHelloFrames(observeFrame{data: f.data, invoke: f.invoke, target: f.target, buffered: true})
 			}
@@ -2440,11 +2374,17 @@ func (c *Client) terminate(ctx context.Context, graceful bool) error {
 	defer close(c.shutDone)
 	// CurrentClient and stream binding no longer give this client.
 	removeLiveClient(c)
+	c.observeMu.Lock()
 	c.mu.Lock()
+	if c.state == StateConnected && !c.registeredOnConnection {
+		// What waits for the hello of an open connection has no other to go out on.
+		c.releaseWaitingLocked()
+	}
 	c.terminating = true
 	c.stopSetup()
 	removeMarker := c.removeMarker
 	c.mu.Unlock()
+	c.observeMu.Unlock()
 	if removeMarker != nil {
 		removeMarker()
 	}
@@ -2482,7 +2422,7 @@ func (c *Client) terminate(ctx context.Context, graceful bool) error {
 		delete(c.pending, id)
 	}
 	conn, connCancel := c.conn, c.connCancel
-	writerDone, replayDone := c.writerDone, c.replayDone
+	writerDone := c.writerDone
 	c.setStateLocked(StateDisconnected)
 	c.mu.Unlock()
 
@@ -2514,7 +2454,6 @@ func (c *Client) terminate(ctx context.Context, graceful bool) error {
 	}
 	if writerDone != nil {
 		<-writerDone
-		<-replayDone
 	}
 	c.observeMu.Lock()
 	c.mu.Lock()

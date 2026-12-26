@@ -163,8 +163,8 @@ func (c *Client) Observe(source Source, target string, opts ...ObserverOptions) 
 		c.mu.Unlock()
 		return nil, &ObserveRejectionError{Code: "OBSERVER_ID_CONFLICT", Message: "observer id already in use: " + id}
 	}
-	c.observerSeq++
-	h := newObserverHandle(c, id, frame, c.observerSeq)
+	c.callSeq++
+	h := newObserverHandle(c, id, frame, c.callSeq)
 	h.legacyOn = legacyOn(msg.Source.Capture)
 	h.counted = msg.MaxFires != nil || msg.ExpiresInMs != nil
 	c.observers[id] = h
@@ -238,12 +238,18 @@ func (c *Client) sendObserve(h *ObserverHandle, epoch uint64) {
 	c.sendObserveLocked(h, epoch)
 }
 
-// sendObserveLocked queues h's observe frame for connection epoch, unless h was
+func (c *Client) sendObserveLocked(h *ObserverHandle, epoch uint64) {
+	if data := c.observeFrameLocked(h, epoch); data != nil {
+		c.queueObserveFrameLocked(observeFrame{data: data, epoch: epoch})
+	}
+}
+
+// observeFrameLocked returns h's observe frame for connection epoch, nil if h was
 // disposed or refused meanwhile or epoch is not the registered connection (whose own
 // replay sends it), and lists h for the engine's answers. The caller holds observeMu,
-// which orders observe and unobserve frames, so the list is in the order the frames go
-// out.
-func (c *Client) sendObserveLocked(h *ObserverHandle, epoch uint64) {
+// which orders observe and unobserve frames, and sends the frame, so the list is in the
+// order the frames go out.
+func (c *Client) observeFrameLocked(h *ObserverHandle, epoch uint64) []byte {
 	// An engine without observe.capture (0.25, or an rc engine with observe.v2 only)
 	// decides the outcomes that fire from source.on alone: it gets the on the capture
 	// implies, deprecated with it. That frame is built here, outside mu and only for
@@ -267,7 +273,7 @@ func (c *Client) sendObserveLocked(h *ObserverHandle, epoch uint64) {
 				code = ie.Code
 			}
 			h.setState(ObserverError, &ObserveReason{Code: code, Message: err.Error()})
-			return
+			return nil
 		}
 		data = frame
 	}
@@ -286,13 +292,13 @@ func (c *Client) sendObserveLocked(h *ObserverHandle, epoch uint64) {
 	}
 	c.mu.Unlock()
 	if !live {
-		return
+		return nil
 	}
 	if warn {
 		log.Print(legacyOnDeprecation)
 	}
 	h.markSent()
-	c.queueObserveFrameLocked(observeFrame{data: data, epoch: epoch})
+	return data
 }
 
 // registeredLocked: connection epoch is the current one, and WorkerRegistered arrived
@@ -310,7 +316,7 @@ type observeFrame struct {
 	invoke      *orderedInvoke
 	publication *functionPublication
 	withdrawal  bool
-	target      string // a buffered call held for registration: offlineFrame.target
+	target      string // a buffered call: offlineFrame.target
 	buffered    bool   // from the offline buffer: teardown returns it there
 }
 
@@ -402,7 +408,9 @@ func (c *Client) discardObserveFramesLocked(reconnecting bool) {
 		discard(f)
 	}
 	c.observeQueue = nil
-	unsent = append(unsent, c.helloFrames...)
+	for _, f := range c.helloFrames {
+		discard(f)
+	}
 	c.helloFrames = nil
 	c.helloPending.Store(false)
 	c.returnHeldFramesLocked(unsent, reconnecting)
@@ -495,8 +503,8 @@ func (c *Client) queueUnobserveLocked(id string, epoch uint64) {
 
 // onWorkerRegistered: the engine said what it supports on this connection. The
 // functions, held until WorkerRegistered, are registered once each (with a
-// publication_id when the engine lists fx.publication.v1), then the calls held for
-// them go out. A function that needs observe.v2 (or function policy) the engine
+// publication_id when the engine lists fx.publication.v1), then the calls and
+// observes made meanwhile go out in their order. A function that needs observe.v2 (or function policy) the engine
 // lacks stays unregistered (UNSUPPORTED, logged once each) and is released:
 // no local dispatch, their observers removed through the removed hooks, their buffered
 // reports dropped (INACTIVE). With observe.v1
@@ -529,6 +537,7 @@ func (c *Client) onWorkerRegistered(msg *WorkerRegisteredMessage) {
 			handles = append(handles, h)
 		}
 	}
+	waiting := c.takeWaitingLocked()
 	unobserve := c.pendingUnobserve
 	c.pendingUnobserve = nil
 	var held []registeredFunction
@@ -549,18 +558,19 @@ func (c *Client) onWorkerRegistered(msg *WorkerRegisteredMessage) {
 	}
 	c.checkHookIDsLater(epoch)
 	slices.SortFunc(held, func(a, b registeredFunction) int { return cmp.Compare(a.message.ID, b.message.ID) })
-	// Publish each definition once, then the calls held for it. Because the pump
-	// only appends here, a full socket cannot block negotiation on the read loop.
+	// Publish each definition once, then what waited for it. The writer takes these
+	// before any other frame, once this function released observeMu. Because it only
+	// appends here, a full socket cannot block negotiation on the read loop.
 	for _, fn := range held {
+		if c.publishedFunctions[fn.message.ID] != nil {
+			continue
+		}
 		if frame, err := prepareJSON(fn.message); err == nil {
-			if out, _, _ := c.publishFunctionLocked(fn, frame); out.data != nil {
-				// An ordinary registration: the writer takes it before any other frame,
-				// so later calls to the function need no ordered lane.
-				c.helloFrames = append(c.helloFrames, observeFrame{data: out.data, epoch: epoch, publication: out.publication})
+			if p, frame := c.recordPublicationLocked(fn, frame); p != nil {
+				c.helloFrames = append(c.helloFrames, observeFrame{data: frame, epoch: epoch, publication: p})
 			}
 		}
 	}
-	c.queueHeldCallsLocked()
 	c.readyHelloFramesLocked(epoch)
 	c.replayPolicyInvokesLocked()
 	c.mu.Unlock()
@@ -573,13 +583,28 @@ func (c *Client) onWorkerRegistered(msg *WorkerRegisteredMessage) {
 		fn.observe.release()
 		c.reporter.discardFunction(fn.message.ID)
 	}
+	var frames []observeFrame
 	if supported {
+		// The unobserves first: the engine drops an observer before it reads a later
+		// one of the same id.
 		for _, id := range unobserve {
-			c.queueUnobserveLocked(id, epoch)
+			if frame, err := prepareJSON(&UnobserveMessage{ID: id}); err == nil {
+				frames = append(frames, observeFrame{data: frame, epoch: epoch, unobserveID: id})
+			}
 		}
 		for _, h := range handles {
-			c.sendObserveLocked(h, epoch)
+			for len(waiting) > 0 && waiting[0].seq() < h.seq {
+				frames, waiting = append(frames, waiting[0]), waiting[1:]
+			}
+			if data := c.observeFrameLocked(h, epoch); data != nil {
+				frames = append(frames, observeFrame{data: data, epoch: epoch})
+			}
 		}
+	}
+	c.mu.Lock()
+	c.helloFrames = slices.Concat(c.helloFrames, frames, waiting)
+	c.mu.Unlock()
+	if supported {
 		c.reporter.kick()
 		return
 	}
@@ -954,7 +979,7 @@ func (c *Client) reportStatus(functionID string, epoch uint64) reportStatus {
 // closeFlushTimeout bounds the final observe flush in Close (Shutdown uses its ctx).
 const closeFlushTimeout = 250 * time.Millisecond
 
-// flushObserve gives buffered reports and counters a last chance to reach the engine,
+// flushObserve gives waiting calls, buffered reports and counters a last chance to reach the engine,
 // waiting until the writer drained them or ctx is done (Close: closeFlushTimeout;
 // Shutdown: the caller's ctx).
 func (c *Client) flushObserve(ctx context.Context) {
@@ -967,10 +992,16 @@ func (c *Client) flushObserve(ctx context.Context) {
 			pending = len(c.reply)
 		}
 		c.replyMu.Unlock()
+		if c.helloPending.Load() {
+			pending++
+		}
 		if pending == 0 {
 			return
 		}
-		time.Sleep(time.Millisecond)
+		select {
+		case <-time.After(time.Millisecond):
+		case <-ctx.Done():
+		}
 	}
 }
 

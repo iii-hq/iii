@@ -250,8 +250,7 @@ func TestJSONReplayWriterAndReattachGuards(t *testing.T) {
 	clear(c.publicationByToken)
 	clear(c.publicationByID)
 	c.mu.Unlock()
-	c.onConnect(nil)
-	// The registrations go out again at the connection's WorkerRegistered.
+	// The registrations go out again at the connection's WorkerRegistered, then the call.
 	c.onWorkerRegistered(&WorkerRegisteredMessage{WorkerID: "mock-worker"})
 	select {
 	case out := <-pending:
@@ -259,7 +258,7 @@ func TestJSONReplayWriterAndReattachGuards(t *testing.T) {
 		if !errors.As(out.err, &ie) || ie.Code != "payload_too_large" {
 			t.Fatal(out.err)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(30 * time.Second):
 		t.Fatal("replay pending leak")
 	}
 	// Deliberately bypass enqueue to exercise the final writer guard.
