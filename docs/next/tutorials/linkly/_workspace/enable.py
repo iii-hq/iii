@@ -19,7 +19,6 @@ YAML_FILES = ["worker-compose.yaml"]
 SOURCES = [
     "link/src/index.ts",
     "analytics/src/main.py",
-    "analytics/requirements.txt",
     "click-streamer/src/index.ts",
     "click-streamer/watch.ts",
     "bulk-importer/src/index.ts",
