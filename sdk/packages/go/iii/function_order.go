@@ -169,7 +169,7 @@ func (c *Client) sendInvoke(ctx context.Context, msg *InvokeFunctionMessage, fra
 	if c.registeredOnConnection {
 		origin = c.epoch
 	}
-	waits := epoch == nil && c.waitsForHelloLocked()
+	waits := c.waitsForHelloLocked()
 	if err == nil && msg.Activation == nil && defaultNamespace(msg.Namespace) == defaultNamespace(c.namespace) {
 		fn := c.wireFunctionLocked(msg.FunctionID)
 		id := msg.FunctionID
@@ -195,6 +195,9 @@ func (c *Client) sendInvoke(ctx context.Context, msg *InvokeFunctionMessage, fra
 		}
 	}
 	if err == nil && waits {
+		if epoch != nil {
+			call.epoch = *epoch // it does not wait for another connection
+		}
 		c.boundOwnCallLocked(call, target)
 		c.offline = append(c.offline, offlineFrame{data: frame, candidate: call, target: target})
 		c.mu.Unlock()
@@ -356,7 +359,7 @@ func (c *Client) takeWaitingLocked() []observeFrame {
 			}
 			continue
 		}
-		waiting = append(waiting, observeFrame{data: f.data, epoch: c.epoch, invoke: f.candidate, target: f.target, buffered: true, seq: f.seq()})
+		waiting = append(waiting, observeFrame{data: f.data, epoch: c.epoch, invoke: f.candidate, target: f.target, buffered: f.candidate == nil || f.candidate.epoch == 0, seq: f.seq()})
 	}
 	clear(c.offline)
 	c.offline = nil

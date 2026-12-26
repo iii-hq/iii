@@ -1525,7 +1525,9 @@ func (c *Client) runConnection() (bool, error) {
 	c.connCancel = nil
 	c.writerDone = nil
 	registered := c.registeredOnConnection
-	c.discardHeldPolicyInvokesLocked(func(call *orderedInvoke) bool { return call.epoch == epoch }, ErrNotConnected)
+	scoped := func(call *orderedInvoke) bool { return call.epoch == epoch }
+	c.discardHeldPolicyInvokesLocked(scoped, ErrNotConnected)
+	c.discardOfflineCandidatesLocked(scoped, ErrNotConnected)
 	c.discardObserveFramesLocked(!c.terminating && c.fatalErr == nil)
 	clear(c.functionOrder)
 	clear(c.publishedFunctions)

@@ -3,6 +3,7 @@ package iii
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -252,6 +253,45 @@ func TestVoidCallsBeforeTheConnectionHaveNoLimit(t *testing.T) {
 	g.assertQuiet(t, 0)
 	g.hello(t, conn, nil)
 	g.assertOrder(t, 0, want...)
+}
+
+// A call through an observer waits too, but it belongs to its connection: when that
+// one ends before the hello, the call does not go out on the next.
+func TestObserverCallsFollowTheRegistrationsOfTheirConnection(t *testing.T) {
+	g := newHelloGate(t)
+	c, ctx := startOrderClient(t, g)
+	registerPolicyOrderHost(t, c, "me::cb")
+	kept := &Observer{id: "kept", target: "other::cb", owner: &functionObservers{}}
+	through := func(r *CallRequest) { r.FunctionID, r.Observer = "", kept }
+	if err := c.Connect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	g.next(t)
+	voidCall(t, c, "other::run", 1)
+	voidCall(t, c, "", 2, through)
+	awaited := make(chan error, 1)
+	go func() {
+		_, err := c.Call(ctx, CallRequest{Observer: kept, Payload: json.RawMessage(`3`)})
+		awaited <- err
+	}()
+	waitUntil(t, "the calls to wait", func() bool { c.mu.Lock(); defer c.mu.Unlock(); return len(c.offline) == 3 })
+	g.assertQuiet(t, 0)
+	g.m.closeActiveConnection()
+	select {
+	case err := <-awaited:
+		if !errors.Is(err, ErrNotConnected) {
+			t.Fatalf("the call through the observer ended with %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the call through the observer outlived its connection")
+	}
+	conn := g.next(t)
+	waitUntil(t, "the second connection", func() bool { return c.ConnectionState() == StateConnected })
+	voidCall(t, c, "", 4, through)
+	voidCall(t, c, "other::run", 5)
+	g.assertQuiet(t, 1)
+	g.hello(t, conn, nil)
+	g.assertOrder(t, 1, "register me::cb", "call 1", "call 4", "call 5")
 }
 
 func TestCallsGoOutWithoutAHelloAfterAWhile(t *testing.T) {
