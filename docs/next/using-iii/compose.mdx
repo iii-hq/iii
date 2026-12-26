@@ -1367,6 +1367,7 @@ fx:
 
 | Field           | Type            | Default | Description                                                                                      |
 | --------------- | --------------- | ------- | ------------------------------------------------------------------------------------------------ |
+| `tiers`         | map             | empty   | Named tiers. See [Worker tiers](#worker-tiers).                                                  |
 | `trust.authors` | list of strings | empty   | Registry author handles, each matching `^[a-z0-9][a-z0-9-]{0,38}$`. `iii` is trusted without it. |
 | `stale`         | string          | `warn`  | `warn`, `refuse`, or `ignore`. See [A stale `interface.json`](#a-stale-interfacejson).           |
 
@@ -1383,7 +1384,7 @@ have. The engine uses the lower of a function's grade in `interface.json` and th
 | `package://` of another registry, any author                              | `self-declared` |
 
 The compare is exact: `anthony-iii` is not `iii`. The author is the one that the lock records. See
-[Package lock](#package-lock). A key under `fx` other than `trust.authors` and `stale`, a value of
+[Package lock](#package-lock). A key under `fx` other than `tiers`, `trust.authors`, and `stale`, a value of
 `trust.authors` that is not a handle, or a value of `stale` other than `warn`, `refuse`, and
 `ignore` fails with `INVALID_COMPOSE_FILE`.
 
@@ -1464,14 +1465,15 @@ Here `orders` does not start with a stale file, and `notes` starts with a warnin
 - A `package://` worker: the digest of its package is the proof of its files.
 - A `path://` worker with no `interface.json`, or with one that has no `source`.
 
-The engine gets no warning. The worker's `fx` group takes only `stale` and `sealed`: another key
+The engine gets no warning. The worker's `fx` group takes only `tiers`, `stale`, and `sealed`: another key
 fails with `INVALID_COMPOSE_FILE`.
 
 #### A sealed worker
 
 `fx.sealed: true` runs a worker only behind a seal. The sandbox adapter starts it in a VM or a jail,
 and the adapter selects which. The seal lets the worker reach only what its `interface.json`
-declares. The worker never runs without the seal: when Compose cannot seal it, it does not start.
+declares. A worker with no `interface.json` can reach the engine and the addresses in its variables.
+The worker never runs without the seal: when Compose cannot seal it, it does not start.
 The key is a worker's own; the file's `fx` group does not take it.
 
 ```yaml

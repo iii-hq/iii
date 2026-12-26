@@ -510,6 +510,7 @@ does not see each such call:
 |---|---|
 | A tier guards routed iii calls. | It is not an OS sandbox and not a seal. A worker that does not go through the engine is not limited by its tier. |
 | A tier requires a grade, never a kind of boundary. | No tier requires `vm` or `jail`. |
+| The tier of a worker limits the calls that the worker makes, not the calls that it gets. | A caller with no tier can call a function that writes, also when the worker of that function has the tier `read-only`. The engine checks what a function does itself, such as a write to a file or an HTTP request, against the tier of its caller, by the effects in its `interface.json`. A tier does not see an effect that is not there. A seal closes the addresses and files that are not there: see [A sealed worker](../using-iii/compose#a-sealed-worker). |
 | A tier belongs to a worker. | A session or one entry point, such as one HTTP route or one schedule, cannot have its own tier. To limit some callers, put a worker with a tier between them and the other workers: its limits go with each call. To give two routes different limits, register them from two workers. |
 | No event tells that the effects of a function changed. | The next call uses the new effects, so a tier that does not allow them refuses it. A worker with no tier gets no sign. `engine::on-functions-changed` tells that functions were registered: ask `engine::functions::info` for their effects. |
 | The grade `proven` | Reserved. A tier that requires it admits no function. |
