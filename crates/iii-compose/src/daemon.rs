@@ -2922,14 +2922,16 @@ impl Daemon {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone()
-                .unwrap_or_default()
         } else {
-            operation_id
+            Some(operation_id)
         };
-        let followable = self.operations.get(&operation_id).await.is_some();
+        let followable = match &operation_id {
+            Some(id) => self.operations.get(id).await.is_some(),
+            None => false,
+        };
         Some(crate::error::MutationHolder {
             kind,
-            operation_id: followable.then_some(operation_id),
+            operation_id: operation_id.filter(|_| followable),
         })
     }
 
@@ -4519,7 +4521,13 @@ mod tests {
             assert_eq!(daemon.held_mutations().await, []);
         }
 
-        // An engine update holds every project from before it has an operation.
+        // An engine update holds every project from before it has an operation. An operation a caller
+        // gave an empty id is not its.
+        daemon
+            .operations
+            .create_with_id(String::new(), 1)
+            .await
+            .unwrap();
         let every = daemon.try_lock_every_mutation(&path).await.unwrap();
         let update = |operation_id: Option<&str>| {
             [(
