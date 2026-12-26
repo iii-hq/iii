@@ -33,6 +33,7 @@
         "parent": {
           "worker_id": "7c1e0b52-93d4-4f0e-8a3b-6d2f1c9e4a70",
           "worker_name": "billing",
+          "namespace": "finance",
           "function_id": "billing::close-invoice",
           "invocation_id": "77e1c3a5-b7d9-4f1b-9d3f-5b7d9f1b3d5f"
         }

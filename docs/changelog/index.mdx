@@ -17,6 +17,30 @@ type: "reference"
   and restart the project. It resolves through the same steps as the update, then writes,
   downloads, and restarts nothing. See
   [Checking an update](/next/using-iii/compose#checking-an-update).
+
+  ## Functions can see who a connection belongs to
+
+  An RBAC auth function can return `caller_context`, an object of IDs such as a chat or a user. The
+  functions that the connection calls receive it as `caller.context`, and observers can filter on
+  it. See [who is calling](/next/creating-workers/worker-manager#tell-functions-who-is-calling).
+
+  - In Rust, add `caller_context: None` to existing `AuthResult` struct literals, and
+    `context: None` to `Caller` literals that name every field. Without the new field they no longer
+    compile.
+  - In Go, `Caller` can no longer be compared with `==` or used as a map key. Compare the fields you
+    need, such as `WorkerID` and `InvocationID`, or use `reflect.DeepEqual`.
+
+  After a reconnect, a worker's calls to its own functions wait until the engine has confirmed the
+  function on the new connection. See [Local dispatch](/next/using-iii/observers#local-dispatch).
+
+  ## Functions can see which namespace a call comes from
+
+  `caller.namespace` is the namespace the calling worker registered in. A worker name is unique only
+  within a namespace, so read the two together to tell which worker called. Observers can filter on
+  it. See [Caller and causality](/next/using-iii/observers#caller-and-causality).
+
+  - In Rust, add `namespace: None` to `Caller` and `ParentCaller` literals that name every field.
+    Without the new field they no longer compile.
 </Update>
 
 <Update label="0.28.1" description="December 22, 2026">

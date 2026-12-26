@@ -580,7 +580,7 @@ use arc_swap::ArcSwap;
 use crate::{
     channels::{handshake_headers, handshake_request},
     context::{InvocationCtx, with_current},
-    dispatch::{Hosted, Route, run_reporter},
+    dispatch::{Hosted, LocalTarget, Route, run_reporter},
     error::Error,
     hooks::{
         AddedHook, Call, DeliverHook, ErasedDeliverHook, HookStore, Match, Matcher, RemovedHook,
@@ -588,7 +588,7 @@ use crate::{
     observable::{FunctionEntry, HookOp, Observer},
     observe::{NOT_SENT, ObserverEntry, ObserverReason},
     protocol::{
-        Activation, CallAction, CallRequestWithMetadata, Caller, Dispatch, ErrorBody,
+        Activation, CallAction, CallRequest, CallRequestWithMetadata, Caller, Dispatch, ErrorBody,
         FEATURE_OBSERVE_V1, FEATURE_OBSERVE_V2, FUNCTION_NAMESPACE_CONFLICT, Message,
         ObserverState, ParentCaller, RegisterFunctionMessage, SDK_FEATURES,
         WORKER_NAMESPACE_CONFLICT, observe_codes,
@@ -2001,6 +2001,8 @@ pub(crate) struct IIIInner {
     reattach_token: Mutex<Option<String>>,
     identity_mode: WorkerIdentityMode,
     registration_changed: Notify,
+    /// What [`IIIClient::local_target`] reads has changed.
+    pub(crate) local_changed: Notify,
     /// The observers this worker created and the engine's answers to them.
     observers: Mutex<ObserverBook>,
     /// `ENGINE_*` on the current connection: unknown until `WorkerRegistered`.
@@ -2021,6 +2023,8 @@ pub(crate) struct IIIInner {
     /// Incremented on every established connection; a function confirmed on
     /// an older one waits for its new `functionregistered`.
     pub(crate) connection_epoch: AtomicU64,
+    /// When `connection_epoch` last changed.
+    connected_at: Mutex<Instant>,
     /// This worker as a caller: `worker_id` from the engine, `worker_name`.
     identity: ArcSwap<Caller>,
     reporter: Reporter,
@@ -2096,6 +2100,7 @@ impl IIIClient {
             reattach_token: Mutex::new(None),
             identity_mode,
             registration_changed: Notify::new(),
+            local_changed: Notify::new(),
             observers: Mutex::new(ObserverBook::default()),
             engine_features: AtomicU8::new(ENGINE_FEATURES_UNKNOWN),
             engine_observe_last: AtomicBool::new(false),
@@ -2104,6 +2109,7 @@ impl IIIClient {
             observe_support: Arc::default(),
             warned_unsupported: Mutex::new(HashSet::new()),
             connection_epoch: AtomicU64::new(0),
+            connected_at: Mutex::new(Instant::now()),
             identity: ArcSwap::from_pointee(identity),
             reporter: Reporter::default(),
             hook_timeout_ms: AtomicU64::new(crate::observable::HOOK_TIMEOUT.as_millis() as u64),
@@ -2173,12 +2179,18 @@ impl IIIClient {
     /// the one before get no more answers here, and the next engine takes
     /// new ones once its held frames went out.
     fn next_connection_epoch(&self) {
+        *self.inner.connected_at.lock_or_recover() = Instant::now();
         self.inner.connection_epoch.fetch_add(1, Ordering::AcqRel);
         self.inner.observers.lock_or_recover().next_connection();
     }
 
     pub(crate) fn is_running(&self) -> bool {
         self.inner.running.load(Ordering::SeqCst)
+    }
+
+    /// How long the current connection has been open.
+    pub(crate) fn connected_for(&self) -> Duration {
+        self.inner.connected_at.lock_or_recover().elapsed()
     }
 
     pub(crate) fn is_connected(&self) -> bool {
@@ -2196,6 +2208,11 @@ impl IIIClient {
             self.inner.engine_features.load(Ordering::SeqCst),
             ENGINE_WITH_OBSERVE | ENGINE_WITH_OBSERVE_V2
         )
+    }
+
+    /// The engine on the current connection said it has no `observe.v1`.
+    pub(crate) fn engine_lacks_observe(&self) -> bool {
+        self.inner.engine_features.load(Ordering::SeqCst) == ENGINE_WITHOUT_OBSERVE
     }
 
     /// The engine on the current connection advertised `observe.v2`.
@@ -2261,6 +2278,8 @@ impl IIIClient {
                 Some(Box::new(Caller {
                     worker_id: None,
                     worker_name: None,
+                    namespace: None,
+                    context: None,
                     function_id: Some(cur.function_id.clone()),
                     invocation_id: Some(cur.invocation_id.clone()),
                     parent: cur.caller.as_ref().and_then(parent_of),
@@ -2577,6 +2596,7 @@ impl IIIClient {
             let removed = iii.inner.functions.lock_or_recover().remove(&unregister_id);
             if let Some(data) = removed {
                 data.observe.release();
+                iii.inner.local_changed.notify_waiters();
                 data.observe.enqueue(&iii, HookOp::Reset { last: true });
                 iii.reporter().discard(&unregister_id);
             }
@@ -2898,16 +2918,77 @@ impl IIIClient {
             && !matches!(req.action, Some(CallAction::Enqueue { .. }))
             && crate::context::local_depth() < crate::dispatch::MAX_LOCAL_DEPTH
         {
-            if let Some((handler, entry)) =
-                self.local_target(&req.function_id, namespace.as_deref())
-            {
-                return self.invoke_local(handler, entry, req, metadata).await;
+            match self.local_target(&req.function_id, namespace.as_deref()) {
+                LocalTarget::Here(handler, entry) => {
+                    return self
+                        .invoke_local(handler, entry, req, metadata, deadline)
+                        .await;
+                }
+                LocalTarget::Engine => {}
+                // A call with streams does not wait: they are its handler's
+                // to close once it returned.
+                LocalTarget::Undecided if crate::streams::contains_stream(&req.payload) => {}
+                LocalTarget::Undecided if matches!(req.action, Some(CallAction::Void)) => {
+                    // Fire and forget: it waits in the background.
+                    use iii_helpers::observability::opentelemetry::{
+                        Context as OtelContext, trace::FutureExt as _,
+                    };
+                    let iii = self.clone();
+                    let function_id = req.function_id.clone();
+                    let call = async move {
+                        let called = iii.call_decided(req, metadata, namespace, deadline).await;
+                        if let Err(error) = called {
+                            tracing::warn!(function_id = %function_id, error = %error, "error handling void call");
+                        }
+                    };
+                    tokio::spawn(
+                        crate::context::scope(crate::context::current_invocation(), call)
+                            .with_context(OtelContext::current()),
+                    );
+                    return Ok(Value::Null);
+                }
+                LocalTarget::Undecided => {
+                    return self.call_decided(req, metadata, namespace, deadline).await;
+                }
             }
         }
+        self.call_engine(req, metadata, namespace, deadline).await
+    }
 
-        // Streams in the payload: each gets a pipe, its ref takes its place,
-        // and the call resolves once every sink it passed got its stream.
-        // A void call does not wait: its pumps run on their own.
+    /// Runs the call in-process, or sends it to the engine, once this
+    /// connection said which.
+    async fn call_decided(
+        &self,
+        req: CallRequest,
+        metadata: Option<Value>,
+        namespace: Option<String>,
+        deadline: tokio::time::Instant,
+    ) -> Result<Value, Error> {
+        let target = self
+            .decided_local_target(&req.function_id, namespace.as_deref(), deadline)
+            .await;
+        match target {
+            LocalTarget::Here(handler, entry) => {
+                self.invoke_local(handler, entry, req, metadata, deadline)
+                    .await
+            }
+            LocalTarget::Engine | LocalTarget::Undecided => {
+                self.call_engine(req, metadata, namespace, deadline).await
+            }
+        }
+    }
+
+    /// Sends the call to the engine. Streams in the payload: each gets a
+    /// pipe, its ref takes its place, and the call resolves once every sink
+    /// it passed got its stream. A void call does not wait: its pumps run on
+    /// their own.
+    async fn call_engine(
+        &self,
+        mut req: CallRequest,
+        metadata: Option<Value>,
+        namespace: Option<String>,
+        deadline: tokio::time::Instant,
+    ) -> Result<Value, Error> {
         let detach = matches!(req.action, Some(CallAction::Void));
         let pumps = crate::streams::prepare(self, &mut req.payload).await?;
         let (caller, observe_depth) = self.outgoing_caller();
@@ -2916,7 +2997,7 @@ impl IIIClient {
                 function_id: req.function_id,
                 payload: req.payload,
                 action: req.action,
-                timeout: req.timeout_ms.map(Duration::from_millis),
+                timeout: Some(deadline.saturating_duration_since(tokio::time::Instant::now())),
                 metadata,
                 namespace,
                 caller,
@@ -3149,6 +3230,8 @@ impl IIIClient {
             return;
         }
         *current = state;
+        drop(current);
+        self.inner.local_changed.notify_waiters();
     }
 
     /// Built from the same snapshot as the upgrade header, never queued across sockets.
@@ -3911,17 +3994,21 @@ impl IIIClient {
                 Some(entry) if !entry.sent_on(self.connection_epoch()) => {
                     tracing::debug!(function_id = %id, "functionregistered for a withdrawn registration ignored")
                 }
-                Some(entry) => entry.enqueue(
-                    self,
-                    HookOp::Registered {
-                        revocation: entry.revocation(),
-                        epoch: self.connection_epoch(),
-                        namespace,
-                        revision,
-                        local_dispatch,
-                        observers,
-                    },
-                ),
+                Some(entry) => {
+                    let epoch = self.connection_epoch();
+                    entry.decide_local(local_dispatch, &namespace, epoch);
+                    self.inner.local_changed.notify_waiters();
+                    entry.enqueue(
+                        self,
+                        HookOp::Registered {
+                            revocation: entry.revocation(),
+                            epoch,
+                            namespace,
+                            revision,
+                            observers,
+                        },
+                    )
+                }
                 None => {
                     tracing::debug!(function_id = %id, "functionregistered for a function no longer registered")
                 }
@@ -4091,6 +4178,7 @@ impl IIIClient {
     /// for the observers it held. A later `functionregistered` starts over.
     fn release_function(&self, entry: &Arc<FunctionEntry>) {
         entry.release();
+        self.inner.local_changed.notify_waiters();
         self.inner.reporter.discard(&entry.id);
         entry.enqueue(self, HookOp::Reset { last: false });
     }
@@ -4331,6 +4419,7 @@ impl IIIClient {
             .engine_observe_last
             .store(observe, Ordering::Relaxed);
         self.register_v2_functions(v2);
+        self.inner.local_changed.notify_waiters();
         let epoch = self.connection_epoch();
         let held = std::mem::take(&mut *self.inner.held_frames.lock_or_recover());
         if observe {

@@ -52,6 +52,7 @@ func (r *FunctionRef) Unregister() error {
 		return nil
 	}
 	r.observe.dispose()
+	r.observe.client.wakeLocalCalls()
 	c.sendUnregistration(&UnregisterFunctionMessage{ID: r.ID})
 	return nil
 }

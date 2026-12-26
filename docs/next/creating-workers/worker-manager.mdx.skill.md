@@ -284,6 +284,7 @@ The returned object is an `AuthResult`:
 | `forbidden_functions`          | Function IDs to deny even if they match. Holds in every namespace and takes precedence over every other grant, including the infrastructure functions each worker needs. |
 | `allow_function_registration`  | Whether the session may register functions (defaults to `true`).                                                                                                         |
 | `context`                      | Arbitrary object forwarded to the middleware on every call.                                                                                                              |
+| `caller_context`               | Object the functions this connection calls receive as `caller.context`. See [Tell functions who is calling](#tell-functions-who-is-calling).                             |
 | `function_registration_prefix` | Optional prefix applied to every function the session registers, and to the target function of each observer it creates.                                                 |
 
 ### Scope a session to namespaces
@@ -310,6 +311,55 @@ and reaches only what `expose_functions` exposes.
 
 Return an empty `namespaces` (or omit it) to leave the session unscoped: it declares any namespace,
 and only `allowed_functions` and `expose_functions` apply.
+
+### Tell functions who is calling
+
+`caller_context` says who the connection belongs to: a chat, a user, a device. The engine keeps it
+for the session and stamps it on every call the connection makes, so the called function reads it
+from its [caller](../using-iii/observers#caller-and-causality) as `caller.context`:
+
+```json
+{ "caller_context": { "session_id": "chat-42" } }
+```
+
+The function then knows which chat a call came from, whatever the payload says. Observers that
+capture `caller` receive it too, and filters can read it:
+`{ "caller.context.session_id": { "$eq": "chat-42" } }`.
+
+- **Callers cannot set it.** The engine drops a `context` a worker sends in `caller` or in
+  `caller.parent`. Decide by the caller of the invocation itself (`currentInvocation().caller` in
+  Node), not by a `caller` inside a payload: the worker that hosts an observed function can send its
+  observers any payload.
+- **Absent means unknown.** The field is missing when the auth function returns none, on a listener
+  without `rbac`, on a call through an observer, on a call that a worker reports to observers after
+  it ran it in-process, and from an engine that does not support it yet. A function that decides by
+  the context must refuse a call without one.
+- **Everyone who is called sees it.** Put IDs in it, never tokens or other secrets. `context` stays
+  between the auth function, the middleware, and the registration hooks.
+- **It covers one hop.** When the called function calls another one, that function sees the first
+  function's worker as its caller. The same holds for a call that middleware forwards or a queue
+  delivers: its caller is the middleware's or the queue's worker. The target of an observer has no
+  context in its own `caller`, whether the engine calls it or the observed function's worker does.
+- **It lasts as long as the connection.** The auth function runs once per connection, so revoking a
+  token does not end the sessions already open with it.
+- **Return the same context for the same credential.** An SDK that reconnects sends the calls it
+  still holds on the new connection, and they get that connection's context. A client that is to act
+  for someone else must be a new client. A cookie can change under a page that keeps its client, for
+  example when someone else signs in in another tab: name the user or chat in the connection URL's
+  query as well, and have the auth function refuse a cookie that belongs to another.
+- **It turns local dispatch off.** A connection with a `caller_context` calls its own functions
+  through the engine too, so that those calls carry the context. The message size limits apply to
+  those calls, and they need the connection: a call made while it is down is sent on reconnect, and
+  fails with `function_not_found` when it arrives before the function is registered again.
+- **It is for clients, not for workers that act for others.** Event sources, middleware, and queue
+  workers call functions that someone else named, and each such call would carry their own context.
+  Connect them without a `caller_context`.
+- **It does not vouch for the worker's name.** `caller.worker_name` is still the name the worker gave
+  itself. So is `caller.namespace`, within the [`namespaces`](#scope-a-session-to-namespaces) its
+  auth function returned, if any.
+
+A missing field or `null` means no context. Any other value must be a JSON object of at most 4096
+bytes, or the connection is refused with `AUTH_ERROR`.
 
 ## Admit browser pages
 
@@ -555,4 +605,5 @@ Calls a worker makes to its own functions normally run in-process
 `middleware_function_id`, the engine turns local dispatch off, so every call still passes through
 the middleware, except calls of a function the session hosts privately: those skip the middleware
 and still run in-process, because the middleware's forward would come from another connection, which
-a [private function](./observable-functions#private-functions) refuses.
+a [private function](./observable-functions#private-functions) refuses. A session with a
+[`caller_context`](#tell-functions-who-is-calling) has no local dispatch at all.

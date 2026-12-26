@@ -170,6 +170,7 @@ def test_call_omits_namespace_when_absent() -> None:
 
 def test_registration_rejected_is_fatal_and_does_not_reconnect() -> None:
     stub = III.__new__(III)
+    stub._local_waiters = set()
     stub._running = True
     stub._reconnect_task = None
     stub._ws = None
@@ -213,6 +214,7 @@ def test_fatal_state_survives_socket_close() -> None:
     import websockets
 
     stub = III.__new__(III)
+    stub._local_waiters = set()
     # Post-rejection terminal state, as `_handle_registration_rejected` leaves it.
     stub._running = False
     stub._fatal_error = RegistrationRejectedError(
@@ -245,6 +247,7 @@ def test_fatal_state_survives_socket_close() -> None:
 
 def test_function_namespace_conflict_keeps_worker_serving() -> None:
     stub = III.__new__(III)
+    stub._local_waiters = set()
     stub._running = True
     stub._reconnect_task = None
     stub._ws = None

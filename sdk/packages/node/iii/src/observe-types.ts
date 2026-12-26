@@ -22,25 +22,42 @@ export type Target = string | { function_id: string; namespace?: string }
 export type ObserveReason = { code: string; message: string }
 
 /**
- * Who started an invocation: the worker (`worker_id` / `worker_name`, stamped
- * by the engine), and the function and invocation the call was made from.
+ * Who started an invocation: the worker (`worker_id` / `worker_name` /
+ * `namespace`, stamped by the engine), and the function and invocation the call
+ * was made from.
  */
 export interface Caller {
   /** Absent on activations, whose caller is the engine (`worker_name: 'iii-engine'`). */
   worker_id?: string
   worker_name?: string
+  /**
+   * The namespace the worker registered in: a worker name is unique only within one.
+   * Absent on activations, and from an engine that does not send it.
+   */
+  namespace?: string
+  /**
+   * What the auth function of the calling worker's listener said about its
+   * connection (`AuthResult.caller_context`), stamped by the engine: a caller
+   * cannot set it. Absent when the auth function said nothing, on a listener
+   * without one, on a call through an observer or one a worker reports having run
+   * itself, and from an engine that does not support it. Absent means unknown,
+   * never allowed.
+   */
+  context?: Record<string, unknown>
   /** The handler the call was made from; absent for top-level calls. */
   function_id?: string
   invocation_id?: string
-  /** The caller of that handler, one level only. */
-  parent?: Omit<Caller, 'parent'>
+  /** The caller of that handler, one level only, as its SDK sent it: without a `context`. */
+  parent?: Omit<Caller, 'parent' | 'context'>
 }
 
 /**
  * A caller as the SDK knows it: every field may be missing (a top-level call
  * has no function; a call made before `WorkerRegistered` has no worker id).
  */
-export type CallerInfo = Partial<Omit<Caller, 'parent'>> & { parent?: Partial<Omit<Caller, 'parent'>> }
+export type CallerInfo = Partial<Omit<Caller, 'parent'>> & {
+  parent?: Partial<Omit<Caller, 'parent' | 'context'>>
+}
 
 /**
  * What an observer's target receives when iii delivers: the top-level

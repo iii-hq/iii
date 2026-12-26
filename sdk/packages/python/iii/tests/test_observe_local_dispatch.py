@@ -5,7 +5,10 @@ delivered. Against a fake engine."""
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
+import contextlib
 import threading
+import time
 from typing import Any
 
 import pytest
@@ -23,7 +26,7 @@ from observe_fake_engine import (
 )
 from pydantic import BaseModel
 
-from iii import Call, CallAction, InvocationError, StreamClosedError, current_invocation
+from iii import Call, CallAction, InputStream, InvocationError, StreamClosedError, current_invocation
 from iii.iii import III
 from iii.observable import same_data
 
@@ -205,6 +208,187 @@ def test_local_dispatch_keeps_serving_while_disconnected(engine: FakeEngine, con
     engine.stop()
     wait_until(lambda: client.get_connection_state() != "connected", what="the disconnect")
     assert client.call({"function_id": "still::here", "payload": 21}) == 42
+
+
+# ── a new connection decides local dispatch anew: calls wait for it ────────
+
+
+class _Reconnected:
+    """A worker back on a new connection, which has not confirmed ``again::fn``
+    yet, and a call of it that waits."""
+
+    def __init__(self, engine: FakeEngine, connect: Any, timeout_ms: int = 5000, is_async: bool = False) -> None:
+        self.engine = engine
+        self.client = connect(engine)
+        self.ran: list[Any] = []
+
+        def handler(data: Any) -> str:
+            self.ran.append(data)
+            return "local"
+
+        async def async_handler(data: Any) -> str:
+            return handler(data)
+
+        self.ref = self.client.register_function("again::fn", async_handler if is_async else handler)
+        _confirm(self.client, engine, "again::fn")
+        connections = len(engine.connections)
+        engine.features = "silent"
+        engine.drop()
+        engine.wait_for(lambda: len(engine.connections) > connections, what="the new connection")
+        wait_until(lambda: self.client.get_connection_state() == "connected", what="the reconnect")
+        engine.on_frame = lambda f: (
+            [
+                {
+                    "type": "invocationresult",
+                    "invocation_id": f["invocation_id"],
+                    "function_id": "again::fn",
+                    "result": "remote",
+                }
+            ]
+            if f.get("type") == "invokefunction" and f.get("function_id") == "again::fn"
+            else None
+        )
+        self.outcome: concurrent.futures.Future[Any] = concurrent.futures.Future()
+
+        def run() -> None:
+            try:
+                request = {"function_id": "again::fn", "payload": 1, "timeout_ms": timeout_ms}
+                self.outcome.set_result(self.client.call(request))
+            except BaseException as error:
+                self.outcome.set_exception(error)
+
+        threading.Thread(target=run, daemon=True).start()
+        wait_until(lambda: bool(self.client._local_waiters), what="the call to wait")
+        assert self.ran == []
+        assert _invocations(engine) == []
+
+
+def test_a_call_runs_in_process_once_the_new_connection_confirmed_it(engine: FakeEngine, connect: Any) -> None:
+    again = _Reconnected(engine, connect)
+    engine.deliver(function_registered("again::fn"))
+    assert again.outcome.result(5) == "local"
+    assert _invocations(engine) == []
+
+    async def from_a_loop() -> Any:
+        return await again.client.call_async({"function_id": "again::fn", "payload": 2})
+
+    assert asyncio.run(from_a_loop()) == "local"
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        function_registered("again::fn", local_dispatch=False),
+        {
+            "type": "registrationrejected",
+            "code": "FUNCTION_NAMESPACE_CONFLICT",
+            "namespace": "default",
+            "function_id": "again::fn",
+            "owner_worker_id": "other",
+        },
+        {"type": "workerregistered", "worker_id": "worker-2"},
+    ],
+    ids=["no local dispatch", "refused", "an engine without observe.v1"],
+)
+def test_a_call_goes_to_the_engine_when_the_new_connection_does_not_confirm_it(
+    engine: FakeEngine, connect: Any, answer: dict[str, Any]
+) -> None:
+    again = _Reconnected(engine, connect)
+    engine.deliver(answer)
+    assert again.outcome.result(5) == "remote"
+    assert again.ran == []
+
+
+def test_a_call_goes_to_the_engine_once_its_function_was_unregistered(engine: FakeEngine, connect: Any) -> None:
+    again = _Reconnected(engine, connect)
+    again.ref.unregister()
+    assert again.outcome.result(5) == "remote"
+    assert again.ran == []
+
+
+def test_a_waiting_call_runs_in_process_when_the_connection_is_gone(engine: FakeEngine, connect: Any) -> None:
+    again = _Reconnected(engine, connect)
+    engine.stop()
+    assert again.outcome.result(5) == "local"
+
+
+def test_calls_go_to_the_engine_when_the_new_connection_stays_silent(engine: FakeEngine, connect: Any) -> None:
+    again = _Reconnected(engine, connect, timeout_ms=3000)
+    call = again.client.call
+    long: concurrent.futures.Future[Any] = concurrent.futures.Future()
+    threading.Thread(
+        target=lambda: long.set_result(call({"function_id": "again::fn", "payload": "long"})), daemon=True
+    ).start()
+    assert again.outcome.result(5) == "remote"  # after half its timeout, for itself alone
+    assert [f["data"] for f in _invocations(engine)] == [1]
+    assert long.result(10) == "remote"  # 5 s after the connection opened
+    started = time.monotonic()
+    assert call({"function_id": "again::fn", "payload": "next"}) == "remote"
+    assert time.monotonic() - started < 2, "calls wait no more"
+    assert again.ran == []
+    # A late confirmation counts.
+    engine.deliver(function_registered("again::fn"))
+    wait_until(lambda: call({"function_id": "again::fn", "payload": 3}) == "local", what="local again")
+
+
+def test_a_call_with_a_stream_goes_to_the_engine_at_once(engine: FakeEngine, connect: Any) -> None:
+    again = _Reconnected(engine, connect, timeout_ms=10_000)
+    request = {"function_id": "again::fn", "payload": {"body": InputStream.from_bytes(b"abc")}}
+
+    def call() -> None:
+        with contextlib.suppress(InvocationError):  # nobody answers it
+            again.client.call(request)
+
+    threading.Thread(target=call, daemon=True).start()
+    # Its pipe is made on the engine first.
+    engine.wait_for(lambda: _invocations(engine), what="the routed call")
+    assert [f["function_id"] for f in _invocations(engine)] == ["engine::channels::create"]
+    assert again.ran == []
+    engine.deliver(function_registered("again::fn"))
+    assert again.outcome.result(5) == "local"
+
+
+def test_a_waiting_void_call_outlives_its_event_loop(engine: FakeEngine, connect: Any) -> None:
+    again = _Reconnected(engine, connect)
+    asyncio.run(again.client.call_async({"function_id": "again::fn", "payload": "void", "action": CallAction.Void()}))
+    engine.deliver(function_registered("again::fn"))
+    wait_until(lambda: "void" in again.ran, what="the void call")
+
+
+@pytest.mark.parametrize("from_a_loop", [False, True])
+def test_a_waiting_void_call_returns_at_once(engine: FakeEngine, connect: Any, from_a_loop: bool) -> None:
+    again = _Reconnected(engine, connect)
+    payload = {"n": 1}
+    request = {"function_id": "again::fn", "payload": payload, "action": CallAction.Void()}
+    if from_a_loop:
+
+        async def main() -> None:
+            assert await again.client.call_async(request) is None
+            payload["n"] = 0
+            assert again.ran == []
+            engine.deliver(function_registered("again::fn"))
+            while len(again.ran) < 2:
+                await asyncio.sleep(0.01)
+
+        asyncio.run(asyncio.wait_for(main(), 5))
+    else:
+        assert again.client.call(request) is None
+        payload["n"] = 0
+        assert again.ran == []
+        engine.deliver(function_registered("again::fn"))
+        wait_until(lambda: len(again.ran) == 2, what="both calls")
+    assert {"n": 1} in again.ran
+    assert again.outcome.result(5) == "local"
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+def test_a_waiting_call_ends_when_the_worker_shuts_down(engine: FakeEngine, connect: Any, is_async: bool) -> None:
+    again = _Reconnected(engine, connect, is_async=is_async)
+    again.client.shutdown()
+    with pytest.raises(InvocationError) as failed:
+        again.outcome.result(5)
+    assert failed.value.code == "SHUTDOWN"
+    assert again.ran == []
 
 
 # ── value semantics, errors and timeouts: as on the remote path ────────────
@@ -552,15 +736,16 @@ def test_current_invocation_in_a_local_handler_and_the_caller_chain_of_nested_lo
     client.call({"function_id": "ctx::outer", "payload": {}})
     out, inn = seen["outer"], seen["inner"]
     assert out.function_id == "ctx::outer"
-    assert out.caller == {"worker_id": "worker-1", "worker_name": "observe-test"}
+    assert out.caller == {"worker_id": "worker-1", "worker_name": "observe-test", "namespace": "default"}
     assert out.observe_depth == 0
     assert inn.function_id == "ctx::inner"
     assert inn.caller == {
         "worker_id": "worker-1",
         "worker_name": "observe-test",
+        "namespace": "default",
         "function_id": "ctx::outer",
         "invocation_id": out.invocation_id,
-        "parent": {"worker_id": "worker-1", "worker_name": "observe-test"},
+        "parent": {"worker_id": "worker-1", "worker_name": "observe-test", "namespace": "default"},
     }
     assert client.current_invocation() is None
 

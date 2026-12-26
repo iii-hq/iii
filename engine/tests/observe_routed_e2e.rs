@@ -19,9 +19,9 @@ mod observe_support;
 use iii::observer::ObserversConfig;
 use iii::protocol::ObserverState;
 use observe_support::{
-    Client, OBSERVE_CAPTURE, OBSERVE_V2, Setup, TestEngine, connect, connect_query, connect_with,
-    evaluated, eventually, in_process, registered, spawn, spawn_engine, spawn_engine_with,
-    unrestricted_listener,
+    Client, OBSERVE_CAPTURE, OBSERVE_V2, Setup, TestEngine, connect, connect_in, connect_query,
+    connect_with, evaluated, eventually, in_process, registered, spawn, spawn_engine,
+    spawn_engine_with, unrestricted_listener,
 };
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -250,6 +250,81 @@ async fn a_worker_without_observe_v1_gets_no_new_fields() {
     }
     legacy.reply(&forwarded, json!(true)).await;
     caller.result(call).await;
+}
+
+/// Two live workers may share a name when each is in its own namespace: the
+/// caller a function and an observer receive says which one called.
+#[tokio::test]
+async fn the_caller_names_the_namespace_of_the_calling_worker() {
+    let t = spawn_engine(ObserversConfig::default()).await;
+    let mut ledger = host(&t, "ledger", true, &["ledger::post"]).await;
+    let mut sink = host(&t, "sink", true, &["sink::europe"]).await;
+    let mut europe = connect_in(&t, "billing", "europe").await;
+    let mut america = connect_in(&t, "billing", "america").await;
+    let mut default = connect(&t, "billing", true).await;
+
+    sink.observe_active(observer(
+        "obs-europe",
+        json!({
+            "function_id": "ledger::post",
+            "filters": {
+                "caller.worker_name": { "$eq": "billing" },
+                "caller.namespace": { "$eq": "europe" }
+            }
+        }),
+        "sink::europe",
+    ))
+    .await;
+
+    // Each asserts the namespace of another one: the engine reports the
+    // namespace each connection registered in. The parent stays as sent.
+    for (caller, namespace, asserted) in [
+        (&mut america, "america", "europe"),
+        (&mut default, "default", "europe"),
+        (&mut europe, "europe", "america"),
+    ] {
+        let call = caller
+            .call_with(
+                "ledger::post",
+                json!({ "amount": 1 }),
+                json!({ "caller": {
+                    "namespace": asserted,
+                    "function_id": "billing::close",
+                    "invocation_id": "inv-close",
+                    "parent": { "worker_name": "checkout", "namespace": "shop" }
+                } }),
+            )
+            .await;
+        let forwarded = ledger.invoked("ledger::post").await;
+        assert_eq!(
+            forwarded["caller"],
+            json!({
+                "worker_id": caller.worker_id.to_string(),
+                "worker_name": "billing",
+                "namespace": namespace,
+                "function_id": "billing::close",
+                "invocation_id": "inv-close",
+                "parent": { "worker_name": "checkout", "namespace": "shop" }
+            })
+        );
+        ledger.reply(&forwarded, json!({ "posted": true })).await;
+        caller.result(call).await;
+    }
+
+    let activation = sink.invoked("sink::europe").await;
+    assert_eq!(activation["data"]["caller"]["namespace"], "europe");
+    assert_eq!(
+        activation["data"]["caller"]["worker_id"],
+        europe.worker_id.to_string()
+    );
+    assert_eq!(activation["caller"]["worker_name"], "iii-engine");
+    assert!(
+        activation["caller"].get("namespace").is_none(),
+        "the engine is in no namespace: {activation}"
+    );
+    sink.reply(&activation, Value::Null).await;
+    evaluated(&t.engine, 3).await;
+    assert_eq!(fires(&t, "obs-europe"), 1, "only the europe worker's call");
 }
 
 #[tokio::test]
@@ -2578,14 +2653,17 @@ async fn only_the_same_principal_takes_over_a_suspended_observer() {
     });
     let t = spawn_engine_with(ObserversConfig::default(), Some(rbac)).await;
     let trusted = unrestricted_listener(&t).await;
-    in_process(
-        &t.engine,
-        "test::auth",
-        |input| match input["query_params"]["user"].as_array() {
-            Some(user) => json!({ "context": { "user": user } }),
-            None => json!({}),
-        },
-    );
+    in_process(&t.engine, "test::auth", |input| {
+        let query = &input["query_params"];
+        let mut answer = json!({});
+        if query["user"].is_array() {
+            answer["context"] = json!({ "user": query["user"] });
+        }
+        if query["chat"].is_array() {
+            answer["caller_context"] = json!({ "chat": query["chat"] });
+        }
+        answer
+    });
     let _host = host(&t, "host", true, &["api::orders", "api::sink"]).await;
     let spec = |id: &str| observer(id, json!({ "function_id": "api::orders" }), "api::sink");
     async fn leave(t: &TestEngine, client: Client) {
@@ -2622,6 +2700,23 @@ async fn only_the_same_principal_takes_over_a_suspended_observer() {
 
     let mut alice = connect_query(&t, "watcher", true, "user=alice").await;
     alice.observe_active(spec("users")).await;
+
+    // Two chats of one user are two principals. A `caller_context` alone
+    // makes none: it is for the functions called, not a grant.
+    let mut chat = connect_query(&t, "agent", true, "user=eve&chat=1").await;
+    chat.observe_active(spec("chat")).await;
+    leave(&t, chat).await;
+    let other = connect_query(&t, "agent", true, "user=eve&chat=2").await;
+    refused(&t, other, "chat", spec("chat")).await;
+    let mut back = connect_query(&t, "agent", true, "user=eve&chat=1").await;
+    back.observe_active(spec("chat")).await;
+    leave(&t, back).await;
+
+    let mut chat = connect_query(&t, "lone", true, "chat=3").await;
+    chat.observe_active(spec("lone")).await;
+    leave(&t, chat).await;
+    let again = connect_query(&t, "lone", true, "chat=3").await;
+    refused(&t, again, "lone", spec("lone")).await;
 }
 
 /// A reattach runs `rbac.on_observer_registration_function_id` again for each

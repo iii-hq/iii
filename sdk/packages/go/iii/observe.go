@@ -497,6 +497,7 @@ func (c *Client) onWorkerRegistered(msg *WorkerRegisteredMessage) {
 		fn.observe.release()
 		c.reporter.discardFunction(fn.message.ID)
 	}
+	c.wakeLocalCalls()
 	if supported {
 		for _, id := range unobserve {
 			c.queueUnobserveLocked(id, epoch)
@@ -741,6 +742,7 @@ func (c *Client) dispatchObserve(dec *DecodedMessage) {
 		if ok && !fn.observe.heldOn(epoch) {
 			// held reports go once the set is applied and acked (applySet kicks)
 			fn.observe.onFunctionRegistered(msg, epoch)
+			c.wakeLocalCalls()
 		}
 	case MsgObserverAdded:
 		msg := dec.ObserverAdded

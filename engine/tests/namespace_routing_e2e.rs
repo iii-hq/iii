@@ -389,6 +389,7 @@ async fn rbac_metadata_filters_see_the_function_from_the_requested_namespace() {
         forbidden_functions: vec![],
         allow_function_registration: true,
         context: json!({}),
+        caller_context: None,
         function_registration_prefix: None,
     }));
 

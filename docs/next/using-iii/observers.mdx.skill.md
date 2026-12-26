@@ -905,12 +905,12 @@ after a number of calls or after a time, set `max_fires` or `expires_in_ms` in t
 - An observer belongs to the connection that created it. When that worker disconnects, its observers
   become `suspended` for `observers.observer_grace_ms` (30 s by default). If the worker reconnects
   in this time, it keeps its observers and their counters. If not, the observers become `disposed`.
-- A restarted worker is a new connection. With an `id` of your own (see
-  [Policy and metadata](#policy-and-metadata)), the restarted worker's observe of that `id` replaces
-  its `suspended` observer, when both connections have the same worker name, namespace and
-  principal: both on ports without `rbac`, or both RBAC sessions whose auth function gave them the
-  same non-empty `context`. An observer with a random `id` stays `suspended` until the grace period
-  ends.
+- A restarted worker is a new connection. With an `id` of your own (see [Policy and
+  metadata](#policy-and-metadata)), the restarted worker's observe of that `id` replaces its
+  `suspended` observer, when both connections have the same worker name, namespace and principal:
+  both on ports without `rbac`, or both RBAC sessions whose auth function gave them the same
+  non-empty `context`, and the same `caller_context` if it gives one. An observer with a random `id`
+  stays `suspended` until the grace period ends.
 - Set the worker name with `III_WORKER_NAME` or the worker name option of the SDK; a worker that
   [iii compose](./compose) starts gets `III_WORKER_NAME` from it. The default name, `hostname:pid`,
   changes when the process restarts, so the restarted worker's observe of the `id` fails with
@@ -1231,21 +1231,31 @@ inside a handler, the function and invocation it was made from.
 {
   "worker_id": "3f1c...",
   "worker_name": "billing",
+  "namespace": "default",
   "function_id": "billing::close-invoice",
   "invocation_id": "c3f...",
-  "parent": { "worker_name": "api", "function_id": "api::checkout", "invocation_id": "77..." }
+  "parent": {
+    "worker_name": "api",
+    "namespace": "default",
+    "function_id": "api::checkout",
+    "invocation_id": "77..."
+  }
 }
 ```
 
-The engine sets `worker_id` and `worker_name` from the calling connection. It replaces any values
-that the SDK sends. The calling SDK sends `function_id`, `invocation_id`, and `parent` (the caller
-of that handler, one level only). Use these 3 fields for routing and filters only. A filter such as
+The engine sets `worker_id`, `worker_name`, and `namespace` from the calling connection. It replaces
+any values that the SDK sends. `namespace` is the one the worker registered in: a worker name is
+unique only within a namespace. When the listener's auth function returned a `caller_context` for
+that connection, the caller of an ordinary call also has a `context`, which only the engine can set
+(see [Tell functions who is calling](../creating-workers/worker-manager#tell-functions-who-is-calling)).
+The calling SDK sends `function_id`, `invocation_id`, and `parent` (the caller of that handler, one
+level only). Use these 3 fields for routing and filters only. A filter such as
 `{ "caller.parent.worker_name": { "$ne": "search-indexer" } }` stops an indexer from reacting to its
 own writes.
 
 When the engine activates a target, the target's caller is the engine (`worker_name: "iii-engine"`,
-no `worker_id`), with the observed function and invocation as `function_id` and `invocation_id`. The
-current invocation's `activation` holds the `observer_id` and `activation_id`.
+no `worker_id` or `namespace`), with the observed function and invocation as `function_id` and
+`invocation_id`. The current invocation's `activation` holds the `observer_id` and `activation_id`.
 
 The SDK propagates the caller automatically from the handler you are in, and exposes the current
 invocation (`function_id`, `invocation_id`, `caller`, `activation`, `observe_depth`) as
@@ -1284,12 +1294,19 @@ A call runs locally when all of these hold:
    engine. Local dispatch is on for the function.
 2. The engine confirmed local dispatch for the registration. This requires an engine at 0.25 or
    later with `observers.local_dispatch` on. If the worker connects through RBAC, its session must
-   have no `middleware_function_id` (unless the worker hosts the function privately), and the
-   session must be allowed to call the function.
+   have no `middleware_function_id` (unless the worker hosts the function privately) and no
+   `caller_context`, and the session must be allowed to call the function.
 3. The call resolves to the namespace the function is registered in.
 4. The action is `Void` or a normal call. An `Enqueue` call always goes through the engine.
 5. The call does not set `dispatch: "remote"`.
 6. The call is fewer than 64 local calls deep. Deeper calls go through the engine.
+
+While the worker is disconnected, its local calls keep running. After a reconnect, a call to one of
+its own functions waits until the engine has confirmed the function on the new connection. If the
+new connection has no local dispatch, the call goes through the engine. It also does so without a
+confirmation, 5 seconds after the connection opened or after half the call's timeout, whichever
+comes first. A `Void` call returns at once and waits in the background. A call with a stream in its
+payload does not wait and goes through the engine.
 
 A local call returns the same result, error shape, and timeout as a remote one. The differences are
 in [Upgrading from 0.24.x](../upgrading/from-0-24-x#local-dispatch). To keep a function on the
@@ -1368,7 +1385,8 @@ To change or deny observers in the RBAC configuration, see
   functions of workers such as `http` and `queue` are such functions.
 - Functions hosted by workers on older SDKs are observable. The engine evaluates the filters of
   every routed call, whichever SDK hosts the function, and the hosting SDK reports its own local
-  calls.
+  calls. An SDK that does not know `caller.namespace` evaluates the filters of its local calls
+  without it, so a filter on that field needs a current SDK on the hosting worker.
 - Workers on SDKs older than 0.25 cannot observe.
 - `on` and `deliver` in an observer's source are deprecated. A 0.26 engine translates them to their
   0.25 behavior and logs a warning, and an observer from a worker on a 0.25 SDK or a 0.26 release

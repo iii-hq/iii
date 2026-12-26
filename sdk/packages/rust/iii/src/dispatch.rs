@@ -49,9 +49,7 @@ use crate::{
     context::{Frame, InvocationCtx, local_depth, scope_frame, with_current},
     error::Error,
     hooks::{Call, ErasedDeliverHook, same_json},
-    iii::{
-        DEFAULT_TIMEOUT_MS, IIIClient, PreparedEnvelope, inject_trace_headers, now_ms, parent_of,
-    },
+    iii::{IIIClient, PreparedEnvelope, inject_trace_headers, now_ms, parent_of},
     observable::{
         ById, CompiledSet, DocParts, FunctionEntry, Observer, OutcomeIndex, Plan, panic_message,
     },
@@ -616,42 +614,108 @@ fn item(
 }
 
 /// The `caller` a report item carries: the call's context, without the
-/// `worker_id` and `worker_name` the engine stamps itself; `None` for a call
-/// made outside any handler.
+/// `worker_id`, `worker_name`, `namespace` and `context` the engine stamps
+/// itself; `None` for a call made outside any handler.
 fn report_caller(caller: &Caller) -> Option<Caller> {
     let caller = Caller {
         worker_id: None,
         worker_name: None,
+        namespace: None,
+        context: None,
         ..caller.clone()
     };
     (caller != Caller::default()).then_some(caller)
 }
 
+/// How long after it opened a connection has to confirm a function: that long
+/// its worker's own calls of the function wait (or for half their timeout).
+const LOCAL_WAIT: Duration = Duration::from_secs(5);
+
+/// Where a call goes, as far as its function decides.
+pub(crate) enum LocalTarget {
+    /// To the local handler: the five local dispatch conditions (see
+    /// [`Dispatch`](crate::protocol::Dispatch)) that depend on the function
+    /// hold.
+    Here(RemoteFunctionHandlerWithMetadata, Arc<FunctionEntry>),
+    Engine,
+    /// This connection has not confirmed the function yet.
+    Undecided,
+}
+
 impl IIIClient {
-    /// The local handler for a call, when the five local dispatch conditions
-    /// (see [`Dispatch`](crate::protocol::Dispatch)) that depend on the
-    /// function hold.
-    pub(crate) fn local_target(
+    /// [`local_target`](Self::local_target) once it is decided; `Undecided`
+    /// (the engine takes the call) after half the time left to `deadline`.
+    pub(crate) async fn decided_local_target(
         &self,
         function_id: &str,
         namespace: Option<&str>,
-    ) -> Option<(RemoteFunctionHandlerWithMetadata, Arc<FunctionEntry>)> {
-        let functions = self.functions();
-        let data = functions.get(function_id)?;
-        if !data.observe.local_dispatch() {
-            return None;
+        deadline: tokio::time::Instant,
+    ) -> LocalTarget {
+        let now = tokio::time::Instant::now();
+        let until = now + deadline.saturating_duration_since(now) / 2;
+        loop {
+            let changed = self.inner.local_changed.notified();
+            tokio::pin!(changed);
+            // Enabled before it asks, so no change is missed.
+            changed.as_mut().enable();
+            let target = self.local_target(function_id, namespace);
+            let now = tokio::time::Instant::now();
+            if !matches!(target, LocalTarget::Undecided) || now >= until {
+                return target;
+            }
+            let confirmed_by = now + LOCAL_WAIT.saturating_sub(self.connected_for());
+            let _ = tokio::time::timeout_at(until.min(confirmed_by), changed).await;
         }
-        let handler = data.handler.as_ref()?;
-        let registered_in = data.observe.namespace()?;
-        if namespace.unwrap_or(crate::protocol::DEFAULT_NAMESPACE) != registered_in.as_str() {
-            return None;
-        }
-        Some((handler.clone(), data.observe.clone()))
     }
 
-    /// The invocation context of a local call made from the current task.
-    fn local_ctx(&self, function_id: &str, metadata: Option<Value>) -> InvocationCtx {
-        let me = self.self_caller();
+    /// While disconnected the last answer holds, so a worker keeps serving
+    /// itself. Every connection signs in anew, though: this one may have a
+    /// `caller_context`, which only the engine states, or fewer grants. So
+    /// on a new connection it is undecided until its `functionregistered`.
+    /// An engine says nothing when it does not allow a registration: a
+    /// function it has not confirmed in [`LOCAL_WAIT`] is left to it, unless
+    /// the confirmation still arrives.
+    pub(crate) fn local_target(&self, function_id: &str, namespace: Option<&str>) -> LocalTarget {
+        let functions = self.functions();
+        let Some(data) = functions.get(function_id) else {
+            return LocalTarget::Engine;
+        };
+        let (Some(handler), Some(registered_in)) = (&data.handler, data.observe.namespace()) else {
+            return LocalTarget::Engine;
+        };
+        let epoch = self.connection_epoch();
+        // Read before `local_dispatch`, which is written first.
+        let decided = data.observe.local_decided_on(epoch);
+        if !data.observe.local_dispatch()
+            || namespace.unwrap_or(crate::protocol::DEFAULT_NAMESPACE) != registered_in.as_str()
+        {
+            return LocalTarget::Engine;
+        }
+        if self.is_connected() && !decided {
+            // An engine without observe.v1 confirms nothing: it takes the
+            // call itself.
+            return if self.engine_lacks_observe() || self.connected_for() >= LOCAL_WAIT {
+                LocalTarget::Engine
+            } else {
+                LocalTarget::Undecided
+            };
+        }
+        LocalTarget::Here(handler.clone(), data.observe.clone())
+    }
+
+    /// The invocation context of a local call made from the current task to
+    /// `entry`, a function this worker hosts: the namespace the engine
+    /// registered it in is this worker's.
+    fn local_ctx(
+        &self,
+        function_id: &str,
+        entry: &FunctionEntry,
+        metadata: Option<Value>,
+    ) -> InvocationCtx {
+        let me = Caller {
+            namespace: entry.namespace().map(|namespace| namespace.to_string()),
+            ..self.self_caller()
+        };
         with_current(|parent| InvocationCtx {
             function_id: function_id.to_string(),
             invocation_id: uuid::Uuid::new_v4().to_string(),
@@ -672,15 +736,17 @@ impl IIIClient {
     /// Runs a function this worker hosts in-process. The handler gets the
     /// request's own payload (moved, so the caller's value is untouched by
     /// construction), the call returns the same result, error shape and
-    /// timeout as a remote one, and a `void` call is spawned with its context.
+    /// timeout (`deadline`) as a remote one, and a `void` call is spawned
+    /// with its context.
     pub(crate) async fn invoke_local(
         &self,
         handler: RemoteFunctionHandlerWithMetadata,
         entry: Arc<FunctionEntry>,
         mut request: CallRequest,
         metadata: Option<Value>,
+        deadline: tokio::time::Instant,
     ) -> Result<Value, Error> {
-        let ctx = self.local_ctx(&request.function_id, metadata);
+        let ctx = self.local_ctx(&request.function_id, &entry, metadata);
         let is_void = matches!(request.action, Some(CallAction::Void));
         // The sources the caller passes are the handler's now: sending one
         // again fails, as after a call through the engine.
@@ -692,8 +758,6 @@ impl IIIClient {
             crate::streams::local_sinks(&request.payload)
         };
         let depth = local_depth() + 1;
-        let timeout = Duration::from_millis(request.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS));
-        let deadline = tokio::time::Instant::now() + timeout;
         let run = self.clone().run_local(
             handler,
             entry,
@@ -725,7 +789,7 @@ impl IIIClient {
         let result = tokio::select! {
             biased;
             result = &mut run => result,
-            _ = tokio::time::sleep(timeout) => {
+            _ = tokio::time::sleep_until(deadline) => {
                 // Like a remote handler, the local one keeps running past the
                 // caller's timeout; its outcome is still counted and reported.
                 tokio::spawn(run);

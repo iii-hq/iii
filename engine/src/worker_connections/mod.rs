@@ -23,6 +23,7 @@ use uuid::Uuid;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::{
     engine::Outbound,
@@ -84,6 +85,18 @@ impl WorkerConnectionRegistry {
     /// ownership by name.
     pub fn get_worker_name(&self, id: &Uuid) -> Option<String> {
         self.workers.get(id).and_then(|w| w.value().name.clone())
+    }
+
+    /// The name and the namespace `id` registered with
+    /// (`engine::workers::register`), read together. Both are `None` until the
+    /// connection has registered and once it is gone: unlike
+    /// [`Self::get_namespace`], this never answers [`DEFAULT_NAMESPACE`] for a
+    /// connection whose namespace is not known.
+    pub(crate) fn registered_identity(&self, id: &Uuid) -> (Option<String>, Option<String>) {
+        self.workers
+            .get(id)
+            .map(|w| (w.value().name.clone(), w.value().namespace.clone()))
+            .unwrap_or_default()
     }
 
     /// Effective namespace of a connection: the namespace it registered with,
@@ -459,6 +472,15 @@ pub struct WorkerConnection {
 pub type PendingReattach = (Uuid, Option<String>);
 
 impl WorkerConnection {
+    /// What the auth function said about this connection, as the functions it
+    /// calls see it in `caller.context`; `None` when it said nothing, or when
+    /// the connection never signed in.
+    pub(crate) fn caller_context(&self) -> Option<Arc<Value>> {
+        self.session
+            .as_ref()
+            .and_then(|session| session.caller_context.clone())
+    }
+
     /// Ends the session at once: aborts the writer, which fails the read
     /// loop's pending sends to it, and evicts the connection, so the read loop
     /// exits and runs the cleanup. A loop waiting on another connection's
@@ -884,6 +906,7 @@ mod tests {
             forbidden_functions: vec![],
             allow_function_registration: false,
             context: serde_json::json!({}),
+            caller_context: None,
             function_registration_prefix: None,
         };
         let worker = WorkerConnection::with_session(tx, session);

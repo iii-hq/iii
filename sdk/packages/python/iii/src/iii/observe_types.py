@@ -43,16 +43,27 @@ class ObserveReason(TypedDict):
 class CallerParent(TypedDict, total=False):
     worker_id: str
     worker_name: str
+    namespace: str
     function_id: str
     invocation_id: str
 
 
 class Caller(CallerParent, total=False):
-    """Who started an invocation: the worker (``worker_id`` / ``worker_name``,
-    stamped by the engine), and the function and invocation the call was made
-    from (absent for top-level calls). ``parent`` is that handler's own caller,
-    one level only."""
+    """Who started an invocation: the worker (``worker_id`` / ``worker_name`` /
+    ``namespace``, stamped by the engine), and the function and invocation the
+    call was made from (absent for top-level calls). ``namespace`` is the one the
+    worker registered in: a worker name is unique only within one. ``parent`` is
+    that handler's own caller, one level only, sent by the calling SDK and not
+    stamped by the engine.
 
+    ``context`` is what the auth function of the calling worker's listener said
+    about its connection (``AuthResult.caller_context``), stamped by the engine: a
+    caller cannot set it. Absent when the auth function said nothing, on a
+    listener without one, on a call through an observer or one a worker reports
+    having run itself, and from an engine that does not support it. Absent means
+    unknown, never allowed."""
+
+    context: dict[str, Any]
     parent: CallerParent
 
 
@@ -144,8 +155,8 @@ class Call(Generic[InputT, OutputT]):
             when it raised).
         error: What the handler raised, ``{code, message, stacktrace?}``
             (``None`` when it returned).
-        caller: Who made the call: ``{worker_id?, worker_name?, function_id?,
-            invocation_id?, parent?}``; ``None`` outside any handler.
+        caller: Who made the call: ``{worker_id?, worker_name?, namespace?,
+            function_id?, invocation_id?, parent?}``; ``None`` outside any handler.
         metadata: The call's metadata sidecar.
     """
 

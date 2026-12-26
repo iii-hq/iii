@@ -207,6 +207,7 @@ func (f *functionObservers) onFunctionRegistered(msg *FunctionRegisteredMessage,
 	f.revision = int64(msg.Revision)
 	f.swapLocked(func(st *callState) {
 		st.local, st.namespace = msg.LocalDispatch && f.localDispatchOption, msg.Namespace
+		st.localEpoch = epoch
 	})
 	releases := f.releases
 	f.mu.Unlock()

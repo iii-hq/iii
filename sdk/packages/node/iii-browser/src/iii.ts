@@ -62,7 +62,9 @@ import {
   type ActiveInvocation,
   callContext,
   callDepth,
+  callFrom,
   callLocalDepth,
+  callOrigin,
   contextFromView,
   currentContext,
   enterInvocation,
@@ -186,6 +188,12 @@ const FUNCTION_NAMESPACE_CONFLICT = 'FUNCTION_NAMESPACE_CONFLICT'
  * support what it declares. The connection stays open -- non-fatal.
  */
 const FUNCTION_REJECTIONS: ReadonlySet<string> = new Set(['INVALID_ARGS_FORMAT', 'UNSUPPORTED'])
+
+/**
+ * How long after it opened a connection has to confirm a function: that long
+ * its worker's own calls of the function wait (or for half their timeout).
+ */
+const LOCAL_DISPATCH_WAIT_MS = 5_000
 
 /** Why `call` refuses a call through an observer that names metadata (v2 §4.6, decision 53); the same in every SDK. */
 const OBSERVER_CALL_METADATA =
@@ -432,6 +440,9 @@ class Sdk implements ISdk {
   private registeredOnConnection = false
   // Bumped on every connection: `functionregistered` confirms a function on one.
   private connectionEpoch = 0
+  private connectedAt = 0
+  /** Calls waiting for {@link localDispatchOf} to answer; each asks again when woken. */
+  private readonly localWaiters = new Set<() => void>()
   // Observer hooks of every function this worker hosts.
   private workerHooks: { added?: AddedHook; removed?: RemovedHook } = {}
   // Observer hooks by function id: they outlive a registration of the id.
@@ -615,6 +626,7 @@ class Sdk implements ISdk {
         this.sendMessage(MessageType.UnregisterFunction, { id: functionId }, true)
         this.functions.delete(functionId)
         observe.dispose()
+        this.wakeLocalCalls()
       },
     }
     return ref
@@ -660,6 +672,7 @@ class Sdk implements ISdk {
    */
   private holdUnsupported(functionId: string, fn: RemoteFunctionData): void {
     if (fn.observe.releasedEpoch !== this.connectionEpoch) fn.observe.onRegistrationRejected(this.connectionEpoch)
+    this.wakeLocalCalls()
     this.warnUnsupported(functionId)
   }
 
@@ -1566,7 +1579,10 @@ class Sdk implements ISdk {
       const observe = fn?.observe
       if (fn?.handler && observe?.localDispatch && (namespace === undefined || namespace === observe.namespace)) {
         const depth = callLocalDepth()
-        if (depth < MAX_LOCAL_DEPTH) return this.invokeLocal<TOutput>(function_id, fn, req)
+        const local = this.localDispatchOf(observe)
+        if (depth < MAX_LOCAL_DEPTH && local === 'yes') return this.invokeLocal<TOutput>(function_id, fn, req)
+        if (depth < MAX_LOCAL_DEPTH && local === 'wait' && !containsStreams(req.payload))
+          return this.callOnceDecided<TInput, TOutput>(req, fn)
         if (!this.isOpen()) {
           if (depth < MAX_OFFLINE_LOCAL_DEPTH) return this.invokeLocal<TOutput>(function_id, fn, req)
           throw new InvocationError({
@@ -1712,6 +1728,76 @@ class Sdk implements ISdk {
   }
 
   /**
+   * Whether a function confirmed for in-process calls may take one now. While
+   * disconnected the last answer holds, so a worker keeps serving itself.
+   * Every connection signs in anew, though: this one may have a
+   * `caller_context`, which only the engine states, or fewer grants. So on a
+   * new connection the calls wait for its `functionregistered`. An engine
+   * says nothing when it does not allow a registration: a function it has not
+   * confirmed in {@link LOCAL_DISPATCH_WAIT_MS} is left to it, unless the
+   * confirmation still arrives.
+   */
+  private localDispatchOf(observe: FunctionObservers): 'yes' | 'no' | 'wait' {
+    if (!observe.localDispatch) return 'no'
+    if (!this.isOpen() || observe.localDispatchEpoch === this.connectionEpoch) return 'yes'
+    // An engine without observe.v1 confirms nothing: it takes the call itself.
+    if (this.registeredOnConnection && !this.engineFeatures.has(FEATURE_OBSERVE_V1)) return 'no'
+    return performance.now() - this.connectedAt < LOCAL_DISPATCH_WAIT_MS ? 'wait' : 'no'
+  }
+
+  /** Something {@link localDispatchOf} reads changes in this turn: the waiting calls ask again after it. */
+  private wakeLocalCalls(): void {
+    for (const wake of [...this.localWaiters]) wake()
+  }
+
+  /** Waits while {@link localDispatchOf} says so, for `ms` at most; whether the call may run in-process then. */
+  private async localDispatchDecided(observe: FunctionObservers, ms: number): Promise<boolean> {
+    const until = performance.now() + ms
+    for (;;) {
+      const local = this.localDispatchOf(observe)
+      const left = Math.min(until, this.connectedAt + LOCAL_DISPATCH_WAIT_MS) - performance.now()
+      if (local !== 'wait' || left <= 0) return local === 'yes'
+      await new Promise<void>((resolve) => {
+        const wake = () => {
+          clearTimeout(timer)
+          this.localWaiters.delete(wake)
+          resolve()
+        }
+        const timer = setTimeout(wake, left)
+        this.localWaiters.add(wake)
+      })
+    }
+  }
+
+  /**
+   * Makes a call without streams once this connection decided how, or sends it
+   * to the engine after half its timeout. A void call is made in the background.
+   */
+  private async callOnceDecided<TInput, TOutput>(
+    request: CallRequest<TInput> & { function_id: string },
+    fn: RemoteFunctionData,
+  ): Promise<TOutput> {
+    const timeoutMs = request.timeoutMs ?? this.invocationTimeoutMs
+    const deadline = performance.now() + timeoutMs
+    let held = request
+    if (fn.message.private !== true) {
+      // As the caller passed them, whatever it makes of them while the call waits.
+      held = { ...request, payload: cloneValue(request.payload) }
+      if (request.metadata !== undefined) held.metadata = cloneValue(request.metadata)
+    }
+    // What it belongs to is known only now: the scope is synchronous.
+    const from = callOrigin()
+    const call = async (): Promise<TOutput> => {
+      const local = await this.localDispatchDecided(fn.observe, timeoutMs / 2)
+      held = { ...held, timeoutMs: Math.max(1, deadline - performance.now()), dispatch: local ? 'auto' : 'remote' }
+      return callFrom(from, () => this.call<TInput, TOutput>(held))
+    }
+    if (request.action?.type !== 'void') return call()
+    void call().catch((error) => this.logError(`Error invoking function ${request.function_id}`, error))
+    return undefined as TOutput
+  }
+
+  /**
    * The local path (sdk.md §4.3): runs the handler in-process inside a new
    * invocation context, then delivers the call (the function's deliver hook,
    * or iii's delivery to its observers); the same timeout and the same
@@ -1740,6 +1826,8 @@ class Sdk implements ISdk {
       this.workerId !== undefined
         ? { worker_id: this.workerId, worker_name: this.workerName }
         : { worker_name: this.workerName }
+    // Where the engine registered this function, and so this worker.
+    if (observe.namespace !== undefined) caller.namespace = observe.namespace
     if (parent) {
       caller.function_id = parent.function_id
       caller.invocation_id = parent.invocation_id
@@ -2060,6 +2148,7 @@ class Sdk implements ISdk {
   private setConnectionState(state: IIIConnectionState): void {
     if (this.connectionState !== state) {
       this.connectionState = state
+      this.wakeLocalCalls()
       for (const handler of this.connectionListeners) {
         try {
           handler(state)
@@ -2154,6 +2243,7 @@ class Sdk implements ISdk {
     this.clearReconnectTimeout()
     this.reconnectAttempt = 0
     this.connectionEpoch++
+    this.connectedAt = performance.now()
     this.registeredOnConnection = false
     this.observesSent.clear()
 
@@ -2536,6 +2626,7 @@ class Sdk implements ISdk {
       if (fn && fn.sentEpoch === this.connectionEpoch) {
         // Its reports held across a reconnect are flushed once the set is acked.
         fn.observe.onFunctionRegistered(msg, this.connectionEpoch)
+        this.wakeLocalCalls()
       }
     } else if (msgType === MessageType.ObserverAdded) {
       const msg = decodeObserverAdded(message)
@@ -2581,6 +2672,7 @@ class Sdk implements ISdk {
     for (const [functionId, fn] of this.functions) {
       if (fn.sentEpoch === this.connectionEpoch) this.reconcileRegistration(functionId)
     }
+    this.wakeLocalCalls()
     this.warnUnregisteredHookIds()
     const queued = this.observeQueue
     this.observeQueue = []
@@ -2709,6 +2801,7 @@ class Sdk implements ISdk {
     function_id?: string
     owner_worker_id: string
   }): void {
+    this.wakeLocalCalls()
     if (init.code === FUNCTION_NAMESPACE_CONFLICT) {
       const fn = init.function_id !== undefined ? this.functions.get(init.function_id) : undefined
       // The engine refused it: no local dispatch, no observers for it here.

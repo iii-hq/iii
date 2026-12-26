@@ -1734,7 +1734,10 @@ impl ObserverRegistry {
     /// SDK may run the function in-process: the global switch, a connection
     /// allowed to invoke the function itself, and a session without RBAC
     /// middleware (a local call would bypass it) or a function it hosts
-    /// privately, whose calls from its host skip the middleware anyway.
+    /// privately, whose calls from its host skip the middleware anyway. A
+    /// session with a `caller_context` has none: only the engine states the
+    /// context, so a filter the SDK evaluates on a local call would not see
+    /// it, and neither would the handler.
     ///
     /// Sent once per registration: a second call for the same one (a late
     /// `engine::workers::register` racing the registration it catches up on)
@@ -1753,8 +1756,9 @@ impl ObserverRegistry {
         let key: FnKey = (namespace.to_string(), function_id.to_string());
         let local_dispatch = self.config().local_dispatch
             && worker.session.as_ref().is_none_or(|session| {
-                (session.config.middleware_function_id.is_none()
-                    || self.hosts_privately(namespace, function_id, worker.id))
+                session.caller_context.is_none()
+                    && (session.config.middleware_function_id.is_none()
+                        || self.hosts_privately(namespace, function_id, worker.id))
                     && engine.is_function_allowed(session, Some(namespace), function_id)
             });
 
