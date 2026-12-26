@@ -46,7 +46,9 @@ each `RegisterFunction` at most once per connection. Until then the calls and th
 worker wait. They go out right after the registrations, so a call does not reach the engine before a
 function that it needs. If no `WorkerRegistered` comes in 10 s, the calls go out without it. The
 registrations and the observes still wait for it, and so does a call to a function of the worker that
-has a bound or takes a function reference. See [Feature negotiation](#feature-negotiation) for what
+has a bound or takes a function reference. The browser SDK is different: it sends its registrations and
+then its calls when the socket opens, and only its observes and the registrations that need
+`observe.v2` wait for `WorkerRegistered`, so a call can go out before one of those registrations. See [Feature negotiation](#feature-negotiation) for what
 `features` turns on, and [Effects grade](#effects-grade) for `fx`.
 
 The engine answers every request on the worker listener (`/`, `/otel`, `/ws/channels/{id}`),
