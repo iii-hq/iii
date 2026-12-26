@@ -16,12 +16,9 @@
 
 mod observe_support;
 
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-    time::Duration,
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
 };
 
 use iii::protocol::ObserverState;
@@ -68,6 +65,19 @@ fn rejected(frame: &Value) -> bool {
 
 fn name_of(t: &TestEngine, worker: &Client) -> Option<String> {
     t.engine.worker_registry.get_worker_name(&worker.worker_id)
+}
+
+/// Whether `worker`'s register waits for a name another connection holds. The
+/// waiting claim watches its own connection's `cleanup_done`, which nothing
+/// else does for a live connection whose functions nobody calls.
+async fn waits_for_its_name(t: &TestEngine, worker: &Client) -> bool {
+    eventually(|| {
+        t.engine
+            .worker_registry
+            .get_worker(&worker.worker_id)
+            .is_some_and(|connection| connection.cleanup_done.receiver_count() > 0)
+    })
+    .await
 }
 
 /// `engine::workers::register` the way the SDKs send it, declaring `namespace`.
@@ -504,8 +514,8 @@ async fn under_wait_a_listed_name_still_waits_for_its_holder() {
 
     let mut waiter = Client::open_query(t.port, "billing", "name=billing").await;
     waiter.announce(true).await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(!waiter.has_seen(rejected), "the waiter waits");
+    assert!(waits_for_its_name(&t, &waiter).await, "the waiter waits");
+    assert!(!waiter.has_seen(rejected));
     assert_eq!(name_of(&t, &waiter), None);
 
     holder.disconnect().await;
@@ -523,8 +533,8 @@ async fn a_reattach_leaves_the_name(query: &str) {
     let t = engine(Some("wait")).await;
     let owner = connect_query(&t, "billing", true, "name=billing").await;
     let waiter = Client::connect_with(t.port, "billing", true, None).await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(name_of(&t, &waiter), None, "the waiter waits");
+    assert!(waits_for_its_name(&t, &waiter).await, "the waiter waits");
+    assert_eq!(name_of(&t, &waiter), None);
 
     let mut back = Client::open_query(t.port, "billing", query).await;
     back.send(json!({
