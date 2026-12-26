@@ -312,6 +312,28 @@ struct ListOutcome {
     projects: Vec<ProjectSummary>,
 }
 
+/// What `compose::operations` answers.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+struct RunningOutcome {
+    /// Every operation this daemon accepted that has not ended: also one that does not hold its
+    /// project, such as an `add` that still resolves, a change that waits for another, or a
+    /// `compose::build` that runs its scripts.
+    operations: Vec<crate::operation::OperationSnapshot>,
+    /// Every project a change holds right now.
+    changes: Vec<RunningChange>,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+struct RunningChange {
+    file: PathBuf,
+    /// The function that holds the project, such as `compose::up`.
+    function: String,
+    /// Its operation, when it has one: an `up`, `down`, or `restart` called without a `stderr`
+    /// stream has none, and only shows here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    operation_id: Option<String>,
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Clone, JsonSchema)]
 struct StatusOutcome {
@@ -528,6 +550,7 @@ enum Operation {
     Build,
     Schema,
     Snapshot,
+    Running,
     Cancel,
     EngineCheck,
     EngineUpdate,
@@ -665,6 +688,7 @@ const REGISTERED_OPERATIONS: &[(&str, Operation)] = &[
     ("build", Operation::Build),
     ("schema", Operation::Schema),
     ("operation", Operation::Snapshot),
+    ("operations", Operation::Running),
     ("cancel", Operation::Cancel),
     ("engine-check", Operation::EngineCheck),
     ("engine-update", Operation::EngineUpdate),
@@ -1202,6 +1226,21 @@ async fn dispatch(
                 Ok(to_value(&operation.snapshot().await))
             }
         }
+        // Reads the registry and the holders, and waits for neither a project nor its lock: it
+        // has to answer while a change runs.
+        Operation::Running => Ok(to_value(&RunningOutcome {
+            operations: daemon.operations.running().await,
+            changes: daemon
+                .held_mutations()
+                .await
+                .into_iter()
+                .map(|(file, holder)| RunningChange {
+                    file,
+                    function: holder.kind.to_string(),
+                    operation_id: holder.operation_id,
+                })
+                .collect(),
+        })),
         Operation::Cancel => {
             let id = request
                 .progress_operation_id
@@ -2258,6 +2297,13 @@ fn op_description(function_id: &str) -> &'static str {
             "Return the latest snapshot for reconnecting to a pushed Compose operation; with \
              `events: true`, its events so far too."
         }
+        "compose::operations" => {
+            "List what this daemon is doing right now: every operation that has not ended, and \
+             every project a change holds, with the function that holds it. Both lists are empty \
+             when no up, down, restart, add, update, remove, build or engine-update runs; what \
+             Compose does on its own, such as restarting a crashed worker, is in neither. Answers \
+             at once, also while a project is held."
+        }
         "compose::cancel" => "Request cancellation of a running Compose operation.",
         "compose::engine-check" => {
             "Look up the latest stable iii release (at most every 10 minutes for all callers, \
@@ -2297,7 +2343,7 @@ fn op_metadata(function_id: &str) -> (u64, bool) {
         "compose::update-check" => (600_000, true),
         "compose::build" => (10_000, false),
         "compose::schema" | "worker-compose.yaml" => (10_000, true),
-        "compose::operation" | "compose::cancel" => (10_000, true),
+        "compose::operation" | "compose::operations" | "compose::cancel" => (10_000, true),
         "compose::engine-check" => (60_000, true),
         "compose::engine-update" => (60_000, false),
         _ => (30_000, false),
@@ -2390,6 +2436,11 @@ fn schema_table() -> &'static [SchemaTriple] {
                 "compose::operation",
                 schema_for_value::<SnapshotOptions>(),
                 schema_for_value::<crate::operation::OperationSnapshot>(),
+            ),
+            (
+                "compose::operations",
+                schema_for_value::<DaemonOptions>(),
+                schema_for_value::<RunningOutcome>(),
             ),
             (
                 "compose::cancel",
@@ -2618,6 +2669,14 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
 
+        // The script runs outside the mutation lock, so only the operation shows it.
+        let running = request(Operation::Running, "operations").await.unwrap();
+        assert_eq!(
+            running["operations"][0]["operation_id"], "build-slow",
+            "{running}"
+        );
+        assert_eq!(running["changes"], json!([]), "{running}");
+
         let cancelled = request(Operation::Cancel, "cancel").await.unwrap();
         assert_eq!(cancelled["cancelled"], true, "{cancelled}");
         let snapshot = tokio::time::timeout(std::time::Duration::from_secs(30), async {
@@ -2635,6 +2694,8 @@ mod tests {
         assert_eq!(snapshot["status"], "cancelled", "{snapshot}");
         assert_eq!(snapshot["results"][0]["worker"], "slow", "{snapshot}");
         assert_eq!(snapshot["results"][0]["status"], "failed", "{snapshot}");
+        let running = request(Operation::Running, "operations").await.unwrap();
+        assert_eq!(running, json!({ "operations": [], "changes": [] }));
         daemon.shutdown().await;
     }
 
@@ -2851,6 +2912,50 @@ mod tests {
             None,
             crate::daemon::EnginePolicy::External,
         )
+    }
+
+    #[tokio::test]
+    async fn operations_names_a_change_that_is_no_operation() {
+        let tmp = tempfile::tempdir().unwrap();
+        // There is no engine, so the `up` holds the project while it waits for one, and starts nothing.
+        let file = tmp.path().join("worker-compose.yaml");
+        std::fs::write(
+            &file,
+            "startup_timeout: 60s\ncontainers:\n  slow:\n    worker: path://.\n    scripts:\n      run: sleep 60\n",
+        )
+        .unwrap();
+        let daemon = selector_daemon();
+        let up = tokio::spawn(dispatch(
+            Arc::clone(&daemon),
+            Operation::Up,
+            "up".to_string(),
+            ComposeRequest {
+                file: Some(file.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        ));
+        let mut running = Value::Null;
+        for _ in 0..500 {
+            running = dispatch(
+                Arc::clone(&daemon),
+                Operation::Running,
+                "operations".to_string(),
+                ComposeRequest::default(),
+            )
+            .await
+            .unwrap();
+            if running["changes"] != json!([]) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let file = file.canonicalize().unwrap();
+        assert_eq!(
+            running,
+            json!({ "operations": [], "changes": [{ "file": file, "function": "compose::up" }] })
+        );
+        daemon.shutdown().await;
+        let _ = up.await;
     }
 
     async fn status_of(daemon: &Arc<Daemon>, file: &std::path::Path) -> Value {
@@ -3636,6 +3741,7 @@ mod tests {
             "compose::schema",
             "compose::stop",
             "compose::operation",
+            "compose::operations",
             "compose::cancel",
         ] {
             let schema = schema_entry(function_id).1.as_ref().unwrap();

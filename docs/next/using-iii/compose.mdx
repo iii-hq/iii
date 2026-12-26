@@ -171,6 +171,7 @@ iii call compose::stop    --namespace dev
 | `compose::build`         | `file`, `worker`, `operation_id`, `stderr`                                                | An accepted operation; with `stderr`, its progress and build lines, then its results.           |
 | `compose::engine-check`  | `file`, `version`, `fresh`                                                                | The release an update would install, whether this daemon can install it, and each worker on it. |
 | `compose::engine-update` | `file`, `version`, `workers`, `operation_id`                                              | An accepted operation that updates the engine and restarts the daemon on it.                    |
+| `compose::operations`    | nothing                                                                                   | Every operation that has not ended, and what holds each project. Answers at once.               |
 | `compose::stop`          | nothing                                                                                   | The daemon name, its pid, and the projects it is about to stop.                                 |
 | `compose::schema`        | `function_id`                                                                             | Request/response JSON Schemas, descriptions, timeouts, and retry safety.                        |
 
@@ -248,6 +249,36 @@ their latest count. A client that was away reads there what it missed, warnings 
 
 Each event is a call of its own, so events can arrive out of order: sort them by `sequence`. The
 terminal event is final: a non-terminal event that arrives after it does not reopen the operation.
+
+### Seeing what runs
+
+To see whether anything is under way before you stop or replace the daemon, call
+`compose::operations`. It answers at once, also while a change holds a project:
+
+```bash
+iii call compose::operations
+```
+
+```json
+{
+  "operations": [{ "operation_id": "compose:7f1c", "status": "running", "phase": "resolving" }],
+  "changes": [{ "file": "/srv/app/worker-compose.yaml", "function": "compose::restart" }]
+}
+```
+
+- `operations` holds every accepted operation that has not ended, each as `compose::operation`
+  answers it (shortened here). An `add` that still resolves and the scripts of a `compose::build`
+  are in it, although neither holds the project.
+- `changes` names each project a change holds and the function that holds it, with its
+  `operation_id` when it has one. An `up`, `down`, or `restart` called without a `stderr` stream is
+  no operation and shows only here.
+
+When both are empty, no `up`, `down`, `restart`, `add`, `update`, `remove`, `build`, or
+`engine-update` is changing a project. What Compose does on its own is in neither list: restarting a
+crashed worker, stopping what an earlier daemon left behind, `post_run` scripts that still run, and
+the shutdown of a daemon that `compose::stop` or a signal already ended. A change can begin right
+after the answer, one that waited for another or an engine update that is just being accepted
+included, so ask twice when it matters. `compose::stop` does not ask: it stops what runs.
 
 ### Starting a project
 
