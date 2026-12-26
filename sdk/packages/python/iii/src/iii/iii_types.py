@@ -1,5 +1,6 @@
 """III message types."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 from typing import Annotated, Any, ClassVar, Literal
@@ -462,9 +463,9 @@ class RegisterFunctionMessage(BaseModel):
     @classmethod
     def _refuse_bound(cls, data: Any) -> Any:
         # Pydantic drops an unknown key in silence; a limit must not be.
-        if isinstance(data, dict) and "bound" in data:
+        if isinstance(data, Mapping) and "bound" in data:
             raise ValueError(
-                "`bound` is not supported: set a tier for the worker with `fx.tiers` in worker-compose.yaml"
+                "`bound` is not supported: `fx.tiers` in worker-compose.yaml limits what the calls of a worker may do"
             )
         return data
 

@@ -130,7 +130,7 @@ function parseScope(value: Record<string, unknown>, path: string): Omit<FxTier, 
 export function refuseBound(bound: unknown): void {
   if (bound === undefined) return
   throw new Error(
-    'the option `bound` is not supported: set a tier for the worker with `fx.tiers` in worker-compose.yaml',
+    'the option `bound` is not supported: `fx.tiers` in worker-compose.yaml limits what the calls of a worker may do',
   )
 }
 
