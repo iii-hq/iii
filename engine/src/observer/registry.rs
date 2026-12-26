@@ -1124,15 +1124,18 @@ impl ObserverRegistry {
     /// Whichever comes first owns the observers left.
     fn end_grace(&self, connection: Uuid, deadline: tokio::time::Instant) {
         for observer in self.observing_for(connection) {
-            if !self.grace_ends_at(connection, deadline) {
-                return;
-            }
-            self.dispose_suspended(
+            #[cfg(test)]
+            super::interleave::point();
+            let due = self.dispose_suspended(
                 &observer,
                 connection,
+                deadline,
                 observe_codes::OBSERVER_DISCONNECTED,
                 "the observing worker did not reattach within observers.observer_grace_ms",
             );
+            if !due {
+                return;
+            }
         }
         #[cfg(test)]
         super::interleave::point();
@@ -2500,6 +2503,57 @@ mod tests {
             assert_eq!(state(&engine, "obs"), Some(ObserverState::Active));
             close(&registry, &back);
             previous = back;
+        }
+    }
+
+    /// The end of a grace period racing another close of its connection: an
+    /// observer still suspended once that close started its own grace period
+    /// waits for the end of that one. Threads pause at random inside both.
+    #[test]
+    fn an_ending_grace_period_disposes_nothing_once_another_close_replaced_it() {
+        use std::sync::Barrier;
+
+        use super::super::interleave;
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let engine = engine_with_functions();
+        let registry = engine.observers.clone();
+        for round in 0..500u64 {
+            let seed = (round + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let id = format!("obs-{round}");
+            let (worker, _socket) = test_support::worker(&engine);
+            let request = test_support::request(&id, "test::src", "test::dst", None);
+            runtime.block_on(test_support::observe_request(&engine, &worker, request));
+            close(&registry, &worker);
+            let observer = registry.get(&id).unwrap();
+            let ending = registry.departed.get(&worker.id).unwrap().deadline;
+            let barrier = Barrier::new(2);
+            let waits = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let _entered = runtime.enter();
+                    interleave::enable(seed);
+                    barrier.wait();
+                    registry.grace_due(worker.id, ending);
+                });
+                let closing = scope.spawn(|| {
+                    let _entered = runtime.enter();
+                    interleave::enable(seed.rotate_left(32));
+                    barrier.wait();
+                    close(&registry, &worker);
+                    observer.state() == ObserverState::Suspended
+                });
+                closing.join().unwrap()
+            });
+            if waits {
+                assert_eq!(
+                    observer.state(),
+                    ObserverState::Suspended,
+                    "round {round}: disposed in the new grace period"
+                );
+                registry.grace_elapsed(worker.id);
+            }
+            assert_eq!(observer.state(), ObserverState::Disposed, "round {round}");
         }
     }
 

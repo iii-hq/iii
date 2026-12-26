@@ -1477,21 +1477,29 @@ impl ObserverRegistry {
 
     /// [`Self::dispose`] at the end of `connection`'s grace period, if
     /// `observer` still waits for it. A `Reattach` may have moved it to
-    /// another connection meanwhile, read under the same lock.
+    /// another connection meanwhile, read under the same lock. Returns
+    /// whether the grace period is still the one ending at `deadline`: its
+    /// record is held until the observer is disposed, so a close that starts
+    /// another grace period comes before, and keeps the observer, or after.
     pub(super) fn dispose_suspended(
         &self,
         observer: &Arc<Observer>,
         connection: Uuid,
+        deadline: tokio::time::Instant,
         code: &str,
         message: &str,
-    ) {
+    ) -> bool {
         let transition = {
+            let due = self.departed.get(&connection);
+            if due.as_ref().is_none_or(|due| due.deadline != deadline) {
+                return false;
+            }
             let mut status = observer.status.write();
             if status.observing.connection != connection
                 || status.flags.observing_connected
                 || status.flags.disposed.is_some()
             {
-                return;
+                return true;
             }
             let reason = Arc::new(ErrorBody::new(code, message));
             let change = |flags: &mut Flags| flags.disposed = Some(reason);
@@ -1500,6 +1508,7 @@ impl ObserverRegistry {
         if let Some(transition) = transition {
             self.settle(observer, transition);
         }
+        true
     }
 
     /// Disposes `observer` at the request of whoever observes with it (its
