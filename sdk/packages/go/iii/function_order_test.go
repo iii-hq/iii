@@ -152,11 +152,11 @@ func TestPolicyBufferedInvokesWaitForNegotiation(t *testing.T) {
 			if err := c.Connect(ctx); err != nil {
 				t.Fatal(err)
 			}
-			fe.waitFrames(MsgInvokeFunction, 1, func(d *DecodedMessage) bool { return d.InvokeFunction.FunctionID == "unrelated::barrier" })
-			if got := policyOrderTranscript(t, fe.m.receivedMessages()); len(got) != 0 {
-				t.Fatalf("policy traffic before negotiation: %v", got)
+			fe.waitFrames(MsgInvokeFunction, 1, func(d *DecodedMessage) bool { return d.InvokeFunction.FunctionID == FnRegisterWorker })
+			time.Sleep(50 * time.Millisecond)
+			if got := startOrder(fe.m.receivedMessages()); len(got) != 0 {
+				t.Fatalf("traffic before negotiation: %v", got)
 			}
-			fe.waitFrames(MsgInvokeFunction, 1, func(d *DecodedMessage) bool { return d.InvokeFunction.Namespace == "other" })
 			voidPolicyOrderCall(t, c, policyOrderID, "", `"pre-ack"`)
 			features := []string{FeatureObserveV1, FeatureObserveV2}
 			if tc.missing != featureFXFunctionPolicy {
@@ -166,6 +166,8 @@ func TestPolicyBufferedInvokesWaitForNegotiation(t *testing.T) {
 				features = append(features, featureFXPublication)
 			}
 			fe.send(&WorkerRegisteredMessage{WorkerID: "worker-1", Features: features})
+			fe.waitFrames(MsgInvokeFunction, 1, func(d *DecodedMessage) bool { return d.InvokeFunction.FunctionID == "unrelated::barrier" })
+			fe.waitFrames(MsgInvokeFunction, 1, func(d *DecodedMessage) bool { return d.InvokeFunction.Namespace == "other" })
 			if tc.missing == "" {
 				frame := fe.waitFrames(MsgInvokeFunction, 1, func(d *DecodedMessage) bool { return string(d.InvokeFunction.Data) == `"await"` })[0].InvokeFunction
 				fe.send(&InvocationResultMessage{InvocationID: *frame.InvocationID, Result: json.RawMessage(`true`)})

@@ -42,9 +42,13 @@ metadata (runtime, version, OS, PID, isolation, optional `namespace`, an optiona
 `description`, the protocol `features` it supports, and an optional `fx` ceiling), which the engine
 acknowledges with a `RegisterWorkerResult`. The SDKs send no `RegisterFunction` on a connection
 before they have read its `WorkerRegistered`. Then they send the registrations they hold in memory,
-each `RegisterFunction` at most once per connection, then each `Observe` they own. Until then they also
-hold calls to their own functions, so a call does not reach the engine before the registration of
-its target. An SDK that reads no `WorkerRegistered` sends no registration on that connection. See [Feature negotiation](#feature-negotiation) for what
+each `RegisterFunction` at most once per connection. Until then the calls and the observes of the
+worker wait. They go out right after the registrations, so a call does not reach the engine before a
+function that it needs. If no `WorkerRegistered` comes in 10 s, the calls go out without it. The
+registrations and the observes still wait for it, and so does a call to a function of the worker that
+has a bound or takes a function reference. The browser SDK is different: it sends its registrations and
+then its calls when the socket opens, and only its observes and the registrations that need
+`observe.v2` wait for `WorkerRegistered`, so a call can go out before one of those registrations. See [Feature negotiation](#feature-negotiation) for what
 `features` turns on, and [Effects grade](#effects-grade) for `fx`.
 
 The engine answers every request on the worker listener (`/`, `/otel`, `/ws/channels/{id}`),

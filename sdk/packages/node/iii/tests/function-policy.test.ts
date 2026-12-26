@@ -352,20 +352,22 @@ it('holds owned policy calls until the exact publication is confirmed, then send
   const enqueued = sdk.call({ function_id, payload: 'third', action: CallAction.Enqueue({ queue: 'jobs' }) })
   await sdk.call({ function_id, namespace: 'elsewhere', payload: null, action: CallAction.Void() })
   expect(regs(socket)).toEqual([])
-  expect(calls(socket)).toMatchObject([
-    { function_id: 'orders::ordinary', action: { type: 'void' } },
-    { function_id, namespace: 'elsewhere' },
-  ])
+  expect(calls(socket)).toEqual([])
 
   socket.clear()
   acknowledge(socket, supported)
-  expect(socket.frames()).toMatchObject([{ type: 'registerfunction', id: function_id }])
+  const others = [
+    { type: 'registerfunction', id: function_id },
+    { function_id: 'orders::ordinary', action: { type: 'void' } },
+    { function_id, namespace: 'elsewhere' },
+  ]
+  expect(socket.frames()).toMatchObject(others)
   socket.accept(function_id, { namespace: 'elsewhere' })
   socket.deliver(fake.functionRegistered('orders::ordinary'))
-  expect(calls(socket)).toEqual([])
+  expect(calls(socket)).toHaveLength(2)
   socket.accept(function_id, { revision: 1 })
   expect(socket.frames()).toMatchObject([
-    { type: 'registerfunction', id: function_id },
+    ...others,
     { type: 'invokefunction', function_id, data: 'first', invocation_id: expect.any(String) },
     { type: 'invokefunction', function_id, data: 'second', action: { type: 'void' } },
     {
@@ -376,7 +378,7 @@ it('holds owned policy calls until the exact publication is confirmed, then send
       invocation_id: expect.any(String),
     },
   ])
-  const [direct, fireAndForget, enqueue] = calls(socket)
+  const [direct, fireAndForget, enqueue] = calls(socket).slice(2)
   expect(fireAndForget).not.toHaveProperty('invocation_id')
   expect(target).not.toHaveBeenCalled()
   socket.deliver({ type: 'invocationresult', invocation_id: direct.invocation_id, result: 'ok' })
@@ -791,9 +793,9 @@ it('dispatches only the accepted effective publication from the shared fixture',
   expect(b).toHaveBeenCalledOnce()
 })
 
-it('orders a queued ordinary replacement call after its own registration without holding unrelated ids', async () => {
+it('sends an ordinary replacement call after its own registration without holding it or unrelated ids', async () => {
   const { sdk, socket } = worker()
-  const { submitted_id, effective_id, ordinary_delivery } = publication
+  const { submitted_id, ordinary_delivery } = publication
   socket.open(supported)
   const old = sdk.registerFunction(submitted_id, handler, { bound: 'read-only' })
   const previous = socket.publicationId(submitted_id)
@@ -801,19 +803,17 @@ it('orders a queued ordinary replacement call after its own registration without
   sdk.registerFunction(submitted_id, handler)
   const ordinary = vi.fn(() => 12)
   sdk.registerFunction(ordinary_delivery.function_id, ordinary)
-  const held = sdk.call({ function_id: submitted_id, payload: 'new', action: CallAction.Void() })
+  await sdk.call({ function_id: submitted_id, payload: 'new', action: CallAction.Void() })
+  expect(calls(socket)).toMatchObject([{ function_id: submitted_id, data: 'new' }])
   socket.deliver({ ...publication.accepted_b, publication_id: previous })
-  expect(calls(socket)).toEqual([])
   socket.deliver(ordinary_delivery)
   await fake.settle()
   expect(fake.resultOf(socket, ordinary_delivery.invocation_id)?.result).toBe(12)
-  socket.deliver({ ...publication.accepted_b, publication_id: socket.publicationId(submitted_id) })
-  await held
-  expect(socket.frames().filter((frame) => frame.id === submitted_id || frame.function_id === effective_id)).toMatchObject([
+  expect(socket.frames().filter((frame) => frame.id === submitted_id || frame.function_id === submitted_id)).toMatchObject([
     { type: 'registerfunction', id: submitted_id, bound: 'read-only' },
     { type: 'unregisterfunction', id: submitted_id },
     { type: 'registerfunction', id: submitted_id },
-    { type: 'invokefunction', function_id: effective_id },
+    { type: 'invokefunction', function_id: submitted_id },
   ])
 })
 

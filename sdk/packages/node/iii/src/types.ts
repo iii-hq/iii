@@ -89,6 +89,8 @@ export type RemoteFunctionData = {
   sentEpoch?: number
   /** Current socket's wire attempt. Only an exact receipt supplies its effective name. */
   publication?: { token: string; effectiveId?: string; rejection?: InvocationError }
+  /** The name of the last accepted registration in the engine, kept across a disconnect. */
+  engineName?: string
 }
 
 export type RemoteServiceFunctionData = {

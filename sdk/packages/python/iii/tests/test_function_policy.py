@@ -440,7 +440,7 @@ def test_replacement_during_pipe_allocation_cancels_original_call(engine_factory
     resume = asyncio.Event()
     released = threading.Event()
 
-    async def create_pipe():
+    async def create_pipe(**_):
         creating.set()
         await resume.wait()
         return (
@@ -481,7 +481,7 @@ def test_policy_deadline_cleans_up_partial_pipe_allocation(engine_factory, conne
     released = threading.Event()
     requests = 0
 
-    async def create_pipe():
+    async def create_pipe(**_):
         nonlocal requests
         requests += 1
         if requests == 2:

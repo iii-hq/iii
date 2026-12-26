@@ -219,12 +219,12 @@ func TestWriterDrainsOutboundBeforeAnObserve(t *testing.T) {
 	c := New(fe.m.url, WithName("observe-test"))
 	t.Cleanup(func() { _ = c.Close() })
 	for i := 0; i < 59; i++ {
-		c.outbound <- outboundFrame{data: []byte(`{"type":"pong"}`)}
+		c.outbound <- outboundFrame{data: []byte(`{"type":"pong"}`), epoch: 1} // the first connection's epoch
 	}
 	reg, _ := prepareJSON(&RegisterFunctionMessage{ID: "drain::target"})
-	c.outbound <- outboundFrame{data: reg}
+	c.outbound <- outboundFrame{data: reg, epoch: 1}
 	obs, _ := prepareJSON(&ObserveMessage{ID: "drain-obs", Source: ObserveMessageSource{FunctionID: "a::b"}, Target: ObserveMessageTarget{FunctionID: "drain::target"}})
-	c.observeOut <- observeFrame{data: obs, epoch: 1} // the first connection's epoch
+	c.observeOut <- observeFrame{data: obs, epoch: 1}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	if err := c.Connect(ctx); err != nil {

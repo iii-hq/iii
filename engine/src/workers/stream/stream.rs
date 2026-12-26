@@ -2317,6 +2317,14 @@ mod tests {
             let mut socket = accept_async(listener.accept().await.unwrap().0)
                 .await
                 .unwrap();
+            // The first message of an engine on each worker connection.
+            let hello = crate::protocol::Message::WorkerRegistered {
+                worker_id: "worker".into(),
+                reattach_token: None,
+                features: crate::protocol::engine_features(),
+            };
+            let hello = serde_json::to_string(&hello).unwrap();
+            socket.send(Message::Text(hello.into())).await.unwrap();
             for details in responses {
                 loop {
                     let frame = socket.next().await.unwrap().unwrap();

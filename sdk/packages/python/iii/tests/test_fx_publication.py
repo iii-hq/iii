@@ -212,7 +212,7 @@ def test_inherited_void_deadline_and_no_disconnected_pipe_replay(engine_factory,
         ws, client._ws = client._ws, None
         try:
             with pytest.raises(InvocationError) as exc:
-                await client._create_pipe()
+                await client._create_pipe(require_socket=True)
             assert exc.value.code == 'NOT_CONNECTED'
             assert not any(f.get('function_id') == 'engine::channels::create' for f in client._queue)
         finally:

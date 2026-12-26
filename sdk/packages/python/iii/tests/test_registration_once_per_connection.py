@@ -107,9 +107,7 @@ def test_own_call_before_hello_follows_the_registration(engine_factory, connect)
     own = asyncio.run_coroutine_threadsafe(
         client.call_async({"function_id": NAME, "payload": {}, "timeout_ms": 5000}), client._loop
     )
-    # A call to a function of another worker does not wait for the hello.
-    assert client.call({"function_id": "other::fn", "payload": {}, "timeout_ms": 5000}) == "other::fn"
-    settle(client, engine)
+    wait_until(lambda: client._queue, what="the call")
     assert not calls_to(engine, NAME, 0) and not sent(engine, 0)
     hello(engine, FEATURES)
     assert own.result(5) == NAME
