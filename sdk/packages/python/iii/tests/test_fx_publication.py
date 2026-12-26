@@ -23,6 +23,13 @@ CASE = json.loads((Path(__file__).resolve().parents[4] / 'fixtures/fx/publicatio
 PUB = CASE['field']
 FEATURES = [CASE['feature'], 'fx.function-policy.v1', 'fx.context.v1', 'observe.v1', 'observe.v2']
 NAME, EFFECTIVE = CASE['submitted_id'], CASE['effective_id']
+# A marked schema: its definition waits for the engine's policy support.
+POLICY_SCHEMA = {'request_format': {'type': 'string', 'x-iii-function-ref': True}}
+
+
+def sent(frame):
+    """A shared frame without the key that no SDK sends."""
+    return {k: v for k, v in frame.items() if k != 'bound'}
 
 
 @pytest.mark.parametrize(('model', 'frame'), [
@@ -31,6 +38,7 @@ NAME, EFFECTIVE = CASE['submitted_id'], CASE['effective_id']
     (InvokeFunctionMessage, CASE['ordinary_delivery']),
 ])
 def test_optional_publication_codec(model, frame):
+    frame = sent(frame)
     assert model.model_validate(frame).model_dump(by_alias=True, exclude_none=True) == frame
     bare = {k: v for k, v in frame.items() if k != PUB}
     assert model.model_validate(bare).model_dump(by_alias=True, exclude_none=True) == bare
@@ -44,10 +52,10 @@ def test_prefixed_publications_follow_the_fixture(engine_factory, connect, monke
     seen = []
 
     def publish(label):
-        expected = CASE[f'register_{label}']
+        expected = {**sent(CASE[f'register_{label}']), **POLICY_SCHEMA}
         with monkeypatch.context() as patch:
             patch.setattr('iii.iii.uuid', SimpleNamespace(uuid4=lambda: UUID(expected[PUB])))
-            ref = client.register_function(NAME, lambda _: seen.append(label) or label, bound='read-only')
+            ref = client.register_function(NAME, lambda _: seen.append(label) or label, **POLICY_SCHEMA)
             settle(client, engine)
         assert engine.frames_of('registerfunction')[-1] == expected
         return ref
@@ -120,12 +128,12 @@ def test_prefixed_publications_follow_the_fixture(engine_factory, connect, monke
 def test_incompatible_policy_does_not_allocate_pipes_or_disable_plain_calls(engine_factory, connect, missing):
     engine = engine_factory([f for f in FEATURES if f != missing])
     client = connect(engine)
-    client.register_function(NAME, lambda _: pytest.fail('unavailable handler'), bound='read-only')
+    client.register_function(NAME, lambda _: pytest.fail('unavailable handler'), **POLICY_SCHEMA)
     with pytest.raises(InvocationError) as refused:
         client.call({'function_id': NAME, 'payload': OutputStream.to(io.BytesIO()), 'timeout_ms': 200})
     assert refused.value.code == 'UNSUPPORTED'
-    engine.deliver(invoke(NAME, {}, 'bare-bounded'))
-    assert wait_until(lambda: answers(engine, 'bare-bounded'))[0]['error']['code'] == 'FX_DENIED'
+    engine.deliver(invoke(NAME, {}, 'bare-policy'))
+    assert wait_until(lambda: answers(engine, 'bare-policy'))[0]['error']['code'] == 'FX_DENIED'
     assert not any(f.get('function_id') == 'engine::channels::create' for f in engine.frames())
     plain = CASE['ordinary_delivery']
     client.register_function(plain['function_id'], lambda _: 'plain')
@@ -141,7 +149,7 @@ def test_admitted_frame_does_not_switch_handlers_before_task_starts(engine_facto
     engine = engine_factory(FEATURES)
     client = connect(engine)
     calls = []
-    old = client.register_function(NAME, lambda _: calls.append('old'), bound='read-only')
+    old = client.register_function(NAME, lambda _: calls.append('old'), **POLICY_SCHEMA)
     settle(client, engine)
     token = engine.frames_of('registerfunction')[-1][PUB]
     engine.deliver(dict(function_registered(NAME), publication_id=token))
@@ -162,7 +170,7 @@ def test_admitted_frame_does_not_switch_handlers_before_task_starts(engine_facto
 def test_no_pipes_while_pending_or_after_prefixed_refusal(engine_factory, connect):
     engine = engine_factory(FEATURES)
     client = connect(engine)
-    client.register_function(NAME, lambda _: None, bound='read-only')
+    client.register_function(NAME, lambda _: None, **POLICY_SCHEMA)
     sink = OutputStream.to(io.BytesIO())
     request = {'function_id': NAME, 'payload': sink, 'timeout_ms': 50}
     with pytest.raises(InvocationError) as timed_out:

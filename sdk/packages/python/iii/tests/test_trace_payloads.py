@@ -429,7 +429,7 @@ def test_the_predicate_is_not_run_for_a_trace_that_is_not_sampled(
     assert events[0] is not None and events[1]
 
 
-# ── `@fn` and a bound function ───────────────────────────────────────────
+# ── `@fn` and a function with a marked schema ───────────────────────────────────────────
 
 
 @pytest.fixture
@@ -489,24 +489,24 @@ def test_fn_refuses_a_bad_option_where_it_is_written(no_definitions: None) -> No
     assert fn_module._DEFINITIONS == []
 
 
-def test_a_bound_function_follows_its_option(engine_factory: Any, connect: Any, spans: InMemorySpanExporter) -> None:
+def test_a_marked_function_follows_its_option(engine_factory: Any, connect: Any, spans: InMemorySpanExporter) -> None:
     engine = engine_factory(
         ["observe.v1", "observe.v2", "local-dispatch.v1", "fx.context.v1", "fx.function-policy.v1", "fx.publication.v1"]
     )
     client = connect(engine)
-    client.register_function("tp::bound", echo, bound="read-only", trace_payloads=by_db)
+    client.register_function("tp::marked", echo, request_format={"type": "object", "properties": {"ref": {"type": "string", "x-iii-function-ref": True}}}, trace_payloads=by_db)
     [frame] = engine.wait_for(
-        lambda: [f for f in engine.frames_of("registerfunction") if f["id"] == "tp::bound"], what="the registration"
+        lambda: [f for f in engine.frames_of("registerfunction") if f["id"] == "tp::marked"], what="the registration"
     )
     evidence = {"publication_id": frame["publication_id"], "fx_context": "ref-1"}
-    engine.deliver({**function_registered("tp::bound"), "publication_id": frame["publication_id"]})
+    engine.deliver({**function_registered("tp::marked"), "publication_id": frame["publication_id"]})
     settle(client, engine)
-    assert not client._functions["tp::bound"].observe.local_dispatch
+    assert not client._functions["tp::marked"].observe.local_dispatch
     for db in ("public", "private"):
-        assert call_routed(engine, "tp::bound", {"db": db}, f"bound-{db}", **evidence)["result"] == {"db": db}
-        engine.deliver(invoke("tp::bound", {"db": db}, None, **evidence))  # wants no answer
-    wait_until(lambda: len(payload_events(spans, "tp::bound")) == 4, what="the unanswered calls")
-    events = payload_events(spans, "tp::bound")
+        assert call_routed(engine, "tp::marked", {"db": db}, f"marked-{db}", **evidence)["result"] == {"db": db}
+        engine.deliver(invoke("tp::marked", {"db": db}, None, **evidence))  # wants no answer
+    wait_until(lambda: len(payload_events(spans, "tp::marked")) == 4, what="the unanswered calls")
+    events = payload_events(spans, "tp::marked")
     recorded = [json for json, _ in events if json is not None]
     assert len(recorded) == 2 and all("public" in json for json in recorded), events
     assert all((json is not None) == output for json, output in events), events

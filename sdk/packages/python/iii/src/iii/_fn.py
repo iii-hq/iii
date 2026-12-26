@@ -30,11 +30,9 @@ from typing import TYPE_CHECKING, Any, TypeVar, get_origin, overload
 from pydantic import BaseModel
 
 from . import _wire_json
-from ._fx_env import BOUND_UNSET
 from ._interface import WORKER_FILE
 from .errors import InvocationError
 from .format_utils import python_type_to_format, resolve_hint
-from .iii_constants import FxFunctionBound
 from .iii_types import RegisterFunctionFormat, RegisterFunctionMessage
 from .invocation_context import add_client, clients
 from .observable import is_async_callable
@@ -311,7 +309,6 @@ def _kept_options(function_id: str, options: dict[str, Any]) -> dict[str, Any]:
         request_format=options["request_format"],
         response_format=options["response_format"],
         args_format=resolved_args,
-        **({"bound": options["bound"]} if options["bound"] is not BOUND_UNSET else {}),
     )
     from . import iii as _client  # imports this module: read when a function is defined
 
@@ -331,12 +328,7 @@ def _kept_options(function_id: str, options: dict[str, Any]) -> dict[str, Any]:
             message=f"@fn {function_id}: the registration is {size} bytes; the limit is {limit} bytes",
         )
     kept = copy.deepcopy({key: options[key] for key in ("metadata", "request_format", "response_format")})
-    kept_options = {**options, **kept, "args_format": resolved_args}
-    if message.bound is None:
-        del kept_options["bound"]
-    else:
-        kept_options["bound"] = message.bound
-    return kept_options
+    return {**options, **kept, "args_format": resolved_args}
 
 
 def _define(handler: H, function_id: str | None, options: dict[str, Any]) -> H:
@@ -379,7 +371,6 @@ def fn(
     observable: bool = True,
     local_dispatch: bool = True,
     trace_payloads: bool | Callable[[Any], bool] = True,
-    bound: FxFunctionBound = BOUND_UNSET,
 ) -> H: ...
 @overload
 def fn(
@@ -396,7 +387,6 @@ def fn(
     observable: bool = True,
     local_dispatch: bool = True,
     trace_payloads: bool | Callable[[Any], bool] = True,
-    bound: FxFunctionBound = BOUND_UNSET,
 ) -> Callable[[H], H]: ...
 def fn(
     handler: Callable[..., Any] | None = None,
@@ -412,7 +402,6 @@ def fn(
     observable: bool = True,
     local_dispatch: bool = True,
     trace_payloads: bool | Callable[[Any], bool] = True,
-    bound: FxFunctionBound = BOUND_UNSET,
 ) -> Any:
     """Define a function of the worker: every client of the process registers it.
 
@@ -453,7 +442,6 @@ def fn(
             the function's ``execute`` span. A synchronous callable decides
             per call: it gets the payload as it arrived, before the model of
             the handler's first parameter.
-        bound: A built-in or assigned tier name, or an inline FX policy.
 
     Returns:
         The handler as it is (``@fn``), or a decorator that returns it
@@ -490,7 +478,6 @@ def fn(
         "observable": observable,
         "local_dispatch": local_dispatch,
         "trace_payloads": trace_payloads,
-        "bound": bound,
     }
     if handler is not None:
         return _define(handler, function_id, options)
