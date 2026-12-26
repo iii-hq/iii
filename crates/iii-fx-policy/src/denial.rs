@@ -153,7 +153,8 @@ fn remediation(denial: &Denial, origin: &str) -> String {
             .to_owned(),
         Reason::Io => format!(
             "Allow io on a tier of {origin} only if {function_id} really performs I/O; \
-             otherwise remove the I/O from its call path."
+             otherwise remove the I/O from its call path. A function that lists only a \
+             connection is io until it also states what it reads, writes or deletes."
         ),
         Reason::UnknownFunction {
             function_id: unknown,

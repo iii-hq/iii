@@ -21,6 +21,7 @@ type Internal = {
   messagesToSend: Record<string, unknown>[]
   invocations: Map<string, unknown>
   onSocketOpen: () => void
+  onEngineFeatures: (features: string[]) => void
   registerWorkerMetadata: () => void
   ws: unknown
   engineFeatures: ReadonlySet<string>
@@ -360,6 +361,8 @@ describe('JSON frame size', () => {
       { type: MessageType.InvokeFunction, function_id: 'f', data: {} },
     ]
     sdk.onSocketOpen()
+    expect(send).not.toHaveBeenCalled()
+    sdk.onEngineFeatures([])
     expect(sdk.messagesToSend).toHaveLength(0)
     expect(JSON.parse(send.mock.calls[0][0])).toMatchObject({
       invocation_id: 'queued',

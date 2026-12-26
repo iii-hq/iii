@@ -44,9 +44,13 @@ metadata (runtime, version, OS, PID, isolation, optional `namespace`, an optiona
 `description`, the protocol `features` it supports, and an optional `fx` ceiling), which the engine
 acknowledges with a `RegisterWorkerResult`. The SDKs send no `RegisterFunction` on a connection
 before they have read its `WorkerRegistered`. Then they send the registrations they hold in memory,
-each `RegisterFunction` at most once per connection, then each `Observe` they own. Until then they also
-hold calls to their own functions, so a call does not reach the engine before the registration of
-its target. An SDK that reads no `WorkerRegistered` sends no registration on that connection. See [Feature negotiation](#feature-negotiation) for what
+each `RegisterFunction` at most once per connection. Until then the calls and the observes of the
+worker wait. They go out right after the registrations, so a call does not reach the engine before a
+function that it needs. If no `WorkerRegistered` comes in 10 s, the calls go out without it. The
+registrations and the observes still wait for it, and so does a call to a function of the worker that
+has a bound or takes a function reference. The browser SDK is different: it sends its registrations and
+then its calls when the socket opens, and only its observes and the registrations that need
+`observe.v2` wait for `WorkerRegistered`, so a call can go out before one of those registrations. See [Feature negotiation](#feature-negotiation) for what
 `features` turns on, and [Effects grade](#effects-grade) for `fx`.
 
 The engine answers every request on the worker listener (`/`, `/otel`, `/ws/channels/{id}`),
@@ -377,7 +381,12 @@ The engine adds these fields to a frame it sends only when the receiving connect
 call. `caller.parent` is one level only; a `parent` inside `parent` is not part of the format and
 the engine drops it. `caller.worker_*` cannot be forged; `function_id`, `invocation_id`, and
 `parent` are asserted by the calling SDK and are useful for routing and filtering, not for
-authorization. The engine still injects `_caller_worker_id` into `data` in this release.
+authorization. While a connection answers a call that has a [tier](#worker-tiers), a call from a
+handler must have the `caller` of that handler; a function that the worker called itself has the
+handler as its `parent`. The engine answers `FX_DENIED` when it cannot match the `caller`. A call
+made outside any handler has no `caller`, and only the limits of the worker itself apply to it.
+
+The engine still injects `_caller_worker_id` into `data` in this release.
 
 A routed call, as the engine forwards it. To an `observe.v2` host, every routed call carries an
 `invocation_id`, `void` calls included, so the host answers each one (see
@@ -1659,7 +1668,9 @@ whose effects are not known, also with `unknown: "all"`. So an entry can close: 
 knows that the function called one with a known effect, each tier refuses it.
 `effects` can grant `read`, `write`, `delete`, `connects`, and `io: true`. A resource grant is `"all"`
 or a list of workers or `worker:Type` selectors; connections are `"all"` or a list of
-`worker:VARIABLE` names. Omitted grants are closed. Within a worker the tiers combine per effect;
+`worker:VARIABLE` names. A function has the `io` effect when it sends an HTTP request (`Get`, `Post`),
+or when it has a `Connect` and its own items (those with no `from`) state no read, write, or delete.
+A `Connect` beside an own read, write, or delete needs only `connects`. Omitted grants are closed. Within a worker the tiers combine per effect;
 across workers the limits intersect. `enforced` and `proven` are valid requirements. A function
 earns `enforced` only at run time, under a live seal (see [Effects grade](#effects-grade)); no
 function earns `proven`. A tier requires a grade, never a kind of boundary.

@@ -192,7 +192,7 @@ func TestPolicyReplayOwnsMetadataAndRequiresQueuedRegistration(t *testing.T) {
 					}
 					return
 				}
-				reg := takePolicyFrame(t, c, MsgRegisterFunction)
+				reg := c.takeHelloFrames(1)[0]
 				msg, _ := UnmarshalMessage(reg.data)
 				if got := string(msg.RegisterFunction.Metadata); got != `{"original":true}` {
 					t.Fatalf("replayed metadata = %s", got)

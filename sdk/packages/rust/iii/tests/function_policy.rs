@@ -407,7 +407,8 @@ async fn owned_policy_call_waits_for_registration_on_each_socket() {
             result = &mut call => panic!("self-call resolved before negotiation: {result:?}"),
             _ = std::future::ready(()) => {}
         }
-        // A call to the same id in a different namespace must not wait.
+        // A call to the same id in a different namespace must not wait for
+        // the engine to accept the registration, only for the hello.
         client
             .call(
                 CallRequest::new(NAMED, Value::Null)
@@ -417,18 +418,8 @@ async fn owned_policy_call_waits_for_registration_on_each_socket() {
             .await
             .unwrap();
         let is_external = |f: &Value| f["function_id"] == NAMED && f["namespace"] == "elsewhere";
-        let frames = mock
-            .wait_for(|frames| frames.iter().any(is_external), WAIT)
-            .await;
-        assert!(frames.iter().any(is_external));
-        assert!(
-            frames
-                .iter()
-                .find(|f| is_external(f))
-                .unwrap()
-                .get("publication_id")
-                .is_none()
-        );
+        let frames = barrier(&mock).await;
+        assert!(!frames.iter().any(is_external));
         let is_own_call = |f: &Value| {
             f["type"] == "invokefunction"
                 && f["function_id"] == NAMED
@@ -443,6 +434,11 @@ async fn owned_policy_call_waits_for_registration_on_each_socket() {
             "features":[FEATURE_OBSERVE_V1, FEATURE_FX_FUNCTION_POLICY_V1, FEATURE_FX_PUBLICATION_V1]
         }));
         let token = publication(&wait_for_registration(&mock, NAMED, 1).await, NAMED);
+        let frames = mock
+            .wait_for(|frames| frames.iter().any(is_external), WAIT)
+            .await;
+        let external = frames.iter().find(|f| is_external(f)).unwrap();
+        assert!(external.get("publication_id").is_none());
         registered(&mock, NAMED, "elsewhere", token);
         registered(&mock, NAMED, "mock-ns", Uuid::new_v4());
         let stale_socket = previous_socket.replace(token);
@@ -1299,15 +1295,14 @@ async fn routed_call_uses_one_deadline_for_pipe_registration_and_result() {
     );
     tokio::pin!(call);
     assert!(futures_util::poll!(&mut call).is_pending());
+    ack(&mock, true);
     let create = outgoing_call(&mock, CREATE_PIPE).await;
     tokio::time::sleep_until(started + Duration::from_millis(1200)).await;
     answer_pipe(&mock, &create);
     assert!(futures_util::poll!(&mut call).is_pending());
-    let frames = barrier(&mock).await;
-    assert_eq!(count_register(&frames, "registerfunction", NAMED), 0);
-    assert!(!frames.iter().any(|m| m["function_id"] == NAMED));
-    ack(&mock, true);
     let token = publication(&wait_for_registration(&mock, NAMED, 1).await, NAMED);
+    let frames = barrier(&mock).await;
+    assert!(!frames.iter().any(|m| m["function_id"] == NAMED));
     registered(&mock, NAMED, "mock-ns", token);
     let (result, child) = tokio::join!(
         tokio::time::timeout_at(started + budget + Duration::from_millis(400), &mut call),

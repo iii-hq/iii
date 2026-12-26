@@ -439,12 +439,11 @@ async fn legacy_hello_gets_one_untagged_registration_per_function() {
     shutdown(&iii).await;
 }
 
-/// A call to a function of this worker never reaches the engine before that
-/// function's registration on the connection: neither one queued while
-/// disconnected nor one made before the hello. A call to another function
-/// is not delayed.
+/// No call reaches the engine before the worker's registrations on the
+/// connection: neither one queued while disconnected nor one made before the
+/// hello. The other function can call this worker back.
 #[tokio::test]
-async fn own_function_calls_follow_their_registration() {
+async fn calls_follow_the_registrations() {
     const OWN: &str = "own::target";
     const OTHER: &str = "elsewhere::fn";
     let mock = MockEngine::start().await;
@@ -464,23 +463,16 @@ async fn own_function_calls_follow_their_registration() {
     wait_for_announcement(&mock).await;
     let early = call(OWN, 2);
     let other = call(OTHER, 3);
-    let is_call = |m: &Value, id: &str| m["type"] == "invokefunction" && m["function_id"] == id;
+    let is_call = |m: &Value| {
+        m["type"] == "invokefunction" && (m["function_id"] == OWN || m["function_id"] == OTHER)
+    };
 
-    let before = mock
-        .wait_for(
-            |msgs| msgs.iter().any(|m| is_call(m, OTHER)),
-            Duration::from_secs(5),
-        )
-        .await;
-    assert!(
-        before.iter().any(|m| is_call(m, OTHER)),
-        "a call to another function is not delayed: {before:#?}"
-    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
     let before = barrier(&mock).await;
     hello_with(&mock, Some(PUBLICATION_ENGINE));
     let msgs = mock
         .wait_for(
-            |msgs| msgs.iter().filter(|m| is_call(m, OWN)).count() == 2,
+            |msgs| msgs.iter().filter(|m| is_call(m)).count() == 3,
             Duration::from_secs(5),
         )
         .await;
@@ -491,10 +483,10 @@ async fn own_function_calls_follow_their_registration() {
     let calls: Vec<usize> = msgs
         .iter()
         .enumerate()
-        .filter(|(_, m)| is_call(m, OWN))
+        .filter(|(_, m)| is_call(m))
         .map(|(at, _)| at)
         .collect();
-    assert_eq!(calls.len(), 2, "both calls reach the engine: {msgs:#?}");
+    assert_eq!(calls.len(), 3, "each call reaches the engine: {msgs:#?}");
     assert_eq!(
         count_register(&msgs, "registerfunction", OWN),
         1,
@@ -507,8 +499,8 @@ async fn own_function_calls_follow_their_registration() {
     assert!(
         !before
             .iter()
-            .any(|m| is_call(m, OWN) || m["type"] == "registerfunction"),
-        "nothing of {OWN} before the hello: {before:#?}"
+            .any(|m| is_call(m) || m["type"] == "registerfunction"),
+        "no call and no registration before the hello: {before:#?}"
     );
 
     for task in [queued, early, other] {

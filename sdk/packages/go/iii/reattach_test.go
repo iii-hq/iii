@@ -92,29 +92,6 @@ func TestReconnectSendsReattach(t *testing.T) {
 	}
 }
 
-// A full outbound channel has no receiver once this socket's writer exits.
-func TestReplayReturnsWhenWriterStops(t *testing.T) {
-	c := New("ws://unused")
-	t.Cleanup(func() { _ = c.Close() })
-	for i := 0; i < cap(c.outbound); i++ {
-		c.outbound <- outboundFrame{data: []byte(`{"type":"pong"}`)}
-	}
-	frame := []byte(`{"type":"invokefunction","function_id":"orders::next"}`)
-	c.offline = []offlineFrame{{data: frame}}
-	writerDone := make(chan struct{})
-	replayDone := make(chan struct{})
-	go func() { c.onConnect(writerDone); close(replayDone) }()
-	close(writerDone)
-	select {
-	case <-replayDone:
-	case <-time.After(3 * time.Second):
-		t.Fatal("replay blocked after writer exited")
-	}
-	if len(c.offline) != 1 || string(c.offline[0].data) != string(frame) {
-		t.Fatal("lost unsent offline call")
-	}
-}
-
 func TestCloseCancelsUnpublishedConnection(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})

@@ -205,7 +205,6 @@ func TestPublicationRegistrationWaitsForHello(t *testing.T) {
 				if live.data != nil {
 					t.Fatal("registration before WorkerRegistered")
 				}
-				c.onConnect(nil)
 				voidPolicyOrderCall(t, c, "plain", "", `"open"`)
 				if n := len(c.outbound); n != 0 {
 					t.Fatalf("%d frames before WorkerRegistered", n)

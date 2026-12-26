@@ -25,16 +25,22 @@ export type FunctionRefCallOptions = Omit<
 >
 
 /** Route a reference through the current client, with the current invocation's context. */
-export async function callFunctionRef<I, O>(
+export function callFunctionRef<I, O>(
   ref: PayloadFunctionRef<I, O>,
   payload: NoInfer<I>,
   options?: FunctionRefCallOptions,
 ): Promise<O> {
-  const client = currentClient()
+  let client: ReturnType<typeof currentClient>
+  try {
+    client = currentClient()
+  } catch (error) {
+    return Promise.reject(error)
+  }
   // Resolve in this worker's namespace, even for an id (`engine::`,
   // `configuration::`) that ordinary implicit calls route to `default`.
   const namespace =
     options?.namespace ?? (client as { workerNamespace?: () => string }).workerNamespace?.() ?? 'default'
+  // The client's own promise: it answers for a void call that nobody awaits.
   return client.call<I, O>({
     ...options,
     observer: undefined,

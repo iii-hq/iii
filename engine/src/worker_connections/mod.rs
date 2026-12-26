@@ -7,7 +7,7 @@
 pub mod traits;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     str::FromStr,
     sync::{
         Arc, RwLock as StdRwLock,
@@ -479,17 +479,36 @@ impl WorkerFeatures {
 /// Connection-local delivery IDs. A generation distinguishes a replacement
 /// from the call whose completion or teardown is still unwinding.
 #[derive(Default)]
-pub struct InvocationIndex(std::sync::Mutex<std::collections::HashMap<Uuid, Option<u64>>>);
-impl InvocationIndex {
-    pub(crate) fn lock(
-        &self,
-    ) -> std::sync::MutexGuard<'_, std::collections::HashMap<Uuid, Option<u64>>> {
+pub struct InvocationIndex<T = Option<u64>>(std::sync::Mutex<std::collections::HashMap<Uuid, T>>);
+impl<T> InvocationIndex<T> {
+    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<Uuid, T>> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
     /// Snapshot for diagnostics; no synchronous lock escapes the call.
     pub async fn read(&self) -> HashSet<Uuid> {
         self.lock().keys().copied().collect()
     }
+}
+
+/// The abandoned deliveries that a connection keeps, all of them of observers. 1,024 take less
+/// than 256 kB, and are more than the handlers that one process usually runs past their timeout.
+pub(crate) const MAX_GIVEN_UP: usize = 1024;
+
+/// A delivery that a connection runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Execution {
+    pub generation: Option<u64>,
+    /// It went out with FX limits.
+    pub limited: bool,
+    /// The engine does not wait for its answer any more, and its handler can still run. Only for
+    /// an id that the engine made, as for an observer: an id of the caller stays in use.
+    pub abandoned: bool,
+    /// The calls in the name of its handler, from any connection, that had FX limits and came to
+    /// this connection. Late code of such a call names the same parent as a function that the
+    /// worker calls itself.
+    pub limited_below: u32,
+    /// The delivery, with its generation, whose `limited_below` counts this one.
+    pub above: Option<(Uuid, Option<u64>)>,
 }
 
 #[derive(Default)]
@@ -541,7 +560,9 @@ pub struct WorkerConnection {
     pending_requests: Arc<std::sync::Mutex<PendingRequests>>,
     /// Deliveries actually sent to this connection, including calls whose caller left.
     /// Mutate under the pending index lock, always acquired first.
-    pub(crate) executions: Arc<InvocationIndex>,
+    pub(crate) executions: Arc<InvocationIndex<Execution>>,
+    /// The abandoned `executions`, oldest first. Lock it after them.
+    given_up: Arc<std::sync::Mutex<VecDeque<Uuid>>>,
     pub runtime: Option<String>,
     pub version: Option<String>,
     pub connected_at: Timestamp,
@@ -668,6 +689,7 @@ impl WorkerConnection {
             invocations: Arc::default(),
             pending_requests: Arc::default(),
             executions: Arc::default(),
+            given_up: Arc::default(),
             function_ids: Arc::new(RwLock::new(HashSet::new())),
             external_function_ids: Arc::new(RwLock::new(HashSet::new())),
             runtime: None,
@@ -718,6 +740,7 @@ impl WorkerConnection {
             invocations: Arc::default(),
             pending_requests: Arc::default(),
             executions: Arc::default(),
+            given_up: Arc::default(),
             function_ids: Arc::new(RwLock::new(HashSet::new())),
             external_function_ids: Arc::new(RwLock::new(HashSet::new())),
             runtime: None,
@@ -821,13 +844,17 @@ impl WorkerConnection {
     pub async fn add_invocation(&self, invocation_id: Uuid) {
         let mut pending = self.invocations.lock();
         pending.insert(invocation_id, None);
-        self.executions.lock().insert(invocation_id, None);
+        self.executions
+            .lock()
+            .insert(invocation_id, Execution::default());
     }
 
     /// Forgets `invocation_id`; `true` when it was this connection's.
     pub async fn remove_invocation(&self, invocation_id: &Uuid) -> bool {
         let mut ids = self.invocations.lock();
-        let removed = self.executions.lock().remove(invocation_id).is_some();
+        let removed = self
+            .forget_execution(&mut self.executions.lock(), invocation_id)
+            .is_some();
         ids.remove(invocation_id);
         self.forget_inflight_depth(invocation_id);
         removed
@@ -846,13 +873,73 @@ impl WorkerConnection {
         }
     }
 
-    pub(crate) fn forget_execution_generation(&self, id: &Uuid, generation: u64) {
+    /// Takes a delivery out of `executions`: its handler ended.
+    pub(crate) fn forget_execution(
+        &self,
+        executions: &mut HashMap<Uuid, Execution>,
+        id: &Uuid,
+    ) -> Option<Execution> {
+        let execution = executions.remove(id)?;
+        if execution.abandoned {
+            self.lock_given_up().retain(|known| known != id);
+        }
+        Some(execution)
+    }
+
+    /// Takes out a delivery whose frame was not sent: its handler never ran.
+    pub(crate) fn unsent_execution(&self, id: &Uuid) -> Option<Execution> {
+        let mut executions = self.executions.lock();
+        let execution = self.forget_execution(&mut executions, id)?;
+        if let Some((above, generation)) = execution.above
+            && let Some(above) = executions.get_mut(&above)
+            && above.generation == generation
+        {
+            above.limited_below = above.limited_below.saturating_sub(1);
+        }
+        Some(execution)
+    }
+
+    fn lock_given_up(&self) -> std::sync::MutexGuard<'_, VecDeque<Uuid>> {
+        self.given_up.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The engine stops waiting for this delivery. It stays known until its handler answers or
+    /// the connection ends, because the handler can still make calls: the last
+    /// [`MAX_GIVEN_UP`] of them.
+    pub(crate) fn abandon_execution(&self, id: &Uuid, generation: u64) {
         let _ids = self.invocations.lock();
         let mut executions = self.executions.lock();
-        if executions.get(id) == Some(&Some(generation)) {
-            executions.remove(id);
+        if let Some(execution) = executions.get_mut(id)
+            && execution.generation == Some(generation)
+            && !std::mem::replace(&mut execution.abandoned, true)
+        {
             self.forget_inflight_depth(id);
+            let mut given_up = self.lock_given_up();
+            given_up.push_back(*id);
+            if given_up.len() > MAX_GIVEN_UP
+                && let Some(oldest) = given_up.pop_front()
+            {
+                executions.remove(&oldest);
+            }
         }
+    }
+
+    /// Whether the delivery that `caller` names went out with FX limits. `None`: this connection
+    /// runs no such delivery. The SDK writes `caller`, so only this record gives the answer.
+    ///
+    /// A function that the worker calls itself, in process, has an id of the SDK: its parent is
+    /// the delivery.
+    pub(crate) fn runs_with_limits(&self, caller: &crate::protocol::Caller) -> Option<bool> {
+        let parse = |id: Option<&str>| Uuid::parse_str(id?).ok();
+        let executions = self.executions.lock();
+        let running = |id: Option<Uuid>| executions.get(&id?);
+        if let Some(execution) = running(parse(caller.invocation_id.as_deref())) {
+            return Some(execution.limited);
+        }
+        let parent = caller.parent.as_ref()?.invocation_id.as_deref();
+        running(parse(parent))
+            .filter(|e| e.limited || e.limited_below == 0)
+            .map(|e| e.limited)
     }
 
     /// Records that `invocation_id`, forwarded to this connection, runs at
@@ -1123,14 +1210,18 @@ mod tests {
         let worker = WorkerConnection::new(tx);
         let id = Uuid::new_v4();
         worker.invocations.lock().insert(id, Some(3));
-        worker.executions.lock().insert(id, Some(2));
+        let running = Execution {
+            generation: Some(2),
+            ..Execution::default()
+        };
+        worker.executions.lock().insert(id, running);
         worker.remember_inflight_depth(id, 4);
 
-        worker.forget_execution_generation(&id, 1);
-        assert_eq!(worker.executions.lock().get(&id), Some(&Some(2)));
+        worker.abandon_execution(&id, 1);
+        assert_eq!(worker.executions.lock().get(&id), Some(&running));
         assert_eq!(worker.inflight_depth(), Some(4));
-        worker.forget_execution_generation(&id, 2);
-        assert!(!worker.executions.lock().contains_key(&id));
+        worker.abandon_execution(&id, 2);
+        assert!(worker.executions.lock().get(&id).unwrap().abandoned);
         assert_eq!(worker.inflight_depth(), None);
         assert_eq!(worker.invocations.lock().get(&id), Some(&Some(3)));
     }
