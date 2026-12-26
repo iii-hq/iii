@@ -41,7 +41,7 @@ import {
 } from './errors'
 import { compileFilter, FilterError } from './filter'
 import { forgetDefinitions, registerDefinitions } from './fn'
-import { FX_ENV, type FxOptions, type FxRegistration, parseFunctionBound, parseFxEnv, parseFxOptions } from './fx-env'
+import { FX_ENV, type FxOptions, type FxRegistration, parseFxEnv, parseFxOptions, refuseBound } from './fx-env'
 import {
   DEFAULT_BRIDGE_RECONNECTION_CONFIG,
   DEFAULT_INVOCATION_TIMEOUT_MS,
@@ -697,16 +697,9 @@ class Sdk implements IIIClient {
 
     // `localDispatch` and `tracePayloads` are this SDK's alone; `private: false`
     // and `observable: true` are the defaults and are not sent.
-    const {
-      localDispatch,
-      tracePayloads,
-      private: isPrivate,
-      observable,
-      bound: givenBound,
-      ...wireOptions
-    } = options ?? {}
+    const { localDispatch, tracePayloads, private: isPrivate, observable, ...wireOptions } = options ?? {}
     const traceRule = tracePayloadsRule(tracePayloads)
-    const bound = parseFunctionBound(givenBound)
+    refuseBound((options as { bound?: unknown } | undefined)?.bound)
     // iii fx: a schema of the options wins; else the one of `interface.json`.
     const schemas = this.interface.schemas(functionId)
     const registration = {
@@ -742,9 +735,9 @@ class Sdk implements IIIClient {
     )
     // Never accept a wire identity from caller options (including a custom toJSON).
     delete fullMessage.publication_id
-    const retainedBound = bound ?? parseFunctionBound(fullMessage.bound)
-    if (retainedBound !== undefined) fullMessage.bound = retainedBound
-    const requiresFunctionPolicy = retainedBound !== undefined || hasPayloadFunctionRef(fullMessage.request_format)
+    // On the message as it goes out: `toJSON` of the options can add a key too.
+    refuseBound((fullMessage as { bound?: unknown }).bound)
+    const requiresFunctionPolicy = hasPayloadFunctionRef(fullMessage.request_format)
     // The engine refuses a policy on an HTTP invocation; fail here, not in the logs.
     if (!isHandler && requiresFunctionPolicy) {
       throw new Error('Function policy is not supported for external HTTP invocations')
@@ -1910,7 +1903,7 @@ class Sdk implements IIIClient {
   }
 
   /**
-   * This worker's function of that id, when it has a bound or a marked schema:
+   * This worker's function of that id, when it has a marked schema:
    * a call of it waits for its registration. A call of any other function,
    * this worker's too, goes to the engine as it is, and the engine answers.
    */

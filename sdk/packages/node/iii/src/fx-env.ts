@@ -32,9 +32,6 @@ export type FxTier = {
   unknown?: FxGrant
 }
 
-/** A built-in or assigned tier name, or an inline limit with an explicit grade. */
-export type FxFunctionBound = string | Omit<FxTier, 'name'>
-
 /** Programmatic FX registration. Only `III_FX` can supply a ceiling. */
 export type FxOptions = {
   /** A nonempty list of tiers with distinct names. */
@@ -126,17 +123,15 @@ function parseScope(value: Record<string, unknown>, path: string): Omit<FxTier, 
   return scope
 }
 
-/** Validate and copy a function bound. Only the engine resolves assigned tier names. */
-export function parseFunctionBound(value: unknown): FxFunctionBound | undefined {
-  if (value === undefined) return undefined
-  if (typeof value === 'string' && NAME.test(value)) return value
-  if (!isObject(value)) throw new Error('bound must be a tier name or an object with grade and effects')
-  for (const key of Reflect.ownKeys(value)) {
-    if (key !== 'grade' && key !== 'effects' && key !== 'unknown') {
-      throw new Error('bound has an unknown key: only grade, effects and unknown are allowed')
-    }
-  }
-  return parseScope(value, 'bound')
+/**
+ * Refuses `bound`, which only a caller without types can pass: a limit that the
+ * author asked for is never dropped in silence.
+ */
+export function refuseBound(bound: unknown): void {
+  if (bound === undefined) return
+  throw new Error(
+    'the option `bound` is not supported: `fx.tiers` in worker-compose.yaml limits what the calls of a worker may do',
+  )
 }
 
 // Build fresh tiers and grants as we validate; no caller-owned values are retained.

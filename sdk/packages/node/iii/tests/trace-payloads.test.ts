@@ -48,7 +48,7 @@ await bridgeIII.shutdown()
 
 vi.resetModules()
 const fake = await import('./observe-fake-engine')
-const { fn, registerWorker } = await import('../src/index')
+const { fn, functionRefSchema, registerWorker } = await import('../src/index')
 const { recordsPayloads } = await import('../src/trace-payloads')
 const { functionRegistered, invokeFunction, observerInfo, reportedItems, resultOf, settle } = fake
 
@@ -334,7 +334,7 @@ describe('tracePayloads', () => {
   })
 })
 
-describe('tracePayloads of `fn` and of a bound function', () => {
+describe('tracePayloads of `fn` and of a function with a marked schema', () => {
   it('applies to a function that `fn` defines, a predicate too', async () => {
     const define = (function_id: string, options: FnOptions) => fn(echo, { ...options, function_id })
     const before = [
@@ -366,21 +366,25 @@ describe('tracePayloads of `fn` and of a bound function', () => {
     }
   })
 
-  it('applies to a bound function, whose calls always go through the engine', async () => {
+  it('applies to a function with a marked schema, whose calls always go through the engine', async () => {
     sdk = registerWorker('ws://trace-payloads.test', { otel: { enabled: false }, enableMetricsReporting: false })
     socket = fake.lastSocket()
     socket.open([...fake.ENGINE_FEATURES, 'fx.context.v1', 'fx.function-policy.v1', 'fx.publication.v1'])
-    sdk.registerFunction('tp::bound', echo, { bound: 'read-only', tracePayloads: byDb })
-    socket.accept('tp::bound')
+    sdk.registerFunction('tp::marked', echo, { request_format: functionRefSchema(), tracePayloads: byDb })
+    socket.accept('tp::marked')
     await settle()
-    const publication_id = socket.publicationId('tp::bound')
+    const publication_id = socket.publicationId('tp::marked')
     for (const db of ['public', 'private']) {
-      const invocation_id = `bound-${db}`
-      socket.deliver({ ...invokeFunction('tp::bound', { db }, { invocation_id }), publication_id, fx_context: 'ref-1' })
+      const invocation_id = `marked-${db}`
+      socket.deliver({
+        ...invokeFunction('tp::marked', { db }, { invocation_id }),
+        publication_id,
+        fx_context: 'ref-1',
+      })
       await settle()
       expect(resultOf(socket, invocation_id)?.result).toEqual({ db })
     }
-    expect(payloadEvents('tp::bound')).toEqual([{ input: '{"db":"public"}', output: true }, NONE])
+    expect(payloadEvents('tp::marked')).toEqual([{ input: '{"db":"public"}', output: true }, NONE])
   })
 
   it('asks a predicate inside the invocation scope: what it calls keeps the limits of the call', async () => {

@@ -117,6 +117,12 @@ impl<I, O> JsonSchema for PayloadFunctionRef<I, O> {
     }
 }
 
+/// The smallest request schema with a reference.
+#[cfg(test)]
+pub(crate) fn marked_schema() -> Value {
+    serde_json::json!({ MARKER: true })
+}
+
 /// Find declarations at schema positions, not in annotations or among property
 /// names. Walk even unsupported applicators: only the engine validates which
 /// marked shapes can be safely interpreted.

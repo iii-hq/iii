@@ -41,7 +41,7 @@ from . import _wire_json
 from . import streams as _streams
 from ._channels import resolve_headers
 from ._fn import attach
-from ._fx_env import BOUND_UNSET, FX_ENV, WorkerFx, parse_fx_env, parse_fx_option
+from ._fx_env import FX_ENV, WorkerFx, parse_fx_env, parse_fx_option
 from ._interface import Interface
 from .errors import (
     InvocationError,
@@ -58,7 +58,6 @@ from .iii_constants import (
     DEFAULT_RECONNECTION_CONFIG,
     MAX_QUEUE_SIZE,
     ConnectionStateCallback,
-    FxFunctionBound,
     IIIConnectionState,
     InitOptions,
 )
@@ -2830,7 +2829,6 @@ class III:
         observable: bool = True,
         local_dispatch: bool = True,
         trace_payloads: bool | Callable[[Any], bool] = True,
-        bound: FxFunctionBound = BOUND_UNSET,
     ) -> FunctionRef:
         """Register a function with the engine.
 
@@ -2933,10 +2931,8 @@ class III:
                 input. It stays on this worker (the engine never sees it), and
                 has no effect on an ``HttpInvocationConfig`` function, which
                 runs no handler here.
-            bound: A built-in or assigned FX tier name, or an inline policy
-                with explicit ``grade`` and ``effects``. Omit for no bound.
 
-        Functions with a bound or an explicit payload function reference in
+        Functions with an explicit payload function reference in
         their request schema always route through the engine. They stay
         unregistered until the current connection advertises
         ``fx.function-policy.v1``.
@@ -3026,7 +3022,6 @@ class III:
         effects, effects_warning = self._interface.effects(function_id)
         if effects_warning:
             log.warning(effects_warning)
-        bound_field: dict[str, Any] = {} if bound is BOUND_UNSET else {"bound": bound}
         msg = RegisterFunctionMessage(
             id=func.id,
             invocation=handler_or_invocation if isinstance(handler_or_invocation, HttpInvocationConfig) else None,
@@ -3038,7 +3033,6 @@ class III:
             private=True if private else None,
             observable=None if observable else False,
             effects=effects,
-            **bound_field,
         )
         # Isolate retained JSON fields from later caller mutations.
         msg = msg.model_copy(deep=True)
@@ -3048,7 +3042,7 @@ class III:
         needs_v2 = resolved_args_format is not None or private or not observable
         # Inspect JSON arrays and aliases as the engine receives them. A Python
         # tuple under a schema applicator has the same wire form as a list.
-        needs_fx_function_policy = msg.bound is not None or (
+        needs_fx_function_policy = (
             msg.request_format is not None and has_function_ref(
                 msg.model_dump(
                     mode="json", by_alias=True, exclude_none=True, include={"request_format"},

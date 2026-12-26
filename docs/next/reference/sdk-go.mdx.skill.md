@@ -12,17 +12,14 @@
 go get github.com/iii-hq/iii/sdk/packages/go/iii@latest
 ```
 
-## Function bounds and payload references
-
-Use `FnWithBound(handler, NamedFnBound("read-only"), options)` or pass an `InlineFnBound` with
-explicit `Grade` and `Effects`. `Fn` still accepts `...RegisterFunctionOptions`. Policy-bearing
-registrations wait for engine support on each connection and do not use local dispatch.
+## Payload function references
 
 `PayloadFunctionRef[I, O]` is the typed function ID for a payload field. It serializes as a
 string and emits the request schema marker through the SDK's schema reflector.
-`reference.Call(ctx, input)` routes with the current client and invocation context; the existing
-`FunctionRef` registration handle is unchanged. See
-[function bounds and payload references](./engine-protocol#function-bounds-and-payload-references).
+`reference.Call(ctx, input)` routes with the current client and invocation context. `FunctionRef` is
+a registration handle, not a payload reference. A function with a marked schema waits for engine
+support on each connection and does not use local dispatch. See
+[payload function references](./engine-protocol#payload-function-references).
 
 ## Initialization
 

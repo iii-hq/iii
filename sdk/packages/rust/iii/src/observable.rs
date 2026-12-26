@@ -876,7 +876,7 @@ pub(crate) struct FunctionEntry {
     pub(crate) id: String,
     /// Declares `args_format`, `private` or `observable: false`.
     declares_v2: bool,
-    /// Carries an FX bound or a payload reference schema declaration.
+    /// Carries a payload reference schema declaration.
     pub(crate) function_policy: bool,
     /// Has a handler here and was not registered with `local_dispatch(false)`.
     wants_local: bool,

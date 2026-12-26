@@ -10,10 +10,9 @@ import re
 from copy import deepcopy
 from typing import Any, Callable, NoReturn, TypedDict, cast
 
-from .iii_constants import FxFunctionBound, FxInlineBound, FxTier
+from .iii_constants import FxTier
 
 FX_ENV = "III_FX"
-BOUND_UNSET: Any = object()
 
 # Policy tiers can demand higher grades, but cannot award them as a ceiling.
 _CEILING_GRADES = ("unknown", "self-declared", "declared", "confirmed")
@@ -90,17 +89,6 @@ def _validate_policy(policy: dict[str, Any], path: str) -> None:
             raise ValueError(f'{path} "effects" has an unknown key {key!r}')
     if "unknown" in policy:
         _validate_grant(policy["unknown"], f'{path} "unknown"', _FUNCTION_ID.fullmatch)
-
-
-def parse_function_bound(value: object) -> FxFunctionBound:
-    """Snapshot a strict inline policy or a tier name resolved by the engine."""
-    if isinstance(value, str) and _NAME.fullmatch(value) is not None:
-        return value
-    required = {"grade", "effects"}
-    if not isinstance(value, dict) or not required <= value.keys() <= required | {"unknown"}:
-        raise ValueError('bound must be a tier name or an object with "grade", "effects" and optionally "unknown"')
-    _validate_policy(value, "bound")
-    return deepcopy(cast(FxInlineBound, value))
 
 
 def _parse_tiers(value: object, path: str) -> list[FxTier]:

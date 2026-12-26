@@ -334,9 +334,9 @@ func TestTracePayloadsRule(t *testing.T) {
 	}
 }
 
-// Fn and FnWithBound take the same two options: they reach each client of the process,
-// and Fn refuses a definition that sets both. The calls of a bound function all go
-// through the engine.
+// Fn takes the same two options: they reach each client of the process, and Fn refuses
+// a definition that sets both. The calls of a function with a marked request schema all
+// go through the engine.
 func TestFnTakesTheTracePayloadsOptions(t *testing.T) {
 	isolateFns(t, "")
 	echo := func(_ context.Context, req json.RawMessage) (json.RawMessage, error) { return req, nil }
@@ -351,9 +351,10 @@ func TestFnTakesTheTracePayloadsOptions(t *testing.T) {
 	Fn(echo, off)
 	keep = true // the definition keeps the value that it was given
 	Fn(echo, when)
-	bound := opts("tp::bound")
-	bound.TracePayloadsWhen = byDB
-	FnWithBound(echo, NamedFnBound("read-only"), bound)
+	marked := opts("tp::marked")
+	marked.TracePayloadsWhen = byDB
+	marked.RequestFormat = json.RawMessage(`{"type":"object","properties":{"done":{"type":"string","x-iii-function-ref":true}}}`)
+	Fn(echo, marked)
 	both := opts("tp::fn-both")
 	both.TracePayloads, both.TracePayloadsWhen = &keep, byDB
 	if got := fnPanic(func() { Fn(echo, both) }); !strings.Contains(got, "at most one of TracePayloads and TracePayloadsWhen") {
@@ -364,12 +365,12 @@ func TestFnTakesTheTracePayloadsOptions(t *testing.T) {
 	fe.setFeatures(FeatureObserveV1, FeatureObserveV2, FeatureLocalDispatchV1, featureFXContext, featureFXFunctionPolicy, featureFXPublication)
 	e := newOtelEngine(t, fe.m.handle)
 	c := e.connect(t, WithName("observe-test"), otelOn(OtelConfig{}))
-	for _, id := range []string{"tp::fn-off", "tp::fn-when", "tp::bound"} {
+	for _, id := range []string{"tp::fn-off", "tp::fn-when", "tp::marked"} {
 		waitUntil(t, "mock confirmed "+id, func() bool {
 			f, ok := c.observeByID.Load(id)
 			return ok && f.(*functionObservers).syncedOn(c.currentEpoch())
 		})
-		if _, _, local := c.localTarget(id, "default"); local != (id != "tp::bound") {
+		if _, _, local := c.localTarget(id, "default"); local != (id != "tp::marked") {
 			t.Fatalf("local target for %s = %t", id, local)
 		}
 		for _, data := range []string{`{"db":"public"}`, `{"db":"private"}`} {
@@ -378,7 +379,7 @@ func TestFnTakesTheTracePayloadsOptions(t *testing.T) {
 			if res := fe.waitResult(invocation); res.Error != nil || string(res.Result) != data {
 				t.Fatalf("%s answered %s %+v", id, res.Result, res.Error)
 			}
-			if id == "tp::bound" {
+			if id == "tp::marked" {
 				continue
 			}
 			if out := call(t, c, CallRequest{FunctionID: id, Payload: json.RawMessage(data)}); string(out) != data {
@@ -386,7 +387,7 @@ func TestFnTakesTheTracePayloadsOptions(t *testing.T) {
 			}
 		}
 	}
-	for id, want := range map[string]struct{ calls, recorded int }{"tp::fn-off": {4, 0}, "tp::fn-when": {4, 2}, "tp::bound": {2, 1}} {
+	for id, want := range map[string]struct{ calls, recorded int }{"tp::fn-off": {4, 0}, "tp::fn-when": {4, 2}, "tp::marked": {2, 1}} {
 		recorded := 0
 		for _, got := range waitPayloads(t, e.oc, id, want.calls) {
 			if got != (payloadEvents{}) {

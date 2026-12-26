@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { afterEach, expect, it, vi } from 'vitest'
 import publication from '../../../../fixtures/fx/publication-v1.json'
-import type { FxFunctionBound, IIIClient, PayloadFunctionRef } from '../src/index'
+import type { IIIClient, PayloadFunctionRef } from '../src/index'
 import type { FakeSocket } from './observe-fake-engine'
 
 vi.mock('ws', async () => (await import('./observe-fake-engine')).wsModule())
@@ -25,6 +25,8 @@ let fixtureDir: string | undefined
 
 const handler = () => null
 const plain = { type: 'string' } as const
+// A marked schema: its definition waits for the engine's policy support.
+const policy = () => ({ request_format: functionRefSchema() })
 const regs = (socket: FakeSocket) => socket.framesOf('registerfunction')
 const ids = (socket: FakeSocket) => regs(socket).map((frame) => frame.id)
 const calls = (socket: FakeSocket) =>
@@ -54,21 +56,19 @@ afterEach(async () => {
   vi.useRealTimers()
 })
 
-it('retains fn bounds and wire schemas across supported, downgraded, and upgraded sockets', async () => {
+it('retains fn wire schemas across supported, downgraded, and upgraded sockets', async () => {
   fake.fakeClock()
   const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-  const bound = { grade: 'declared', effects: { read: ['orders'] }, unknown: ['orders::get'] } satisfies FxFunctionBound
   const schema = {
     type: 'object' as const,
     properties: { callback: { $ref: '#/$defs/callback' } },
     $defs: { callback: functionRefSchema() },
     required: ['callback'],
   }
-  const ref = fn(handler, { function_id: 'orders::bounded', bound, request_format: schema })
+  const ref = fn(handler, { function_id: 'orders::marked', request_format: schema })
   definitions.push(ref)
-  expect(ref.id).toBe('orders::bounded')
+  expect(ref.id).toBe('orders::marked')
   expect(ref.onObserverAdded(null)).toBe(ref)
-  bound.effects.read[0] = 'changed-before-client'
   schema.$defs.callback.type = 'number' as 'string'
 
   const { sdk, socket } = worker()
@@ -77,10 +77,8 @@ it('retains fn bounds and wire schemas across supported, downgraded, and upgrade
   expect(ids(socket)).toEqual([])
   acknowledge(socket, supported)
   const snapshot = regs(socket).find((frame) => frame.id === ref.id)!
-  expect(regs(socket).find((frame) => frame.id === 'orders::ordinary')).not.toHaveProperty('bound')
   expect(snapshot).toMatchObject({
     id: ref.id,
-    bound: { grade: 'declared', effects: { read: ['orders'] }, unknown: ['orders::get'] },
     request_format: { $defs: { callback: { type: 'string', 'x-iii-function-ref': true } }, required: ['callback'] },
   })
   expect(socket.framesOf('invokefunction')[0].data).toMatchObject({ features: expect.arrayContaining([CONTEXT]) })
@@ -114,7 +112,7 @@ it('gates late registrations, even for unsupported marked schema shapes, and kee
   const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
   const { sdk, socket } = worker()
   socket.open('legacy')
-  sdk.registerFunction('orders::named', handler, { bound: 'read-only' })
+  sdk.registerFunction('orders::named', handler, policy())
   sdk.registerFunction('orders::root-ref', handler, { request_format: functionRefSchema() })
   sdk.registerFunction('orders::unsafe-shape', handler, {
     request_format: { oneOf: [plain, { $ref: 'https://schema.invalid/ref', ...functionRefSchema() }] },
@@ -127,7 +125,7 @@ it('gates late registrations, even for unsupported marked schema shapes, and kee
       default: { 'x-iii-function-ref': true },
     },
   })
-  const cancelled = sdk.registerFunction('orders::cancelled', handler, { bound: 'enforced' })
+  const cancelled = sdk.registerFunction('orders::cancelled', handler, policy())
   cancelled.unregister()
   expect(socket.framesOf('unregisterfunction')).toEqual([])
   expect(ids(socket)).toEqual(['orders::response-only', 'orders::data-key'])
@@ -137,12 +135,12 @@ it('gates late registrations, even for unsupported marked schema shapes, and kee
 it('requires both capabilities when an observer hook also needs observe.v2', () => {
   vi.spyOn(console, 'warn').mockImplementation(() => undefined)
   const { sdk, socket } = worker()
-  const ref = sdk.registerFunction('orders::combined', handler, { bound: 'enforced' })
+  const ref = sdk.registerFunction('orders::combined', handler, policy())
   ref.onObservationMatch(() => true)
   socket.open([POLICY, CONTEXT, publication.feature, 'observe.v1'])
   expect(regs(socket)).toEqual([])
   ref.onObservationMatch(null)
-  expect(regs(socket)).toEqual([expect.objectContaining({ id: ref.id, bound: 'enforced' })])
+  expect(regs(socket)).toEqual([expect.objectContaining({ id: ref.id, ...policy() })])
 })
 
 it('detects policy in the final request schema while explicit plain options still take precedence', () => {
@@ -177,26 +175,18 @@ it('detects policy in the final request schema while explicit plain options stil
   })
 })
 
-it.each([
-  null,
-  '',
-  {},
-  { effects: {} },
-  { grade: 'declared' },
-  { grade: 'unknown', effects: {} },
-  { grade: 'declared', effects: {}, name: 'read-only' },
-  { grade: 'declared', effects: null },
-  { grade: 'declared', effects: { io: false } },
-  { grade: 'declared', effects: {}, unknown: null },
-])('rejects a malformed bound before retaining it: %j', (bound) => {
+it('refuses the removed `bound` option of an untyped caller before it reaches the wire', () => {
   const { sdk, socket } = worker()
   socket.open(supported)
-  const options = { bound: bound as FxFunctionBound }
-  expect(() => fn(handler, { function_id: 'orders::invalid', ...options })).toThrow(/bound/)
-  expect(() => sdk.registerFunction('orders::invalid', handler, options)).toThrow(/bound/)
+  const message = /`bound` is not supported.*worker-compose\.yaml/
+  const toJSON = () => ({ bound: 'read-only' })
+  for (const options of [{ bound: 'read-only' }, { bound: null }, { metadata: {}, toJSON }] as object[]) {
+    expect(() => sdk.registerFunction('orders::limited', handler, options)).toThrow(message)
+    expect(() => fn(handler, { ...options, function_id: 'orders::limited' })).toThrow(message)
+  }
   expect(regs(socket)).toEqual([])
-  sdk.registerFunction('orders::invalid', handler, { bound: { grade: 'declared', effects: {} } })
-  expect(regs(socket)[0].bound).toEqual({ grade: 'declared', effects: {} })
+  sdk.registerFunction('orders::limited', handler)
+  expect(ids(socket)).toEqual(['orders::limited'])
 })
 
 it('keeps the connection and ordinary handlers alive after the engine refuses policy', async () => {
@@ -204,8 +194,7 @@ it('keeps the connection and ordinary handlers alive after the engine refuses po
   const { sdk, socket } = worker()
   socket.open(supported)
   const unresolved = vi.fn(handler)
-  sdk.registerFunction('orders::unassigned', unresolved, { bound: 'not-assigned' })
-  expect(regs(socket)[0].bound).toBe('not-assigned')
+  sdk.registerFunction('orders::unassigned', unresolved, policy())
   socket.deliver({
     type: 'registrationrejected',
     code: 'INVALID_FUNCTION_POLICY',
@@ -311,11 +300,10 @@ it('resolves a payload reference to an engine or configuration function in the w
   ])
 })
 
-it('refuses an HTTP invocation with a bound or a marked request schema at registration', () => {
+it('refuses an HTTP invocation with a marked request schema at registration', () => {
   const { sdk, socket } = worker()
   const invocation = { url: 'http://127.0.0.1:0/unused' }
   const message = 'Function policy is not supported for external HTTP invocations'
-  expect(() => sdk.registerFunction('orders::http-bound', invocation, { bound: 'read-only' })).toThrow(message)
   expect(() =>
     sdk.registerFunction('orders::http-marked', invocation, {
       request_format: { type: 'object', properties: { ref: functionRefSchema() } },
@@ -398,8 +386,8 @@ it('does not let old capabilities or a failed registration write release a self-
   fake.fakeClock()
   vi.spyOn(console, 'error').mockImplementation(() => undefined)
   const { sdk, socket } = worker()
-  const function_id = 'orders::bounded'
-  sdk.registerFunction(function_id, handler, { bound: 'read-only' })
+  const function_id = 'orders::policy'
+  sdk.registerFunction(function_id, handler, policy())
   socket.open(supported)
   socket.accept(function_id)
   socket.drop()
@@ -441,8 +429,8 @@ it('refuses owned policy calls on downgrade without sending them or replaying th
   vi.spyOn(console, 'warn').mockImplementation(() => undefined)
   const { sdk, socket } = worker()
   const target = vi.fn(handler)
-  const function_id = 'orders::bounded'
-  sdk.registerFunction(function_id, target, { bound: 'read-only' })
+  const function_id = 'orders::policy'
+  sdk.registerFunction(function_id, target, policy())
   const request = { function_id, payload: null }
   const before = expect(sdk.call(request)).rejects.toMatchObject({ code: 'UNSUPPORTED', function_id })
   socket.open([...fake.ENGINE_FEATURES, CONTEXT])
@@ -462,8 +450,8 @@ it('refuses owned policy calls on downgrade without sending them or replaying th
 it('bounds held calls and never sends timed-out, unregistered, or shutdown calls', async () => {
   fake.fakeClock()
   const { sdk, socket } = worker()
-  const function_id = 'orders::bounded'
-  const ref = sdk.registerFunction(function_id, handler, { bound: 'read-only' })
+  const function_id = 'orders::policy'
+  const ref = sdk.registerFunction(function_id, handler, policy())
   const request = { function_id, payload: null }
   const timedOut = Promise.allSettled(Array.from({ length: 256 }, () => sdk.call({ ...request, timeoutMs: 10 })))
   await expect(sdk.call(request)).rejects.toMatchObject({ code: 'QUEUE_FULL' })
@@ -480,7 +468,7 @@ it('bounds held calls and never sends timed-out, unregistered, or shutdown calls
   expect(calls(socket)).toEqual([])
 
   const pending = worker()
-  pending.sdk.registerFunction(function_id, handler, { bound: 'read-only' })
+  pending.sdk.registerFunction(function_id, handler, policy())
   const shutdown = expect(pending.sdk.call(request)).rejects.toThrow('iii is shutting down')
   await pending.sdk.shutdown()
   await shutdown
@@ -506,8 +494,8 @@ it.each([
   vi.spyOn(console, 'error').mockImplementation(() => undefined)
   const { sdk, socket } = worker()
   socket.open(supported)
-  const function_id = 'orders::bounded'
-  sdk.registerFunction(function_id, handler, { bound: 'read-only' })
+  const function_id = 'orders::policy'
+  sdk.registerFunction(function_id, handler, policy())
   const pending = expect(sdk.call({ function_id, payload: null })).rejects.toMatchObject({ code, function_id })
   refuse(socket, function_id, code)
   await pending
@@ -525,10 +513,10 @@ it.each([
   const { sdk, socket } = worker()
   socket.open(supported)
   const function_id = 'orders::reused'
-  const old = sdk.registerFunction(function_id, handler, reply === 'ordinary ack' ? {} : { bound: 'read-only' })
+  const old = sdk.registerFunction(function_id, handler, reply === 'ordinary ack' ? {} : policy())
   const previous = socket.publicationId(function_id)
   old.unregister()
-  sdk.registerFunction(function_id, handler, { bound: 'enforced' })
+  sdk.registerFunction(function_id, handler, policy())
   const call = sdk.call({ function_id, payload: 'new', action: CallAction.Void() })
   socket.deliver(reply === 'rejection'
     ? { type: 'registrationrejected', code: 'FUNCTION_NAMESPACE_CONFLICT', namespace: 'default', function_id, publication_id: previous }
@@ -559,7 +547,7 @@ it('publishes the replacement without a prior HTTP success receipt on the same s
   }
   expect(internal.publications.size).toBe(0)
   expect(internal.effectiveFunctions.size).toBe(0)
-  sdk.registerFunction(function_id, handler, { bound: 'read-only' })
+  sdk.registerFunction(function_id, handler, policy())
   const request = { function_id, payload: null, action: CallAction.Void() }
   const live = sdk.call(request)
   expect(ids(socket)).toHaveLength(9)
@@ -612,7 +600,7 @@ it('does not send a policy call to a replacement installed while its pipe was be
   const { sdk, socket } = worker()
   socket.open(supported)
   const function_id = 'orders::stream'
-  const old = sdk.registerFunction(function_id, handler, { bound: 'read-only' })
+  const old = sdk.registerFunction(function_id, handler, policy())
   socket.accept(function_id)
   const source = Readable.from(['not sent'])
   const result = expect(sdk.call({ function_id, payload: source })).rejects.toMatchObject({
@@ -648,7 +636,7 @@ it('releases both forwarded ends when a held invocation is refused without being
   const { sdk, socket } = worker()
   socket.open(supported)
   const function_id = 'orders::stream'
-  sdk.registerFunction(function_id, handler, { bound: 'read-only' })
+  sdk.registerFunction(function_id, handler, policy())
   const binding = { wsBase: 'ws://function-policy.test' }
   const source = inputFromRef({ direction: 'read', channel_id: 'read-end', access_key: 'r' }, binding)
   const sink = outputFromRef({ direction: 'write', channel_id: 'write-end', access_key: 'w' }, binding)
@@ -679,8 +667,8 @@ it('waits for a tracked void write callback, fails without replay, and leaves or
   vi.spyOn(console, 'error').mockImplementation(() => undefined)
   const { sdk, socket } = worker()
   socket.open(supported)
-  const function_id = 'orders::bounded'
-  sdk.registerFunction(function_id, handler, { bound: 'read-only' })
+  const function_id = 'orders::policy'
+  sdk.registerFunction(function_id, handler, policy())
   const callbacks: Array<(error?: Error | null) => void> = []
   vi.spyOn(socket, 'send').mockImplementation((data, cb) => {
     socket.sent.push(String(data))
@@ -712,8 +700,8 @@ it.each(['success', 'failed fragment'])('tracks every fragment of a void write: 
   vi.spyOn(console, 'error').mockImplementation(() => undefined)
   const { sdk, socket } = worker()
   socket.open(supported)
-  const function_id = 'orders::bounded'
-  sdk.registerFunction(function_id, handler, { bound: 'read-only' })
+  const function_id = 'orders::policy'
+  sdk.registerFunction(function_id, handler, policy())
   socket.accept(function_id)
   const callbacks: Array<(error?: Error) => void> = []
   const writes = vi.fn((_data: Buffer, _options: { fin?: boolean }, callback: (error?: Error) => void) => {
@@ -739,20 +727,23 @@ it('dispatches only the accepted effective publication from the shared fixture',
   socket.open(supported)
   const { submitted_id, effective_id, register_a, register_b, accepted_b, rejected_a, deliveries_after_b } = publication
   const [delayed, current, missing] = deliveries_after_b.map(({ frame }) => frame)
-  const options = { bound: register_a.bound }
+  // The shared frames carry a key that no SDK sends.
+  const { bound: _a, ...sent_a } = register_a
+  const { bound: _b, ...sent_b } = register_b
+  const options = policy()
   const a = vi.fn(() => 'A')
   const b = vi.fn(() => 'B')
   const deliver = vi.fn((call: { output?: unknown }) => call.output)
   const uuid = vi.spyOn(crypto, 'randomUUID')
   uuid.mockReturnValueOnce(register_a.publication_id as ReturnType<typeof crypto.randomUUID>)
   const old = sdk.registerFunction(submitted_id, a, options)
-  expect(regs(socket)[0]).toEqual(register_a)
+  expect(regs(socket)[0]).toEqual({ ...sent_a, ...options })
   socket.deliver({ ...accepted_b, publication_id: register_a.publication_id })
   // The engine admitted this A frame. Hold it outside the receiver until B is current.
   old.unregister()
   uuid.mockReturnValueOnce(register_b.publication_id as ReturnType<typeof crypto.randomUUID>)
   sdk.registerFunction(submitted_id, b, options).onObservationDeliver(deliver)
-  expect(regs(socket)[1]).toEqual(register_b)
+  expect(regs(socket)[1]).toEqual({ ...sent_b, ...options })
   const self = sdk.call({ function_id: submitted_id, payload: 'self', action: CallAction.Void() })
   socket.deliver({ ...accepted_b, namespace: 'other' })
   socket.deliver({ ...accepted_b, publication_id: register_a.publication_id })
@@ -797,7 +788,7 @@ it('sends an ordinary replacement call after its own registration without holdin
   const { sdk, socket } = worker()
   const { submitted_id, ordinary_delivery } = publication
   socket.open(supported)
-  const old = sdk.registerFunction(submitted_id, handler, { bound: 'read-only' })
+  const old = sdk.registerFunction(submitted_id, handler, policy())
   const previous = socket.publicationId(submitted_id)
   old.unregister()
   sdk.registerFunction(submitted_id, handler)
@@ -810,7 +801,7 @@ it('sends an ordinary replacement call after its own registration without holdin
   await fake.settle()
   expect(fake.resultOf(socket, ordinary_delivery.invocation_id)?.result).toBe(12)
   expect(socket.frames().filter((frame) => frame.id === submitted_id || frame.function_id === submitted_id)).toMatchObject([
-    { type: 'registerfunction', id: submitted_id, bound: 'read-only' },
+    { type: 'registerfunction', id: submitted_id, ...policy() },
     { type: 'unregisterfunction', id: submitted_id },
     { type: 'registerfunction', id: submitted_id },
     { type: 'invokefunction', function_id: submitted_id },

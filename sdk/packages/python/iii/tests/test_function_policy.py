@@ -6,7 +6,9 @@ import asyncio
 import io
 import json
 import threading
+from collections import UserDict
 from collections.abc import Callable
+from types import MappingProxyType
 from typing import Any
 
 import pytest
@@ -15,7 +17,7 @@ from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
 import iii._fn as fn_module
 import iii.invocation_context as invocation_context
-from iii import FxInlineBound, InvocationError, OutputStream, PayloadFunctionRef, fn
+from iii import InvocationError, OutputStream, PayloadFunctionRef, fn
 from iii._channels import ChannelReader, ChannelWriter
 from iii._interface import INTERFACE_ENV
 from iii.function_ref import FunctionRef
@@ -28,6 +30,8 @@ PUBLICATION = "fx.publication.v1"
 POLICY_FEATURES = [OBSERVE, POLICY, PUBLICATION]
 CONTEXT = "fx.context.v1"
 SCALAR = {"type": "string", "x-iii-function-ref": True}
+#: A marked schema: its definition waits for the engine's policy support.
+POLICY_SCHEMA = {"request_format": SCALAR}
 
 
 class Callback(BaseModel):
@@ -78,19 +82,31 @@ def test_payload_reference_is_a_pydantic_string_and_not_a_lifecycle_handle() -> 
         ref.call(1)
 
 
-@pytest.mark.parametrize(
-    "bound",
-    [None, 4, "", "INVALID", {}, {"effects": {}}, {"grade": "declared"},
-     {"grade": "unknown", "effects": {}}, {"grade": "declared", "effects": {}, "name": "inline"},
-     {"grade": "declared", "effects": {"io": False}}, {"grade": "declared", "effects": {}, "unknown": None}],
-)
-def test_bad_wire_bound_is_not_coerced_to_an_unbounded_registration(bound: Any) -> None:
-    with pytest.raises(ValidationError, match="bound"):
-        RegisterFunctionMessage.model_validate({"id": "orders::bad", "bound": bound})
-    with pytest.raises(ValidationError, match="bound"):
-        fn(lambda data: data, function_id="orders::bad", bound=bound)
-    assert not fn_module._DEFINITIONS
-    assert "bound" not in RegisterFunctionMessage(id="plain").model_dump(by_alias=True, exclude_none=True)
+def test_a_registration_message_refuses_bound_in_each_kind_of_mapping() -> None:
+    message = {"id": "orders::limited", "bound": "read-only"}
+    for data in (message, UserDict(message), MappingProxyType(message)):
+        with pytest.raises(ValueError, match="bound"):
+            RegisterFunctionMessage.model_validate(data)
+    assert RegisterFunctionMessage.model_validate(UserDict({"id": "orders::open"})).id == "orders::open"
+
+
+def test_the_removed_bound_option_is_refused_and_never_dropped(engine_factory, connect) -> None:
+    engine = engine_factory(POLICY_FEATURES)
+    client = connect(engine)
+    target = "orders::limited"
+    limit: dict[str, Any] = {"bound": "read-only"}
+    with pytest.raises(TypeError, match="bound"):
+        client.register_function(target, lambda value: value, **limit)
+    with pytest.raises(TypeError, match="bound"):
+        fn(lambda data: data, function_id=target, **limit)
+    with pytest.raises(TypeError, match="bound"):
+        fn(function_id=target, **limit)
+    with pytest.raises(ValidationError, match="worker-compose"):
+        RegisterFunctionMessage.model_validate({"id": target, **limit})
+    with pytest.raises(ValidationError, match="worker-compose"):
+        RegisterFunctionMessage(id=target, **limit)
+    settle(client, engine)
+    assert not registrations(engine) and not fn_module._DEFINITIONS
 
 
 @pytest.mark.parametrize("branches", [list, tuple], ids=["list", "tuple"])
@@ -113,17 +129,17 @@ def test_policy_held_until_each_socket_ack_and_replayed_from_snapshot(
     engine_factory: Callable[..., FakeEngine], connect: Callable[..., III], caplog: pytest.LogCaptureFixture
 ) -> None:
     engine = engine_factory("silent")
-    bound: FxInlineBound = {"grade": "confirmed", "effects": {"read": ["orders"]}, "unknown": []}
+    schema = {"type": "string", "examples": [SCALAR], "allOf": [SCALAR]}
 
-    @fn(function_id="orders::bounded", bound=bound)
-    def bounded(data: str) -> str:
+    @fn(function_id="orders::marked", request_format=schema)
+    def marked(data: str) -> str:
         return data
 
     @fn(function_id="orders::callback")
     def callback(data: Request) -> str:
         return data.nested.on_done.id
 
-    bound["effects"]["read"] = "all"
+    schema["allOf"] = []
     client = connect(engine, wait_registered=False)
 
     @fn(function_id="orders::override", request_format={"type": "string", "examples": [SCALAR]})
@@ -141,18 +157,14 @@ def test_policy_held_until_each_socket_ack_and_replayed_from_snapshot(
     ack([CONTEXT, *POLICY_FEATURES])
     # One frame per function, each with its publication id.
     sent = [frame["id"] for frame in engine.frames_of("registerfunction", -1)]
-    assert sorted(sent) == ["orders::bounded", "orders::callback", "orders::override"]
+    assert sorted(sent) == ["orders::callback", "orders::marked", "orders::override"]
     first = registrations(engine)
     assert all(frame["publication_id"] for frame in first.values())
     assert first["orders::override"]["request_format"] == {"type": "string", "examples": [SCALAR]}
-    assert "bound" not in first["orders::override"]
-    assert first["orders::bounded"]["bound"] == {
-        "grade": "confirmed", "effects": {"read": ["orders"]}, "unknown": [],
-    }
+    assert first["orders::marked"]["request_format"] == {"type": "string", "examples": [SCALAR], "allOf": [SCALAR]}
     assert first["orders::callback"]["request_format"] == {
         "$schema": "https://json-schema.org/draft/2020-12/schema", **Request.model_json_schema(),
     }
-    assert "bound" not in first["orders::callback"]
 
     engine.drop()
     wait_until(lambda: len(engine.sockets) == 2 and not client._registered_on_connection)
@@ -164,7 +176,7 @@ def test_policy_held_until_each_socket_ack_and_replayed_from_snapshot(
     assert "publication_id" not in registrations(engine)["orders::override"]
     assert POLICY in caplog.text and "stays unregistered" in caplog.text
 
-    late = client.register_function("orders::named", lambda value: value, bound="read-only")
+    late = client.register_function("orders::named", lambda value: value, **POLICY_SCHEMA)
     assert isinstance(late, FunctionRef) and late.id == "orders::named"
     settle(client, engine)
     assert "orders::named" not in registrations(engine)
@@ -177,7 +189,7 @@ def test_policy_held_until_each_socket_ack_and_replayed_from_snapshot(
     for name, frame in first.items():
         assert replayed[name]["publication_id"] != frame["publication_id"]
         assert {**replayed[name], "publication_id": frame["publication_id"]} == frame
-    assert replayed[late.id]["bound"] == "read-only"
+    assert replayed[late.id]["request_format"] == SCALAR
     late.unregister()
     settle(client, engine)
     assert engine.frames_of("unregisterfunction", -1) == [{"type": "unregisterfunction", "id": late.id}]
@@ -244,8 +256,8 @@ def test_owned_policy_call_waits_for_registration_on_each_socket(
 ) -> None:
     engine = engine_factory("silent")
     client = connect(engine, wait_registered=False, namespace="scoped")
-    target = "orders::bounded"
-    client.register_function(target, lambda value: value, bound="read-only")
+    target = "orders::marked"
+    client.register_function(target, lambda value: value, **POLICY_SCHEMA)
 
     def answer(frame: dict[str, Any]) -> list[dict[str, Any]]:
         if frame.get("type") != "invokefunction" or frame.get("function_id") != target:
@@ -301,7 +313,7 @@ def test_owned_policy_call_waits_for_registration_on_each_socket(
 @pytest.mark.parametrize(
     "options",
     [
-        {"bound": "unassigned-tier"},
+        {"request_format": SCALAR},
         {"request_format": {"anyOf": [SCALAR, {"type": "number"}]}},
     ],
 )
@@ -355,14 +367,14 @@ def test_policy_requires_observe_v1_but_plain_void_does_not(engine_factory, conn
     engine = engine_factory([POLICY])
     client = connect(engine)
     client.register_function("orders::plain", lambda value: value)
-    client.register_function("orders::bounded", lambda value: value, bound="read-only")
+    client.register_function("orders::marked", lambda value: value, **POLICY_SCHEMA)
     with pytest.raises(InvocationError) as exc:
-        client.call({"function_id": "orders::bounded", "payload": None, "action": {"type": "void"}})
+        client.call({"function_id": "orders::marked", "payload": None, "action": {"type": "void"}})
     assert exc.value.code == "UNSUPPORTED"
     assert client.call({"function_id": "orders::plain", "payload": None, "action": {"type": "void"}}) is None
     settle(client, engine)
     assert set(registrations(engine)) == {"orders::plain"}
-    assert not calls_to(engine, "orders::bounded")
+    assert not calls_to(engine, "orders::marked")
     [plain] = calls_to(engine, "orders::plain")
     assert "invocation_id" not in plain
 
@@ -372,13 +384,13 @@ def test_withdrawn_ack_cannot_accept_replacement_on_same_socket(engine_factory, 
     engine.on_frame = echo
     client = connect(engine)
     target = "orders::swap"
-    first = client.register_function(target, lambda value: value, bound="old")
+    first = client.register_function(target, lambda value: value, **POLICY_SCHEMA, description="old")
     old_call = start_call(client, target)
     settle(client, engine)
     assert not old_call.done()
     old_ack = accepted(engine, target)
     first.unregister()
-    client.register_function(target, lambda value: value, bound="new")
+    client.register_function(target, lambda value: value, **POLICY_SCHEMA, description="new")
     new_call = start_call(client, target, action={"type": "void"})
     with pytest.raises(InvocationError) as exc:
         old_call.result(5)
@@ -386,7 +398,7 @@ def test_withdrawn_ack_cannot_accept_replacement_on_same_socket(engine_factory, 
     settle(client, engine)
     engine.deliver(old_ack)
     settle(client, engine)
-    assert registrations(engine)[target]["bound"] == "new"
+    assert registrations(engine)[target]["description"] == "new"
     assert not calls_to(engine, target) and not new_call.done()
     engine.deliver(accepted(engine, target))
     assert new_call.result(5) is None
@@ -413,12 +425,12 @@ def test_ambiguous_registration_does_not_release_policy_or_block_unrelated_calls
         ref = client.register_function(target, lambda value: value)
         settle(client, engine)
         ref.unregister()
-    client.register_function(target, lambda value: value, bound="read-only")
+    client.register_function(target, lambda value: value, **POLICY_SCHEMA)
     call = start_call(client, target)
     engine.deliver(retired)
     engine.deliver(function_registered(target))
     settle(client, engine)
-    assert registrations(engine)[target]["bound"] == "read-only"
+    assert registrations(engine)[target]["request_format"] == SCALAR
     assert not calls_to(engine, target) and not call.done()
     assert client.call({"function_id": "orders::remote", "payload": 4}) == 4
     engine.deliver(accepted(engine, target))
@@ -432,7 +444,7 @@ def test_replacement_during_pipe_allocation_cancels_original_call(engine_factory
     engine.on_frame = echo
     client = connect(engine)
     target = "orders::streams"
-    old = client.register_function(target, lambda value: value, bound="old")
+    old = client.register_function(target, lambda value: value, **POLICY_SCHEMA, description="old")
     settle(client, engine)
     engine.deliver(accepted(engine, target))
     settle(client, engine)
@@ -458,7 +470,7 @@ def test_replacement_during_pipe_allocation_cancels_original_call(engine_factory
     call = start_call(client, target, payload=sink)
     assert creating.wait(5)
     old.unregister()
-    client.register_function(target, lambda value: value, bound="new")
+    client.register_function(target, lambda value: value, **POLICY_SCHEMA, description="new")
     settle(client, engine)
     engine.deliver(accepted(engine, target))
     settle(client, engine)
@@ -475,7 +487,7 @@ def test_policy_deadline_cleans_up_partial_pipe_allocation(engine_factory, conne
     engine = engine_factory(POLICY_FEATURES)
     client = connect(engine)
     target = "orders::pipe-timeout"
-    client.register_function(target, lambda value: value, bound="read-only")
+    client.register_function(target, lambda value: value, **POLICY_SCHEMA)
     settle(client, engine)
     engine.deliver(accepted(engine, target))
     released = threading.Event()

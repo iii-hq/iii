@@ -76,7 +76,7 @@ func policyOrderTranscript(t *testing.T, frames []map[string]json.RawMessage) (o
 		}
 		switch {
 		case dec.RegisterFunction != nil && dec.RegisterFunction.ID == policyOrderID:
-			if len(dec.RegisterFunction.Bound) != 0 || hasFunctionRefSchema(dec.RegisterFunction.RequestFormat) {
+			if hasFunctionRefSchema(dec.RegisterFunction.RequestFormat) {
 				out = append(out, "register policy")
 			} else {
 				out = append(out, "register ordinary")

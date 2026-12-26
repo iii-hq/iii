@@ -4,6 +4,7 @@ import { expect, it } from 'vitest'
 import { WebSocketServer } from 'ws'
 import fixture from '../../../../fixtures/fx/publication-v1.json'
 import { registerWorker } from '../src/iii'
+import { functionRefSchema } from '../src/payload-function-ref'
 
 // A protocol peer, not an engine or HTTP service. Exercise real ws serialization and ordering.
 it('round-trips a call queued before negotiation through the effective name', async () => {
@@ -35,7 +36,7 @@ it('round-trips a call queued before negotiation through the effective name', as
     reconnectionConfig: { maxRetries: 0 },
   })
   try {
-    sdk.registerFunction(submitted_id, (n: number) => n + 1, { bound: fixture.register_b.bound })
+    sdk.registerFunction(submitted_id, (n: number) => n + 1, { request_format: functionRefSchema() })
     await expect(sdk.call({ function_id: submitted_id, payload: 41, timeoutMs: 2000 })).resolves.toBe(42)
     expect(registrations).toMatchObject([{ id: submitted_id, publication_id: expect.stringMatching(/^[0-9a-f-]{36}$/) }])
     expect(calls).toMatchObject([{ function_id: effective_id, data: 41 }])

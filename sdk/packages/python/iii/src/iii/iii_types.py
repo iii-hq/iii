@@ -1,14 +1,12 @@
 """III message types."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 from typing import Annotated, Any, ClassVar, Literal
 
 from iii_helpers.http import HttpInvocationConfig
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-
-from ._fx_env import parse_function_bound
-from .iii_constants import FxFunctionBound
 
 _PublicationId = Annotated[str, Field(strict=True, pattern=r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$")]
 
@@ -55,7 +53,7 @@ FEATURE_LOCAL_DISPATCH_V1 = "local-dispatch.v1"
 FEATURE_LARGE_MESSAGES_V1 = "large-messages.v1"
 FEATURE_FX_CONTEXT_V1 = "fx.context.v1"
 FEATURE_FX_PUBLICATION_V1 = "fx.publication.v1"
-#: Engine acknowledgment only: bound and marked request schemas are enforced.
+#: Engine acknowledgment only: marked request schemas are enforced.
 FEATURE_FX_FUNCTION_POLICY_V1 = "fx.function-policy.v1"
 #: What this SDK declares in the ``engine::workers::register`` payload.
 SDK_FEATURES: tuple[str, ...] = (
@@ -458,15 +456,18 @@ class RegisterFunctionMessage(BaseModel):
     #: ``interface.json``, ``{"list", "grade", "laws"}``. The SDK fills it; it is not an
     #: argument of ``register_function``. A malformed value registers the function as ``unknown``.
     effects: dict[str, Any] | None = None
-    #: A function's own FX limit. Absent when no bound was requested.
-    bound: str | dict[str, Any] | None = None
     publication_id: _PublicationId | None = Field(default=None, repr=False)
     message_type: MessageType = Field(default=MessageType.REGISTER_FUNCTION, alias="type")
 
-    @field_validator("bound", mode="before")
+    @model_validator(mode="before")
     @classmethod
-    def _validate_bound(cls, value: object) -> FxFunctionBound:
-        return parse_function_bound(value)
+    def _refuse_bound(cls, data: Any) -> Any:
+        # Pydantic drops an unknown key in silence; a limit must not be.
+        if isinstance(data, Mapping) and "bound" in data:
+            raise ValueError(
+                "`bound` is not supported: `fx.tiers` in worker-compose.yaml limits what the calls of a worker may do"
+            )
+        return data
 
 
 class RegistrationRejectedMessage(_WireModel):

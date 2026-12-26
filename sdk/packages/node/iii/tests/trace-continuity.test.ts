@@ -7,7 +7,7 @@ import type { IIIClient } from '../src/types'
 vi.mock('ws', async () => (await import('./observe-fake-engine')).wsModule())
 vi.resetModules()
 const fake = await import('./observe-fake-engine')
-const { CallAction, registerWorker } = await import('../src/index')
+const { CallAction, functionRefSchema, registerWorker } = await import('../src/index')
 
 const first = '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01'
 const second = '00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-00'
@@ -185,28 +185,28 @@ it('keeps the trace and the fx context of concurrent calls together without a tr
   expect(notify).toHaveBeenCalledTimes(1)
 })
 
-it('sends a held call of a bound function with the trace of its caller', async () => {
+it('sends a held call of a function with a marked schema with the trace of its caller', async () => {
   const socket = fake.lastSocket()
   const rule = vi.fn(() => true)
-  sdk.registerFunction('orders::bounded', () => null, { bound: 'read-only' })
+  sdk.registerFunction('orders::marked', () => null, { request_format: functionRefSchema() })
   sdk.registerFunction(
     'orders::submit',
     async (id: number) => {
       await Promise.resolve()
-      return sdk.call({ function_id: 'orders::bounded', payload: id })
+      return sdk.call({ function_id: 'orders::marked', payload: id })
     },
     { tracePayloads: rule },
   )
   socket.open(fxFeatures)
   socket.accept('orders::submit')
   const publication_id = socket.publicationId('orders::submit')
-  const held = () => socket.framesOf('invokefunction').filter((call) => call.function_id === 'orders::bounded')
+  const held = () => socket.framesOf('invokefunction').filter((call) => call.function_id === 'orders::marked')
   socket.deliver({ ...fake.invokeFunction('orders::submit', 1, { traceparent: first }), publication_id })
   socket.deliver({ ...fake.invokeFunction('orders::submit', 2, { traceparent: second }), publication_id })
   await fake.settle()
   expect(held()).toEqual([])
   // The engine's receipt comes out of any handler.
-  socket.accept('orders::bounded')
+  socket.accept('orders::marked')
   expect(held().map(({ data, traceparent }) => [data, traceparent])).toEqual([
     [1, first],
     [2, second],

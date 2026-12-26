@@ -9,36 +9,6 @@ import (
 	"time"
 )
 
-func TestFnWithBoundRejectsInvalidBounds(t *testing.T) {
-	isolateFns(t, "")
-	for _, tc := range []struct {
-		name  string
-		bound FnBound
-	}{
-		{"nil", nil},
-		{"typed nil", (*InlineFnBound)(nil)},
-		{"blank name", NamedFnBound("")},
-		{"malformed name", NamedFnBound("other::tier")},
-		{"missing grade", InlineFnBound{}},
-		{"bad grade", InlineFnBound{Grade: "unknown"}},
-		{"bad grant", InlineFnBound{Grade: FxGradeDeclared, Effects: FxEffects{Read: &FxGrant{All: true, Names: []string{"orders"}}}}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			got := fnPanic(func() {
-				FnWithBound(fnTestCreate, tc.bound, RegisterFunctionOptions{FunctionID: "policy::invalid"})
-			})
-			if !strings.Contains(got, "invalid bound") {
-				t.Fatalf("panic = %q", got)
-			}
-		})
-	}
-	if got := fnPanic(func() {
-		FnWithBound(fnTestCreate, NamedFnBound("read-only"), RegisterFunctionOptions{}, RegisterFunctionOptions{})
-	}); !strings.Contains(got, "at most one RegisterFunctionOptions") {
-		t.Fatalf("panic = %q", got)
-	}
-}
-
 func TestFnPolicyNegotiationAndReplay(t *testing.T) {
 	isolateFns(t, "")
 	fe := newFakeEngine(t)
@@ -50,14 +20,14 @@ func TestFnPolicyNegotiationAndReplay(t *testing.T) {
 	type input struct {
 		Done PayloadFunctionRef[int, int] `json:"done"`
 	}
-	Fn(func(context.Context, input) (int, error) { return 1, nil }, RegisterFunctionOptions{FunctionID: "policy::ref"})
-	read := &FxGrant{Names: []string{"orders:Item"}}
-	unknown := &FxGrant{Names: []string{"orders::get"}}
-	bound := &InlineFnBound{Grade: FxGradeDeclared, Effects: FxEffects{Read: read}, Unknown: unknown}
-	FnWithBound(fnTestCreate, bound, RegisterFunctionOptions{FunctionID: "policy::inline"})
-	bound.Grade = FxGrade("changed")
-	read.Names[0] = "after:Fn"
-	unknown.Names[0] = "after::Fn"
+	defineRef := func(id string) {
+		Fn(func(context.Context, input) (int, error) { return 1, nil }, RegisterFunctionOptions{FunctionID: id})
+	}
+	defineRef("policy::ref")
+	const marked = `{"type":"object","properties":{"item":{"type":"string","x-iii-function-ref":true}}}`
+	format := json.RawMessage(marked)
+	Fn(fnTestCreate, RegisterFunctionOptions{FunctionID: "policy::explicit", RequestFormat: format})
+	clear(format) // the definition keeps the schema that it was given
 	// A positional options value still works, and a data key with the marker's
 	// name must not turn a plain function into a policy-bearing one.
 	Fn(fnTestCreate, RegisterFunctionOptions{"policy::plain", nil, nil, "", json.RawMessage(`{"type":"object","properties":{"x-iii-function-ref":{"type":"string"}},"examples":[{"x-iii-function-ref":true}]}`), nil, nil, false, nil, nil, nil})
@@ -90,19 +60,16 @@ func TestFnPolicyNegotiationAndReplay(t *testing.T) {
 	}
 	assertPolicy := func() {
 		t.Helper()
-		want := json.RawMessage(`{"grade":"declared","effects":{"read":["orders:Item"]},"unknown":["orders::get"]}`)
-		if r := reg("policy::inline"); !jsonEq(t, r.Bound, want) {
-			t.Fatalf("inline bound = %s", r.Bound)
+		if r := reg("policy::explicit"); !jsonEq(t, r.RequestFormat, json.RawMessage(marked)) {
+			t.Fatalf("explicit schema = %s", r.RequestFormat)
 		}
-		if r := reg("policy::ref"); len(r.Bound) != 0 || !hasFunctionRefSchema(r.RequestFormat) {
-			t.Fatalf("ref registration has bound %s and schema %s", r.Bound, r.RequestFormat)
+		if r := reg("policy::ref"); !hasFunctionRefSchema(r.RequestFormat) {
+			t.Fatalf("ref registration has schema %s", r.RequestFormat)
 		}
 	}
 	assertPlain := func() {
 		t.Helper()
-		if frame := waitFrame(t, fe.m, MsgRegisterFunction, "policy::plain"); frame["bound"] != nil {
-			t.Fatalf("plain registration sent bound = %s", frame["bound"])
-		}
+		waitFrame(t, fe.m, MsgRegisterFunction, "policy::plain")
 	}
 	// The socket is open: nothing registers before the engine's WorkerRegistered.
 	connected := func() {
@@ -110,17 +77,15 @@ func TestFnPolicyNegotiationAndReplay(t *testing.T) {
 		fe.waitFrames(MsgInvokeFunction, 1, func(d *DecodedMessage) bool { return d.InvokeFunction.FunctionID == FnRegisterWorker })
 	}
 	connected()
-	assertUnpublished("policy::plain", "policy::inline", "policy::ref")
+	assertUnpublished("policy::plain", "policy::explicit", "policy::ref")
 	ack(featureFXFunctionPolicy, featureFXPublication)
 	assertPlain()
 	assertPolicy()
-	FnWithBound(fnTestCreate, NamedFnBound("read-only"), RegisterFunctionOptions{FunctionID: "policy::named"})
-	if got := string(reg("policy::named").Bound); got != `"read-only"` {
-		t.Fatalf("named bound = %s", got)
-	}
-	// The mock enables local dispatch in its confirmations. Only the unbounded
+	defineRef("policy::live")
+	reg("policy::live")
+	// The mock enables local dispatch in its confirmations. Only the unmarked
 	// barrier, which also registered after the ack, may honor that confirmation.
-	for _, id := range []string{"zz::ack-barrier", "policy::inline", "policy::ref"} {
+	for _, id := range []string{"zz::ack-barrier", "policy::explicit", "policy::ref"} {
 		waitUntil(t, "mock confirmed "+id, func() bool {
 			f, ok := c.observeByID.Load(id)
 			return ok && f.(*functionObservers).syncedOn(c.currentEpoch())
@@ -135,29 +100,29 @@ func TestFnPolicyNegotiationAndReplay(t *testing.T) {
 	fe.m.closeActiveConnection()
 	fe.m.clear()
 	connected()
-	FnWithBound(fnTestCreate, NamedFnBound("read-only"), RegisterFunctionOptions{FunctionID: "policy::before-ack"})
-	assertUnpublished("policy::plain", "policy::inline", "policy::ref", "policy::named", "policy::before-ack")
+	defineRef("policy::before-ack")
+	assertUnpublished("policy::plain", "policy::explicit", "policy::ref", "policy::live", "policy::before-ack")
 	ack(featureFXContext) // scoped deliveries alone are not function-policy support
 	assertPlain()
-	FnWithBound(fnTestCreate, NamedFnBound("read-only"), RegisterFunctionOptions{FunctionID: "policy::after-ack"})
+	defineRef("policy::after-ack")
 	id := fe.invoke(InvokeFunctionMessage{FunctionID: "policy::after-ack"})
 	if got := fe.waitResult(id); got.Error == nil || got.Error.Code != "FX_DENIED" {
 		t.Fatalf("unexpected invocation result: %+v", got)
 	}
-	assertUnpublished("policy::inline", "policy::ref", "policy::named", "policy::before-ack", "policy::after-ack")
+	assertUnpublished("policy::explicit", "policy::ref", "policy::live", "policy::before-ack", "policy::after-ack")
 
 	// A later supporting socket publishes the same snapshot and the definitions
 	// that could not be published on the previous socket.
 	fe.m.closeActiveConnection()
 	fe.m.clear()
 	connected()
-	assertUnpublished("policy::plain", "policy::inline", "policy::ref", "policy::named", "policy::before-ack", "policy::after-ack")
+	assertUnpublished("policy::plain", "policy::explicit", "policy::ref", "policy::live", "policy::before-ack", "policy::after-ack")
 	ack(featureFXFunctionPolicy, featureFXPublication)
 	assertPlain()
 	assertPolicy()
-	for _, id := range []string{"policy::named", "policy::before-ack", "policy::after-ack"} {
-		if got := string(reg(id).Bound); got != `"read-only"` {
-			t.Fatalf("%s bound = %s", id, got)
+	for _, id := range []string{"policy::live", "policy::before-ack", "policy::after-ack"} {
+		if r := reg(id); !hasFunctionRefSchema(r.RequestFormat) {
+			t.Fatalf("%s has schema %s", id, r.RequestFormat)
 		}
 	}
 }

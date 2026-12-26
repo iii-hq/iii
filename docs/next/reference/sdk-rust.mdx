@@ -14,17 +14,14 @@ type: "reference"
 cargo add iii-sdk
 ```
 
-## Function bounds and payload references
-
-Use `.bound("read-only")` on `RegisterFunction` or `#[iii_sdk::function(bound = "read-only")]`.
-An inline JSON object requires `grade` and `effects`. Policy-bearing registrations wait for
-engine support on each connection and do not use local dispatch.
+## Payload function references
 
 Use `PayloadFunctionRef<I, O>` in a Serde/`JsonSchema` request type. The reference serializes
 as its ID string. `reference.call(input).await` uses the current client and preserves the
 invocation context; `reference.request(input)` lets the caller add the usual request options.
-The registration handle `runtime::FunctionRef` is unchanged. See
-[function bounds and payload references](./engine-protocol#function-bounds-and-payload-references).
+`runtime::FunctionRef` is a registration handle, not a payload reference. A function with a marked
+schema waits for engine support on each connection and does not use local dispatch. See
+[payload function references](./engine-protocol#payload-function-references).
 
 ## Initialization
 

@@ -46,9 +46,10 @@ each `RegisterFunction` at most once per connection. Until then the calls and th
 worker wait. They go out right after the registrations, so a call does not reach the engine before a
 function that it needs. If no `WorkerRegistered` comes in 10 s, the calls go out without it. The
 registrations and the observes still wait for it, and so does a call to a function of the worker that
-has a bound or takes a function reference. The browser SDK is different: it sends its registrations and
-then its calls when the socket opens, and only its observes and the registrations that need
-`observe.v2` wait for `WorkerRegistered`, so a call can go out before one of those registrations. See [Feature negotiation](#feature-negotiation) for what
+takes a function reference. The browser SDK is different: it sends its registrations and then its
+calls when the socket opens, and only its observes and the registrations that need `observe.v2` wait
+for `WorkerRegistered`, so a call can go out before one of those registrations. See
+[Feature negotiation](#feature-negotiation) for what
 `features` turns on, and [Effects grade](#effects-grade) for `fx`.
 
 The engine answers every request on the worker listener (`/`, `/otel`, `/ws/channels/{id}`),
@@ -1701,28 +1702,14 @@ and the worker that actually produced the event, not a later owner of the same s
 target contributes no effects to the source function's graph. Worker middleware and legacy executors
 that cannot preserve a restricted delivery are refused; unrestricted calls remain compatible.
 
-### Function bounds and payload references
-
-A WebSocket worker may include `bound` on `registerfunction`. A name resolves to a built-in or a
-named tier already assigned to that connection. An inline bound requires `grade` and `effects`,
-and may include `unknown`. For example:
-
-```json
-{"type":"registerfunction","id":"support::read","bound":{"grade":"declared","effects":{"read":"all","connects":"all"}}}
-```
-
-Omit `bound` for an unbounded function. `null`, invalid blocks, and unresolved tier names refuse
-the registration. Resolving a name does not assign a worker tier. A bound starts a restricted
-call tree when none exists, or intersects the existing scopes. The bound remains in the tree
-when a downstream handler runs. Hosted functions retain their existing behavior.
+### Payload function references
 
 A `PayloadFunctionRef` encodes as a plain function ID string. A receiving function declares the
 reference in its request schema with `{"type":"string","x-iii-function-ref":true}`. The engine
 resolves the actual value in the target namespace and joins the referenced function's entry
-effects before a restricted delivery. Mentioning a function neither grants permission to invoke
-it nor adds its own bound to the tree. A required missing reference or a supplied value that
-cannot be resolved is not permission. An absent optional field contributes nothing. Unmarked
-strings are unaffected. Unambiguous property paths and acyclic local schema definitions are
+effects before a restricted delivery. Mentioning a function does not grant permission to invoke
+it. A required missing reference or a supplied value that cannot be resolved is not permission.
+An absent optional field contributes nothing. Unmarked strings are unaffected. Unambiguous property paths and acyclic local schema definitions are
 supported; marked arrays, ambiguous unions, and external indirection are refused on registration.
 
 An `args_format` declares the function IDs in the args of an observer with the same mark, for example
@@ -1744,7 +1731,7 @@ A sealed worker gives here only functions that its seal opens, and each other on
 the schema refuses the registration with `INVALID_ARGS_FORMAT`.
 
 The four server SDKs wait for `fx.function-policy.v1` on the current connection before publishing a
-definition with a bound or a marked schema. They also negotiate `fx.publication.v1`: each wire
+definition with a marked schema. They also negotiate `fx.publication.v1`: each wire
 registration attempt gets a fresh `publication_id` (a UUID), even when the function name stays the
 same. Because no registration goes out before the connection's `WorkerRegistered`, a registration
 is sent at most once per connection: with a `publication_id` when `WorkerRegistered` lists
@@ -1759,8 +1746,6 @@ A fresh call is checked against B normally. Callers do not select the publicatio
 not grant permission. A restricted call also requires `fx.context.v1` to preserve the limit on
 subsequent hops. A target that cannot provide the required guarantee does not receive that call.
 Ordinary legacy calls keep their wire shape; the Browser does not advertise these FX capabilities.
-`engine::functions::info` can report `bound` and `bound_owner_id` for an exact public publication;
-neither field is emitted for a private function.
 
 ### Inspect calls without running them
 
@@ -1831,8 +1816,7 @@ them runs under a live seal. The inspector reads files and never reports `enforc
 does not read the breach table: for a breached worker it can still report `allowed` or
 `requires-seal`, while the engine counts that worker's functions as `unknown`. Missing, ambiguous, malformed, or stale evidence
 does not become an allow. A recorded `unknown` grade is evaluated normally if evidence is present.
-The inspector applies recorded source and immediate target bounds. Where a decision needs the
-actual payload, a private or unresolved bound, or a deeper hop's exact context, it reports
+Where a decision needs the actual payload or a deeper hop's exact context, the inspector reports
 `unknown` unless it can already prove a static refusal. An offline allow does not establish live
 route availability, permissions, or upstream scopes.
 Neither inspector replaces [`fx::check`](./fx-check), which runs a worker's cases and produces
