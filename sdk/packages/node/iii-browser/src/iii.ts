@@ -2799,7 +2799,9 @@ class Sdk implements ISdk {
     }
 
     if (init.code === WORKER_NAMESPACE_CONFLICT && Date.now() < this.nameMayBeOursUntil) {
-      this.logWarn(`Worker "${init.worker_name}" is still held by a connection that was given up. Trying again.`)
+      this.logWarn(
+        `Worker "${init.worker_name}" is held by ${init.owner_worker_id}, which may be this worker's last connection. Trying again.`,
+      )
       // The time runs from that connection, not from this refusal.
       const until = this.nameMayBeOursUntil
       this.letGoOfSocket()

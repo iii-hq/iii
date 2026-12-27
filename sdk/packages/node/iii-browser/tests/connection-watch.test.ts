@@ -286,6 +286,25 @@ describe('a connection that is dead although its socket is open', () => {
     expect(engine.sockets).toHaveLength(3)
   })
 
+  it('takes no late answer to an earlier question for one to this', () => {
+    call()
+    pass(UNANSWERED_CALL_MS + ANSWERED_WITH_CALLS)
+    expect(engine.sockets).toHaveLength(2)
+
+    // The new socket's first ping is answered once a call has been asked about.
+    engine.socket.simulateOpen()
+    engine.sendWorkerRegistered('me-again')
+    call()
+    pass(UNANSWERED_CALL_MS)
+    expect(pings()).toBe(2)
+    say('pong')
+    call()
+    pass(UNANSWERED_CALL_MS + 2 * ANSWER_WITH_CALLS_MS)
+    expect(engine.sockets).toHaveLength(2)
+    pass(1)
+    expect(engine.sockets).toHaveLength(3)
+  })
+
   it('still asks after the clock was set back', () => {
     const { socket } = engine
     sleep(-HOUR)

@@ -66,9 +66,13 @@ export class ConnectionWatch {
   /** A question is out. */
   private asking = false
   private lastHeard = 0
-  /** On this socket: something came, and an answer to the question did. */
+  /** Something came on this socket. */
   private heardHere = false
-  private answeredHere = false
+  /** Pings sent on it and pongs that came: the engine answers in order. */
+  private pings = 0
+  private pongs = 0
+  /** The ping that asked `question`. */
+  private questionPing = 0
   /** This engine has answered the question on some connection. */
   private answers = false
   /** The question that is out, or whose answer hasn't come: with calls waiting or not. */
@@ -125,17 +129,17 @@ export class ConnectionWatch {
    */
   announced(): void {
     this.sentCall()
-    if (this.answers) return this.connection.ping()
+    if (this.answers) return this.ping()
     this.firstAsk = unref(
       setTimeout(() => {
-        if (this.connection.isOpen()) this.connection.ping()
+        if (this.connection.isOpen()) this.ping()
       }, FIRST_ASK_MS),
     )
   }
 
   /** Whether this socket has answered: the engine knows who is on it. */
   isProven(): boolean {
-    return this.answeredHere
+    return this.pongs > 0
   }
 
   closed(): void {
@@ -146,7 +150,8 @@ export class ConnectionWatch {
     this.asking = false
     this.question = undefined
     this.heardHere = false
-    this.answeredHere = false
+    this.pings = 0
+    this.pongs = 0
   }
 
   /** Any message is a sign of life, whatever it says. */
@@ -158,12 +163,18 @@ export class ConnectionWatch {
     if (this.callOut || this.asking) this.waitForQuiet()
   }
 
-  /** The answer to the question itself. */
+  /** A pong. One to an earlier ping says nothing about the question. */
   answered(): void {
     this.answers = true
-    this.answeredHere = true
-    if (this.question) this.replaced[this.question] = 0
+    this.pongs += 1
+    if (!this.question || this.pongs < this.questionPing) return
+    this.replaced[this.question] = 0
     this.question = undefined
+  }
+
+  private ping(): void {
+    this.pings += 1
+    this.connection.ping()
   }
 
   /** A call that wants a result went out. */
@@ -198,7 +209,8 @@ export class ConnectionWatch {
     this.asking = true
     // Before the question, which leaves any socket, a dead one too.
     const pending = this.connection.pendingBytes()
-    this.connection.ping()
+    this.ping()
+    this.questionPing = this.pings
     this.waitForAnswer(cutOff, pending, lateBefore)
   }
 
@@ -219,7 +231,7 @@ export class ConnectionWatch {
           if (pending > 0 && this.connection.sentBytes() > sent) {
             return this.waitForAnswer(cutOff, this.connection.pendingBytes(), lateBefore)
           }
-          if (!this.answeredHere && (this.heardHere || !this.answers)) {
+          if (!this.isProven() && (this.heardHere || !this.answers)) {
             // It never said that it knows the question.
             this.lastHeard = Date.now()
             return this.waitForQuiet()
