@@ -83,6 +83,7 @@ async fn set_value(harness: &Harness, value: Value) {
     let result = harness
         .configuration
         .set_fn(ConfigurationSetInput {
+            expected: None,
             flush: true,
             id: CONFIG_ID.to_string(),
             value,
@@ -102,6 +103,7 @@ async fn set_value_expect_rejection(harness: &Harness, value: Value) {
     let result = harness
         .configuration
         .set_fn(ConfigurationSetInput {
+            expected: None,
             flush: true,
             id: CONFIG_ID.to_string(),
             value: value.clone(),

@@ -5,7 +5,7 @@
 // See LICENSE and PATENTS files for details.
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 /// A single configuration entry tracked by the worker.
@@ -130,6 +130,23 @@ pub struct ConfigurationSetInput {
     /// and permits delivery before the owning worker registers its schema.
     #[serde(default = "default_flush")]
     pub flush: bool,
+    /// Save only while the active value still equals this one, as
+    /// `configuration::get` with `raw: true` returned it. When it does not, the
+    /// call fails with `VALUE_CHANGED` and nothing is written. An explicit
+    /// `null` stands for "no value yet". Left out, the value is replaced
+    /// whatever it is.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub expected: Option<Value>,
+}
+
+/// Keeps an explicit `null` apart from a field left out: serde reads both as
+/// `None` for an `Option`.
+fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
 }
 
 fn default_flush() -> bool {

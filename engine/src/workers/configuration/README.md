@@ -95,7 +95,11 @@ Returns: `action` (one of `seeded`, `preserved`, `registered`) and `entry` (the 
 
 Replace the stored value for a registered id. Validates `value` against the registered schema. Fires `configuration:updated`.
 
-Parameters: `id` (string), `value` (any)
+Parameters: `id` (string), `value` (any), `flush` (boolean, optional — defaults to `true`), `expected` (any, optional)
+
+With `expected`, the value as `configuration::get` with `raw: true` returned it, the call saves only while that is still the active value. Otherwise it fails with `VALUE_CHANGED`, writes nothing and emits no event: read again, apply the change to what is stored now, and save with that as `expected`. The comparison and the write happen under one lock, so of two callers that read the same value one saves and the other is refused. An explicit `null` expects that there is no value yet. Numbers compare by value (`1` equals `1.0`, and integers beyond 2^53 as JavaScript rounds them), key order does not matter, and `${VAR:default}` templates compare as written. Without `expected` the value is replaced whatever it is.
+
+Over the `bridge` adapter the remote engine compares. A remote engine that does not know `expected` would ignore it and overwrite, so the bridge asks first (`configuration::migration-capabilities`, `set_expected: 1`) and otherwise fails with `EXPECTED_UNSUPPORTED` without saving. A memory-only value (`flush: false`) of this engine is compared here, since the remote engine does not have it. An edit of a file under the `fs` adapter counts once the engine has picked it up.
 
 Returns: `old_value` (any, or `null` if the entry had no prior value), `new_value` (any)
 
@@ -128,6 +132,8 @@ Returns: `id` (string), `name` (string), `description` (string), `schema` (objec
 | `NOT_REGISTERED` | `set` was called against an id that has not been passed to `register` yet. |
 | `INVALID_ID` | The id does not match `[a-z0-9_-]{1,64}` — the constraint applied so ids are safe filenames for the `fs` adapter. |
 | `SCHEMA_INVALID` | The supplied value does not satisfy the registered JSON Schema. The error message lists each violation. |
+| `VALUE_CHANGED` | `set` was called with `expected`, and another value is stored by now. Nothing was written. The message does not carry the value; read it with `configuration::get`. |
+| `EXPECTED_UNSUPPORTED` | `set` was called with `expected`, and the store that holds the entry cannot compare it, such as an older engine behind the `bridge` adapter. Nothing was written. |
 | `SCHEMA_UNAVAILABLE` | `set` was called for an id whose schema is not yet known — the owning worker has not registered it this session. The `fs` adapter does not persist the schema, so it is absent until a worker re-registers after boot. |
 | `NOT_FOUND` | `get` or `schema` was called against an id that is not registered. |
 | `ADAPTER_ERROR` | The adapter failed to persist the change (disk error, bridge unreachable, etc.). |

@@ -37,6 +37,15 @@ pub struct SetOutcome {
     pub old_value: Option<Value>,
 }
 
+/// Why [`ConfigurationAdapter::set_expected`] saved nothing.
+#[derive(Debug, thiserror::Error)]
+pub enum ExpectedError {
+    #[error("the stored value is not the expected one")]
+    ValueChanged,
+    #[error("the authoritative store cannot compare `expected`")]
+    Unsupported,
+}
+
 /// How the configuration store must implement `configuration::ensure` for a
 /// given adapter. The store's `write_lock` only serializes the LOCAL cache, so
 /// this tells the store whether it may decide seed-vs-preserve itself or must
@@ -160,6 +169,21 @@ pub trait ConfigurationAdapter: Send + Sync {
     /// Replace the value of an existing entry. Returns `None` from `get`
     /// if the id is unknown — `set` itself does not implicitly create.
     async fn set(&self, id: &str, value: Value) -> anyhow::Result<SetOutcome>;
+
+    /// [`ConfigurationAdapter::set`], but only while the stored value equals
+    /// `expected`; else it fails with [`ExpectedError`]. Only invoked when
+    /// [`ConfigurationAdapter::ensure_support`] returns
+    /// [`EnsureSupport::Delegated`]: the comparison belongs where the value
+    /// lives. The default fails closed, because a plain `set` would overwrite
+    /// what the caller asked to keep.
+    async fn set_expected(
+        &self,
+        _id: &str,
+        _value: Value,
+        _expected: Value,
+    ) -> anyhow::Result<SetOutcome> {
+        Err(ExpectedError::Unsupported.into())
+    }
 
     /// Return a single entry, or `None` if absent.
     async fn get(&self, id: &str) -> anyhow::Result<Option<ConfigurationEntry>>;

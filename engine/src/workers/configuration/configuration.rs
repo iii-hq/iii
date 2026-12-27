@@ -305,12 +305,19 @@ fn entry_to_event(
     }
 }
 
+/// `configuration::set` with `expected` found another value.
+pub(crate) const VALUE_CHANGED: &str = "VALUE_CHANGED";
+/// `configuration::set` with `expected` for a store that cannot compare it.
+pub(crate) const EXPECTED_UNSUPPORTED: &str = "EXPECTED_UNSUPPORTED";
+
 fn store_error_to_failure(err: StoreError) -> ErrorBody {
     let code = match &err {
         StoreError::NotRegistered(_) => "NOT_REGISTERED",
         StoreError::InvalidId(_) => "INVALID_ID",
         StoreError::SchemaInvalid(_) => "SCHEMA_INVALID",
         StoreError::SchemaUnavailable(_) => "SCHEMA_UNAVAILABLE",
+        StoreError::ValueChanged(_) => VALUE_CHANGED,
+        StoreError::ExpectedUnsupported => EXPECTED_UNSUPPORTED,
         StoreError::Adapter(_) => "ADAPTER_ERROR",
     };
     ErrorBody {
@@ -324,13 +331,16 @@ fn store_error_to_failure(err: StoreError) -> ErrorBody {
 impl ConfigurationWorker {
     #[function(
         id = "configuration::migration-capabilities",
-        description = "Read-only migration contract negotiation. Revision 1 guarantees source priority and source archival; it does not migrate or write configuration."
+        description = "Read-only negotiation of what this configuration authority guarantees; it writes nothing. source_priority_archive_revision 1: migrate gives the source priority and archives it. set_expected 1: set compares `expected` before it writes."
     )]
     pub async fn migration_capabilities_fn(
         &self,
         _input: Value,
     ) -> FunctionResult<Value, ErrorBody> {
-        FunctionResult::Success(serde_json::json!({"source_priority_archive_revision": 1}))
+        FunctionResult::Success(serde_json::json!({
+            "source_priority_archive_revision": 1,
+            "set_expected": 1,
+        }))
     }
 
     #[function(
@@ -449,16 +459,20 @@ impl ConfigurationWorker {
 
     #[function(
         id = "configuration::set",
-        description = "Replace the active configuration and notify consumers. flush=true (default) validates and persists the complete value for a registered id. flush=false updates memory only and may precede registration; validation uses the schema when available. No automatic later flush."
+        description = "Replace the active configuration and notify consumers. flush=true (default) validates and persists the complete value for a registered id. flush=false updates memory only and may precede registration; validation uses the schema when available. No automatic later flush. With expected (the value as configuration::get with raw=true returned it) it saves only while that value is still active, and otherwise fails with VALUE_CHANGED and writes nothing."
     )]
     pub async fn set_fn(
         &self,
         input: ConfigurationSetInput,
     ) -> FunctionResult<ConfigurationSetResult, ErrorBody> {
         let result = if input.flush {
-            self.store.set(&input.id, input.value).await
+            self.store
+                .set_expecting(&input.id, input.value, input.expected)
+                .await
         } else {
-            self.store.set_memory(&input.id, input.value).await
+            self.store
+                .set_memory_expecting(&input.id, input.value, input.expected)
+                .await
         };
         let outcome = match result {
             Ok(o) => o,
@@ -680,6 +694,7 @@ mod tests {
             .await;
         let _ = worker
             .set_fn(ConfigurationSetInput {
+                expected: None,
                 id: "iii-stream".into(),
                 value: json!({ "port": 2 }),
                 flush: true,
@@ -713,6 +728,7 @@ mod tests {
             .await;
         let _ = worker
             .set_fn(ConfigurationSetInput {
+                expected: None,
                 id: "iii-stream".into(),
                 value: json!({ "port": 4242 }),
                 flush: true,
@@ -949,6 +965,7 @@ mod tests {
 
         let bad = worker
             .set_fn(ConfigurationSetInput {
+                expected: None,
                 flush: true,
                 id: "iii-stream".into(),
                 value: json!({ "port": "wrong" }),
@@ -961,6 +978,7 @@ mod tests {
 
         let good = worker
             .set_fn(ConfigurationSetInput {
+                expected: None,
                 flush: true,
                 id: "iii-stream".into(),
                 value: json!({ "port": 4242 }),
@@ -975,11 +993,51 @@ mod tests {
         }
     }
 
+    /// The refusal names the entry, not its value: errors reach logs and traces.
+    #[tokio::test]
+    async fn set_with_an_old_expected_fails_without_an_event_or_the_value() {
+        use crate::workers::configuration::structs::ConfigurationEventType;
+        let (engine, worker, _dir) = setup().await;
+        worker
+            .register_fn(register_input("iii-stream", Some(json!({ "port": 3112 }))))
+            .await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        engine.configuration_listeners.listen(
+            "test::listener",
+            "iii-stream",
+            &[ConfigurationEventType::Updated],
+            Arc::new(move |event| {
+                let _ = tx.send(event.id.clone());
+            }),
+        );
+        let set = |port: i32, expected: i32| ConfigurationSetInput {
+            expected: Some(json!({ "port": expected })),
+            flush: true,
+            id: "iii-stream".into(),
+            value: json!({ "port": port }),
+        };
+        match worker.set_fn(set(4242, 1)).await {
+            FunctionResult::Failure(err) => {
+                assert_eq!(err.code, "VALUE_CHANGED");
+                assert!(err.message.contains("iii-stream"), "{}", err.message);
+                assert!(!err.message.contains("3112"), "{}", err.message);
+            }
+            _ => panic!("expected the refusal of an old reading"),
+        }
+        assert!(rx.try_recv().is_err(), "nothing changed");
+        assert!(matches!(
+            worker.set_fn(set(4242, 3112)).await,
+            FunctionResult::Success(_)
+        ));
+        assert_eq!(rx.recv().await.as_deref(), Some("iii-stream"));
+    }
+
     #[tokio::test]
     async fn set_on_unregistered_id_returns_not_registered() {
         let (_engine, worker, _dir) = setup().await;
         let result = worker
             .set_fn(ConfigurationSetInput {
+                expected: None,
                 flush: true,
                 id: "missing".into(),
                 value: json!({}),
@@ -1008,6 +1066,7 @@ mod tests {
             .await;
         let result = worker
             .set_fn(ConfigurationSetInput {
+                expected: None,
                 flush: true,
                 id: "iii-stream".into(),
                 value: json!({ "port": 4242 }),
