@@ -287,11 +287,12 @@ describe('a connection that is dead although its socket is open', () => {
   })
 
   it('still asks after the clock was set back', () => {
+    const { socket } = engine
     sleep(-HOUR)
     say('functionregistered')
     sleep(-HOUR)
-    pass(2 * QUIET_MS)
-    expect(pings()).toBeGreaterThan(0)
+    pass(QUIET_MS)
+    expect(pings(socket)).toBe(1)
   })
 
   it('makes a pending try at once when the network comes back, and does not count it', async () => {
