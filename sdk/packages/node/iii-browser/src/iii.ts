@@ -25,6 +25,7 @@ import {
   streamInfoOf,
 } from './call-streams'
 import { streamInUseError } from './channels'
+import { ConnectionWatch } from './connection-watch'
 import {
   handlerErrorBody,
   InvocationError,
@@ -444,6 +445,13 @@ class Sdk implements ISdk {
   private unregisteredHooksWarned = new Set<string>()
   // Observe-family frames waiting for the next `WorkerRegistered` (see sendObserveFamily).
   private observeQueue: Record<string, unknown>[] = []
+  private readonly watch = new ConnectionWatch({
+    isOpen: () => this.isOpen(),
+    pendingBytes: () => this.ws?.bufferedAmount ?? 0,
+    ping: () => this.sendMessageRaw(JSON.stringify({ type: MessageType.Ping })),
+    replace: () => this.replaceSocket(),
+    retryNow: () => this.retryNow(),
+  })
   private readonly reporter: Reporter
   private readonly observeHost: ObserveHost
 
@@ -491,6 +499,7 @@ class Sdk implements ISdk {
     }
 
     this.reporter.start()
+    this.watch.start()
     this.connect()
   }
 
@@ -1695,6 +1704,7 @@ class Sdk implements ISdk {
           activation,
         }) as Omit<IIIMessage, 'message_type'>,
       )
+      this.watch.sentCall()
     })
   }
 
@@ -2008,6 +2018,7 @@ class Sdk implements ISdk {
       this.logError('Failed to flush observed invocations on shutdown', error)
     }
     this.reporter.stop()
+    this.watch.stop()
 
     this.clearReconnectTimeout()
 
@@ -2121,6 +2132,30 @@ class Sdk implements ISdk {
     }, delay)
   }
 
+  /** A pending try, made now: the network or the page is back. */
+  private retryNow(): void {
+    if (!this.reconnectTimeout) return
+    this.clearReconnectTimeout()
+    this.reconnectAttempt++
+    this.connect()
+  }
+
+  /**
+   * Gives up a socket that is open and dead. Closing it would wait for an
+   * answer that doesn't come, so it is let go first.
+   */
+  private replaceSocket(): void {
+    const socket = this.ws
+    console.warn('[iii] The engine does not answer: replacing the connection')
+    this.onSocketClose()
+    try {
+      socket?.close()
+    } catch {
+      // It is given up either way.
+    }
+    this.retryNow()
+  }
+
   private onSocketError(): void {
     console.error('[iii] WebSocket error')
   }
@@ -2133,6 +2168,7 @@ class Sdk implements ISdk {
       this.ws.onmessage = null
     }
     this.ws = undefined
+    this.watch.closed()
     // Local dispatch and the compiled observer sets survive; what was sent on
     // this connection is replayed on the next one.
     this.registeredOnConnection = false
@@ -2160,6 +2196,7 @@ class Sdk implements ISdk {
     if (this.ws) {
       this.ws.onmessage = this.onMessage.bind(this)
     }
+    this.watch.opened()
 
     // Reconnect: present the previous engine-assigned identity BEFORE the
     // metadata announce and registration replay so the engine retires the old
@@ -2210,6 +2247,8 @@ class Sdk implements ISdk {
         console.error('[iii] Queued JSON envelope rejected', error)
       }
     }
+    // The engine answers the announcement at once, and the queued calls too.
+    this.watch.sentCall()
     this.setConnectionState('connected')
   }
 
@@ -2503,6 +2542,7 @@ class Sdk implements ISdk {
   }
 
   private onMessage(event: MessageEvent): void {
+    this.watch.heard()
     let msgType: MessageType
     let message: Record<string, unknown>
 
@@ -2516,7 +2556,9 @@ class Sdk implements ISdk {
       return
     }
 
-    if (msgType === MessageType.InvocationResult) {
+    if (msgType === MessageType.Pong) {
+      this.watch.answered()
+    } else if (msgType === MessageType.InvocationResult) {
       const { invocation_id, result, error } = message as InvocationResultMessage
       this.onInvocationResult(invocation_id, result, error)
     } else if (msgType === MessageType.InvokeFunction) {
