@@ -11,9 +11,9 @@
 //! In memory only: it starts empty with the engine, and with telemetry off
 //! there is nothing to keep.
 //!
-//! The one change is an email address, which is replaced by
-//! [`EMAIL_PLACEHOLDER`] wherever the event has it: any worker in the project
-//! can call this function, and the person who typed the address knows it.
+//! The one change to the properties is an email address, which is replaced by
+//! [`EMAIL_PLACEHOLDER`]: any worker in the project can call this function,
+//! and the person who typed the address knows it.
 
 use std::{
     collections::VecDeque,
@@ -25,25 +25,27 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use super::posthog::PostHogClient;
+use super::posthog::{EMAIL_PATTERN, PostHogClient};
 use crate::{
     engine::{Engine, EngineTrait, Handler, RegisterFunctionRequest},
     function::FunctionResult,
 };
 
 pub const SENT_FN_ID: &str = "iii-telemetry::sent";
-const DESCRIPTION: &str = "The anonymous usage events this engine sent to iii since it started, \
-     newest first and at most 20, with every property as it was sent (an email address is \
-     replaced). Events from the console in the browser and from other `iii` commands are not \
-     included. With usage telemetry off, `enabled` is false and `events` is empty. The answer names \
-     every function in the project, also those a listener with limited rights hides from its \
-     sessions, so do not expose it on such a listener.";
+const DESCRIPTION: &str = "The anonymous usage events this engine sent to iii since it started or \
+     its telemetry settings last changed, newest first and at most 20, with every property as it \
+     was sent (an email address is replaced). Events from the console in the browser and from \
+     other `iii` commands are not included. With usage telemetry off, `enabled` is false and \
+     `events` is empty. The answer names every function in the project, also those a listener with \
+     limited rights hides from its sessions, so do not expose it on such a listener.";
 
-/// Events kept. A heartbeat names every function in the project, so this is
-/// a bound on memory as well as on the answer; at four heartbeats a day it is
-/// still several days.
+/// Events kept.
 const KEPT: usize = 20;
-const EMAIL_PLACEHOLDER: &str = "<the email address you entered>";
+/// The largest event kept whole, as JSON. Some events carry what a worker
+/// published, which has no limit of its own; a heartbeat that names thousands
+/// of functions stays far below this.
+const MAX_BYTES: usize = 1024 * 1024;
+const EMAIL_PLACEHOLDER: &str = "<email address>";
 
 /// One event as it left.
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
@@ -52,9 +54,12 @@ pub struct SentEvent {
     pub event: String,
     /// When it happened.
     pub timestamp: String,
+    /// The id it was sent with.
+    pub uuid: Option<String>,
     /// The host that accepted it; null when none did after every retry.
     pub accepted_by: Option<String>,
-    /// Everything the event carried.
+    /// Everything the event carried; a note with its size when that was more
+    /// than 1 MiB.
     pub properties: Value,
 }
 
@@ -73,6 +78,10 @@ pub struct SentLog(Mutex<VecDeque<SentEvent>>);
 
 impl SentLog {
     pub(super) fn record(&self, mut event: SentEvent) {
+        let bytes = event.properties.to_string().len();
+        if bytes > MAX_BYTES {
+            event.properties = json!(format!("not kept: {bytes} bytes"));
+        }
         hide_email(&mut event.properties);
         let mut events = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if events.len() == KEPT {
@@ -87,36 +96,49 @@ impl SentLog {
     }
 }
 
-/// Replace the address in `email` and `$set.email`, and the same text in every
-/// other field, in any letter case: a worker that publishes an address can
-/// repeat it, for example in `source`.
+/// Replace every address in the event, in values and in keys: whatever has the
+/// shape of one, and the text of `email` and `$set.email` in any letter case,
+/// which also finds an address the pattern does not know.
 fn hide_email(properties: &mut Value) {
-    for pointer in ["/email", "/$set/email"] {
-        let Some(field) = properties.pointer_mut(pointer) else {
-            continue;
-        };
-        let address = std::mem::replace(field, json!(EMAIL_PLACEHOLDER));
-        if let Some(address) = address.as_str().map(str::trim).filter(|a| !a.is_empty())
-            && let Ok(address) = RegexBuilder::new(&regex::escape(address))
+    let typed: Vec<Regex> = ["/email", "/$set/email"]
+        .iter()
+        .filter_map(|pointer| properties.pointer(pointer)?.as_str())
+        .map(str::trim)
+        .filter(|text| text.contains('@'))
+        .filter_map(|text| {
+            RegexBuilder::new(&regex::escape(text))
                 .case_insensitive(true)
                 .build()
-        {
-            replace_text(properties, &address);
-        }
-    }
+                .ok()
+        })
+        .collect();
+    replace_text(properties, &|text: &str| {
+        typed
+            .iter()
+            .chain([&*EMAIL_PATTERN])
+            .fold(text.to_string(), |text, address| {
+                address
+                    .replace_all(&text, NoExpand(EMAIL_PLACEHOLDER))
+                    .into_owned()
+            })
+    });
 }
 
-fn replace_text(value: &mut Value, text: &Regex) {
+fn replace_text(value: &mut Value, replace: &impl Fn(&str) -> String) {
     match value {
-        Value::String(s) if text.is_match(s) => {
-            *s = text
-                .replace_all(s, NoExpand(EMAIL_PLACEHOLDER))
-                .into_owned();
+        Value::String(text) => *text = replace(text),
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|item| replace_text(item, replace)),
+        Value::Object(fields) => {
+            *fields = std::mem::take(fields)
+                .into_iter()
+                .map(|(key, mut field)| {
+                    replace_text(&mut field, replace);
+                    (replace(&key), field)
+                })
+                .collect();
         }
-        Value::Array(items) => items.iter_mut().for_each(|item| replace_text(item, text)),
-        Value::Object(fields) => fields
-            .values_mut()
-            .for_each(|field| replace_text(field, text)),
         _ => {}
     }
 }
@@ -157,6 +179,7 @@ mod tests {
         SentEvent {
             event: name.to_string(),
             timestamp: "2026-01-01T00:00:00Z".to_string(),
+            uuid: None,
             accepted_by: Some("https://e.iii.dev".to_string()),
             properties,
         }
@@ -183,50 +206,53 @@ mod tests {
         assert_eq!(events[KEPT - 1].event, "e1");
     }
 
-    #[test]
-    fn an_address_is_replaced_and_nothing_else() {
+    fn kept(properties: Value) -> Value {
         let log = SentLog::default();
-        log.record(event(
-            "user_identified",
-            json!({ "$set": { "email": "a@example.com" }, "source": "console" }),
-        ));
+        log.record(event("user_identified", properties));
+        log.newest_first().remove(0).properties
+    }
+
+    #[test]
+    fn an_address_is_replaced_wherever_it_is() {
         assert_eq!(
-            log.newest_first()[0].properties,
-            json!({ "$set": { "email": EMAIL_PLACEHOLDER }, "source": "console" })
+            kept(json!({
+                "$set": { "email": "a@example.com" },
+                "source": "typed A@Example.com twice: a@example.com",
+                "user_email": "b@example.com",
+                "nested": { "c@example.com": ["d@example.com", 1] },
+                "functions": ["orders::charge"],
+            })),
+            json!({
+                "$set": { "email": EMAIL_PLACEHOLDER },
+                "source": format!("typed {EMAIL_PLACEHOLDER} twice: {EMAIL_PLACEHOLDER}"),
+                "user_email": EMAIL_PLACEHOLDER,
+                "nested": { EMAIL_PLACEHOLDER: [EMAIL_PLACEHOLDER, 1] },
+                "functions": ["orders::charge"],
+            })
         );
     }
 
     #[test]
-    fn an_address_is_replaced_wherever_the_event_repeats_it() {
-        let log = SentLog::default();
-        log.record(event(
-            "user_identified",
-            json!({
-                "$set": { "email": "a@example.com" },
-                "source": "typed A@Example.com twice: a@example.com",
-                "nested": { "list": ["a@example.com", 1, "b@example.com"] },
-            }),
-        ));
-        log.record(event(
-            "onboarding_step",
-            json!({ "email": "a@example.com", "step_title": "Hello a@example.com" }),
-        ));
-        let events = log.newest_first();
+    fn a_typed_address_the_pattern_does_not_know_is_replaced_too() {
         assert_eq!(
-            events[1].properties,
-            json!({
-                "$set": { "email": EMAIL_PLACEHOLDER },
-                "source": format!("typed {EMAIL_PLACEHOLDER} twice: {EMAIL_PLACEHOLDER}"),
-                "nested": { "list": [EMAIL_PLACEHOLDER, 1, "b@example.com"] },
-            })
+            kept(json!({ "email": "jörg@bücher.example", "source": "JÖRG@bücher.example" })),
+            json!({ "email": EMAIL_PLACEHOLDER, "source": EMAIL_PLACEHOLDER })
         );
-        assert_eq!(
-            events[0].properties,
-            json!({
-                "email": EMAIL_PLACEHOLDER,
-                "step_title": format!("Hello {EMAIL_PLACEHOLDER}"),
-            })
-        );
+    }
+
+    #[test]
+    fn an_email_field_without_an_address_changes_nothing() {
+        let properties = json!({ "email": "a", "os_name": "macos", "source": "a banana" });
+        assert_eq!(kept(properties.clone()), properties);
+    }
+
+    #[test]
+    fn a_huge_event_is_not_kept_whole() {
+        let properties = kept(json!({ "step_title": "x".repeat(MAX_BYTES) }));
+        let note = properties
+            .as_str()
+            .expect("a note in place of the properties");
+        assert!(note.starts_with("not kept: "), "{note}");
     }
 
     #[tokio::test]
@@ -260,7 +286,7 @@ mod tests {
                 os_name: "linux".to_string(),
                 app_version: "0.0.0".to_string(),
                 time: 1_700_000_000_000,
-                insert_id: None,
+                insert_id: Some("ins-1".to_string()),
                 country: None,
                 language: None,
                 ip: None,
@@ -274,11 +300,9 @@ mod tests {
         let answer = ask(&engine).await;
         assert_eq!(answer["enabled"], true);
         assert_eq!(answer["events"][0]["accepted_by"], server.uri());
-        assert_eq!(answer["events"][0]["event"], body["batch"][0]["event"]);
-        assert_eq!(
-            answer["events"][0]["properties"],
-            body["batch"][0]["properties"]
-        );
+        for field in ["event", "timestamp", "uuid", "properties"] {
+            assert_eq!(answer["events"][0][field], body["batch"][0][field]);
+        }
         assert!(!answer.to_string().contains("phc_test"));
     }
 }

@@ -428,7 +428,7 @@ The engine sends anonymous usage data by default. This data helps to improve iii
 
 `iii compose` also reports its own usage data, such as whether a run succeeded, how long it took, how many containers it managed, and a fixed error code if it failed. These reports never include file paths, container names, worker references, or error messages.
 
-To read what the engine sent, run `iii call iii-telemetry::sent`. It returns the last 20 events since the engine started, with every property as it was sent. An email address is replaced. Events from the console in the browser and from other `iii` commands are not in the list.
+To read what the engine sent, run `iii call iii-telemetry::sent`. It returns the last 20 events since the engine started or its telemetry settings changed, with every property as it was sent. An email address is replaced. Events from the console in the browser and from other `iii` commands are not in the list.
 
 To turn the usage data off, do one of these:
 

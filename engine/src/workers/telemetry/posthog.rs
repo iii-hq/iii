@@ -19,17 +19,19 @@ const MAX_RETRIES: u32 = 3;
 
 pub const POSTHOG_PROJECT_API_KEY: &str = "phc_mmRHNXK6hkykVuxVp3JPn7R7sbo3ckSpEZLUKjofCWn6";
 
-/// An address-shaped run of text, redacted wherever it appears in an error.
+/// An address-shaped run of text, redacted wherever it appears in an error
+/// and in what `iii-telemetry::sent` shows.
 ///
 /// One `@`, a local part, and a dotted domain ending in letters. Deliberately
 /// broader than the address the operator typed: the point is that no error
 /// string can carry an address, whether or not this build knows which one.
 /// It also catches `user@host` forms that are not addresses, which is the
 /// price of not having to be right about which is which.
-static EMAIL_IN_ERROR: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
-    regex::Regex::new(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")
-        .expect("the address pattern is a literal and compiles")
-});
+pub(super) static EMAIL_PATTERN: once_cell::sync::Lazy<regex::Regex> =
+    once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")
+            .expect("the address pattern is a literal and compiles")
+    });
 
 /// Strip `/Users/<name>/`, `/home/<name>/`, and Windows `\Users\<name>\` /
 /// `\home\<name>\` prefixes from error strings, redact anything
@@ -73,7 +75,7 @@ pub fn sanitize_error(error: &str) -> String {
     // something that only now looks like an address. Before the length cap, so
     // an address near the end of a long error is redacted rather than
     // truncated into something still readable.
-    let out = EMAIL_IN_ERROR.replace_all(&out, "<redacted>").into_owned();
+    let out = EMAIL_PATTERN.replace_all(&out, "<redacted>").into_owned();
     if out.chars().count() > MAX_LEN {
         let truncated: String = out.chars().take(MAX_LEN).collect();
         format!("{truncated}…")
@@ -442,6 +444,7 @@ impl PostHogClient {
             self.sent.record(SentEvent {
                 event: event.event,
                 timestamp: event.timestamp,
+                uuid: event.uuid,
                 accepted_by: accepted_by.map(str::to_string),
                 properties: event.properties,
             });
@@ -1114,7 +1117,27 @@ mod tests {
 
         // Second call goes straight to the latched fallback without retrying primary.
         client.send_batch(vec![sample_event()]).await.unwrap();
+        for sent in client.sent().newest_first() {
+            assert_eq!(sent.accepted_by, Some(fallback.uri()));
+        }
         fallback.verify().await;
+    }
+
+    #[tokio::test]
+    async fn test_posthog_event_nobody_accepted_is_listed_without_a_host() {
+        let refuses = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(500))
+            .expect(u64::from(MAX_RETRIES))
+            .mount(&refuses)
+            .await;
+
+        let client = PostHogClient::new("phc_test".to_string(), refuses.uri());
+        client.send_batch(vec![sample_event()]).await.unwrap();
+        let sent = client.sent().newest_first();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].accepted_by, None);
+        refuses.verify().await;
     }
 
     #[tokio::test]
