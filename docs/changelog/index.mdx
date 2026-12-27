@@ -33,7 +33,8 @@ type: "reference"
 
   After a reconnect, a worker's calls to its own functions wait until the engine has confirmed the
   function on the new connection: until 5 seconds after it opened, or for half the call's timeout.
-  Then they go through the engine. A call with a stream does so at once. See
+  A call still waiting when that window ends then goes through the engine instead; a call that
+  carries a stream skips the wait and goes through the engine at once. See
   [Local dispatch](/next/using-iii/observers#local-dispatch).
 
   ## Functions can see which namespace a call comes from
