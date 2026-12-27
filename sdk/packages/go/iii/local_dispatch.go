@@ -123,7 +123,9 @@ func checkCallJSON(req CallRequest) error {
 }
 
 // callOnceDecided makes a void call that waits for decideLocal in the background, with
-// the payload, metadata and action as they are now.
+// the payload, metadata and action as they are now. It snapshots them because the call
+// outlives this method and the caller may reuse its buffers; invokeLocal still hands a
+// private function the snapshot by reference, so the void caller sees no difference.
 func (c *Client) callOnceDecided(ctx context.Context, req CallRequest, namespace string, deadline time.Time) {
 	req.Payload, req.Data = bytes.Clone(req.payload()), nil
 	req.Metadata = bytes.Clone(req.Metadata)
