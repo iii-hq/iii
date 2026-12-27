@@ -505,10 +505,11 @@ impl Engine {
     /// functions included: one of them may be what asked for this handover,
     /// which would then wait on itself.
     async fn running_on(&self, worker: &WorkerConnection) -> usize {
+        // The lock first: a call goes from one count to the other under it.
+        let calls = worker.invocations.read().await;
         let queueing = worker
             .calls_queueing
             .load(std::sync::atomic::Ordering::SeqCst);
-        let calls = worker.invocations.read().await;
         let sent = calls
             .iter()
             .filter(|call| {

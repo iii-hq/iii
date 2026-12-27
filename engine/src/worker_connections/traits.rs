@@ -129,7 +129,7 @@ impl WorkerConnection {
             }
 
             // Counted while it waits, until it is tracked below or given up.
-            let _queueing = Queueing::new(&self.calls_queueing);
+            let queueing = Queueing::new(&self.calls_queueing);
 
             // Reserve before tracking so cancellation while waiting for capacity
             // cannot leave a worker-local ID behind.
@@ -166,6 +166,8 @@ impl WorkerConnection {
             if let Some(id) = invocation_id {
                 invocations.insert(id);
             }
+            // Under the same lock: whoever reads both finds the call once.
+            drop(queueing);
             // The caller, depth and activation of this invocation (D9): only a
             // connection that declared `observe.v1` gets the new fields. The
             // engine keeps the depth for what the connection does meanwhile
