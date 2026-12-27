@@ -24,5 +24,16 @@ belongs to the tour's own state.
 The observer is created at boot; in a project without the `onboarding` or
 `queue` workers it never activates the handler.
 
-Apart from that handler, this module runs in the background and exposes no
-functions.
+`iii-telemetry::sent` answers the last events this engine sent, with every
+property as it was sent, so the person who runs it can read what leaves:
+
+```sh
+iii call iii-telemetry::sent
+```
+
+It holds the last 20 events since the engine started, in memory. An email
+address is replaced. With telemetry off it answers `enabled: false` and no
+events.
+
+The other handlers are internal, and the rest of this module runs in the
+background.

@@ -7,6 +7,8 @@
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use super::sent::{SentEvent, SentLog};
+
 /// First-party IPv4-only PostHog reverse proxy (keeps CLI/engine events in the
 /// same IPv4 space as iii.dev browser events).
 pub const POSTHOG_DEFAULT_HOST: &str = "https://e.iii.dev";
@@ -154,6 +156,8 @@ pub struct PostHogClient {
     /// fallback without retrying the unreachable primary.
     use_fallback: AtomicBool,
     client: reqwest::Client,
+    /// The last events, for `iii-telemetry::sent`.
+    sent: SentLog,
 }
 
 pub fn posthog_user_mode(event_type: &str) -> &'static str {
@@ -404,7 +408,13 @@ impl PostHogClient {
             fallback_host,
             use_fallback: AtomicBool::new(false),
             client,
+            sent: SentLog::default(),
         }
+    }
+
+    /// The last events this client sent.
+    pub fn sent(&self) -> &SentLog {
+        &self.sent
     }
 
     /// Send a single event to PostHog.
@@ -427,35 +437,53 @@ impl PostHogClient {
             batch: events.into_iter().map(build_posthog_event).collect(),
         };
 
+        let accepted_by = self.deliver(&payload).await;
+        for event in payload.batch {
+            self.sent.record(SentEvent {
+                event: event.event,
+                timestamp: event.timestamp,
+                accepted_by: accepted_by.map(str::to_string),
+                properties: event.properties,
+            });
+        }
+        Ok(())
+    }
+
+    /// Post `payload`, with retries. Answers the host that accepted it, or
+    /// `None` when none did.
+    async fn deliver(&self, payload: &PostHogPayload) -> Option<&str> {
         let url = posthog_batch_url(&self.host);
-        let fallback_url = self.fallback_host.as_deref().map(posthog_batch_url);
+        let fallback = self
+            .fallback_host
+            .as_deref()
+            .map(|host| (host, posthog_batch_url(host)));
         let mut delay = std::time::Duration::from_secs(1);
 
         for attempt in 1..=MAX_RETRIES {
-            if let Some(ref fb_url) = fallback_url
+            if let Some((host, ref fb_url)) = fallback
                 && self.use_fallback.load(Ordering::Relaxed)
             {
                 if matches!(
-                    self.client.post(fb_url).json(&payload).send().await,
+                    self.client.post(fb_url).json(payload).send().await,
                     Ok(response) if response.status().is_success()
                 ) {
-                    return Ok(());
+                    return Some(host);
                 }
             } else {
-                match self.client.post(&url).json(&payload).send().await {
+                match self.client.post(&url).json(payload).send().await {
                     Ok(response) if response.status().is_success() => {
-                        return Ok(());
+                        return Some(&self.host);
                     }
                     Ok(_) => {}
                     Err(_) => {
-                        if let Some(ref fb_url) = fallback_url
+                        if let Some((host, ref fb_url)) = fallback
                             && matches!(
-                                self.client.post(fb_url).json(&payload).send().await,
+                                self.client.post(fb_url).json(payload).send().await,
                                 Ok(response) if response.status().is_success()
                             )
                         {
                             self.use_fallback.store(true, Ordering::Relaxed);
-                            return Ok(());
+                            return Some(host);
                         }
                     }
                 }
@@ -468,7 +496,7 @@ impl PostHogClient {
         }
 
         tracing::debug!("PostHog: all retry attempts exhausted, dropping events");
-        Ok(())
+        None
     }
 }
 
