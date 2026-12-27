@@ -88,6 +88,9 @@ pub(crate) struct HandedOver {
     pub current: Uuid,
     /// Calls the previous connection had not answered when the drain ended.
     pub unfinished: usize,
+    /// Functions the previous connection served and the replacement had not
+    /// registered when the previous one stopped serving: nobody serves them.
+    pub left_out: Vec<String>,
 }
 
 impl Engine {
@@ -237,6 +240,7 @@ impl Engine {
                 previous: replacement.id,
                 current: replacement.id,
                 unfinished: 0,
+                left_out: Vec::new(),
             });
         };
 
@@ -252,7 +256,16 @@ impl Engine {
         // What the replacement no longer registers.
         self.observers
             .handed_over(previous.id, previous.reattach_token, replacement.id);
-        self.release_functions(&previous).await;
+        let mut left_out = self.release_functions(&previous).await;
+        left_out.sort();
+        if !left_out.is_empty() {
+            tracing::warn!(
+                namespace = %key.0,
+                worker_name = %key.1,
+                functions = ?left_out,
+                "The replacement did not register functions the worker it replaced served"
+            );
+        }
 
         let deadline = Instant::now() + drain;
         let unfinished = loop {
@@ -266,6 +279,7 @@ impl Engine {
             previous: previous.id,
             current: replacement.id,
             unfinished,
+            left_out,
         })
     }
 

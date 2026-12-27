@@ -160,6 +160,11 @@ async fn a_replacement_takes_over_and_the_old_worker_finishes_its_call() {
     let done = supervisor.result(completing).await;
     assert_eq!(done["result"]["status"], "completed", "{done}");
     assert_eq!(done["result"]["unfinished_calls"], 0);
+    assert_eq!(
+        done["result"]["functions_left_out"],
+        json!(["svc::dropped"]),
+        "what nobody serves any more is said: {done}"
+    );
     assert_eq!(done["result"]["worker_id"], next.worker_id.to_string());
     assert_eq!(
         done["result"]["previous_worker_id"],
@@ -623,6 +628,7 @@ async fn a_replacement_that_has_registered_nothing_is_waited_for() {
     next.register_function("svc::run").await;
     let done = supervisor.result(completing).await;
     assert_eq!(done["result"]["status"], "completed", "{done}");
+    assert_eq!(done["result"]["functions_left_out"], Value::Null, "{done}");
     assert!(holds_name(&t, &next));
 }
 

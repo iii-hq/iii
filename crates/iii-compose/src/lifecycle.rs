@@ -1821,13 +1821,27 @@ async fn start_one_until_shutdown(
                 )
                 .await;
             match completed {
-                Ok(0) => {}
-                Ok(unfinished) => report::daemon_line(
-                    &format!(
-                        "{key}: calls still running when its stop_timeout ended: {unfinished}"
-                    ),
-                    false,
-                ),
+                Ok(moved) => {
+                    if moved.unfinished_calls > 0 {
+                        report::daemon_line(
+                            &format!(
+                                "{key}: calls still running when its stop_timeout ended: {}",
+                                moved.unfinished_calls
+                            ),
+                            false,
+                        );
+                    }
+                    if !moved.functions_left_out.is_empty() {
+                        let message = format!(
+                            "the new process took over without registering {}, which the one it replaced served",
+                            moved.functions_left_out.join(", ")
+                        );
+                        report::daemon_line(&format!("{key}: {message}"), true);
+                        if let Some(operation) = operation_id.and_then(crate::operation::active) {
+                            operation.emit(Some(key), "registering", &message).await;
+                        }
+                    }
+                }
                 // The engine may have moved the name all the same, and its answer been lost: this
                 // process is the worker then, and stopping it would leave none.
                 Err(error) => {
@@ -3061,6 +3075,24 @@ mod start_first_tests {
             "{restart:?}"
         );
         assert_eq!(started, 2, "the replacement, not one more after it");
+    }
+
+    /// What the new process did not register, and so nobody serves, is named.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn functions_a_replacement_left_out_are_said() {
+        let api = Running::up("").await;
+        *api.engine.complete.lock().unwrap() = Some(answered(serde_json::json!({
+            "status": "completed",
+            "unfinished_calls": 0,
+            "functions_left_out": ["api::late", "api::old"],
+        })));
+        let ((restart, _), lines) = crate::report::capture_daemon_lines(api.restart()).await;
+        assert_eq!(restart.status, crate::lifecycle::OpStatus::Ok);
+        assert!(
+            lines.iter().any(|line| line.starts_with("api: ")
+                && line.contains("without registering api::late, api::old")),
+            "{lines:?}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

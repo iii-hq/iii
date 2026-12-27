@@ -528,7 +528,7 @@ impl EngineClient {
     }
 
     /// Moves the name to `child` once it has registered, within `wait`, and gives the worker it
-    /// replaces `drain` to answer the calls it is running. Returns how many it did not.
+    /// replaces `drain` to answer the calls it is running.
     pub(crate) async fn complete_handover(
         &self,
         id: &str,
@@ -537,7 +537,7 @@ impl EngineClient {
         wait: Duration,
         drain: Duration,
         log_dir: &std::path::Path,
-    ) -> Result<u64> {
+    ) -> Result<HandedOver> {
         let millis = |duration: Duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
         let moved = self.handover(
             json!({
@@ -560,10 +560,15 @@ impl EngineClient {
         };
         tokio::select! {
             moved = moved => match moved {
-                Ok(answer) => Ok(answer
-                    .get("unfinished_calls")
-                    .and_then(Value::as_u64)
-                    .unwrap_or_default()),
+                Ok(answer) => Ok(HandedOver {
+                    unfinished_calls: answer["unfinished_calls"].as_u64().unwrap_or_default(),
+                    functions_left_out: answer["functions_left_out"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|id| id.as_str().map(str::to_string))
+                        .collect(),
+                }),
                 Err(iii_sdk::Error::Remote { code, .. }) if code == "HANDOVER_TIMEOUT" => {
                     Err(ComposeError::ReadinessTimeout {
                         container: container.to_string(),
@@ -766,6 +771,14 @@ fn first_misplaced(
                 && !before.contains(entry)
         })
         .cloned()
+}
+
+/// What completing a handover left behind.
+pub(crate) struct HandedOver {
+    /// Calls the replaced worker had not answered when its drain ended.
+    pub(crate) unfinished_calls: u64,
+    /// Functions the replaced worker served and its replacement had not registered.
+    pub(crate) functions_left_out: Vec<String>,
 }
 
 /// What giving up a handover found.

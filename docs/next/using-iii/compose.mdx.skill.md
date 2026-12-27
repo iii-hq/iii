@@ -365,16 +365,24 @@ containers:
 ```
 
 1. The running worker keeps serving while the new process starts and registers.
-2. The engine moves the worker's name, functions, and observers to the new process. A call or an
-   event reaches one of the two, so requests, queue messages, and schedules are neither lost nor run
-   twice.
+2. The engine moves the worker's name, functions, and observers to the new process. For everything
+   the new process has registered by then, a call or an event reaches one of the two, so requests,
+   queue messages, and schedules are neither lost nor run twice.
 3. The old process answers the calls it already has, for up to `stop_timeout`, and is stopped. A
    worker's calls to its own functions are not waited for: one of them may be what asked for the
    restart.
 
 If the new process fails to start, or registers nothing within `startup_timeout`, the restart fails
 with its error and the running worker keeps serving. After an edit, ask for the same edit again to
-retry it.
+retry it. If it fails after the name moved, Compose stops the worker and starts it again, as
+`stop-first` does.
+
+The new process counts as ready when what it registers stops growing: 100 ms after it has everything
+the running worker serves, or 2 seconds when it has less. A function it registers later than that, or
+no longer registers, is not served in the meantime: calls to it are refused, and observers of a call
+to it that is still running do not get that event. Compose names those functions in its output, and
+`engine::workers::handover` answers them in `functions_left_out`. Register every function when the
+worker starts, before any slow work.
 
 An observer moves when the new process registers it with the same options. One it registers with
 other options (another HTTP path, another schedule) is a new observer: it starts first, and the old
@@ -389,8 +397,9 @@ Use it only for a worker that can run twice for a moment. A worker that listens 
 holds a lock, or keeps its data in a file cannot: `http` and `state` are examples. The worker's
 `pre_run` and `post_run` run while the other process serves. The two processes share one
 [configuration](#configuration-precedence): a worker that applies changes live gets the new values before
-the new process takes over, and the previous ones again if it fails. Where there was no entry, the one
-the new process was started with stays.
+the new process takes over, and the previous ones again if it fails. If they cannot be put back, the
+running worker keeps the configuration its replacement got, and the restart's error says so. Where
+there was no entry, the one the new process was started with stays.
 
 `order` applies to `compose::restart` with a `worker`, and to a worker restarted because its settings
 changed. Compose stops the worker first, and says so in its output, when the worker runs in a VM or

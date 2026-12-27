@@ -3729,8 +3729,9 @@ impl Engine {
         tracing::debug!(worker_id = %worker.id, "Worker cleaned up");
     }
 
-    /// Removes the functions `worker` registered and still owns.
-    async fn release_functions(&self, worker: &WorkerConnection) {
+    /// Removes the functions `worker` registered and still owns, and returns their ids.
+    async fn release_functions(&self, worker: &WorkerConnection) -> Vec<String> {
+        let mut released = Vec::new();
         let regular_functions = worker.get_regular_function_ids().await;
         let external_functions = worker.get_external_function_ids().await;
 
@@ -3746,7 +3747,9 @@ impl Engine {
                     function_id = %function_id,
                     "Skipping function removal — owner changed (another worker registered after)"
                 );
+                continue;
             }
+            released.push(function_id.clone());
         }
 
         if !external_functions.is_empty() {
@@ -3775,6 +3778,7 @@ impl Engine {
                     );
                     continue;
                 }
+                released.push(function_id.clone());
                 if self
                     .function_owners
                     .get(&owner_key)
@@ -3790,6 +3794,7 @@ impl Engine {
                     .remove_if(&owner_key, |_, (owner, _kind)| *owner == worker.id);
             }
         }
+        released
     }
 
     /// Takes the ownership lease on `(namespace, function_id)` for `worker_id`.
