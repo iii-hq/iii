@@ -10,7 +10,7 @@
  */
 import { InvocationError, StreamAbortedError } from './errors'
 import type { StreamChannelRef } from './iii-types'
-import { CHANNEL_HIGH_WATER_BYTES, NativeChannelBudget } from './native-channel-budget'
+import { CHANNEL_HIGH_WATER_BYTES, NativeChannelBudget, READ_LIMIT_MESSAGE } from './native-channel-budget'
 
 /**
  * Direction of a streaming channel endpoint. Mirrors the Rust SDK's
@@ -356,10 +356,9 @@ export class ChannelReader {
         return
       }
       if (this.budget && !this.budget.reserve(item.value)) {
-        const reason = 'React Native stream exceeded the read queue limit'
-        this.abortError = new StreamAbortedError(reason)
+        this.abortError = new StreamAbortedError(READ_LIMIT_MESSAGE)
         this.ended = true
-        ws.close(ABORT_CLOSE_CODE, reason)
+        ws.close(ABORT_CLOSE_CODE, closeReason(READ_LIMIT_MESSAGE))
         return
       }
       this.queue.push(item)

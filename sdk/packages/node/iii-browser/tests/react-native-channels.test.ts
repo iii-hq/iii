@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { InputStream, inputFromRef, outputDone, outputFromRef, pumpStream } from '../src/call-streams'
-import { ABORT_CLOSE_CODE } from '../src/channels'
+import { ABORT_CLOSE_CODE, closeReason } from '../src/channels'
 import { registerWorker } from '../src/index'
 import { FakeSocket, lastSocket, settle } from './observe-fake-engine'
 
@@ -9,6 +9,10 @@ const ref = { channel_id: 'channel', access_key: 'sample' }
 const output = () => outputFromRef({ ...ref, direction: 'write' }, binding)
 const input = () => inputFromRef({ ...ref, direction: 'read' }, binding)
 const limit = 1024 * 1024
+const writeLimit =
+  'a React Native stream sends at most 1 MiB or 1,024 frames in total: split the data over several streams, and wait for the receiver to confirm each one'
+const readLimit =
+  'a React Native stream holds at most 1 MiB or 1,024 unread frames: read it as it arrives, or have the sender split the data over several streams'
 
 // React Native 0.88 declares bufferedAmount but never assigns to it.
 class NativeSocket extends FakeSocket {
@@ -148,9 +152,7 @@ describe('React Native channel limits', () => {
       } else {
         expect(channel.closeCode).toBe(ABORT_CLOSE_CODE)
         channel.simulateClose(ABORT_CLOSE_CODE)
-        expect(warn).toHaveBeenCalledExactlyOnceWith(
-          '[iii] STREAM_CLOSED: React Native stream exceeded the unconfirmed write limit',
-        )
+        expect(warn).toHaveBeenCalledExactlyOnceWith(`[iii] STREAM_CLOSED: ${writeLimit}`)
       }
     } finally {
       release()
@@ -185,10 +187,14 @@ describe('React Native channel limits', () => {
   })
 
   it('does not send a prefix of an oversized first write', async () => {
-    await expect(output().write(new Uint8Array(limit + 1))).rejects.toMatchObject({ code: 'STREAM_CLOSED' })
+    const out = output()
+    const failure = { code: 'STREAM_CLOSED', message: expect.stringContaining(writeLimit) }
+    await expect(out.write(new Uint8Array(limit + 1))).rejects.toMatchObject(failure)
+    await expect(outputDone(out)).rejects.toMatchObject({ code: 'STREAM_ABORTED', reason: writeLimit })
     await settle()
     expect(lastSocket().sentRaw).toHaveLength(0)
     expect(lastSocket().closeCode).toBe(ABORT_CLOSE_CODE)
+    expect(lastSocket().closeReason).toBe(closeReason(writeLimit))
     lastSocket().simulateClose(ABORT_CLOSE_CODE)
   })
 
@@ -228,7 +234,9 @@ describe('React Native channel limits', () => {
     ws.simulateMessage('late')
     ws.simulateClose()
     expect(ws.closeCode).toBe(ABORT_CLOSE_CODE)
+    // A socket refuses a reason over 123 bytes, and would stay open.
+    expect(ws.closeReason).toBe(closeReason(readLimit))
     expect((await reader.next()).value.type).toBe('binary')
-    await expect(reader.next()).rejects.toMatchObject({ code: 'STREAM_ABORTED' })
+    await expect(reader.next()).rejects.toMatchObject({ code: 'STREAM_ABORTED', reason: readLimit })
   })
 })

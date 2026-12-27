@@ -10,6 +10,7 @@
 import { type ChannelItem, ChannelReader, ChannelWriter, streamClosedError, streamInUseError } from './channels'
 import { StreamAbortedError } from './errors'
 import type { StreamChannelRef } from './iii-types'
+import { WRITE_LIMIT_MESSAGE } from './native-channel-budget'
 import { randomUUID } from './utils'
 
 /**
@@ -830,13 +831,12 @@ function sinkOf(st: OutputState): FrameSink {
 // Reject excess submissions immediately, even while earlier writes wait for the handshake.
 // Only the abort goes behind those writes. No rejected payload enters the queue.
 function overflowOutput(st: OutputState): Error {
-  const reason = 'React Native stream exceeded the unconfirmed write limit'
-  const error = streamClosedError(reason)
+  const error = streamClosedError(WRITE_LIMIT_MESSAGE)
   st.overflow = error
   st.chain = st.chain.then(() => {
     st.failure ??= error
-    st.settleDone(new StreamAbortedError(reason))
-    void sinkOf(st).abort(reason).catch(noop)
+    st.settleDone(new StreamAbortedError(WRITE_LIMIT_MESSAGE))
+    void sinkOf(st).abort(WRITE_LIMIT_MESSAGE).catch(noop)
   })
   return error
 }

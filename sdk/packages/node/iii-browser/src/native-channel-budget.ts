@@ -7,6 +7,13 @@ import { utf8ByteLength } from './utils'
 export const CHANNEL_HIGH_WATER_BYTES = 1024 * 1024
 const MAX_FRAMES = 1024
 
+/** What a write over the limit fails with. */
+export const WRITE_LIMIT_MESSAGE =
+  'a React Native stream sends at most 1 MiB or 1,024 frames in total: split the data over several streams, and wait for the receiver to confirm each one'
+/** What the reads of a stream over the limit fail with. */
+export const READ_LIMIT_MESSAGE =
+  'a React Native stream holds at most 1 MiB or 1,024 unread frames: read it as it arrives, or have the sender split the data over several streams'
+
 type Payload = string | Uint8Array
 const size = (data: Payload) => (typeof data === 'string' ? utf8ByteLength(data) : data.byteLength)
 
