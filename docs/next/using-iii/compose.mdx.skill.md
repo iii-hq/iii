@@ -370,7 +370,8 @@ containers:
    queue messages, and schedules are neither lost nor run twice.
 3. The old process answers the calls it already has, for up to `stop_timeout`, and is stopped. A
    worker's calls to its own functions are not waited for: one of them may be what asked for the
-   restart.
+   restart. A worker with its own timer, such as one that fires schedules for others, runs it in both
+   processes until the old one is stopped.
 
 If the new process fails to start, or registers nothing within `startup_timeout`, the restart fails
 with its error and the running worker keeps serving. After an edit, ask for the same edit again to

@@ -488,8 +488,9 @@ pub struct WorkerHandoverResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unfinished_calls: Option<usize>,
     /// After `complete`: functions the previous worker served and the new one had not registered
-    /// when it took over. No worker serves them until one registers them.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    /// when it took over. No worker serves them until one registers them. Not given when there
+    /// are none, or when the previous worker had disconnected.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub functions_left_out: Vec<String>,
 }
 

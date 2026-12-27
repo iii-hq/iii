@@ -977,6 +977,8 @@ struct Handover {
     token: String,
     /// What giving it up found, once the engine has said.
     cancelled: std::sync::OnceLock<Cancelled>,
+    /// Whether the engine was asked to complete it: only that moves the name.
+    completing: std::sync::atomic::AtomicBool,
 }
 
 impl Handover {
@@ -991,6 +993,14 @@ impl Handover {
             let _ = self.cancelled.set(found);
         }
         found
+    }
+
+    /// Gives it up, and answers whether the replacement may have the name. One that was never
+    /// asked to take over does not, whatever the engine answers, or if it does not.
+    async fn may_have_moved(&self, engine: &EngineClient) -> bool {
+        let found = self.cancel(engine).await;
+        self.completing.load(std::sync::atomic::Ordering::SeqCst)
+            && found != Cancelled::NothingMoved
     }
 }
 
@@ -1015,6 +1025,7 @@ async fn open_handover(ctx: &LifecycleCtx<'_>, children: &Children, key: &str) -
                     id,
                     token,
                     cancelled: Default::default(),
+                    completing: Default::default(),
                 });
             }
             Err(reason) => reason,
@@ -1088,7 +1099,7 @@ async fn replace_running(
             })
         }
         StartAttempt::Failed(error) => {
-            if handover.cancel(ctx.engine).await != Cancelled::NothingMoved {
+            if handover.may_have_moved(ctx.engine).await {
                 report::daemon_line(
                     &format!(
                         "{key}: the replacement failed after it may have taken over, starting again: {error}"
@@ -1106,7 +1117,7 @@ async fn replace_running(
             kept_running(records, key, operation_id, &error, message, began).await
         }
         StartAttempt::Interrupted => {
-            if handover.cancel(ctx.engine).await != Cancelled::NothingMoved {
+            if handover.may_have_moved(ctx.engine).await {
                 // The name went with the replacement, which is stopped: this one serves nothing.
                 stop_one(ctx, children, records, key).await;
             } else {
@@ -1809,6 +1820,9 @@ async fn start_one_until_shutdown(
 
     let ready = async {
         if let Some(handover) = handover {
+            handover
+                .completing
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             let completed = ctx
                 .engine
                 .complete_handover(
@@ -3122,5 +3136,32 @@ mod start_first_tests {
         let error = api.failed_restart().await;
         assert_eq!(error.code, "BUILD_FAILED", "{error:?}");
         assert_eq!(error.cause.expect("the build's own error").code, "EXIT_1");
+    }
+
+    /// No process was started beside the worker, so nothing can have taken its name: it stays,
+    /// also when the engine forgot the handover or does not answer.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_build_never_stops_the_running_worker() {
+        for code in ["HANDOVER_NOT_FOUND", "TIMEOUT"] {
+            let api = Running::up("      build: test -f buildable\n").await;
+            let path = api.dir.path().join("worker-compose.yaml");
+            std::fs::remove_dir_all(crate::build_step::build_dir(&path, "api")).unwrap();
+            std::fs::remove_file(api.dir.path().join("workers/api/buildable")).unwrap();
+            *api.engine.cancel.lock().unwrap() = Some(failure(code));
+            assert_eq!(api.failed_restart().await.code, "BUILD_FAILED", "{code}");
+        }
+    }
+
+    /// A restart asked for by itself changes nothing that an update has to finish later.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_restart_is_not_an_unfinished_update() {
+        let api = Running::up("").await;
+        *api.engine.complete.lock().unwrap() = Some(failure("HANDOVER_TIMEOUT"));
+        let restart = api.project.restart_one("api", "restart".into()).await;
+        let file = ComposeFile::load(&api.dir.path().join("worker-compose.yaml")).unwrap();
+        let pending = api.project.pending_rebuilds(&file).await;
+        api.project.shutdown().await;
+        assert_eq!(restart.status, crate::lifecycle::OpStatus::Failed);
+        assert!(pending.is_empty(), "{pending:?}");
     }
 }

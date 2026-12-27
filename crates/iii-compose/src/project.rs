@@ -1402,6 +1402,11 @@ impl Project {
         for vm in &vms {
             inner.restarts.operator_took_control(Some(vm));
         }
+        let error_before = inner
+            .state
+            .containers
+            .get(key)
+            .and_then(|record| record.last_error.clone());
         let mut result = self
             .restart_one_locked(
                 &mut inner,
@@ -1412,10 +1417,17 @@ impl Project {
             )
             .await;
 
-        let ready = result
+        let up = result
             .containers
             .iter()
-            .any(|result| result.container == key && result.state == ChildStatus::Ready);
+            .find(|it| it.container == key && it.state == ChildStatus::Ready);
+        let kept = up.is_some_and(|it| !it.changed);
+        let ready = up.is_some_and(|it| it.changed);
+        // What an add or update still has to finish is an edit that failed to start
+        // ([`Self::kept_running`]), not this restart, whose answer says why it failed.
+        if kept && let Some(record) = inner.state.containers.get_mut(key) {
+            record.last_error = error_before;
+        }
         if ready {
             for vm in &vms {
                 let bounced = self
@@ -2428,6 +2440,11 @@ mod adapter_restart_tests {
     /// latter declared first but started after the former, beside the plain worker `api`. All of
     /// them are up.
     async fn fixture(policy: &str) -> Fixture {
+        fixture_with(policy, "").await
+    }
+
+    /// [`fixture`], with `adapter` in the declaration of `sb`. No handover completes.
+    async fn fixture_with(policy: &str, adapter: &str) -> Fixture {
         let dir = tempfile::tempdir().unwrap();
         for (worker, text) in [
             ("sb", "name: sandbox-libkrun\nscripts: {start: sh run.sh}\n"),
@@ -2464,14 +2481,18 @@ mod adapter_restart_tests {
                 "startup_timeout: 5s\nstop_timeout: 100ms\ncontainers:\n  \
                  web: {{worker: path://./web, start_after: [vm, sb], {vm}}}\n  \
                  vm: {{worker: path://./vm, start_after: [sb], {vm}}}\n  \
-                 sb: {{worker: path://./sb}}\n  \
+                 sb: {{worker: path://./sb{adapter}}}\n  \
                  api: {{worker: path://./api}}\n"
             ),
         )
         .unwrap();
 
         let root = dir.path().to_path_buf();
-        let (url, _called) = fake_engine_url(move |function, _| match function {
+        let (url, _called) = fake_engine_url(move |function, data| match function {
+            "engine::workers::handover" if data["action"] == "complete" => {
+                json!({ "error": { "code": "HANDOVER_TIMEOUT", "message": "no" } })
+            }
+            "engine::workers::handover" => answered(json!({ "handover_id": "one" })),
             "engine::workers::list" => {
                 let workers = ["sb", "api", "vm", "web"]
                     .into_iter()
@@ -2589,6 +2610,23 @@ mod adapter_restart_tests {
             std::iter::once(result),
         ))
         .unwrap()
+    }
+
+    /// The replacement of a `start-first` adapter failed: the running one stays, with its VMs.
+    #[tokio::test]
+    async fn an_adapter_that_was_not_replaced_keeps_its_vms() {
+        let fixture =
+            fixture_with("", ", restart: {condition: on-failure, order: start-first}").await;
+        // Its replacement ends before it writes the pid file, which stays the running one's.
+        fixture.fail_adapter_starts();
+        let running = || ["sb", "vm", "web"].map(|worker| fixture.alive(worker));
+        let before = running();
+        let result = fixture.project.restart_one("sb", "restart".into()).await;
+        let after = running();
+        fixture.project.shutdown().await;
+        assert_eq!(result.status, OpStatus::Failed, "{result:?}");
+        assert!(before.iter().all(Option::is_some));
+        assert_eq!(before, after);
     }
 
     #[tokio::test]

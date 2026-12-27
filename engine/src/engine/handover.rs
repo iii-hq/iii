@@ -90,6 +90,7 @@ pub(crate) struct HandedOver {
     pub unfinished: usize,
     /// Functions the previous connection served and the replacement had not
     /// registered when the previous one stopped serving: nobody serves them.
+    /// Empty when the previous one had left: its functions went with it.
     pub left_out: Vec<String>,
 }
 
@@ -215,6 +216,15 @@ impl Engine {
         self.handovers
             .get(key)
             .is_some_and(|open| open.replacement == Some(worker_id))
+    }
+
+    /// Whether `worker_id` waits for a name an open handover will give it.
+    pub(super) fn replaces_a_worker(&self, worker_id: Uuid) -> bool {
+        !self.handovers.is_empty()
+            && self
+                .handovers
+                .iter()
+                .any(|open| open.replacement == Some(worker_id))
     }
 
     /// Whether handover `id` moved its name, in the last hour.

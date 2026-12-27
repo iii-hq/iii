@@ -1352,12 +1352,14 @@ impl Engine {
         if !is_namespaced_registration(msg) {
             return false;
         }
+        // Read before the state is locked: a handover is read the other way round.
+        let replacing = self.replaces_a_worker(worker.id);
         let Some(mut state) = self.namespace_states.get_mut(&worker.id) else {
             return false;
         };
         match &mut *state {
             NamespaceState::Pending(queue, bytes) => {
-                if worker.handshake_namespace.is_some() || waits_for_its_name(worker) {
+                if worker.handshake_namespace.is_some() || replacing || waits_for_its_name(worker) {
                     *bytes += serde_json::to_vec(msg).map_or(0, |encoded| encoded.len());
                     if *bytes > MAX_WAITING_REGISTRATION_BYTES {
                         tracing::warn!(
