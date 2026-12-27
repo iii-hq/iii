@@ -1785,21 +1785,26 @@ class Sdk implements ISdk {
   ): Promise<TOutput> {
     const timeoutMs = request.timeoutMs ?? this.invocationTimeoutMs
     const deadline = performance.now() + timeoutMs
-    let held = request
+    // As the caller passed it, whatever it makes of it while the call waits. A
+    // private function gets the payload and the metadata themselves.
+    let held = { ...request, action: request.action && { ...request.action } }
+    const isVoid = request.action?.type === 'void'
     if (fn.message.private !== true) {
-      // As the caller passed them, whatever it makes of them while the call waits.
-      held = { ...request, payload: cloneValue(request.payload) }
+      held.payload = cloneValue(request.payload)
       if (request.metadata !== undefined) held.metadata = cloneValue(request.metadata)
     }
     // What it belongs to is known only now: the scope is synchronous.
     const from = callOrigin()
     const call = async (): Promise<TOutput> => {
       const local = await this.localDispatchDecided(fn.observe, timeoutMs / 2)
-      held = { ...held, timeoutMs: Math.max(1, deadline - performance.now()), dispatch: local ? 'auto' : 'remote' }
+      const left = deadline - performance.now()
+      // A void call has no timeout to miss: it is made whenever it may be.
+      if (left <= 0 && !isVoid) throw new InvocationTimeoutError(timeoutMs, held.function_id)
+      held = { ...held, timeoutMs: Math.max(1, left), dispatch: local ? 'auto' : 'remote' }
       return callFrom(from, () => this.call<TInput, TOutput>(held))
     }
-    if (request.action?.type !== 'void') return call()
-    void call().catch((error) => this.logError(`Error invoking function ${request.function_id}`, error))
+    if (!isVoid) return call()
+    void call().catch((error) => this.logError(`Error invoking function ${held.function_id}`, error))
     return undefined as TOutput
   }
 

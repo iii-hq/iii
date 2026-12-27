@@ -936,6 +936,9 @@ func (c *Client) Call(ctx context.Context, req CallRequest) (json.RawMessage, er
 				if fn, st, ok, err = c.decideLocal(ctx, req.FunctionID, namespace, deadline); err != nil {
 					return nil, err
 				}
+				if !time.Now().Before(deadline) {
+					return nil, ErrTimeout
+				}
 				req.Timeout = max(time.Until(deadline), time.Nanosecond)
 			}
 			if ok {

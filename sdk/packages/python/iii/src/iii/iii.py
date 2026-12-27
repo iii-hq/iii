@@ -359,6 +359,8 @@ class _Request:
     streams: bool = False
     #: It holds stream values, or refs of streams passed on.
     carries_streams: bool = False
+    #: When the call was made (`time.monotonic`): what its timeout runs from while it waits.
+    started: float = field(default_factory=time.monotonic)
 
 
 @dataclass
@@ -3380,7 +3382,7 @@ class III:
     async def _wait_for_path(self, call: _Request) -> None:
         """SDK loop: waits until ``call`` has a path, for half its timeout at
         most; then it goes to the engine."""
-        started = time.monotonic()
+        started = call.started
         timeout = call.timeout_ms / 1000.0
         while True:
             if self._fatal_error is not None:
@@ -3401,7 +3403,15 @@ class III:
             finally:
                 self._local_waiters.discard(woken)
         call.waits = False
-        call.timeout_ms = max(1, math.ceil((started + timeout - time.monotonic()) * 1000))
+        budget = started + timeout - time.monotonic()
+        # A void call has no timeout to miss: it is made whenever it may be.
+        if budget <= 0 and not isinstance(call.action, CallActionVoid):
+            raise InvocationError(
+                code="TIMEOUT",
+                message=f"invocation timed out after {call.timeout_ms}ms",
+                function_id=call.function_id,
+            )
+        call.timeout_ms = max(1, math.ceil(budget * 1000))
 
     async def _call_once_decided(self, call: _Request) -> None:
         """SDK loop: a void call that waits for its path, in the background."""

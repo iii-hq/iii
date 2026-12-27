@@ -2518,7 +2518,8 @@ async fn reconnect_diffs_the_set_and_keeps_serving_locally() {
 }
 
 /// A worker back on a new connection, which has not confirmed `again::f` yet,
-/// and a call of it that waits. The handler answers `"local"`.
+/// and a call of it that waits. The handler answers `"local"`. The instant is
+/// just before the new connection could open.
 async fn waiting_for_the_new_connection(
     mock: &MockEngine,
     iii: &IIIClient,
@@ -2527,6 +2528,7 @@ async fn waiting_for_the_new_connection(
     FunctionRef,
     tokio::task::JoinHandle<Result<Value, Error>>,
     Arc<AtomicUsize>,
+    Instant,
 ) {
     connected(mock, iii, true).await;
     let ran = Arc::new(AtomicUsize::new(0));
@@ -2537,6 +2539,7 @@ async fn waiting_for_the_new_connection(
     });
     let function = hosted(mock, iii, "again::f", handler, json!([])).await;
     mock.clear();
+    let closed = Instant::now();
     mock.close_active_connection();
     frame(mock, registered("again::f")).await;
     assert_eq!(
@@ -2555,7 +2558,7 @@ async fn waiting_for_the_new_connection(
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(ran.load(Ordering::SeqCst), 0, "the call waits");
     assert!(routed(mock).is_empty(), "the call waits");
-    (function, call, ran)
+    (function, call, ran, closed)
 }
 
 /// The calls of `again::f` that reached the engine.
@@ -2590,7 +2593,7 @@ async fn answered_by_the_engine(
 async fn a_call_waits_for_the_new_connection_to_confirm_its_function() {
     let mock = MockEngine::start().await;
     let iii = worker(&mock, "owner");
-    let (_function, call, _ran) = waiting_for_the_new_connection(&mock, &iii, 5_000).await;
+    let (_function, call, _ran, _) = waiting_for_the_new_connection(&mock, &iii, 5_000).await;
     confirm(&mock, "again::f", 1, true, json!([]));
     assert_eq!(call.await.unwrap().unwrap(), json!("local"));
     assert!(routed(&mock).is_empty());
@@ -2609,7 +2612,7 @@ async fn a_waiting_call_goes_to_the_engine_without_local_dispatch() {
     for refusal in refusals {
         let mock = MockEngine::start().await;
         let iii = worker(&mock, "owner");
-        let (_function, call, ran) = waiting_for_the_new_connection(&mock, &iii, 5_000).await;
+        let (_function, call, ran, _) = waiting_for_the_new_connection(&mock, &iii, 5_000).await;
         mock.send_to_client(refusal);
         answered_by_the_engine(&mock, call, &ran).await;
         iii.shutdown_async().await;
@@ -2620,7 +2623,7 @@ async fn a_waiting_call_goes_to_the_engine_without_local_dispatch() {
 async fn a_waiting_call_goes_to_the_engine_once_its_function_was_unregistered() {
     let mock = MockEngine::start().await;
     let iii = worker(&mock, "owner");
-    let (function, call, ran) = waiting_for_the_new_connection(&mock, &iii, 5_000).await;
+    let (function, call, ran, _) = waiting_for_the_new_connection(&mock, &iii, 5_000).await;
     function.unregister();
     answered_by_the_engine(&mock, call, &ran).await;
     iii.shutdown_async().await;
@@ -2630,7 +2633,7 @@ async fn a_waiting_call_goes_to_the_engine_once_its_function_was_unregistered() 
 async fn a_waiting_call_runs_here_when_the_connection_is_gone() {
     let mock = MockEngine::start().await;
     let iii = worker(&mock, "owner");
-    let (_function, call, _ran) = waiting_for_the_new_connection(&mock, &iii, 5_000).await;
+    let (_function, call, _ran, _) = waiting_for_the_new_connection(&mock, &iii, 5_000).await;
     mock.close_active_connection();
     assert_eq!(call.await.unwrap().unwrap(), json!("local"));
     iii.shutdown_async().await;
@@ -2642,7 +2645,7 @@ async fn a_waiting_call_runs_here_when_the_connection_is_gone() {
 async fn a_waiting_call_fails_when_the_worker_stops() {
     let mock = MockEngine::start().await;
     let iii = worker(&mock, "owner");
-    let (_function, call, ran) = waiting_for_the_new_connection(&mock, &iii, 5_000).await;
+    let (_function, call, ran, _) = waiting_for_the_new_connection(&mock, &iii, 5_000).await;
     iii.shutdown_async().await;
     let failed = call.await.unwrap();
     assert!(matches!(failed, Err(Error::NotConnected)), "{failed:?}");
@@ -2650,7 +2653,7 @@ async fn a_waiting_call_fails_when_the_worker_stops() {
 
     let mock = MockEngine::start().await;
     let iii = worker(&mock, "owner");
-    let (_function, call, ran) = waiting_for_the_new_connection(&mock, &iii, 5_000).await;
+    let (_function, call, ran, _) = waiting_for_the_new_connection(&mock, &iii, 5_000).await;
     mock.send_to_client(json!({
         "type": "registrationrejected", "code": "WORKER_NAMESPACE_CONFLICT",
         "namespace": "default", "worker_name": "owner", "owner_worker_id": "w2",
@@ -2672,9 +2675,7 @@ async fn a_waiting_call_fails_when_the_worker_stops() {
 async fn calls_go_to_the_engine_when_the_new_connection_stays_silent() {
     let mock = MockEngine::start().await;
     let iii = worker(&mock, "owner");
-    let (_function, call, ran) = waiting_for_the_new_connection(&mock, &iii, 3_000).await;
-    // The new connection is a little older than this.
-    let reconnected = Instant::now();
+    let (_function, call, ran, closed) = waiting_for_the_new_connection(&mock, &iii, 3_000).await;
     let long = tokio::spawn({
         let iii = iii.clone();
         async move { iii.call(CallRequest::new("again::f", json!("long"))).await }
@@ -2684,8 +2685,11 @@ async fn calls_go_to_the_engine_when_the_new_connection_stays_silent() {
     mock.clear();
     mock.wait_for(|m| m.iter().any(|m| m["data"] == "long"), WAIT * 2)
         .await;
+    assert!(
+        closed.elapsed() >= Duration::from_secs(5),
+        "the long call waits until the new connection is five seconds old"
+    );
     answered_by_the_engine(&mock, long, &ran).await;
-    assert!(reconnected.elapsed() > Duration::from_secs(4));
     mock.clear();
     let started = Instant::now();
     let next = tokio::spawn({
@@ -2720,7 +2724,7 @@ async fn calls_go_to_the_engine_when_the_new_connection_stays_silent() {
 async fn a_call_with_a_stream_goes_to_the_engine_at_once() {
     let mock = MockEngine::start().await;
     let iii = worker(&mock, "owner");
-    let (_function, call, ran) = waiting_for_the_new_connection(&mock, &iii, 10_000).await;
+    let (_function, call, ran, _) = waiting_for_the_new_connection(&mock, &iii, 10_000).await;
     let body = iii_sdk::InputStream::from_bytes("abc");
     let made = tokio::spawn({
         let iii = iii.clone();
@@ -2746,7 +2750,7 @@ async fn a_call_with_a_stream_goes_to_the_engine_at_once() {
 async fn a_waiting_void_call_returns_at_once() {
     let mock = MockEngine::start().await;
     let iii = worker(&mock, "owner");
-    let (_function, call, ran) = waiting_for_the_new_connection(&mock, &iii, 5_000).await;
+    let (_function, call, ran, _) = waiting_for_the_new_connection(&mock, &iii, 5_000).await;
     let void = CallRequest {
         action: Some(CallAction::Void),
         ..CallRequest::new("again::f", json!(2))
@@ -2754,10 +2758,29 @@ async fn a_waiting_void_call_returns_at_once() {
     let made = tokio::time::timeout(Duration::from_secs(1), iii.call(void)).await;
     assert_eq!(made.expect("at once").unwrap(), Value::Null);
     assert_eq!(ran.load(Ordering::SeqCst), 0);
+    // One without any time left is not made at all.
+    let expired = CallRequest {
+        timeout_ms: Some(0),
+        ..CallRequest::new("again::f", json!(3))
+    };
+    let expired = iii.call(expired).await;
+    assert!(matches!(expired, Err(Error::Timeout)), "{expired:?}");
+    // A void call has no timeout to miss: it goes to the engine.
+    let void = CallRequest {
+        action: Some(CallAction::Void),
+        timeout_ms: Some(0),
+        ..CallRequest::new("again::f", json!(4))
+    };
+    assert_eq!(iii.call(void).await.unwrap(), Value::Null);
+    let sent = frame(&mock, |m| {
+        m["type"] == "invokefunction" && m["function_id"] == "again::f"
+    })
+    .await;
+    assert_eq!(sent["data"], 4);
     confirm(&mock, "again::f", 1, true, json!([]));
     assert_eq!(call.await.unwrap().unwrap(), json!("local"));
     until("the void call", || ran.load(Ordering::SeqCst) == 2).await;
-    assert!(routed(&mock).is_empty());
+    assert_eq!(routed(&mock).len(), 1, "only the one without any time left");
     iii.shutdown_async().await;
 }
 

@@ -306,6 +306,55 @@ describe('a new connection decides local dispatch anew: calls wait for it', () =
     expect(invokes(next)).toHaveLength(1)
   })
 
+  it('a call whose timeout passed while it waited is not made', async () => {
+    const { sdk, next, handler } = await reconnected()
+    const call = expect(
+      sdk.call({ function_id: 'math::double', payload: { n: 21 }, timeoutMs: 100 }),
+    ).rejects.toMatchObject({ code: 'TIMEOUT', message: expect.stringContaining('100ms') })
+    await settle()
+    // The event loop was busy: its timer is due long before it runs.
+    vi.advanceTimersByTime(200)
+    await call
+    expect(handler).not.toHaveBeenCalled()
+    expect(invokes(next)).toHaveLength(0)
+
+    // A void call has no timeout to miss, and stays the one that was made.
+    const request = { function_id: 'math::double', payload: { n: 21 }, timeoutMs: 100, action: CallAction.Void() }
+    await sdk.call(request)
+    ;(request.action as { type: string }).type = 'enqueue'
+    vi.advanceTimersByTime(200)
+    await settle()
+    expect(invokes(next)).toMatchObject([{ function_id: 'math::double', action: { type: 'void' } }])
+  })
+
+  it('a call of a private function waits with the request as it was, its payload by reference', async () => {
+    fake.fakeClock()
+    const { sdk, socket } = worker()
+    const seen: unknown[] = []
+    for (const id of ['own::a', 'own::b']) {
+      sdk.registerFunction(id, async (input: unknown) => void seen.push([id, input]), { private: true })
+    }
+    const confirm = (to: typeof socket) => {
+      for (const id of ['own::a', 'own::b']) to.deliver(functionRegistered(id))
+    }
+    socket.open()
+    confirm(socket)
+    socket.drop()
+    await fake.elapse(20)
+    const next = fake.lastSocket()
+    next.open()
+    const payload = { n: 1 }
+    const request = { function_id: 'own::a', payload, action: CallAction.Void() }
+    await sdk.call(request)
+    request.function_id = 'own::b'
+    confirm(next)
+    await settle()
+    expect(seen).toHaveLength(1)
+    const [id, input] = seen[0] as [string, unknown]
+    expect(id).toBe('own::a')
+    expect(input).toBe(payload)
+  })
+
   it('a call with a stream goes to the engine at once', async () => {
     const { sdk, next, handler } = await reconnected()
     const { InputStream } = await import('../src/index')

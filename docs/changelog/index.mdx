@@ -21,8 +21,9 @@ type: "reference"
   ## Functions can see who a connection belongs to
 
   An RBAC auth function can return `caller_context`, an object of IDs such as a chat or a user. The
-  functions that the connection calls receive it as `caller.context`, and observers can filter on
-  it. See [who is calling](/next/creating-workers/worker-manager#tell-functions-who-is-calling).
+  functions that the connection calls receive it as `caller.context`, except in a call through an
+  observer. Observers can filter on it. See
+  [who is calling](/next/creating-workers/worker-manager#tell-functions-who-is-calling).
 
   - In Rust, add `caller_context: None` to existing `AuthResult` struct literals, and
     `context: None` to `Caller` literals that name every field. Without the new field they no longer
@@ -31,7 +32,9 @@ type: "reference"
     need, such as `WorkerID` and `InvocationID`, or use `reflect.DeepEqual`.
 
   After a reconnect, a worker's calls to its own functions wait until the engine has confirmed the
-  function on the new connection. See [Local dispatch](/next/using-iii/observers#local-dispatch).
+  function on the new connection: until 5 seconds after it opened, or for half the call's timeout.
+  Then they go through the engine. A call with a stream does so at once. See
+  [Local dispatch](/next/using-iii/observers#local-dispatch).
 
   ## Functions can see which namespace a call comes from
 

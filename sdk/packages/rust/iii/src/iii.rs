@@ -2967,6 +2967,11 @@ impl IIIClient {
         let target = self
             .decided_local_target(&req.function_id, namespace.as_deref(), deadline)
             .await?;
+        // A void call has no timeout to miss: it is made whenever it may be.
+        let detached = matches!(req.action, Some(CallAction::Void));
+        if !detached && tokio::time::Instant::now() >= deadline {
+            return Err(Error::Timeout);
+        }
         match target {
             LocalTarget::Here(handler, entry) => {
                 self.invoke_local(handler, entry, req, metadata, deadline)
