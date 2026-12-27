@@ -340,9 +340,9 @@ error. An empty list refuses every origin. The check covers the worker socket, `
 channel sockets. A development server that proxies a page's socket to the engine forwards the
 page's `Origin` too: list that origin, or have the proxy drop the header.
 
-## Drop silent sessions and hand names over
+## Drop silent sessions, hand names over, and limit messages
 
-Every listener, trusted or RBAC, accepts two more keys:
+Every listener, trusted or RBAC, accepts three more keys:
 
 ```yaml config.yaml
 - name: iii-worker-manager
@@ -350,6 +350,7 @@ Every listener, trusted or RBAC, accepts two more keys:
     port: 49134
     idle_timeout_ms: 60000 # default; 0 turns it off, otherwise at least 1000
     worker_name_conflict: reject # default; or wait
+    max_message_bytes: 67108864 # default, 64 MiB, and the maximum; at least 65536
 ```
 
 - `idle_timeout_ms`: a session that sends nothing for this long is closed and cleaned up like a
@@ -359,6 +360,11 @@ Every listener, trusted or RBAC, accepts two more keys:
   connected and takes the name when that connection closes, instead of being rejected with
   `WORKER_NAMESPACE_CONFLICT`. See
   [Let a replacement wait for the name](../using-iii/namespaces#let-a-replacement-wait-for-the-name).
+- `max_message_bytes`: the largest JSON message a worker may send on this listener. The engine drops a
+  larger one as it arrives, without buffering it, and answers its call with `payload_too_large`. On a
+  listener open to the internet, set it to what your callers need: it bounds the memory that one
+  message can take before any function of yours runs, not how many messages a caller sends. See
+  [Messages over the limit](streaming#messages-over-the-limit).
 
 ## Intercept calls with middleware
 
