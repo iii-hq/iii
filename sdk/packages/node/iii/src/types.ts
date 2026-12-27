@@ -96,8 +96,9 @@ export type RegisterFunctionInput = Omit<RegisterFunctionMessage, 'message_type'
 /**
  * Options of {@link IIIClient.registerFunction}: what describes the function
  * to the engine (description, formats, metadata, `args_format`, `private`,
- * `observable`), and what the SDK does with it (`localDispatch`).
- * What the worker does when the function is observed is set with hooks.
+ * `observable`), and what the SDK does with it (`localDispatch`,
+ * `tracePayloads`). What the worker does when the function is observed is set
+ * with hooks.
  */
 export type RegisterFunctionOptions = Omit<RegisterFunctionMessage, 'message_type' | 'id'> & {
   /**
@@ -106,6 +107,43 @@ export type RegisterFunctionOptions = Omit<RegisterFunctionMessage, 'message_typ
    * always run through the engine.
    */
   localDispatch?: boolean
+  /**
+   * Whether a call's input and output are recorded on the function's own
+   * `execute` span (the `iii.invocation.input` and `iii.invocation.output`
+   * events). `false` records them for no call, for a function whose payloads
+   * are a person's own data; a predicate decides per call from the call's
+   * input. Default `true`, unless the process sets
+   * `III_DISABLE_TRACE_PAYLOADS`, which turns them off for every function;
+   * `true` does not override it. Stays on this worker: it is not sent to the
+   * engine.
+   *
+   * The predicate runs before the handler, on the input the handler gets, and
+   * only while payloads are recorded at all (a recording span, without
+   * `III_DISABLE_TRACE_PAYLOADS`); the output follows the same decision.
+   * Only `true` admits a call: a predicate that throws, is async, or returns
+   * anything else records nothing, and the call goes on. Admit what is known
+   * to be safe rather than exclude what is not, so an input that names
+   * nothing records nothing. It runs on the dispatch path for every recorded
+   * call: keep it cheap and synchronous, with no I/O, and leave its input
+   * unchanged (it is the object the handler gets).
+   *
+   * Only this function's span: an observer that captures the call, and a
+   * caller that passes the result on, record what they receive under their
+   * own settings (`observable: false` refuses observers). The span itself,
+   * its status and a failed call's `exception` event are still recorded, and
+   * an error's message can quote the input. A function registered with an
+   * {@link HttpInvocationConfig} runs no handler here, so this has no effect
+   * on it.
+   *
+   * @example
+   * ```typescript
+   * worker.registerFunction('notes::read', readNote, { tracePayloads: false })
+   * worker.registerFunction('store::query', query, {
+   *   tracePayloads: (input) => (input as { db?: unknown }).db === 'public',
+   * })
+   * ```
+   */
+  tracePayloads?: boolean | ((input: unknown) => boolean)
 }
 
 export interface IIIClient {
@@ -140,7 +178,7 @@ export interface IIIClient {
    *
    * @param functionId - Unique identifier for the function.
    * @param handler - Handler for local execution, or an HTTP invocation config for external functions (Lambda, Cloudflare Workers, etc.).
-   * @param options - Optional {@link RegisterFunctionOptions}: description, request/response formats, metadata, `args_format`, `private`, `observable`, `localDispatch`.
+   * @param options - Optional {@link RegisterFunctionOptions}: description, request/response formats, metadata, `args_format`, `private`, `observable`, `localDispatch`, `tracePayloads`.
    * @returns A {@link FunctionRef}: the hook methods with the id filled in, and `unregister()`.
    *
    * @example

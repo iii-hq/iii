@@ -1105,7 +1105,10 @@ impl ObserverRegistry {
         };
         match routed.callers {
             Callers::Anyone => {}
-            Callers::Host(host) if Some(host) == caller => {}
+            Callers::Host(host)
+                if caller.is_some_and(|caller| {
+                    self.calls_its_own(caller, host, namespace, function_id)
+                }) => {}
             Callers::Host(_) | Callers::Nobody => return Err(private_refusal(function_id)),
         }
         Ok(routed.active.load_full())
@@ -1123,7 +1126,12 @@ impl ObserverRegistry {
                 .routed
                 .load(key)
                 .get(key)
-                .is_some_and(|routed| routed.callers == Callers::Host(connection))
+                .is_some_and(|routed| match routed.callers {
+                    Callers::Host(host) => {
+                        self.calls_its_own(connection, host, namespace, function_id)
+                    }
+                    Callers::Anyone | Callers::Nobody => false,
+                })
     }
 
     /// `FORBIDDEN` when `target` is private: only its host invokes it, so

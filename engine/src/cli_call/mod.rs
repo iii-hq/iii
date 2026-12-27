@@ -390,14 +390,14 @@ impl CallArgs {
 }
 
 /// Whether repeated `worker=` tokens become one `workers` list. `compose::add`,
-/// `compose::update` and `compose::remove` take that list in their JSON contract,
-/// while the shell form repeats the readable singular key: `worker=database
-/// worker=web`. The adaptation stays scoped to them so repeated keys for every
-/// other function keep their established last-value-wins behaviour.
+/// `compose::update`, `compose::remove` and `compose::update-check` take that list
+/// in their JSON contract, while the shell form repeats the readable singular key:
+/// `worker=database worker=web`. The adaptation stays scoped to them so repeated
+/// keys for every other function keep their established last-value-wins behaviour.
 fn collects_workers(function_path: &str) -> bool {
     matches!(
         function_path,
-        "compose::add" | "compose::update" | "compose::remove"
+        "compose::add" | "compose::update" | "compose::remove" | "compose::update-check"
     )
 }
 
@@ -875,8 +875,13 @@ mod tests {
     }
 
     #[test]
-    fn repeated_workers_are_collected_for_the_compose_worker_mutations_only() {
-        for function in ["compose::add", "compose::update", "compose::remove"] {
+    fn repeated_workers_are_collected_only_for_compose_worker_lists() {
+        for function in [
+            "compose::add",
+            "compose::update",
+            "compose::remove",
+            "compose::update-check",
+        ] {
             assert!(collects_workers(function), "{function}");
         }
         for function in ["compose::restart", "compose::build", "my::fn"] {

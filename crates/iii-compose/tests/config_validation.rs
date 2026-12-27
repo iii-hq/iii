@@ -831,6 +831,89 @@ containers:
 }
 
 #[test]
+fn containers_inherit_restart_default_unless_they_override_it() {
+    let file = parse(
+        r#"
+namespace: orders
+restart_default:
+  condition: on-failure
+  max_attempts: 8
+containers:
+  api:
+    worker: path://./workers/api
+  clock:
+    worker: path://./workers/clock
+    restart: always
+  batch:
+    worker: path://./workers/batch
+    restart: no
+"#,
+    )
+    .expect("restart_default is part of the compose schema");
+
+    let restart = |key: &str| {
+        let restart = &file.containers[key].restart;
+        (restart.condition, restart.max_attempts)
+    };
+    assert_eq!(restart("api"), (RestartPolicy::OnFailure, 8));
+    assert_eq!(
+        restart("clock"),
+        (RestartPolicy::Always, 5),
+        "a container's own policy replaces the fallback, limits included"
+    );
+    assert_eq!(restart("batch").0, RestartPolicy::No);
+}
+
+#[test]
+fn restart_default_accepts_the_short_form() {
+    let file = parse(
+        r#"
+namespace: orders
+restart_default: on-failure
+containers:
+  api:
+    worker: path://./workers/api
+"#,
+    )
+    .expect("restart_default accepts a policy");
+
+    assert_eq!(
+        file.containers["api"].restart.condition,
+        RestartPolicy::OnFailure
+    );
+}
+
+#[test]
+fn rejects_a_null_restart_and_an_invalid_restart_default() {
+    assert_eq!(
+        code(
+            r#"
+namespace: orders
+containers:
+  api:
+    worker: path://./workers/api
+    restart: null
+"#
+        ),
+        "INVALID_COMPOSE_FILE"
+    );
+    assert_eq!(
+        code(
+            r#"
+namespace: orders
+restart_default:
+  condition: on-failure
+  delay: soon
+containers:
+  api:
+    worker: path://./workers/api
+"#
+        ),
+        "INVALID_DURATION"
+    );
+}
+
+#[test]
 fn restart_object_configures_backoff_attempts_and_window() {
     let file = parse(
         r#"

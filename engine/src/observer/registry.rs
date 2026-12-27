@@ -764,8 +764,9 @@ impl ObserverRegistry {
             .insert(previous, (successor, served.unwrap_or_default()));
     }
 
-    /// Whether `owner` replaced `connection`, itself or through the workers
-    /// in between.
+    /// Whether `owner` replaced `connection`, itself, through the workers in
+    /// between, or as the worker that came back under the name after the last
+    /// of them disconnected.
     pub(super) fn was_replaced_by(&self, connection: Uuid, owner: Uuid) -> bool {
         let mut current = connection;
         while let Some(next) = self.replaced.get(&current).map(|link| link.0) {
@@ -774,7 +775,31 @@ impl ObserverRegistry {
             }
             current = next;
         }
-        false
+        current != connection
+            && self.deps.get().is_some_and(|deps| {
+                let named = |id| {
+                    Some((
+                        deps.workers.get_worker_name(id)?,
+                        deps.workers.get_namespace(id),
+                    ))
+                };
+                !deps.workers.workers.contains_key(&current)
+                    && named(&connection).is_some_and(|name| named(&owner) == Some(name))
+            })
+    }
+
+    /// Whether `caller` hosts `(namespace, function_id)`, which `host` hosts
+    /// now, or did until `host` replaced it: the calls it still runs may call it.
+    pub(super) fn calls_its_own(
+        &self,
+        caller: Uuid,
+        host: Uuid,
+        namespace: &str,
+        function_id: &str,
+    ) -> bool {
+        caller == host
+            || (self.served_before(caller, namespace, function_id)
+                && self.was_replaced_by(caller, host))
     }
 
     /// Whether `connection`, replaced since, hosted `(namespace, function_id)`

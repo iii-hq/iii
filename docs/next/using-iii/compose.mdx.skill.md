@@ -267,6 +267,7 @@ iii call compose::stop    --namespace dev
 | `compose::remove`        | `file`, `workers`, `prune`, `stderr`                                                      | An accepted operation; with `stderr`, its progress, then its outcome.                           |
 | `compose::restart`       | `file`, `container`, `stderr`                                                             | The `down` and the `up`, or one worker's restart; with `stderr`, its progress first.            |
 | `compose::update`        | `file`, `workers`, `stderr`                                                               | An accepted operation; with `stderr`, its progress, then its outcome.                           |
+| `compose::update-check`  | `file`, `workers`                                                                         | What `compose::update` would move, and why each other worker stays. Changes nothing.            |
 | `compose::build`         | `file`, `worker`, `operation_id`, `stderr`                                                | An accepted operation; with `stderr`, its progress and build lines, then its results.           |
 | `compose::engine-check`  | `file`, `version`, `fresh`                                                                | The release an update would install, whether this daemon can install it, and each worker on it. |
 | `compose::engine-update` | `file`, `version`, `workers`, `operation_id`                                              | An accepted operation that updates the engine and restarts the daemon on it.                    |
@@ -437,6 +438,23 @@ containers:
 worker that exits successfully after it was ready. See
 [Retry policy](../understanding-iii/compose#retry-policy).
 
+To set the fallback for every worker in the file, use `restart_default`. It takes both forms, and a
+worker's own `restart` replaces it as a whole, limits included:
+
+```yaml
+restart_default: on-failure
+
+containers:
+  state:
+    worker: package://state
+    version: "0.24.4"
+  migrate:
+    worker: path://./workers/migrate
+    restart: no
+```
+
+An `iii` from before `restart_default` refuses a file that has it.
+
 #### Restarting a worker without a gap
 
 By default a restart stops the worker and then starts it, so its functions and routes do not answer
@@ -453,16 +471,25 @@ containers:
 ```
 
 1. The running worker keeps serving while the new process starts and registers.
-2. The engine moves the worker's name, functions, and observers to the new process. A call or an
-   event reaches one of the two, so requests, queue messages, and schedules are neither lost nor run
-   twice.
+2. The engine moves the worker's name, functions, and observers to the new process. For everything
+   the new process has registered by then, a call or an event reaches one of the two, so requests,
+   queue messages, and schedules are neither lost nor run twice.
 3. The old process answers the calls it already has, for up to `stop_timeout`, and is stopped. A
    worker's calls to its own functions are not waited for: one of them may be what asked for the
-   restart.
+   restart. A worker with its own timer, such as one that fires schedules for others, runs it in both
+   processes until the old one is stopped.
 
 If the new process fails to start, or registers nothing within `startup_timeout`, the restart fails
 with its error and the running worker keeps serving. After an edit, ask for the same edit again to
-retry it.
+retry it. If it fails after the name moved, Compose stops the worker and starts it again, as
+`stop-first` does.
+
+The new process counts as ready when what it registers stops growing: 100 ms after it has everything
+the running worker serves, or 2 seconds when it has less. A function it registers later than that, or
+no longer registers, is not served in the meantime: calls to it are refused, and observers of a call
+to it that is still running do not get that event. Compose names those functions in its output, and
+`engine::workers::handover` answers them in `functions_left_out`. Register every function when the
+worker starts, before any slow work.
 
 An observer moves when the new process registers it with the same options. One it registers with
 other options (another HTTP path, another schedule) is a new observer: it starts first, and the old
@@ -477,8 +504,9 @@ Use it only for a worker that can run twice for a moment. A worker that listens 
 holds a lock, or keeps its data in a file cannot: `http` and `state` are examples. The worker's
 `pre_run` and `post_run` run while the other process serves. The two processes share one
 [configuration](#configuration-precedence): a worker that applies changes live gets the new values before
-the new process takes over, and the previous ones again if it fails. Where there was no entry, the one
-the new process was started with stays.
+the new process takes over, and the previous ones again if it fails. If they cannot be put back, the
+running worker keeps the configuration its replacement got, and the restart's error says so. Where
+there was no entry, the one the new process was started with stays.
 
 `order` applies to `compose::restart` with a `worker`, and to a worker restarted because its settings
 changed. Compose stops the worker first, and says so in its output, when the worker runs in a VM or
@@ -659,6 +687,9 @@ iii call compose::update worker=state worker=queue
 # Move a worker to a version or a tag. This is also how you downgrade.
 iii call compose::update worker=state@0.21.4
 iii call compose::update worker=state@latest
+
+# Show what an update would move, and change nothing.
+iii call compose::update-check worker=state
 ```
 
 | Field     | Description                                                       |
@@ -675,6 +706,48 @@ iii call compose::update worker=state@latest
 
 For what an update resolves, downloads, and rebuilds, see
 [Updating packages](../understanding-iii/compose#updating-packages).
+
+#### Checking an update
+
+`compose::update-check` takes the `file`, `worker`, and `workers` of `compose::update` and answers
+what that update would do, without doing it. It resolves the same workers the same way, then stops
+before it downloads anything: it writes neither `worker-compose.yaml` nor its lock, restarts
+nothing, and answers in the call, without an operation. Like `compose::engine-check`, it never makes
+a change wait: it reads the file and its lock as they are, so a check that runs while another change
+writes them may answer from a mix of the two, or fail; asked again, it answers for what was written.
+During an engine update it is refused with `ENGINE_UPDATE_RUNNING`. It answers:
+
+| Field          | Description                                                                        |
+| -------------- | ---------------------------------------------------------------------------------- |
+| `changed`      | Whether the update would write the compose file or the lock.                       |
+| `file_changed` | Whether it would edit the compose file: a dependency added or removed, a selector. |
+| `lock_changed` | Whether it would write the lock.                                                   |
+| `restart`      | Whether it would restart the project.                                              |
+| `workers`      | One entry per container, in file order, then the dependencies it would add.        |
+
+Each entry has `worker`, the container key, and `change`, what happens to its package version:
+`update`, `add`, `remove`, or `none`. `from` is the version the lock holds now, `to` the version the
+update would lock. An `update` can show the same `from` and `to` when the package of that release
+changed.
+
+For a package that would remain or be added, `selector` gives the registry selector after the
+update. A removed dependency or a `path://` worker has no resulting selector. `selector_from`
+appears when the update would replace a selector. Without named workers, `compose::update` selects
+`latest` for ordinary package roots. Generated dependencies follow the resolved graph, and the
+sandbox adapter stays within its supported range.
+
+An entry with `change: none` says why in `reason`:
+
+| `reason`        | Meaning                                                                                   |
+| --------------- | ----------------------------------------------------------------------------------------- |
+| `current`       | The lock already holds the release its selector resolves to.                              |
+| `pinned`        | Its selector is an exact version, which the update keeps.                                 |
+| `path`          | A `path://` worker, which has no registry selector.                                       |
+| `not_requested` | The update would not resolve it: the call named other workers.                            |
+| `unreached`     | A dependency `compose::add` generated that no updated dependency graph includes any more. |
+
+A rebuild that an earlier add or update left unfinished is not part of the answer. See
+[Rebuilds](../understanding-iii/compose#rebuilds).
 
 ### Updating the engine
 
@@ -1200,6 +1273,7 @@ containers:
 | `startup_timeout`  | string  | `60s`   | Readiness budget for every worker. A worker may override it.                                  |
 | `stop_timeout`     | string  | `10s`   | Grace between the polite stop and the forced kill.                                            |
 | `required_default` | boolean | `false` | Fallback for workers that omit `required`. An explicit worker value wins.                     |
+| `restart_default`  | string or map | `no` | Fallback for workers that omit `restart`. An explicit worker value replaces it as a whole. |
 | `engine`           | map     | absent  | Present when this Compose invocation owns and configures the engine.                          |
 | `containers`       | map     | empty   | Project workers. May be empty only when `engine:` is present.                                 |
 
@@ -1265,7 +1339,7 @@ key that is empty, holds `/` or `\`, starts with `.`, or holds a NUL fails with
 | `env_file`        | array of paths | empty                | Read at start time, in declaration order. A later file wins on conflicting entries.                        |
 | `startup_timeout` | string         | the file's value     | Readiness budget for this worker.                                                                          |
 | `required`        | boolean        | `false`              | Whether a failed start fails the operation. `false` reports the failure and lets the operation carry on.   |
-| `restart`         | string         | `no`                 | What happens after a failed start or a run-time exit. `no`, `on-failure`, or `always`.                     |
+| `restart`         | string or map  | `restart_default`    | What happens after a failed start or a run-time exit. `no`, `on-failure`, or `always`, or a map with limits. |
 | `scripts`         | mapping        | absent               | See below.                                                                                                 |
 | `runtime`         | mapping        | absent               | `base_image`: the image of the worker's VM. See [Binary packages in a VM](../reference/vm-workers#binary-packages).       |
 

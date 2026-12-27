@@ -603,7 +603,7 @@ impl ObserverRegistry {
         let mut ids: Vec<String> = self
             .by_connection
             .get(&connection)
-            .map(|held| held.iter().map(|held| held.0.id.clone()).collect())
+            .map(|held| held.iter().map(|held| held.0.id_for_worker()).collect())
             .unwrap_or_default();
         ids.sort();
         ids

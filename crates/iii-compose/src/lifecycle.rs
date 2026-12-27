@@ -1412,7 +1412,7 @@ async fn replace_running(
             })
         }
         StartAttempt::Failed(error) => {
-            if handover.cancel(ctx.engine).await != Cancelled::NothingMoved {
+            if handover.may_have_moved(ctx.engine).await {
                 report::daemon_line(
                     &format!(
                         "{key}: the replacement failed after it may have taken over, starting again: {error}"
@@ -1430,7 +1430,7 @@ async fn replace_running(
             kept_running(records, key, operation_id, &error, message, began).await
         }
         StartAttempt::Interrupted => {
-            if handover.cancel(ctx.engine).await != Cancelled::NothingMoved {
+            if handover.may_have_moved(ctx.engine).await {
                 // The name went with the replacement, which is stopped: this one serves nothing.
                 stop_one(ctx, children, records, key).await;
             } else {
@@ -2150,6 +2150,9 @@ async fn start_one_until_shutdown(
                     .map(drop);
             }
             Beside::Complete(handover) => {
+                handover
+                    .completing
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
                 let completed = ctx
                     .engine
                     .complete_handover(
@@ -2162,7 +2165,7 @@ async fn start_one_until_shutdown(
                     )
                     .await;
                 match completed {
-                    Ok(unfinished) => report_unfinished(key, unfinished),
+                    Ok(moved) => report_handed_over(key, moved, operation_id).await,
                     // The engine may have moved the name all the same, and its answer been lost:
                     // this process is the worker then, and stopping it would leave none.
                     Err(error) => {
@@ -2219,12 +2222,29 @@ async fn start_one_until_shutdown(
     Ok((record, child))
 }
 
-fn report_unfinished(key: &str, unfinished: u64) {
-    if unfinished > 0 {
+async fn report_handed_over(
+    key: &str,
+    left: crate::engine::HandedOver,
+    operation_id: Option<&str>,
+) {
+    if left.unfinished_calls > 0 {
         report::daemon_line(
-            &format!("{key}: calls still running when its stop_timeout ended: {unfinished}"),
+            &format!(
+                "{key}: calls still running when its stop_timeout ended: {}",
+                left.unfinished_calls
+            ),
             false,
         );
+    }
+    if !left.functions_left_out.is_empty() {
+        let message = format!(
+            "the new process took over without registering {}, which the one it replaced served",
+            left.functions_left_out.join(", ")
+        );
+        report::daemon_line(&format!("{key}: {message}"), true);
+        if let Some(operation) = operation_id.and_then(crate::operation::active) {
+            operation.emit(Some(key), "registering", &message).await;
+        }
     }
 }
 
@@ -2294,6 +2314,7 @@ async fn open_with_token(
         id,
         token,
         cancelled: Default::default(),
+        completing: Default::default(),
     })
 }
 
@@ -2393,8 +2414,8 @@ async fn complete_take_over(
             )
             .await;
         let mut error = match moved {
-            Ok(unfinished) => {
-                report_unfinished(key, unfinished);
+            Ok(left) => {
+                report_handed_over(key, left, None).await;
                 report::starting(key, "took over");
                 retire.moved(ctx, key);
                 continue;
@@ -3754,6 +3775,24 @@ mod start_first_tests {
         assert_eq!(started, 2, "the replacement, not one more after it");
     }
 
+    /// What the new process did not register, and so nobody serves, is named.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn functions_a_replacement_left_out_are_said() {
+        let api = Running::up("").await;
+        *api.engine.complete.lock().unwrap() = Some(answered(serde_json::json!({
+            "status": "completed",
+            "unfinished_calls": 0,
+            "functions_left_out": ["api::late", "api::old"],
+        })));
+        let ((restart, _), lines) = crate::report::capture_daemon_lines(api.restart()).await;
+        assert_eq!(restart.status, crate::lifecycle::OpStatus::Ok);
+        assert!(
+            lines.iter().any(|line| line.starts_with("api: ")
+                && line.contains("without registering api::late, api::old")),
+            "{lines:?}"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_configuration_that_cannot_be_put_back_is_said() {
         let api = Running::up("").await;
@@ -3781,5 +3820,32 @@ mod start_first_tests {
         let error = api.failed_restart().await;
         assert_eq!(error.code, "BUILD_FAILED", "{error:?}");
         assert_eq!(error.cause.expect("the build's own error").code, "EXIT_1");
+    }
+
+    /// No process was started beside the worker, so nothing can have taken its name: it stays,
+    /// also when the engine forgot the handover or does not answer.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_build_never_stops_the_running_worker() {
+        for code in ["HANDOVER_NOT_FOUND", "TIMEOUT"] {
+            let api = Running::up("      build: test -f buildable\n").await;
+            let path = api.dir.path().join("worker-compose.yaml");
+            std::fs::remove_dir_all(crate::build_step::build_dir(&path, "api")).unwrap();
+            std::fs::remove_file(api.dir.path().join("workers/api/buildable")).unwrap();
+            *api.engine.cancel.lock().unwrap() = Some(failure(code));
+            assert_eq!(api.failed_restart().await.code, "BUILD_FAILED", "{code}");
+        }
+    }
+
+    /// A restart asked for by itself changes nothing that an update has to finish later.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_restart_is_not_an_unfinished_update() {
+        let api = Running::up("").await;
+        *api.engine.complete.lock().unwrap() = Some(failure("HANDOVER_TIMEOUT"));
+        let restart = api.project.restart_one("api", "restart".into()).await;
+        let file = ComposeFile::load(api.dir.path().join("worker-compose.yaml")).unwrap();
+        let pending = api.project.pending_rebuilds(&file).await;
+        api.project.shutdown().await;
+        assert_eq!(restart.status, crate::lifecycle::OpStatus::Failed);
+        assert!(pending.is_empty(), "{pending:?}");
     }
 }

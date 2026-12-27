@@ -989,7 +989,7 @@ impl EngineClient {
     }
 
     /// Moves the name to `child` once it has registered, within `wait`, and gives the worker it
-    /// replaces `drain` to answer the calls it is running. Returns how many it did not. Without a
+    /// replaces `drain` to answer the calls it is running. Returns what it left behind. Without a
     /// `child`, the replacement is this connection.
     pub(crate) async fn complete_handover(
         &self,
@@ -999,7 +999,7 @@ impl EngineClient {
         wait: Duration,
         drain: Duration,
         log_dir: &std::path::Path,
-    ) -> Result<u64> {
+    ) -> Result<HandedOver> {
         let payload = json!({
             "action": "complete",
             "handover_id": id,
@@ -1016,10 +1016,15 @@ impl EngineClient {
                 log_dir,
             )
             .await?;
-        Ok(answer
-            .get("unfinished_calls")
-            .and_then(Value::as_u64)
-            .unwrap_or_default())
+        Ok(HandedOver {
+            unfinished_calls: answer["unfinished_calls"].as_u64().unwrap_or_default(),
+            functions_left_out: answer["functions_left_out"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|id| id.as_str().map(str::to_string))
+                .collect(),
+        })
     }
 
     /// A handover action that waits for the replacement, given up when `child` exits.
@@ -1264,6 +1269,8 @@ pub(crate) struct Handover {
     pub(crate) token: String,
     /// What giving it up found, once the engine has said.
     pub(crate) cancelled: std::sync::OnceLock<Cancelled>,
+    /// Whether the engine was asked to complete it: only that moves the name.
+    pub(crate) completing: std::sync::atomic::AtomicBool,
 }
 
 impl Handover {
@@ -1278,6 +1285,14 @@ impl Handover {
             let _ = self.cancelled.set(found);
         }
         found
+    }
+
+    /// Gives it up, and answers whether the replacement may have the name. One that was never
+    /// asked to take over does not, whatever the engine answers, or if it does not.
+    pub(crate) async fn may_have_moved(&self, engine: &EngineClient) -> bool {
+        let found = self.cancel(engine).await;
+        self.completing.load(std::sync::atomic::Ordering::SeqCst)
+            && found != Cancelled::NothingMoved
     }
 }
 
@@ -1357,6 +1372,14 @@ fn first_misplaced(
                 && !before.contains(entry)
         })
         .cloned()
+}
+
+/// What completing a handover left behind.
+pub(crate) struct HandedOver {
+    /// Calls the replaced worker had not answered when its drain ended.
+    pub(crate) unfinished_calls: u64,
+    /// Functions the replaced worker served and its replacement had not registered.
+    pub(crate) functions_left_out: Vec<String>,
 }
 
 #[cfg(test)]

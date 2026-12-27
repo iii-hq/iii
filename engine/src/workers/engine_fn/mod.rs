@@ -505,12 +505,17 @@ pub struct WorkerHandoverResult {
     /// Calls the previous worker had not answered when `drain_timeout_ms` ended.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unfinished_calls: Option<usize>,
+    /// After `complete`: functions the previous worker served and the new one had not registered
+    /// when it took over. No worker serves them until one registers them. Not given when there
+    /// are none, or when the previous worker had disconnected.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub functions_left_out: Vec<String>,
     /// After `ready`: the functions the replacement registers.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub functions: Vec<String>,
     /// After `ready`: functions the replacement registers that a third worker serves. It would
     /// be refused them.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub contested_functions: Vec<ContestedFunction>,
 }
 
@@ -1830,6 +1835,7 @@ impl EngineFunctionsWorker {
                     previous_worker_id: Some(moved.previous.to_string()),
                     worker_id: Some(moved.current.to_string()),
                     unfinished_calls: Some(moved.unfinished),
+                    functions_left_out: moved.left_out,
                     ..Default::default()
                 }),
             WorkerHandoverInput::Cancel { handover_id } => {

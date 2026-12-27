@@ -62,7 +62,7 @@ use crate::{
     },
     reporter::{CaptureMask, Gate, PendingItem, STATS_INTERVAL},
     streams::StreamGuard,
-    types::RemoteFunctionHandlerWithMetadata,
+    types::{RemoteFunctionHandlerWithMetadata, TracePayloads},
 };
 
 /// What running a handler produced.
@@ -95,10 +95,29 @@ fn trace_payloads_enabled() -> bool {
         .unwrap_or(false)
 }
 
+/// Whether a call's payloads are recorded: only on a recording span, only
+/// while the process records payloads at all, and then as the function's
+/// `rule` says for its input (`true` without one). The rule runs only when
+/// the first two hold; a rule that panics counts as `false`.
+fn records_payloads(
+    span_recording: bool,
+    process_enabled: bool,
+    rule: Option<&TracePayloads>,
+    input: &Value,
+) -> bool {
+    span_recording
+        && process_enabled
+        && rule.is_none_or(|record| {
+            std::panic::catch_unwind(AssertUnwindSafe(|| record(input))).unwrap_or(false)
+        })
+}
+
 /// Runs `handler` inside an `execute <fn>` span (a child of `parent_cx`) with
 /// `ctx` as the current invocation, `local_depth` local calls deep. A panic
 /// in the handler becomes an error. The streams in an `answered` result get
-/// their pipes before the handler's own streams are settled.
+/// their pipes before the handler's own streams are settled. The call's
+/// input and output are recorded on the span unless the process or the
+/// function's `trace_payloads_rule` says no.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute(
     client: &IIIClient,
@@ -109,6 +128,7 @@ pub(crate) async fn execute(
     mut ctx: InvocationCtx,
     local_depth: u32,
     answered: bool,
+    trace_payloads_rule: Option<&TracePayloads>,
 ) -> Executed {
     use iii_helpers::observability::opentelemetry::KeyValue;
     use iii_helpers::observability::opentelemetry::trace::{
@@ -154,7 +174,12 @@ pub(crate) async fn execute(
         streams: Some(streams.clone()),
     });
 
-    let trace_payloads = otel_cx.span().is_recording() && trace_payloads_enabled();
+    let trace_payloads = records_payloads(
+        otel_cx.span().is_recording(),
+        trace_payloads_enabled(),
+        trace_payloads_rule,
+        &data,
+    );
     let payload_max_bytes = if trace_payloads {
         iii_helpers::observability::resolve_max_bytes_from_env()
     } else {
@@ -790,6 +815,7 @@ impl IIIClient {
                 ctx,
                 local_depth,
                 answered,
+                entry.trace_payloads(),
             )
             .await;
             if local {
@@ -831,6 +857,7 @@ impl IIIClient {
             ctx,
             local_depth,
             answered,
+            entry.trace_payloads(),
         )
         .await;
         let elapsed = started.elapsed();
@@ -1766,5 +1793,44 @@ mod tests {
         let set = set.without(&complete).expect("held");
         assert!(!built(&set, true) && !built(&set, false));
         assert!(!set.roots.caller && set.reads(true).input);
+    }
+
+    /// Without a predicate a function records every call's payloads; with
+    /// one, those of the inputs it admits; a predicate that panics, none.
+    #[test]
+    fn a_function_records_the_payloads_its_predicate_admits() {
+        let records =
+            |rule: Option<&TracePayloads>, input: &Value| records_payloads(true, true, rule, input);
+        let input = json!({ "db": "private" });
+        assert!(records(None, &input));
+        let never: TracePayloads = Arc::new(|_: &Value| false);
+        assert!(!records(Some(&never), &input));
+        let by_db: TracePayloads = Arc::new(|input: &Value| input["db"] == "public");
+        assert!(!records(Some(&by_db), &input));
+        assert!(records(Some(&by_db), &json!({ "db": "public" })));
+        let panics: TracePayloads = Arc::new(|_: &Value| panic!("a predicate that panics"));
+        assert!(!records(Some(&panics), &input));
+    }
+
+    /// `III_DISABLE_TRACE_PAYLOADS` and an unrecorded span come first: no
+    /// payloads, whatever the function says, and its predicate is not run.
+    #[test]
+    fn the_process_and_the_span_decide_before_the_function() {
+        let input = json!({ "db": "public" });
+        assert!(!records_payloads(true, false, None, &input));
+        assert!(!records_payloads(false, true, None, &input));
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted: TracePayloads = {
+            let asked = asked.clone();
+            Arc::new(move |_: &Value| {
+                asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                true
+            })
+        };
+        assert!(!records_payloads(true, false, Some(&counted), &input));
+        assert!(!records_payloads(false, true, Some(&counted), &input));
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(records_payloads(true, true, Some(&counted), &input));
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

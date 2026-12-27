@@ -2223,6 +2223,26 @@ async fn a_start_first_restart_replaces_the_worker_without_a_gap() {
     let (file, starts, old) =
         start_first_project(port, &daemon, tmp.path(), "start-first", "true").await;
     let who = |ms: u64| call_in(port, Some("start-first"), "api::who", json!({ "ms": ms }));
+    // A call that says it arrived, and is answered when the test lets it.
+    let (arrived, answer) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    let held = |api: &iii_sdk::IIIClient, who: &'static str| {
+        let (arrived, answer) = (arrived.clone(), answer.clone());
+        api.register_function(
+            "api::held",
+            RegisterFunction::new_async(move |_: Value| {
+                let (arrived, answer) = (arrived.clone(), answer.clone());
+                async move {
+                    arrived.notify_one();
+                    answer.notified().await;
+                    Ok::<_, iii_sdk::Error>(json!(who))
+                }
+            }),
+        );
+    };
+    held(&old, "old");
 
     let restart = call(
         port,
@@ -2236,18 +2256,16 @@ async fn a_start_first_restart_replaces_the_worker_without_a_gap() {
             "the running process is not stopped first"
         );
         assert_eq!(who(0).await.unwrap(), "old");
-        let long = tokio::spawn(call_in(
-            port,
-            Some("start-first"),
-            "api::who",
-            json!({ "ms": 1_500 }),
-        ));
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        let long = tokio::spawn(call_in(port, Some("start-first"), "api::held", json!({})));
+        tokio::time::timeout(Duration::from_secs(10), arrived.notified())
+            .await
+            .expect("the running worker gets the call");
         let api = tmp.path().join("workers/api");
         let new = answering(
             register_replacement(port, "start-first", "api", &api),
             "new",
         );
+        held(&new, "new");
         // Every call from here on is answered, first by one and then by the other.
         let mut answers = Vec::new();
         while answers.last() != Some(&json!("new")) {
@@ -2257,6 +2275,7 @@ async fn a_start_first_restart_replaces_the_worker_without_a_gap() {
             alive(pids(&starts)[0]),
             "the replaced process stays until its call is answered"
         );
+        answer.notify_one();
         assert_eq!(long.await.unwrap().unwrap(), "old");
         new
     };

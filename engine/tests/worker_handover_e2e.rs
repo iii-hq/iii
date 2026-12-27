@@ -156,6 +156,11 @@ async fn a_replacement_takes_over_and_the_old_worker_finishes_its_call() {
     let done = supervisor.result(completing).await;
     assert_eq!(done["result"]["status"], "completed", "{done}");
     assert_eq!(done["result"]["unfinished_calls"], 0);
+    assert_eq!(
+        done["result"]["functions_left_out"],
+        json!(["svc::dropped"]),
+        "what nobody serves any more is said: {done}"
+    );
     assert_eq!(done["result"]["worker_id"], next.worker_id.to_string());
     assert_eq!(
         done["result"]["previous_worker_id"],
@@ -763,6 +768,7 @@ async fn a_replacement_that_has_registered_nothing_is_waited_for() {
     next.register_function("svc::run").await;
     let done = supervisor.result(completing).await;
     assert_eq!(done["result"]["status"], "completed", "{done}");
+    assert_eq!(done["result"]["functions_left_out"], Value::Null, "{done}");
     assert!(holds_name(&t, &next));
 }
 
@@ -1117,4 +1123,154 @@ async fn a_replacement_that_leaves_while_it_registers_takes_no_more_functions() 
     let answer = supervisor.result(cancel).await;
     assert_eq!(answer["result"]["status"], "completed", "{answer}");
     hook.release.notify_one();
+}
+
+#[tokio::test]
+async fn the_schema_does_not_require_what_an_answer_leaves_out() {
+    let t = engine().await;
+    let mut supervisor = connect(&t, "supervisor", true).await;
+    let ask = supervisor
+        .call(
+            "engine::functions::info",
+            json!({ "function_id": HANDOVER }),
+        )
+        .await;
+    let info = supervisor.result(ask).await;
+    let required = &info["result"]["response_schema"]["required"];
+    assert_eq!(required, &json!(["handover_id", "status"]), "{info}");
+}
+
+/// The worker's own id for an observer it took over, wherever the engine gives it.
+#[tokio::test]
+async fn a_worker_is_described_with_the_ids_of_its_observers() {
+    let t = engine().await;
+    let mut supervisor = connect(&t, "supervisor", true).await;
+    let mut source = connect(&t, "source", true).await;
+    source.register_function("source::event").await;
+    registered(&t.engine, "default", "source::event").await;
+    let observe = |id: &str| {
+        json!({
+            "type": "observe", "id": id,
+            "source": { "function_id": "source::event" }, "target": { "function_id": "svc::on" },
+        })
+    };
+    let mut old = connect(&t, "svc", true).await;
+    old.register_function("svc::on").await;
+    old.observe_active(observe(OLD)).await;
+    let id = opened(&mut supervisor, "svc").await;
+    let mut next = replacement(&t, &["svc::on"]).await;
+    next.send(observe(NEXT)).await;
+    let completing = complete(&mut supervisor, &id, 0).await;
+    let done = supervisor.result(completing).await;
+    assert_eq!(done["result"]["status"], "completed", "{done}");
+    assert_eq!(t.engine.observers.created_by(next.worker_id), [NEXT]);
+}
+
+/// What a replacement registers while it waits is held to the limit of any worker that waits.
+#[tokio::test]
+async fn a_waiting_replacement_that_queues_too_much_is_closed() {
+    let t = engine().await;
+    let mut supervisor = connect(&t, "supervisor", true).await;
+    let mut old = connect(&t, "svc", true).await;
+    old.register_function("svc::run").await;
+    opened(&mut supervisor, "svc").await;
+    let mut next = announce_replacement(t.port, "svc").await;
+    let text = "x".repeat(4 << 20);
+    for n in 0..17 {
+        next.send(json!({
+            "type": "registerfunction", "id": format!("svc::f{n}"), "description": text,
+        }))
+        .await;
+    }
+    let closed = || {
+        let workers = &t.engine.worker_registry;
+        workers.get_worker(&next.worker_id).is_none()
+    };
+    assert!(eventually(closed).await);
+}
+
+/// `svc` was replaced while it runs a call of `svc::run`, and `svc::tick`, which `ticks`
+/// observes, moved too. Its call has not been answered.
+struct Draining {
+    t: TestEngine,
+    watcher: Client,
+    old: Client,
+    next: Client,
+    /// Their calls are running.
+    _waiting: [Client; 2],
+}
+
+async fn draining(private: bool) -> Draining {
+    let t = engine().await;
+    let mut supervisor = connect(&t, "supervisor", true).await;
+    let mut watcher = connect(&t, "watcher", true).await;
+    watcher.register_function("watcher::on").await;
+    let tick = json!({ "type": "registerfunction", "id": "svc::tick", "private": private });
+    let mut old = connect(&t, "svc", true).await;
+    old.register_function("svc::run").await;
+    old.register_function_with(tick.clone()).await;
+    registered(&t.engine, "default", "svc::tick").await;
+    watcher
+        .observe_active(json!({
+            "type": "observe", "id": "ticks",
+            "source": { "function_id": "svc::tick" }, "target": { "function_id": "watcher::on" },
+        }))
+        .await;
+    let mut caller = connect(&t, "caller", true).await;
+    caller.call("svc::run", json!({})).await;
+    old.invoked("svc::run").await;
+
+    let id = opened(&mut supervisor, "svc").await;
+    let mut next = replacement(&t, &["svc::run"]).await;
+    next.register_function_with(tick).await;
+    complete(&mut supervisor, &id, 20_000).await;
+    serves_tick(&mut next).await;
+    Draining {
+        t,
+        watcher,
+        old,
+        next,
+        _waiting: [supervisor, caller],
+    }
+}
+
+/// Waits until calls of `svc::tick` go to `worker`: it is told so.
+async fn serves_tick(worker: &mut Client) {
+    let told = |f: &Value| f["type"] == "functionregistered" && f["id"] == "svc::tick";
+    worker.expect("svc::tick registered", told).await;
+}
+
+/// A call the replaced worker is running may need its private function.
+#[tokio::test]
+async fn a_replaced_worker_still_calls_its_private_functions() {
+    let mut d = draining(true).await;
+    let call = d.old.call("svc::tick", json!({})).await;
+    let served = d.next.invoked("svc::tick").await;
+    d.next.reply(&served, json!({ "by": "next" })).await;
+    assert_eq!(d.old.result(call).await["result"]["by"], "next");
+}
+
+/// The replacement's connection drops and comes back while the worker it replaced finishes: the
+/// calls of the replaced one still reach the observers of its functions.
+#[tokio::test]
+async fn a_replacement_that_reconnects_loses_no_event_of_the_old_worker() {
+    let mut d = draining(false).await;
+    let previous = (d.next.worker_id, d.next.reattach_token.clone());
+    d.next.disconnect().await;
+    let mut back = Client::connect_with(d.t.port, "svc", true, Some(previous)).await;
+    back.register_function("svc::tick").await;
+    serves_tick(&mut back).await;
+    let active = || {
+        let observer = d.t.engine.observers.get("ticks");
+        observer.is_some_and(|observer| observer.is_active())
+    };
+    assert!(eventually(active).await);
+    d.old
+        .send(json!({ "type": "invocationsobserved", "items": [{
+            "function_id": "svc::tick", "invocation_id": Uuid::new_v4().to_string(),
+            "matched": ["ticks"], "status": "success", "input": { "n": 1 }, "output": {},
+            "started_at_ms": 1_760_350_000_000u64, "duration_ms": 0.25,
+        }] }))
+        .await;
+    d.watcher.invoked("watcher::on").await;
 }

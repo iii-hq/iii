@@ -1522,11 +1522,7 @@ impl ObserverRegistry {
                 .get(&(namespace, function_id) as &dyn crate::function::FunctionKey)
                 .map(|owner| owner.0)
         });
-        owner.is_some_and(|owner| {
-            owner == connection
-                || (self.served_before(connection, namespace, function_id)
-                    && self.was_replaced_by(connection, owner))
-        })
+        owner.is_some_and(|owner| self.calls_its_own(connection, owner, namespace, function_id))
     }
 
     /// The observers a host's match hook named for a call of `(namespace,
