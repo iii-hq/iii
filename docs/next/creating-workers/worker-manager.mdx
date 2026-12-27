@@ -132,6 +132,10 @@ A call can still be handled after its connection closed. Look the id up when the
 the answer with the work, or keep your record for a while after the connection is gone. Never record a
 new sign-in under an id that was used before.
 
+The engine can still refuse a connection after your auth function admitted it, for example for a
+namespace it may not use. No `worker_disconnected` follows then, so give each record an end of its own
+as well, such as an age it can't pass.
+
 <Note>
   The auth function can grant multiple authorizations so a single function can be used to authorize
   multiple types of workers. In practice this is a balance between authorizing similar workers and

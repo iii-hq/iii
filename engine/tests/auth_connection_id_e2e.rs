@@ -67,6 +67,58 @@ async fn the_auth_function_knows_the_callers_id_before_the_connection_is_there()
     assert!(!ids.contains(&claimed));
 }
 
+/// Asked by another client, both under RBAC and neither with a process id.
+#[tokio::test]
+async fn is_connected_follows_a_connection_the_list_leaves_out() {
+    let (t, _) = engine().await;
+    let open = unrestricted_listener(&t).await;
+    let mut watcher = Client::connect(open, "watcher", true).await;
+    watcher.register_function("watcher::gone").await;
+    registered(&t.engine, "default", "watcher::gone").await;
+    watcher
+        .observe_active(json!({
+            "id": "gone",
+            "source": {
+                "function_id": "engine::on-workers-changed",
+                "capture": ["input"],
+                "filters": { "input.event": { "$eq": "worker_disconnected" } },
+            },
+            "target": { "function_id": "watcher::gone" },
+        }))
+        .await;
+
+    let page = connect_query(&t, "page", true, "").await;
+    let mut asker = connect_query(&t, "asker", true, "").await;
+    let id = page.worker_id.to_string();
+    let question = json!({ "worker_id": id });
+
+    let call = asker.call("engine::workers::list", json!({})).await;
+    let list = asker.result(call).await;
+    assert!(list["result"]["workers"].is_array(), "{list}");
+    assert!(!list.to_string().contains(&id), "{list}");
+    let call = asker
+        .call("engine::workers::is-connected", question.clone())
+        .await;
+    let answer = asker.result(call).await;
+    assert_eq!(answer["result"], json!({ "connected": true }), "{answer}");
+
+    page.disconnect().await;
+    let gone = watcher.invoked("watcher::gone").await;
+    assert_eq!(gone["data"]["input"]["worker_id"], id, "{gone}");
+    let call = asker.call("engine::workers::is-connected", question).await;
+    let answer = asker.result(call).await;
+    assert_eq!(answer["result"], json!({ "connected": false }), "{answer}");
+
+    let call = asker
+        .call(
+            "engine::workers::is-connected",
+            json!({ "worker_id": "page" }),
+        )
+        .await;
+    let refused = asker.result(call).await;
+    assert_eq!(refused["error"]["code"], "INVALID_ARGUMENTS", "{refused}");
+}
+
 /// `/otel` makes no calls, so there is no id to tell.
 #[tokio::test]
 async fn a_telemetry_connection_has_no_id() {
