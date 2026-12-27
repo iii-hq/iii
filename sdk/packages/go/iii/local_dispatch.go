@@ -123,10 +123,14 @@ func checkCallJSON(req CallRequest) error {
 }
 
 // callOnceDecided makes a void call that waits for decideLocal in the background, with
-// the payload and metadata as they are now.
+// the payload, metadata and action as they are now.
 func (c *Client) callOnceDecided(ctx context.Context, req CallRequest, namespace string, deadline time.Time) {
 	req.Payload, req.Data = bytes.Clone(req.payload()), nil
 	req.Metadata = bytes.Clone(req.Metadata)
+	if req.Action != nil {
+		action := *req.Action
+		req.Action = &action
+	}
 	ctx = context.WithoutCancel(ctx)
 	go func() {
 		fn, st, ok, err := c.decideLocal(ctx, req.FunctionID, namespace, deadline)

@@ -322,11 +322,13 @@ func TestWaitingVoidCallReturnsAtOnce(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	payload := json.RawMessage(`{"n":1}`)
+	action := VoidAction()
 	started := time.Now()
-	if _, err := c.Call(ctx, CallRequest{FunctionID: "again::void", Payload: payload, Action: VoidAction()}); err != nil || time.Since(started) > time.Second {
+	if _, err := c.Call(ctx, CallRequest{FunctionID: "again::void", Payload: payload, Action: action}); err != nil || time.Since(started) > time.Second {
 		t.Fatalf("void call: %v after %s", err, time.Since(started))
 	}
 	payload[5] = '2'
+	*action = *EnqueueAction("q")
 	// What is not JSON is refused before the call waits, where the caller sees it.
 	for _, bad := range []CallRequest{{Payload: json.RawMessage(`{`)}, {Metadata: json.RawMessage(`{`)}} {
 		bad.FunctionID, bad.Action = "again::void", VoidAction()
@@ -348,14 +350,37 @@ func TestWaitingVoidCallReturnsAtOnce(t *testing.T) {
 	if n := invokeFrames(fe, "again::void"); n != 0 {
 		t.Errorf("cancelled and expired calls were sent: %d frames", n)
 	}
+	// A void call has no timeout to miss, and is sent as the action it was made with.
+	action = VoidAction()
+	if _, err := c.Call(context.Background(), CallRequest{FunctionID: "again::void", Payload: json.RawMessage(`{"n":3}`), Action: action, Timeout: 100 * time.Millisecond}); err != nil {
+		t.Fatal(err)
+	}
+	*action = *EnqueueAction("q")
+	if _, err := c.Call(context.Background(), CallRequest{FunctionID: "again::void", Payload: json.RawMessage(`{"n":4}`), Action: VoidAction(), Timeout: time.Nanosecond}); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "the void calls", func() bool { return invokeFrames(fe, "again::void") == 2 })
+	for _, d := range fe.frames(MsgInvokeFunction) {
+		if f := d.InvokeFunction; f.FunctionID == "again::void" && (f.Action == nil || f.Action.Type != "void") {
+			t.Errorf("the void call was sent with the action %+v", f.Action)
+		}
+	}
+	sent := invokeFrames(fe, "again::void")
+	// One whose own timeout passed is not sent.
+	if _, err := c.Call(context.Background(), CallRequest{FunctionID: "again::void", Timeout: time.Nanosecond}); !errors.Is(err, ErrTimeout) {
+		t.Errorf("a call whose timeout passed: %v", err)
+	}
+	if n := invokeFrames(fe, "again::void"); n != sent {
+		t.Errorf("a call past its timeout was sent: %d frames", n-sent)
+	}
 	// The deadline of ctx counts as the call's timeout: half of it is left to the engine.
 	bounded, end := context.WithTimeout(context.Background(), time.Second)
 	defer end()
 	if _, err := c.Call(bounded, CallRequest{FunctionID: "again::void"}); !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("a call nobody answers: %v", err)
 	}
-	if n := invokeFrames(fe, "again::void"); n != 1 {
-		t.Errorf("%d frames of a call bounded by its ctx, want 1", n)
+	if n := invokeFrames(fe, "again::void"); n != sent+1 {
+		t.Errorf("%d frames of a call bounded by its ctx, want 1", n-sent)
 	}
 	// A call with a stream does not wait: its pipe is made on the engine first.
 	short, stop := context.WithTimeout(context.Background(), 200*time.Millisecond)

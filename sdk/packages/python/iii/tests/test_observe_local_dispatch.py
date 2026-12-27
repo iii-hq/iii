@@ -275,6 +275,25 @@ def test_a_call_runs_in_process_once_the_new_connection_confirmed_it(engine: Fak
     assert asyncio.run(from_a_loop()) == "local"
 
 
+def test_a_call_whose_timeout_passed_while_it_waited_is_not_made(engine: FakeEngine, connect: Any) -> None:
+    again = _Reconnected(engine, connect, timeout_ms=1000)
+    # The SDK's loop is busy until long after the call's time is over.
+    again.client._loop.call_soon_threadsafe(time.sleep, 1.2)
+    with pytest.raises(InvocationError) as failed:
+        again.outcome.result(5)
+    assert failed.value.code == "TIMEOUT"
+    assert "1000ms" in str(failed.value)
+    assert again.ran == []
+    assert _invocations(engine) == []
+
+    # A void call has no timeout to miss.
+    engine.on_frame = lambda f: None
+    void = {"function_id": "again::fn", "payload": 2, "timeout_ms": 100, "action": CallAction.Void()}
+    assert again.client.call(void) is None
+    again.client._loop.call_soon_threadsafe(time.sleep, 0.3)
+    wait_until(lambda: len(_invocations(engine)) == 1, what="the void call")
+
+
 @pytest.mark.parametrize(
     "answer",
     [
