@@ -3158,7 +3158,7 @@ mod start_first_tests {
         let api = Running::up("").await;
         *api.engine.complete.lock().unwrap() = Some(failure("HANDOVER_TIMEOUT"));
         let restart = api.project.restart_one("api", "restart".into()).await;
-        let file = ComposeFile::load(&api.dir.path().join("worker-compose.yaml")).unwrap();
+        let file = ComposeFile::load(api.dir.path().join("worker-compose.yaml")).unwrap();
         let pending = api.project.pending_rebuilds(&file).await;
         api.project.shutdown().await;
         assert_eq!(restart.status, crate::lifecycle::OpStatus::Failed);
