@@ -1444,7 +1444,11 @@ async fn replace_running(
             })
         }
         StartAttempt::Failed(error) => {
-            if handover.may_have_moved(ctx.engine).await {
+            // An engine that restarted knows no handover, and may have given the free name to the
+            // replacement: the running worker is then refused it, for good.
+            let refused = matches!(error, ComposeError::HandoverNotOpen { .. })
+                && !comes_back(ctx, key).await;
+            if refused || handover.may_have_moved(ctx.engine).await {
                 report::daemon_line(
                     &format!(
                         "{key}: the replacement failed after it may have taken over, starting again: {error}"
@@ -1474,6 +1478,21 @@ async fn replace_running(
             }
             report::plan_done();
             Replaced::Interrupted
+        }
+    }
+}
+
+/// Whether `key`'s worker is registered once its replacement is gone, or within a few seconds.
+async fn comes_back(ctx: &LifecycleCtx<'_>, key: &str) -> bool {
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        // First for the engine to see the replacement leave.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        if let Ok(true) = ctx.engine.is_registered(ctx.project_namespace, key).await {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
         }
     }
 }
@@ -2205,11 +2224,14 @@ async fn start_one_until_shutdown(
                     // The engine may have moved the name all the same, and its answer been lost:
                     // this process is the worker then, and stopping it would leave none.
                     Err(error) => {
-                        // It moved nothing, and asked again the engine would only not know it.
-                        if matches!(error, ComposeError::HandoverNotOpen { .. }) {
+                        let found = handover.cancel(ctx.engine).await;
+                        // Not open for `complete` and not known to have moved: it moved nothing.
+                        if found == Cancelled::NotFound
+                            && matches!(error, ComposeError::HandoverNotOpen { .. })
+                        {
                             let _ = handover.cancelled.set(Cancelled::NothingMoved);
                         }
-                        if handover.cancel(ctx.engine).await != Cancelled::Moved
+                        if found != Cancelled::Moved
                             || matches!(child.poll(), crate::process::Outcome::Exited(_))
                         {
                             return Err(error);
@@ -3652,6 +3674,8 @@ mod start_first_tests {
         /// Holds that answer back while set; `asked` once it does.
         slow: AtomicBool,
         asked: AtomicBool,
+        /// The first process does not get its name back.
+        refuses_first: AtomicBool,
         /// The answer to `cancel`.
         cancel: Mutex<Option<serde_json::Value>>,
     }
@@ -3699,7 +3723,9 @@ mod start_first_tests {
             let (url, _called) = fake_engine_url(move |function, data| match function {
                 "engine::workers::list" => {
                     let alive = std::fs::read_to_string(&starts).ok().is_some_and(|pids| {
-                        let mut pids = pids.lines().filter_map(|pid| pid.parse::<u32>().ok());
+                        let refused = usize::from(wrong.refuses_first.load(Ordering::SeqCst));
+                        let pids = pids.lines().skip(refused);
+                        let mut pids = pids.filter_map(|pid| pid.parse::<u32>().ok());
                         pids.any(crate::process::is_running)
                     });
                     let workers: Vec<serde_json::Value> = alive
@@ -3936,6 +3962,44 @@ mod start_first_tests {
             error.message.ends_with("api keeps running as it was"),
             "{error:?}"
         );
+    }
+
+    /// The engine restarted and gave the free name to the replacement, so it refuses it to the
+    /// running worker: that one is started again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_worker_refused_its_name_after_an_engine_restart_is_started_again() {
+        let api = Running::up("").await;
+        *api.engine.complete.lock().unwrap() = Some(failure("HANDOVER_NOT_FOUND"));
+        *api.engine.cancel.lock().unwrap() = Some(failure("HANDOVER_NOT_FOUND"));
+        api.engine.refuses_first.store(true, Ordering::SeqCst);
+        let (restart, started) = api.restart().await;
+        assert_eq!(
+            restart.status,
+            crate::lifecycle::OpStatus::Ok,
+            "{restart:?}"
+        );
+        assert_eq!(started, 3, "the replacement, and the worker again");
+    }
+
+    /// An update cancelled before it got to a worker leaves that one for the next.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_update_cancelled_before_it_got_to_a_worker_is_still_pending() {
+        let api = Running::up("").await;
+        let operations = crate::operation::OperationManager::new(api.project.engine().client());
+        let operation = operations.create_with_id("add".into(), 1).await.unwrap();
+        operation.cancel();
+        let path = api.dir.path().join("worker-compose.yaml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, text.replace("sleep 60", "sleep 61")).unwrap();
+        let file = ComposeFile::load(&path).unwrap();
+        let (_, _, interrupted) = api
+            .project
+            .reconcile_file(file.clone(), &["api".into()], "add".into())
+            .await;
+        let pending = api.project.pending_rebuilds(&file).await;
+        api.project.shutdown().await;
+        assert!(interrupted);
+        assert_eq!(pending, ["api"]);
     }
 
     /// The part of a start that applies an edit, interrupted before the replacement took over: the

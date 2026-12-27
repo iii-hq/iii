@@ -1289,6 +1289,13 @@ impl Project {
         for vm in vms.iter().rev() {
             lifecycle::stop_for_up(&ctx, children, &mut state.containers, vm).await;
         }
+        // Until its restart puts another record in its place: cancelled before that, the next add
+        // or update finishes it.
+        for key in restart {
+            if let Some(record) = state.containers.get_mut(key) {
+                record.update_pending = true;
+            }
+        }
         let mut restarted = Vec::with_capacity(restart.len());
         let mut interrupted = false;
         for key in restart.iter().filter(|key| !vms.contains(key)) {
@@ -1480,6 +1487,13 @@ impl Project {
             .containers
             .get(key)
             .map(|record| (record.pid, record.update_pending));
+        // One under a shutdown signal is part of a start, which applies an edit of the adapter:
+        // cancelled before it begins, that edit is still to do.
+        if shutdown.is_some()
+            && let Some(record) = inner.state.containers.get_mut(key)
+        {
+            record.update_pending = true;
+        }
         let mut result = self
             .restart_one_locked(
                 &mut inner,
@@ -1496,8 +1510,7 @@ impl Project {
             .find(|it| it.container == key && it.state == ChildStatus::Ready);
         // One whose replacement failed runs as it was, and its VMs with it.
         let ready = up.is_some_and(|it| it.changed);
-        // A restart somebody asked for leaves no edit undone when it fails. One under a shutdown
-        // signal is part of a start, which applies an edit of the adapter.
+        // A restart somebody asked for leaves no edit undone when it fails.
         if !ready
             && shutdown.is_none()
             && let Some((pid, pending)) = running
