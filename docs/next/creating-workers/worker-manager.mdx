@@ -128,6 +128,10 @@ and say later whose connection it was. The id is new for each connection, also a
 middleware (`middleware_function_id`) makes the call itself, so its worker is the caller there:
 return the id in `context` as well if the middleware needs it.
 
+A call can still be handled after its connection closed. Look the id up when the call arrives and keep
+the answer with the work, or keep your record for a while after the connection is gone. Never record a
+new sign-in under an id that was used before.
+
 <Note>
   The auth function can grant multiple authorizations so a single function can be used to authorize
   multiple types of workers. In practice this is a balance between authorizing similar workers and

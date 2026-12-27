@@ -35,7 +35,7 @@ For exact request/response JSON Schemas, call `engine::functions::info { functio
 | `engine::functions::info` | Inspect one function: schemas, owner, `args_format`, `private`, `observable`, and its observer count. |
 | `engine::workers::list` | List workers connected to the engine (WebSocket-connected only). |
 | `engine::workers::info` | Inspect one connected worker's full surface (functions, and the ids of the observers it created). |
-| `engine::workers::is-connected` | Whether a connection with this id (`caller.worker_id`) is open, also one that `engine::workers::list` leaves out because it told no process id. A closed one counts until the engine has cleaned up after it. |
+| `engine::workers::is-connected` | Whether a connection with this id (`caller.worker_id`) is open, also one that `engine::workers::list` leaves out because it told no process id. A closed one counts until its id leaves the registry. Anything that is no connection's id is refused. |
 | `engine::workers::register` | Register worker metadata (called by SDK workers on connect). |
 | `engine::observers::list` | List observers: function, args, filters, target, observing worker, state, reason, fires, and drops by reason. |
 | `engine::observers::get` | Get one observer by id. |
