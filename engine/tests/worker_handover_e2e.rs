@@ -1304,8 +1304,8 @@ async fn a_replaced_worker_has_no_part_in_another_principals_functions() {
         }))
         .await;
     let id = opened(&mut supervisor, "svc").await;
-    let mut next = Client::open_query(t.port, "svc", "user=alice").await;
-    next.announce(true).await;
+    let next = Client::open_query(t.port, "svc", "user=alice").await;
+    let mut next = replaces(next, "svc").await;
     next.register_function_with(tick.clone()).await;
     let completing = complete(&mut supervisor, &id, 0).await;
     let done = supervisor.result(completing).await;
