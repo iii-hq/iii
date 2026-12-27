@@ -282,6 +282,8 @@ struct TakeOver {
     held: BTreeMap<String, Handover>,
     /// Each container's configuration as the running copy had it: the two share the entries.
     configured: BTreeMap<String, Option<(String, serde_yaml::Value)>>,
+    /// The containers of the running copy when this one began, if it said.
+    peers: Option<Vec<String>>,
 }
 
 impl TakeOver {
@@ -293,6 +295,7 @@ impl TakeOver {
         Ok(Self {
             held: BTreeMap::new(),
             configured,
+            peers: None,
         })
     }
 
@@ -458,6 +461,13 @@ async fn up_scoped(
             });
         }
     };
+    if ctx.engine.holds_handover() {
+        take_over.peers = ctx
+            .engine
+            .peer_containers(ctx.project_namespace, ctx.file)
+            .await
+            .ok();
+    }
     // No handover of the daemon's name, and no other has been opened yet: there is no daemon
     // here to take over, so nothing of the project should be running.
     if ctx.take_over.is_some()
@@ -710,8 +720,15 @@ async fn up_scoped(
         }
     }
 
+    let mut retire = None;
     if ctx.take_over.is_some() {
-        let conflicts = conflicts(ctx, children, &started, &take_over);
+        let conflicts = async {
+            // Before the last look at the replacements: it may take a while, and moves nothing.
+            if !take_over.held.is_empty() {
+                retire = Some(Retire::new(ctx).await);
+            }
+            conflicts(ctx, children, &started, &take_over).await
+        };
         let conflicts = match shutdown.clone() {
             Some(signal) => signal.run(conflicts).await,
             None => Some(conflicts.await),
@@ -735,6 +752,9 @@ async fn up_scoped(
             }
         }
         if error.is_some() || interrupted {
+            if let Some(retire) = retire {
+                retire.finish().await;
+            }
             report::plan_done();
             rollback(
                 ctx,
@@ -760,7 +780,13 @@ async fn up_scoped(
         }
     }
 
-    let left = complete_take_over(ctx, children, records, &order, &take_over, &mut results).await;
+    let left = match retire {
+        Some(retire) => {
+            let results = &mut results;
+            complete_take_over(ctx, children, records, &order, &take_over, results, retire).await
+        }
+        None => Vec::new(),
+    };
 
     // Declaration order, whatever order they finished in: the JSON is a
     // contract, and a caller diffing two runs should not see the machine's
@@ -839,6 +865,12 @@ async fn lost(engine: &EngineClient) {
     signal.wait().await;
 }
 
+/// How long the running copy is away before it counts as stopped.
+const RUNNING_COPY_AWAY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long a rollback waits for an engine that is away.
+const ROLLBACK_WAITS: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// How long a worker started under a new name is given to have its registrations answered.
 const REGISTRATIONS_SETTLE: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -854,14 +886,8 @@ async fn conflicts(
     if !ctx.engine.holds_handover() {
         return None;
     }
-    let peers = match ctx
-        .engine
-        .peer_containers(ctx.project_namespace, ctx.file)
-        .await
-    {
+    let peers = match peers(ctx, started, take_over).await {
         Ok(peers) => peers,
-        // Stopped meanwhile, as a worker that cannot be handed over asks for.
-        Err(_) if running_copy_left(ctx, take_over).await => return None,
         Err(error) => {
             let key = started.first()?.clone();
             let error = ComposeError::TakeOverUnchecked {
@@ -939,19 +965,74 @@ async fn conflicts(
             return Some((key.clone(), error));
         }
     }
+    // The first ones looked at may have died while the others were.
+    for (key, handover) in &take_over.held {
+        if let Some(child) = children.get(key)
+            && is_required(ctx.file, key)
+            && matches!(child.poll(), Outcome::Exited(_))
+            && let Err(error) = ctx
+                .engine
+                .handover_ready(
+                    &handover.id,
+                    key,
+                    child,
+                    ctx.file.stop_timeout,
+                    ctx.logs.dir(),
+                )
+                .await
+        {
+            return Some((key.clone(), error));
+        }
+    }
     None
 }
 
-/// Whether the copy being taken over is gone: no daemon answers for it, and none of the workers it
-/// was to hand over is there. One that was killed leaves its workers behind.
-async fn running_copy_left(ctx: &LifecycleCtx<'_>, take_over: &TakeOver) -> bool {
+/// The containers of the running copy. One that stopped meanwhile, as a worker that cannot be
+/// handed over asks for, no longer says: then those it had when this copy began. It counts as
+/// stopped once it has been away for longer than a reconnect takes.
+async fn peers(
+    ctx: &LifecycleCtx<'_>,
+    started: &[String],
+    take_over: &TakeOver,
+) -> Result<Vec<String>> {
+    let deadline = Instant::now() + RUNNING_COPY_AWAY;
+    let mut left = true;
+    loop {
+        let error = match ctx
+            .engine
+            .peer_containers(ctx.project_namespace, ctx.file)
+            .await
+        {
+            Ok(peers) => return Ok(peers),
+            Err(error) => error,
+        };
+        left = left && running_copy_left(ctx, started, take_over).await;
+        if Instant::now() >= deadline {
+            return match &take_over.peers {
+                Some(peers) if left => Ok(peers.clone()),
+                _ => Err(error),
+            };
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+}
+
+/// Whether the copy being taken over is gone: no daemon answers for it, and none of its workers is
+/// there. One that was killed leaves its workers behind.
+async fn running_copy_left(
+    ctx: &LifecycleCtx<'_>,
+    started: &[String],
+    take_over: &TakeOver,
+) -> bool {
     let gone = async |namespace: &str, name: &str| {
         matches!(ctx.engine.is_registered(namespace, name).await, Ok(false))
     };
     if !gone(ctx.compose_namespace, crate::daemon::DAEMON_WORKER_NAME).await {
         return false;
     }
-    for key in take_over.held.keys() {
+    // A name this copy found free is its own worker's.
+    let its = take_over.peers.iter().flatten();
+    for key in its.filter(|key| take_over.held.contains_key(*key) || !started.contains(key)) {
         if !gone(ctx.project_namespace, key).await {
             return false;
         }
@@ -2236,6 +2317,7 @@ async fn start_one_until_shutdown(
                         {
                             return Err(error);
                         }
+                        ctx.engine.note_taken_over(ctx.project_namespace, key).await;
                         report::daemon_line(
                             &format!(
                                 "{key}: took over, though completing the handover answered: {error}"
@@ -2449,12 +2531,9 @@ async fn complete_take_over(
     order: &[String],
     take_over: &TakeOver,
     results: &mut [ContainerResult],
+    mut retire: Retire,
 ) -> Vec<String> {
     let mut left = Vec::new();
-    if take_over.held.is_empty() {
-        return left;
-    }
-    let mut retire = Retire::new(ctx).await;
     // An engine that restarts forgets the handovers and never answers the call in flight, and
     // whoever asks first gets each name.
     let mut dropped = false;
@@ -2489,6 +2568,7 @@ async fn complete_take_over(
         match ctx.engine.cancel_handover(&handover.id).await {
             // Whatever became of the process, the old one is not coming back to this name.
             Cancelled::Moved => {
+                ctx.engine.note_taken_over(ctx.project_namespace, key).await;
                 let within = ctx.file.stop_timeout;
                 ctx.engine
                     .wait_for_replaced(ctx.project_namespace, key, within)
@@ -2872,7 +2952,8 @@ async fn rollback(
     // Waited for once, and not by each call.
     if !take_over.configured.is_empty() && !engine_answers(ctx.engine).await {
         report::daemon_line(
-            "the engine does not answer: if it still runs, the workers' configuration is what this              copy wrote until `compose::restart` in the other one",
+            "the engine does not answer: if it still runs, the workers' configuration is what this copy \
+             wrote until `compose::restart` in the other one",
             true,
         );
         if let Some(helper) = helper {
@@ -2889,9 +2970,9 @@ async fn rollback(
     }
 }
 
-/// Whether `engine` is connected, or is within a few seconds.
+/// Whether `engine` is connected, or is within [`ROLLBACK_WAITS`].
 async fn engine_answers(engine: &EngineClient) -> bool {
-    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = Instant::now() + ROLLBACK_WAITS;
     while !engine.is_connected() {
         if Instant::now() >= deadline {
             return false;

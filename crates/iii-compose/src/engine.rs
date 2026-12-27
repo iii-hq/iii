@@ -74,6 +74,7 @@ pub struct EngineClient {
     successor_since: std::sync::atomic::AtomicU64,
     /// `(namespace, name)` of the workers the successor had taken when it showed.
     taken: std::sync::Mutex<std::collections::BTreeSet<(String, String)>>,
+    took_over: std::sync::atomic::AtomicBool,
     /// The connections a handover of this copy gave a name to.
     own_replacements: std::sync::Mutex<std::collections::BTreeSet<String>>,
     /// The engine was lost while a take-over had nothing moved yet: what was started for it
@@ -166,6 +167,7 @@ impl EngineClient {
             description: String::new(),
             successor_since: Default::default(),
             taken: Default::default(),
+            took_over: Default::default(),
             own_replacements: Default::default(),
             lost: Default::default(),
             lost_signal: Default::default(),
@@ -220,6 +222,7 @@ impl EngineClient {
             description,
             successor_since: Default::default(),
             taken: Default::default(),
+            took_over: Default::default(),
             own_replacements: Default::default(),
             lost: Default::default(),
             lost_signal: Default::default(),
@@ -261,12 +264,19 @@ impl EngineClient {
         else {
             return false;
         };
-        // One that came back while the other copy prepared is the later of the two, and is marked
-        // once its name moves.
+        // A copy that came back while its successor prepared is the later of the two, and is marked
+        // once its name moves: it is told by that, and is no successor of the one that took it.
         let replaced = own["replaced"] == true;
         let successor = daemons()
             .filter(|worker| worker["id"] != own["id"])
-            .filter(|worker| since(worker) > since(own) || (replaced && worker["replaced"] != true))
+            .filter(|worker| {
+                let (later, holds) = (since(worker) > since(own), worker["replaced"] != true);
+                if replaced {
+                    later || holds
+                } else {
+                    later && holds
+                }
+            })
             .map(since)
             .min();
         let Some(successor) = successor else {
@@ -477,6 +487,28 @@ impl EngineClient {
     /// Another connection opened a handover for the take-over this one runs.
     pub(crate) fn mark_handover(&self) {
         self.handed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether a handover of this copy took a name from a worker that held it.
+    pub(crate) fn took_over(&self) -> bool {
+        self.took_over.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The handover of `container` moved its name, and the answer was lost: what
+    /// [`Self::complete_handover`] would have noted.
+    pub(crate) async fn note_taken_over(&self, namespace: &str, container: &str) {
+        self.took_over
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let workers = self.worker_entries().await.unwrap_or_default();
+        let holder = workers.iter().find(|worker| {
+            worker["name"] == container
+                && worker["namespace"] == namespace
+                && worker["took_over"] == true
+                && worker["replaced"] != true
+        });
+        if let Some(id) = holder.and_then(|worker| worker["id"].as_str()) {
+            self.own_replacements().insert(id.to_string());
+        }
     }
 
     pub(crate) fn holds_handover(&self) -> bool {
@@ -1057,6 +1089,11 @@ impl EngineClient {
         if let Some(worker) = answer["worker_id"].as_str() {
             self.own_replacements().insert(worker.to_string());
         }
+        // The same one twice when the holder had left.
+        if answer["previous_worker_id"] != answer["worker_id"] {
+            self.took_over
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         Ok(HandedOver {
             unfinished_calls: answer["unfinished_calls"].as_u64().unwrap_or_default(),
             functions_left_out: answer["functions_left_out"]
@@ -1401,8 +1438,8 @@ fn containers_of(project: &Value) -> Vec<String> {
 }
 
 /// The project in the answer of `compose::list` that is a copy of `file`'s: one of `namespace`
-/// with a container of the same name, the one with the most of them when a daemon runs several
-/// there.
+/// with a container of the same name. Of several, the one that runs the most of them: a daemon
+/// also lists the projects it stopped.
 fn running_copy<'a>(listed: &'a Value, namespace: &str, file: &ComposeFile) -> Option<&'a Value> {
     let shared = |project: &Value| {
         containers_of(project)
@@ -1410,11 +1447,29 @@ fn running_copy<'a>(listed: &'a Value, namespace: &str, file: &ComposeFile) -> O
             .filter(|container| file.containers.contains_key(*container))
             .count()
     };
+    let running = |project: &Value| {
+        project["containers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|it| {
+                matches!(
+                    it["state"].as_str(),
+                    Some("starting" | "ready" | "restarting")
+                )
+            })
+            .filter(|it| {
+                it["container"]
+                    .as_str()
+                    .is_some_and(|key| file.containers.contains_key(key))
+            })
+            .count()
+    };
     listed["projects"]
         .as_array()?
         .iter()
         .filter(|project| project["namespace"] == namespace && shared(project) > 0)
-        .max_by_key(|project| shared(project))
+        .max_by_key(|project| (running(project), shared(project)))
 }
 
 fn contested_functions(listed: &Value) -> Vec<(String, Option<String>)> {

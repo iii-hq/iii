@@ -1241,8 +1241,6 @@ async fn serve_daemon(
                 return Err(error);
             }
             Ok(Some(result)) => {
-                // With nothing taken over it was a plain `--up`.
-                took_over = project.take_over.is_some() && daemon.engine().holds_handover();
                 ready_in_up = engine_update::ready_in(&result);
                 project.progress.finish(true, "Ready");
                 report_up(
@@ -1321,7 +1319,8 @@ async fn serve_daemon(
         }
 
         if let Some(error) = daemon.fatal_error() {
-            if took_over {
+            // With nothing taken over it was a plain `--up`.
+            if took_over || daemon.engine().took_over() {
                 if !refused {
                     refused = true;
                     report::daemon_line(
