@@ -443,48 +443,43 @@ impl PostHogClient {
                 event: event.event,
                 timestamp: event.timestamp,
                 uuid: event.uuid,
-                accepted_by: accepted_by.map(str::to_string),
+                accepted_by: accepted_by.clone(),
                 properties: event.properties,
             });
         }
         Ok(())
     }
 
-    /// Post `payload`, with retries. Answers the host that accepted it, or
-    /// `None` when none did.
-    async fn deliver(&self, payload: &PostHogPayload) -> Option<&str> {
+    /// Post `payload`, with retries. Answers who accepted it, or `None` when
+    /// nobody did.
+    async fn deliver(&self, payload: &PostHogPayload) -> Option<String> {
         let url = posthog_batch_url(&self.host);
-        let fallback = self
-            .fallback_host
-            .as_deref()
-            .map(|host| (host, posthog_batch_url(host)));
+        let fallback_url = self.fallback_host.as_deref().map(posthog_batch_url);
         let mut delay = std::time::Duration::from_secs(1);
 
         for attempt in 1..=MAX_RETRIES {
-            if let Some((host, ref fb_url)) = fallback
+            if let Some(ref fb_url) = fallback_url
                 && self.use_fallback.load(Ordering::Relaxed)
             {
-                if matches!(
-                    self.client.post(fb_url).json(payload).send().await,
-                    Ok(response) if response.status().is_success()
-                ) {
-                    return Some(host);
+                if let Ok(response) = self.client.post(fb_url).json(payload).send().await
+                    && response.status().is_success()
+                {
+                    return Some(origin(&response));
                 }
             } else {
                 match self.client.post(&url).json(payload).send().await {
                     Ok(response) if response.status().is_success() => {
-                        return Some(&self.host);
+                        return Some(origin(&response));
                     }
                     Ok(_) => {}
                     Err(_) => {
-                        if let Some((host, ref fb_url)) = fallback
-                            && matches!(
-                                self.client.post(fb_url).json(payload).send().await,
-                                Ok(response) if response.status().is_success()
-                            )
+                        if let Some(ref fb_url) = fallback_url
+                            && let Ok(response) =
+                                self.client.post(fb_url).json(payload).send().await
+                            && response.status().is_success()
                         {
                             self.use_fallback.store(true, Ordering::Relaxed);
-                            return Some(host);
+                            return Some(origin(&response));
                         }
                     }
                 }
@@ -499,6 +494,12 @@ impl PostHogClient {
         tracing::debug!("PostHog: all retry attempts exhausted, dropping events");
         None
     }
+}
+
+/// Who answered, after any redirect: scheme, host and port. A configured URL
+/// can hold more, a user or a token in its path, that is nobody else's.
+fn origin(response: &reqwest::Response) -> String {
+    response.url().origin().ascii_serialization()
 }
 
 #[cfg(test)]
@@ -1119,6 +1120,35 @@ mod tests {
             assert_eq!(sent.accepted_by, Some(fallback.uri()));
         }
         fallback.verify().await;
+    }
+
+    /// Prevents: the redirecting host named as the one that took the event, and
+    /// a user or a token of the configured URL shown.
+    #[tokio::test]
+    async fn test_posthog_event_names_the_origin_that_accepted_it() {
+        let accepts = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .expect(2)
+            .mount(&accepts)
+            .await;
+        let redirects = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(307)
+                    .insert_header("location", format!("{}/batch/", accepts.uri())),
+            )
+            .mount(&redirects)
+            .await;
+
+        let with_secrets = accepts.uri().replace("http://", "http://user:secret@") + "/token";
+        for host in [redirects.uri(), with_secrets] {
+            let client = PostHogClient::new("phc_test".to_string(), host);
+            client.send_batch(vec![sample_event()]).await.unwrap();
+            let sent = client.sent().newest_first();
+            assert_eq!(sent[0].accepted_by, Some(accepts.uri()));
+        }
+        accepts.verify().await;
     }
 
     #[tokio::test]

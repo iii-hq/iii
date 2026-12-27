@@ -11,9 +11,10 @@
 //! In memory only: it starts empty with the engine, and with telemetry off
 //! there is nothing to keep.
 //!
-//! The one change to the properties is an email address, which is replaced by
+//! Two things change in the properties. An email address is replaced by
 //! [`EMAIL_PLACEHOLDER`]: any worker in the project can call this function,
-//! and the person who typed the address knows it.
+//! and the person who typed the address knows it. And more than
+//! [`MAX_BYTES`] of them are a note with the size.
 
 use std::{
     collections::VecDeque,
@@ -21,7 +22,7 @@ use std::{
 };
 
 use once_cell::sync::Lazy;
-use regex::{NoExpand, Regex, RegexBuilder};
+use regex::{Regex, RegexBuilder};
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -33,12 +34,13 @@ use crate::{
 };
 
 pub const SENT_FN_ID: &str = "iii-telemetry::sent";
-const DESCRIPTION: &str = "The anonymous usage events this engine sent to iii since it started, \
-     newest first and at most 20, with every property as it was sent (an email address is \
-     replaced). Events from the console in the browser and from other `iii` commands are not \
-     included. With usage telemetry off, `enabled` is false and `events` is empty. The answer names \
-     every function in the project, also those a listener with limited rights hides from its \
-     sessions, so do not expose it on such a listener.";
+const DESCRIPTION: &str = "The anonymous usage events this engine sent to iii since it \
+     started, newest first and at most 20, with every property as it was sent (an email address \
+     is replaced, and more than 1 MiB of properties is a note with the size). Events from the \
+     console in the browser and from other `iii` commands are not included. With usage telemetry \
+     off, `enabled` is false and `events` is empty. The answer names every function in the \
+     project, also those a listener with limited rights hides from its sessions, so do not expose \
+     it on such a listener.";
 
 /// Events kept.
 const KEPT: usize = 20;
@@ -48,11 +50,13 @@ const KEPT: usize = 20;
 const MAX_BYTES: usize = 1024 * 1024;
 const EMAIL_PLACEHOLDER: &str = "<email address>";
 
-/// Text with the shape of an address, in letters of any script. The last part
-/// of the domain begins with a letter, so `package@1.2.3` is none.
+/// Text with the shape of an address, in letters of any script. Before the `@`
+/// it takes what the sign-up takes: all but blanks, commas, semicolons and
+/// angle brackets. The last part of the domain begins with a letter, so
+/// `package@1.2.3` is none.
 static ADDRESS: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
-        r"[\p{L}\p{M}\p{N}._%+\-/'!#$&*=?^`{|}~]+@[\p{L}\p{M}\p{N}-]+(?:\.[\p{L}\p{M}\p{N}-]+)*\.\p{L}[\p{L}\p{M}\p{N}-]+",
+        r"[^\s\p{Cc}@,;<>]+@[\p{L}\p{M}\p{N}-]+(?:\.[\p{L}\p{M}\p{N}-]+)*\.\p{L}[\p{L}\p{M}\p{N}-]+",
     )
     .expect("the address pattern is a literal and compiles")
 });
@@ -66,7 +70,8 @@ pub struct SentEvent {
     pub timestamp: String,
     /// The id it was sent with.
     pub uuid: Option<String>,
-    /// The host that accepted it; null when none did after every retry.
+    /// Who accepted it (scheme, host and port); null when nobody did after
+    /// every retry.
     pub accepted_by: Option<String>,
     /// Everything the event carried; a note with its size when that was more
     /// than 1 MiB.
@@ -130,14 +135,23 @@ fn hide_email(properties: &mut Value) {
         })
         .collect();
     replace_text(properties, &|text: &str| {
-        // The shape first: a typed address can be the end of a longer one.
-        std::iter::once(&*ADDRESS)
+        // Found in the text as it was, and those that overlap as one: either
+        // can hold a part of the other.
+        let mut found: Vec<_> = std::iter::once(&*ADDRESS)
             .chain(&typed)
-            .fold(text.to_string(), |text, address| {
-                address
-                    .replace_all(&text, NoExpand(EMAIL_PLACEHOLDER))
-                    .into_owned()
-            })
+            .flat_map(|address| address.find_iter(text).map(|m| m.range()))
+            .collect();
+        found.sort_by_key(|range| range.start);
+        let (mut shown, mut done) = (String::with_capacity(text.len()), 0);
+        for range in found {
+            if range.start >= done {
+                shown.push_str(&text[done..range.start]);
+                shown.push_str(EMAIL_PLACEHOLDER);
+            }
+            done = done.max(range.end);
+        }
+        shown.push_str(&text[done..]);
+        shown
     });
 }
 
@@ -274,6 +288,22 @@ mod tests {
             kept(json!({ "email": "a@10.0.0.1", "source": "typed A@10.0.0.1" })),
             json!({ "email": EMAIL_PLACEHOLDER, "source": format!("typed {EMAIL_PLACEHOLDER}") })
         );
+    }
+
+    #[test]
+    fn a_typed_address_the_pattern_finds_only_in_part_is_replaced_whole() {
+        // The sign-up takes both; the pattern ends the second at `.com`.
+        for typed in ["alice😀bob@example.com", "bob@example.com😀.org"] {
+            assert_eq!(
+                kept(
+                    json!({ "$set": { "email": typed }, "nested": { typed: format!("({typed}") } })
+                ),
+                json!({
+                    "$set": { "email": EMAIL_PLACEHOLDER },
+                    "nested": { EMAIL_PLACEHOLDER: EMAIL_PLACEHOLDER },
+                })
+            );
+        }
     }
 
     #[test]
