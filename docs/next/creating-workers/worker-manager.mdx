@@ -133,8 +133,9 @@ the answer with the work, or keep your record for a while after the connection i
 new sign-in under an id that was used before.
 
 The engine can still refuse a connection after your auth function admitted it, for example for a
-namespace it may not use. No `worker_disconnected` follows then, so give each record an end of its own
-as well, such as an age it can't pass.
+namespace it may not use. No `worker_disconnected` follows then. So ask
+`engine::workers::is-connected` a while after the sign-in, and drop the record if it answers `false`. A
+maximum age alone would also drop the records of connections that are still open.
 
 <Note>
   The auth function can grant multiple authorizations so a single function can be used to authorize
