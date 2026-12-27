@@ -675,6 +675,50 @@ async fn only_the_same_principal_replaces_a_worker() {
     let mut scoped = Client::open_query(t.port, "scoped", "").await;
     let refused = open(&mut scoped, "svc", 1_000).await;
     assert_eq!(refused["error"]["code"], "FORBIDDEN", "{refused}");
+    // Nor does it end or complete one that it learnt the id of.
+    let id = opened(&mut supervisor, "svc").await;
+    for action in ["cancel", "complete"] {
+        let asked = json!({ "action": action, "handover_id": id });
+        let asked = scoped.call(HANDOVER, asked).await;
+        let refused = scoped.result(asked).await;
+        assert_eq!(refused["error"]["code"], "FORBIDDEN", "{action}: {refused}");
+    }
+}
+
+/// The holder leaves once its replacement waits, and another principal takes the free name: the
+/// replacement does not get it.
+#[tokio::test]
+async fn a_replacement_takes_no_name_from_another_principal() {
+    let rbac = json!({ "auth_function_id": "test::auth", "expose_functions": ["match(\"*\")"] });
+    let t = spawn_engine_with(ObserversConfig::default(), Some(rbac)).await;
+    let trusted = unrestricted_listener(&t).await;
+    in_process(
+        &t.engine,
+        "test::auth",
+        |input| json!({ "context": { "user": input["query_params"]["user"] } }),
+    );
+    let mut supervisor = Client::connect(trusted, "supervisor", true).await;
+    let alice = connect_query(&t, "svc", true, "user=alice").await;
+    let id = opened_for_next(&mut supervisor).await;
+    let next = Client::open_query(t.port, "svc", "user=alice").await;
+    let mut next = replaces(next, "svc").await;
+    next.register_function("svc::run").await;
+    let gone = alice.worker_id;
+    alice.disconnect().await;
+    let left = || t.engine.worker_registry.get_worker(&gone).is_none();
+    assert!(eventually(left).await);
+    let mut bob = connect_query(&t, "svc", true, "user=bob").await;
+    bob.register_function("svc::run").await;
+    registered(&t.engine, "default", "svc::run").await;
+
+    let completing = complete(&mut supervisor, &id, 0).await;
+    let refused = supervisor.result(completing).await;
+    assert_eq!(refused["error"]["code"], "FORBIDDEN", "{refused}");
+    assert!(holds_name(&t, &bob));
+    let call = supervisor.call("svc::run", json!({})).await;
+    let served = bob.invoked("svc::run").await;
+    bob.reply(&served, json!({ "by": "bob" })).await;
+    assert_eq!(supervisor.result(call).await["result"]["by"], "bob");
 }
 
 /// The worker drops and comes back before its replacement has registered: it has the name as

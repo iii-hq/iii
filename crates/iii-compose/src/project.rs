@@ -1402,11 +1402,11 @@ impl Project {
         for vm in &vms {
             inner.restarts.operator_took_control(Some(vm));
         }
-        let error_before = inner
+        let running = inner
             .state
             .containers
             .get(key)
-            .and_then(|record| record.last_error.clone());
+            .map(|record| (record.pid, record.update_pending));
         let mut result = self
             .restart_one_locked(
                 &mut inner,
@@ -1421,16 +1421,17 @@ impl Project {
             .containers
             .iter()
             .find(|it| it.container == key && it.state == ChildStatus::Ready);
-        let kept = up.is_some_and(|it| !it.changed);
+        // One whose replacement failed runs as it was, and its VMs with it.
         let ready = up.is_some_and(|it| it.changed);
-        // What an add or update still has to finish is an edit that failed to start
-        // ([`Self::kept_running`]), not a restart somebody asked for, whose answer says why it
-        // failed. One under a shutdown signal is part of a start, which applies such an edit.
-        if kept
+        // A restart somebody asked for leaves no edit undone when it fails. One under a shutdown
+        // signal is part of a start, which applies an edit of the adapter.
+        if !ready
             && shutdown.is_none()
+            && let Some((pid, pending)) = running
             && let Some(record) = inner.state.containers.get_mut(key)
+            && record.pid == pid
         {
-            record.last_error = error_before;
+            record.update_pending = pending;
         }
         if ready {
             for vm in &vms {
@@ -1974,9 +1975,7 @@ impl Project {
             .state
             .containers
             .get(key)
-            .is_some_and(|record| {
-                record.status == ChildStatus::Ready && record.last_error.is_some()
-            })
+            .is_some_and(|record| record.status == ChildStatus::Ready && record.update_pending)
     }
 
     /// Whether container `key` is recorded `Failed`: down, and not because the operator stopped
@@ -3449,6 +3448,7 @@ mod adapter_restart_tests {
                 status: recorded,
                 started_at: 0,
                 last_error: None,
+                update_pending: false,
             },
         );
         store.save(&state).unwrap();
@@ -3685,6 +3685,7 @@ mod adapter_restart_tests {
                     status,
                     started_at: 0,
                     last_error: None,
+                    update_pending: false,
                 },
             );
             assert_eq!(
@@ -3708,6 +3709,7 @@ mod adapter_restart_tests {
                 status: ChildStatus::Failed,
                 started_at: 0,
                 last_error: None,
+                update_pending: false,
             },
         );
         let down = project.down(Some("own"), "down".into()).await;

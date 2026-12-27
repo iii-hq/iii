@@ -2230,10 +2230,11 @@ async fn a_start_first_restart_replaces_the_worker_without_a_gap() {
         );
         held(&new, "new");
         // Every call from here on is answered, first by one and then by the other.
-        let mut answers = Vec::new();
-        while answers.last() != Some(&json!("new")) {
-            answers.push(who(0).await.expect("a call through the replacement"));
-        }
+        let by_the_new =
+            async { while who(0).await.expect("a call through the replacement") != "new" {} };
+        tokio::time::timeout(Duration::from_secs(20), by_the_new)
+            .await
+            .expect("the replacement takes over");
         assert!(
             alive(pids(&starts)[0]),
             "the replaced process stays until its call is answered"
