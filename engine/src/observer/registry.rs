@@ -765,8 +765,8 @@ impl ObserverRegistry {
     }
 
     /// Whether `owner` replaced `connection`, itself, through the workers in
-    /// between, or as the worker that came back under the name after the last
-    /// of them disconnected.
+    /// between, or as the worker of the same principal that came back under
+    /// the name after the last of them disconnected.
     pub(super) fn was_replaced_by(&self, connection: Uuid, owner: Uuid) -> bool {
         let mut current = connection;
         while let Some(next) = self.replaced.get(&current).map(|link| link.0) {
@@ -775,17 +775,25 @@ impl ObserverRegistry {
             }
             current = next;
         }
-        current != connection
-            && self.deps.get().is_some_and(|deps| {
-                let named = |id| {
-                    Some((
-                        deps.workers.get_worker_name(id)?,
-                        deps.workers.get_namespace(id),
-                    ))
-                };
-                !deps.workers.workers.contains_key(&current)
-                    && named(&connection).is_some_and(|name| named(&owner) == Some(name))
-            })
+        if current == connection {
+            return false;
+        }
+        let Some(deps) = self.deps.get() else {
+            return false;
+        };
+        let workers = &deps.workers;
+        let (Some(before), Some(now)) =
+            (workers.get_worker(&connection), workers.get_worker(&owner))
+        else {
+            return false;
+        };
+        let name = workers.get_worker_name(&connection);
+        // A name is no proof of who it is: anybody may take a free one.
+        !workers.workers.contains_key(&current)
+            && name.is_some()
+            && name == workers.get_worker_name(&owner)
+            && workers.get_namespace(&connection) == workers.get_namespace(&owner)
+            && same_principal(before.session.as_deref(), now.session.as_deref())
     }
 
     /// Whether `caller` hosts `(namespace, function_id)`, which `host` hosts

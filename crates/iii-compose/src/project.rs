@@ -1424,8 +1424,12 @@ impl Project {
         let kept = up.is_some_and(|it| !it.changed);
         let ready = up.is_some_and(|it| it.changed);
         // What an add or update still has to finish is an edit that failed to start
-        // ([`Self::kept_running`]), not this restart, whose answer says why it failed.
-        if kept && let Some(record) = inner.state.containers.get_mut(key) {
+        // ([`Self::kept_running`]), not a restart somebody asked for, whose answer says why it
+        // failed. One under a shutdown signal is part of a start, which applies such an edit.
+        if kept
+            && shutdown.is_none()
+            && let Some(record) = inner.state.containers.get_mut(key)
+        {
             record.last_error = error_before;
         }
         if ready {
@@ -2610,6 +2614,23 @@ mod adapter_restart_tests {
             std::iter::once(result),
         ))
         .unwrap()
+    }
+
+    /// An edit of the adapter that fails to start is left for the next add or update to finish.
+    #[tokio::test]
+    async fn a_failed_adapter_update_is_still_pending() {
+        let fixture =
+            fixture_with("", ", restart: {condition: on-failure, order: start-first}").await;
+        fixture.fail_adapter_starts();
+        let controller = crate::shutdown::ShutdownController::default();
+        let result = fixture
+            .project
+            .restart_one_until_shutdown("sb", "sb-update".into(), controller.signal())
+            .await;
+        let pending = fixture.project.pending_rebuilds(&fixture.file()).await;
+        fixture.project.shutdown().await;
+        assert_eq!(result.status, OpStatus::Failed, "{result:?}");
+        assert_eq!(pending, ["sb"]);
     }
 
     /// The replacement of a `start-first` adapter failed: the running one stays, with its VMs.
