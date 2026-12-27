@@ -1210,6 +1210,7 @@ mod tests {
             "engine::functions::info",
             "engine::workers::list",
             "engine::workers::info",
+            "engine::workers::is-connected",
             "engine::traces::list",
             "engine::queue::list_topics",
             "engine::health::check",

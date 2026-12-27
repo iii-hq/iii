@@ -33,6 +33,10 @@ type: "reference"
   later whose connection it was. See
   [Write the auth function](/next/creating-workers/worker-manager#write-the-auth-function).
 
+  `engine::workers::is-connected` answers whether a connection with such an id is open. It also knows
+  the connections `engine::workers::list` leaves out because they told no process id, such as browser
+  pages.
+
   In Rust, `AuthInput` gains a public field: code that builds one with a struct literal adds
   `connection_id: None`.
 </Update>
