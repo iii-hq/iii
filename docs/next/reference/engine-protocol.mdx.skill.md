@@ -1433,7 +1433,8 @@ lifecycle. Defined in
 
 `engine::workers::is-connected` takes a `worker_id`, as in `caller.worker_id`, and answers
 `{ connected }`. It also knows the connections `engine::workers::list` leaves out because they told no
-process id, such as browser pages.
+process id, such as browser pages. A closed connection counts until the engine has cleaned up after it;
+`engine::on-workers-changed` says `worker_disconnected` after that.
 
 Every row returned by `engine::functions::list`, `engine::functions::info`, `engine::workers::list`,
 and `engine::workers::info` carries a `namespace` field naming the registry key under which the

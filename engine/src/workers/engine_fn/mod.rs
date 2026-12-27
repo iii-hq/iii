@@ -1485,7 +1485,7 @@ impl EngineFunctionsWorker {
 
     #[function(
         id = "engine::workers::is-connected",
-        description = "Whether a connection with this id (caller.worker_id) is open, also one that engine::workers::list leaves out because it told no process id, such as a browser page."
+        description = "Whether a connection with this id (caller.worker_id) is open, also one that engine::workers::list leaves out because it told no process id, such as a browser page. A closed one counts until the engine has cleaned up after it."
     )]
     pub async fn workers_is_connected(
         &self,

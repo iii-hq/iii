@@ -21,8 +21,8 @@ pub struct AuthInput {
     pub ip_address: String,
     /// The id the connection gets if it is admitted. Functions it calls see it
     /// as `caller.worker_id`. New for each connection, also after a reconnect.
-    /// `None` for a connection that makes no calls (`/otel`), and from an
-    /// engine that does not send it.
+    /// `None` for an `/otel` connection, and from an engine that does not send
+    /// it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connection_id: Option<String>,
 }

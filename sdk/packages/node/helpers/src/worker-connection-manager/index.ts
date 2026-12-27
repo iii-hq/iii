@@ -13,8 +13,7 @@ export type AuthInput = {
   /**
    * The id the connection gets if it is admitted. Functions it calls see it as
    * `caller.worker_id`. New for each connection, also after a reconnect. Absent
-   * for a connection that makes no calls (`/otel`), and from an engine that
-   * does not send it.
+   * for an `/otel` connection, and from an engine that does not send it.
    */
   connection_id?: string
 }

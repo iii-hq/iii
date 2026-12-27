@@ -34,8 +34,7 @@ type AuthInput struct {
 	IPAddress string `json:"ip_address"`
 	// ConnectionID is the id the connection gets if it is admitted. Functions it calls see
 	// it as caller.worker_id. It is new for each connection, also after a reconnect, and
-	// empty for a connection that makes no calls (/otel) or from an engine that does not
-	// send it.
+	// empty for an /otel connection or from an engine that does not send it.
 	ConnectionID string `json:"connection_id,omitempty"`
 }
 

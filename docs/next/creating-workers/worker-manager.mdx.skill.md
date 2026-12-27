@@ -117,8 +117,10 @@ request's headers, query parameters, and client IP, and returns the session's pe
 to reject the connection.**
 
 It also receives `connection_id`, the id the connection gets once you admit it. The functions that
-connection calls see the same id as `caller.worker_id`, so your auth function can remember it and say
-later whose connection it was. The id is new for each connection, also after a reconnect.
+connection calls directly see the same id as `caller.worker_id`, so your auth function can remember it
+and say later whose connection it was. The id is new for each connection, also after a reconnect. A
+middleware (`middleware_function_id`) makes the call itself, so its worker is the caller there:
+return the id in `context` as well if the middleware needs it.
 
 <Note>
   The auth function can grant multiple authorizations so a single function can be used to authorize

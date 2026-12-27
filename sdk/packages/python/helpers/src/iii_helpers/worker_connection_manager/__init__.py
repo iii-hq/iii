@@ -25,8 +25,8 @@ class AuthInput(BaseModel):
         ip_address: IP address of the connecting client.
         connection_id: The id the connection gets if it is admitted. Functions
             it calls see it as ``caller.worker_id``. New for each connection,
-            also after a reconnect. ``None`` for a connection that makes no
-            calls (``/otel``), and from an engine that does not send it.
+            also after a reconnect. ``None`` for an ``/otel`` connection, and
+            from an engine that does not send it.
     """
 
     headers: dict[str, str] = Field(description="HTTP headers from the WebSocket upgrade request.")
