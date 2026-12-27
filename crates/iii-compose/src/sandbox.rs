@@ -3298,6 +3298,7 @@ pub(crate) mod tests {
             status: ChildStatus::Failed,
             started_at: 1,
             last_error: Some("container 'vm' was not ready after 60s".into()),
+            update_pending: false,
         };
         for mut records in [
             BTreeMap::from([("vm".to_string(), failed)]),

@@ -1084,6 +1084,11 @@ impl EngineClient {
                         seconds: wait.as_secs(),
                     })
                 }
+                Err(iii_sdk::Error::Remote { code, .. }) if code == "HANDOVER_NOT_FOUND" => {
+                    Err(ComposeError::HandoverNotOpen {
+                        container: container.to_string(),
+                    })
+                }
                 Err(source) => Err(ComposeError::EngineCallFailed {
                     function: HANDOVER.to_string(),
                     message: source.to_string(),

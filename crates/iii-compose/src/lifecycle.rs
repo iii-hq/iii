@@ -984,6 +984,7 @@ fn record_start_failure(
             status: ChildStatus::Failed,
             started_at: crate::state::now_unix(),
             last_error: None,
+            update_pending: false,
         });
     record.status = ChildStatus::Failed;
     record.last_error = Some(error.to_string());
@@ -1436,6 +1437,9 @@ async fn replace_running(
             } else {
                 // Said on the console: nobody waits for this restart's answer.
                 let _ = restore_config(ctx, key, configured).await;
+                if let Some(record) = records.get_mut(key) {
+                    record.update_pending = true;
+                }
             }
             report::plan_done();
             Replaced::Interrupted
@@ -1456,6 +1460,7 @@ async fn kept_running(
     emit(operation_id, key, "failed", &message).await;
     if let Some(record) = records.get_mut(key) {
         record.last_error = Some(message.clone());
+        record.update_pending = true;
     }
     report::plan_done();
     report::summary_failed("restart", error.code(), began.elapsed());
@@ -2169,6 +2174,10 @@ async fn start_one_until_shutdown(
                     // The engine may have moved the name all the same, and its answer been lost:
                     // this process is the worker then, and stopping it would leave none.
                     Err(error) => {
+                        // It moved nothing, and asked again the engine would only not know it.
+                        if matches!(error, ComposeError::HandoverNotOpen { .. }) {
+                            let _ = handover.cancelled.set(Cancelled::NothingMoved);
+                        }
                         if handover.cancel(ctx.engine).await != Cancelled::Moved
                             || matches!(child.poll(), crate::process::Outcome::Exited(_))
                         {
@@ -3584,6 +3593,9 @@ mod start_first_tests {
         /// The answer to `complete`, which also makes the next read fail when `unreadable_after`.
         complete: Mutex<Option<serde_json::Value>>,
         unreadable_after: AtomicBool,
+        /// Holds that answer back while set; `asked` once it does.
+        slow: AtomicBool,
+        asked: AtomicBool,
         /// The answer to `cancel`.
         cancel: Mutex<Option<serde_json::Value>>,
     }
@@ -3647,6 +3659,10 @@ mod start_first_tests {
                             // A replacement that registered has run: its script's line is there.
                             let ran = || std::fs::read_to_string(&replacing).unwrap_or_default();
                             while ran().lines().count() < 2 {
+                                std::thread::sleep(std::time::Duration::from_millis(5));
+                            }
+                            wrong.asked.store(true, Ordering::SeqCst);
+                            while wrong.slow.load(Ordering::SeqCst) {
                                 std::thread::sleep(std::time::Duration::from_millis(5));
                             }
                             if wrong.unreadable_after.load(Ordering::SeqCst) {
@@ -3844,8 +3860,54 @@ mod start_first_tests {
         let restart = api.project.restart_one("api", "restart".into()).await;
         let file = ComposeFile::load(api.dir.path().join("worker-compose.yaml")).unwrap();
         let pending = api.project.pending_rebuilds(&file).await;
+        let status = api.project.status().await.unwrap();
         api.project.shutdown().await;
         assert_eq!(restart.status, crate::lifecycle::OpStatus::Failed);
         assert!(pending.is_empty(), "{pending:?}");
+        assert!(status[0].last_error.is_some(), "the failure is shown");
+    }
+
+    /// The engine no longer had the handover open, so it moved nothing: the worker stays.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_handover_that_was_no_longer_open_never_stops_the_running_worker() {
+        let api = Running::up("").await;
+        *api.engine.complete.lock().unwrap() = Some(failure("HANDOVER_NOT_FOUND"));
+        *api.engine.cancel.lock().unwrap() = Some(failure("HANDOVER_NOT_FOUND"));
+        let (restart, _) = api.restart().await;
+        let error = restart.primary_error.expect("the restart failed");
+        assert_eq!(error.code, "HANDOVER_NOT_OPEN", "{error:?}");
+        assert!(
+            error.message.ends_with("api keeps running as it was"),
+            "{error:?}"
+        );
+    }
+
+    /// The part of a start that applies an edit, interrupted before the replacement took over: the
+    /// next add or update finishes it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_interrupted_update_is_still_pending() {
+        let api = Running::up("").await;
+        api.engine.slow.store(true, Ordering::SeqCst);
+        let controller = crate::shutdown::ShutdownController::default();
+        let restart = tokio::spawn({
+            let (project, signal) = (api.project.clone(), controller.signal());
+            async move {
+                project
+                    .restart_one_until_shutdown("api", "update".into(), signal)
+                    .await
+            }
+        });
+        while !api.engine.asked.load(Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        controller.cancel();
+        // The fake answers one call at a time: the interrupted restart gets to give up first.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        api.engine.slow.store(false, Ordering::SeqCst);
+        restart.await.unwrap();
+        let file = ComposeFile::load(api.dir.path().join("worker-compose.yaml")).unwrap();
+        let pending = api.project.pending_rebuilds(&file).await;
+        api.project.shutdown().await;
+        assert_eq!(pending, ["api"]);
     }
 }

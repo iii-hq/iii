@@ -28,6 +28,22 @@ enum Input {
     Encoded(EncodedJson),
 }
 
+/// One call counted in [`WorkerConnection::calls_queueing`], until dropped.
+struct Queueing<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl<'a> Queueing<'a> {
+    fn new(calls: &'a std::sync::atomic::AtomicUsize) -> Self {
+        calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(calls)
+    }
+}
+
+impl Drop for Queueing<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 impl FunctionHandler for WorkerConnection {
     fn handle_function<'a>(
         &'a self,
@@ -111,6 +127,9 @@ impl WorkerConnection {
             {
                 return stopped();
             }
+
+            // Counted while it waits, until it is tracked below or given up.
+            let _queueing = Queueing::new(&self.calls_queueing);
 
             // Reserve before tracking so cancellation while waiting for capacity
             // cannot leave a worker-local ID behind.

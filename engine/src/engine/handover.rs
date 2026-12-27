@@ -172,6 +172,14 @@ impl Engine {
         Ok((id, holder))
     }
 
+    /// The namespace of handover `id`, while it is open.
+    pub(crate) fn handover_namespace(&self, id: &str) -> Option<String> {
+        self.handovers
+            .iter()
+            .find(|open| open.id == id)
+            .map(|open| open.key().0.clone())
+    }
+
     /// Ends handover `id` with nothing moved. A replacement waiting only
     /// because of it is refused the name. `false` when it was not open.
     pub(crate) fn close_handover(&self, id: &str) -> bool {
@@ -416,6 +424,19 @@ impl Engine {
         let previous = (*owner != replacement.id && !self.is_connection_tearing_down(&owner))
             .then(|| self.worker_registry.get_worker(&owner))
             .flatten();
+        // Not always the one the replacement was compared with as it joined: that one may have
+        // left, and another principal taken the free name.
+        if previous.as_ref().is_some_and(|previous| {
+            !same_principal(previous.session.as_deref(), replacement.session.as_deref())
+        }) {
+            return Err(ErrorBody::new(
+                "FORBIDDEN",
+                format!(
+                    "another principal's worker holds the name '{}' in namespace '{}' now",
+                    key.1, key.0
+                ),
+            ));
+        }
         *owner = replacement.id;
         drop(owner);
         if let Some(previous) = &previous {
@@ -575,20 +596,25 @@ impl Engine {
             .filter(|_| !self.is_connection_tearing_down(&holder))
     }
 
-    /// How many calls `worker` was sent and has not answered. The calls it
+    /// How many calls `worker` was sent, or is about to be once its queue has
+    /// room, and has not answered. The calls it
     /// made itself are in the same set and do not count, those to its own
     /// functions included: one of them may be what asked for this handover,
     /// which would then wait on itself.
     async fn running_on(&self, worker: &WorkerConnection) -> usize {
+        let queueing = worker
+            .calls_queueing
+            .load(std::sync::atomic::Ordering::SeqCst);
         let calls = worker.invocations.read().await;
-        calls
+        let sent = calls
             .iter()
             .filter(|call| {
                 self.invocations
                     .caller_of(call)
                     .is_some_and(|caller| caller != Some(worker.id))
             })
-            .count()
+            .count();
+        queueing + sent
     }
 }
 
@@ -607,4 +633,36 @@ pub(crate) fn not_found(id: &str) -> ErrorBody {
         HANDOVER_NOT_FOUND,
         format!("handover {id} is not open: it expired, was cancelled, or already completed"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::function::FunctionHandler;
+
+    /// A call that waits for room in the worker's queue is one the worker still has to answer.
+    #[tokio::test]
+    async fn a_call_waiting_for_the_queue_counts_as_running() {
+        let engine = Engine::new();
+        let (queue, _reader) = tokio::sync::mpsc::channel(1);
+        let worker = WorkerConnection::new(queue);
+        let call = |worker: WorkerConnection| async move {
+            let id = Some(Uuid::new_v4());
+            let sent = worker.handle_function(id, "svc::run".into(), serde_json::json!({}), None);
+            sent.await;
+        };
+        call(worker.clone()).await;
+        assert_eq!(
+            engine.running_on(&worker).await,
+            0,
+            "not one it answers for"
+        );
+        let waiting = tokio::spawn(call(worker.clone()));
+        while engine.running_on(&worker).await == 0 {
+            tokio::task::yield_now().await;
+        }
+        waiting.abort();
+        let _ = waiting.await;
+        assert_eq!(engine.running_on(&worker).await, 0, "given up");
+    }
 }

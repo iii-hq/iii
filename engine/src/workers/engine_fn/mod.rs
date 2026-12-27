@@ -1773,6 +1773,27 @@ impl EngineFunctionsWorker {
         session: Option<Arc<Session>>,
     ) -> FunctionResult<WorkerHandoverResult, ErrorBody> {
         let millis = std::time::Duration::from_millis;
+        // The rule of `engine::workers::register`.
+        let granted = |namespace: &str| match &session {
+            Some(session)
+                if !session.namespaces.is_empty()
+                    && !session.namespaces.contains_key(namespace) =>
+            {
+                Err(ErrorBody::new(
+                    "FORBIDDEN",
+                    format!("this connection has no grant in namespace '{namespace}'"),
+                ))
+            }
+            _ => Ok(()),
+        };
+        if let WorkerHandoverInput::Ready { handover_id, .. }
+        | WorkerHandoverInput::Complete { handover_id, .. }
+        | WorkerHandoverInput::Cancel { handover_id } = &input
+            && let Some(namespace) = self.engine.handover_namespace(handover_id)
+            && let Err(refused) = granted(&namespace)
+        {
+            return FunctionResult::Failure(refused);
+        }
         let result = match input {
             WorkerHandoverInput::Open {
                 name,
@@ -1787,15 +1808,8 @@ impl EngineFunctionsWorker {
                     ));
                 }
                 let namespace = crate::protocol::effective_namespace(&namespace);
-                // The rule of `engine::workers::register`. The other actions
-                // take the id this one gives only to its caller.
-                if session.is_some_and(|session| {
-                    !session.namespaces.is_empty() && !session.namespaces.contains_key(namespace)
-                }) {
-                    return FunctionResult::Failure(ErrorBody::new(
-                        "FORBIDDEN",
-                        format!("this connection has no grant in namespace '{namespace}'"),
-                    ));
+                if let Err(refused) = granted(namespace) {
+                    return FunctionResult::Failure(refused);
                 }
                 self.engine
                     .open_handover(namespace, &name, replacement.as_deref(), millis(timeout_ms))
