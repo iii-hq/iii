@@ -30,6 +30,14 @@ type: "reference"
   receiver to confirm each one. See
   [Go and the browser SDK](/next/creating-workers/streaming#go-and-the-browser-sdk). Streams in
   browsers do not change.
+
+  ## A listener can limit the size of the messages it accepts
+
+  `iii-worker-manager` takes `max_message_bytes`: the largest JSON message, in bytes, a worker may send
+  on that listener, from `65536` to `67108864` (64 MiB, the default and what every listener accepted
+  before). The engine drops a larger one without buffering it and answers its call with
+  `payload_too_large`. Set it on a listener open to the internet. An older engine refuses a config
+  that sets it.
 </Update>
 
 <Update label="0.28.1" description="December 22, 2026">
