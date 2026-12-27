@@ -3825,15 +3825,22 @@ mod start_first_tests {
                 "engine::workers::handover" => {
                     let fault = match data["action"].as_str() {
                         Some("complete") => {
-                            // A replacement that registered has run: its script's line is there.
-                            let ran = || std::fs::read_to_string(&replacing).unwrap_or_default();
-                            while ran().lines().count() < 2 {
-                                std::thread::sleep(std::time::Duration::from_millis(5));
-                            }
-                            wrong.asked.store(true, Ordering::SeqCst);
-                            while wrong.slow.load(Ordering::SeqCst) {
-                                std::thread::sleep(std::time::Duration::from_millis(5));
-                            }
+                            // The wait must not keep the runtime's timers from the test.
+                            tokio::task::block_in_place(|| {
+                                let wait =
+                                    || std::thread::sleep(std::time::Duration::from_millis(5));
+                                // A replacement that registered has run: its script's line is
+                                // there.
+                                let ran =
+                                    || std::fs::read_to_string(&replacing).unwrap_or_default();
+                                while ran().lines().count() < 2 {
+                                    wait();
+                                }
+                                wrong.asked.store(true, Ordering::SeqCst);
+                                while wrong.slow.load(Ordering::SeqCst) {
+                                    wait();
+                                }
+                            });
                             if wrong.unreadable_after.load(Ordering::SeqCst) {
                                 wrong.unreadable.store(true, Ordering::SeqCst);
                             }
