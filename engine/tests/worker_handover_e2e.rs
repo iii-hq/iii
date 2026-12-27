@@ -1386,7 +1386,14 @@ async fn a_refused_function_is_listed_until_it_is_served() {
     let mut other = connect(&t, "other", true).await;
     other.register_function("shared::run").await;
     registered(&t.engine, "default", "shared::run").await;
-    let mut svc = connect(&t, "svc", true).await;
+    // Only a worker that says its pid is in the list.
+    let mut svc = Client::open(t.port, "svc").await;
+    svc.send(json!({
+        "type": "invokefunction", "function_id": "engine::workers::register",
+        "data": { "runtime": "test", "version": "0.28.0", "name": "svc", "pid": 1 },
+        "action": { "type": "void" },
+    }))
+    .await;
     assert!(eventually(|| holds_name(&t, &svc)).await);
     for _ in 0..3 {
         svc.register_function("shared::run").await;
@@ -1394,9 +1401,8 @@ async fn a_refused_function_is_listed_until_it_is_served() {
     let mut refused = async || {
         let asked = supervisor.call("engine::workers::list", json!({})).await;
         let answer = supervisor.result(asked).await;
-        let workers = answer["result"]["workers"].as_array().unwrap();
-        let svc = workers.iter().find(|worker| worker["name"] == "svc");
-        svc.unwrap()["refused_functions"].clone()
+        assert_eq!(answer["result"]["workers"][0]["name"], "svc", "{answer}");
+        answer["result"]["workers"][0]["refused_functions"].clone()
     };
     while refused().await == Value::Null {
         tokio::task::yield_now().await;
