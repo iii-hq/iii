@@ -12,6 +12,9 @@ import type { ISdk } from '../src/types'
 import { MockEngine, type MockWebSocket } from './mock-websocket'
 
 const RETRY_MS = 1_000
+/** Its time is up, and the second look a moment later is over. */
+const ANSWERED = ANSWER_MS + 1
+const ANSWERED_WITH_CALLS = ANSWER_WITH_CALLS_MS + 1
 const HOUR = 3_600_000
 
 describe('a connection that is dead although its socket is open', () => {
@@ -68,7 +71,7 @@ describe('a connection that is dead although its socket is open', () => {
       const dead = engine.socket
       wake()
       expect(pings()).toBe(1)
-      pass(ANSWER_MS - 1)
+      pass(ANSWERED - 1)
       expect(engine.sockets).toHaveLength(1)
       pass(1)
       expect(engine.sockets).toHaveLength(2)
@@ -84,7 +87,7 @@ describe('a connection that is dead although its socket is open', () => {
       call()
       pass(UNANSWERED_CALL_MS - 1)
       expect(pings()).toBe(0)
-      pass(1 + ANSWER_WITH_CALLS_MS)
+      pass(1 + ANSWERED_WITH_CALLS)
       expect(pings(dead)).toBe(1)
       expect(engine.sockets).toHaveLength(2)
     })
@@ -96,7 +99,7 @@ describe('a connection that is dead although its socket is open', () => {
       expect(pings()).toBe(0)
       pass(1)
       expect(pings()).toBe(1)
-      pass(ANSWER_MS)
+      pass(ANSWERED)
       expect(engine.sockets).toHaveLength(2)
     })
 
@@ -112,7 +115,7 @@ describe('a connection that is dead although its socket is open', () => {
     ])('just as soon with a call waiting, after %s', (_, wake) => {
       call()
       wake()
-      pass(ANSWER_MS)
+      pass(ANSWERED)
       expect(engine.sockets).toHaveLength(2)
     })
 
@@ -138,7 +141,7 @@ describe('a connection that is dead although its socket is open', () => {
     it('without a word from the old socket reaching the new one', () => {
       const dead = engine.socket
       show()
-      pass(ANSWER_MS)
+      pass(ANSWERED)
       open('me-again')
       const { length } = engine.sockets
       dead.simulateMessage(JSON.stringify({ type: 'pong' }))
@@ -154,7 +157,7 @@ describe('a connection that is dead although its socket is open', () => {
       for (const answer of ['pong', 'functionregistered']) {
         show()
         say(answer)
-        pass(ANSWER_MS)
+        pass(ANSWERED)
       }
       expect(engine.sockets).toHaveLength(1)
     })
@@ -173,10 +176,10 @@ describe('a connection that is dead although its socket is open', () => {
       // The reader looks elsewhere and comes back meanwhile.
       show('hidden')
       show()
-      pass(ANSWER_WITH_CALLS_MS - 1)
+      pass(ANSWERED_WITH_CALLS - 1)
       expect(engine.sockets).toHaveLength(1)
       say('pong')
-      pass(ANSWER_WITH_CALLS_MS)
+      pass(ANSWERED_WITH_CALLS)
       expect(engine.sockets).toHaveLength(1)
     })
 
@@ -186,21 +189,21 @@ describe('a connection that is dead although its socket is open', () => {
       engine.socket.bufferedAmount = 1_000_000
       show()
       engine.socket.bufferedAmount = 0
-      pass(ANSWER_WITH_CALLS_MS)
+      pass(ANSWERED_WITH_CALLS)
       expect(engine.sockets).toHaveLength(1)
       // Nothing after that: dead all the same.
-      pass(ANSWER_WITH_CALLS_MS)
+      pass(ANSWERED_WITH_CALLS)
       expect(engine.sockets).toHaveLength(2)
     })
 
     it('after sleep: the time asleep is no silence', () => {
       show()
       sleep(HOUR)
-      pass(ANSWER_MS)
+      pass(ANSWERED)
       expect(engine.sockets).toHaveLength(1)
       expect(pings()).toBe(2)
       say('pong')
-      pass(ANSWER_MS)
+      pass(ANSWERED)
       expect(engine.sockets).toHaveLength(1)
     })
 
@@ -234,7 +237,7 @@ describe('a connection that is dead although its socket is open', () => {
       engine.socket.simulateClose()
       pass(RETRY_MS)
       engine.socket.simulateOpen()
-      pass(UNANSWERED_CALL_MS + ANSWER_WITH_CALLS_MS)
+      pass(UNANSWERED_CALL_MS + ANSWERED_WITH_CALLS)
       expect(engine.sockets.length).toBeGreaterThan(length + 1)
     })
   })
@@ -249,17 +252,17 @@ describe('a connection that is dead although its socket is open', () => {
 
   it('gives each next silent socket more time, until one answers', () => {
     show()
-    pass(ANSWER_MS)
+    pass(ANSWERED)
     engine.socket.simulateOpen()
     show()
-    pass(2 * ANSWER_MS - 1)
+    pass(2 * ANSWER_MS)
     expect(engine.sockets).toHaveLength(2)
     pass(1)
     expect(engine.sockets).toHaveLength(3)
 
     open()
     show()
-    pass(ANSWER_MS)
+    pass(ANSWERED)
     expect(engine.sockets).toHaveLength(4)
   })
 
@@ -292,10 +295,10 @@ describe('a connection that is dead although its socket is open', () => {
     const states: string[] = []
     beforeEach(() => {
       show()
-      pass(ANSWER_MS)
+      pass(ANSWERED)
       engine.socket.simulateOpen()
       show()
-      pass(2 * ANSWER_MS)
+      pass(2 * ANSWERED)
       engine.socket.simulateOpen()
       states.length = 0
       sdk.addConnectionStateListener((state) => states.push(state))
@@ -322,7 +325,7 @@ describe('a connection that is dead although its socket is open', () => {
     expect(vi.getTimerCount()).toBe(0)
     show()
     online()
-    pass(QUIET_MS + ANSWER_MS)
+    pass(QUIET_MS + ANSWERED)
     expect(pings(socket)).toBe(0)
     expect(engine.sockets).toHaveLength(1)
   })
