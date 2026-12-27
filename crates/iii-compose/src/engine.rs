@@ -410,8 +410,8 @@ impl EngineClient {
     }
 
     /// The copy of `file`'s project, in `namespace`, that the daemon answering `compose::list`
-    /// runs.
-    async fn peer_project(&self, namespace: &str, file: &ComposeFile) -> Result<Option<Value>> {
+    /// runs. Empty when it runs none.
+    pub(crate) async fn peer_copy(&self, namespace: &str, file: &ComposeFile) -> Result<PeerCopy> {
         let listed = self
             .call_daemon(
                 "compose::list",
@@ -419,27 +419,11 @@ impl EngineClient {
                 Duration::from_millis(CALL_TIMEOUT_MS),
             )
             .await?;
-        Ok(running_copy(&listed, namespace, file).cloned())
-    }
-
-    /// The compose file the daemon being taken over has for `file`'s project.
-    pub(crate) async fn peer_project_file(
-        &self,
-        namespace: &str,
-        file: &ComposeFile,
-    ) -> Option<String> {
-        let project = self.peer_project(namespace, file).await.ok()??;
-        Some(project["file"].as_str()?.to_string())
-    }
-
-    /// The containers that daemon declares for `file`'s project.
-    pub(crate) async fn peer_containers(
-        &self,
-        namespace: &str,
-        file: &ComposeFile,
-    ) -> Result<Vec<String>> {
-        let project = self.peer_project(namespace, file).await?;
-        Ok(project.as_ref().map(containers_of).unwrap_or_default())
+        let copy = running_copy(&listed, namespace, file).map(|project| PeerCopy {
+            file: project["file"].as_str().map(str::to_string),
+            containers: containers_of(project),
+        });
+        Ok(copy.unwrap_or_default())
     }
 
     /// Whether the daemon here runs projects and none is a copy of `file`'s: its name is not one
@@ -489,16 +473,20 @@ impl EngineClient {
         self.handed.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// Whether a handover of this copy took a name from a worker that held it.
+    /// Notes that this copy took a name from the other.
+    pub(crate) fn mark_took_over(&self) {
+        self.took_over
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether this copy took a name from another: not one that replaced its own worker.
     pub(crate) fn took_over(&self) -> bool {
         self.took_over.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The handover of `container` moved its name, and the answer was lost: what
     /// [`Self::complete_handover`] would have noted.
-    pub(crate) async fn note_taken_over(&self, namespace: &str, container: &str) {
-        self.took_over
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+    pub(crate) async fn note_replacement(&self, namespace: &str, container: &str) {
         let workers = self.worker_entries().await.unwrap_or_default();
         let holder = workers.iter().find(|worker| {
             worker["name"] == container
@@ -1089,12 +1077,9 @@ impl EngineClient {
         if let Some(worker) = answer["worker_id"].as_str() {
             self.own_replacements().insert(worker.to_string());
         }
-        // The same one twice when the holder had left.
-        if answer["previous_worker_id"] != answer["worker_id"] {
-            self.took_over
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-        }
         Ok(HandedOver {
+            // The same one twice when the holder had left.
+            from_a_holder: answer["previous_worker_id"] != answer["worker_id"],
             unfinished_calls: answer["unfinished_calls"].as_u64().unwrap_or_default(),
             functions_left_out: answer["functions_left_out"]
                 .as_array()
@@ -1519,8 +1504,19 @@ fn first_misplaced(
         .cloned()
 }
 
+/// A project as the daemon being taken over has it.
+#[derive(Clone, Default)]
+pub(crate) struct PeerCopy {
+    /// Its compose file.
+    pub(crate) file: Option<String>,
+    /// The containers it declares.
+    pub(crate) containers: Vec<String>,
+}
+
 /// What completing a handover left behind.
 pub(crate) struct HandedOver {
+    /// Whether a worker still held the name.
+    pub(crate) from_a_holder: bool,
     /// Calls the replaced worker had not answered when its drain ended.
     pub(crate) unfinished_calls: u64,
     /// Functions the replaced worker served and its replacement had not registered.

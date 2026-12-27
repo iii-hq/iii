@@ -1233,7 +1233,10 @@ impl Daemon {
             )
             .await;
         match moved {
-            Ok(_) => {
+            Ok(moved) => {
+                if moved.from_a_holder {
+                    self.engine.mark_took_over();
+                }
                 self.own_handover().take();
                 true
             }
