@@ -25,6 +25,16 @@ type: "reference"
   before). The engine drops a larger one without buffering it and answers its call with
   `payload_too_large`. Set it on a listener open to the internet. An older engine refuses a config
   that sets it.
+
+  ## The auth function knows the connection's id
+
+  An RBAC auth function receives `connection_id`: the id the connection gets once it is admitted, which
+  the functions it calls see as `caller.worker_id`. So the function that signed a connection in can say
+  later whose connection it was. See
+  [Write the auth function](/next/creating-workers/worker-manager#write-the-auth-function).
+
+  In Rust, `AuthInput` gains a public field: code that builds one with a struct literal adds
+  `connection_id: None`.
 </Update>
 
 <Update label="0.28.1" description="December 22, 2026">

@@ -10,6 +10,13 @@ export type AuthInput = {
   query_params: Record<string, string[]>
   /** IP address of the connecting client. */
   ip_address: string
+  /**
+   * The id the connection gets if it is admitted. Functions it calls see it as
+   * `caller.worker_id`. New for each connection, also after a reconnect. Absent
+   * for a connection that makes no calls (`/otel`), and from an engine that
+   * does not send it.
+   */
+  connection_id?: string
 }
 
 /**

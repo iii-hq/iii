@@ -3084,23 +3084,32 @@ impl Engine {
                 Ok::<_, anyhow::Error>(Arc::<str>::from(ns))
             })
             .transpose()?;
-        let session =
-            match rbac_session::handle_session(peer, Arc::new(self.clone()), config, uri, headers)
-                .await
-            {
-                Ok(session) => session,
-                Err(err) => {
-                    let error_msg = serde_json::json!({
-                        "type": "error",
-                        "error": { "code": err.code, "message": err.message }
-                    });
-                    let _ = ws_tx
-                        .send(WsMessage::Text(error_msg.to_string().into()))
-                        .await;
-                    let _ = ws_tx.send(WsMessage::Close(None)).await;
-                    return Ok(());
-                }
-            };
+        // Made before the sign-in, so that the auth function can tell later
+        // whose connection a `caller.worker_id` is.
+        let connection_id = Uuid::new_v4();
+        let session = match rbac_session::handle_session(
+            peer,
+            Arc::new(self.clone()),
+            config,
+            uri,
+            headers,
+            Some(connection_id),
+        )
+        .await
+        {
+            Ok(session) => session,
+            Err(err) => {
+                let error_msg = serde_json::json!({
+                    "type": "error",
+                    "error": { "code": err.code, "message": err.message }
+                });
+                let _ = ws_tx
+                    .send(WsMessage::Text(error_msg.to_string().into()))
+                    .await;
+                let _ = ws_tx.send(WsMessage::Close(None)).await;
+                return Ok(());
+            }
+        };
 
         // A reattach can retire the previous socket. Check the new declaration
         // before admitting any frames, using this socket's authenticated session.
@@ -3115,6 +3124,7 @@ impl Engine {
         }
         let (tx, mut rx) = mpsc::channel::<Outbound>(64);
         let mut worker = WorkerConnection::with_session(tx.clone(), session);
+        worker.id = connection_id;
         worker.handshake_namespace = handshake_namespace;
         worker.activity = ws_rx.activity();
         let writer_worker = worker.clone();
@@ -3587,7 +3597,8 @@ impl Engine {
 
         // Reuse the worker RBAC gate so OTEL traffic can't bypass auth.
         if let Err(err) =
-            rbac_session::handle_session(peer, Arc::new(self.clone()), config, uri, headers).await
+            rbac_session::handle_session(peer, Arc::new(self.clone()), config, uri, headers, None)
+                .await
         {
             let error_msg = serde_json::json!({
                 "type": "error",

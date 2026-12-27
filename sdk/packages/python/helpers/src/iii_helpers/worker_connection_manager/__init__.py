@@ -23,6 +23,10 @@ class AuthInput(BaseModel):
         query_params: Query parameters from the upgrade URL. Each key maps to
             a list of values to support repeated keys.
         ip_address: IP address of the connecting client.
+        connection_id: The id the connection gets if it is admitted. Functions
+            it calls see it as ``caller.worker_id``. New for each connection,
+            also after a reconnect. ``None`` for a connection that makes no
+            calls (``/otel``), and from an engine that does not send it.
     """
 
     headers: dict[str, str] = Field(description="HTTP headers from the WebSocket upgrade request.")
@@ -30,6 +34,10 @@ class AuthInput(BaseModel):
         description="Query parameters from the upgrade URL. Each key maps to a list of values.",
     )
     ip_address: str = Field(description="IP address of the connecting client.")
+    connection_id: str | None = Field(
+        default=None,
+        description="The id the connection gets if it is admitted, seen as caller.worker_id by the functions it calls.",
+    )
 
 
 class AuthResult(BaseModel):

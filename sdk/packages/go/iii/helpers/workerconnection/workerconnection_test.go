@@ -26,7 +26,7 @@ func TestJSONNamesMatchNode(t *testing.T) {
 		v    any
 		want []string
 	}{
-		{"AuthInput", AuthInput{}, []string{"headers", "query_params", "ip_address"}},
+		{"AuthInput", AuthInput{}, []string{"headers", "query_params", "ip_address", "connection_id"}},
 		{"AuthResult", AuthResult{}, []string{
 			"namespaces", "allowed_functions", "forbidden_functions", "allow_function_registration", "context",
 			"function_registration_prefix",
@@ -48,10 +48,13 @@ func TestJSONNamesMatchNode(t *testing.T) {
 // TestAuthInputDecodesEngineInput decodes the object the engine builds in
 // Session::authenticate (engine/src/workers/worker/rbac_session.rs).
 func TestAuthInputDecodesEngineInput(t *testing.T) {
-	raw := `{"headers":{"authorization":"Bearer t"},"query_params":{"token":["a","b"]},"ip_address":"10.0.0.7"}`
+	raw := `{"headers":{"authorization":"Bearer t"},"query_params":{"token":["a","b"]},"ip_address":"10.0.0.7","connection_id":"c-1"}`
 	var in AuthInput
 	if err := json.Unmarshal([]byte(raw), &in); err != nil {
 		t.Fatalf("unmarshal: %v", err)
+	}
+	if in.ConnectionID != "c-1" {
+		t.Errorf("ConnectionID = %q", in.ConnectionID)
 	}
 	if in.Headers["authorization"] != "Bearer t" {
 		t.Errorf("Headers = %v", in.Headers)

@@ -145,6 +145,7 @@ expose_functions:
 | `headers` | `Record<string, string>` | HTTP headers from the WebSocket upgrade request. |
 | `query_params` | `Record<string, string[]>` | Query parameters. Each key maps to an array of values to support repeated keys. |
 | `ip_address` | string | IP address of the connecting client. |
+| `connection_id` | string or omitted | The id the connection gets if you admit it. Functions it calls see it as `caller.worker_id`, so the auth function can say later whose connection that was. New for each connection, also after a reconnect. Omitted for `/otel`, which makes no calls. |
 
 #### AuthResult
 
