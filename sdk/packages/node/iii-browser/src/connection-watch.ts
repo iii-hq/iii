@@ -54,6 +54,7 @@ export interface WatchedConnection {
 }
 
 type Timer = ReturnType<typeof setTimeout>
+type Question = 'idle' | 'calls'
 
 export class ConnectionWatch {
   private timer?: Timer
@@ -70,8 +71,14 @@ export class ConnectionWatch {
   private answeredHere = false
   /** This engine has answered the question on some connection. */
   private answers = false
-  /** Sockets given up in a row, without an answer in between. */
-  private replaced = 0
+  /** The question that is out, or whose answer hasn't come: with calls waiting or not. */
+  private question?: Question
+  /**
+   * Sockets given up in a row after such a question. Only an answer to the same
+   * kind starts over: a new socket answers its first question in any case, and
+   * a result too large for the time would be cut off again and again.
+   */
+  private replaced = { idle: 0, calls: 0 }
   private stopListening?: () => void
 
   constructor(private readonly connection: WatchedConnection) {}
@@ -110,11 +117,25 @@ export class ConnectionWatch {
     this.closed()
     this.lastHeard = Date.now()
     this.waitForQuiet()
+  }
+
+  /**
+   * The worker has said who it is on the new socket. The first question comes
+   * after that, so its answer also says that the engine has read it.
+   */
+  announced(): void {
+    this.sentCall()
+    if (this.answers) return this.connection.ping()
     this.firstAsk = unref(
       setTimeout(() => {
         if (this.connection.isOpen()) this.connection.ping()
       }, FIRST_ASK_MS),
     )
+  }
+
+  /** Whether this socket has answered: the engine knows who is on it. */
+  isProven(): boolean {
+    return this.answeredHere
   }
 
   closed(): void {
@@ -123,6 +144,7 @@ export class ConnectionWatch {
     this.timer = undefined
     this.callOut = false
     this.asking = false
+    this.question = undefined
     this.heardHere = false
     this.answeredHere = false
   }
@@ -140,7 +162,8 @@ export class ConnectionWatch {
   answered(): void {
     this.answers = true
     this.answeredHere = true
-    this.replaced = 0
+    if (this.question) this.replaced[this.question] = 0
+    this.question = undefined
   }
 
   /** A call that wants a result went out. */
@@ -161,8 +184,10 @@ export class ConnectionWatch {
   private waitForQuiet(): void {
     this.callOut = false
     this.asking = false
-    this.after(this.lastHeard + QUIET_MS - Date.now(), (lateBy) => {
-      if (Date.now() - this.lastHeard < QUIET_MS) this.waitForQuiet()
+    // At most that long, also when the clock was set back meanwhile.
+    this.after(Math.min(QUIET_MS, this.lastHeard + QUIET_MS - Date.now()), (lateBy) => {
+      const quiet = Date.now() - this.lastHeard
+      if (quiet >= 0 && quiet < QUIET_MS) this.waitForQuiet()
       else this.ask(lateBy > ASLEEP_MS)
     })
   }
@@ -178,9 +203,11 @@ export class ConnectionWatch {
   }
 
   private waitForAnswer(cutOff: boolean, pending: number, lateBefore: boolean): void {
-    const patience = this.connection.callsWaiting() && !cutOff ? ANSWER_WITH_CALLS_MS : ANSWER_MS
+    const question: Question = this.connection.callsWaiting() && !cutOff ? 'calls' : 'idle'
+    this.question = question
+    const patience = question === 'calls' ? ANSWER_WITH_CALLS_MS : ANSWER_MS
     const sent = this.connection.sentBytes()
-    this.after(Math.min(patience * 2 ** this.replaced, MAX_ANSWER_MS), (lateBy) => {
+    this.after(Math.min(patience * 2 ** this.replaced[question], MAX_ANSWER_MS), (lateBy) => {
       // The page was busy or asleep: what came meanwhile is read first.
       this.timer = unref(
         setTimeout(() => {
@@ -197,7 +224,7 @@ export class ConnectionWatch {
             this.lastHeard = Date.now()
             return this.waitForQuiet()
           }
-          this.replaced += 1
+          this.replaced[question] += 1
           this.connection.replace()
         }, 0),
       )

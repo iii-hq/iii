@@ -450,9 +450,11 @@ class Sdk implements ISdk {
   private observeQueue: Record<string, unknown>[] = []
   /** Bytes given to any socket of this worker so far. */
   private bytesHandedOver = 0
+  /** `onSocketOpen` ran for the current socket. */
+  private hasOpened = false
   /**
-   * Until then the engine may hold this worker's name for a socket that was
-   * given up before `WorkerRegistered` said who it is now.
+   * Until then the engine may hold this worker's name for a socket that ended
+   * before it was sure that both sides mean the same worker by it.
    */
   private nameMayBeOursUntil = 0
   private readonly watch = new ConnectionWatch({
@@ -2158,7 +2160,6 @@ class Sdk implements ISdk {
    */
   private replaceSocket(): void {
     const wasOpen = this.isOpen()
-    if (wasOpen && !this.registeredOnConnection) this.nameMayBeOursUntil = Date.now() + ENGINE_FREES_NAME_MS
     this.logWarn('The engine does not answer: replacing the connection')
     this.letGoOfSocket()
     // One that never opened waits its turn, as after any failed try.
@@ -2191,6 +2192,8 @@ class Sdk implements ISdk {
       this.ws.onmessage = null
     }
     this.ws = undefined
+    if (this.hasOpened && !this.watch.isProven()) this.nameMayBeOursUntil = Date.now() + ENGINE_FREES_NAME_MS
+    this.hasOpened = false
     this.watch.closed()
     // Local dispatch and the compiled observer sets survive; what was sent on
     // this connection is replayed on the next one.
@@ -2219,6 +2222,7 @@ class Sdk implements ISdk {
     if (this.ws) {
       this.ws.onmessage = this.onMessage.bind(this)
     }
+    this.hasOpened = true
     this.watch.opened()
 
     // Reconnect: present the previous engine-assigned identity BEFORE the
@@ -2271,7 +2275,7 @@ class Sdk implements ISdk {
       }
     }
     // The engine answers the announcement at once, and the queued calls too.
-    this.watch.sentCall()
+    this.watch.announced()
     this.setConnectionState('connected')
   }
 
@@ -2796,7 +2800,10 @@ class Sdk implements ISdk {
 
     if (init.code === WORKER_NAMESPACE_CONFLICT && Date.now() < this.nameMayBeOursUntil) {
       this.logWarn(`Worker "${init.worker_name}" is still held by a connection that was given up. Trying again.`)
+      // The time runs from that connection, not from this refusal.
+      const until = this.nameMayBeOursUntil
       this.letGoOfSocket()
+      this.nameMayBeOursUntil = until
       return
     }
     if (init.code === WORKER_NAMESPACE_CONFLICT) {

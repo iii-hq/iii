@@ -121,11 +121,13 @@ describe('a connection that is dead although its socket is open', () => {
 
     it('in a page out of sight, whose timers are all late', () => {
       show('hidden')
-      for (let n = 0; n < 4; n += 1) {
+      pass(QUIET_MS)
+      expect(pings()).toBe(1)
+      for (let n = 0; n < 3; n += 1) {
+        expect(engine.sockets).toHaveLength(n < 2 ? 1 : 2)
         sleep(60_000)
-        pass(QUIET_MS)
+        pass(ANSWERED)
       }
-      expect(engine.sockets.length).toBeGreaterThan(1)
     })
 
     it('when it never finishes opening, and then waits its turn', () => {
@@ -260,10 +262,36 @@ describe('a connection that is dead although its socket is open', () => {
     pass(1)
     expect(engine.sockets).toHaveLength(3)
 
+    // The first answer of a new socket proves little, one to a real question does.
     open()
     show()
     pass(ANSWERED)
+    expect(engine.sockets).toHaveLength(3)
+    say('pong')
+    show()
+    pass(ANSWERED)
     expect(engine.sockets).toHaveLength(4)
+  })
+
+  it('gives a result that was too large for the time more of it on the next socket', () => {
+    call()
+    pass(UNANSWERED_CALL_MS + ANSWERED_WITH_CALLS)
+    expect(engine.sockets).toHaveLength(2)
+
+    open()
+    call()
+    pass(UNANSWERED_CALL_MS + 2 * ANSWER_WITH_CALLS_MS)
+    expect(engine.sockets).toHaveLength(2)
+    pass(1)
+    expect(engine.sockets).toHaveLength(3)
+  })
+
+  it('still asks after the clock was set back', () => {
+    sleep(-HOUR)
+    say('functionregistered')
+    sleep(-HOUR)
+    pass(2 * QUIET_MS)
+    expect(pings()).toBeGreaterThan(0)
   })
 
   it('makes a pending try at once when the network comes back, and does not count it', async () => {
@@ -310,6 +338,33 @@ describe('a connection that is dead although its socket is open', () => {
       pass(RETRY_MS)
       expect(engine.sockets).toHaveLength(length + 1)
       expect(states).not.toContain('failed')
+    })
+
+    it('also when the browser closed the socket itself', async () => {
+      await sdk.shutdown()
+      sdk = connect()
+      open()
+      engine.socket.simulateClose()
+      pass(RETRY_MS)
+      // It said who it is, and nobody knows whether that arrived.
+      engine.socket.simulateOpen()
+      engine.sendWorkerRegistered('me-again')
+      engine.socket.simulateClose()
+      pass(RETRY_MS)
+      engine.socket.simulateOpen()
+      const { length } = engine.sockets
+      conflict()
+      pass(RETRY_MS)
+      expect(engine.sockets).toHaveLength(length + 1)
+    })
+
+    it('but not for ever, however often it is refused', () => {
+      for (let n = 0; n < 200 && !states.includes('failed'); n += 1) {
+        conflict()
+        pass(RETRY_MS)
+        if (engine.socket.readyState === 0) engine.socket.simulateOpen()
+      }
+      expect(states).toContain('failed')
     })
 
     it('takes no for an answer once the engine has had its time', () => {
