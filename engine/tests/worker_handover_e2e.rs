@@ -1240,6 +1240,15 @@ async fn serves_tick(worker: &mut Client) {
     worker.expect("svc::tick registered", told).await;
 }
 
+/// A report that `svc::tick` ran in the worker that sends it, with input `n`.
+fn ticked(n: u64) -> Value {
+    json!({ "type": "invocationsobserved", "items": [{
+        "function_id": "svc::tick", "invocation_id": Uuid::new_v4().to_string(),
+        "matched": ["ticks"], "status": "success", "input": { "n": n }, "output": {},
+        "started_at_ms": 1_760_350_000_000u64, "duration_ms": 0.25,
+    }] })
+}
+
 /// A call the replaced worker is running may need its private function.
 #[tokio::test]
 async fn a_replaced_worker_still_calls_its_private_functions() {
@@ -1265,12 +1274,62 @@ async fn a_replacement_that_reconnects_loses_no_event_of_the_old_worker() {
         observer.is_some_and(|observer| observer.is_active())
     };
     assert!(eventually(active).await);
-    d.old
-        .send(json!({ "type": "invocationsobserved", "items": [{
-            "function_id": "svc::tick", "invocation_id": Uuid::new_v4().to_string(),
-            "matched": ["ticks"], "status": "success", "input": { "n": 1 }, "output": {},
-            "started_at_ms": 1_760_350_000_000u64, "duration_ms": 0.25,
-        }] }))
-        .await;
+    d.old.send(ticked(1)).await;
     d.watcher.invoked("watcher::on").await;
+}
+
+/// Once its replacement is gone the name is free, and another principal may take it: what the
+/// replaced worker could still do with its functions ends there.
+#[tokio::test]
+async fn a_replaced_worker_has_no_part_in_another_principals_functions() {
+    let rbac = json!({ "auth_function_id": "test::auth", "expose_functions": ["match(\"*\")"] });
+    let t = spawn_engine_with(ObserversConfig::default(), Some(rbac)).await;
+    let trusted = unrestricted_listener(&t).await;
+    in_process(
+        &t.engine,
+        "test::auth",
+        |input| json!({ "context": { "user": input["query_params"]["user"] } }),
+    );
+    let tick = json!({ "type": "registerfunction", "id": "svc::tick", "private": true });
+    let mut supervisor = Client::connect(trusted, "supervisor", true).await;
+    let mut watcher = Client::connect(trusted, "watcher", true).await;
+    watcher.register_function("watcher::on").await;
+    let mut alice = connect_query(&t, "svc", true, "user=alice").await;
+    alice.register_function_with(tick.clone()).await;
+    registered(&t.engine, "default", "svc::tick").await;
+    watcher
+        .observe_active(json!({
+            "type": "observe", "id": "ticks",
+            "source": { "function_id": "svc::tick" }, "target": { "function_id": "watcher::on" },
+        }))
+        .await;
+    let id = opened(&mut supervisor, "svc").await;
+    let mut next = Client::open_query(t.port, "svc", "user=alice").await;
+    next.announce(true).await;
+    next.register_function_with(tick.clone()).await;
+    let completing = complete(&mut supervisor, &id, 0).await;
+    let done = supervisor.result(completing).await;
+    assert_eq!(done["result"]["status"], "completed", "{done}");
+    let gone = next.worker_id;
+    next.disconnect().await;
+    let left = || t.engine.worker_registry.get_worker(&gone).is_none();
+    assert!(eventually(left).await);
+
+    let mut bob = connect_query(&t, "svc", true, "user=bob").await;
+    bob.register_function_with(tick).await;
+    serves_tick(&mut bob).await;
+    let active = || {
+        let observer = t.engine.observers.get("ticks");
+        observer.is_some_and(|observer| observer.is_active())
+    };
+    assert!(eventually(active).await);
+
+    // Its report is read before its call, which is answered: bob's comes after.
+    alice.send(ticked(1)).await;
+    let call = alice.call("svc::tick", json!({})).await;
+    let answer = alice.result(call).await;
+    assert_eq!(answer["error"]["code"], "FORBIDDEN", "{answer}");
+    bob.send(ticked(2)).await;
+    let event = watcher.invoked("watcher::on").await;
+    assert_eq!(event["data"]["input"]["n"], 2, "{event}");
 }
