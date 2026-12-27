@@ -579,6 +579,19 @@ impl WorkerConnection {
         }
     }
 
+    /// Notes that the engine refused this worker `function`, which the worker in `served_by`
+    /// serves, or with `None` that it no longer does.
+    pub(crate) fn note_refused(&self, function: &str, served_by: Option<Option<String>>) {
+        let mut refused = self
+            .refused_functions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        refused.retain(|(name, _)| name != function);
+        if let Some(owner) = served_by {
+            refused.push((function.to_string(), owner));
+        }
+    }
+
     pub async fn function_count(&self) -> usize {
         let regular = self.function_ids.read().await.len();
         let external = self.external_function_ids.read().await.len();

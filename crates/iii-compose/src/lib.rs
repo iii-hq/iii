@@ -830,11 +830,18 @@ async fn serve_daemon(
     let own_handover = match start.as_ref().zip(token.as_deref()) {
         Some((project, token)) => {
             let wait = project.startup_timeout;
+            let file = config::ComposeFile::load(&project.file)?;
+            let project_namespace = namespace::project_namespace(
+                project_namespace_override.as_deref(),
+                file.namespace.as_deref(),
+            );
             match shutdown
                 .clone()
                 .run(daemon::open_own_handover(
                     &engine_url,
                     &daemon_namespace,
+                    &project_namespace,
+                    &file,
                     wait,
                     token,
                 ))
@@ -1234,7 +1241,8 @@ async fn serve_daemon(
                 return Err(error);
             }
             Ok(Some(result)) => {
-                took_over = project.take_over.is_some();
+                // With nothing taken over it was a plain `--up`.
+                took_over = project.take_over.is_some() && daemon.engine().holds_handover();
                 ready_in_up = engine_update::ready_in(&result);
                 project.progress.finish(true, "Ready");
                 report_up(
@@ -1283,7 +1291,7 @@ async fn serve_daemon(
     // two operations' cursor movement.
     remote::register_mutations(&daemon);
     // The last name to move, so `compose::*` answers from the copy running the project.
-    daemon.take_own_name_over().await;
+    let _ = shutdown.clone().run(daemon.take_own_name_over()).await;
 
     // Serve until asked to stop, or until the engine refuses this identity.
     //

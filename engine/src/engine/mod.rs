@@ -2560,11 +2560,7 @@ impl Engine {
                     let owner = Uuid::parse_str(&conflict.owner_worker_id)
                         .ok()
                         .and_then(|owner| self.worker_registry.get_worker_name(&owner));
-                    worker
-                        .refused_functions
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push((conflict.name.clone(), owner));
+                    worker.note_refused(&conflict.name, Some(owner));
                     // Unlike a worker-name conflict, this costs the worker one
                     // function, not its connection: the rest of its exports are
                     // still valid, so it stays connected and serving them.
@@ -2581,6 +2577,8 @@ impl Engine {
                     .await;
                     return Ok(());
                 }
+
+                worker.note_refused(&reg_id, None);
 
                 #[cfg(test)]
                 if let Some((id, resume)) = &self.pause_after_claim

@@ -165,9 +165,8 @@ iii compose --up --take-over --leave-running http --engine ws://127.0.0.1:49134
 It is replaced on the engine like the others, but its old process runs until the first copy is
 stopped. Stop the first copy as soon as your traffic has moved. A name that is not in the compose
 file is refused before anything starts. If the first copy does not stop a worker, Compose says so
-and carries on, and the first copy stops it when you stop that copy. While the first copy still runs
-a replaced process, stopping the second one leaves that name unserved, and another start fails with
-`CONTAINER_NAME_TAKEN` until the first copy is stopped.
+and carries on, and the first copy stops it when you stop that copy. A replaced process never gets
+its name back: once you stop the second copy, nobody serves that name until you start another.
 
 Until step 2 starts, the second copy takes nothing the first may still need. A worker of the first
 copy that loses its connection or restarts gets its name back as usual, and is the one replaced.
@@ -192,7 +191,10 @@ Past step 1 there is no way back. Compose tries a worker that fails to move twic
 worker still does not move, Compose says `TAKE_OVER_INCOMPLETE` and names it, keeps running what it took, and
 exits with an error once it is stopped. Check those workers before you stop the first copy.
 
-With no copy running, `--take-over` is a plain `--up`.
+With no copy running, `--take-over` is a plain `--up`. That includes a daemon in the same namespace
+that runs other projects and none with a worker of this one: the start fails with
+`DAEMON_ALREADY_SERVING`, and that daemon keeps its name. A daemon that runs several projects gives
+its name up for all of them, so `compose::*` no longer reaches the others: give each its own `-n`.
 
 Before you use it:
 
@@ -221,9 +223,11 @@ Before you use it:
   and nothing moves. A worker started by a take-over lists no `isolation` of its own.
 - The first copy stops what was replaced if it loses the engine after it was taken over. It does not
   connect again, so what it still runs is no longer restarted.
-- A second copy that is killed with `SIGKILL` during step 1 leaves its configuration values in
-  place of the first copy's, in memory only. `compose::restart` of a worker on the first copy
-  writes that copy's values again.
+- A configuration that the running copy had no value for keeps the one the second copy wrote, also
+  when nothing moves: the engine has no way to remove an entry.
+- A second copy that loses the engine for good, or is killed with `SIGKILL`, during step 1 leaves
+  its configuration values in place of the first copy's, in memory only. `compose::restart` of a
+  worker on the first copy writes that copy's values again.
 - A worker that runs in a VM cannot run twice. Neither can any worker on an engine without
   `engine::workers::handover`, or behind a listener whose `rbac` does not expose it. Compose says
   what it is waiting for, waits up to `startup_timeout` for the running copy to be stopped, and then
@@ -1467,8 +1471,9 @@ writes what it answers:
 { "value": { "host": "0.0.0.0", "port": 3111 } }
 ```
 
-It answers every entry, those it has nothing to say about with the value as it came. If it fails or
-answers no `value`, the worker does not start (`CONFIG_FETCH_FAILED`).
+It answers every entry, those it has nothing to say about with the value as it came. It is not asked
+about a worker without a value. If it fails, or answers no `value` or a null one, the worker does not
+start (`CONFIG_FETCH_FAILED`).
 
 ### Readable configuration names and migration
 

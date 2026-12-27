@@ -839,7 +839,7 @@ async fn a_replacement_takes_no_name_from_another_principal() {
     );
     let mut supervisor = Client::connect(trusted, "supervisor", true).await;
     let alice = connect_query(&t, "svc", true, "user=alice").await;
-    let id = opened_for_next(&mut supervisor).await;
+    let id = opened(&mut supervisor, "svc").await;
     let next = Client::open_query(t.port, "svc", "user=alice").await;
     let mut next = replaces(next, "svc").await;
     next.register_function("svc::run").await;
@@ -1376,4 +1376,39 @@ async fn a_replaced_worker_has_no_part_in_another_principals_functions() {
     bob.send(ticked(2)).await;
     let event = watcher.invoked("watcher::on").await;
     assert_eq!(event["data"]["input"]["n"], 2, "{event}");
+}
+
+/// A worker is listed with each function it was refused once, and no more once it serves it.
+#[tokio::test]
+async fn a_refused_function_is_listed_until_it_is_served() {
+    let t = engine().await;
+    let mut supervisor = connect(&t, "supervisor", true).await;
+    let mut other = connect(&t, "other", true).await;
+    other.register_function("shared::run").await;
+    registered(&t.engine, "default", "shared::run").await;
+    let mut svc = connect(&t, "svc", true).await;
+    assert!(eventually(|| holds_name(&t, &svc)).await);
+    for _ in 0..3 {
+        svc.register_function("shared::run").await;
+    }
+    let mut refused = async || {
+        let asked = supervisor.call("engine::workers::list", json!({})).await;
+        let answer = supervisor.result(asked).await;
+        let workers = answer["result"]["workers"].as_array().unwrap();
+        let svc = workers.iter().find(|worker| worker["name"] == "svc");
+        svc.unwrap()["refused_functions"].clone()
+    };
+    while refused().await == Value::Null {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let listed = refused().await;
+    assert_eq!(listed.as_array().map(Vec::len), Some(1), "{listed}");
+    let gone = other.worker_id;
+    other.disconnect().await;
+    let left = || t.engine.worker_registry.get_worker(&gone).is_none();
+    assert!(eventually(left).await);
+    svc.register_function("shared::run").await;
+    registered(&t.engine, "default", "shared::run").await;
+    assert_eq!(refused().await, Value::Null);
 }

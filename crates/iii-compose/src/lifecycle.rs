@@ -854,8 +854,14 @@ async fn conflicts(
     if !ctx.engine.holds_handover() {
         return None;
     }
-    let peers = match ctx.engine.peer_containers(ctx.project_namespace).await {
+    let peers = match ctx
+        .engine
+        .peer_containers(ctx.project_namespace, ctx.file)
+        .await
+    {
         Ok(peers) => peers,
+        // Stopped meanwhile, as a worker that cannot be handed over asks for.
+        Err(_) if running_copy_left(ctx, take_over).await => return None,
         Err(error) => {
             let key = started.first()?.clone();
             let error = ComposeError::TakeOverUnchecked {
@@ -871,17 +877,25 @@ async fn conflicts(
     let mut ready = BTreeMap::new();
     for key in started {
         let replacement = match (take_over.held.get(key), children.get(key)) {
-            (Some(handover), Some(child)) => ctx
-                .engine
-                .handover_ready(
+            (Some(handover), Some(child)) => {
+                let ready = ctx.engine.handover_ready(
                     &handover.id,
                     key,
                     child,
                     ctx.file.stop_timeout,
                     ctx.logs.dir(),
-                )
-                .await
-                .unwrap_or_default(),
+                );
+                match ready.await {
+                    Ok(replacement) => replacement,
+                    // It was ready and died since: nothing has moved yet, so nothing does.
+                    Err(error @ ComposeError::ChildExitedBeforeReady { .. })
+                        if is_required(ctx.file, key) =>
+                    {
+                        return Some((key.clone(), error));
+                    }
+                    Err(_) => Replacement::default(),
+                }
+            }
             _ => Replacement {
                 contested: ctx
                     .engine
@@ -926,6 +940,23 @@ async fn conflicts(
         }
     }
     None
+}
+
+/// Whether the copy being taken over is gone: no daemon answers for it, and none of the workers it
+/// was to hand over is there. One that was killed leaves its workers behind.
+async fn running_copy_left(ctx: &LifecycleCtx<'_>, take_over: &TakeOver) -> bool {
+    let gone = async |namespace: &str, name: &str| {
+        matches!(ctx.engine.is_registered(namespace, name).await, Ok(false))
+    };
+    if !gone(ctx.compose_namespace, crate::daemon::DAEMON_WORKER_NAME).await {
+        return false;
+    }
+    for key in take_over.held.keys() {
+        if !gone(ctx.project_namespace, key).await {
+            return false;
+        }
+    }
+    true
 }
 
 /// What an `up` whose start was cut short comes to: cancelled, or, in a take-over that lost the
@@ -2344,7 +2375,9 @@ impl Retire {
         // A connection of its own: this daemon answers some of `compose::*` itself by now.
         let name = format!("compose-take-over:{}", uuid::Uuid::new_v4().simple());
         let client = EngineClient::connect(ctx.engine_url, &name, ctx.compose_namespace);
-        let file = client.peer_project_file(ctx.project_namespace).await;
+        let file = client
+            .peer_project_file(ctx.project_namespace, ctx.file)
+            .await;
         Self {
             client: std::sync::Arc::new(client),
             file,
@@ -2814,6 +2847,17 @@ async fn rollback(
         engine: helper.as_ref().unwrap_or(ctx.engine),
         ..*ctx
     };
+    // Waited for once, and not by each call.
+    if !take_over.configured.is_empty() && !engine_answers(ctx.engine).await {
+        report::daemon_line(
+            "the engine does not answer: if it still runs, the workers' configuration is what this              copy wrote until `compose::restart` in the other one",
+            true,
+        );
+        if let Some(helper) = helper {
+            helper.shutdown().await;
+        }
+        return;
+    }
     take_over.cancel(ctx).await;
     for key in take_over.configured.keys() {
         take_over.restore(ctx, key).await;
@@ -2821,6 +2865,18 @@ async fn rollback(
     if let Some(helper) = helper {
         helper.shutdown().await;
     }
+}
+
+/// Whether `engine` is connected, or is within a few seconds.
+async fn engine_answers(engine: &EngineClient) -> bool {
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    while !engine.is_connected() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    true
 }
 
 /// The configuration identity is always delivered, even before first registration.

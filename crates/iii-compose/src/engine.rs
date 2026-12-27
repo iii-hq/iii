@@ -22,6 +22,7 @@ use iii_sdk::{IIIClient, InitOptions, protocol::CallRequest, register_worker};
 use serde_json::{Value, json};
 
 use crate::{
+    config::ComposeFile,
     error::{ComposeError, Result},
     lifecycle::Child,
 };
@@ -73,6 +74,8 @@ pub struct EngineClient {
     successor_since: std::sync::atomic::AtomicU64,
     /// `(namespace, name)` of the workers the successor had taken when it showed.
     taken: std::sync::Mutex<std::collections::BTreeSet<(String, String)>>,
+    /// The connections a handover of this copy gave a name to.
+    own_replacements: std::sync::Mutex<std::collections::BTreeSet<String>>,
     /// The engine was lost while a take-over had nothing moved yet: what was started for it
     /// is stopped at once.
     lost: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -163,6 +166,7 @@ impl EngineClient {
             description: String::new(),
             successor_since: Default::default(),
             taken: Default::default(),
+            own_replacements: Default::default(),
             lost: Default::default(),
             lost_signal: Default::default(),
             handed: Default::default(),
@@ -216,6 +220,7 @@ impl EngineClient {
             description,
             successor_since: Default::default(),
             taken: Default::default(),
+            own_replacements: Default::default(),
             lost: Default::default(),
             lost_signal: Default::default(),
             handed: Default::default(),
@@ -243,7 +248,7 @@ impl EngineClient {
         if self.is_taken_over() {
             return true;
         }
-        let Ok(workers) = self.worker_entries().await else {
+        let Ok(workers) = self.worker_entries_now().await else {
             return false;
         };
         let daemons = || {
@@ -256,9 +261,13 @@ impl EngineClient {
         else {
             return false;
         };
+        // One that came back while the other copy prepared is the later of the two, and is marked
+        // once its name moves.
+        let replaced = own["replaced"] == true;
         let successor = daemons()
+            .filter(|worker| worker["id"] != own["id"])
+            .filter(|worker| since(worker) > since(own) || (replaced && worker["replaced"] != true))
             .map(since)
-            .filter(|connected| *connected > since(own))
             .min();
         let Some(successor) = successor else {
             return false;
@@ -299,7 +308,7 @@ impl EngineClient {
         let since = self
             .successor_since
             .load(std::sync::atomic::Ordering::SeqCst);
-        let workers = self.worker_entries().await.ok()?;
+        let workers = self.worker_entries_now().await.ok()?;
         Some(workers.iter().any(|worker| {
             worker["name"] == container
                 && worker["namespace"] == namespace
@@ -313,22 +322,30 @@ impl EngineClient {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    fn own_replacements(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeSet<String>> {
+        self.own_replacements
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Whether the successor had taken `container`'s name when it showed.
     pub(crate) fn was_taken(&self, namespace: &str, container: &str) -> bool {
         self.taken()
             .contains(&(namespace.to_string(), container.to_string()))
     }
 
-    /// Whether a handover gave `container`'s name to a worker that is connected. Looked at twice,
-    /// apart: a process that has just exited may still be listed.
+    /// Whether a handover gave `container`'s name to a worker that is connected and that this copy
+    /// did not start. Looked at twice, apart: a process that has just exited may still be listed.
     pub(crate) async fn name_was_handed_on(&self, namespace: &str, container: &str) -> bool {
+        let own = self.own_replacements().clone();
         let listed = async || {
-            self.worker_entries().await.is_ok_and(|workers| {
+            self.worker_entries_now().await.is_ok_and(|workers| {
                 workers.iter().any(|worker| {
                     worker["name"] == container
                         && worker["namespace"] == namespace
                         && worker["took_over"] == true
                         && worker["replaced"] != true
+                        && !worker["id"].as_str().is_some_and(|id| own.contains(id))
                 })
             })
         };
@@ -382,8 +399,9 @@ impl EngineClient {
         }
     }
 
-    /// The project of `namespace` as the daemon that answers `compose::list` has it.
-    async fn peer_project(&self, namespace: &str) -> Result<Option<Value>> {
+    /// The copy of `file`'s project, in `namespace`, that the daemon answering `compose::list`
+    /// runs.
+    async fn peer_project(&self, namespace: &str, file: &ComposeFile) -> Result<Option<Value>> {
         let listed = self
             .call_daemon(
                 "compose::list",
@@ -391,31 +409,49 @@ impl EngineClient {
                 Duration::from_millis(CALL_TIMEOUT_MS),
             )
             .await?;
-        Ok(listed["projects"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|project| project["namespace"] == namespace)
-            .cloned())
+        Ok(running_copy(&listed, namespace, file).cloned())
     }
 
-    /// The compose file the daemon being taken over has for the project of `namespace`.
-    pub(crate) async fn peer_project_file(&self, namespace: &str) -> Option<String> {
-        let project = self.peer_project(namespace).await.ok()??;
+    /// The compose file the daemon being taken over has for `file`'s project.
+    pub(crate) async fn peer_project_file(
+        &self,
+        namespace: &str,
+        file: &ComposeFile,
+    ) -> Option<String> {
+        let project = self.peer_project(namespace, file).await.ok()??;
         Some(project["file"].as_str()?.to_string())
     }
 
-    /// The containers that daemon declares for the project of `namespace`.
-    pub(crate) async fn peer_containers(&self, namespace: &str) -> Result<Vec<String>> {
-        let project = self.peer_project(namespace).await?;
-        let containers = project
-            .as_ref()
-            .and_then(|project| project["containers"].as_array());
-        Ok(containers
-            .into_iter()
-            .flatten()
-            .filter_map(|container| Some(container["container"].as_str()?.to_string()))
-            .collect())
+    /// The containers that daemon declares for `file`'s project.
+    pub(crate) async fn peer_containers(
+        &self,
+        namespace: &str,
+        file: &ComposeFile,
+    ) -> Result<Vec<String>> {
+        let project = self.peer_project(namespace, file).await?;
+        Ok(project.as_ref().map(containers_of).unwrap_or_default())
+    }
+
+    /// Whether the daemon here runs projects and none is a copy of `file`'s: its name is not one
+    /// to take over. `false` when it does not say.
+    pub(crate) async fn runs_only_other_projects(
+        &self,
+        namespace: &str,
+        file: &ComposeFile,
+    ) -> bool {
+        let listed = self
+            .call_daemon(
+                "compose::list",
+                json!({}),
+                Duration::from_millis(CALL_TIMEOUT_MS),
+            )
+            .await;
+        listed.is_ok_and(|listed| {
+            listed["projects"]
+                .as_array()
+                .is_some_and(|projects| !projects.is_empty())
+                && running_copy(&listed, namespace, file).is_none()
+        })
     }
 
     /// `compose::down-alone`, on the daemon that holds the name `compose` here.
@@ -649,6 +685,8 @@ impl EngineClient {
         let value = answer
             .get_mut("value")
             .map(Value::take)
+            // A null would leave both copies without a configuration.
+            .filter(|value| !value.is_null())
             .ok_or_else(|| failed("answered no `value`".into()))?;
         serde_yaml::to_value(value).map_err(|err| failed(format!("answered: {err}")))
     }
@@ -1016,6 +1054,9 @@ impl EngineClient {
                 log_dir,
             )
             .await?;
+        if let Some(worker) = answer["worker_id"].as_str() {
+            self.own_replacements().insert(worker.to_string());
+        }
         Ok(HandedOver {
             unfinished_calls: answer["unfinished_calls"].as_u64().unwrap_or_default(),
             functions_left_out: answer["functions_left_out"]
@@ -1232,6 +1273,24 @@ impl EngineClient {
             .collect())
     }
 
+    /// [`Self::worker_entries`] for what supervision asks: an error at once when the engine is
+    /// away, or goes away meanwhile, so that no tick waits for it.
+    async fn worker_entries_now(&self) -> Result<Vec<Value>> {
+        let away = async {
+            while self.is_connected() {
+                tokio::time::sleep(READINESS_POLL_INTERVAL).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            () = away => Err(ComposeError::EngineCallFailed {
+                function: "engine::workers::list".to_string(),
+                message: "the engine is away".to_string(),
+            }),
+            entries = self.worker_entries() => entries,
+        }
+    }
+
     /// The entries of `engine::workers::list`.
     async fn worker_entries(&self) -> Result<Vec<Value>> {
         let mut response = self
@@ -1330,6 +1389,32 @@ async fn drop_lost(
     signal.cancel();
     // Well inside the SDK's wait before it dials again.
     client.shutdown_async().await;
+}
+
+fn containers_of(project: &Value) -> Vec<String> {
+    project["containers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|container| Some(container["container"].as_str()?.to_string()))
+        .collect()
+}
+
+/// The project in the answer of `compose::list` that is a copy of `file`'s: one of `namespace`
+/// with a container of the same name, the one with the most of them when a daemon runs several
+/// there.
+fn running_copy<'a>(listed: &'a Value, namespace: &str, file: &ComposeFile) -> Option<&'a Value> {
+    let shared = |project: &Value| {
+        containers_of(project)
+            .iter()
+            .filter(|container| file.containers.contains_key(*container))
+            .count()
+    };
+    listed["projects"]
+        .as_array()?
+        .iter()
+        .filter(|project| project["namespace"] == namespace && shared(project) > 0)
+        .max_by_key(|project| shared(project))
 }
 
 fn contested_functions(listed: &Value) -> Vec<(String, Option<String>)> {

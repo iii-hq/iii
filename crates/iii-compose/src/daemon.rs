@@ -3679,14 +3679,17 @@ impl Daemon {
         self.shutdown.cancel();
         self.operations.cancel_all().await;
         self.stop_supervisor().await;
+        // Not moved yet: a take-over that failed leaves the other daemon as it was. Before the
+        // projects, whose shutdown ends the connection, and not at all without one.
+        let own_handover = self.own_handover().take();
+        if let Some((handover, _)) = own_handover
+            && self.engine.is_connected()
+        {
+            self.engine.cancel_handover(&handover).await;
+        }
         let projects: Vec<Arc<Project>> = self.loaded().await;
         for project in projects {
             project.shutdown().await;
-        }
-        // Not moved yet: a take-over that failed leaves the other daemon as it was.
-        let own_handover = self.own_handover().take();
-        if let Some((handover, _)) = own_handover {
-            self.engine.cancel_handover(&handover).await;
         }
         self.engine.shutdown().await;
     }
@@ -3746,9 +3749,15 @@ impl Daemon {
                 // Noticed here too, before anything exits: once the later copy is gone,
                 // nothing would show it any more.
                 ticks = ticks.wrapping_add(1);
-                if ticks.is_multiple_of(TAKEN_OVER_CHECK_EVERY) && !daemon.loaded().await.is_empty()
+                if ticks.is_multiple_of(TAKEN_OVER_CHECK_EVERY)
+                    && !daemon.loaded().await.is_empty()
+                    && shutdown
+                        .clone()
+                        .run(daemon.engine.check_taken_over(DAEMON_WORKER_NAME))
+                        .await
+                        .is_none()
                 {
-                    daemon.engine.check_taken_over(DAEMON_WORKER_NAME).await;
+                    return;
                 }
 
                 let connected = daemon.engine.is_connected();
@@ -3943,17 +3952,36 @@ const OWN_HANDOVER_WAIT: Duration = Duration::from_secs(30);
 const OWN_HANDOVER_RETRY: Duration = Duration::from_secs(5);
 
 /// Opens the handover of the daemon name `compose` in `namespace`, for a daemon about to connect
-/// with `--take-over`. `None` when nobody holds the name, or after waiting up to `wait` for the
-/// holder to leave an engine that cannot hand it over.
+/// with `--take-over`. `None` when nobody holds the name, when its holder runs other projects and
+/// no copy of `file`'s, or after waiting up to `wait` for the holder to leave an engine that
+/// cannot hand it over.
 pub(crate) async fn open_own_handover(
     engine_url: &str,
     namespace: &str,
+    project_namespace: &str,
+    file: &ComposeFile,
     wait: Duration,
     token: &str,
 ) -> Option<String> {
     // Under a name of its own: the daemon's is what is being handed over.
     let name = format!("compose-take-over:{}", uuid::Uuid::new_v4().simple());
     let engine = EngineClient::connect(engine_url, &name, namespace);
+    if engine
+        .is_registered(namespace, DAEMON_WORKER_NAME)
+        .await
+        .unwrap_or(false)
+        && engine
+            .runs_only_other_projects(project_namespace, file)
+            .await
+    {
+        // The engine refuses this daemon the name, as it does to any `--up`.
+        crate::report::daemon_line(
+            "the compose daemon that is running has no copy of this project to take over",
+            true,
+        );
+        engine.shutdown().await;
+        return None;
+    }
     let handover = match engine
         .open_handover_as(namespace, DAEMON_WORKER_NAME, token)
         .await
