@@ -17,6 +17,14 @@ type: "reference"
   and restart the project. It resolves through the same steps as the update, then writes,
   downloads, and restarts nothing. See
   [Checking an update](/next/using-iii/compose#checking-an-update).
+
+  ## A listener can limit the size of the messages it accepts
+
+  `iii-worker-manager` takes `max_message_bytes`: the largest JSON message, in bytes, a worker may send
+  on that listener, from `65536` to `67108864` (64 MiB, the default and what every listener accepted
+  before). The engine drops a larger one without buffering it and answers its call with
+  `payload_too_large`. Set it on a listener open to the internet. An older engine refuses a config
+  that sets it.
 </Update>
 
 <Update label="0.28.1" description="December 22, 2026">
