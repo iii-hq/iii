@@ -20,24 +20,25 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
 };
 
+use once_cell::sync::Lazy;
 use regex::{NoExpand, Regex, RegexBuilder};
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use super::posthog::{EMAIL_PATTERN, PostHogClient};
+use super::posthog::PostHogClient;
 use crate::{
     engine::{Engine, EngineTrait, Handler, RegisterFunctionRequest},
     function::FunctionResult,
 };
 
 pub const SENT_FN_ID: &str = "iii-telemetry::sent";
-const DESCRIPTION: &str = "The anonymous usage events this engine sent to iii since it started or \
-     its telemetry settings last changed, newest first and at most 20, with every property as it \
-     was sent (an email address is replaced). Events from the console in the browser and from \
-     other `iii` commands are not included. With usage telemetry off, `enabled` is false and \
-     `events` is empty. The answer names every function in the project, also those a listener with \
-     limited rights hides from its sessions, so do not expose it on such a listener.";
+const DESCRIPTION: &str = "The anonymous usage events this engine sent to iii since it started, \
+     newest first and at most 20, with every property as it was sent (an email address is \
+     replaced). Events from the console in the browser and from other `iii` commands are not \
+     included. With usage telemetry off, `enabled` is false and `events` is empty. The answer names \
+     every function in the project, also those a listener with limited rights hides from its \
+     sessions, so do not expose it on such a listener.";
 
 /// Events kept.
 const KEPT: usize = 20;
@@ -46,6 +47,15 @@ const KEPT: usize = 20;
 /// of functions stays far below this.
 const MAX_BYTES: usize = 1024 * 1024;
 const EMAIL_PLACEHOLDER: &str = "<email address>";
+
+/// Text with the shape of an address, in letters of any script. The last part
+/// of the domain begins with a letter, so `package@1.2.3` is none.
+static ADDRESS: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"[\p{L}\p{M}\p{N}._%+\-/'!#$&*=?^`{|}~]+@[\p{L}\p{M}\p{N}-]+(?:\.[\p{L}\p{M}\p{N}-]+)*\.\p{L}[\p{L}\p{M}\p{N}-]+",
+    )
+    .expect("the address pattern is a literal and compiles")
+});
 
 /// One event as it left.
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
@@ -78,11 +88,10 @@ pub struct SentLog(Mutex<VecDeque<SentEvent>>);
 
 impl SentLog {
     pub(super) fn record(&self, mut event: SentEvent) {
-        let bytes = event.properties.to_string().len();
-        if bytes > MAX_BYTES {
-            event.properties = json!(format!("not kept: {bytes} bytes"));
-        }
+        // Again after: what stands in for an address can be longer than it.
+        cap(&mut event.properties);
         hide_email(&mut event.properties);
+        cap(&mut event.properties);
         let mut events = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if events.len() == KEPT {
             events.pop_front();
@@ -96,9 +105,17 @@ impl SentLog {
     }
 }
 
-/// Replace every address in the event, in values and in keys: whatever has the
-/// shape of one, and the text of `email` and `$set.email` in any letter case,
-/// which also finds an address the pattern does not know.
+/// A note with the size in place of properties over [`MAX_BYTES`].
+fn cap(properties: &mut Value) {
+    let bytes = properties.to_string().len();
+    if bytes > MAX_BYTES {
+        *properties = json!(format!("not kept: {bytes} bytes"));
+    }
+}
+
+/// Replace the addresses in the event, in values and in keys: whatever has the
+/// usual shape of one, and the text of `email` and `$set.email` in any letter case,
+/// which also finds an address of another shape.
 fn hide_email(properties: &mut Value) {
     let typed: Vec<Regex> = ["/email", "/$set/email"]
         .iter()
@@ -113,9 +130,9 @@ fn hide_email(properties: &mut Value) {
         })
         .collect();
     replace_text(properties, &|text: &str| {
-        typed
-            .iter()
-            .chain([&*EMAIL_PATTERN])
+        // The shape first: a typed address can be the end of a longer one.
+        std::iter::once(&*ADDRESS)
+            .chain(&typed)
             .fold(text.to_string(), |text, address| {
                 address
                     .replace_all(&text, NoExpand(EMAIL_PLACEHOLDER))
@@ -131,13 +148,19 @@ fn replace_text(value: &mut Value, replace: &impl Fn(&str) -> String) {
             .iter_mut()
             .for_each(|item| replace_text(item, replace)),
         Value::Object(fields) => {
-            *fields = std::mem::take(fields)
-                .into_iter()
-                .map(|(key, mut field)| {
-                    replace_text(&mut field, replace);
-                    (replace(&key), field)
-                })
-                .collect();
+            let mut taken = 1;
+            for (key, mut field) in std::mem::take(fields) {
+                replace_text(&mut field, replace);
+                // Two addresses become the same key: the second is numbered,
+                // so its value isn't lost.
+                let shown = replace(&key);
+                let mut key = shown.clone();
+                while fields.contains_key(&key) {
+                    taken += 1;
+                    key = format!("{shown} {taken}");
+                }
+                fields.insert(key, field);
+            }
         }
         _ => {}
     }
@@ -233,10 +256,49 @@ mod tests {
     }
 
     #[test]
-    fn a_typed_address_the_pattern_does_not_know_is_replaced_too() {
+    fn an_address_in_letters_of_any_script_is_replaced_at_any_depth() {
         assert_eq!(
-            kept(json!({ "email": "jörg@bücher.example", "source": "JÖRG@bücher.example" })),
-            json!({ "email": EMAIL_PLACEHOLDER, "source": EMAIL_PLACEHOLDER })
+            kept(
+                json!({ "nested": { "email": "jörg@bücher.example" }, "text": "из почта@пример.рф!" })
+            ),
+            json!({
+                "nested": { "email": EMAIL_PLACEHOLDER },
+                "text": format!("из {EMAIL_PLACEHOLDER}!"),
+            })
+        );
+    }
+
+    #[test]
+    fn a_typed_address_of_another_shape_is_replaced_too() {
+        assert_eq!(
+            kept(json!({ "email": "a@10.0.0.1", "source": "typed A@10.0.0.1" })),
+            json!({ "email": EMAIL_PLACEHOLDER, "source": format!("typed {EMAIL_PLACEHOLDER}") })
+        );
+    }
+
+    #[test]
+    fn an_address_that_holds_the_typed_one_is_replaced_whole() {
+        assert_eq!(
+            kept(json!({ "email": "smith@x.co", "source": "john.smith@x.co, smith@x.com" })),
+            json!({
+                "email": EMAIL_PLACEHOLDER,
+                "source": format!("{EMAIL_PLACEHOLDER}, {EMAIL_PLACEHOLDER}"),
+            })
+        );
+    }
+
+    #[test]
+    fn a_package_with_its_version_is_no_address() {
+        let properties =
+            json!({ "worker_names": ["codex-acp@2.13.0", "@scope/name@1.2.3-beta.1"] });
+        assert_eq!(kept(properties.clone()), properties);
+    }
+
+    #[test]
+    fn addresses_as_keys_keep_their_values() {
+        assert_eq!(
+            kept(json!({ EMAIL_PLACEHOLDER: 1, "a@example.com": 2, "b@example.com": 3 })),
+            json!({ EMAIL_PLACEHOLDER: 1, "<email address> 2": 2, "<email address> 3": 3 })
         );
     }
 
@@ -248,11 +310,15 @@ mod tests {
 
     #[test]
     fn a_huge_event_is_not_kept_whole() {
-        let properties = kept(json!({ "step_title": "x".repeat(MAX_BYTES) }));
-        let note = properties
-            .as_str()
-            .expect("a note in place of the properties");
-        assert!(note.starts_with("not kept: "), "{note}");
+        // The second one grows past the limit as its addresses are replaced.
+        for text in ["x".repeat(MAX_BYTES), "a@b.co ".repeat(MAX_BYTES / 8)] {
+            let properties = kept(json!({ "step_title": text }));
+            let note = properties.as_str().unwrap_or_default();
+            assert!(
+                note.starts_with("not kept: "),
+                "a note in place of the properties"
+            );
+        }
     }
 
     #[tokio::test]
