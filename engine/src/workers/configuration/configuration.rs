@@ -316,7 +316,7 @@ fn store_error_to_failure(err: StoreError) -> ErrorBody {
         StoreError::InvalidId(_) => "INVALID_ID",
         StoreError::SchemaInvalid(_) => "SCHEMA_INVALID",
         StoreError::SchemaUnavailable(_) => "SCHEMA_UNAVAILABLE",
-        StoreError::ValueChanged(_) => VALUE_CHANGED,
+        StoreError::ValueChanged { .. } => VALUE_CHANGED,
         StoreError::ExpectedUnsupported => EXPECTED_UNSUPPORTED,
         StoreError::Adapter(_) => "ADAPTER_ERROR",
     };
@@ -476,7 +476,19 @@ impl ConfigurationWorker {
         };
         let outcome = match result {
             Ok(o) => o,
-            Err(err) => return FunctionResult::Failure(store_error_to_failure(err)),
+            Err(err) => {
+                // The refused save changed nothing, but it brought a change here
+                // that no event had told of.
+                if let StoreError::ValueChanged {
+                    adopted: Some(entry),
+                    ..
+                } = &err
+                {
+                    let event = entry_to_event(entry, ConfigurationEventType::Updated);
+                    self.fan_out(event).await;
+                }
+                return FunctionResult::Failure(store_error_to_failure(err));
+            }
         };
 
         let event = entry_to_event(&outcome.entry, ConfigurationEventType::Updated);

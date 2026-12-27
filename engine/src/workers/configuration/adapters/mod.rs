@@ -37,6 +37,15 @@ pub struct SetOutcome {
     pub old_value: Option<Value>,
 }
 
+/// A write that is stored, but whose entry could not be read back. The store
+/// takes the value over into the entry it knows.
+#[derive(Debug, thiserror::Error)]
+#[error("the value was saved, but its entry could not be read back")]
+pub struct SavedUnread {
+    pub new_value: Value,
+    pub old_value: Option<Value>,
+}
+
 /// Why [`ConfigurationAdapter::set_expected`] saved nothing.
 #[derive(Debug, thiserror::Error)]
 pub enum ExpectedError {

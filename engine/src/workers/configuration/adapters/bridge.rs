@@ -23,7 +23,7 @@ use crate::observer::events::CONFIGURATION_ON_UPDATED;
 use crate::protocol::DEFAULT_NAMESPACE;
 use crate::workers::configuration::adapters::{
     AdapterEnsureOutcome, ConfigurationAdapter, EnsureCandidate, EnsureSupport, ExpectedError,
-    ExternalChange, ExternalChangeSender, RegisterKind, RegisterOutcome, SetOutcome,
+    ExternalChange, ExternalChangeSender, RegisterKind, RegisterOutcome, SavedUnread, SetOutcome,
 };
 use crate::workers::configuration::configuration::{EXPECTED_UNSUPPORTED, VALUE_CHANGED};
 use crate::workers::configuration::registry::{
@@ -70,9 +70,7 @@ impl BridgeAdapter {
         })
     }
 
-    async fn call<I: Serialize>(&self, function_id: &str, input: I) -> anyhow::Result<Value> {
-        let payload =
-            serde_json::to_value(input).map_err(|e| anyhow::anyhow!("encode payload: {}", e))?;
+    async fn call_raw(&self, function_id: &str, payload: Value) -> Result<Value, iii_sdk::Error> {
         self.bridge
             .call(CallRequest {
                 function_id: function_id.to_string(),
@@ -80,6 +78,13 @@ impl BridgeAdapter {
                 action: None,
                 timeout_ms: Some(DEFAULT_TIMEOUT_MS),
             })
+            .await
+    }
+
+    async fn call<I: Serialize>(&self, function_id: &str, input: I) -> anyhow::Result<Value> {
+        let payload =
+            serde_json::to_value(input).map_err(|e| anyhow::anyhow!("encode payload: {}", e))?;
+        self.call_raw(function_id, payload)
             .await
             .map_err(|e| match e {
                 iii_sdk::Error::Remote { ref code, .. } if code == VALUE_CHANGED => {
@@ -116,10 +121,14 @@ impl BridgeAdapter {
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("remote set response missing 'new_value'"))?;
 
-        let mut entry = self
-            .get(id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("remote set succeeded but get returned None"))?;
+        // The value is stored by now: a read that fails must not say otherwise.
+        let Some(mut entry) = self.get(id).await? else {
+            return Err(SavedUnread {
+                new_value,
+                old_value,
+            }
+            .into());
+        };
         entry.value = new_value;
         Ok(SetOutcome { entry, old_value })
     }
@@ -221,12 +230,15 @@ impl ConfigurationAdapter for BridgeAdapter {
         value: Value,
         expected: Value,
     ) -> anyhow::Result<SetOutcome> {
-        let capabilities = self
-            .call(
-                "configuration::migration-capabilities",
-                serde_json::json!({}),
-            )
-            .await?;
+        const CAPABILITIES: &str = "configuration::migration-capabilities";
+        let capabilities = match self.call_raw(CAPABILITIES, serde_json::json!({})).await {
+            Ok(capabilities) => capabilities,
+            // An engine from before that function.
+            Err(iii_sdk::Error::Remote { code, .. }) if code == "function_not_found" => {
+                return Err(ExpectedError::Unsupported.into());
+            }
+            Err(e) => anyhow::bail!("remote {CAPABILITIES} failed: {e}"),
+        };
         if capabilities.get("set_expected").and_then(Value::as_u64) != Some(1) {
             return Err(ExpectedError::Unsupported.into());
         }

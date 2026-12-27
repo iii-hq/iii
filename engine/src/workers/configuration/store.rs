@@ -22,7 +22,7 @@ use tokio::sync::{Mutex as TokioMutex, RwLock};
 
 use crate::workers::configuration::adapters::{
     AdapterEnsureOutcome, ConfigurationAdapter, EnsureCandidate, EnsureSupport, ExpectedError,
-    ExternalChange, RegisterKind, RegisterOutcome, SetOutcome,
+    ExternalChange, RegisterKind, RegisterOutcome, SavedUnread, SetOutcome,
 };
 use crate::workers::configuration::structs::{
     ConfigurationEntry, ConfigurationMigrateResult, ConfigurationSchemaView, EnsureAction,
@@ -167,9 +167,14 @@ pub enum StoreError {
     )]
     SchemaUnavailable(String),
     #[error(
-        "configuration '{0}' was changed since the caller read it, so nothing was saved; read it again with configuration::get (raw: true) and save on top of that"
+        "configuration '{id}' was changed since the caller read it, so nothing was saved; read it again with configuration::get (raw: true) and save on top of that"
     )]
-    ValueChanged(String),
+    ValueChanged {
+        id: String,
+        /// What the authoritative store holds, when only this refusal made it
+        /// known here: the consumers have not heard of it.
+        adopted: Option<Box<ConfigurationEntry>>,
+    },
     #[error(
         "nothing was saved: the engine that holds this configuration cannot compare `expected`; upgrade it, or call configuration::set without the field to replace whatever is stored"
     )]
@@ -181,7 +186,7 @@ pub enum StoreError {
 /// Equality of JSON values as a JavaScript caller can meet it. It reads a
 /// stored `1.0` and sends `1` back, and rounds integers beyond 2^53. This
 /// crate's JSON parser may read the last bit of a float differently than it
-/// was written, so neighbouring floats are equal too.
+/// was written, so floats up to two representable values apart are equal too.
 fn same_value(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Number(a), Value::Number(b)) => a == b || same_number(a, b),
@@ -203,7 +208,12 @@ fn same_number(a: &Number, b: &Number) -> bool {
         return false;
     };
     if a.is_f64() || b.is_f64() {
-        (x - y).abs() <= f64::EPSILON * x.abs().max(y.abs())
+        // Floats in order, as integers in order; both zeros are 0.
+        let place = |v: f64| {
+            let bits = v.to_bits() as i64;
+            if bits < 0 { i64::MIN - bits } else { bits }
+        };
+        place(x).abs_diff(place(y)) <= 2
     } else {
         x == y && x.abs() >= SAFE_INTEGER
     }
@@ -576,6 +586,33 @@ impl ConfigurationStore {
         self.active_entry(id).await
     }
 
+    /// The authoritative store refused a write, because it holds another value
+    /// than `known`, the entry mirrored here. `get` answers from this mirror, so
+    /// it has to take that value over: the caller would read the old one for
+    /// ever. As with any change from outside (`apply_external`), an injection
+    /// ends with it. Caller holds write_lock.
+    async fn adopt_changed(&self, known: &ConfigurationEntry) -> StoreError {
+        let entry = match self.adapter.get(&known.id).await {
+            Ok(Some(entry)) => entry,
+            // Not `ValueChanged`: reading again would answer the old value.
+            _ => {
+                return StoreError::Adapter(anyhow::anyhow!(
+                    "configuration '{}' was changed at its authoritative store, which could not be read; nothing was saved, try again",
+                    known.id
+                ));
+            }
+        };
+        let adopted = (entry.value != known.value).then(|| Box::new(entry.clone()));
+        if adopted.is_some() {
+            self.runtime_values.write().await.remove(&known.id);
+        }
+        self.entries.write().await.insert(known.id.clone(), entry);
+        StoreError::ValueChanged {
+            id: known.id.clone(),
+            adopted,
+        }
+    }
+
     /// Whether the active value is still the one the caller read. Caller holds
     /// write_lock, so nothing changes between this and the write.
     async fn check_expected(&self, id: &str, expected: Option<&Value>) -> Result<(), StoreError> {
@@ -586,7 +623,10 @@ impl ConfigurationStore {
         if same_value(expected, active.as_ref().unwrap_or(&Value::Null)) {
             Ok(())
         } else {
-            Err(StoreError::ValueChanged(id.to_string()))
+            Err(StoreError::ValueChanged {
+                id: id.to_string(),
+                adopted: None,
+            })
         }
     }
 
@@ -635,11 +675,13 @@ impl ConfigurationStore {
         };
 
         // The local cache only mirrors a delegated store, so that store
-        // compares. An execution-time injection lives here alone.
-        let compare_there = expected.is_some()
-            && self.adapter.ensure_support() == EnsureSupport::Delegated
-            && !self.runtime_values.read().await.contains_key(id);
-        if !compare_there {
+        // compares. An execution-time injection lives here alone: it is
+        // compared here, and the store it goes to compares the value this
+        // engine knows of it, or a newer one there would be overwritten unseen.
+        let delegated =
+            expected.is_some() && self.adapter.ensure_support() == EnsureSupport::Delegated;
+        let injected = self.runtime_values.read().await.contains_key(id);
+        if !delegated || injected {
             self.check_expected(id, expected.as_ref()).await?;
         }
 
@@ -658,26 +700,34 @@ impl ConfigurationStore {
         }
 
         let written = match expected {
-            Some(expected) if compare_there => self.adapter.set_expected(id, value, expected).await,
+            Some(expected) if delegated => {
+                let known = if injected {
+                    entry.value.clone()
+                } else {
+                    expected
+                };
+                self.adapter.set_expected(id, value, known).await
+            }
             _ => self.adapter.set(id, value).await,
         };
         let mut outcome = match written {
             Ok(outcome) => outcome,
-            Err(error) => {
-                return Err(match error.downcast_ref::<ExpectedError>() {
-                    Some(ExpectedError::ValueChanged) => {
-                        // A relayed change can be missing here. `get` answers
-                        // from this mirror, so without the stored value the
-                        // caller would read the old one for ever.
-                        if let Ok(Some(entry)) = self.adapter.get(id).await {
-                            self.entries.write().await.insert(id.to_string(), entry);
-                        }
-                        StoreError::ValueChanged(id.to_string())
-                    }
-                    Some(ExpectedError::Unsupported) => StoreError::ExpectedUnsupported,
-                    None => StoreError::Adapter(error),
-                });
-            }
+            Err(error) => match error.downcast::<SavedUnread>() {
+                Ok(saved) => SetOutcome {
+                    entry: ConfigurationEntry {
+                        value: saved.new_value,
+                        ..entry
+                    },
+                    old_value: saved.old_value,
+                },
+                Err(error) => {
+                    return Err(match error.downcast_ref::<ExpectedError>() {
+                        Some(ExpectedError::ValueChanged) => self.adopt_changed(&entry).await,
+                        Some(ExpectedError::Unsupported) => StoreError::ExpectedUnsupported,
+                        None => StoreError::Adapter(error),
+                    });
+                }
+            },
         };
         // Only a successful explicit save supersedes execution-time injection.
         if let Some(active) = self.runtime_values.write().await.remove(id) {
