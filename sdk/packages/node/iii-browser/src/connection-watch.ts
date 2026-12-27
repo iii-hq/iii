@@ -3,36 +3,48 @@
  *
  * After sleep, a change of network or a phone coming back to the page, a
  * browser may take minutes to close such a socket. Until then calls wait and
- * events don't arrive. So the engine is asked for a sign of life, and only a
- * question that nothing at all answers replaces the socket.
- *
- * It asks
+ * events don't arrive. So the engine is asked for a sign of life
  * - when the page comes back or the network does,
  * - when a call went out and nothing has come in since,
- * - when nothing has come in for a while.
+ * - when nothing has come in for a while,
+ * and only a question that nothing at all follows replaces the socket.
  *
- * An engine or a proxy that doesn't know the question would look dead forever.
- * So it is asked once soon after connecting, and silence only counts once an
- * answer to it has come.
+ * Silence alone is no proof, so:
+ * - While calls are waiting for their result the engine gets longer. A browser
+ *   hands over a large result only once all of it is here, and the answer
+ *   queues behind it. Not after sleep or on a new network: what was under way
+ *   is lost there anyway.
+ * - An engine or a proxy that doesn't know the question would look dead
+ *   forever. So silence counts on a connection that has answered it before, or
+ *   on one from which nothing at all has come since it opened.
  */
 
+/** How soon after connecting the engine is asked for the first time. */
+export const FIRST_ASK_MS = 1_000
 /** A call that nothing followed for this long is worth a question. */
 export const UNANSWERED_CALL_MS = 3_000
 /** So is a connection on which nothing came in for this long. */
 export const QUIET_MS = 30_000
 /** How long the engine has to say anything at all. */
 export const ANSWER_MS = 5_000
-/** The most it gets, once sockets were replaced and stayed silent. */
+/** The same while calls wait for their result. */
+export const ANSWER_WITH_CALLS_MS = 20_000
+/** The most it gets, once sockets were replaced and no answer came. */
 export const MAX_ANSWER_MS = 60_000
-/** How soon after connecting it is asked for the first time. */
-export const FIRST_ASK_MS = 1_000
-/** A timer this late was asleep with the page: the answer may lie unread. */
+/** How long a socket may take to open. */
+export const OPENING_MS = 20_000
+/** A timer this late was held up: the answer may lie unread behind it. */
 const LATE_MS = 1_000
+/** This late is sleep. A page out of sight has its timers held up by a minute. */
+const ASLEEP_MS = 90_000
 
 export interface WatchedConnection {
   isOpen(): boolean
+  callsWaiting(): boolean
   /** Bytes handed to the socket that haven't left yet. */
   pendingBytes(): number
+  /** Bytes that have left, over all sockets. */
+  sentBytes(): number
   /** Send the engine a message it always answers. */
   ping(): void
   /** Give this socket up and connect again. */
@@ -41,36 +53,45 @@ export interface WatchedConnection {
   retryNow(): void
 }
 
+type Timer = ReturnType<typeof setTimeout>
+
 export class ConnectionWatch {
-  private timer?: ReturnType<typeof setTimeout>
-  private firstAsk?: ReturnType<typeof setTimeout>
-  /** The engine has answered the question before. */
-  private answers = false
-  /** Something went out that wants an answer, and nothing has come in since. */
-  private asked = false
+  private timer?: Timer
+  /** When `timer` is due. */
+  private due = 0
+  private firstAsk?: Timer
+  /** A call went out, and nothing has come in since. */
+  private callOut = false
   /** A question is out. */
   private asking = false
-  private heardSinceTimer = false
-  /** Sockets given up in a row, none of which brought anything. */
+  private lastHeard = 0
+  /** On this socket: something came, and an answer to the question did. */
+  private heardHere = false
+  private answeredHere = false
+  /** This engine has answered the question on some connection. */
+  private answers = false
+  /** Sockets given up in a row, without an answer in between. */
   private replaced = 0
   private stopListening?: () => void
 
   constructor(private readonly connection: WatchedConnection) {}
 
   start(): void {
-    const { document, window } = globalThis as { document?: Document; window?: Window }
-    const onWake = () => this.wake()
-    const onVisible = () => {
-      if (document?.visibilityState === 'visible') this.wake()
+    const page = (globalThis as { document?: Document }).document
+    // A worker has no `document`; Node and React Native have neither of the two.
+    const target = globalThis as Partial<Pick<Window, 'addEventListener' | 'removeEventListener'>>
+    const onShown = () => {
+      if (page?.visibilityState === 'visible') this.wake(false)
     }
-    // Neither exists in Node, and React Native has no `document`.
-    document?.addEventListener?.('visibilitychange', onVisible)
-    window?.addEventListener?.('online', onWake)
-    window?.addEventListener?.('pageshow', onWake)
+    const onRestored = () => this.wake(false)
+    const onOnline = () => this.wake(true)
+    page?.addEventListener?.('visibilitychange', onShown)
+    target.addEventListener?.('pageshow', onRestored)
+    target.addEventListener?.('online', onOnline)
     this.stopListening = () => {
-      document?.removeEventListener?.('visibilitychange', onVisible)
-      window?.removeEventListener?.('online', onWake)
-      window?.removeEventListener?.('pageshow', onWake)
+      page?.removeEventListener?.('visibilitychange', onShown)
+      target.removeEventListener?.('pageshow', onRestored)
+      target.removeEventListener?.('online', onOnline)
     }
   }
 
@@ -80,9 +101,15 @@ export class ConnectionWatch {
     this.stopListening = undefined
   }
 
+  /** A new socket is on its way. */
+  opening(): void {
+    this.after(OPENING_MS, () => this.connection.replace())
+  }
+
   opened(): void {
-    this.settle()
-    if (this.answers) return
+    this.closed()
+    this.lastHeard = Date.now()
+    this.waitForQuiet()
     this.firstAsk = unref(
       setTimeout(() => {
         if (this.connection.isOpen()) this.connection.ping()
@@ -94,78 +121,99 @@ export class ConnectionWatch {
     clearTimeout(this.timer)
     clearTimeout(this.firstAsk)
     this.timer = undefined
-    this.asked = false
+    this.callOut = false
     this.asking = false
+    this.heardHere = false
+    this.answeredHere = false
   }
 
   /** Any message is a sign of life, whatever it says. */
   heard(): void {
-    this.replaced = 0
-    // Messages can come by the hundred: the running timer is only replaced
-    // when it stands for a question, and looks for itself otherwise.
-    this.heardSinceTimer = true
-    if (this.asked || this.asking) this.settle()
+    this.heardHere = true
+    this.lastHeard = Date.now()
+    // Messages can come by the hundred: the quiet timer is left running and
+    // looks at `lastHeard` when it is due.
+    if (this.callOut || this.asking) this.waitForQuiet()
   }
 
   /** The answer to the question itself. */
   answered(): void {
     this.answers = true
+    this.answeredHere = true
+    this.replaced = 0
   }
 
   /** A call that wants a result went out. */
   sentCall(): void {
-    if (this.asked || this.asking || !this.connection.isOpen()) return
-    this.asked = true
-    this.after(UNANSWERED_CALL_MS, () => this.ask())
+    if (this.callOut || this.asking || !this.connection.isOpen()) return
+    this.callOut = true
+    this.after(UNANSWERED_CALL_MS, () => this.ask(false))
   }
 
-  private wake(): void {
-    if (!this.connection.isOpen()) this.connection.retryNow()
-    else if (!this.asking) this.ask()
-  }
-
-  private settle(): void {
-    this.asked = false
-    this.asking = false
-    this.waitForQuiet()
+  private wake(newNetwork: boolean): void {
+    const overdue = this.timer ? Date.now() - this.due : 0
+    if (!this.connection.isOpen()) return this.connection.retryNow()
+    // A question is out already, unless its time ran out while nobody ran.
+    if (this.asking && overdue <= 0 && !newNetwork) return
+    this.ask(newNetwork || overdue > ASLEEP_MS)
   }
 
   private waitForQuiet(): void {
-    this.heardSinceTimer = false
-    this.after(QUIET_MS, () => (this.heardSinceTimer ? this.waitForQuiet() : this.ask()))
-  }
-
-  private ask(): void {
-    if (!this.connection.isOpen()) return
-    this.asking = true
-    this.connection.ping()
-    this.waitForAnswer(this.connection.pendingBytes())
-  }
-
-  private waitForAnswer(pending: number): void {
-    const answerMs = Math.min(ANSWER_MS * 2 ** this.replaced, MAX_ANSWER_MS)
-    this.after(answerMs, (late) => {
-      if (!this.connection.isOpen()) return
-      if (late) return this.ask()
-      if (!this.answers) return this.settle()
-      // A large message is still going out ahead of the question.
-      const left = this.connection.pendingBytes()
-      if (left > 0 && left < pending) return this.waitForAnswer(left)
-      this.replaced += 1
-      this.closed()
-      this.connection.replace()
+    this.callOut = false
+    this.asking = false
+    this.after(this.lastHeard + QUIET_MS - Date.now(), (lateBy) => {
+      if (Date.now() - this.lastHeard < QUIET_MS) this.waitForQuiet()
+      else this.ask(lateBy > ASLEEP_MS)
     })
   }
 
-  private after(ms: number, act: (late: boolean) => void): void {
+  /** `cutOff`: what was under way before is lost, so nothing speaks for waiting. */
+  private ask(cutOff: boolean, lateBefore = false): void {
+    if (!this.connection.isOpen()) return
+    this.asking = true
+    // Before the question, which leaves any socket, a dead one too.
+    const pending = this.connection.pendingBytes()
+    this.connection.ping()
+    this.waitForAnswer(cutOff, pending, lateBefore)
+  }
+
+  private waitForAnswer(cutOff: boolean, pending: number, lateBefore: boolean): void {
+    const patience = this.connection.callsWaiting() && !cutOff ? ANSWER_WITH_CALLS_MS : ANSWER_MS
+    const sent = this.connection.sentBytes()
+    this.after(Math.min(patience * 2 ** this.replaced, MAX_ANSWER_MS), (lateBy) => {
+      // The page was busy or asleep: what came meanwhile is read first.
+      this.timer = unref(
+        setTimeout(() => {
+          if (!this.connection.isOpen()) return
+          // Held up once, it asks again. Twice in a row with nothing in between
+          // is a page out of sight on a dead connection.
+          if (lateBy > LATE_MS && !lateBefore) return this.ask(cutOff || lateBy > ASLEEP_MS, true)
+          // The question still waited behind a large message that is leaving.
+          if (pending > 0 && this.connection.sentBytes() > sent) {
+            return this.waitForAnswer(cutOff, this.connection.pendingBytes(), lateBefore)
+          }
+          if (!this.answeredHere && (this.heardHere || !this.answers)) {
+            // It never said that it knows the question.
+            this.lastHeard = Date.now()
+            return this.waitForQuiet()
+          }
+          this.replaced += 1
+          this.connection.replace()
+        }, 0),
+      )
+    })
+  }
+
+  private after(ms: number, act: (lateBy: number) => void): void {
     clearTimeout(this.timer)
     const due = Date.now() + ms
-    this.timer = unref(setTimeout(() => act(Date.now() - due > LATE_MS), ms))
+    this.due = due
+    this.timer = unref(setTimeout(() => act(Date.now() - due), ms))
   }
 }
 
 /** In Node a timer must not keep the process alive on its own. */
-function unref(timer: ReturnType<typeof setTimeout>): ReturnType<typeof setTimeout> {
+function unref(timer: Timer): Timer {
   ;(timer as { unref?: () => void }).unref?.()
   return timer
 }

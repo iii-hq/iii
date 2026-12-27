@@ -174,6 +174,9 @@ function isPayloadTooLargeError(error: unknown): error is Error & { code: string
  */
 const WORKER_NAMESPACE_CONFLICT = 'WORKER_NAMESPACE_CONFLICT'
 
+/** The engine drops a silent connection, and frees its worker's name, well within this. */
+const ENGINE_FREES_NAME_MS = 120_000
+
 /**
  * `registrationrejected` code (engine `protocol.rs`): another live worker in
  * this namespace already exports this one function id. The connection stays
@@ -445,9 +448,18 @@ class Sdk implements ISdk {
   private unregisteredHooksWarned = new Set<string>()
   // Observe-family frames waiting for the next `WorkerRegistered` (see sendObserveFamily).
   private observeQueue: Record<string, unknown>[] = []
+  /** Bytes given to any socket of this worker so far. */
+  private bytesHandedOver = 0
+  /**
+   * Until then the engine may hold this worker's name for a socket that was
+   * given up before `WorkerRegistered` said who it is now.
+   */
+  private nameMayBeOursUntil = 0
   private readonly watch = new ConnectionWatch({
     isOpen: () => this.isOpen(),
+    callsWaiting: () => this.invocations.size > 0,
     pendingBytes: () => this.ws?.bufferedAmount ?? 0,
+    sentBytes: () => this.bytesHandedOver - (this.ws?.bufferedAmount ?? 0),
     ping: () => this.sendMessageRaw(JSON.stringify({ type: MessageType.Ping })),
     replace: () => this.replaceSocket(),
     retryNow: () => this.retryNow(),
@@ -2091,6 +2103,7 @@ class Sdk implements ISdk {
     this.ws.onopen = this.onSocketOpen.bind(this)
     this.ws.onclose = this.onSocketClose.bind(this)
     this.ws.onerror = this.onSocketError.bind(this)
+    this.watch.opening()
   }
 
   private clearReconnectTimeout(): void {
@@ -2136,7 +2149,6 @@ class Sdk implements ISdk {
   private retryNow(): void {
     if (!this.reconnectTimeout) return
     this.clearReconnectTimeout()
-    this.reconnectAttempt++
     this.connect()
   }
 
@@ -2145,15 +2157,26 @@ class Sdk implements ISdk {
    * answer that doesn't come, so it is let go first.
    */
   private replaceSocket(): void {
+    const wasOpen = this.isOpen()
+    if (wasOpen && !this.registeredOnConnection) this.nameMayBeOursUntil = Date.now() + ENGINE_FREES_NAME_MS
+    this.logWarn('The engine does not answer: replacing the connection')
+    this.letGoOfSocket()
+    // One that never opened waits its turn, as after any failed try.
+    if (wasOpen) this.retryNow()
+  }
+
+  /** Ends the socket for this worker at once, however long its closing takes. */
+  private letGoOfSocket(): void {
     const socket = this.ws
-    console.warn('[iii] The engine does not answer: replacing the connection')
     this.onSocketClose()
+    if (!socket) return
+    // Closing a socket that is still connecting reports an error (see `shutdown`).
+    socket.onerror = () => undefined
     try {
-      socket?.close()
+      socket.close()
     } catch {
       // It is given up either way.
     }
-    this.retryNow()
   }
 
   private onSocketError(): void {
@@ -2313,12 +2336,15 @@ class Sdk implements ISdk {
   }
 
   private sendMessageRaw(data: string): void {
-    if (JSON_ENCODER.encode(data).byteLength > MAX_JSON_FRAME_BYTES) {
+    let size = JSON_ENCODER.encode(data).byteLength
+    if (size > MAX_JSON_FRAME_BYTES) {
       data = this.prepareJson(JSON.parse(data) as Record<string, unknown>)
+      size = JSON_ENCODER.encode(data).byteLength
     }
     if (this.ws && this.isOpen()) {
       try {
         this.ws.send(data)
+        this.bytesHandedOver += size
       } catch (error) {
         console.error('[iii] Exception while sending message', error)
       }
@@ -2768,6 +2794,11 @@ class Sdk implements ISdk {
       return
     }
 
+    if (init.code === WORKER_NAMESPACE_CONFLICT && Date.now() < this.nameMayBeOursUntil) {
+      this.logWarn(`Worker "${init.worker_name}" is still held by a connection that was given up. Trying again.`)
+      this.letGoOfSocket()
+      return
+    }
     if (init.code === WORKER_NAMESPACE_CONFLICT) {
       this.logError(
         `Registration rejected (${init.code}): worker "${init.worker_name}" in namespace "${init.namespace}" is already owned by ${init.owner_worker_id}. Not reconnecting.`,
