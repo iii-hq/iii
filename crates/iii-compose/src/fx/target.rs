@@ -1801,22 +1801,26 @@ pub fn binding_names(function_id: &str, language: &str) -> Vec<String> {
 
 /// The text with `_` before each word that a capital letter starts:
 /// `parseJSONBody` is `parse_JSON_Body`. A capital starts a word after a small
-/// letter or a digit, and before a small letter in a run of capitals. The `s`
-/// of a plural is in the run: `getURLs` is `get_URLs`.
+/// letter, and before a small letter in a run of capitals. A digit is of the
+/// letter before it (`getB2BOrders` is `get_B2B_Orders`), and the `s` of a
+/// plural is of its run (`getURLs` is `get_URLs`).
 pub(crate) fn split_words(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let small = |at: usize| chars.get(at).is_some_and(|c| c.is_lowercase());
     let mut out = String::with_capacity(text.len());
+    // The letter before, or None at the start of a part.
+    let mut before: Option<char> = None;
     for (at, &c) in chars.iter().enumerate() {
-        if c.is_uppercase() && at > 0 {
-            let before = chars[at - 1];
+        if c.is_uppercase()
+            && let Some(letter) = before
+        {
             let plural = chars.get(at + 1) == Some(&'s') && !small(at + 2);
-            if before.is_lowercase()
-                || before.is_numeric()
-                || (before.is_uppercase() && small(at + 1) && !plural)
-            {
+            if letter.is_lowercase() || (letter.is_uppercase() && small(at + 1) && !plural) {
                 out.push('_');
             }
+        }
+        if !c.is_numeric() {
+            before = Some(c);
         }
         out.push(c);
     }
@@ -3989,6 +3993,9 @@ containers:
             ("on-rowChange", "on_row_change"),
             ("sha256Sum", "sha256_sum"),
             ("putS3Object", "put_s3_object"),
+            ("getB2BOrders", "get_b2b_orders"),
+            ("v2API", "v2_api"),
+            ("a-1B", "a_1b"),
             ("parseJSONBody", "parse_json_body"),
             ("URL", "url"),
             ("getURLs", "get_urls"),

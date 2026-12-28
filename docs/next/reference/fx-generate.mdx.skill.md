@@ -255,8 +255,9 @@ Rust, Python, and Go. A string of a worker (a function id, a key, a literal) is 
 
 - Each `::` part is a Rust name in snake case: `_` before each word that a capital letter starts
   (`completeMultipartUpload` is `complete_multipart_upload`, `parseJSONBody` is `parse_json_body`,
-  `getURLs` is `get_urls`); a run of characters that are not letters, digits, or `_` is `_`; then
-  lower case; `value` for no name; `_` before a first digit; `_` after a keyword (`type_`).
+  `getURLs` is `get_urls`, `putS3Object` is `put_s3_object`); a run of characters that are not
+  letters, digits, or `_` is `_`; then lower case; `value` for no name; `_` before a first digit;
+  `_` after a keyword (`type_`).
 - The first part is the module (a file); each other part but the last is a nested `pub mod`; the
   last part is the call. A function id with one part fails with `FX_BAD_REQUEST`.
 - A name must be a Rust name (XID), and not a reserved word (`abstract`, `become`, `do`, `final`,

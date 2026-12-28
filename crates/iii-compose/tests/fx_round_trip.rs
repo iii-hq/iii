@@ -93,6 +93,46 @@ fn each_call_of_the_library_is_read_back_as_its_id() {
     }
 }
 
+/// The names in the files of an id in camel case: they do not change after a
+/// release, the code of a caller has them.
+#[test]
+fn an_id_in_camel_case_has_these_names() {
+    let ids = &["storage::completeMultipartUpload"][..];
+    for (target, file, names) in [
+        (
+            "python",
+            "worker_clients/storage.py",
+            [
+                "def complete_multipart_upload(",
+                "async def complete_multipart_upload_async(",
+                "CompleteMultipartUploadInput",
+            ],
+        ),
+        (
+            "rust",
+            "src/storage.rs",
+            [
+                "pub async fn complete_multipart_upload(",
+                "CompleteMultipartUploadInput",
+                "CompleteMultipartUploadOutput",
+            ],
+        ),
+    ] {
+        let fixture = [("storage", true, ids)];
+        let root = tempfile::tempdir().expect("a temp folder");
+        project(root.path(), &fixture, None);
+        generate(&request(&fixture, target), &place(root.path())).expect(target);
+        let path = root.path().join("worker-clients").join(target).join(file);
+        let text = fs::read_to_string(path).expect(file);
+        for name in names
+            .iter()
+            .chain(&["\"storage::completeMultipartUpload\""])
+        {
+            assert!(text.contains(name), "{target}: no `{name}` in\n{text}");
+        }
+    }
+}
+
 /// A name that the writer refuses has no call to read back.
 #[test]
 fn the_writers_refuse_these_names() {
