@@ -111,7 +111,9 @@ iii call engine::identity::prove challenge="$(openssl rand -base64 32)"
 The `challenge` is 16 to 64 bytes in base64, new for every call. The answer has the `id`, the
 `public_key` and a `signature`: Ed25519 over the text `iii-engine-identity-v1`, a line feed and the
 bytes of the challenge. A client checks that the `id` is the SHA-256 of the `public_key`, and the
-signature against that key.
+signature against that key. [An example with all values](https://github.com/iii-hq/iii/blob/main/sdk/fixtures/engine-identity/proof.json)
+helps to test one. A challenge of another length or not in base64 fails with `invalid_challenge`, and
+an engine without an id answers `no_identity`.
 
 A good proof says that whoever answers can reach that engine now. It doesn't say that your connection
 ends there: a server in between can pass the challenge on and hand you the answer. So use it to

@@ -47,6 +47,8 @@ pub const PROOF_PREFIX: &[u8] = b"iii-engine-identity-v1\n";
 /// Bytes a challenge may have: enough that none comes twice, too few to be a
 /// document.
 const CHALLENGE_BYTES: RangeInclusive<usize> = 16..=64;
+/// What the longest of them takes in base64.
+const CHALLENGE_MAX_CHARS: usize = 88;
 
 static CURRENT: OnceLock<(EngineIdentity, Ed25519KeyPair)> = OnceLock::new();
 
@@ -98,9 +100,9 @@ pub fn prove(challenge: &str) -> Result<IdentityProof, ProofError> {
 }
 
 fn sign(key: &Ed25519KeyPair, challenge: &str) -> Result<String, ProofError> {
-    let challenge = BASE64
-        .decode(challenge)
-        .ok()
+    let challenge = Some(challenge)
+        .filter(|text| text.len() <= CHALLENGE_MAX_CHARS)
+        .and_then(|text| BASE64.decode(text).ok())
         .filter(|bytes| CHALLENGE_BYTES.contains(&bytes.len()))
         .ok_or(ProofError::Challenge)?;
     let signature = key.sign(&[PROOF_PREFIX, &challenge].concat());
@@ -484,15 +486,36 @@ mod tests {
         assert!(!verify(&challenge));
     }
 
+    /// The values any client can check itself against.
     #[test]
-    fn only_a_random_value_gets_signed() {
+    fn the_shared_example_is_what_an_engine_answers() {
+        let example: serde_json::Value = serde_json::from_str(include_str!(
+            "../../sdk/fixtures/engine-identity/proof.json"
+        ))
+        .unwrap();
+        assert_eq!(example["prefix"].as_str().unwrap().as_bytes(), PROOF_PREFIX);
         let directory = tempfile::tempdir().unwrap();
-        let key = load_or_create(&file_in(&directory)).unwrap();
-        for (bytes, good) in [(0, false), (15, false), (16, true), (64, true), (65, false)] {
-            let answer = sign(&key, &BASE64.encode(vec![1; bytes]));
-            assert_eq!(answer.is_ok(), good, "{bytes} bytes");
+        let path = directory.path().join("identity.pem");
+        fs::write(&path, RFC_8410).unwrap();
+        let key = load_or_create(&path).unwrap();
+        let engine = EngineIdentity::of(&key);
+        assert_eq!(example["id"], engine.id);
+        assert_eq!(example["public_key"], engine.public_key);
+        let challenge = example["challenge"].as_str().unwrap();
+        assert_eq!(example["signature"], sign(&key, challenge).unwrap());
+
+        for (list, good) in [
+            ("accepted_challenge_bytes", true),
+            ("refused_challenge_bytes", false),
+        ] {
+            for bytes in example[list].as_array().unwrap() {
+                let challenge = vec![1; bytes.as_u64().unwrap() as usize];
+                let answer = sign(&key, &BASE64.encode(challenge));
+                assert_eq!(answer.is_ok(), good, "{bytes} bytes");
+            }
         }
         assert_eq!(sign(&key, "not base64!"), Err(ProofError::Challenge));
+        assert_eq!(sign(&key, &"A".repeat(1 << 20)), Err(ProofError::Challenge));
     }
 
     #[test]
