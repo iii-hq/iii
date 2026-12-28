@@ -288,11 +288,17 @@ fn write_new(path: &Path, content: &str) -> std::io::Result<()> {
 #[cfg(unix)]
 fn keep_private(file: &File, path: &Path) -> Result<(), IdentityError> {
     use std::os::unix::fs::PermissionsExt;
-    let metadata = file.metadata().map_err(io_error("read", path))?;
-    if metadata.permissions().mode() & 0o077 == 0 {
+    let is_private =
+        || -> std::io::Result<bool> { Ok(file.metadata()?.permissions().mode() & 0o077 == 0) };
+    if is_private().map_err(io_error("read", path))? {
         return Ok(());
     }
     file.set_permissions(fs::Permissions::from_mode(0o600))
+        // Some file systems accept this and change nothing.
+        .and_then(|()| match is_private()? {
+            true => Ok(()),
+            false => Err(ErrorKind::Unsupported.into()),
+        })
         .map_err(io_error("take other users' access from", path))?;
     tracing::warn!(
         file = %path.display(),
