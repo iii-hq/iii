@@ -223,7 +223,7 @@ enum Commands {
     /// Without `--up`, worker-compose.yaml supplies daemon defaults but no
     /// project starts. Projects are then managed through `compose::*` calls.
     /// With `--up`, the initial project also starts, together with its declared
-    /// engine unless `--engine` selects an existing one.
+    /// engine unless `--engine` or `III_URL` selects an existing one.
     /// `build` downloads packages without starting an engine or worker.
     Compose(iii_compose::ComposeCli),
 

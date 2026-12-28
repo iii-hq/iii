@@ -141,8 +141,8 @@ fn unused_engine_section(
         .filter(|url| !url.is_empty())?;
     (start && explicit_engine_url.is_none()).then(|| {
         format!(
-            "warning: III_URL is set, so Compose connects to an engine that already runs at {url}. \
-             It does not start the engine of the `engine:` section of {}. To start that engine, \
+            "warning: III_URL is set, so Compose uses the engine at {url}, which must already run, \
+             and does not start the engine of the `engine:` section of {}. To start that engine, \
              unset III_URL and run the command again.",
             file.path.display()
         )

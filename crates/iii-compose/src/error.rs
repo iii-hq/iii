@@ -88,7 +88,8 @@ pub enum ComposeError {
 
     #[error(
         "{path} declares engine:, but this Compose daemon is connected to an external engine. \
-         Start the file in a separate `iii compose --up` invocation without --engine"
+         Start the file in a separate `iii compose --up` invocation, without --engine and with \
+         III_URL unset"
     )]
     EngineSectionRequiresManagedStart { path: PathBuf },
 
