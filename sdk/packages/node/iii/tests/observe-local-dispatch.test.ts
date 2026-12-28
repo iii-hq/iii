@@ -275,6 +275,21 @@ describe('a new connection decides local dispatch anew: calls wait for it', () =
     expect(invokes(next)).toHaveLength(0)
   })
 
+  it('does not run any more when the worker shuts down right after the connection confirmed it', async () => {
+    const { sdk, next, handler } = await reconnected()
+    const call = expect(sdk.call({ function_id: 'math::double', payload: { n: 21 } })).rejects.toThrow(
+      'iii is shutting down',
+    )
+    await settle()
+    next.deliver(functionRegistered('math::double'))
+    // Between the decision and the call that follows it.
+    await Promise.resolve()
+    const stopped = sdk.shutdown()
+    await call
+    await stopped
+    expect(handler).not.toHaveBeenCalled()
+  })
+
   it('goes to the engine when it stays silent for 5 s, and so do the calls after it', async () => {
     const { sdk, next, handler } = await reconnected()
     const call = () => sdk.call({ function_id: 'math::double', payload: { n: 21 }, timeoutMs: 60_000 })
