@@ -432,6 +432,7 @@ async fn run_serve(cli: &Cli) -> anyhow::Result<()> {
     logging::init_log_from_config(Some(config_path));
     #[cfg(unix)]
     raise_nofile_limit();
+    iii::identity::init(std::path::Path::new(iii::identity::IDENTITY_FILE));
 
     let engine = EngineBuilder::new()
         .with_config(config)

@@ -1,0 +1,392 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+//! The engine's own identity: a key pair made on the first start and kept with
+//! the engine's data, and an id made from its public key. It stays the same
+//! over restarts and updates and at every address the engine is reached at, so
+//! a client can tell engines apart and recognise one that moved.
+//!
+//! - The id is only as unique as the file. A copied data folder, or an image
+//!   with one in it, is the same engine twice; without the file the next start
+//!   makes a new identity.
+//! - A file that is there is never replaced. An engine that can't read or keep
+//!   its key starts without an identity: a temporary one would look like
+//!   another engine after the next start.
+//! - The private key leaves this module in no form, errors included.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use ring::rand::SystemRandom;
+use ring::signature::{Ed25519KeyPair, KeyPair};
+use schemars::JsonSchema;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+/// Beside the other data of the engine (`./data/observability/traces`), not in
+/// `./config`: that folder is meant to be committed.
+pub const IDENTITY_FILE: &str = "./data/engine/identity.pem";
+
+const PEM_BEGIN: &str = "-----BEGIN PRIVATE KEY-----";
+const PEM_END: &str = "-----END PRIVATE KEY-----";
+/// A key file has about 170 bytes. Whatever is longer isn't one.
+const MAX_FILE_BYTES: u64 = 4096;
+
+static CURRENT: OnceLock<EngineIdentity> = OnceLock::new();
+
+/// Which engine this is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct EngineIdentity {
+    /// SHA-256 of the public key, in hex. Stays the same over restarts,
+    /// updates and addresses.
+    pub id: String,
+    /// The engine's Ed25519 public key (32 bytes), in base64.
+    pub public_key: String,
+}
+
+impl EngineIdentity {
+    fn of(key: &Ed25519KeyPair) -> Self {
+        let public_key = key.public_key().as_ref();
+        Self {
+            id: hex::encode(Sha256::digest(public_key)),
+            public_key: BASE64.encode(public_key),
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum IdentityError {
+    #[error("{action} '{}': {source}", path.display())]
+    Io {
+        action: &'static str,
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("'{}' is not an Ed25519 private key in PEM (PKCS#8)", .0.display())]
+    NotAKey(PathBuf),
+    #[error("the system's random number generator failed")]
+    Random,
+}
+
+/// Loads this engine's identity, or makes it on the first start. Called once,
+/// before the engine serves. Failing is no reason not to start.
+pub fn init(path: &Path) {
+    match load_or_create(path) {
+        Ok(identity) => {
+            tracing::info!(engine_id = %identity.id, "Engine identity loaded");
+            let _ = CURRENT.set(identity);
+        }
+        Err(error) => tracing::warn!(
+            %error,
+            "This engine has no identity: clients can't recognise it at another address"
+        ),
+    }
+}
+
+/// This engine's identity; `None` when it has none.
+pub fn current() -> Option<&'static EngineIdentity> {
+    CURRENT.get()
+}
+
+fn load_or_create(path: &Path) -> Result<EngineIdentity, IdentityError> {
+    if let Some(key) = load(path)? {
+        return Ok(EngineIdentity::of(&key));
+    }
+    create(path)?;
+    // Read back, not taken from memory: of two first starts at once one file
+    // stays, and both engines have to go by that one.
+    let key = load(path)?.ok_or_else(|| IdentityError::Io {
+        action: "read",
+        path: path.to_path_buf(),
+        source: ErrorKind::NotFound.into(),
+    })?;
+    Ok(EngineIdentity::of(&key))
+}
+
+/// `None` when there is no file.
+fn load(path: &Path) -> Result<Option<Ed25519KeyPair>, IdentityError> {
+    let failed = |action| io_error(action, path);
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(failed("open")(error)),
+    };
+    keep_private(&file, path);
+
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(failed("read"))?;
+    let not_a_key = || IdentityError::NotAKey(path.to_path_buf());
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(not_a_key());
+    }
+    let der = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(from_pem)
+        .ok_or_else(not_a_key)?;
+    // Also takes keys without the public half, as OpenSSL writes them.
+    Ed25519KeyPair::from_pkcs8_maybe_unchecked(&der)
+        .map(Some)
+        .map_err(|_| not_a_key())
+}
+
+/// Makes a key and puts it at `path`, unless there is a file by then.
+fn create(path: &Path) -> Result<(), IdentityError> {
+    let key =
+        Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).map_err(|_| IdentityError::Random)?;
+    let pem = to_pem(key.as_ref());
+
+    let directory = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    create_directory(directory).map_err(io_error("create", directory))?;
+
+    // Written beside it and then linked: whoever reads the file finds a whole
+    // key, and a link never replaces what is there.
+    let beside = directory.join(format!(".identity-{}.tmp", uuid::Uuid::new_v4()));
+    let written = write_new(&beside, &pem).map_err(io_error("write", &beside));
+    let placed = written.and_then(|()| match fs::hard_link(&beside, path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(()),
+        // A file system without links.
+        Err(_) => match write_new(path, &pem) {
+            Err(error) if error.kind() != ErrorKind::AlreadyExists => {
+                Err(io_error("write", path)(error))
+            }
+            _ => Ok(()),
+        },
+    });
+    let _ = fs::remove_file(&beside);
+    placed?;
+
+    // The name in the folder has to survive a power cut as well.
+    #[cfg(unix)]
+    if let Ok(directory) = File::open(directory) {
+        let _ = directory.sync_all();
+    }
+    Ok(())
+}
+
+fn io_error<'a>(
+    action: &'static str,
+    path: &'a Path,
+) -> impl Fn(std::io::Error) -> IdentityError + Copy + 'a {
+    move |source| IdentityError::Io {
+        action,
+        path: path.to_path_buf(),
+        source,
+    }
+}
+
+fn create_directory(directory: &Path) -> std::io::Result<()> {
+    if directory.is_dir() {
+        return Ok(());
+    }
+    if let Some(parent) = directory.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    match builder.create(directory) {
+        Err(error) if error.kind() != ErrorKind::AlreadyExists => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// Fails when `path` exists. Only the engine's user can read the new file.
+fn write_new(path: &Path, content: &str) -> std::io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(content.as_bytes())?;
+    file.sync_all()
+}
+
+/// A key that others on the machine can read is taken back from them.
+#[cfg(unix)]
+fn keep_private(file: &File, path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(metadata) = file.metadata() else {
+        return;
+    };
+    if metadata.permissions().mode() & 0o077 == 0 {
+        return;
+    }
+    match file.set_permissions(fs::Permissions::from_mode(0o600)) {
+        Ok(()) => tracing::warn!(
+            file = %path.display(),
+            "Other users could read the engine's private key; only its own user can now"
+        ),
+        Err(error) => tracing::warn!(
+            file = %path.display(),
+            %error,
+            "Other users can read the engine's private key, and that can't be changed"
+        ),
+    }
+}
+
+#[cfg(not(unix))]
+fn keep_private(_file: &File, _path: &Path) {}
+
+fn to_pem(der: &[u8]) -> String {
+    let body = BASE64.encode(der);
+    let mut pem = format!("{PEM_BEGIN}\n");
+    for line in body.as_bytes().chunks(64) {
+        pem.extend(line.iter().copied().map(char::from));
+        pem.push('\n');
+    }
+    pem.push_str(PEM_END);
+    pem.push('\n');
+    pem
+}
+
+fn from_pem(text: &str) -> Option<Vec<u8>> {
+    let body = text
+        .trim()
+        .strip_prefix(PEM_BEGIN)?
+        .strip_suffix(PEM_END)?
+        .split_whitespace()
+        .collect::<String>();
+    BASE64.decode(body).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The key of RFC 8410, section 10.3, without its public half.
+    const RFC_8410: &str = "-----BEGIN PRIVATE KEY-----\n\
+        MC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC\n\
+        -----END PRIVATE KEY-----\n";
+
+    fn file_in(directory: &tempfile::TempDir) -> PathBuf {
+        directory.path().join("data/engine/identity.pem")
+    }
+
+    #[test]
+    fn is_made_once_and_stays() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = file_in(&directory);
+        let first = load_or_create(&path).unwrap();
+        let content = fs::read(&path).unwrap();
+        assert_eq!(load_or_create(&path).unwrap(), first);
+        assert_eq!(fs::read(&path).unwrap(), content);
+        // Nothing is left beside it.
+        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn the_id_is_the_hash_of_the_public_key() {
+        let directory = tempfile::tempdir().unwrap();
+        let identity = load_or_create(&file_in(&directory)).unwrap();
+        let public_key = BASE64.decode(&identity.public_key).unwrap();
+        assert_eq!(public_key.len(), 32);
+        assert_eq!(identity.id, hex::encode(Sha256::digest(&public_key)));
+    }
+
+    #[test]
+    fn a_key_made_elsewhere_works() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("identity.pem");
+        fs::write(&path, RFC_8410).unwrap();
+        let identity = load_or_create(&path).unwrap();
+        // The public key the RFC gives for it.
+        assert_eq!(
+            identity.public_key,
+            "Gb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE="
+        );
+    }
+
+    #[test]
+    fn without_the_file_the_next_start_is_another_engine() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = file_in(&directory);
+        let first = load_or_create(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert_ne!(load_or_create(&path).unwrap().id, first.id);
+    }
+
+    #[test]
+    fn a_file_that_is_no_key_is_left_alone_and_not_quoted() {
+        let secret = "MC4CAQAwBQYDK2VwBCIEINTuctv5";
+        for content in [
+            String::new(),
+            secret.to_string(),
+            format!("{PEM_BEGIN}\n{secret}\n{PEM_END}\n"),
+            format!("{PEM_BEGIN}\n{}\n{PEM_END}\n", "A".repeat(5000)),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("identity.pem");
+            fs::write(&path, &content).unwrap();
+            let error = load_or_create(&path).unwrap_err();
+            assert!(matches!(error, IdentityError::NotAKey(_)), "{error}");
+            assert!(!format!("{error} {error:?}").contains(secret));
+            assert_eq!(fs::read_to_string(&path).unwrap(), content);
+        }
+    }
+
+    #[test]
+    fn first_starts_at_the_same_time_agree() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = file_in(&directory);
+        let start = std::sync::Barrier::new(8);
+        let ids = std::thread::scope(|scope| {
+            let starts: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        load_or_create(&path).unwrap().id
+                    })
+                })
+                .collect();
+            starts
+                .into_iter()
+                .map(|start| start.join().unwrap())
+                .collect::<std::collections::HashSet<_>>()
+        });
+        assert_eq!(ids.len(), 1);
+    }
+
+    #[test]
+    fn a_folder_that_cant_be_made_is_an_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let blocked = directory.path().join("data");
+        fs::write(&blocked, "a file where the folder should be").unwrap();
+        let error = load_or_create(&blocked.join("engine/identity.pem")).unwrap_err();
+        assert!(matches!(error, IdentityError::Io { .. }), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_engines_user_can_read_the_key() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let directory = tempfile::tempdir().unwrap();
+        let path = file_in(&directory);
+        let identity = load_or_create(&path).unwrap();
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(mode(path.parent().unwrap()), 0o700);
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(load_or_create(&path).unwrap(), identity);
+        assert_eq!(mode(&path), 0o600);
+    }
+}

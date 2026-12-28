@@ -77,6 +77,31 @@ sandbox:
 `adapter` is the adapter's function prefix, and `namespace` is the namespace it registers in
 (`default` when omitted). See [Sandboxes](../creating-workers/sandboxes).
 
+## Which engine is this
+
+An engine has an id of its own. It is made on the first start and stays the same after a restart, an
+update and a move, at every address the engine is reached at. So a client that knows several engines
+can tell them apart and recognise one that moved.
+
+```bash
+iii call engine::health::check | jq .engine
+```
+
+The answer has the `id` and the `public_key` it is made from (the id is the key's SHA-256). The key
+pair lies in `data/engine/identity.pem`, readable only by the user the engine runs as. The engine
+never replaces that file:
+
+- **Moving or restoring an engine:** take the file along, and it is the same engine.
+- **Copying an engine to run both:** delete the file in the copy before its first start, and the copy
+  gets an id of its own. Otherwise both have the same one. The same goes for an image: don't build it
+  with a `data/` folder in it.
+- **In a container:** keep `data/` on a volume, or every new container is a new engine.
+
+An engine that can't write or read the file starts all the same, says so in its log, and answers
+without `engine`.
+
+The id says which engine answers, not that the engine is genuine: anybody can repeat an id.
+
 ## Project workers
 
 HTTP, cron, queue, state, pubsub, bridge, application workers, and other registry workers belong in
