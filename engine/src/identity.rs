@@ -69,7 +69,11 @@ pub enum IdentityError {
         path: PathBuf,
         source: std::io::Error,
     },
-    #[error("'{}' is not an Ed25519 private key in PEM (PKCS#8)", .0.display())]
+    #[error(
+        "'{}' is not an Ed25519 private key in PEM (PKCS#8): put the original file back to keep \
+         the engine's id, or delete it and the next start makes a new one",
+        .0.display()
+    )]
     NotAKey(PathBuf),
     #[error("the system's random number generator failed")]
     Random,
@@ -160,40 +164,59 @@ fn create(path: &Path) -> Result<(), IdentityError> {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     };
+    let made_from = directory.ancestors().find(|ancestor| ancestor.is_dir());
     create_directory(directory).map_err(io_error("create", directory))?;
     // Before the key is there: a project that doesn't ignore its `data` must
     // not commit it. One that is there already is the user's.
-    let ignore = directory.join(".gitignore");
-    match write_new(&ignore, "*\n") {
-        Err(error) if error.kind() != ErrorKind::AlreadyExists => {
-            return Err(io_error("write", &ignore)(error));
-        }
-        _ => {}
-    }
+    publish(&directory.join(".gitignore"), "*\n")?;
+    publish(path, &pem)?;
 
-    // Written beside it and then linked: whoever reads the file finds a whole
-    // key, and a link never replaces what is there.
-    let beside = directory.join(format!(".identity-{}.tmp", uuid::Uuid::new_v4()));
-    let written = write_new(&beside, &pem).map_err(io_error("write", &beside));
-    let placed = written.and_then(|()| match fs::hard_link(&beside, path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(()),
-        // A file system without links.
-        Err(_) => match write_new(path, &pem) {
+    // The names have to survive a power cut as well, or the next start makes
+    // another engine: that of the key, and those of the new folders above it.
+    for ancestor in directory.ancestors() {
+        sync_directory(ancestor).map_err(io_error("sync", ancestor))?;
+        if Some(ancestor) == made_from {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Puts a new file at `path`, unless there is one. Written beside it and then
+/// linked: whoever finds the file finds all of it, and a link never replaces
+/// what is there. Without links (exFAT) this fails, since every other way
+/// gives up one of the two.
+fn publish(path: &Path, content: &str) -> Result<(), IdentityError> {
+    let beside = path.with_file_name(format!(".identity-{}.tmp", uuid::Uuid::new_v4()));
+    let placed = write_new(&beside, content)
+        .map_err(io_error("write", &beside))
+        .and_then(|()| match fs::hard_link(&beside, path) {
             Err(error) if error.kind() != ErrorKind::AlreadyExists => {
-                Err(io_error("write", path)(error))
+                Err(io_error("link", path)(error))
             }
             _ => Ok(()),
-        },
-    });
+        });
     let _ = fs::remove_file(&beside);
-    placed?;
+    placed
+}
 
-    // The name in the folder has to survive a power cut as well.
-    #[cfg(unix)]
-    if let Ok(directory) = File::open(directory) {
-        let _ = directory.sync_all();
+#[cfg(unix)]
+fn sync_directory(directory: &Path) -> std::io::Result<()> {
+    let directory = if directory.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        directory
+    };
+    match File::open(directory)?.sync_all() {
+        // Some network file systems have no such thing.
+        Err(error) if error.kind() == ErrorKind::InvalidInput => Ok(()),
+        synced => synced,
     }
+}
+
+/// Windows has no way to ask for it.
+#[cfg(not(unix))]
+fn sync_directory(_directory: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
@@ -391,6 +414,8 @@ mod tests {
             let error = load_or_create(&path).unwrap_err();
             assert!(matches!(error, IdentityError::NotAKey(_)), "{error}");
             assert!(!format!("{error} {error:?}").contains(secret));
+            // It says how to get out of this.
+            assert!(error.to_string().contains("delete it"), "{error}");
             assert_eq!(fs::read_to_string(&path).unwrap(), content);
         }
     }
