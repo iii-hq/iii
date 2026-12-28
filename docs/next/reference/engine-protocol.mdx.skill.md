@@ -1796,7 +1796,7 @@ session that cannot call the provider, the preview gives `FORBIDDEN`, and the `e
 `fx::tiers` is the offline counterpart served by Compose. For example:
 
 ```sh
-iii call fx::tiers file=./worker-compose.yaml container=support
+iii call fx::tiers container=support
 ```
 
 Omit `file` to use the daemon's Compose file and `container` to show all containers. Filtering

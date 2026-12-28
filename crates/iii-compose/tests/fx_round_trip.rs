@@ -32,8 +32,8 @@ use iii_compose::fx::target::{load_compose, read_target};
 /// worker (else a package), and its function ids.
 type Fixture = &'static [(&'static str, bool, &'static [&'static str])];
 
-/// Multi-part ids, `-` and `_` and a mix of both, keyword parts, a second
-/// first name in one worker, and a package whose key is not its first name.
+/// Multi-part ids, `-` and `_` and a mix of both, camel case, keyword parts, a
+/// second first name in one worker, and a package whose key is not its first name.
 const MAIN: Fixture = &[
     (
         "state",
@@ -45,6 +45,8 @@ const MAIN: Fixture = &[
             "state::list_groups",
             "state::compare-and-set",
             "state::claim_name-space",
+            "state::abortMultipartUpload",
+            "state::rowStore::getURLs",
             "state::webhook-listener::status",
             "state::a::b::c-d",
             "state::type",
@@ -104,6 +106,14 @@ fn the_writers_refuse_these_names() {
         let error = refused(&fixture, "python");
         assert!(error.contains("which Python reads as"), "{error}");
     }
+    // One name in each language: only the letter case or the `_` differs.
+    for target in ALL {
+        let ids = &["state::saveAll", "state::save_all"][..];
+        let error = refused(&[("state", true, ids)], target);
+        assert!(error.contains("`state::save_all`"), "{target}: {error}");
+    }
+    let error = refused(&[("state", true, &["state::set", "state::setAsync"])], "python");
+    assert!(error.contains("set_async"), "{error}");
     assert!(refused(DIGIT, "go").contains("which Go does not export"));
     assert!(refused(NFKC, "javascript").contains("cannot name a JavaScript export"));
 }

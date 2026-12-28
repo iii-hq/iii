@@ -253,8 +253,10 @@ Rust, Python, and Go. A string of a worker (a function id, a key, a literal) is 
 | `state::set`                     | `worker_clients::state::set`                     | `state::SetInput`, `state::SetOutput`              |
 | `http::webhook-listener::status` | `worker_clients::http::webhook_listener::status` | `http::webhook_listener::StatusInput`, `...Output` |
 
-- Each `::` part is a Rust name: a run of characters that are not letters, digits, or `_` is `_`;
-  then lower case; `value` for no name; `_` before a first digit; `_` after a keyword (`type_`).
+- Each `::` part is a Rust name in snake case: `_` before each word that a capital letter starts
+  (`completeMultipartUpload` is `complete_multipart_upload`, `parseJSONBody` is `parse_json_body`,
+  `getURLs` is `get_urls`); a run of characters that are not letters, digits, or `_` is `_`; then
+  lower case; `value` for no name; `_` before a first digit; `_` after a keyword (`type_`).
 - The first part is the module (a file); each other part but the last is a nested `pub mod`; the
   last part is the call. A function id with one part fails with `FX_BAD_REQUEST`.
 - A name must be a Rust name (XID), and not a reserved word (`abstract`, `become`, `do`, `final`,
@@ -359,9 +361,9 @@ Rust, Python, and Go. A string of a worker (a function id, a key, a literal) is 
   that is taken has a number after it (`2`); a name longer than 120 characters is `<root>T<n>`.
 - A root that is not an object is an alias: `pub type GetOutput = Option<serde_json::Value>;`,
   `GetOutput: TypeAlias = ...`, `type GetOutput = any`.
-- A field name is the key in snake case with ASCII letters and digits (Rust, `_` after a keyword),
-  or in Pascal case (Go, `X` before a name that does not start with an upper case letter); two keys
-  of one name get a number (`a_2`, `A2`). Python keeps the key.
+- A field name is the key in snake case, as the name of a call is, with ASCII letters and digits
+  (Rust, `_` after a keyword), or in Pascal case (Go, `X` before a name that does not start with an
+  upper case letter); two keys of one name get a number (`a_2`, `A2`). Python keeps the key.
 - Go: an object with a key that a `json` tag cannot name (a `,`, a `"`, an empty key) is
   `map[string]any`.
 - The budget of 100000 types and 4 MiB of text per worker is the same as in JavaScript. A module of

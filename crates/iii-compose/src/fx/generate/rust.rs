@@ -25,6 +25,7 @@ use indexmap::IndexMap;
 
 use super::super::error::FxError;
 use super::super::json::Json;
+use super::super::target::split_words;
 use super::calls::{self, Node, first_id};
 use super::select::Interface;
 use super::text::{GENERATED, comment_text, function_doc, header, id_of, names_of, worker_line};
@@ -604,19 +605,12 @@ fn rust_type(shape: &Shape) -> String {
 /// `last_reload_error`), a keyword with `_` after it.
 fn field_name(key: &str) -> String {
     let mut out = String::new();
-    let mut previous: Option<char> = None;
-    for c in key.chars() {
+    for c in split_words(key).chars() {
         if c.is_ascii_alphanumeric() {
-            if c.is_ascii_uppercase()
-                && previous.is_some_and(|p| p.is_ascii_lowercase() || p.is_ascii_digit())
-            {
-                out.push('_');
-            }
             out.push(c.to_ascii_lowercase());
         } else if !out.ends_with('_') {
             out.push('_');
         }
-        previous = Some(c);
     }
     let mut name = out.trim_matches('_').to_string();
     if name.is_empty() {
@@ -812,6 +806,8 @@ mod tests {
     #[test]
     fn a_field_name_is_snake_case_ascii() {
         assert_eq!(field_name("lastReloadError"), "last_reload_error");
+        assert_eq!(field_name("parseJSONBody"), "parse_json_body");
+        assert_eq!(field_name("userIDs"), "user_ids");
         assert_eq!(field_name("a-b"), "a_b");
         assert_eq!(field_name("type"), "type_");
         assert_eq!(field_name("try"), "try_");
