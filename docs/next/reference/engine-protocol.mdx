@@ -1730,8 +1730,8 @@ and the worker that actually produced the event, not a later owner of the same s
 target contributes no effects to the source function's graph. Worker middleware and legacy executors
 that cannot preserve a restricted delivery are refused; unrestricted calls remain compatible.
 
-A direct call with limits, from its path, from a tier or from the `bound` of its target, is refused
-with `FX_DENIED` when it would go through the
+A direct call with limits, from its path or from a tier, is refused with `FX_DENIED` when it would go
+through the
 [middleware](../creating-workers/worker-manager#intercept-calls-with-middleware) of the worker's
 listener, also when the tier allows the middleware. The same applies to an observer: `observe` is
 refused, and an observer that exists runs nothing. It stays pending, or each activation and each
