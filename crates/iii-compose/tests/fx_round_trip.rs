@@ -112,7 +112,10 @@ fn the_writers_refuse_these_names() {
         let error = refused(&[("state", true, ids)], target);
         assert!(error.contains("`state::save_all`"), "{target}: {error}");
     }
-    let error = refused(&[("state", true, &["state::set", "state::setAsync"])], "python");
+    let error = refused(
+        &[("state", true, &["state::set", "state::setAsync"])],
+        "python",
+    );
     assert!(error.contains("set_async"), "{error}");
     assert!(refused(DIGIT, "go").contains("which Go does not export"));
     assert!(refused(NFKC, "javascript").contains("cannot name a JavaScript export"));
