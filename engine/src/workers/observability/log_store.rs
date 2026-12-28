@@ -131,9 +131,10 @@ enum Command {
 /// What the writer commits at once.
 #[derive(Clone)]
 struct Batch {
-    /// One more than the batch before; the file keeps the last one's.
+    /// Higher than any before, also when one is handed out again; the file
+    /// keeps that of the last one written.
     number: u64,
-    records: Vec<StoredLog>,
+    records: Vec<Arc<StoredLog>>,
     lost: Evicted,
     /// Every record up to this sequence is in the file with this batch, or
     /// counted as evicted there.
@@ -142,14 +143,17 @@ struct Batch {
 
 #[derive(Default)]
 struct Pending {
-    records: VecDeque<StoredLog>,
+    /// Shared, so that a query copies them without holding everybody up.
+    records: VecDeque<Arc<StoredLog>>,
     bytes: u64,
     /// Dropped before they reached the disk; written with the next batch.
     lost: Evicted,
     /// What the writer has in hand, until it is in the file or given back.
     writing: Option<Arc<Batch>>,
-    /// The number of the last batch in the file.
+    /// The number of the last batch handed out.
     batches: u64,
+    /// Every record up to this sequence is in the file, or counted there.
+    through: u64,
     commands: VecDeque<Command>,
     limits_changed: bool,
     stopped: bool,
@@ -163,6 +167,8 @@ pub struct OpenedAt {
     /// that one didn't close the file.
     pub continue_after: Option<u64>,
     pub newest_time: u64,
+    /// When that was. What is missing before `continue_after` is older.
+    pub opened_time: u64,
 }
 
 pub struct LogDiskStore {
@@ -273,6 +279,7 @@ impl LogDiskStore {
             retention_seconds: AtomicU64::new(config.retention_seconds),
             pending: Mutex::new(Pending {
                 batches: opened.batches,
+                through: opened.at.last_sequence,
                 ..Pending::default()
             }),
             work: Condvar::new(),
@@ -310,6 +317,11 @@ impl LogDiskStore {
 
     pub fn opened(&self) -> OpenedAt {
         self.opened
+    }
+
+    /// The last sequence whose record is in the file or counted there.
+    pub fn through(&self) -> u64 {
+        lock(&self.pending).through
     }
 
     /// The store that hands its records over goes on from the file's numbers.
@@ -353,7 +365,7 @@ impl LogDiskStore {
             return;
         }
         pending.bytes += weight;
-        pending.records.push_back(log);
+        pending.records.push_back(Arc::new(log));
         pending.keep_bound();
         let waiting = pending.records.len();
         if waiting == 1 || pending.is_batch() {
@@ -436,7 +448,7 @@ impl LogDiskStore {
     ) -> Result<LogsPage, String> {
         // Before the file is read: what is written in between is then in
         // both, and `Waiting::beyond` sorts that out.
-        let waiting = lock(&self.pending).waiting(matcher);
+        let waiting = lock(&self.pending).waiting();
         let mut connection =
             Connection::open(&self.database_path).map_err(|error| error.to_string())?;
         configure_read_connection(&mut connection)?;
@@ -455,15 +467,14 @@ impl LogDiskStore {
     ) -> rusqlite::Result<LogsPage> {
         let through = read_number(snapshot, "last_sequence")?;
         let last_sequence = through.max(waiting.last_sequence);
-        let (waiting, lost) = waiting.beyond(through, read_number(snapshot, "batches")?);
+        let (waiting, lost) = waiting.beyond(through, read_number(snapshot, "batches")?, matcher);
         let mut evicted = read_evicted(snapshot)?;
         evicted.add(lost);
-        // With records to add, only the answer in full can be cut to the page.
-        let (skip, take) = if waiting.is_empty() {
-            (offset, limit)
-        } else {
-            (0, offset.saturating_add(limit))
-        };
+        // Each record to add may move the page by one. So the file is read from
+        // that much earlier, and the page cut from both together.
+        let skip = offset.saturating_sub(waiting.len());
+        let offset = offset - skip;
+        let take = limit.saturating_add(offset);
 
         let (condition, values) = condition(matcher);
         let order = if matcher.after.is_some() {
@@ -542,34 +553,42 @@ impl LogDiskStore {
 
 /// What a query has to add to the file, as it was before the file was read.
 struct Waiting {
-    /// The matching ones, in order.
-    records: Vec<StoredLog>,
-    /// The newest sequence of all of them, matching or not.
+    records: Vec<Arc<StoredLog>>,
+    /// The newest sequence of all of them.
     last_sequence: u64,
     /// The batch in the writer's hand and what it counts as lost.
     writing: Option<(u64, Evicted)>,
-    /// Lost since, for the batch after `batches` and the one in hand.
+    /// Lost since, for a batch with a number above `batches`.
     lost: Evicted,
     batches: u64,
 }
 
 impl Waiting {
     /// What the file didn't have yet when its last batch was `batches` and it
-    /// held everything up to `through`.
-    fn beyond(mut self, through: u64, batches: u64) -> (Vec<StoredLog>, Evicted) {
-        self.records.retain(|log| log.sequence > through);
+    /// held everything up to `through`: the records that match, and what is
+    /// lost.
+    fn beyond(
+        self,
+        through: u64,
+        batches: u64,
+        matcher: &LogMatcher<'_>,
+    ) -> (Vec<StoredLog>, Evicted) {
         let mut lost = Evicted::default();
-        let mut newest = self.batches;
-        if let Some((number, evicted)) = self.writing {
-            newest = number;
-            if batches < number {
-                lost.add(evicted);
-            }
+        if let Some((number, evicted)) = self.writing
+            && batches < number
+        {
+            lost.add(evicted);
         }
-        if batches <= newest {
+        if batches <= self.batches {
             lost.add(self.lost);
         }
-        (self.records, lost)
+        let records = self
+            .records
+            .into_iter()
+            .filter(|log| log.sequence > through && matcher.matches(log))
+            .map(|log| (*log).clone())
+            .collect();
+        (records, lost)
     }
 }
 
@@ -606,8 +625,9 @@ impl Pending {
         if self.records.is_empty() {
             through = through.max(lost.newest_sequence);
         }
+        self.batches += 1;
         let batch = Arc::new(Batch {
-            number: self.batches + 1,
+            number: self.batches,
             records,
             lost,
             through,
@@ -628,14 +648,13 @@ impl Pending {
         self.keep_bound();
     }
 
-    fn waiting(&self, matcher: &LogMatcher<'_>) -> Waiting {
+    fn waiting(&self) -> Waiting {
         let writing = self.writing.as_deref();
         Waiting {
             records: writing
                 .map_or(&[][..], |batch| &batch.records)
                 .iter()
                 .chain(&self.records)
-                .filter(|log| matcher.matches(log))
                 .cloned()
                 .collect(),
             last_sequence: self
@@ -778,7 +797,9 @@ fn open_file(connection: &mut Connection) -> rusqlite::Result<Opened> {
         [],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    let last_sequence = read_number(&transaction, "last_sequence")?.max(highest as u64);
+    let last_sequence = read_number(&transaction, "last_sequence")?
+        .max(highest as u64)
+        .max(evicted.newest_sequence);
     let now = now_ns();
     let mut continue_after = None;
     if read_meta(&transaction, "clean")?.as_deref() != Some("1") {
@@ -800,6 +821,7 @@ fn open_file(connection: &mut Connection) -> rusqlite::Result<Opened> {
             last_sequence,
             continue_after,
             newest_time: (newest as u64).max(evicted.newest_time),
+            opened_time: now,
         },
         batches,
         evicted,
@@ -978,7 +1000,7 @@ impl Writer {
             match written {
                 Ok(evicted) => {
                     pending.writing = None;
-                    pending.batches = batch.number;
+                    pending.through = pending.through.max(batch.through);
                     *lock(&store.evicted) = evicted;
                 }
                 Err(error) => {
@@ -1022,7 +1044,7 @@ impl Writer {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             )?;
             for log in &batch.records {
-                let payload = serde_json::to_string(log)
+                let payload = serde_json::to_string(log.as_ref())
                     .map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))?;
                 insert.execute(params![
                     sql(log.sequence),
@@ -1304,6 +1326,8 @@ mod tests {
         assert!(second > NUMBERS_PER_SECOND);
         // A reader that had reached 1 learns that it may have missed some.
         assert_eq!(page.newest_evicted_sequence, second - 1);
+        // And one that goes by time, for all of the time until now.
+        assert!(page.newest_evicted.unwrap() > page.logs[0].timestamp_unix_nano);
         assert_eq!(page.evicted, 1);
 
         // Once more, before anything was written: further still.
@@ -1649,6 +1673,44 @@ mod tests {
             .page(&LogMatcher::new(&LogsFilter::default()).unwrap(), 1, 1)
             .unwrap();
         assert_eq!((newest.total, newest.logs[0].body.as_str()), (3, "two"));
+
+        // So it goes to another disk: what waited comes along, as far as
+        // memory still has it, and the rest counts.
+        let elsewhere = tempfile::tempdir().unwrap();
+        memory.detach_archive();
+        archive.close(false);
+        memory.set_archived_through(archive.through());
+        let other = open(elsewhere.path());
+        memory.attach_archive(&other);
+        let page = read(&other, &after(0));
+        assert_eq!(found(&page), [(2, "three")]);
+        assert_eq!((page.evicted, page.newest_evicted_sequence), (1, 1));
+        other.close(true);
+    }
+
+    /// The same pages, whether nothing, some or all of it is in the file.
+    #[test]
+    fn a_page_is_the_same_wherever_its_records_are() {
+        let directory = tempfile::tempdir().unwrap();
+        let (memory, archive) = start(directory.path(), 100);
+        let now = now_ns();
+        for index in 0..30 {
+            // Out of order in time, so that both parts mix.
+            memory.store(log(&index.to_string(), now + index * 7 % 30));
+            if index == 19 {
+                archive.flush().unwrap();
+            }
+        }
+        for filter in [LogsFilter::default(), after(0), after(12)] {
+            for (offset, limit) in [(0, 5), (3, 10), (14, 9), (25, 50), (40, 5), (7, 0)] {
+                let here = memory.get_logs_page(&filter, Some(offset), Some(limit));
+                let there = archive
+                    .page(&LogMatcher::new(&filter).unwrap(), offset, limit)
+                    .unwrap();
+                assert_eq!(found(&there), found(&here), "{offset}, {limit}");
+                assert_eq!(there.total, here.total);
+            }
+        }
         archive.close(true);
     }
 

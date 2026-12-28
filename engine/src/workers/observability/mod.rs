@@ -1721,13 +1721,17 @@ impl ObservabilityWorker {
         }
         // SWAP tier (log archive), by the same rule as the trace archive: a
         // `None` block never swaps, and limits change in place.
-        if let Some(log_storage) = &new.log_storage {
+        if let Some(log_storage) = &new.log_storage
+            && new.enabled.unwrap_or(true)
+            && (otel::is_log_storage_configured() || old.log_storage != new.log_storage)
+        {
             // By what is open, not by what changed: an archive that couldn't
             // be opened, or had no logs to keep yet, gets its next chance.
             let open = otel::get_log_disk_storage();
             let fits = match &open {
                 Some(archive) => {
                     log_storage.enabled
+                        && !archive.is_closed()
                         && archive.directory() == std::path::Path::new(&log_storage.directory)
                 }
                 None => !log_storage.enabled,

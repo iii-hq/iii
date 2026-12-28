@@ -236,7 +236,7 @@ and the [console](../using-iii/ade) shows it next to the trace it was logged in.
 
 The engine keeps the last `logs_max_count` lines it received (1000 by default) in memory and drops
 lines older than `logs_retention_seconds` there. With `log_storage` in the observability worker's
-configuration it also keeps every line on disk, by default up to 30 days and 1 GiB, as
+configuration it also keeps them on disk, by default up to 30 days and 1 GiB, as
 `trace_storage` keeps traces, and they are still there after a restart. New installations have it on. If your
 configuration is older, turn it on in the console, or add the block to the `value` in
 `config/iii-observability.yaml`, leave the rest as it is, and restart the engine:

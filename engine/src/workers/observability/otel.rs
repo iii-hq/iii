@@ -5621,7 +5621,7 @@ impl InMemoryLogStorage {
             if let Some(after) = opened.continue_after {
                 archive.note_missing(Evicted {
                     count: 1,
-                    newest_time: opened.newest_time,
+                    newest_time: opened.opened_time,
                     newest_sequence: after,
                 });
                 sequence = after;
@@ -5657,6 +5657,13 @@ impl InMemoryLogStorage {
         }
         archive.set_numbered();
         *self.archive.write().unwrap() = Some(archive.clone());
+    }
+
+    /// Corrects what [`Self::detach_archive`] assumes, once the archive is
+    /// closed: what it couldn't write any more isn't in it.
+    pub(super) fn set_archived_through(&self, sequence: u64) {
+        self.archived_through
+            .fetch_min(sequence, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Goes on in memory alone, under the same id and numbers.
@@ -5990,6 +5997,16 @@ pub fn init_log_storage(max_logs: Option<usize>) {
 /// The durable archive beside [`LOG_STORAGE`], replaceable like the one for
 /// traces.
 static LOG_DISK_STORAGE: RwLock<Option<Arc<super::log_store::LogDiskStore>>> = RwLock::new(None);
+static LOG_STORAGE_CONFIGURED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether this process has said what to do with its logs. One that only uses
+/// an engine for a moment, as `iii build` does, hasn't, and leaves the
+/// project's logs alone.
+pub(super) fn is_log_storage_configured() -> bool {
+    LOG_STORAGE_CONFIGURED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 static LOG_STORAGE_INIT_ERROR: RwLock<Option<String>> = RwLock::new(None);
 
 pub(super) fn get_log_disk_storage() -> Option<Arc<super::log_store::LogDiskStore>> {
@@ -6003,6 +6020,7 @@ pub(super) fn get_log_disk_storage() -> Option<Arc<super::log_store::LogDiskStor
 /// As for traces, a failure is not fatal: logs stay in memory, and the health
 /// check says so.
 pub fn configure_log_storage(config: Option<LogStorageConfig>) {
+    LOG_STORAGE_CONFIGURED.store(true, std::sync::atomic::Ordering::Relaxed);
     let previous = LOG_DISK_STORAGE
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -6014,6 +6032,9 @@ pub fn configure_log_storage(config: Option<LogStorageConfig>) {
         }
         // Memory keeps the id and gives out more numbers.
         previous.close(false);
+        if let Some(storage) = get_log_storage() {
+            storage.set_archived_through(previous.through());
+        }
     }
 
     let opened = config

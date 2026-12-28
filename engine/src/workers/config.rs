@@ -693,10 +693,10 @@ impl EngineBuilder {
 
     pub async fn destroy(self) -> anyhow::Result<()> {
         tracing::warn!("Shutting down engine and destroying workers");
-        destroy_running_workers(self.engine.clone(), &self.running).await?;
+        let destroyed = destroy_running_workers(self.engine.clone(), &self.running).await;
         tracing::warn!("Engine shutdown complete");
         close_log_storage().await;
-        Ok(())
+        destroyed
     }
 
     /// Starts the engine server

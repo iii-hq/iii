@@ -376,12 +376,13 @@ many match. A search by attributes reads every record the other filters leave, s
 trace where you can. When too many such lists run at once, `engine::logs::list` answers
 `observability_busy`: try again.
 
-Nobody waits for the disk. When it can't be written, up to 64 MiB of records wait for it, lists show
-them together with what is on disk, and `engine::health::check` reports the logs component as
+Nobody waits for the disk. When it can't be written, up to 64 MiB of records wait for it (then
+the oldest go), lists show them together with what is on disk, and `engine::health::check` reports the logs component as
 `degraded` with the reason. When it can't be read either, lists show what memory holds. A record over
 8 MiB, or over a sixteenth of `max_disk_bytes`, isn't kept on disk.
 
-A changed `log_storage.directory` starts a new, empty store; the old one stays where it is.
+Another `log_storage.directory` is another store: a new one starts empty, and the old one stays where
+it is.
 
 Each `engine::logs::list` answer also reports what the store has dropped since it was created:
 `evicted` counts the records its limits evicted (those of `log_storage`, or without it
@@ -391,7 +392,7 @@ one). An answer with `start_time * 1_000_000 > newest_evicted_unix_nano` lost no
 received, whatever order records arrived in; one that reaches back to it may be missing records.
 Records the engine never stored (sampled out, or below `level`) are not counted. Without
 `log_storage` a restart empties the store and starts both again from zero. With it both live on,
-and when the engine before didn't end properly, or had `log_storage` off in the meantime, they count
+and when the engine before didn't end properly, or `log_storage` was switched off while it ran, they count
 one record more, for what may be missing; `sequence` then skips ahead, so that no number is given out
 twice.
 
