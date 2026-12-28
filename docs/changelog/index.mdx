@@ -31,7 +31,10 @@ type: "reference"
   `engine::health::check` answers with `engine`: an `id` that stays the same after a restart, an
   update and a move, and the `public_key` it is made from. A client that knows several engines can
   tell them apart by it and recognise one that moved. The key pair lies in
-  `data/engine/identity.pem`; delete it in a copy of an engine you want to run beside the first. See
+  `data/engine/identity.pem`; delete it in a copy of an engine you want to run beside the first.
+
+  `engine::identity::prove` signs a random value with that key, so a client can check that whoever
+  answers can reach the engine with that id. See
   [Which engine is this](/next/using-iii/engine#which-engine-is-this).
 </Update>
 
