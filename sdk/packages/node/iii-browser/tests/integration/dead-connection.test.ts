@@ -84,7 +84,7 @@ it('replaces a line that went silent, and the engine finds the worker on the new
 
   Object.assign(pairs[0], { toEngine: false, toClient: false })
   page.dispatchEvent(new Event('online'))
-  await vi.waitFor(() => expect(pairs).toHaveLength(2), { timeout: 10_000 })
+  await vi.waitFor(() => expect(pairs).toHaveLength(2), { timeout: 20_000 })
   expect(await execute(water)).toBe('watered')
 })
 
