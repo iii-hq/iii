@@ -172,10 +172,10 @@ includes its CLI name. An entry without `writers` accepts every caller. An empty
 The list is only as strong as the names it relies on. A session can register any free name,
 including a listed one, unless its auth result limits it with
 [`worker_names`](../creating-workers/worker-manager#bind-worker-names-to-a-session). A listener
-without an auth function binds no names. Engine releases and prereleases through 0.28.1 ignore
-`worker_names`, and a standalone `rbac-proxy` that authenticates workers must enforce it itself.
-Before you rely on `writers` to keep other workers out, bind names on every listener and proxy
-they can reach.
+without an auth function binds no names. Engine releases and prereleases without support for
+`worker_names` ignore it, and a standalone `rbac-proxy` that authenticates workers must enforce it
+itself. Before you rely on `writers` to keep other workers out, bind names on every listener and
+proxy they can reach.
 
 SDKs register a worker's name in the background, so a call made right after connecting can reach
 the engine before the name does. A write that depends on the name then returns
@@ -183,7 +183,8 @@ the engine before the name does. A write that depends on the name then returns
 `worker_name_conflict: wait`, this lasts until the connection that holds the name closes. For a
 connection that declares no namespace, the engine waits `registration_namespace_grace_ms` for the
 registration. A write that arrives later but still before the name returns `NOT_A_WRITER`, or
-`INVALID_WRITERS` for `self`.
+`INVALID_WRITERS` for `self`. If the session may not use `default`, the wait has no time limit: it
+lasts until the worker registers.
 
 The list applies from the moment the store accepts it. If a memory-only override was already
 active, creating the entry with `register` or `ensure` keeps that override. The list governs
@@ -279,10 +280,11 @@ Memory-only writes stay local to the delegated engine, where the remote list doe
 
 ### Downgrade and upgrade again
 
-Engine releases and prereleases through 0.28.1 neither enforce `writers` nor keep it. They drop
-the list from the file the next time they save the entry, which includes its worker registering
-at startup. After you upgrade again, that entry accepts every caller, and a worker cannot
-restore the list with `register` or `ensure`.
+Engine releases and prereleases without support for `writers` neither enforce it nor keep it. They
+drop the list from the file the next time they save the entry, which includes its worker
+registering at startup. After you upgrade again, that entry accepts every caller, and a worker
+cannot restore the list with `register` or `ensure`. See the [changelog](/changelog) for the first
+release with support.
 
 Before you downgrade, copy the lists somewhere the older engine does not write. After you
 upgrade, put them back in the files before you start the engine, then check each one with

@@ -1431,7 +1431,8 @@ impl Engine {
     /// connection holds. A registration that succeeds stores the name before
     /// this turns false. It also turns false without a name when the engine
     /// refuses the connection, or when the grace period ends, after which a late
-    /// register can still store one. In-process workers never wait.
+    /// register can still store one. The grace period does not end it for a
+    /// session that may not use `default`. In-process workers never wait.
     pub(crate) fn registration_pending(&self, worker_id: &Uuid) -> bool {
         matches!(
             self.namespace_states.get(worker_id).as_deref(),
