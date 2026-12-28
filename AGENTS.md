@@ -52,7 +52,18 @@ iii cloud rollback [<number>] [--env <name>] [--wait [--timeout <dur>]] [--json]
                                   # rolls back to deployment #<number>, else the newest earlier one iii cloud
                                   # takes (rollback_preview of each); prints the preview, asks on a TTY
                                   # (--yes in CI or with --json), then deployments.rollback, followed as
-                                  # deploy follows; deploy's exit codes (1 also: not confirmed)
+                                  # deploy follows; deploy's exit codes (1 also: not confirmed);
+                                  # --preview only shows what returns and what stays (needs `read`, rolls nothing back)
+iii cloud plan [--env <name>] [--commit <sha> | --upload <id> | --dir <path>] [--manifest <path>] [--json]
+                                  # what iii cloud would deploy, without deploying: issues, estimate, changes, risks,
+                                  # approval. The server analyses it: the branch head by default, --dir sends the
+                                  # folder as deploy does (needs `deploy`). Exit: 0 ok, 3 a blocking issue
+iii cloud status [<number|id>] [--env <name>] [--json]
+                                  # one deployment (default: the newest): status, stage, error, next step; needs `read`
+iii cloud package [--dir <path>] [--output-file <file>] [--json]
+iii cloud unpack --file <file> --digest sha256:<hex> --dir <new-folder> [--json]
+                                  # offline, no sign-in: package shows (and writes) the archive deploy would send, exit 3
+                                  # when a path may hold a secret; unpack restores it into a new folder after the digest matches
 ```
 
 ## Project Map

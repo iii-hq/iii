@@ -41,8 +41,8 @@ use tar::EntryType;
 pub const MAX_ARCHIVE: u64 = 100 << 20;
 /// The build's limits on the archive unpacked (`Limits` of crates/build/src/source.rs): the bytes of the tar
 /// stream, and its entries, the top-level folder included.
-const MAX_UNPACKED: u64 = 2 << 30;
-const MAX_ENTRIES: usize = 200_000;
+pub(super) const MAX_UNPACKED: u64 = 2 << 30;
+pub(super) const MAX_ENTRIES: usize = 200_000;
 
 /// The file of what not to send, at the root of the folder.
 pub const IGNORE_FILE: &str = ".iiicloudignore";

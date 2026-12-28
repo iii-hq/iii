@@ -60,36 +60,44 @@ pub struct RollbackArgs {
     pub timeout: Duration,
 
     /// Print the result as JSON on stdout (`url`, `deployment`, `target`, and `timed_out` on a
-    /// timeout); the preview and the progress lines go to stderr. Needs --yes.
+    /// timeout; with --preview, the preview); the preview and the progress lines go to stderr.
+    /// Needs --yes, or --preview.
     #[arg(long)]
     pub json: bool,
 
     /// Roll back without asking: needed without a terminal (in CI) and with --json.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "preview")]
     pub yes: bool,
+
+    /// Only show what the rollback would bring back and what stays, then stop: nothing is rolled
+    /// back, and a key needs only the `read` permission.
+    #[arg(long, conflicts_with = "wait")]
+    pub preview: bool,
 }
 
 impl RollbackArgs {
     /// Where the rollback happens, as the command line asks, and what an API key needs for it.
     fn ask(&self) -> Ask<'_> {
+        let read = (
+            "read",
+            "to find the deployment to roll back to and preview the rollback",
+        );
         Ask {
             env: self.env.as_deref(),
             project: self.project.as_deref(),
             team: self.team.as_deref(),
             action: "roll back",
-            needs: vec![
-                ("deploy", "to roll back"),
-                (
-                    "read",
-                    "to find the deployment to roll back to and preview the rollback",
-                ),
-            ],
+            needs: if self.preview {
+                vec![read]
+            } else {
+                vec![("deploy", "to roll back"), read]
+            },
         }
     }
 }
 
 /// A deployment's number as people write it: `45` or `#45`.
-fn number(raw: &str) -> Result<u64, String> {
+pub(super) fn number(raw: &str) -> Result<u64, String> {
     let text = raw.trim();
     let digits = text.strip_prefix('#').unwrap_or(text);
     match digits.parse::<u64>() {
@@ -118,8 +126,8 @@ fn asks(yes: bool, json: bool, terminal: bool) -> Result<bool, CliError> {
 
 pub async fn run(args: &RollbackArgs) -> Result<i32, CliError> {
     let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-    // Refused before the first call to iii cloud.
-    let asks = asks(args.yes, args.json, terminal)?;
+    // Refused before the first call to iii cloud. A preview asks nothing.
+    let asks = !args.preview && asks(args.yes, args.json, terminal)?;
     let out = Out::from_env(args.json);
     let remote = git(Path::new("."), &["remote", "get-url", "origin"]);
     let cloud = Cloud::connect(&args.cloud.cloud_url, args.env.as_deref()).await?;
@@ -172,6 +180,20 @@ async fn execute(
     for line in preview_lines(out, &target, &deployment, &preview) {
         out.line(&line);
     }
+    if args.preview {
+        out.json(&json!({
+            "target": preview["target"],
+            "returns": preview["returns"],
+            "stays": preview["stays"],
+            "side_effects": preview["side_effects"],
+            "queue": preview["queue"],
+        }));
+        out.line(&format!(
+            "Nothing was rolled back. To roll back: iii cloud rollback {to} --env {}",
+            target.environment_name
+        ));
+        return Ok(0);
+    }
     if let Some(ask) = ask
         && !ask(&format!("Roll back {} to #{to}?", target.environment_name))
     {
@@ -220,7 +242,7 @@ async fn rollback_refusal(
 }
 
 /// One page of the environment's deployments, newest first, and the cursor of the next one.
-async fn page(
+pub(super) async fn page(
     cloud: &Cloud,
     target: &Target,
     cursor: Option<&str>,
@@ -242,7 +264,7 @@ async fn page(
 }
 
 /// Deployment #`n` of the environment, from its list.
-async fn numbered(cloud: &Cloud, target: &Target, n: u64) -> Result<Value, CliError> {
+pub(super) async fn numbered(cloud: &Cloud, target: &Target, n: u64) -> Result<Value, CliError> {
     let mut cursor: Option<String> = None;
     loop {
         let (deployments, next) = page(cloud, target, cursor.as_deref()).await?;
@@ -762,6 +784,7 @@ mod tests {
             timeout: Duration::from_secs(1800),
             json: false,
             yes: true,
+            preview: false,
         }
     }
 
@@ -1221,5 +1244,87 @@ mod tests {
                 assert_eq!(input["environment_id"], "e2", "{function}");
             }
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_preview_shows_what_returns_and_stays_and_rolls_nothing_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut world = world();
+        // A key that only reads is enough to look.
+        world.key = Key::One;
+        world.permissions = &["read"];
+        let (fake, cloud) = fake(dir.path(), Source::Env, world).await;
+        let mut args = args(Some(45), None);
+        args.yes = false;
+        args.preview = true;
+        args.json = true;
+        let out = Out::plain_json();
+        let code = execute(&cloud, &out, &args, None, None, QUICK).await;
+        assert_eq!(code, Ok(0));
+        assert_eq!(previewed(&fake), ["d45"]);
+        assert!(fake.inputs("cloud::deployments::rollback").is_empty());
+        let printed = out.printed.lock().unwrap();
+        assert_eq!(printed.len(), 1);
+        assert_eq!(printed[0]["target"]["number"], 45);
+        assert_eq!(printed[0]["returns"][0], "code");
+        assert_eq!(printed[0]["stays"][0], "data");
+        assert_eq!(printed[0]["side_effects"], json!([]));
+        assert!(
+            printed[0]["queue"]
+                .as_str()
+                .unwrap()
+                .contains("No other deployment")
+        );
+        let lines = out.lines.lock().unwrap().join("\n");
+        assert!(
+            lines.contains("Restored:") && lines.contains("Not restored:"),
+            "{lines}"
+        );
+        assert!(
+            lines.contains(
+                "Nothing was rolled back. To roll back: iii cloud rollback 45 --env staging"
+            ),
+            "{lines}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_preview_of_a_deployment_iii_cloud_refuses_says_why_and_exits_2() {
+        let dir = tempfile::tempdir().unwrap();
+        let (fake, cloud) = fake(dir.path(), saved(), world()).await;
+        let mut args = args(Some(44), Some("staging"));
+        args.preview = true;
+        let remote = Some("git@github.com:acme/web.git");
+        let error = execute(&cloud, &Out::plain(), &args, remote, None, QUICK)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, 2);
+        assert!(
+            error.message.contains("never reached Ready"),
+            "{}",
+            error.message
+        );
+        assert!(fake.inputs("cloud::deployments::rollback").is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_key_without_read_cannot_even_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut world = world();
+        world.key = Key::One;
+        world.permissions = &["deploy"];
+        let (fake, cloud) = fake(dir.path(), Source::Env, world).await;
+        let mut args = args(Some(45), None);
+        args.preview = true;
+        let error = execute(&cloud, &Out::plain(), &args, None, None, QUICK)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, 2);
+        assert!(
+            error.message.contains("lacks the `read` permission"),
+            "{}",
+            error.message
+        );
+        assert!(fake.inputs("cloud::deployments::list").is_empty());
     }
 }

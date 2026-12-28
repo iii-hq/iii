@@ -160,6 +160,32 @@ impl Out {
     }
 }
 
+/// A value from outside (the API, a manifest, git) made safe for a human line: no control characters (escape
+/// sequences, carriage returns, new lines), no invisible or bidirectional formatting characters, and nothing a CI
+/// reads as a command (GitHub Actions' `::`, Azure Pipelines' `##`), so it can't rewrite the terminal or annotate
+/// the run.
+pub fn safe(text: &str) -> String {
+    let mut clean = String::with_capacity(text.len());
+    for c in text.chars() {
+        let invisible = matches!(
+            c,
+            '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+        );
+        if c.is_whitespace() && c.is_control() {
+            clean.push(' ');
+        } else if c.is_control() || invisible {
+            clean.push('\u{fffd}');
+        } else {
+            clean.push(c);
+        }
+    }
+    // Each pass splits every pair: `:::` becomes `: : :`.
+    while clean.contains("::") || clean.contains("##") {
+        clean = clean.replace("::", ": :").replace("##", "# #");
+    }
+    clean
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -183,5 +209,13 @@ mod tests {
         assert_eq!(out.paint(Paint::Red, "failed"), "failed");
         let out = Out { color: true, ..out };
         assert_eq!(out.paint(Paint::Red, "failed"), "\x1b[31mfailed\x1b[0m");
+    }
+
+    #[test]
+    fn outside_text_loses_control_characters_and_ci_commands() {
+        assert_eq!(safe("a\x1b[31mb\r\nc"), "a\u{fffd}[31mb  c");
+        assert_eq!(safe("::error::x ## y"), ": :error: :x # # y");
+        assert_eq!(safe("a\u{202e}b"), "a\u{fffd}b");
+        assert_eq!(safe("plain text"), "plain text");
     }
 }
