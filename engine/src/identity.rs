@@ -255,7 +255,14 @@ fn sync_directory(directory: &Path) -> std::io::Result<()> {
     };
     match File::open(directory)?.sync_all() {
         // Some network file systems have no such thing.
-        Err(error) if error.kind() == ErrorKind::InvalidInput => Ok(()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::InvalidInput | ErrorKind::Unsupported
+            ) =>
+        {
+            Ok(())
+        }
         synced => synced,
     }
 }
