@@ -44,7 +44,7 @@ engine:
 |---|---|---|
 | `port` | integer | Port to bind. Defaults to `49134`. The first `iii-worker-manager` entry in the config sets the main engine port; additional entries start separate listeners. |
 | `host` | string | Host to bind. Defaults to `0.0.0.0`. |
-| `middleware_function_id` | string | Function ID invoked before every worker call on this listener. Receives `MiddlewareFunctionInput`; the middleware is responsible for invoking the target function and returning its result. Works with or without RBAC. |
+| `middleware_function_id` | string | Function ID invoked before every worker call on this listener, and before the target of every observer its workers create (see [Middleware](#middleware)). Receives `MiddlewareFunctionInput`; the middleware is responsible for invoking the target function and returning its result. Works with or without RBAC. |
 | `rbac` | RbacConfig | RBAC block. When present, the listener applies role-based access control to every connection. |
 | `handshake_timeout_ms` | integer | Deadline for an accepted connection to complete the WebSocket upgrade. Defaults to `10000`. |
 | `idle_timeout_ms` | integer | A worker session that sends nothing for this long is closed and cleaned up like a disconnect, freeing its worker name, functions and observers. The engine pings a session quiet for a third of it, so a client that answers pings stays. Defaults to `60000`; `0` turns it off; otherwise at least `1000`. |
@@ -71,13 +71,17 @@ to `default` on this path.
 
 A reconnect may declare a different authorized namespace. Its reattach token
 identifies the socket to retire, not the namespace for the replacement. Clients
-without either declaration retain the legacy grace period; if a later announcement
+without either declaration retain the legacy grace period, except a session whose
+`namespaces` leave out `default`: it has no fallback and waits for its announcement.
+If a later announcement
 contradicts the fixed namespace, the engine closes the socket and cleans up its
 registrations instead of continuing in the wrong namespace.
 
 ## Multiple Listeners
 
 `iii-worker-manager` is a `mandatory` worker. Multiple entries are supported and each opens a separate listener with its own port, host, middleware, and RBAC config. The typical production shape is one internal listener on `49134` for trusted workers and one external RBAC listener on a different port for untrusted clients.
+
+The functions a listener calls itself (`auth_function_id`, `middleware_function_id`, `on_function_registration_function_id` and `on_observer_registration_function_id`) must be hosted by workers that connect through a listener without `rbac`. The engine refuses their ids to every session of a listener with `rbac`, for the ids of all listeners and also while no worker holds them: the session gets `RegistrationRejected` with code `FUNCTION_NAMESPACE_CONFLICT` and `owner_worker_id` `engine (called by a worker listener)`, and keeps its other functions. The middleware id is reserved in every namespace, the others in `default`.
 
 ### Sealed listener
 
@@ -92,6 +96,8 @@ path" in `engine/src/workers/sandbox/README.md`.
 ## Middleware
 
 When `middleware_function_id` is set, every invocation routed through this listener is delivered to the middleware instead of the target function. The middleware decides whether to invoke the target (via `iii.call`) and what to return.
+
+The observers of this listener's workers go through it too: each activation, and each call through an observer, is delivered to the middleware instead of the observer's target. Two kinds of target are invoked directly: a function that the observing worker hosts itself, and the engine's own `engine::*` functions (a direct call to those skips the middleware too).
 
 ### MiddlewareFunctionInput
 

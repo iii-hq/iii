@@ -469,6 +469,14 @@ default) for an activation never answered. The observed `input` never contains t
 }
 ```
 
+When the listener of the worker that created the observer has a `middleware_function_id`, the engine
+invokes that middleware instead of the target, in the target's namespace. The middleware's `data` is
+the input it gets for a direct call: the target as `function_id`, and the activation's `data` as
+`payload`. The frame keeps the `metadata`, `caller`, `observe_depth` and `activation` of the
+activation. A target hosted by the worker that created the observer, and the engine's own `engine::*`
+functions, are invoked directly. See
+[Worker manager](../creating-workers/worker-manager#intercept-calls-with-middleware).
+
 ### Calls through an observer
 
 A function's `onObservationDeliver` hook can run an observer's target itself with
@@ -490,8 +498,12 @@ call. The call runs as an activation of the observer: the target runs under the 
 worker that created the observer, and the payload goes as given less a top-level
 `_caller_worker_id`, so the host's identity and grants authorize nothing the target does. It is that
 worker's call: a private target takes it only when that worker hosts the target. The host is the
-call's `caller`. The deliver hook applies the observer's capture and filters with `obs.matches(call)`
-before it calls.
+call's `caller`.
+
+The middleware of that worker's listener applies as it does to an activation: it is invoked instead
+of the target, and its result or error is the answer to the call.
+
+The deliver hook applies the observer's capture and filters with `obs.matches(call)` before it calls.
 
 ```json
 {
@@ -687,8 +699,8 @@ The answer for a function with a deliver hook:
 
 The engine sends this message when it refuses a registration. Each message contains one identity
 field. For a conflict with a live worker in `namespace`, `owner_worker_id` identifies the worker
-that owns the identity; on every other rejection it is `""`. `code` specifies the cause and the
-severity:
+that owns the identity. For a [reserved id](#reserved-ids) it names the engine, and on every other
+rejection it is `""`. `code` specifies the cause and the severity:
 
 | `code`                        | Identity field | Connection           | Severity                                                                                                                                                                                    |
 | ----------------------------- | -------------- | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -706,7 +718,8 @@ observers only once the worker holds its name: a worker refused its name, or sti
 gets none of them back.
 
 A function id refused because it is [reserved](#reserved-ids) also arrives as
-`FUNCTION_NAMESPACE_CONFLICT`. No worker owns it, so `owner_worker_id` is `engine (reserved prefix)`.
+`FUNCTION_NAMESPACE_CONFLICT`. No worker owns it, so `owner_worker_id` is `engine (reserved prefix)`,
+or `engine (called by a worker listener)` for an id that a listener calls.
 
 A function conflict has this format:
 
@@ -1429,6 +1442,10 @@ The reserved-id check does not reject these functions.
 `sandbox::*` is reserved in `default` for the engine's sandbox router. A sandbox adapter registers
 its own `<adapter>::*` ids. A custom worker in `default` that tries to register a `sandbox::*`
 function id has that registration refused.
+
+The ids that a worker listener calls (its auth function, middleware, and registration hooks) are
+reserved for workers that connect through a listener without `rbac`. See
+[Worker manager](../creating-workers/worker-manager).
 
 ### Wire compatibility
 

@@ -416,7 +416,7 @@ impl FxGraphs {
 
     /// A reference-only policy needs payload checks on the eventual direct
     /// route, but does not itself start a restricted continuation.
-    pub(super) fn may_start_restricted_route(&self, namespace: &str, function_id: &str) -> bool {
+    pub(crate) fn may_start_restricted_route(&self, namespace: &str, function_id: &str) -> bool {
         let Some(functions) = self.functions.upgrade() else {
             return self.has_policy();
         };

@@ -17,11 +17,16 @@ use iii_fx_policy::{EarnedGrade, FunctionId, Name, ScopeLimit};
 use serde_json::{Map, json};
 use uuid::Uuid;
 
-use super::{Deps, FnKey, Observer, ObserverRegistry};
+use super::{
+    Deps, FnKey, Observer, ObserverRegistry,
+    dispatch::{Middleware, ObserverCall},
+    lifecycle::Observing,
+};
 use crate::{
     engine::{
         ENQUEUE_PROVIDER_FUNCTION_ID,
         fx_graph::{EndpointEvidence, RouteEvidence, RouteInput},
+        restricted_middleware_refusal,
     },
     function::HandlerFn,
     fx::{
@@ -29,11 +34,21 @@ use crate::{
         function_policy::ReferencePlan,
         route::{RouteCheck, projected_job},
     },
-    protocol::{DEFAULT_NAMESPACE, ErrorBody},
+    protocol::{CallAction, DEFAULT_NAMESPACE, ErrorBody},
     worker_connections::WorkerConnection,
+    workers::worker::rbac_session::Session,
 };
 
-pub(super) type CheckedObserverRoute = (Arc<HandlerFn>, Option<FxPath>);
+/// What a call through an observer runs, checked: the target, or the middleware of the observing
+/// worker's listener in its place.
+pub(super) struct CheckedObserverRoute {
+    pub handler: Arc<HandlerFn>,
+    pub path: Option<FxPath>,
+    /// Who observed when the route was chosen.
+    pub observing: Observing,
+    /// The middleware, with its input.
+    pub middleware: Option<(Middleware, serde_json::Value)>,
+}
 
 /// A function id that the args of an observer give at a marked place of the `args_format`.
 pub(super) struct Named {
@@ -234,7 +249,8 @@ impl ObserverRegistry {
         if scope.is_none() && !deps.fx.has_policy() {
             return Ok(());
         }
-        Self::check_fx_endpoints(deps, source, target, scope.as_deref())?;
+        let observing = (worker.id, worker.session.as_deref());
+        Self::check_fx_endpoints(deps, source, target, observing, scope.as_deref())?;
         if let Some(scope) = scope.as_deref() {
             self.check_named_fx(deps, scope, source, args)?;
         }
@@ -332,8 +348,17 @@ impl ObserverRegistry {
         deps: &Deps,
         source: &FnKey,
         target: &FnKey,
+        observing: (Uuid, Option<&Session>),
         scope: Option<&ScopeLimit>,
     ) -> Result<Option<ErrorBody>, ErrorBody> {
+        // A target that is not there yet can still be a function of the observing worker.
+        let through_middleware = deps
+            .functions
+            .get_handler(&target.0, &target.1)
+            .is_some_and(|handler| Self::through_middleware(deps, target, &handler, observing));
+        if through_middleware {
+            Self::check_middleware_route(deps, target, scope.is_some())?;
+        }
         let mut publishing = None;
         for (key, reading) in [(source, true), (target, false)] {
             if let Some(reason) = Self::check_fx_endpoint(deps, key, reading, scope)? {
@@ -341,6 +366,61 @@ impl ObserverRegistry {
             }
         }
         Ok(publishing)
+    }
+
+    /// Whether a call of `target` by the observing worker goes through the middleware of its
+    /// listener: the rule of [`Self::middleware_key`], from the publication of `handler`. The
+    /// callers can hold a lock with which `function_owners` is not waited for. `false` too while
+    /// `handler` has no publication: the check of the target waits for it.
+    pub(super) fn through_middleware(
+        deps: &Deps,
+        target: &FnKey,
+        handler: &Arc<HandlerFn>,
+        (observing, session): (Uuid, Option<&Session>),
+    ) -> bool {
+        session.is_some_and(|session| session.config.middleware_function_id.is_some())
+            && match deps.fx.route_evidence(&target.0, &target.1, handler) {
+                Some(RouteEvidence::Worker { owner, .. }) => owner != observing,
+                Some(RouteEvidence::Hosted) => !target.1.starts_with("engine::"),
+                Some(RouteEvidence::PolicyFree) | None => false,
+            }
+    }
+
+    /// As for a direct call: no middleware carries limits on, neither those of the call
+    /// (`limited`) nor the ones that start at the target.
+    fn check_middleware_route(deps: &Deps, target: &FnKey, limited: bool) -> Result<(), ErrorBody> {
+        if limited || deps.fx.may_start_restricted_route(&target.0, &target.1) {
+            return Err(restricted_middleware_refusal());
+        }
+        Ok(())
+    }
+
+    /// The policy of the middleware itself, for the call with `input`: it runs as a call of the
+    /// engine, with no limits of the observer.
+    pub(super) fn check_fx_middleware(
+        &self,
+        deps: &Deps,
+        middleware: &Middleware,
+        input: &serde_json::Value,
+    ) -> Result<Option<FxPath>, ErrorBody> {
+        if !deps.fx.has_policy() {
+            return Ok(None);
+        }
+        let (namespace, function_id) = &middleware.key;
+        RouteCheck {
+            functions: &deps.functions,
+            graphs: &deps.fx,
+            observers: self,
+            caller: None,
+            session: None,
+        }
+        .call(
+            namespace,
+            function_id,
+            &middleware.handler,
+            None,
+            RouteInput::Payload(input),
+        )
     }
 
     fn check_fx_endpoint(
@@ -396,22 +476,23 @@ impl ObserverRegistry {
     pub(super) fn pending_fx_reason(
         &self,
         observer: &Observer,
-        connection: Uuid,
+        observing: &Observing,
     ) -> Option<ErrorBody> {
         let deps = self.deps.get()?;
         if observer.is_engine_owned() || (!deps.workers.has_fx_scope() && !deps.fx.has_policy()) {
             return None;
         }
         let scope = if deps.workers.has_fx_scope() {
-            match deps.workers.fx_scope(&connection) {
+            match deps.workers.fx_scope(&observing.connection) {
                 Some(scope) => scope,
                 None => return Some(creator_gone()),
             }
         } else {
             None
         };
-        match Self::check_fx_endpoints(deps, &observer.function, &observer.target, scope.as_deref())
-        {
+        let (source, target) = (&observer.function, &observer.target);
+        let observing = (observing.connection, observing.session.as_deref());
+        match Self::check_fx_endpoints(deps, source, target, observing, scope.as_deref()) {
             Ok(reason) => reason,
             Err(denied) => Some(denied),
         }
@@ -486,12 +567,16 @@ impl ObserverRegistry {
 
     /// Check an event before it can consume a fire or enter the activation queue,
     /// and again against the exact handler the activation will dispatch to.
+    ///
+    /// `through_middleware`: the activation goes to the middleware of the observing worker's
+    /// listener.
     pub(super) fn check_fx_activation(
         &self,
         deps: &Deps,
         observer: &Observer,
         source: &SourceProvenance,
         handler: &Arc<HandlerFn>,
+        through_middleware: bool,
         project: &mut dyn FnMut(&ReferencePlan) -> serde_json::Value,
     ) -> Result<Option<FxPath>, ErrorBody> {
         Self::check_queued_job(observer, || projected_job(project))?;
@@ -502,6 +587,11 @@ impl ObserverRegistry {
             return Ok(None);
         }
         let target = &*observer.target;
+        if through_middleware {
+            // The call that the middleware makes has its own check.
+            Self::check_middleware_route(deps, target, scope.is_some())?;
+            return Ok(None);
+        }
         self.route_check(deps, observer).call(
             &target.0,
             &target.1,
@@ -512,14 +602,18 @@ impl ObserverRegistry {
     }
 
     /// Resolve and check before the explicit call consumes a fire or a slot.
-    /// Keep the exact handler that was checked through dispatch.
+    /// Keep the exact handler that was checked through dispatch. `middleware`: the one of
+    /// `observing`'s listener, when the target is called through it.
     pub(super) fn prepare_fx_observer_call(
         &self,
         observer: &Observer,
         producer: Uuid,
         parent: Option<FxPath>,
-        payload: &serde_json::Value,
+        call: &ObserverCall,
+        observing: Observing,
+        middleware: Option<Middleware>,
     ) -> Result<CheckedObserverRoute, ErrorBody> {
+        let payload = &call.data;
         let target = &*observer.target;
         let deps = self.deps.get().ok_or_else(|| {
             if parent.is_some() {
@@ -542,8 +636,25 @@ impl ObserverRegistry {
                 .check_read(&observer.function, scope)?;
         }
         let path = FxPath::with_worker(parent, scope.as_deref());
+        if let Some(middleware) = middleware {
+            Self::check_middleware_route(deps, target, path.is_some())?;
+            let action = call.fire_and_forget.then_some(CallAction::Void);
+            let input = middleware.input(target, payload.clone(), &action);
+            let path = self.check_fx_middleware(deps, &middleware, &input)?;
+            return Ok(CheckedObserverRoute {
+                handler: middleware.handler.clone(),
+                path,
+                observing,
+                middleware: Some((middleware, input)),
+            });
+        }
         if path.is_none() && !deps.fx.has_policy() {
-            return Ok((handler, None));
+            return Ok(CheckedObserverRoute {
+                handler,
+                path: None,
+                observing,
+                middleware: None,
+            });
         }
         let check = self.route_check(deps, observer);
         self.route(&target.0, &target.1, check.caller)?;
@@ -554,7 +665,12 @@ impl ObserverRegistry {
             path.as_ref(),
             RouteInput::Payload(payload),
         )?;
-        Ok((handler, path))
+        Ok(CheckedObserverRoute {
+            handler,
+            path,
+            observing,
+            middleware: None,
+        })
     }
 }
 

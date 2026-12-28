@@ -449,7 +449,7 @@ impl Status {
         let named = self.refresh_withheld(registry, observer);
         let reason = if self.is_live() && self.flags.target_available {
             registry
-                .pending_fx_reason(observer, self.observing.connection)
+                .pending_fx_reason(observer, &self.observing)
                 .or(named)
         } else {
             None

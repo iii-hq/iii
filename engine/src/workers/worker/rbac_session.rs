@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::engine::{Cause, Engine, EngineTrait};
-use crate::protocol::ErrorBody;
+use crate::protocol::{CallAction, ErrorBody};
 use crate::workers::stream::utils::{headers_to_map, query_to_multi_map};
 use crate::workers::worker::WorkerManagerConfig;
 
@@ -57,6 +57,13 @@ pub struct Session {
     /// iii fx: the sealed run of a connection on the sealed listener. Its functions
     /// are those of [`Engine::sealed_allows`], whatever the grants above say.
     pub fx_seal: Option<Arc<crate::fx::seal::SealBond>>,
+}
+
+impl Session {
+    /// Whether this session's worker may declare `namespace` as its own.
+    pub(crate) fn may_declare(&self, namespace: &str) -> bool {
+        self.namespaces.is_empty() || self.namespaces.contains_key(namespace)
+    }
 }
 
 #[derive(Deserialize, Debug)]
@@ -102,6 +109,26 @@ fn warn_removed_fields(result: &Value, warned: &std::sync::atomic::AtomicBool) {
 }
 
 impl Session {
+    /// What the listener's `middleware_function_id` is called with, for a
+    /// call of `(namespace, function_id)` this session makes.
+    pub(crate) fn middleware_input(
+        &self,
+        namespace: &str,
+        function_id: &str,
+        payload: Value,
+        action: &Option<CallAction>,
+    ) -> Value {
+        let mut input = json!({
+            "function_id": function_id,
+            "payload": null,
+            "action": action,
+            "context": self.context,
+            "namespace": namespace,
+        });
+        input["payload"] = payload; // moved: `json!` would copy it
+        input
+    }
+
     pub(crate) async fn authenticate(
         engine: &Engine,
         rbac_config: Option<RbacConfig>,

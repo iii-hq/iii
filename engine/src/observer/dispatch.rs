@@ -65,25 +65,30 @@ use uuid::Uuid;
 use super::{
     FnKey, ObserverRegistry,
     context::{ENGINE_CALLER_NAME, InvocationCtx},
-    fx::{CheckedObserverRoute, SourceProvenance},
+    fx::{CheckedObserverRoute, SourceProvenance, target_not_found},
     lifecycle::{
-        CANCELLED, Deliver, INVALID_REPORT, Observer, PendingActivation, failure_reasons, lock,
-        now_ms,
+        CANCELLED, Deliver, INVALID_REPORT, Observer, Observing, PendingActivation,
+        failure_reasons, lock, now_ms,
     },
     owner::{ActiveSet, Needs},
 };
 use crate::{
+    engine::Cause,
+    function::HandlerFn,
     fx::{context::FxPath, function_policy::ReferencePlan},
     invocation::{
         DeliveryRefusal, Dispatch, ObserverDelivery, RoutedInvocationId,
         encoded::{EncodedJson, ObjectWriter},
     },
     protocol::{
-        Activation, Caller, DroppedReportStats, ErrorBody, InvocationStatus, LocalFunctionStats,
-        ObservedItem, ObservedItems, RawJson, observe_codes,
+        Activation, CallAction, Caller, DroppedReportStats, ErrorBody, InvocationStatus,
+        LocalFunctionStats, ObservedItem, ObservedItems, RawJson, observe_codes,
     },
     worker_connections::WorkerConnection,
-    workers::calls_record::{self, CallEvent},
+    workers::{
+        calls_record::{self, CallEvent},
+        worker::rbac_session::Session,
+    },
 };
 
 mod projection;
@@ -1823,12 +1828,24 @@ impl ObserverRegistry {
                 count_failure(observer, failure_reasons::TARGET_UNAVAILABLE);
                 return false;
             };
-            if let Err(error) =
-                self.check_fx_activation(deps, observer, &completed.source, &handler, &mut |plan| {
+            let observing = observer.observing();
+            let through_middleware = Self::through_middleware(
+                deps,
+                &observer.target,
+                &handler,
+                (observing.connection, observing.session.as_deref()),
+            );
+            if let Err(error) = self.check_fx_activation(
+                deps,
+                observer,
+                &completed.source,
+                &handler,
+                through_middleware,
+                &mut |plan| {
                     let id = fx_activation_id.get_or_insert_with(|| super::new_uuid().to_string());
                     project_fx(observer, completed, id, encoded.is_some(), plan)
-                })
-            {
+                },
+            ) {
                 tracing::debug!(observer_id = %observer.id, reason = %error.message, "activation denied by FX policy");
                 count_failure(observer, failure_reasons::FX_DENIED);
                 return false;
@@ -1912,7 +1929,9 @@ impl ObserverRegistry {
     /// `observers.activation_timeout_ms`, so a target that never answers does
     /// not hold the observer's in-flight slot forever; a target that
     /// disconnects mid-activation ends it at once (its invocations are
-    /// halted). Either way the failure is counted.
+    /// halted). Either way the failure is counted. The middleware of the
+    /// observing worker's listener is invoked in the target's place (see
+    /// [`Self::middleware_for`]).
     async fn invoke_activation(&self, observer: &Arc<Observer>, pending: PendingActivation) {
         let Some(deps) = self.deps.get() else {
             return;
@@ -1928,6 +1947,15 @@ impl ObserverRegistry {
             count_failure(observer, failure_reasons::TARGET_UNAVAILABLE);
             return;
         };
+        // One read: a `Reattach` between two would pair one connection with another's session.
+        let observing = observer.observing();
+        let middleware = match self.middleware_for(deps, observer, &observing) {
+            Ok(middleware) => middleware,
+            Err(error) => {
+                count_failure(observer, failure_reason(&error));
+                return;
+            }
+        };
         let activation_id = pending
             .fx_activation_id
             .clone()
@@ -1937,6 +1965,7 @@ impl ObserverRegistry {
             observer,
             &pending.event.source,
             &handler,
+            middleware.is_some(),
             &mut |plan| {
                 project_fx(
                     observer,
@@ -1959,6 +1988,16 @@ impl ObserverRegistry {
             if refused.is_some() || !deps.calls.is_on() || observer.is_engine_owned() {
                 return;
             }
+            let worker = calls_record::observing_worker(&deps.workers, &observing);
+            if let Some(middleware) = &middleware {
+                let caller = calls_record::Caller {
+                    worker: worker.worker,
+                    proof: worker.proof,
+                    function_id: None,
+                    invocation_id: None,
+                };
+                return middleware.record(caller, None);
+            }
             deps.calls
                 .record(CallEvent::Deliver(calls_record::Delivered {
                     at_ms: calls_record::now_ms(),
@@ -1972,37 +2011,64 @@ impl ObserverRegistry {
                         target_function,
                     ),
                     observer: observer.id.clone(),
-                    observing: calls_record::observing_worker(&deps.workers, &observer.observing()),
+                    observing: worker,
                     source_function_id: observer.function.1.clone(),
                 }));
         };
-        // One atomic add: `iii.observer.activations.total` follows from the
-        // counters (see [`export_drops`]).
-        observer
-            .counters()
-            .activations
-            .count(pending.event.delivery.label());
         // Built now, from the event the observers share; the event is let go
         // (and its share of the queue budget given back) before the target
         // answers.
         let mut event = pending.event.clone();
         drop(pending);
         // A target a worker connection hosts gets the event's payloads as
-        // the JSON text every activation of the event shares; any other gets
-        // its own values, moved out of the event when it is the last holder.
-        let dispatch = match encoded_handler {
-            Some(encoded) => Dispatch::Encoded {
-                handler: encoded,
-                registration: handler,
-                body: project_encoded(observer, &event, &activation_id),
-            },
-            None => Dispatch::Value {
-                handler,
-                body: project_owned(observer, &mut event, &activation_id),
-            },
+        // the JSON text every activation of the event shares; any other (the
+        // middleware too) gets its own values, moved out of the event when it
+        // is the last holder.
+        let (called, dispatch, fx_path, session) = match (&middleware, encoded_handler) {
+            (Some(middleware), _) => {
+                let mut payload = project_owned(observer, &mut event, &activation_id);
+                if observer.deliver == Deliver::Payload {
+                    describe_streams(&mut payload);
+                }
+                let body = middleware.input(&observer.target, payload, &None);
+                let fx_path = match self.check_fx_middleware(deps, middleware, &body) {
+                    Ok(path) => path,
+                    Err(error) => {
+                        tracing::debug!(observer_id = %observer.id, reason = %error.message, "activation denied by FX policy");
+                        count_failure(observer, failure_reasons::FX_DENIED);
+                        return;
+                    }
+                };
+                let dispatch = Dispatch::Value {
+                    handler: middleware.handler.clone(),
+                    body,
+                };
+                (&middleware.key, dispatch, fx_path, None)
+            }
+            (None, Some(encoded)) => {
+                let dispatch = Dispatch::Encoded {
+                    handler: encoded,
+                    registration: handler,
+                    body: project_encoded(observer, &event, &activation_id),
+                };
+                let session = observing.session.clone();
+                (&*observer.target, dispatch, fx_path, session)
+            }
+            (None, None) => {
+                let dispatch = Dispatch::Value {
+                    handler,
+                    body: project_owned(observer, &mut event, &activation_id),
+                };
+                let session = observing.session.clone();
+                (&*observer.target, dispatch, fx_path, session)
+            }
         };
-        // One read: a `Reattach` between two would pair one connection with another's session.
-        let observing = observer.observing();
+        // One atomic add: `iii.observer.activations.total` follows from the
+        // counters (see [`export_drops`]).
+        observer
+            .counters()
+            .activations
+            .count(event.delivery.label());
         let ctx = InvocationCtx::activation(
             Caller {
                 worker_name: Some(ENGINE_CALLER_NAME.to_string()),
@@ -2015,10 +2081,13 @@ impl ObserverRegistry {
                 observer_id: observer.id.clone(),
                 activation_id: Some(activation_id),
             },
-        )
-        .with_observing(observing.worker());
+        );
+        let ctx = match &middleware {
+            Some(_) => ctx,
+            None => ctx.with_observing(observing.worker()),
+        };
         let ctx = match fx_path {
-            Some(path) => ctx.with_fx_path(path, target_namespace),
+            Some(path) => ctx.with_fx_path(path, &called.0),
             None => ctx,
         };
         let (traceparent, baggage) = event.trace.as_ref().map_or((None, None), |trace| {
@@ -2031,12 +2100,12 @@ impl ObserverRegistry {
         let mut delivery = ObserverDelivery::default();
         let call = invocations.handle_activation(
             super::new_uuid(),
-            target_function.clone(),
-            target_namespace,
+            called.1.clone(),
+            &called.0,
             dispatch,
             traceparent,
             baggage,
-            observing.session,
+            session,
             observer.metadata.clone().map(Arc::new),
             ctx,
             &mut delivery,
@@ -2044,6 +2113,8 @@ impl ObserverRegistry {
         );
         let timeout = Duration::from_millis(self.config.load().activation_timeout_ms);
         let outcome = tokio::time::timeout(timeout, call).await;
+        // A timeout drops the call: the connection of who runs it stops
+        // tracking it, and a late answer finds nobody.
         if self.count_delivery_refusal(observer, delivery, &outcome) {
             return;
         }
@@ -2111,6 +2182,56 @@ impl ObserverRegistry {
         true
     }
 
+    /// The middleware `observer`'s target is called through: that of the
+    /// observing worker's listener, in the target's namespace, as for a call
+    /// the worker makes itself. `None` without one, or when the target is the
+    /// worker's own function or a builtin the engine owns (the rule of
+    /// `Engine::is_engine_owned_builtin`).
+    fn middleware_key(
+        &self,
+        deps: &super::Deps,
+        observer: &Observer,
+        observing: &Observing,
+    ) -> Option<FnKey> {
+        let session = observing.session.as_ref()?;
+        let middleware = session.config.middleware_function_id.as_ref()?;
+        let target = &*observer.target;
+        let direct = match deps.function_owners.get(target).map(|owner| owner.0) {
+            Some(owner) => owner == observing.connection,
+            None => target.1.starts_with("engine::"),
+        };
+        (!direct).then(|| (target.0.clone(), middleware.clone()))
+    }
+
+    /// [`Self::middleware_key`], ready to call. The middleware calls the
+    /// target with its own authority, so what the observing worker may not
+    /// call is refused before it runs: a private target, or one outside the
+    /// worker's grants (`FORBIDDEN`). `function_not_found` while the
+    /// middleware is not registered.
+    fn middleware_for(
+        &self,
+        deps: &super::Deps,
+        observer: &Observer,
+        observing: &Observing,
+    ) -> Result<Option<Middleware>, ErrorBody> {
+        let Some(session) = &observing.session else {
+            return Ok(None);
+        };
+        let Some(key) = self.middleware_key(deps, observer, observing) else {
+            return Ok(None);
+        };
+        self.route(&observer.target.0, &observer.target.1, None)?;
+        self.check_session_allows(observer, &observer.target)?;
+        let Some(handler) = deps.functions.get_handler(&key.0, &key.1) else {
+            return Err(target_not_found(&key));
+        };
+        Ok(Some(Middleware {
+            key,
+            handler,
+            session: session.clone(),
+        }))
+    }
+
     /// The next queued activation, keeping the slot; or `None`, freeing it.
     fn next_queued(&self, observer: &Observer) -> Option<PendingActivation> {
         let mut flow = observer.flow.write();
@@ -2167,8 +2288,8 @@ impl ObserverRegistry {
     ///
     /// Returns the observers whose queue was full for some item, for the
     /// connection's reader to wait on ([`Self::wait_for_room`]); not those
-    /// whose target the reporting connection hosts, since its answers come
-    /// in on the connection that would wait.
+    /// the reporting connection answers itself ([`Self::answers_for`]), since
+    /// its answers come in on the connection that would wait.
     #[must_use = "the reader waits for room in the queues a report overflowed"]
     pub fn report(
         self: &Arc<Self>,
@@ -2308,7 +2429,7 @@ impl ObserverRegistry {
                     Some(observer) => {
                         if self.activate(&observer, &completed)
                             && !full.iter().any(|o| Arc::ptr_eq(o, &observer))
-                            && !self.hosts_target(connection, &observer)
+                            && !self.answers_for(connection, &observer)
                         {
                             full.push(observer);
                         }
@@ -2320,12 +2441,18 @@ impl ObserverRegistry {
         full
     }
 
-    /// Whether `connection` hosts `observer`'s target.
-    fn hosts_target(&self, connection: Uuid, observer: &Observer) -> bool {
-        self.deps
-            .get()
-            .and_then(|deps| deps.function_owners.get(&*observer.target).map(|o| o.0))
-            == Some(connection)
+    /// Whether `connection` answers `observer`'s activations: it hosts the
+    /// target, or the middleware the target is called through.
+    fn answers_for(&self, connection: Uuid, observer: &Observer) -> bool {
+        let Some(deps) = self.deps.get() else {
+            return false;
+        };
+        let hosts =
+            |key: &FnKey| deps.function_owners.get(key).map(|owner| owner.0) == Some(connection);
+        hosts(&observer.target)
+            || self
+                .middleware_key(deps, observer, &observer.observing())
+                .is_some_and(|middleware| hosts(&middleware))
     }
 
     /// Backpressure on a reporting connection (protocol.md §3.4). After a
@@ -2395,10 +2522,10 @@ impl ObserverRegistry {
     /// the call is routed to the observer's stored target (the request's
     /// `function_id` and `namespace` are not read) with the observer's
     /// metadata, a fresh `activation_id` and depth + 1. It runs as the
-    /// observer's activations do: under the observing worker's session, and
-    /// its payload goes as given less a top-level `_caller_worker_id`
-    /// (decision 49). The host is its `caller`. The result, or the refusal
-    /// code, goes back to the host.
+    /// observer's activations do: under the observing worker's session, or
+    /// through its listener's middleware, and its payload goes as given less
+    /// a top-level `_caller_worker_id` (decision 49). The host is its
+    /// `caller`. The result, or the refusal code, goes back to the host.
     ///
     /// A refusal by policy of a call the host waits on counts a drop as it
     /// does for an activation (`LOOP_GUARD`, `MAX_FIRES`, `OVERFLOW`,
@@ -2424,8 +2551,17 @@ impl ObserverRegistry {
             .check_observer_call(worker.id, &call)
             .and_then(|observer| {
                 let depth = call.observe_depth.unwrap_or(0);
+                let observing = observer.observing();
+                let middleware = match self.deps.get() {
+                    Some(deps) => self
+                        .middleware_for(deps, &observer, &observing)
+                        .inspect_err(|error| count_failure(&observer, failure_reason(error)))?,
+                    None => None,
+                };
                 let checked = self
-                    .prepare_fx_observer_call(&observer, worker.id, parent, &call.data)
+                    .prepare_fx_observer_call(
+                        &observer, worker.id, parent, &call, observing, middleware,
+                    )
                     .inspect_err(|error| match error.code.as_str() {
                         "FX_DENIED" => count_failure(&observer, failure_reasons::FX_DENIED),
                         "function_not_found" => {
@@ -2607,7 +2743,12 @@ impl ObserverRegistry {
         observer: &Arc<Observer>,
         call: ObserverCall,
         depth: u32,
-        (handler, fx_path): CheckedObserverRoute,
+        CheckedObserverRoute {
+            handler,
+            path: fx_path,
+            observing,
+            middleware,
+        }: CheckedObserverRoute,
     ) -> Result<Option<Value>, ErrorBody> {
         let Some(deps) = self.deps.get() else {
             return Err(ErrorBody::new(
@@ -2631,8 +2772,7 @@ impl ObserverRegistry {
                 ],
             );
         }
-        // One read for the context, the session and the routing connection.
-        let observing = observer.observing();
+        let (middleware, input) = middleware.unzip();
         let row = call
             .attempt
             .map(|attempt| recorded_call(deps, worker, observer, &observing, &call, attempt));
@@ -2645,11 +2785,10 @@ impl ObserverRegistry {
                 observer_id: observer.id.clone(),
                 activation_id: Some(Uuid::new_v4().to_string()),
             },
-        )
-        .with_observing(observing.worker());
-        let ctx = match fx_path {
-            Some(path) => ctx.with_fx_path(path, target_namespace),
-            None => ctx,
+        );
+        let ctx = match &middleware {
+            Some(_) => ctx,
+            None => ctx.with_observing(observing.worker()),
         };
         let invocation_id = call.invocation_id.map_or_else(
             || RoutedInvocationId::Generated(Uuid::new_v4()),
@@ -2660,15 +2799,17 @@ impl ObserverRegistry {
         // with no `_caller_worker_id` in its payload, and a private target
         // checks the observing connection. The host chose the payload and
         // the observing worker chose the target, so the host's authority
-        // never reaches the target (decisions 49, 57).
+        // never reaches the target (decisions 49, 57). A middleware runs with
+        // neither, as it does for the calls workers make themselves.
         let mut delivery = ObserverDelivery::default();
         let routed = |refused: Option<&ErrorBody>| {
             let Some(row) = &row else {
                 return;
             };
-            match refused {
-                Some(refusal) => deps.calls.denied(row.attempt, &refusal.code),
-                None => deps.calls.record(CallEvent::Call(calls_record::Call {
+            match (refused, &middleware) {
+                (Some(refusal), _) => deps.calls.denied(row.attempt, &refusal.code),
+                (None, Some(middleware)) => middleware.record(row.caller.clone(), row.attempt),
+                (None, None) => deps.calls.record(CallEvent::Call(calls_record::Call {
                     at_ms: calls_record::now_ms(),
                     host: calls_record::host_of(
                         &deps.functions,
@@ -2681,17 +2822,30 @@ impl ObserverRegistry {
                 })),
             }
         };
+        let (called, body, routed_as, session) = match (&middleware, input) {
+            (Some(middleware), Some(input)) => (&middleware.key, input, None, None),
+            _ => (
+                &*observer.target,
+                call.data,
+                (!observer.is_engine_owned()).then_some(observing.connection),
+                observing.session,
+            ),
+        };
+        let ctx = match fx_path {
+            Some(path) => ctx.with_fx_path(path, &called.0),
+            None => ctx,
+        };
         let invocation = invocations.handle_observer_call(
             invocation_id,
             worker,
-            (!observer.is_engine_owned()).then_some(observing.connection),
-            target_function.clone(),
-            target_namespace,
-            call.data,
+            routed_as,
+            called.1.clone(),
+            &called.0,
+            body,
             handler,
             call.traceparent,
             call.baggage,
-            observing.session,
+            session,
             observer.metadata.clone().map(Arc::new),
             ctx,
             &mut delivery,
@@ -2815,7 +2969,7 @@ fn recorded_call(
     deps: &super::Deps,
     worker: &WorkerConnection,
     observer: &Observer,
-    observing: &super::lifecycle::Observing,
+    observing: &Observing,
     call: &ObserverCall,
     attempt: u64,
 ) -> calls_record::Call {
@@ -2900,18 +3054,82 @@ pub(crate) struct RefusedSend {
     limit: usize,
 }
 
+/// The middleware of the observing worker's listener, which a call of an
+/// observer's target goes through (see [`ObserverRegistry::middleware_for`]).
+pub(super) struct Middleware {
+    pub(super) key: FnKey,
+    pub(super) handler: Arc<HandlerFn>,
+    /// The observing worker's: its context goes in the input.
+    session: Arc<Session>,
+}
+
+impl Middleware {
+    /// The `made` event of a call that goes to it, for the one that `caller` made or gets.
+    fn record(&self, caller: calls_record::Caller, attempt: Option<u64>) {
+        let cause = Cause {
+            why: calls_record::Why::Middleware,
+            caller: Some(caller),
+            attempt,
+        };
+        let (namespace, function_id) = &self.key;
+        self.session
+            .engine
+            .record_made(&cause, namespace, function_id);
+    }
+
+    /// Its input for a call of `target`: the one a direct call gives it.
+    pub(super) fn input(
+        &self,
+        target: &FnKey,
+        payload: Value,
+        action: &Option<CallAction>,
+    ) -> Value {
+        self.session
+            .middleware_input(&target.0, &target.1, payload, action)
+    }
+}
+
+/// Replaces the stream refs an observed call carried with the SDKs'
+/// `StreamInfo`. A target's SDK does so in the payload of an activation, but
+/// not in one a middleware forwards, where the refs would be live streams.
+fn describe_streams(payload: &mut Value) {
+    fn describe(value: &mut Value) {
+        if iii_sdk::protocol::is_channel_ref(value) {
+            *value = serde_json::json!({
+                "stream": true,
+                "direction": value["direction"],
+                "id": value["channel_id"],
+            });
+            return;
+        }
+        match value {
+            Value::Object(fields) => fields.values_mut().for_each(describe),
+            Value::Array(items) => items.iter_mut().for_each(describe),
+            _ => {}
+        }
+    }
+    for part in ["input", "output"] {
+        if let Some(value) = payload.get_mut(part) {
+            describe(value);
+        }
+    }
+}
+
 /// Why an activation failed, if it did.
 fn failure_of(outcome: &ActivationOutcome) -> Option<&'static str> {
     match outcome {
         Err(_) => Some(failure_reasons::TIMEOUT),
         Ok(Ok(Ok(_))) => None,
         Ok(Err(_)) => Some(failure_reasons::TARGET_UNAVAILABLE),
-        Ok(Ok(Err(error)))
-            if error.code == "invocation_stopped" || error.code == "function_not_found" =>
-        {
-            Some(failure_reasons::TARGET_UNAVAILABLE)
-        }
-        Ok(Ok(Err(_))) => Some(failure_reasons::TARGET_ERROR),
+        Ok(Ok(Err(error))) => Some(failure_reason(error)),
+    }
+}
+
+/// The failure an activation that ended with `error` counts as.
+fn failure_reason(error: &ErrorBody) -> &'static str {
+    match error.code.as_str() {
+        "invocation_stopped" | "function_not_found" => failure_reasons::TARGET_UNAVAILABLE,
+        _ => failure_reasons::TARGET_ERROR,
     }
 }
 
@@ -5039,6 +5257,121 @@ mod tests {
         assert!(delivered.try_recv().is_err(), "no direct call ran");
     }
 
+    /// The session of a listener with the middleware `test::middleware`.
+    fn middleware_session(engine: &Arc<Engine>, forbidden: &[&str]) -> Arc<super::Session> {
+        Arc::new(super::Session {
+            engine: engine.clone(),
+            config: Arc::new(crate::workers::worker::WorkerManagerConfig {
+                middleware_function_id: Some("test::middleware".to_string()),
+                ..Default::default()
+            }),
+            ip_address: "127.0.0.1".to_string(),
+            session_id: Uuid::new_v4(),
+            namespaces: Default::default(),
+            allowed_functions: vec![],
+            forbidden_functions: forbidden.iter().map(|id| id.to_string()).collect(),
+            allow_function_registration: true,
+            context: json!({}),
+            function_registration_prefix: None,
+            fx_seal: None,
+        })
+    }
+
+    fn own(engine: &Engine, function_id: &str, connection: Uuid) {
+        engine.function_owners.insert(
+            (DEFAULT_NAMESPACE.to_string(), function_id.to_string()),
+            (connection, crate::engine::InvocationKind::Regular),
+        );
+    }
+
+    /// The middleware calls the target with its own authority, so it does not
+    /// run for a target the observing worker may not call. Both cases change
+    /// under an active observer, as a reattach and a registration make them
+    /// before they reach it.
+    #[tokio::test]
+    async fn the_middleware_does_not_run_for_a_target_the_observing_worker_may_not_call() {
+        for private in [false, true] {
+            let engine = Arc::new(Engine::new());
+            source(&engine);
+            let mut target = test_support::capture(&engine, "test::dst");
+            let mut middleware = test_support::capture(&engine, "test::middleware");
+            let (host, _host_socket) = test_support::worker(&engine);
+            let (mut observing, _observing_socket) = test_support::worker(&engine);
+            observing.session = Some(middleware_session(&engine, &[]));
+            let request = test_support::request("obs", "test::src", "test::dst", None);
+            test_support::observe_request(&engine, &observing, request).await;
+            own(&engine, "test::src", host.id);
+            own(&engine, "test::dst", host.id);
+            let through = || super::ObserverCall {
+                invocation_id: Some(Uuid::new_v4()),
+                data: json!({ "n": 1 }),
+                caller: None,
+                observe_depth: None,
+                activation: crate::protocol::Activation {
+                    observer_id: "obs".to_string(),
+                    activation_id: None,
+                },
+                traceparent: None,
+                baggage: None,
+                fire_and_forget: false,
+                attempt: None,
+            };
+            let answer = engine.observers.observer_call(&host, through()).await;
+            assert!(answer.is_ok(), "{answer:?}");
+            let input = test_support::next(&mut middleware).await;
+            assert_eq!(input["function_id"], "test::dst");
+
+            let observer = engine.observers.get("obs").unwrap();
+            if private {
+                engine.observers.set_options(
+                    DEFAULT_NAMESPACE,
+                    "test::dst",
+                    super::super::FunctionOptions::private(),
+                );
+            } else {
+                let mut narrower = observer.observing();
+                narrower.session = Some(middleware_session(&engine, &["test::dst"]));
+                observer.set_observing(narrower);
+            }
+            assert!(observer.is_active());
+            let answer = engine.observers.observer_call(&host, through()).await;
+            assert_eq!(answer.unwrap_err().code, observe_codes::FORBIDDEN);
+            engine
+                .call(crate::engine::Cause::unknown(), "test::src", json!({}))
+                .await
+                .unwrap();
+            until(|| observer.failure_snapshot().get("TARGET_ERROR") == Some(&2)).await;
+            assert!(middleware.try_recv().is_err(), "private: {private}");
+            assert!(target.try_recv().is_err(), "private: {private}");
+        }
+    }
+
+    /// A reporting connection is not held for the queue of an observer it
+    /// answers: as the target's host, or as the middleware's.
+    #[tokio::test]
+    async fn the_middlewares_host_answers_the_activations_that_go_through_it() {
+        let engine = Arc::new(Engine::new());
+        source(&engine);
+        let _target = test_support::capture(&engine, "test::dst");
+        let (host, _host_socket) = test_support::worker(&engine);
+        let (auth, _auth_socket) = test_support::worker(&engine);
+        let (mut observing, _observing_socket) = test_support::worker(&engine);
+        observing.session = Some(middleware_session(&engine, &[]));
+        let request = test_support::request("obs", "test::src", "test::dst", None);
+        test_support::observe_request(&engine, &observing, request).await;
+        let observer = engine.observers.get("obs").unwrap();
+        own(&engine, "test::middleware", auth.id);
+
+        own(&engine, "test::dst", host.id);
+        assert!(engine.observers.answers_for(host.id, &observer));
+        assert!(engine.observers.answers_for(auth.id, &observer));
+        assert!(!engine.observers.answers_for(observing.id, &observer));
+        // Its own function takes the call directly.
+        own(&engine, "test::dst", observing.id);
+        assert!(engine.observers.answers_for(observing.id, &observer));
+        assert!(!engine.observers.answers_for(auth.id, &observer));
+    }
+
     /// An event larger than the whole of the queues' budget never queues:
     /// while the observer is busy it is a `TOO_LARGE` drop, not `OVERFLOW`,
     /// and a report's reader does not wait for room that cannot come. Events
@@ -5743,11 +6076,32 @@ mod tests {
         let req = test_support::request("pin", "test::src", "test::dst", None);
         test_support::observe_request(&engine, &worker, req).await;
         let observer = engine.observers.get("pin").unwrap();
+        let call = super::ObserverCall {
+            invocation_id: Some(Uuid::new_v4()),
+            data: json!("pinned"),
+            caller: None,
+            observe_depth: None,
+            activation: crate::protocol::Activation {
+                observer_id: "pin".into(),
+                activation_id: None,
+            },
+            traceparent: None,
+            baggage: None,
+            fire_and_forget: false,
+            attempt: None,
+        };
         let checked = engine
             .observers
-            .prepare_fx_observer_call(&observer, worker.id, None, &Value::Null)
+            .prepare_fx_observer_call(
+                &observer,
+                worker.id,
+                None,
+                &call,
+                observer.observing(),
+                None,
+            )
             .unwrap();
-        assert!(checked.1.is_none());
+        assert!(checked.path.is_none());
 
         // Remove the hosted registration before its remote replacement can claim the id.
         engine.functions.remove(DEFAULT_NAMESPACE, "test::dst");
@@ -5764,22 +6118,8 @@ mod tests {
             .functions
             .get_handler(DEFAULT_NAMESPACE, "test::dst")
             .unwrap();
-        assert!(!Arc::ptr_eq(&checked.0, &current));
+        assert!(!Arc::ptr_eq(&checked.handler, &current));
         assert!(engine.function_has_policy(DEFAULT_NAMESPACE, "test::dst"));
-        let call = super::ObserverCall {
-            invocation_id: Some(Uuid::new_v4()),
-            data: json!("pinned"),
-            caller: None,
-            observe_depth: None,
-            activation: crate::protocol::Activation {
-                observer_id: "pin".into(),
-                activation_id: None,
-            },
-            traceparent: None,
-            baggage: None,
-            fire_and_forget: false,
-            attempt: None,
-        };
         engine
             .observers
             .route_observer_call(&worker, &observer, call, 0, checked)
