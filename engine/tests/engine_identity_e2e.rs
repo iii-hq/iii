@@ -93,7 +93,10 @@ fn an_engine_is_the_same_after_a_restart_and_a_copy_can_be_another() {
     std::fs::copy(project.path().join(key), copy.path().join(key)).unwrap();
     assert_eq!(identity_of(copy.path()), first);
     std::fs::remove_file(copy.path().join(key)).unwrap();
-    assert_ne!(identity_of(copy.path())["id"], first["id"]);
+    let other = identity_of(copy.path());
+    assert_eq!(other["id"].as_str().map(str::len), Some(64), "{other}");
+    assert!(other["public_key"].is_string(), "{other}");
+    assert_ne!(other["id"], first["id"]);
 }
 
 #[test]
