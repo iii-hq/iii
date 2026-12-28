@@ -2,7 +2,7 @@ import { type AddressInfo, connect, createServer, type Server, type Socket } fro
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { registerWorker } from '../../src/index'
 import type { ISdk } from '../../src/types'
-import { engineWsUrl, execute, iii, sleep } from './utils'
+import { engineWsUrl, execute, iii } from './utils'
 
 /** A connection through the line below. Either half can go silent without a close. */
 interface Pair {
@@ -11,6 +11,8 @@ interface Pair {
   toEngine: boolean
   /** `handshake`: the socket opens, and nothing the engine says after that arrives. */
   toClient: boolean | 'handshake'
+  /** All the engine said on it, arrived or not. */
+  said: string
 }
 
 let line: Server
@@ -26,17 +28,18 @@ beforeEach(async () => {
   const target = new URL(engineWsUrl)
   line = createServer((client) => {
     const engine = connect(Number(target.port), target.hostname)
-    const pair: Pair = { client, engine, ...next }
+    const pair: Pair = { client, engine, said: '', ...next }
     pairs.push(pair)
     client.on('data', (data) => pair.toEngine && engine.write(data))
     engine.on('data', (data) => {
+      pair.said += data.toString('latin1')
       if (pair.toClient === true) client.write(data)
       if (pair.toClient !== 'handshake') return
       // The answer to the upgrade ends with an empty line.
-      const head = Buffer.from(data as Buffer)
-      const end = head.indexOf('\r\n\r\n')
-      client.write(end < 0 ? head : head.subarray(0, end + 4))
-      if (end >= 0) pair.toClient = false
+      const end = pair.said.indexOf('\r\n\r\n')
+      if (end < 0) return
+      pair.toClient = false
+      client.write(pair.said.slice(0, end + 4), 'latin1')
     })
     // A silent line says nothing of a close either.
     client.on('close', () => pair.toEngine && pair.toClient === true && engine.destroy())
@@ -61,6 +64,10 @@ afterEach(async () => {
   vi.restoreAllMocks()
 })
 
+/** Until the engine has said `word` on that connection. */
+const engineSays = (pair: number, word: string) =>
+  vi.waitFor(() => expect(pairs[pair]?.said).toContain(`"${word}"`), { timeout: 10_000 })
+
 /** A worker on the line, and how another one reaches its function. */
 async function worker() {
   const id = `dead-line-${crypto.randomUUID().slice(0, 8)}`
@@ -72,14 +79,12 @@ async function worker() {
   sdk.registerFunction(`${id}::water`, async () => 'watered')
   const water = () => iii.call<unknown, string>({ function_id: `${id}::water`, payload: {}, timeoutMs: 1_000 })
   expect(await execute(water)).toBe('watered')
-  // Long enough for the engine's first answer to a ping.
-  await sleep(1_500)
+  await engineSays(0, 'pong')
   return water
 }
 
 it('replaces a line that went silent, and the engine finds the worker on the new one', async () => {
   const water = await worker()
-  await sleep(1_000)
   expect(pairs).toHaveLength(1)
 
   Object.assign(pairs[0], { toEngine: false, toClient: false })
@@ -96,8 +101,8 @@ it('gets its name back when a connection ended before the engine could say who i
   // then on. The client hears nothing more, and loses the connection.
   next = { toEngine: true, toClient: 'handshake' }
   pairs[0].client.destroy()
-  await vi.waitFor(() => expect(pairs).toHaveLength(2), { timeout: 5_000 })
-  await sleep(1_000)
+  // Its functions are taken in once the engine has its name.
+  await engineSays(1, 'functionregistered')
   next = { toEngine: true, toClient: true }
   pairs[1].client.destroy()
   await vi.waitFor(() => expect(warned.mock.calls.flat().join()).toContain('Trying again'), { timeout: 5_000 })

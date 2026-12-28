@@ -2147,7 +2147,8 @@ class Sdk implements ISdk {
     }, delay)
   }
 
-  /** A pending try, made now: the network or the page is back. */
+  /** A pending try, made now: the network or the page is back. That is news
+   * from outside, so it takes none of `maxRetries`. */
   private retryNow(): void {
     if (!this.reconnectTimeout) return
     this.clearReconnectTimeout()
@@ -2821,6 +2822,7 @@ class Sdk implements ISdk {
     // revives a connection the engine would only reject again.
     this.isShuttingDown = true
     this.clearReconnectTimeout()
+    this.watch.stop()
 
     // Reject every in-flight invocation now rather than leaving them to time out.
     const error = new RegistrationRejectedError(init)

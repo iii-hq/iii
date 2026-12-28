@@ -389,8 +389,10 @@ describe('a connection that is dead although its socket is open', () => {
 
     it('takes no for an answer once the engine has had its time', () => {
       sleep(HOUR)
+      const forgets = vi.spyOn(window, 'removeEventListener')
       conflict()
       expect(states).toContain('failed')
+      expect(forgets).toHaveBeenCalledWith('online', expect.any(Function))
     })
   })
 
