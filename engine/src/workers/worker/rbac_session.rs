@@ -14,7 +14,9 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::engine::{Engine, EngineTrait};
-use crate::protocol::{DEFAULT_NAMESPACE, ErrorBody, NAMESPACE_FORBIDDEN, WORKER_NAME_FORBIDDEN};
+use crate::protocol::{
+    CallAction, DEFAULT_NAMESPACE, ErrorBody, NAMESPACE_FORBIDDEN, WORKER_NAME_FORBIDDEN,
+};
 use crate::workers::engine_fn::sanitize_worker_text;
 use crate::workers::stream::utils::{headers_to_map, query_to_multi_map};
 use crate::workers::worker::WorkerManagerConfig;
@@ -59,6 +61,13 @@ pub struct Session {
     /// `None` (the auth result has no `worker_names`, or it is `null`) limits
     /// nothing; an empty list allows no name.
     pub worker_names: Option<Vec<String>>,
+}
+
+impl Session {
+    /// Whether this session's worker may declare `namespace` as its own.
+    pub(crate) fn may_declare(&self, namespace: &str) -> bool {
+        self.namespaces.is_empty() || self.namespaces.contains_key(namespace)
+    }
 }
 
 #[derive(Deserialize, Debug)]
@@ -106,12 +115,6 @@ fn warn_removed_fields(result: &Value, warned: &std::sync::atomic::AtomicBool) {
 }
 
 impl Session {
-    /// Whether this session may declare `namespace`: any namespace when the
-    /// auth result has no `namespaces`, otherwise only one of its keys.
-    pub(crate) fn may_declare_namespace(&self, namespace: &str) -> bool {
-        self.namespaces.is_empty() || self.namespaces.contains_key(namespace)
-    }
-
     /// Whether this session may hold the worker name `name`: any name when the
     /// auth result has no `worker_names`, otherwise only a name the list holds.
     pub(crate) fn may_hold_worker_name(&self, name: &str) -> bool {
@@ -135,7 +138,7 @@ impl Session {
             .get("namespace")
             .and_then(Value::as_str)
             .unwrap_or(DEFAULT_NAMESPACE);
-        if !self.may_declare_namespace(namespace) {
+        if !self.may_declare(namespace) {
             let mut permitted: Vec<&str> = self.namespaces.keys().map(String::as_str).collect();
             permitted.sort_unstable();
             return Some((
@@ -167,6 +170,26 @@ impl Session {
             WORKER_NAME_FORBIDDEN,
             format!("worker name '{name}' not allowed for this session (permitted: {permitted})"),
         ))
+    }
+
+    /// What the listener's `middleware_function_id` is called with, for a
+    /// call of `(namespace, function_id)` this session makes.
+    pub(crate) fn middleware_input(
+        &self,
+        namespace: &str,
+        function_id: &str,
+        payload: Value,
+        action: &Option<CallAction>,
+    ) -> Value {
+        let mut input = json!({
+            "function_id": function_id,
+            "payload": null,
+            "action": action,
+            "context": self.context,
+            "namespace": namespace,
+        });
+        input["payload"] = payload; // moved: `json!` would copy it
+        input
     }
 
     pub(crate) async fn authenticate(

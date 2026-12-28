@@ -158,6 +158,9 @@ impl ReloadManager {
         running: &mut Vec<RunningWorker>,
         global_shutdown_tx: watch::Sender<bool>,
     ) -> anyhow::Result<()> {
+        // The ids the listeners call stay reserved while one is replaced.
+        let _listeners = engine.listeners();
+
         // 1. CHANGED: destroy old, start new
         for entry in &diff.changed {
             if let Some(idx) = running.iter().position(|rw| rw.entry.name == entry.name) {
@@ -317,5 +320,129 @@ impl ReloadManager {
 
         tracing::info!("reload: success");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::workers::worker::WorkerManager;
+
+    static RESERVED_BETWEEN: AtomicBool = AtomicBool::new(false);
+
+    /// Is created after a removed listener ended and before an added one
+    /// starts, and notes whether the id both call is reserved.
+    struct Between;
+
+    #[async_trait::async_trait]
+    impl Worker for Between {
+        fn name(&self) -> &'static str {
+            "Between"
+        }
+
+        async fn create(engine: Arc<Engine>, _: Option<Value>) -> anyhow::Result<Box<dyn Worker>> {
+            // Lets the server task of the removed listener end.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let reserved = engine.a_listener_calls("default", "svc::auth");
+            RESERVED_BETWEEN.store(reserved, Ordering::SeqCst);
+            Ok(Box::new(Between))
+        }
+
+        async fn initialize(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn listener(name: &str, auth_function_id: &str) -> WorkerEntry {
+        WorkerEntry {
+            name: name.to_string(),
+            config: Some(json!({
+                "host": "127.0.0.1",
+                "port": 0,
+                "rbac": { "auth_function_id": auth_function_id },
+            })),
+        }
+    }
+
+    async fn is_released(engine: &Engine, function_id: &str) -> bool {
+        for _ in 0..500 {
+            if !engine.a_listener_calls("default", function_id) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    /// The ids a listener calls stay reserved while a reload replaces it, and
+    /// are free once no listener calls them.
+    #[tokio::test]
+    async fn a_reload_neither_loses_nor_keeps_the_ids_a_listener_calls() {
+        crate::workers::observability::metrics::ensure_default_meter();
+        let engine = Arc::new(Engine::new());
+        let registry = Arc::new(WorkerRegistry::new());
+        registry.register::<WorkerManager>("iii-worker-manager");
+        registry.register::<Between>("between");
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let mut running = Vec::new();
+
+        let start = ReloadDiff {
+            added: vec![listener("iii-worker-manager#a", "svc::auth")],
+            ..ReloadDiff::default()
+        };
+        let replace = ReloadDiff {
+            removed: vec!["iii-worker-manager#a".to_string()],
+            added: vec![
+                WorkerEntry {
+                    name: "between".to_string(),
+                    config: None,
+                },
+                listener("iii-worker-manager#b", "svc::auth"),
+            ],
+            ..ReloadDiff::default()
+        };
+        for diff in [start, replace] {
+            ReloadManager::commit(
+                &diff,
+                engine.clone(),
+                registry.clone(),
+                &mut running,
+                shutdown_tx.clone(),
+            )
+            .await
+            .unwrap();
+            assert!(engine.a_listener_calls("default", "svc::auth"));
+        }
+        assert!(RESERVED_BETWEEN.load(Ordering::SeqCst));
+
+        let change = ReloadDiff {
+            changed: vec![listener("iii-worker-manager#b", "svc::other")],
+            ..ReloadDiff::default()
+        };
+        ReloadManager::commit(
+            &change,
+            engine.clone(),
+            registry.clone(),
+            &mut running,
+            shutdown_tx.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(engine.a_listener_calls("default", "svc::other"));
+        assert!(is_released(&engine, "svc::auth").await);
+
+        let remove = ReloadDiff {
+            removed: vec!["iii-worker-manager#b".to_string()],
+            ..ReloadDiff::default()
+        };
+        ReloadManager::commit(&remove, engine.clone(), registry, &mut running, shutdown_tx)
+            .await
+            .unwrap();
+        assert!(is_released(&engine, "svc::other").await);
     }
 }

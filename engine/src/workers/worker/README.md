@@ -44,12 +44,13 @@ engine:
 |---|---|---|
 | `port` | integer | Port to bind. Defaults to `49134`. The first `iii-worker-manager` entry in the config sets the main engine port; additional entries start separate listeners. |
 | `host` | string | Host to bind. Defaults to `0.0.0.0`. |
-| `middleware_function_id` | string | Function ID invoked before every worker call on this listener. Receives `MiddlewareFunctionInput`; the middleware is responsible for invoking the target function and returning its result. Works with or without RBAC. |
+| `middleware_function_id` | string | Function ID invoked before every worker call on this listener, and before the target of every observer its workers create (see [Middleware](#middleware)). Receives `MiddlewareFunctionInput`; the middleware is responsible for invoking the target function and returning its result. Works with or without RBAC. |
 | `rbac` | RbacConfig | RBAC block. When present, the listener applies role-based access control to every connection. |
 | `handshake_timeout_ms` | integer | Deadline for an accepted connection to complete the WebSocket upgrade. Defaults to `10000`. |
 | `idle_timeout_ms` | integer | A worker session that sends nothing for this long is closed and cleaned up like a disconnect, freeing its worker name, functions and observers. The engine pings a session quiet for a third of it, so a client that answers pings stays. Defaults to `60000`; `0` turns it off; otherwise at least `1000`. |
 | `worker_name_conflict` | `reject` \| `wait` | What `engine::workers::register` does when another live connection holds the same `(namespace, worker_name)`. `reject` (default) refuses it with `WORKER_NAMESPACE_CONFLICT`. `wait` keeps it connected, with its registrations queued, until the holder's connection closes, then grants it the name. For legacy connections, `wait` applies to a register that arrives within `registration_namespace_grace_ms`. A waiting connection queues at most 64 MiB of registrations; past that, the engine closes it. A name outside the session's `worker_names` is refused before either applies, so it never waits ([Worker Names](#worker-names)). |
 | `allowed_origins` | string[] | Browser origins admitted on this listener (`https://app.example.com`, `"null"`, or `"*"`, quoted in YAML). An upgrade without `Origin` (every native SDK) is always admitted. Unset, a listener with `rbac` admits any origin and one without refuses every origin with `403`. An empty list refuses every origin. |
+| `max_message_bytes` | integer | Largest JSON message, in bytes, a worker may send on this listener. Defaults to `67108864` (64 MiB), the most it can be; at least `65536`. A larger message is dropped as it arrives, without being buffered, and its call gets `payload_too_large`; the connection stays open. Set it on a listener open to callers you do not trust, to what they need: it bounds the memory one message takes, not how many messages or connections there are. |
 
 ## Namespace on connect and reconnect
 
@@ -70,7 +71,9 @@ to `default` on this path.
 
 A reconnect may declare a different authorized namespace. Its reattach token
 identifies the socket to retire, not the namespace for the replacement. Clients
-without either declaration retain the legacy grace period; if a later announcement
+without either declaration retain the legacy grace period, except a session whose
+`namespaces` leave out `default`: it has no fallback and waits for its announcement.
+If a later announcement
 contradicts the fixed namespace, the engine closes the socket and cleans up its
 registrations instead of continuing in the wrong namespace.
 
@@ -78,9 +81,13 @@ registrations instead of continuing in the wrong namespace.
 
 `iii-worker-manager` is a `mandatory` worker. Multiple entries are supported and each opens a separate listener with its own port, host, middleware, and RBAC config. The typical production shape is one internal listener on `49134` for trusted workers and one external RBAC listener on a different port for untrusted clients.
 
+The functions a listener calls itself (`auth_function_id`, `middleware_function_id`, `on_function_registration_function_id` and `on_observer_registration_function_id`) must be hosted by workers that connect through a listener without `rbac`. The engine refuses their ids to every session of a listener with `rbac`, for the ids of all listeners and also while no worker holds them: the session gets `RegistrationRejected` with code `FUNCTION_NAMESPACE_CONFLICT` and `owner_worker_id` `engine (called by a worker listener)`, and keeps its other functions. The middleware id is reserved in every namespace, the others in `default`.
+
 ## Middleware
 
 When `middleware_function_id` is set, every invocation routed through this listener is delivered to the middleware instead of the target function. The middleware decides whether to invoke the target (via `iii.call`) and what to return.
+
+The observers of this listener's workers go through it too: each activation, and each call through an observer, is delivered to the middleware instead of the observer's target. Two kinds of target are invoked directly: a function that the observing worker hosts itself, and the engine's own `engine::*` functions (a direct call to those skips the middleware too).
 
 ### MiddlewareFunctionInput
 
@@ -207,7 +214,7 @@ A worker that reconnects (`Reattach`) keeps its previous name only if the new se
 
 If the new session may hold the previous name, its observers keep that name even when the worker registers under another permitted name.
 
-`engine::workers::register` applies to the calling connection. The engine reads an object or a positional array input as the object before it checks the namespace and the name. An `observe` that names it as the target is refused with `FORBIDDEN`, so no observer can reach it; the engine checks again before any activation (not run, counted as a `TARGET_ERROR` failure) or call through an observer (`FORBIDDEN`), in case one ever exists. The engine also refuses `CallAction::Enqueue` for this function with `FORBIDDEN` because a queue worker would run it on its own connection.
+`engine::workers::register` applies to the calling connection. An `observe` that names it as the target is refused with `FORBIDDEN`, so no observer can reach it; the engine checks again before any activation (not run, counted as a `TARGET_ERROR` failure) or call through an observer (`FORBIDDEN`), in case one ever exists. The engine also refuses `CallAction::Enqueue` for this function with `FORBIDDEN` because a queue worker would run it on its own connection.
 
 The engine enforces `worker_names` on its own `rbac` listeners. Engine releases and prereleases through 0.28.1 ignore the field. A standalone `rbac-proxy` that authenticates workers must enforce the list itself. Verify support on every listener or proxy accepting the credential before relying on the list.
 
