@@ -33,8 +33,9 @@ beforeEach(async () => {
       if (pair.toClient === true) client.write(data)
       if (pair.toClient !== 'handshake') return
       // The answer to the upgrade ends with an empty line.
-      const end = data.indexOf('\r\n\r\n')
-      client.write(end < 0 ? data : data.subarray(0, end + 4))
+      const head = Buffer.from(data as Buffer)
+      const end = head.indexOf('\r\n\r\n')
+      client.write(end < 0 ? head : head.subarray(0, end + 4))
       if (end >= 0) pair.toClient = false
     })
     // A silent line says nothing of a close either.
