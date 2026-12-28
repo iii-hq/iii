@@ -59,10 +59,8 @@ pub struct AuthResult {
     /// Worker names the session may register under on
     /// `engine::workers::register`, matched exactly. `None` limits nothing.
     /// An empty list allows no name: a registration that names a worker is
-    /// refused with `WORKER_NAME_FORBIDDEN`. Engines without this field ignore
-    /// it and allow any name: every release and prerelease published so far,
-    /// 0.28.1 included. Enforcement starts with the first release that
-    /// includes it.
+    /// refused with `WORKER_NAME_FORBIDDEN`. Engines from before this field,
+    /// prereleases included, ignore it and allow any name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_names: Option<Vec<String>>,
 }
