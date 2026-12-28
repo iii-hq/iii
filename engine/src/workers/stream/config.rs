@@ -33,7 +33,9 @@ pub struct StreamModuleConfig {
     pub host: String,
 
     /// Optional function id invoked at connection upgrade to authenticate a
-    /// client. A change applies to new connections only.
+    /// client. A client connects only when it returns `{ context: <value> }`;
+    /// anything else, an error included, answers `401`. A change applies to
+    /// new connections only.
     #[serde(default)]
     pub auth_function: Option<String>,
 
