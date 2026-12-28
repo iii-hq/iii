@@ -71,7 +71,9 @@ to `default` on this path.
 
 A reconnect may declare a different authorized namespace. Its reattach token
 identifies the socket to retire, not the namespace for the replacement. Clients
-without either declaration retain the legacy grace period; if a later announcement
+without either declaration retain the legacy grace period, except a session whose
+`namespaces` leave out `default`: it has no fallback and waits for its announcement.
+If a later announcement
 contradicts the fixed namespace, the engine closes the socket and cleans up its
 registrations instead of continuing in the wrong namespace.
 

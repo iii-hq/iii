@@ -56,6 +56,13 @@ pub struct Session {
     pub function_registration_prefix: Option<String>,
 }
 
+impl Session {
+    /// Whether this session's worker may declare `namespace` as its own.
+    pub(crate) fn may_declare(&self, namespace: &str) -> bool {
+        self.namespaces.is_empty() || self.namespaces.contains_key(namespace)
+    }
+}
+
 #[derive(Deserialize, Debug)]
 pub(crate) struct AuthResult {
     #[serde(default)]

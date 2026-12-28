@@ -322,6 +322,10 @@ a call into a namespace outside the list is refused with `FORBIDDEN`. An entry w
 like `linkly` above, grants the namespace and no functions inside it: the session registers there
 and reaches only what `expose_functions` exposes.
 
+A session that may not use `default` registers nothing until it declares one of its namespaces: the
+engine holds up to 64 MiB of its registrations and observers until then, instead of filing them in
+`default` after the grace period.
+
 Return an empty `namespaces` (or omit it) to leave the session unscoped: it declares any namespace,
 and only `allowed_functions` and `expose_functions` apply.
 

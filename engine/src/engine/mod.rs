@@ -60,7 +60,8 @@ const LOGS_WS_PREFIX: &[u8] = b"LOGS";
 const REATTACH_EVICT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Maximum queued registration bytes for a connection whose admission is not
-/// bounded by the legacy grace timer (explicit namespace or name wait).
+/// bounded by the legacy grace timer (explicit namespace, name wait, or a
+/// session that may not use `default`).
 const MAX_WAITING_REGISTRATION_BYTES: usize = crate::workers::worker::MAX_JSON_MESSAGE_BYTES;
 
 /// Function provided by the standalone `queue` worker in each project
@@ -101,7 +102,8 @@ fn is_namespace_scoped_queue_function(function_id: &str) -> bool {
 ///
 /// Only legacy sockets without a namespace in their upgrade use this fallback.
 /// A declared socket waits for its authorized `engine::workers::register`,
-/// including while `Reattach` waits for the previous socket to be cleaned up.
+/// including while `Reattach` waits for the previous socket to be cleaned up,
+/// and so does one whose auth function does not allow it the default namespace.
 pub const REGISTRATION_NAMESPACE_GRACE: Duration = Duration::from_secs(5);
 
 /// Per-connection namespace resolution state.
@@ -169,6 +171,16 @@ fn waits_for_its_name(worker: &WorkerConnection) -> bool {
     worker.session.as_ref().is_some_and(|session| {
         session.config.worker_name_conflict == crate::workers::worker::WorkerNameConflict::Wait
     })
+}
+
+/// Whether `worker`'s auth function scoped it to namespaces without `default`:
+/// it may register nothing there, so its registrations have no namespace to
+/// fall back to and wait for its `engine::workers::register`.
+fn may_not_use_default(worker: &WorkerConnection) -> bool {
+    worker
+        .session
+        .as_ref()
+        .is_some_and(|session| !session.may_declare(DEFAULT_NAMESPACE))
 }
 
 /// The 0.25 message types this engine does not decode, with what replaces
@@ -1286,6 +1298,10 @@ impl Engine {
         let still_armed = armed.clone();
         let handle = tokio::spawn(async move {
             tokio::time::sleep(grace).await;
+            if may_not_use_default(&worker) {
+                engine.warn_held_registrations(&worker);
+                return;
+            }
             // The transition happens here, with no await before it, and only
             // while armed: a cancel either lands first (nothing drains) or
             // finds the state `Draining`. The drain then runs detached, so the
@@ -1312,6 +1328,22 @@ impl Engine {
         });
         self.namespace_grace_tasks
             .insert(worker_id, (handle, armed));
+    }
+
+    /// Warns when the grace period ended and `worker`, which may not use
+    /// `default`, still has registrations waiting for its namespace.
+    fn warn_held_registrations(&self, worker: &WorkerConnection) {
+        if let Some(NamespaceState::Pending(queue, _)) =
+            self.namespace_states.get(&worker.id).as_deref()
+            && !queue.is_empty()
+        {
+            tracing::warn!(
+                worker_id = %worker.id,
+                held = queue.len(),
+                "Holding this connection's registrations until it declares a namespace on \
+                 `engine::workers::register`: its auth function does not allow it `default`"
+            );
+        }
     }
 
     /// Cancel the namespace-grace timer task for `worker_id`, if still armed.
@@ -1401,7 +1433,10 @@ impl Engine {
         };
         match &mut *state {
             NamespaceState::Pending(queue, bytes) => {
-                if worker.handshake_namespace.is_some() || waits_for_its_name(worker) {
+                if worker.handshake_namespace.is_some()
+                    || may_not_use_default(worker)
+                    || waits_for_its_name(worker)
+                {
                     *bytes += serde_json::to_vec(msg).map_or(0, |encoded| encoded.len());
                     if *bytes > MAX_WAITING_REGISTRATION_BYTES {
                         tracing::warn!(
