@@ -87,7 +87,7 @@ iii.registerFunction(
 
 ## Middleware function
 
-Runs on every invocation through this listener. Receives `MiddlewareFunctionInput { function_id, payload, action, context }`. Must call the target function itself.
+Runs on every invocation through this listener, and on every activation of an observer its workers create whose target another worker hosts. Receives `MiddlewareFunctionInput { function_id, payload, action, context }`. Must call the target function itself.
 
 ```typescript
 import type { MiddlewareFunctionInput } from 'iii-sdk'

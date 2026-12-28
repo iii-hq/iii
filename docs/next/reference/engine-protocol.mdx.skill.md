@@ -455,6 +455,14 @@ default) for an activation never answered. The observed `input` never contains t
 }
 ```
 
+When the listener of the worker that created the observer has a `middleware_function_id`, the engine
+invokes that middleware instead of the target, in the target's namespace. The middleware's `data` is
+the input it gets for a direct call: the target as `function_id`, and the activation's `data` as
+`payload`. The frame keeps the `metadata`, `caller`, `observe_depth` and `activation` of the
+activation. A target hosted by the worker that created the observer, and the engine's own `engine::*`
+functions, are invoked directly. See
+[Worker manager](../creating-workers/worker-manager#intercept-calls-with-middleware).
+
 ### Calls through an observer
 
 A function's `onObservationDeliver` hook can run an observer's target itself with
@@ -476,8 +484,12 @@ call. The call runs as an activation of the observer: the target runs under the 
 worker that created the observer, and the payload goes as given less a top-level
 `_caller_worker_id`, so the host's identity and grants authorize nothing the target does. It is that
 worker's call: a private target takes it only when that worker hosts the target. The host is the
-call's `caller`. The deliver hook applies the observer's capture and filters with `obs.matches(call)`
-before it calls.
+call's `caller`.
+
+The middleware of that worker's listener applies as it does to an activation: it is invoked instead
+of the target, and its result or error is the answer to the call.
+
+The deliver hook applies the observer's capture and filters with `obs.matches(call)` before it calls.
 
 ```json
 {

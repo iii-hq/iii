@@ -372,6 +372,18 @@ Set `middleware_function_id` on the listener to run a function on **every** invo
 through the RBAC port. It receives the call plus the session `context` from the auth result, and
 acts as a proxy: forward the (optionally rewritten) call and return its result, or throw to reject.
 
+The middleware also receives what the [observers](../using-iii/observers) of these workers run: each
+activation of an observer, and each
+[call through an observer](../reference/engine-protocol#calls-through-an-observer). `function_id` is
+the observer's target, and `payload` is what the target would receive. When the middleware rejects
+an activation, or is not registered, the target does not run and the observer counts a failed
+activation. The observed call keeps its result. The observer's `metadata` is the middleware's second
+argument: forward it when the target needs it.
+
+Two kinds of target run without the middleware: a function that the observing worker hosts itself,
+and the engine's own `engine::*` functions. A direct call to one of those `engine::*` functions skips
+it too.
+
 ```yaml config.yaml
 - name: iii-worker-manager
   config:
@@ -561,4 +573,5 @@ Calls a worker makes to its own functions normally run in-process
 `middleware_function_id`, the engine turns local dispatch off, so every call still passes through
 the middleware, except calls of a function the session hosts privately: those skip the middleware
 and still run in-process, because the middleware's forward would come from another connection, which
-a [private function](./observable-functions#private-functions) refuses.
+a [private function](./observable-functions#private-functions) refuses. When a worker observes a
+function and the target is one of its own functions, the activation skips the middleware too.

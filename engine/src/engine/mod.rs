@@ -721,7 +721,8 @@ impl Engine {
     /// in-process. Only WS/HTTP worker registrations populate `function_owners`,
     /// so an absent entry is the "engine-owned, not worker-owned" signal that
     /// lets trusted engine builtins bypass the operator's middleware while a
-    /// worker-registered `engine::foo` does not.
+    /// worker-registered `engine::foo` does not. An observer's target follows
+    /// the same rule (`ObserverRegistry::middleware_key`).
     fn is_engine_owned_builtin(&self, namespace: &str, function_id: &str) -> bool {
         function_id.starts_with("engine::")
             && !self
@@ -1898,13 +1899,8 @@ impl Engine {
                         // it that namespace, so a namespaced invoke reaches the
                         // matching middleware and can re-target the same namespace.
                         let ns = effective_namespace(namespace).to_string();
-                        let middleware_input = serde_json::json!({
-                            "function_id": function_id,
-                            "payload": data,
-                            "action": action,
-                            "context": session.context,
-                            "namespace": ns,
-                        });
+                        let middleware_input =
+                            session.middleware_input(&ns, function_id, data.clone(), action);
                         let engine = self.clone();
                         let w = worker.clone();
                         let middleware_id = middleware_id.clone();
