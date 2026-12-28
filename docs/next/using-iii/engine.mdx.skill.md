@@ -78,8 +78,9 @@ iii call engine::health::check | jq .engine
 ```
 
 The answer has the `id` and the `public_key` it is made from (the id is the key's SHA-256). The key
-pair lies in `data/engine/identity.pem`, readable only by the user the engine runs as. The engine
-never replaces that file:
+pair lies in `data/engine/identity.pem`, readable only by the user the engine runs as (on Windows
+the file has the permissions of its folder), beside a `.gitignore` that keeps it out of git. The
+engine never replaces that file:
 
 - **Moving or restoring an engine:** take the file along, and it is the same engine.
 - **Copying an engine to run both:** delete the file in the copy before its first start, and the copy

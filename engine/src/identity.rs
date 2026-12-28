@@ -113,18 +113,30 @@ fn load_or_create(path: &Path) -> Result<EngineIdentity, IdentityError> {
 /// `None` when there is no file.
 fn load(path: &Path) -> Result<Option<Ed25519KeyPair>, IdentityError> {
     let failed = |action| io_error(action, path);
-    let file = match File::open(path) {
+    let not_a_key = || IdentityError::NotAKey(path.to_path_buf());
+    let mut options = OpenOptions::new();
+    options.read(true);
+    // Opening a named pipe would otherwise wait for its other end, and the
+    // engine with it.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = match options.open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(failed("open")(error)),
     };
+    if !file.metadata().map_err(failed("read"))?.is_file() {
+        return Err(not_a_key());
+    }
     keep_private(&file, path);
 
     let mut bytes = Vec::new();
     file.take(MAX_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(failed("read"))?;
-    let not_a_key = || IdentityError::NotAKey(path.to_path_buf());
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err(not_a_key());
     }
@@ -149,6 +161,15 @@ fn create(path: &Path) -> Result<(), IdentityError> {
         _ => Path::new("."),
     };
     create_directory(directory).map_err(io_error("create", directory))?;
+    // Before the key is there: a project that doesn't ignore its `data` must
+    // not commit it. One that is there already is the user's.
+    let ignore = directory.join(".gitignore");
+    match write_new(&ignore, "*\n") {
+        Err(error) if error.kind() != ErrorKind::AlreadyExists => {
+            return Err(io_error("write", &ignore)(error));
+        }
+        _ => {}
+    }
 
     // Written beside it and then linked: whoever reads the file finds a whole
     // key, and a link never replaces what is there.
@@ -289,8 +310,39 @@ mod tests {
         let content = fs::read(&path).unwrap();
         assert_eq!(load_or_create(&path).unwrap(), first);
         assert_eq!(fs::read(&path).unwrap(), content);
-        // Nothing is left beside it.
-        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+        // Nothing is left beside it but what keeps it out of git.
+        let folder = path.parent().unwrap();
+        assert_eq!(fs::read_dir(folder).unwrap().count(), 2);
+        assert_eq!(
+            fs::read_to_string(folder.join(".gitignore")).unwrap(),
+            "*\n"
+        );
+    }
+
+    #[test]
+    fn a_gitignore_that_is_there_stays() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = file_in(&directory);
+        let ignore = path.with_file_name(".gitignore");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&ignore, "identity.pem\n").unwrap();
+        load_or_create(&path).unwrap();
+        assert_eq!(fs::read_to_string(&ignore).unwrap(), "identity.pem\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_is_no_regular_file_is_no_key_and_nothing_to_wait_for() {
+        use std::os::unix::ffi::OsStrExt;
+        let directory = tempfile::tempdir().unwrap();
+        let pipe = directory.path().join("identity.pem");
+        let name = std::ffi::CString::new(pipe.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `name` is a C string that lives through the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        for path in [pipe.as_path(), directory.path()] {
+            let error = load_or_create(path).unwrap_err();
+            assert!(matches!(error, IdentityError::NotAKey(_)), "{error}");
+        }
     }
 
     #[test]
