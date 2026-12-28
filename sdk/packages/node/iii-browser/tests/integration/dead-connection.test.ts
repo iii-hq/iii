@@ -80,6 +80,8 @@ async function worker() {
   const water = () => iii.call<unknown, string>({ function_id: `${id}::water`, payload: {}, timeoutMs: 1_000 })
   expect(await execute(water)).toBe('watered')
   await engineSays(0, 'pong')
+  // Messages arrive in order, so with this answer the worker has read the pong.
+  expect(await execute(water)).toBe('watered')
   return water
 }
 
