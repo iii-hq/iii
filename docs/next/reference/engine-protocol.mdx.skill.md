@@ -709,8 +709,8 @@ observer, the old observer keeps its `OBSERVER_DISCONNECTED` reason and the repl
 unaffected. If the new session permits the old name, its observers keep that name even when the
 worker registers under another permitted name.
 
-Engine releases and prereleases through 0.28.1 ignore `worker_names` and send no
-`WORKER_NAME_FORBIDDEN`.
+Engine releases and prereleases without support for `worker_names` ignore it and send no
+`WORKER_NAME_FORBIDDEN`. See the [changelog](/changelog) for the first release with support.
 
 A function id refused because it is [reserved](#reserved-ids) also arrives as
 `FUNCTION_NAMESPACE_CONFLICT`. No worker owns it, so `owner_worker_id` is `engine (reserved prefix)`,

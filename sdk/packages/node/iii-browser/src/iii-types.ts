@@ -416,9 +416,8 @@ export type AuthResult = {
    * Worker names the session may register under on `engine::workers::register`,
    * matched exactly. Omit the field or return `null` to allow any name.
    * An empty list rejects every named registration with `WORKER_NAME_FORBIDDEN`.
-   * Engines without this field ignore it and allow any name: every release and
-   * prerelease published so far, 0.28.1 included. Enforcement starts with the
-   * first release that includes it.
+   * Engines from before this field, prereleases included, ignore it and allow
+   * any name.
    */
   worker_names?: string[] | null
 }

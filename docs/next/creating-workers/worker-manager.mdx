@@ -375,9 +375,9 @@ registers under another name on the list.
 an `Observe` target and rejects an `InvokeFunction` that requests the `enqueue` action for it
 with `FORBIDDEN`.
 
-The engine checks `worker_names` on its own `rbac` listeners. All releases and prereleases through
-0.28.1 ignore this field, including `[]`. See the [changelog](/changelog) for the first release
-with support. If `rbac-proxy` authenticates the worker, the proxy must enforce the list itself.
+The engine checks `worker_names` on its own `rbac` listeners. Releases and prereleases
+without support ignore this field, including `[]`, and allow any name. See the
+[changelog](/changelog) for the first release with support. If `rbac-proxy` authenticates the worker, the proxy must enforce the list itself.
 Before relying on a grant, verify that every listener or proxy accepting the credential enforces it.
 
 ## Admit browser pages

@@ -53,9 +53,8 @@ class AuthResult(BaseModel):
         worker_names: Worker names the session may register under on
             ``engine::workers::register``, matched exactly. ``None`` limits nothing. An empty
             list allows no name: a registration that names a worker is refused with
-            ``WORKER_NAME_FORBIDDEN``. Engines without this field ignore it and allow any
-            name: every release and prerelease published so far, 0.28.1 included.
-            Enforcement starts with the first release that includes it.
+            ``WORKER_NAME_FORBIDDEN``. Engines from before this field, prereleases
+            included, ignore it and allow any name.
         context: Arbitrary context forwarded to the middleware function on every invocation.
     """
 
@@ -94,9 +93,8 @@ class AuthResult(BaseModel):
             "Worker names the session may register under on ``engine::workers::register``, "
             "matched exactly. ``None`` limits nothing. An empty list allows no name: a "
             "registration that names a worker is refused with ``WORKER_NAME_FORBIDDEN``. "
-            "Engines without this field ignore it and allow any name: every release and "
-            "prerelease published so far, 0.28.1 included. Enforcement starts with the "
-            "first release that includes it."
+            "Engines from before this field, prereleases included, ignore it and allow "
+            "any name."
         ),
     )
     context: dict[str, Any] = Field(
