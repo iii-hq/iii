@@ -71,9 +71,8 @@ type AuthResult struct {
 	// engine::workers::register, matched exactly. A nil pointer omits the field and
 	// allows any name. A pointer to an empty list, nil or not, sends [] and allows no
 	// name, so a lookup that finds nothing refuses every name. The engine rejects every
-	// named registration in that case with WORKER_NAME_FORBIDDEN. Engines without this
-	// field ignore it and allow any name: every release and prerelease published so
-	// far, 0.28.1 included. Enforcement starts with the first release that includes it.
+	// named registration in that case with WORKER_NAME_FORBIDDEN. Engines from before
+	// this field, prereleases included, ignore it and allow any name.
 	WorkerNames *WorkerNames `json:"worker_names,omitzero"`
 }
 

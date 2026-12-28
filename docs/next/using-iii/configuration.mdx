@@ -307,6 +307,7 @@ A later announcement of a different namespace closes the connection and removes 
 If the connection declares a namespace in the header or query parameter, registrations wait until
 `engine::workers::register` confirms the same authorized namespace and the engine admits the worker
 name. There is no timed fallback to `default`; increasing the timeout cannot unblock this connection.
+The same holds for a session whose auth function allows other namespaces and not `default`.
 
 `registration_namespace_grace_ms` is a global engine setting. Set it at the root of `config.yaml`.
 The engine reads it when it starts:
