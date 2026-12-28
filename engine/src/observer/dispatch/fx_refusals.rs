@@ -215,7 +215,7 @@ impl Fixture {
             .take_generation(&delivery, execution.generation)
             .unwrap();
         self.engine.observers.refused_send(delivery, size, limit);
-        pending.sender.send(Completion::from(Err(error))).unwrap();
+        pending.complete(Completion::from(Err(error)));
         delivery
     }
 }

@@ -97,6 +97,10 @@ impl FunctionHandler for PublishedHandler {
         )
     }
 
+    fn forward_to(&self) -> Option<WorkerConnection> {
+        (!self.publication.policy_bearing).then(|| self.worker.clone())
+    }
+
     fn takes_encoded(&self) -> bool {
         true
     }
@@ -133,6 +137,10 @@ impl FunctionHandler for WorkerConnection {
             metadata,
             Publication::default(),
         )
+    }
+
+    fn forward_to(&self) -> Option<WorkerConnection> {
+        Some(self.clone())
     }
 
     fn takes_encoded(&self) -> bool {

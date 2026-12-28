@@ -101,7 +101,7 @@ pub enum CallAction {
 /// as `T` reads as absent (logged at debug) instead of failing the whole
 /// message. For the fields observe adds to existing messages, where a peer
 /// getting one wrong must not lose the call it rides on.
-fn deserialize_lenient<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+pub(crate) fn deserialize_lenient<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: serde::de::DeserializeOwned,
@@ -1505,6 +1505,19 @@ struct InvocationResultFrame {
     delivered: bool,
 }
 
+/// The `type` of a frame, an object. `None` when it does not read as one.
+pub(crate) fn frame_kind(text: &str) -> Option<std::borrow::Cow<'_, str>> {
+    let object = text.trim_ascii_start();
+    if !object.starts_with('{') {
+        return None;
+    }
+    match object.strip_prefix(r#"{"type":""#) {
+        // An escape in it matches no type, and goes to `Message`.
+        Some(rest) => Some(rest.split_once('"')?.0.into()),
+        None => serde_json::from_str::<FrameTag>(text).ok().map(|t| t.kind),
+    }
+}
+
 /// A frame of a call or a report of calls, decoded in one pass.
 ///
 /// `Message` is tagged by a field inside the object, so serde first buffers
@@ -1520,20 +1533,7 @@ fn hot_frame(text: &str) -> Option<Message> {
     const RESULT: &str = "invocationresult";
     const OBSERVED: &str = "invocationsobserved";
 
-    let object = text.trim_ascii_start();
-    if !object.starts_with('{') {
-        return None;
-    }
-    let tag;
-    let kind = match object.strip_prefix(r#"{"type":""#) {
-        // An escape in it matches neither type, and goes to `Message`.
-        Some(rest) => rest.split_once('"')?.0,
-        None => {
-            tag = serde_json::from_str::<FrameTag>(text).ok()?;
-            &*tag.kind
-        }
-    };
-    match kind {
+    match &*frame_kind(text)? {
         INVOKE => {
             let frame: InvokeFunctionFrame = serde_json::from_str(text).ok()?;
             Some(Message::InvokeFunction {

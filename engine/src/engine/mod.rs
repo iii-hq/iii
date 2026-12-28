@@ -4,6 +4,7 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
+mod forward;
 mod fx_check;
 pub(crate) mod fx_graph;
 #[cfg(test)]
@@ -267,6 +268,11 @@ async fn handle_telemetry_frame(bytes: &[u8], peer: &SocketAddr) -> bool {
 /// Messages a connection's writer queues before it flushes them together.
 const WRITER_BATCH: usize = 128;
 
+/// Messages a connection's writer can have waiting. A call that finds the
+/// queue full waits in a task of its own, so the queue holds a batch: a
+/// burst then costs no task per call.
+const OUTBOUND_QUEUE: usize = WRITER_BATCH;
+
 /// Each connection's namespace grace timer, with the flag a cancel clears.
 type NamespaceGraceTasks = DashMap<
     Uuid,
@@ -291,6 +297,9 @@ pub enum Outbound {
         invocation_id: Option<Uuid>,
         frame: crate::invocation::encoded::EncodedJson,
     },
+    /// An `invocationresult` frame, already encoded: the answer to a call the
+    /// engine forwarded, around the executor's own text of the result.
+    Answer(String),
     Raw(WsMessage),
     /// Write the rejection followed by a Close, flush them, and stop the writer.
     RegistrationRejection {
@@ -308,6 +317,7 @@ impl Outbound {
                 Some(message)
             }
             Outbound::Invoke { frame, .. } => serde_json::from_str(&frame.into_text()).ok(),
+            Outbound::Answer(frame) => serde_json::from_str(&frame).ok(),
             Outbound::Raw(_) => None,
         }
     }
@@ -824,8 +834,9 @@ impl Engine {
             let handler_arc = handler_arc.clone();
             let handler_function_id = function_id.clone();
             let receipt = receipt.clone();
-            let encoded: Arc<crate::function::EncodedHandlerFn> =
-                Arc::new(move |invocation_id, input, _session, metadata| {
+            let forward_to = handler_arc.forward_to();
+            let run: Box<crate::function::EncodedHandlerFn> =
+                Box::new(move |invocation_id, input, _session, metadata| {
                     let pending = PublicationReceipt::pending(&receipt);
                     let handler = handler_arc.clone();
                     let path = handler_function_id.clone();
@@ -838,7 +849,7 @@ impl Engine {
                             .await
                     })
                 });
-            encoded
+            Arc::new(crate::function::EncodedHandler { run, forward_to })
         });
 
         let function = Function {
@@ -1643,11 +1654,9 @@ impl Engine {
             // An observer activation's observer counts a `TOO_LARGE`
             // drop rather than the target's error.
             self.observers.refused_send(invocation_id, size, limit);
-            let _ = invocation
-                .sender
-                .send(crate::invocation::Completion::from(Err(
-                    payload_too_large_error(size, limit, upgrade),
-                )));
+            invocation.complete(crate::invocation::Completion::from(Err(
+                payload_too_large_error(size, limit, upgrade),
+            )));
         }
     }
 
@@ -1675,6 +1684,20 @@ impl Engine {
                     feed_encoded(sink, frame).await?;
                 }
                 return Ok(ControlFlow::Continue(()));
+            }
+            Outbound::Answer(frame) => {
+                if frame.len() <= Self::receive_limit(worker) {
+                    feed_json(sink, frame).await?;
+                    return Ok(ControlFlow::Continue(()));
+                }
+                match serde_json::from_str(&frame) {
+                    // The size guard below answers the caller instead.
+                    Ok(message) => (message, None),
+                    Err(err) => {
+                        tracing::error!(peer = %peer, error = ?err, "answer frame does not decode");
+                        return Ok(ControlFlow::Continue(()));
+                    }
+                }
             }
             Outbound::Raw(frame) => {
                 sink.feed(frame).await?;
@@ -3648,9 +3671,7 @@ impl Engine {
                         Some(err) => Err(err),
                         None => Ok(result),
                     };
-                    let _ = invocation
-                        .sender
-                        .send(crate::invocation::Completion { result, delivered });
+                    invocation.complete(crate::invocation::Completion { result, delivered });
                     return Ok(());
                 } else {
                     // Expected when the caller disconnected before the
@@ -4886,7 +4907,7 @@ impl Engine {
             ws_tx.send(WsMessage::Close(None)).await?;
             return Ok(());
         }
-        let (tx, mut rx) = mpsc::channel::<Outbound>(64);
+        let (tx, mut rx) = mpsc::channel::<Outbound>(OUTBOUND_QUEUE);
         let mut worker = WorkerConnection::with_session(tx.clone(), session);
         worker.handshake_namespace = handshake_namespace;
         worker.fx_check_client = check_client;
@@ -4991,6 +5012,8 @@ impl Engine {
             },
         );
 
+        // What a forwarded call keeps of its caller.
+        let shared = Arc::new(worker.clone());
         let mut oversized_warnings = OversizedWarnings::default();
         let mut report_hold = crate::observer::ReportHold::default();
         let watchdog = idle.map(|idle| self.spawn_idle_watchdog(&worker, peer, idle, ping));
@@ -5083,6 +5106,9 @@ impl Engine {
                 }
                 Inbound::Message(WsMessage::Text(text)) => {
                     if text.trim().is_empty() {
+                        continue;
+                    }
+                    if self.forward_frame(&shared, &text) {
                         continue;
                     }
                     (Message::from_frame(&text), text.into())
@@ -5586,7 +5612,10 @@ impl Engine {
             for (id, _) in worker.executions.lock().drain() {
                 worker.forget_inflight_depth(&id);
             }
-            for (invocation_id, generation) in worker_invocations.drain() {
+            // Halted without the lock: the end of a forwarded call takes it.
+            let ended = std::mem::take(&mut *worker_invocations);
+            drop(worker_invocations);
+            for (invocation_id, generation) in ended {
                 tracing::debug!(invocation_id = %invocation_id, "Halting invocation");
                 self.invocations.halt_generation(&invocation_id, generation);
             }
