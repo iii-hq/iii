@@ -2399,6 +2399,23 @@ async fn rbac_gates_the_source_and_the_target() {
         .call("engine::observers::dispose", json!({ "id": "allowed" }))
         .await;
     assert_eq!(other.result(call).await["error"]["code"], "FORBIDDEN");
+    // An array would carry a caller id of the sender's choosing where an
+    // object carries the engine's.
+    let watcher_id = t
+        .engine
+        .worker_registry
+        .list_workers()
+        .into_iter()
+        .find(|worker| worker.name.as_deref() == Some("watcher"))
+        .expect("the watcher is registered")
+        .id;
+    let call = other
+        .call("engine::observers::dispose", json!(["allowed", watcher_id]))
+        .await;
+    assert_eq!(
+        other.result(call).await["error"]["code"],
+        "deserialization_error"
+    );
     let call = watcher
         .call("engine::observers::dispose", json!({ "id": "allowed" }))
         .await;
