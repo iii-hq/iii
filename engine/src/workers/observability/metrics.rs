@@ -745,11 +745,24 @@ pub struct RollupLevel {
 pub struct RollupStorage {
     /// Rollup levels configuration
     levels: Vec<RollupLevel>,
-    /// Storage for each rollup level: level_index -> (name, bucket_start) -> AggregatedMetric
-    rollups: std::sync::RwLock<Vec<std::collections::HashMap<(String, u64), AggregatedMetric>>>,
+    /// Storage for each rollup level: level_index -> name -> bucket_start -> AggregatedMetric
+    rollups: std::sync::RwLock<Vec<Rollups<AggregatedMetric>>>,
     /// Histogram rollups for each level
-    histogram_rollups:
-        std::sync::RwLock<Vec<std::collections::HashMap<(String, u64), AggregatedHistogram>>>,
+    histogram_rollups: std::sync::RwLock<Vec<Rollups<AggregatedHistogram>>>,
+}
+
+/// The buckets of one level by metric name, then by start: a data point of a
+/// known metric finds its bucket without copying the name.
+type Rollups<B> = std::collections::HashMap<String, std::collections::BTreeMap<u64, B>>;
+
+fn rollup_series<'a, B>(
+    level: &'a mut Rollups<B>,
+    name: &str,
+) -> &'a mut std::collections::BTreeMap<u64, B> {
+    if !level.contains_key(name) {
+        level.insert(name.to_owned(), std::collections::BTreeMap::new());
+    }
+    level.get_mut(name).expect("just inserted")
 }
 
 impl std::fmt::Debug for RollupStorage {
@@ -780,7 +793,6 @@ impl RollupStorage {
             for metric in metrics {
                 let bucket_start =
                     (metric.timestamp_unix_nano / level.interval_ns) * level.interval_ns;
-                let key = (metric.name.clone(), bucket_start);
 
                 // Check if this is a histogram metric
                 let is_histogram = matches!(metric.metric_type, StoredMetricType::Histogram);
@@ -789,19 +801,20 @@ impl RollupStorage {
                     // Aggregate histogram data points
                     for dp in &metric.data_points {
                         if let StoredDataPoint::Histogram(hist_dp) = dp {
-                            let entry = histogram_rollups[level_idx]
-                                .entry(key.clone())
-                                .or_insert_with(|| AggregatedHistogram {
-                                    name: metric.name.clone(),
-                                    bucket_start_ns: bucket_start,
-                                    bucket_end_ns: bucket_start + level.interval_ns,
-                                    total_count: 0,
-                                    total_sum: 0.0,
-                                    min: None,
-                                    max: None,
-                                    bucket_counts: hist_dp.bucket_counts.clone(),
-                                    explicit_bounds: hist_dp.explicit_bounds.clone(),
-                                });
+                            let entry =
+                                rollup_series(&mut histogram_rollups[level_idx], &metric.name)
+                                    .entry(bucket_start)
+                                    .or_insert_with(|| AggregatedHistogram {
+                                        name: metric.name.clone(),
+                                        bucket_start_ns: bucket_start,
+                                        bucket_end_ns: bucket_start + level.interval_ns,
+                                        total_count: 0,
+                                        total_sum: 0.0,
+                                        min: None,
+                                        max: None,
+                                        bucket_counts: hist_dp.bucket_counts.clone(),
+                                        explicit_bounds: hist_dp.explicit_bounds.clone(),
+                                    });
 
                             entry.total_count += hist_dp.count;
                             entry.total_sum += hist_dp.sum;
@@ -825,19 +838,18 @@ impl RollupStorage {
                     // Aggregate number data points
                     for dp in &metric.data_points {
                         if let StoredDataPoint::Number(num_dp) = dp {
-                            let entry =
-                                rollups[level_idx].entry(key.clone()).or_insert_with(|| {
-                                    AggregatedMetric {
-                                        name: metric.name.clone(),
-                                        bucket_start_ns: bucket_start,
-                                        bucket_end_ns: bucket_start + level.interval_ns,
-                                        count: 0,
-                                        sum: 0.0,
-                                        min: f64::INFINITY,
-                                        max: f64::NEG_INFINITY,
-                                        avg: 0.0,
-                                        percentiles: None,
-                                    }
+                            let entry = rollup_series(&mut rollups[level_idx], &metric.name)
+                                .entry(bucket_start)
+                                .or_insert_with(|| AggregatedMetric {
+                                    name: metric.name.clone(),
+                                    bucket_start_ns: bucket_start,
+                                    bucket_end_ns: bucket_start + level.interval_ns,
+                                    count: 0,
+                                    sum: 0.0,
+                                    min: f64::INFINITY,
+                                    max: f64::NEG_INFINITY,
+                                    avg: 0.0,
+                                    percentiles: None,
                                 });
 
                             entry.count += 1;
@@ -868,6 +880,7 @@ impl RollupStorage {
 
         rollups[level_idx]
             .values()
+            .flat_map(|series| series.values())
             .filter(|m| {
                 m.bucket_start_ns >= start_ns
                     && m.bucket_end_ns <= end_ns
@@ -893,6 +906,7 @@ impl RollupStorage {
 
         rollups[level_idx]
             .values()
+            .flat_map(|series| series.values())
             .filter(|m| {
                 m.bucket_start_ns >= start_ns
                     && m.bucket_end_ns <= end_ns
@@ -915,10 +929,18 @@ impl RollupStorage {
         for (level_idx, level) in self.levels.iter().enumerate() {
             let cutoff = now.saturating_sub(level.retention_ns);
 
-            rollups[level_idx].retain(|(_, bucket_start), _| *bucket_start >= cutoff);
-            histogram_rollups[level_idx].retain(|(_, bucket_start), _| *bucket_start >= cutoff);
+            retain_rollups(&mut rollups[level_idx], cutoff);
+            retain_rollups(&mut histogram_rollups[level_idx], cutoff);
         }
     }
+}
+
+/// Drops the buckets that began before `cutoff`, and the names left with none.
+fn retain_rollups<B>(level: &mut Rollups<B>, cutoff: u64) {
+    level.retain(|_, series| {
+        *series = series.split_off(&cutoff);
+        !series.is_empty()
+    });
 }
 
 /// Time-indexed metric storage with efficient range queries
@@ -1018,14 +1040,18 @@ impl TimeIndexedMetricStorage {
                 continue; // Skip this metric
             }
 
-            // Add to time index
-            by_time.entry(timestamp).or_default().push(metric.clone());
-
             // Add to name index
-            by_name
-                .entry(metric.name.clone())
-                .or_default()
-                .insert(timestamp);
+            match by_name.get_mut(&metric.name) {
+                Some(timestamps) => {
+                    timestamps.insert(timestamp);
+                }
+                None => {
+                    by_name.insert(metric.name.clone(), [timestamp].into());
+                }
+            }
+
+            // Add to time index
+            by_time.entry(timestamp).or_default().push(metric);
 
             self.total_metrics
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1128,8 +1154,10 @@ impl TimeIndexedMetricStorage {
         end_ns: u64,
         interval_ns: u64,
     ) -> Vec<AggregatedMetric> {
-        let metrics = self.get_metrics_in_range(start_ns, end_ns);
-        let mut buckets: std::collections::HashMap<(String, u64), Vec<f64>> =
+        // Read in place: only the values leave the store.
+        let by_time = self.metrics_by_time.read().unwrap();
+        let metrics = by_time.range(start_ns..=end_ns).flat_map(|(_, m)| m);
+        let mut buckets: std::collections::HashMap<(&str, u64), Vec<f64>> =
             std::collections::HashMap::new();
 
         // Group metrics by name and bucket
@@ -1140,7 +1168,7 @@ impl TimeIndexedMetricStorage {
             for dp in &metric.data_points {
                 if let StoredDataPoint::Number(num_dp) = dp {
                     buckets
-                        .entry((metric.name.clone(), bucket_start))
+                        .entry((metric.name.as_str(), bucket_start))
                         .or_default()
                         .push(num_dp.value);
                 }
@@ -1169,7 +1197,7 @@ impl TimeIndexedMetricStorage {
             };
 
             aggregated.push(AggregatedMetric {
-                name,
+                name: name.to_owned(),
                 bucket_start_ns: bucket_start,
                 bucket_end_ns: bucket_start + interval_ns,
                 count,
@@ -1181,7 +1209,7 @@ impl TimeIndexedMetricStorage {
             });
         }
 
-        aggregated.sort_by_key(|a| (a.name.clone(), a.bucket_start_ns));
+        aggregated.sort_by(|a, b| (&a.name, a.bucket_start_ns).cmp(&(&b.name, b.bucket_start_ns)));
         aggregated
     }
 
@@ -1192,8 +1220,10 @@ impl TimeIndexedMetricStorage {
         end_ns: u64,
         interval_ns: u64,
     ) -> Vec<AggregatedHistogram> {
-        let metrics = self.get_metrics_in_range(start_ns, end_ns);
-        let mut buckets: std::collections::HashMap<(String, u64), AggregatedHistogram> =
+        // Read in place: only the merged buckets leave the store.
+        let by_time = self.metrics_by_time.read().unwrap();
+        let metrics = by_time.range(start_ns..=end_ns).flat_map(|(_, m)| m);
+        let mut buckets: std::collections::HashMap<(&str, u64), AggregatedHistogram> =
             std::collections::HashMap::new();
 
         // Group histogram metrics by name and bucket
@@ -1206,7 +1236,7 @@ impl TimeIndexedMetricStorage {
 
             for dp in &metric.data_points {
                 if let StoredDataPoint::Histogram(hist_dp) = dp {
-                    let key = (metric.name.clone(), bucket_start);
+                    let key = (metric.name.as_str(), bucket_start);
                     let entry = buckets.entry(key).or_insert_with(|| AggregatedHistogram {
                         name: metric.name.clone(),
                         bucket_start_ns: bucket_start,
@@ -1240,7 +1270,7 @@ impl TimeIndexedMetricStorage {
         }
 
         let mut aggregated: Vec<_> = buckets.into_values().collect();
-        aggregated.sort_by_key(|a| (a.name.clone(), a.bucket_start_ns));
+        aggregated.sort_by(|a, b| (&a.name, a.bucket_start_ns).cmp(&(&b.name, b.bucket_start_ns)));
         aggregated
     }
 

@@ -11,7 +11,7 @@
 //!
 //! Every walk is iterative with a visited set, so a cycle or a diamond is read once.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::{CallBuilder, CallSummary, EarnedGrade, FunctionId, Level};
 use sha2::{Digest, Sha256};
@@ -22,9 +22,9 @@ use super::{Access, CopyItem, Fact, FunctionView, Lowest, OwnItems, Restriction}
 /// The members reached from one start, the ids reached that the namespace does
 /// not hold, and the hosted ids reached.
 pub(super) struct Walk<'a> {
-    members: BTreeMap<FunctionId, &'a Node>,
-    missing: BTreeSet<FunctionId>,
-    hosted: BTreeSet<FunctionId>,
+    members: BTreeMap<&'a FunctionId, &'a Node>,
+    missing: BTreeSet<&'a FunctionId>,
+    hosted: BTreeSet<&'a FunctionId>,
 }
 
 /// Length-prefixed binary encoding. Every string is written with its length, so
@@ -78,7 +78,7 @@ impl NamespaceGraph {
         let mut provenance: BTreeMap<_, BTreeSet<FunctionId>> = BTreeMap::new();
         let mut retained = BTreeSet::new();
         let mut restrictions = BTreeSet::new();
-        for (member, member_node) in &walk.members {
+        for (&member, member_node) in &walk.members {
             for (_, name) in &member_node.items.effects {
                 provenance
                     .entry(name.clone())
@@ -96,10 +96,18 @@ impl NamespaceGraph {
             }
         }
 
-        let (entry, entry_lowest) = self.fill(CallBuilder::new(id.clone()), &walk, None).build();
-        let (guard, guard_lowest) = self
-            .fill(CallBuilder::new(id.clone()), &walk, Some(&restrictions))
-            .build();
+        // The guard is the entry with every copy added: without copies, the same.
+        let chain = fill(CallBuilder::new(id.clone()), &walk);
+        let ((entry, entry_lowest), (guard, guard_lowest)) = if restrictions.is_empty() {
+            let entry = chain.build();
+            (entry.clone(), entry)
+        } else {
+            let mut guard = chain.clone();
+            for restriction in &restrictions {
+                guard = self.restrict(guard, restriction);
+            }
+            (chain.build(), guard.build())
+        };
 
         let mut view = FunctionView {
             function_id: id.clone(),
@@ -112,7 +120,7 @@ impl NamespaceGraph {
             learned: node.learned.clone(),
             foreign: node.foreign.clone(),
             opaque_target: node.opaque_target,
-            hosted: walk.hosted.clone(),
+            hosted: walk.hosted.iter().map(|&id| id.clone()).collect(),
             hop,
             entry,
             provenance,
@@ -131,61 +139,29 @@ impl NamespaceGraph {
     }
 
     /// Walks the closure of `start` with an explicit stack.
-    fn closure(&self, start: &FunctionId) -> Walk<'_> {
+    fn closure<'a>(&'a self, start: &'a FunctionId) -> Walk<'a> {
         let mut walk = Walk {
             members: BTreeMap::new(),
             missing: BTreeSet::new(),
             hosted: BTreeSet::new(),
         };
-        let mut pending = vec![start.clone()];
+        let mut seen = HashSet::from([start]);
+        let mut pending = vec![start];
         while let Some(id) = pending.pop() {
-            if walk.members.contains_key(&id)
-                || walk.missing.contains(&id)
-                || walk.hosted.contains(&id)
-            {
-                continue;
-            }
-            if self.hosts(&id) {
-                walk.hosted.insert(id);
-                continue;
-            }
-            match self.nodes.get(&id) {
-                Some(node) => {
-                    pending.extend(node.targets());
+            match self.nodes.get(id) {
+                Some(node) if !self.hosted.contains(id) => {
+                    pending.extend(node.targets().filter(|target| seen.insert(target)));
                     walk.members.insert(id, node);
                 }
-                None => {
+                None if !self.hosts(id) => {
                     walk.missing.insert(id);
+                }
+                _ => {
+                    walk.hosted.insert(id);
                 }
             }
         }
         walk
-    }
-
-    /// Adds the items of the walk to a builder. Copies are added only when
-    /// `restrictions` is given, and then they only lower the grade or add facts.
-    fn fill(
-        &self,
-        mut builder: CallBuilder,
-        walk: &Walk<'_>,
-        restrictions: Option<&BTreeSet<Restriction>>,
-    ) -> CallBuilder {
-        for (member, node) in &walk.members {
-            builder = own_into(builder, member, node);
-            if node.opaque_target || !node.foreign.is_empty() {
-                // No policy evidence for this target in the caller's namespace.
-                builder = builder.link(member, EarnedGrade::Unknown, EarnedGrade::Unknown);
-            }
-        }
-        for missing in &walk.missing {
-            builder = builder.unknown(missing.clone());
-        }
-        if let Some(restrictions) = restrictions {
-            for restriction in restrictions {
-                builder = self.restrict(builder, restriction);
-            }
-        }
-        builder
     }
 
     /// One copy as a restriction: its fact, and a placeholder unknown when `from`
@@ -222,6 +198,32 @@ impl NamespaceGraph {
     }
 }
 
+/// Adds the items of the walk to a builder. The functions of a chain share
+/// most of their effects and connections, so each is added once.
+fn fill(mut builder: CallBuilder, walk: &Walk<'_>) -> CallBuilder {
+    let mut effects = BTreeSet::new();
+    let mut connections = BTreeSet::new();
+    for (member, node) in &walk.members {
+        effects.extend(&node.items.effects);
+        connections.extend(&node.items.connections);
+        builder = facts_into(builder, member, node);
+        if node.opaque_target || !node.foreign.is_empty() {
+            // No policy evidence for this target in the caller's namespace.
+            builder = builder.link(member, EarnedGrade::Unknown, EarnedGrade::Unknown);
+        }
+    }
+    for (access, name) in effects {
+        builder = builder.effect(access.level(), name.clone());
+    }
+    for connection in connections {
+        builder = builder.connection(connection.clone());
+    }
+    for &missing in &walk.missing {
+        builder = builder.unknown(missing.clone());
+    }
+    builder
+}
+
 /// Adds one function's own items to a builder: its effects, connections, flags,
 /// unknown items, and its own grade under its ceiling.
 fn own_into(mut builder: CallBuilder, id: &FunctionId, node: &Node) -> CallBuilder {
@@ -231,6 +233,11 @@ fn own_into(mut builder: CallBuilder, id: &FunctionId, node: &Node) -> CallBuild
     for connection in &node.items.connections {
         builder = builder.connection(connection.clone());
     }
+    facts_into(builder, id, node)
+}
+
+/// The rest of a function's own items: what counts or lowers the grade.
+fn facts_into(mut builder: CallBuilder, id: &FunctionId, node: &Node) -> CallBuilder {
     builder = builder.unnamed_connections(node.items.unnamed_connections);
     if node.items.io {
         builder = builder.io();

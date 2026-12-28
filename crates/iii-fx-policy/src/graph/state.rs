@@ -44,14 +44,14 @@ impl Node {
     }
 
     /// The functions this node calls: its `call` items and its learned calls.
-    pub(super) fn targets(&self) -> BTreeSet<FunctionId> {
-        self.items.calls.union(&self.learned).cloned().collect()
+    pub(super) fn targets(&self) -> impl Iterator<Item = &FunctionId> {
+        self.items.calls.iter().chain(&self.learned)
     }
 
     /// Everything whose state changes this node's view: its targets and the
     /// `from` of its copies (a copy is proven or not by the presence of `from`).
     pub(super) fn dependencies(&self) -> BTreeSet<FunctionId> {
-        let mut deps = self.targets();
+        let mut deps: BTreeSet<_> = self.targets().cloned().collect();
         for copy in &self.items.copies {
             deps.insert(copy.from.clone());
             // The guard for a copied call also reads the target's presence and capped grade.

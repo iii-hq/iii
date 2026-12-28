@@ -8,7 +8,7 @@
 //! - `Selector`: `worker` or `worker:Type`, one item of a limit's read, write or delete list.
 //! - `SessionId`: the id of an authenticated session, non-empty, without control characters.
 
-use std::fmt;
+use std::{fmt, sync::Arc};
 
 use crate::error::PolicyError;
 
@@ -71,13 +71,14 @@ macro_rules! text_type {
         $(#[$doc])*
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
         #[serde(try_from = "String", into = "String")]
-        pub struct $ty(String);
+        // Shared text: a call graph holds the same names many times over.
+        pub struct $ty(Arc<str>);
 
         impl $ty {
             /// Builds the value, or refuses it with the rule it breaks.
             pub fn new(value: &str) -> Result<Self, PolicyError> {
                 if $check(value) {
-                    Ok(Self(value.to_owned()))
+                    Ok(Self(value.into()))
                 } else {
                     Err(PolicyError::invalid(stringify!($ty), value))
                 }
@@ -99,7 +100,7 @@ macro_rules! text_type {
 
         impl From<$ty> for String {
             fn from(value: $ty) -> String {
-                value.0
+                value.0.as_ref().to_owned()
             }
         }
 
@@ -161,7 +162,7 @@ impl Selector {
         if self.0.contains(':') {
             self.0 == effect.0
         } else {
-            self.0 == effect.worker()
+            self.as_str() == effect.worker()
         }
     }
 }
