@@ -150,6 +150,13 @@ zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2
 thiserror = "2"
 tokio-tungstenite = "0.28"
 
+# The allocator of the `iii` binary: a message is often allocated on one thread
+# and freed on another, which contends on the locks of glibc's arenas.
+# jemalloc does not build with MSVC, where the system's allocator stays. Its
+# own threads give the memory of a burst back while the engine is idle.
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+tikv-jemallocator = { version = "0.6", features = ["background_threads"] }
+
 [dev-dependencies]
 iii-engine = { path = "lib", features = ["test-adapters"] }
 function-macros = { path = "function-macros" }

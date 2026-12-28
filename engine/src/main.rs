@@ -13,6 +13,10 @@ use clap::{CommandFactory, Parser, Subcommand};
 use cli_call::CallArgs;
 use iii::{EngineBuilder, logging, workers::config::EngineConfig};
 
+#[cfg(not(target_env = "msvc"))]
+#[global_allocator]
+static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 /// Walk the clap Command tree to find the deepest matching subcommand for the
 /// given argv. Skips flags and the auto-generated `help` token (so
 /// `iii help update` resolves to the same Command as `iii update --help`).

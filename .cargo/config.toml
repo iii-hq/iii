@@ -8,3 +8,9 @@ linker = "rust-lld"
 
 [target.aarch64-unknown-linux-musl]
 linker = "rust-lld"
+
+# jemalloc takes the page size of the build machine unless it is told one, and
+# aborts on a system with larger pages: an arm64 Linux kernel can have 16 or
+# 64 KiB. A larger size than the system's works everywhere.
+[env]
+JEMALLOC_SYS_WITH_LG_PAGE = "16"
