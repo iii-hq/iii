@@ -1799,10 +1799,40 @@ pub fn binding_names(function_id: &str, language: &str) -> Vec<String> {
         .collect()
 }
 
+/// The text with `_` before each word that a capital letter starts:
+/// `parseJSONBody` is `parse_JSON_Body`. A capital starts a word after a small
+/// letter, and before a small letter in a run of capitals. A digit is of the
+/// letter before it (`getB2BOrders` is `get_B2B_Orders`), and an `s` alone
+/// after a run is of the run: `getURLs` is `get_URLs`, and `saveHTMLAsPDF` is
+/// `save_HTMLAs_PDF`, as nothing tells a plural from the word `As`.
+pub(crate) fn split_words(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let small = |at: usize| chars.get(at).is_some_and(|c| c.is_lowercase());
+    let mut out = String::with_capacity(text.len());
+    // The letter before, or None at the start of a part.
+    let mut before: Option<char> = None;
+    for (at, &c) in chars.iter().enumerate() {
+        if c.is_uppercase()
+            && let Some(letter) = before
+        {
+            let plural = chars.get(at + 1) == Some(&'s') && !small(at + 2);
+            if letter.is_lowercase() || (letter.is_uppercase() && small(at + 1) && !plural) {
+                out.push('_');
+            }
+        }
+        if !c.is_numeric() {
+            before = Some(c);
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// A name of JSON as a Rust or a Python name: `claim-namespace` is
-/// `claim_namespace`, and `type` is `type_`.
+/// `claim_namespace`, `saveAll` is `save_all`, and `type` is `type_`.
 fn snake(text: &str, keywords: &[&str]) -> String {
-    let name = NOT_WORD.replace_all(text, "_");
+    let words = split_words(text);
+    let name = NOT_WORD.replace_all(&words, "_");
     let mut name = name.trim_matches('_').to_lowercase();
     if name.is_empty() {
         name = "value".into();
@@ -3952,6 +3982,39 @@ containers:
         assert_eq!(names("w::type", "python"), "w.type");
         assert_eq!(names("notes::save-all", "go"), "Notes.SaveAll");
         assert_eq!(names("w::get_by-id", "go"), "W.GetById");
+    }
+
+    /// A function id in camel case has a snake case name in Rust and Python.
+    #[test]
+    fn a_word_in_camel_case_is_a_word_of_the_name() {
+        for (part, name) in [
+            ("completeMultipartUpload", "complete_multipart_upload"),
+            ("SaveAll", "save_all"),
+            ("fix_total", "fix_total"),
+            ("on-rowChange", "on_row_change"),
+            ("sha256Sum", "sha256_sum"),
+            ("putS3Object", "put_s3_object"),
+            ("getB2BOrders", "get_b2b_orders"),
+            ("v2API", "v2_api"),
+            ("a-1B", "a_1b"),
+            ("parseJSONBody", "parse_json_body"),
+            ("URL", "url"),
+            ("getURLs", "get_urls"),
+            ("listIDsOf", "list_ids_of"),
+            ("saveHTMLAsPDF", "save_htmlas_pdf"),
+            ("saveAsPDF", "save_as_pdf"),
+            ("Type", "type_"),
+            ("étéÀVenir", "été_à_venir"),
+        ] {
+            assert_eq!(binding_names(part, "rust"), [name], "{part}");
+        }
+        assert_eq!(
+            binding_names("myStore::getAll", "python"),
+            ["my_store", "get_all"]
+        );
+        // JavaScript and Go keep the letters of the id.
+        assert_eq!(binding_names("w::getAll", "typescript"), ["w", "getAll"]);
+        assert_eq!(binding_names("w::getAll", "go"), ["W", "GetAll"]);
     }
 
     #[test]

@@ -32,8 +32,8 @@ use iii_compose::fx::target::{load_compose, read_target};
 /// worker (else a package), and its function ids.
 type Fixture = &'static [(&'static str, bool, &'static [&'static str])];
 
-/// Multi-part ids, `-` and `_` and a mix of both, keyword parts, a second
-/// first name in one worker, and a package whose key is not its first name.
+/// Multi-part ids, `-` and `_` and a mix of both, camel case, keyword parts, a
+/// second first name in one worker, and a package whose key is not its first name.
 const MAIN: Fixture = &[
     (
         "state",
@@ -45,6 +45,8 @@ const MAIN: Fixture = &[
             "state::list_groups",
             "state::compare-and-set",
             "state::claim_name-space",
+            "state::abortMultipartUpload",
+            "state::rowStore::getURLs",
             "state::webhook-listener::status",
             "state::a::b::c-d",
             "state::type",
@@ -91,6 +93,46 @@ fn each_call_of_the_library_is_read_back_as_its_id() {
     }
 }
 
+/// The names in the files of an id in camel case: they do not change after a
+/// release, the code of a caller has them.
+#[test]
+fn an_id_in_camel_case_has_these_names() {
+    let ids = &["storage::completeMultipartUpload"][..];
+    for (target, file, names) in [
+        (
+            "python",
+            "worker_clients/storage.py",
+            [
+                "def complete_multipart_upload(",
+                "async def complete_multipart_upload_async(",
+                "CompleteMultipartUploadInput",
+            ],
+        ),
+        (
+            "rust",
+            "src/storage.rs",
+            [
+                "pub async fn complete_multipart_upload(",
+                "CompleteMultipartUploadInput",
+                "CompleteMultipartUploadOutput",
+            ],
+        ),
+    ] {
+        let fixture = [("storage", true, ids)];
+        let root = tempfile::tempdir().expect("a temp folder");
+        project(root.path(), &fixture, None);
+        generate(&request(&fixture, target), &place(root.path())).expect(target);
+        let path = root.path().join("worker-clients").join(target).join(file);
+        let text = fs::read_to_string(path).expect(file);
+        for name in names
+            .iter()
+            .chain(&["\"storage::completeMultipartUpload\""])
+        {
+            assert!(text.contains(name), "{target}: no `{name}` in\n{text}");
+        }
+    }
+}
+
 /// A name that the writer refuses has no call to read back.
 #[test]
 fn the_writers_refuse_these_names() {
@@ -104,6 +146,17 @@ fn the_writers_refuse_these_names() {
         let error = refused(&fixture, "python");
         assert!(error.contains("which Python reads as"), "{error}");
     }
+    // One name in each language: only the letter case or the `_` differs.
+    for target in ALL {
+        let ids = &["state::saveAll", "state::save_all"][..];
+        let error = refused(&[("state", true, ids)], target);
+        assert!(error.contains("`state::save_all`"), "{target}: {error}");
+    }
+    let error = refused(
+        &[("state", true, &["state::set", "state::setAsync"])],
+        "python",
+    );
+    assert!(error.contains("set_async"), "{error}");
     assert!(refused(DIGIT, "go").contains("which Go does not export"));
     assert!(refused(NFKC, "javascript").contains("cannot name a JavaScript export"));
 }
