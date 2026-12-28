@@ -73,8 +73,9 @@ pub struct SentEvent {
     pub timestamp: String,
     /// The id it was sent with.
     pub uuid: Option<String>,
-    /// Who accepted it (scheme, host and port); null when nobody did after
-    /// every retry.
+    /// Who confirmed it (scheme, host and port). Null when no confirmation came
+    /// back after every retry, which does not say that nobody got it: an answer
+    /// can be lost on its way.
     pub accepted_by: Option<String>,
     /// Everything the event carried; a note when that was more than 512 KiB,
     /// or when its `email` is too long for an address.

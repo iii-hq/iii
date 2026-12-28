@@ -450,8 +450,8 @@ impl PostHogClient {
         Ok(())
     }
 
-    /// Post `payload`, with retries. Answers who accepted it, or `None` when
-    /// nobody did.
+    /// Post `payload`, with retries. Answers who confirmed it, or `None` when no
+    /// confirmation came back.
     async fn deliver(&self, payload: &PostHogPayload) -> Option<String> {
         let url = posthog_batch_url(&self.host);
         let fallback_url = self.fallback_host.as_deref().map(posthog_batch_url);
