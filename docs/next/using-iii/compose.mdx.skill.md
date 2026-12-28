@@ -1350,6 +1350,9 @@ and starts no engine of its own, even with `--up`. Only the compose file can giv
 to own, and only `--up` takes it: an `engine:` section carries the engine's whole configuration, not
 only an address.
 
+When `III_URL` keeps `--up` from starting the engine of the file, Compose prints a warning. Unset the
+variable and run the command again to start that engine.
+
 ### `fx` fields
 
 ```yaml
@@ -1493,7 +1496,7 @@ containers:
 | The worker runs in a VM: `scripts.build` is `iii call sandbox::build`. `scripts.run` is exactly `iii call sandbox::start`, or that command with `worker=<name>`, where `<name>` is the container's key. It has no other argument, such as `command=`. | `FX_SEALED_NEEDS_VM`           |
 | The worker is not the sandbox adapter.                                                                                                                                                                                                                | `FX_SEALED_ADAPTER`            |
 | `environment` and `env_file` set no `III_*` variable. A name that every worker reserves, such as `III_URL`, fails with `RESERVED_ENV_OVERRIDE` first.                                                                                                 | `FX_SEALED_RESERVED_ENV`       |
-| The file has an `engine:` section, so Compose starts the engine.                                                                                                                                                                                      | `FX_SEAL_NEEDS_MANAGED_ENGINE` |
+| The file has an `engine:` section, and `iii compose --up` runs without `--engine` and with `III_URL` unset, so Compose starts the engine.                                                                                                             | `FX_SEAL_NEEDS_MANAGED_ENGINE` |
 | The adapter has contract 1.8 and the `worker.seal` feature.                                                                                                                                                                                           | `FX_SEAL_ADAPTER_UNSUPPORTED`  |
 
 On Linux, both sealed boundaries, VM and jail, need a delegated cgroup v2 parent on the host, with
