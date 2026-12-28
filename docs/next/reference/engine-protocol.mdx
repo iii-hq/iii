@@ -387,7 +387,9 @@ handler must have the `caller` of that handler; a function that the worker calle
 handler as its `parent`. The engine answers `FX_DENIED` when it cannot match the `caller`. A call
 made outside any handler has no `caller`, and only the limits of the worker itself apply to it.
 
-The engine still injects `_caller_worker_id` into `data` in this release.
+The engine still injects `_caller_worker_id` into `data` in this release, but only when `data` is an
+object. In any other payload, the field is whatever the sender wrote, so do not authorize by it: use
+`caller.worker_id`, and refuse a call that has none.
 
 A routed call, as the engine forwards it. To an `observe.v2` host, every routed call carries an
 `invocation_id`, `void` calls included, so the host answers each one (see
