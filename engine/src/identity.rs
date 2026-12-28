@@ -101,6 +101,7 @@ pub fn current() -> Option<&'static EngineIdentity> {
 
 fn load_or_create(path: &Path) -> Result<EngineIdentity, IdentityError> {
     if let Some(key) = load(path)? {
+        ignore_restored(path);
         return Ok(EngineIdentity::of(&key));
     }
     create(path)?;
@@ -112,6 +113,17 @@ fn load_or_create(path: &Path) -> Result<EngineIdentity, IdentityError> {
         source: ErrorKind::NotFound.into(),
     })?;
     Ok(EngineIdentity::of(&key))
+}
+
+/// A key can come without its folder, from a backup or a move. Then nothing
+/// keeps it out of git yet. On a read-only disk it stays that way.
+fn ignore_restored(path: &Path) {
+    let ignore = path.with_file_name(".gitignore");
+    if !ignore.exists()
+        && let Err(error) = publish(&ignore, "*\n")
+    {
+        tracing::warn!(%error, "Nothing keeps the engine's private key out of git");
+    }
 }
 
 /// `None` when there is no file.
@@ -135,7 +147,7 @@ fn load(path: &Path) -> Result<Option<Ed25519KeyPair>, IdentityError> {
     if !file.metadata().map_err(failed("read"))?.is_file() {
         return Err(not_a_key());
     }
-    keep_private(&file, path);
+    keep_private(&file, path)?;
 
     let mut bytes = Vec::new();
     file.take(MAX_FILE_BYTES + 1)
@@ -271,31 +283,28 @@ fn write_new(path: &Path, content: &str) -> std::io::Result<()> {
     file.sync_all()
 }
 
-/// A key that others on the machine can read is taken back from them.
+/// A key that others on the machine can read is taken back from them. Where
+/// that can't be done it isn't used, as SSH does with its keys.
 #[cfg(unix)]
-fn keep_private(file: &File, path: &Path) {
+fn keep_private(file: &File, path: &Path) -> Result<(), IdentityError> {
     use std::os::unix::fs::PermissionsExt;
-    let Ok(metadata) = file.metadata() else {
-        return;
-    };
+    let metadata = file.metadata().map_err(io_error("read", path))?;
     if metadata.permissions().mode() & 0o077 == 0 {
-        return;
+        return Ok(());
     }
-    match file.set_permissions(fs::Permissions::from_mode(0o600)) {
-        Ok(()) => tracing::warn!(
-            file = %path.display(),
-            "Other users could read the engine's private key; only its own user can now"
-        ),
-        Err(error) => tracing::warn!(
-            file = %path.display(),
-            %error,
-            "Other users can read the engine's private key, and that can't be changed"
-        ),
-    }
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(io_error("take other users' access from", path))?;
+    tracing::warn!(
+        file = %path.display(),
+        "Other users could read the engine's private key; only its own user can now"
+    );
+    Ok(())
 }
 
 #[cfg(not(unix))]
-fn keep_private(_file: &File, _path: &Path) {}
+fn keep_private(_file: &File, _path: &Path) -> Result<(), IdentityError> {
+    Ok(())
+}
 
 fn to_pem(der: &[u8]) -> String {
     let body = BASE64.encode(der);
@@ -357,7 +366,13 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&ignore, "identity.pem\n").unwrap();
         load_or_create(&path).unwrap();
+        load_or_create(&path).unwrap();
         assert_eq!(fs::read_to_string(&ignore).unwrap(), "identity.pem\n");
+
+        // A key that came without the folder's other file gets one.
+        fs::remove_file(&ignore).unwrap();
+        load_or_create(&path).unwrap();
+        assert_eq!(fs::read_to_string(&ignore).unwrap(), "*\n");
     }
 
     #[cfg(unix)]

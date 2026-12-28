@@ -79,7 +79,8 @@ credentials in environment variables or a secret manager, not in config files.
 - `engine::baggage::set` — set a baggage key locally (does not propagate to the caller).
 - `engine::sampling::rules` — list the active sampling rules.
 - `engine::health::check` — return engine health (status, per-component breakdown, version)
-  and which engine this is (`engine.id`, the same at every address).
+  and which engine this is (`engine.id`, the same at every address; no `engine` when it has no
+  key it can use, its log says why).
 - `engine::alerts::list` — inspect configured alert rules and current state.
 - `engine::alerts::evaluate` — manually run an alert evaluation pass.
 
