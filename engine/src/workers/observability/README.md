@@ -368,13 +368,20 @@ with that handler's trace. Each call stores one record (instrumentation scope `i
 | `engine::logs::list`  | Query stored log entries. Filters: `start_time`, `end_time`, `trace_id`, `span_id`, `severity_min`, `severity_text`, `service_name` (case-insensitive substring of the record's service name), `attributes` (`[key, value]` pairs, all must match; a key that names no attribute exactly is a path, as in filters, so `log\.data.order_id` reaches into the `log.data` object), `exclude_attributes` (any match leaves the entry out), `after` (only entries with a higher `sequence`, oldest first), `offset`, `limit`. |
 | `engine::logs::clear` | Clear all stored log entries, in memory and on disk.                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 
-With `log_storage`, logs live as long as their traces: every record is also written to disk, within
-about a quarter of a second, and a list that reaches past what memory holds (`logs_max_count`,
-`logs_retention_seconds`) is answered from there, with the same filters and order. Such an answer
-holds at most 10,000 records (or `logs_max_count`, if that is higher), and `logs_max_count` when you
-pass no `limit`; `total` says how many match. When the disk can't be written or read, the engine
-carries on with the logs in memory, and `engine::health::check` reports the logs component as
-`degraded` with the reason.
+With `log_storage`, logs live as long as their traces: every record is also written to disk, and a
+list that reaches past what memory holds (`logs_max_count`, `logs_retention_seconds`) is answered
+from there, with the same filters and order. Such an answer holds at most 10,000 records (or
+`logs_max_count`, if that is higher), and `logs_max_count` when you pass no `limit`; `total` says how
+many match. A search by attributes reads every record the other filters leave, so give it a time or a
+trace where you can. When too many such lists run at once, `engine::logs::list` answers
+`observability_busy`: try again.
+
+Nobody waits for the disk. When it can't be written, up to 64 MiB of records wait for it, lists show
+them together with what is on disk, and `engine::health::check` reports the logs component as
+`degraded` with the reason. When it can't be read either, lists show what memory holds. A record over
+8 MiB, or over a sixteenth of `max_disk_bytes`, isn't kept on disk.
+
+A changed `log_storage.directory` starts a new, empty store; the old one stays where it is.
 
 Each `engine::logs::list` answer also reports what the store has dropped since it was created:
 `evicted` counts the records its limits evicted (those of `log_storage`, or without it
@@ -384,8 +391,9 @@ one). An answer with `start_time * 1_000_000 > newest_evicted_unix_nano` lost no
 received, whatever order records arrived in; one that reaches back to it may be missing records.
 Records the engine never stored (sampled out, or below `level`) are not counted. Without
 `log_storage` a restart empties the store and starts both again from zero. With it both live on,
-and after a crash they count one record more, dated to the next start, for the last moments that may
-not have reached the disk; `sequence` then skips ahead, so no number is given out twice.
+and when the engine before didn't end properly, or had `log_storage` off in the meantime, they count
+one record more, for what may be missing; `sequence` then skips ahead, so that no number is given out
+twice.
 
 To read on from where you left off, pass `after`. Start at `after` 0, pass no `offset`, keep the
 same filters, and next time pass the `sequence` of the last record of the last answer you processed.

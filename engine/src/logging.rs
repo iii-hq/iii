@@ -415,7 +415,9 @@ fn otel_config_from_module(
         otel_cfg.memory_max_spans = max_spans;
     }
     otel_cfg.trace_storage = module_config.trace_storage;
-    otel_cfg.log_storage = module_config.log_storage;
+    otel_cfg.log_storage = module_config
+        .log_storage
+        .filter(|_| module_config.logs_enabled != Some(false));
     // Re-derive rather than override: the mode-aware default (memory → on)
     // must be computed against the exporter resolved just above, not the one
     // `OtelConfig::default()` saw before this block applied the yaml config.
@@ -481,7 +483,14 @@ fn resolve_boot_observability_config(
     // No persisted entry: first boot. Prefer the config.yaml block when
     // present; otherwise use built-in defaults — the worker is mandatory
     // and always injected, so there is no "observability off" first-boot
-    // path anymore.
+    // path anymore. Log storage waits for the stored entry, which this boot
+    // could not read: it may be one from before log storage, and those keep
+    // their logs in memory. `apply_config` opens the archive a moment later,
+    // and what was logged until then goes into it.
+    let defaults = || ObservabilityWorkerConfig {
+        log_storage: None,
+        ..ObservabilityWorkerConfig::default()
+    };
     let yaml_base: ObservabilityWorkerConfig = match entry {
         Some(entry) => match &entry.config {
             Some(value) => match serde_json::from_value(value.clone()) {
@@ -490,12 +499,12 @@ fn resolve_boot_observability_config(
                     eprintln!(
                         "iii-observability config block in config.yaml is invalid ({err}); using built-in defaults"
                     );
-                    ObservabilityWorkerConfig::default()
+                    defaults()
                 }
             },
-            None => ObservabilityWorkerConfig::default(),
+            None => defaults(),
         },
-        None => ObservabilityWorkerConfig::default(),
+        None => defaults(),
     };
     Some(yaml_base.normalized().with_env_expanded())
 }
@@ -1502,6 +1511,8 @@ mod tests {
             Some(1_000_000),
             "built-in defaults match the former iii.worker.yaml block"
         );
+        // The stored entry decides, and it couldn't be read here.
+        assert_eq!(resolved.log_storage, None);
         // service_version template is expanded for the live OTEL global
         assert_eq!(
             resolved.service_version.as_deref(),

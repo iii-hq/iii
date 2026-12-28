@@ -255,8 +255,9 @@ pub struct LogsListResult {
     /// Records the store has evicted since it was created, by its limits
     /// (`log_storage`, or without it `logs_max_count` and
     /// `logs_retention_seconds`), or removed by `engine::logs::clear`.
-    /// Records it never stored (sampling, `level`) are not counted. After a
-    /// crash it counts one more, for what may not have reached the disk.
+    /// Records it never stored (sampling, `level`) are not counted. When the
+    /// engine before didn't end properly it counts one more, for what may not
+    /// have reached the disk.
     pub evicted: u64,
     /// The newest `timestamp_unix_nano` among those records. An answer with
     /// `start_time * 1_000_000 > newest_evicted_unix_nano` lost nothing the
@@ -711,6 +712,19 @@ async fn run_limited<T: Send + 'static>(
     // that stopped waiting drops this future, and the permit is released when
     // the query ends, not before.
     run_unlimited(operation, move || (query(), permit)).await
+}
+
+/// [`run_blocking_query`] for the log archive, in a pool of its own: a search
+/// through all logs takes no place from the traces.
+async fn run_log_query<T: Send + 'static>(
+    operation: &'static str,
+    query: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, ErrorBody> {
+    static PERMITS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
+        std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(QUERY_PERMITS)));
+    run_limited(&PERMITS, QUERY_PERMIT_WAIT, operation, query)
+        .await
+        .map(|(value, _permit)| value)
 }
 
 /// Off the executor with no permit: for `traces::clear`, which waits on the
@@ -1708,11 +1722,18 @@ impl ObservabilityWorker {
         // SWAP tier (log archive), by the same rule as the trace archive: a
         // `None` block never swaps, and limits change in place.
         if let Some(log_storage) = &new.log_storage {
-            let same_store = old.log_storage.as_ref().is_some_and(|old| {
-                (old.enabled, &old.directory) == (log_storage.enabled, &log_storage.directory)
-            });
-            if same_store {
-                if let Some(archive) = otel::get_log_disk_storage() {
+            // By what is open, not by what changed: an archive that couldn't
+            // be opened, or had no logs to keep yet, gets its next chance.
+            let open = otel::get_log_disk_storage();
+            let fits = match &open {
+                Some(archive) => {
+                    log_storage.enabled
+                        && archive.directory() == std::path::Path::new(&log_storage.directory)
+                }
+                None => !log_storage.enabled,
+            };
+            if fits {
+                if let Some(archive) = open {
                     archive.update_limits(log_storage);
                 }
             } else if otel::get_log_storage().is_some() {
@@ -3641,7 +3662,7 @@ impl ObservabilityWorker {
             limit.min(unlimited.max(ARCHIVED_LOGS_MAX_LIMIT))
         });
         let input = input.clone();
-        let page = run_blocking_query("logs::list", move || {
+        let page = run_log_query("logs::list", move || {
             otel::LogMatcher::new(&input.filter())
                 .map(|matcher| archive.page(&matcher, input.offset.unwrap_or(0), limit))
                 .transpose()
@@ -4114,12 +4135,6 @@ impl Worker for ObservabilityWorker {
         // Initialize log storage only when logs are enabled
         if otel::logs_enabled(Some(&config)) {
             otel::init_log_storage(self.effective_logs_max_count());
-            // A reload shut the archive down with the previous worker.
-            if otel::get_log_disk_storage().is_some_and(|archive| archive.is_stopped()) {
-                let log_storage = config.log_storage.clone();
-                tokio::task::spawn_blocking(move || otel::configure_log_storage(log_storage))
-                    .await?;
-            }
         } else {
             tracing::info!(
                 "{} OTEL logs disabled via logs_enabled=false; skipping log storage",

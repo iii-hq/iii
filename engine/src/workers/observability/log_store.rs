@@ -12,15 +12,20 @@
 //! further back. A record is one row, so unlike the trace archive nothing has
 //! to be grouped or judged before it is written.
 //!
+//! An answer is what the file holds and what still waits for it, so reading
+//! never waits for the writer: not for a slow disk, and not for a full one.
+//!
 //! The numbering lives on with the file: the same `store_id`, and sequences
-//! that go on where they were. After a crash the last records may be missing,
-//! and numbers readers have seen must not be given out again, so an unclean
-//! file continues [`CRASH_GAP`] further on and reports the gap as evicted.
+//! that go on where they were. An engine that didn't close the file may have
+//! given out more numbers than it wrote, and readers may hold them. The next
+//! one therefore goes on [`NUMBERS_PER_SECOND`] further for each second since
+//! the last write, and reports the gap as evicted.
 
+use std::cmp::Reverse;
 use std::collections::VecDeque;
 use std::fs::{File, TryLockError};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant};
 
@@ -45,18 +50,21 @@ const BATCH_MAX_RECORDS: usize = 2048;
 const BATCH_MAX_BYTES: u64 = 2 * 1024 * 1024;
 /// What may wait for a slow or full disk. Beyond it the oldest are dropped,
 /// and counted as evicted.
-const PENDING_MAX_BYTES: u64 = 16 * 1024 * 1024;
+const PENDING_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const RETENTION_INTERVAL: Duration = Duration::from_secs(60);
 const DELETE_CHUNK: usize = 1000;
 const CAP_HIGH_PERCENT: u64 = 90;
 const CAP_LOW_PERCENT: u64 = 80;
-/// A record larger than this share of the cap is not kept on disk.
+/// A larger record is not kept on disk, nor one over this share of the cap.
+const RECORD_MAX_BYTES: u64 = 8 * 1024 * 1024;
 const LARGE_RECORD_DIVISOR: u64 = 16;
 const BACKOFF_MIN: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
 const ANSWER_WAIT: Duration = Duration::from_secs(5);
-/// More records than can be on their way to the disk at once.
-const CRASH_GAP: u64 = 1 << 20;
+/// More than an engine can store.
+const NUMBERS_PER_SECOND: u64 = 1 << 20;
+/// From here on a count reads an index instead of the records.
+const FAR_BEHIND: u64 = 50_000;
 
 const SCHEMA_SQL: &str = "
     CREATE TABLE IF NOT EXISTS storage_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -112,10 +120,24 @@ pub struct LogStorageStatus {
 
 enum Command {
     /// Everything taken so far is on disk, or the reason why not.
+    #[cfg(test)]
     Flush(mpsc::Sender<Result<(), String>>),
     /// Drop the records up to this sequence.
     Clear(u64, mpsc::Sender<Result<(), String>>),
-    Stop(mpsc::Sender<Result<(), String>>),
+    /// Close the file; `true` when no more numbers will be given out for it.
+    Stop(bool, mpsc::Sender<Result<(), String>>),
+}
+
+/// What the writer commits at once.
+#[derive(Clone)]
+struct Batch {
+    /// One more than the batch before; the file keeps the last one's.
+    number: u64,
+    records: Vec<StoredLog>,
+    lost: Evicted,
+    /// Every record up to this sequence is in the file with this batch, or
+    /// counted as evicted there.
+    through: u64,
 }
 
 #[derive(Default)]
@@ -124,18 +146,32 @@ struct Pending {
     bytes: u64,
     /// Dropped before they reached the disk; written with the next batch.
     lost: Evicted,
+    /// What the writer has in hand, until it is in the file or given back.
+    writing: Option<Arc<Batch>>,
+    /// The number of the last batch in the file.
+    batches: u64,
     commands: VecDeque<Command>,
     limits_changed: bool,
     stopped: bool,
+}
+
+/// How the file was found.
+#[derive(Debug, Clone, Copy)]
+pub struct OpenedAt {
+    pub last_sequence: u64,
+    /// Where another store than the one that wrote last has to go on, when
+    /// that one didn't close the file.
+    pub continue_after: Option<u64>,
+    pub newest_time: u64,
 }
 
 pub struct LogDiskStore {
     directory: PathBuf,
     database_path: PathBuf,
     store_id: String,
-    /// The last sequence and the newest time in the file when it was opened.
-    opened_at: (u64, u64),
-    lock: Mutex<Option<File>>,
+    opened: OpenedAt,
+    /// Whether the sequences given out are known to go on from the file.
+    numbered: AtomicBool,
     max_disk_bytes: AtomicU64,
     retention_seconds: AtomicU64,
     pending: Mutex<Pending>,
@@ -201,10 +237,25 @@ impl LogDiskStore {
         };
         std::fs::create_dir_all(&directory).map_err(|e| failed("create", e.to_string()))?;
         set_private_permissions(&directory, true)?;
+        if directory.join("traces.sqlite3").exists() {
+            // Each store deletes by the size of its whole directory.
+            return Err(failed("open", "traces are kept there".to_string()));
+        }
         let lock =
             File::create(directory.join(LOCK_FILE)).map_err(|e| failed("lock", e.to_string()))?;
-        if let Err(TryLockError::WouldBlock) = lock.try_lock() {
-            return Err(failed("lock", "another engine is using it".to_string()));
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                return Err(failed(
+                    "lock",
+                    "it is in use, by another engine?".to_string(),
+                ));
+            }
+            Err(TryLockError::Error(error)) => tracing::warn!(
+                %error,
+                directory = %directory.display(),
+                "this file system has no locks: don't start a second engine on these logs"
+            ),
         }
         let database_path = directory.join(DATABASE_FILE);
         let mut connection =
@@ -216,11 +267,14 @@ impl LogDiskStore {
             directory,
             database_path,
             store_id: opened.store_id,
-            opened_at: (opened.last_sequence, opened.newest_time),
-            lock: Mutex::new(Some(lock)),
+            opened: opened.at,
+            numbered: AtomicBool::new(opened.at.continue_after.is_none()),
             max_disk_bytes: AtomicU64::new(config.max_disk_bytes),
             retention_seconds: AtomicU64::new(config.retention_seconds),
-            pending: Mutex::default(),
+            pending: Mutex::new(Pending {
+                batches: opened.batches,
+                ..Pending::default()
+            }),
             work: Condvar::new(),
             evicted: Mutex::new(opened.evicted),
             last_error: Mutex::default(),
@@ -229,11 +283,17 @@ impl LogDiskStore {
         std::thread::Builder::new()
             .name("iii-log-store".to_string())
             .spawn(move || {
-                let mut writer = Writer::new(connection);
-                while let Some(store) = weak.upgrade() {
-                    if writer.turn(&store) {
-                        break;
-                    }
+                let mut writer = Writer::new(connection, lock);
+                let mut closed = None;
+                while closed.is_none()
+                    && let Some(store) = weak.upgrade()
+                {
+                    closed = writer.turn(&store);
+                }
+                // The file and its lock are free before anybody hears so.
+                drop(writer);
+                if let Some((answer, outcome)) = closed {
+                    let _ = answer.send(outcome);
                 }
             })
             .map_err(|error| format!("cannot start the log writer: {error}"))?;
@@ -244,15 +304,27 @@ impl LogDiskStore {
         &self.store_id
     }
 
-    /// The last sequence given out before this file was opened, and the newest
-    /// time in it.
-    pub fn opened_at(&self) -> (u64, u64) {
-        self.opened_at
+    pub fn directory(&self) -> &Path {
+        &self.directory
     }
 
+    pub fn opened(&self) -> OpenedAt {
+        self.opened
+    }
+
+    /// The store that hands its records over goes on from the file's numbers.
+    pub fn set_numbered(&self) {
+        self.numbered.store(true, Ordering::Relaxed);
+    }
+
+    /// What is gone for good.
     pub fn evicted(&self) -> Evicted {
+        let pending = lock(&self.pending);
         let mut evicted = *lock(&self.evicted);
-        evicted.add(lock(&self.pending).lost);
+        evicted.add(pending.lost);
+        if let Some(batch) = &pending.writing {
+            evicted.add(batch.lost);
+        }
         evicted
     }
 
@@ -275,7 +347,8 @@ impl LogDiskStore {
         if pending.stopped {
             return;
         }
-        if weight > self.max_disk_bytes.load(Ordering::Relaxed) / LARGE_RECORD_DIVISOR {
+        let share = self.max_disk_bytes.load(Ordering::Relaxed) / LARGE_RECORD_DIVISOR;
+        if weight > share.min(RECORD_MAX_BYTES) {
             pending.lost.note(log.timestamp_unix_nano, log.sequence);
             return;
         }
@@ -283,7 +356,7 @@ impl LogDiskStore {
         pending.records.push_back(log);
         pending.keep_bound();
         let waiting = pending.records.len();
-        if waiting == 1 || waiting >= BATCH_MAX_RECORDS {
+        if waiting == 1 || pending.is_batch() {
             self.work.notify_one();
         }
     }
@@ -311,6 +384,7 @@ impl LogDiskStore {
             .map_err(|_| "timed out waiting for the log writer".to_string())?
     }
 
+    #[cfg(test)]
     pub fn flush(&self) -> Result<(), String> {
         self.ask(Command::Flush)
     }
@@ -320,19 +394,20 @@ impl LogDiskStore {
         self.ask(|answer| Command::Clear(sequence, answer))
     }
 
-    /// Writes what waits and closes. Takes nothing more afterwards.
-    pub fn shutdown(&self) {
-        if self.is_stopped() {
+    /// Writes what waits and closes the file. Takes nothing more afterwards.
+    /// `for_good` when the store that numbers the records ends as well;
+    /// otherwise it may give out more numbers, and the file says so.
+    pub fn close(&self, for_good: bool) {
+        if self.is_closed() {
             return;
         }
-        if let Err(error) = self.ask(Command::Stop) {
-            tracing::warn!(%error, "log storage did not shut down cleanly");
+        if let Err(error) = self.ask(|answer| Command::Stop(for_good, answer)) {
+            tracing::warn!(%error, "log storage did not close cleanly");
         }
         lock(&self.pending).stopped = true;
-        lock(&self.lock).take();
     }
 
-    pub fn is_stopped(&self) -> bool {
+    pub fn is_closed(&self) -> bool {
         lock(&self.pending).stopped
     }
 
@@ -352,19 +427,21 @@ impl LogDiskStore {
     }
 
     /// The records `matcher` selects, as the in-memory store answers them, and
-    /// what the archive had evicted, in one snapshot.
+    /// what is gone for good, in one snapshot. Doesn't wait for the writer.
     pub fn page(
         &self,
         matcher: &LogMatcher<'_>,
         offset: usize,
         limit: usize,
     ) -> Result<LogsPage, String> {
-        self.flush()?;
+        // Before the file is read: what is written in between is then in
+        // both, and `Waiting::beyond` sorts that out.
+        let waiting = lock(&self.pending).waiting(matcher);
         let mut connection =
             Connection::open(&self.database_path).map_err(|error| error.to_string())?;
         configure_read_connection(&mut connection)?;
         let snapshot = connection.transaction().map_err(|e| e.to_string())?;
-        self.read_page(&snapshot, matcher, offset, limit)
+        self.read_page(&snapshot, matcher, waiting, offset, limit)
             .map_err(|error| format!("cannot read stored logs: {error}"))
     }
 
@@ -372,11 +449,22 @@ impl LogDiskStore {
         &self,
         snapshot: &Transaction<'_>,
         matcher: &LogMatcher<'_>,
+        waiting: Waiting,
         offset: usize,
         limit: usize,
     ) -> rusqlite::Result<LogsPage> {
-        let evicted = read_evicted(snapshot)?;
-        let last_sequence = read_number(snapshot, "last_sequence")?;
+        let through = read_number(snapshot, "last_sequence")?;
+        let last_sequence = through.max(waiting.last_sequence);
+        let (waiting, lost) = waiting.beyond(through, read_number(snapshot, "batches")?);
+        let mut evicted = read_evicted(snapshot)?;
+        evicted.add(lost);
+        // With records to add, only the answer in full can be cut to the page.
+        let (skip, take) = if waiting.is_empty() {
+            (offset, limit)
+        } else {
+            (0, offset.saturating_add(limit))
+        };
+
         let (condition, values) = condition(matcher);
         let order = if matcher.after.is_some() {
             "sequence"
@@ -384,7 +472,6 @@ impl LogDiskStore {
             "time_ns DESC, sequence"
         };
         let bound = || params_from_iter(values.iter().map(AsRef::as_ref));
-
         let mut logs = Vec::new();
         let mut total = 0;
         if matcher.reads_attributes() {
@@ -400,26 +487,46 @@ impl LogDiskStore {
                 if !matcher.matches(&log) {
                     continue;
                 }
-                if total >= offset && logs.len() < limit {
+                if total >= skip && logs.len() < take {
                     logs.push(log);
                 }
                 total += 1;
             }
         } else {
+            // `+` keeps SQLite from counting by sequence, which reads the
+            // records themselves.
+            let far = matcher
+                .after
+                .is_some_and(|after| through.saturating_sub(after) > FAR_BEHIND);
+            let counted = if far {
+                condition.replace("sequence > ?", "+sequence > ?")
+            } else {
+                condition.clone()
+            };
             total = snapshot.query_row(
-                &format!("SELECT COUNT(*) FROM logs WHERE {condition}"),
+                &format!("SELECT COUNT(*) FROM logs WHERE {counted}"),
                 bound(),
                 |row| row.get::<_, i64>(0),
             )? as usize;
             let mut statement = snapshot.prepare(&format!(
                 "SELECT payload FROM logs WHERE {condition} ORDER BY {order} LIMIT {} OFFSET {}",
-                sql(limit as u64),
-                sql(offset as u64),
+                sql(take as u64),
+                sql(skip as u64),
             ))?;
             let mut rows = statement.query(bound())?;
             while let Some(row) = rows.next()? {
                 logs.extend(decode(row.get_ref(0)?.as_str()?));
             }
+        }
+        if !waiting.is_empty() {
+            total += waiting.len();
+            logs.extend(waiting);
+            if matcher.after.is_some() {
+                logs.sort_by_key(|log| log.sequence);
+            } else {
+                logs.sort_by_key(|log| (Reverse(log.timestamp_unix_nano), log.sequence));
+            }
+            logs = logs.into_iter().skip(offset).take(limit).collect();
         }
         Ok(LogsPage {
             total,
@@ -433,30 +540,132 @@ impl LogDiskStore {
     }
 }
 
+/// What a query has to add to the file, as it was before the file was read.
+struct Waiting {
+    /// The matching ones, in order.
+    records: Vec<StoredLog>,
+    /// The newest sequence of all of them, matching or not.
+    last_sequence: u64,
+    /// The batch in the writer's hand and what it counts as lost.
+    writing: Option<(u64, Evicted)>,
+    /// Lost since, for the batch after `batches` and the one in hand.
+    lost: Evicted,
+    batches: u64,
+}
+
+impl Waiting {
+    /// What the file didn't have yet when its last batch was `batches` and it
+    /// held everything up to `through`.
+    fn beyond(mut self, through: u64, batches: u64) -> (Vec<StoredLog>, Evicted) {
+        self.records.retain(|log| log.sequence > through);
+        let mut lost = Evicted::default();
+        let mut newest = self.batches;
+        if let Some((number, evicted)) = self.writing {
+            newest = number;
+            if batches < number {
+                lost.add(evicted);
+            }
+        }
+        if batches <= newest {
+            lost.add(self.lost);
+        }
+        (self.records, lost)
+    }
+}
+
 impl Pending {
     /// Drops the oldest records until the rest fits.
     fn keep_bound(&mut self) {
         while self.bytes > PENDING_MAX_BYTES && self.records.len() > 1 {
-            let Some(oldest) = self.records.pop_front() else {
-                break;
-            };
-            self.bytes = self.bytes.saturating_sub(weight(&oldest));
-            self.lost.note(oldest.timestamp_unix_nano, oldest.sequence);
+            self.drop_oldest();
         }
     }
 
-    fn next_batch(&mut self) -> Vec<StoredLog> {
-        let mut batch = Vec::new();
+    /// Whether there is enough to write without waiting for more.
+    fn is_batch(&self) -> bool {
+        self.records.len() >= BATCH_MAX_RECORDS || self.bytes >= BATCH_MAX_BYTES
+    }
+
+    /// Hands the writer what comes next, if anything does.
+    fn next_batch(&mut self) -> Option<Arc<Batch>> {
+        if self.records.is_empty() && self.lost == Evicted::default() {
+            return None;
+        }
+        let mut records = Vec::new();
         let mut bytes = 0;
-        while batch.len() < BATCH_MAX_RECORDS && bytes < BATCH_MAX_BYTES {
+        while records.len() < BATCH_MAX_RECORDS && bytes < BATCH_MAX_BYTES {
             let Some(log) = self.records.pop_front() else {
                 break;
             };
             bytes += weight(&log);
-            batch.push(log);
+            records.push(log);
         }
         self.bytes = self.bytes.saturating_sub(bytes);
-        batch
+        let lost = std::mem::take(&mut self.lost);
+        let mut through = records.last().map_or(0, |log| log.sequence);
+        if self.records.is_empty() {
+            through = through.max(lost.newest_sequence);
+        }
+        let batch = Arc::new(Batch {
+            number: self.batches + 1,
+            records,
+            lost,
+            through,
+        });
+        self.writing = Some(batch.clone());
+        Some(batch)
+    }
+
+    /// The writer couldn't: the batch waits again, before what came meanwhile.
+    fn give_back(&mut self, batch: Arc<Batch>) {
+        self.writing = None;
+        let batch = Arc::unwrap_or_clone(batch);
+        self.lost.add(batch.lost);
+        for log in batch.records.into_iter().rev() {
+            self.bytes += weight(&log);
+            self.records.push_front(log);
+        }
+        self.keep_bound();
+    }
+
+    fn waiting(&self, matcher: &LogMatcher<'_>) -> Waiting {
+        let writing = self.writing.as_deref();
+        Waiting {
+            records: writing
+                .map_or(&[][..], |batch| &batch.records)
+                .iter()
+                .chain(&self.records)
+                .filter(|log| matcher.matches(log))
+                .cloned()
+                .collect(),
+            last_sequence: self
+                .records
+                .back()
+                .map_or(0, |log| log.sequence)
+                .max(self.lost.newest_sequence)
+                .max(writing.map_or(0, |batch| batch.through)),
+            writing: writing.map(|batch| (batch.number, batch.lost)),
+            lost: self.lost,
+            batches: self.batches,
+        }
+    }
+
+    /// Forgets the records up to `sequence`.
+    fn clear(&mut self, sequence: u64) {
+        while self
+            .records
+            .front()
+            .is_some_and(|log| log.sequence <= sequence)
+        {
+            self.drop_oldest();
+        }
+    }
+
+    fn drop_oldest(&mut self) {
+        if let Some(oldest) = self.records.pop_front() {
+            self.bytes = self.bytes.saturating_sub(weight(&oldest));
+            self.lost.note(oldest.timestamp_unix_nano, oldest.sequence);
+        }
     }
 
     fn is_idle(&self) -> bool {
@@ -519,8 +728,8 @@ fn condition(matcher: &LogMatcher<'_>) -> (String, Vec<Box<dyn ToSql>>) {
 
 struct Opened {
     store_id: String,
-    last_sequence: u64,
-    newest_time: u64,
+    at: OpenedAt,
+    batches: u64,
     evicted: Evicted,
 }
 
@@ -543,7 +752,11 @@ fn prepare(connection: &mut Connection) -> Result<Opened, String> {
             "its version {version} is newer than this engine's {SCHEMA_VERSION}"
         ));
     }
-    open_file(connection).map_err(|error| error.to_string())
+    let opened = open_file(connection).map_err(|error| error.to_string())?;
+    // On the disk before the first number is given out: a power cut must not
+    // take back that the file is in use.
+    checkpoint_truncate(connection);
+    Ok(opened)
 }
 
 fn open_file(connection: &mut Connection) -> rusqlite::Result<Opened> {
@@ -559,25 +772,36 @@ fn open_file(connection: &mut Connection) -> rusqlite::Result<Opened> {
             id
         }
     };
-    let mut evicted = read_evicted(&transaction)?;
+    let evicted = read_evicted(&transaction)?;
     let (highest, newest): (i64, i64) = transaction.query_row(
         "SELECT IFNULL(MAX(sequence), 0), IFNULL(MAX(time_ns), 0) FROM logs",
         [],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    let mut last_sequence = read_number(&transaction, "last_sequence")?.max(highest as u64);
+    let last_sequence = read_number(&transaction, "last_sequence")?.max(highest as u64);
+    let now = now_ns();
+    let mut continue_after = None;
     if read_meta(&transaction, "clean")?.as_deref() != Some("1") {
-        last_sequence += CRASH_GAP;
-        evicted.note(now_ns(), last_sequence);
-        write_evicted(&transaction, evicted)?;
+        let silent = now.saturating_sub(read_number(&transaction, "written_at")?) / 1_000_000_000;
+        // Kept as well: this engine may end the same way before it writes.
+        let from = last_sequence.max(read_number(&transaction, "continue_after")?);
+        let after = from + NUMBERS_PER_SECOND * (silent + 1);
+        write_meta(&transaction, "continue_after", &after.to_string())?;
+        continue_after = Some(after);
     }
     write_meta(&transaction, "last_sequence", &last_sequence.to_string())?;
+    write_meta(&transaction, "written_at", &now.to_string())?;
     write_meta(&transaction, "clean", "0")?;
+    let batches = read_number(&transaction, "batches")?;
     transaction.commit()?;
     Ok(Opened {
         store_id,
-        last_sequence,
-        newest_time: (newest as u64).max(evicted.newest_time),
+        at: OpenedAt {
+            last_sequence,
+            continue_after,
+            newest_time: (newest as u64).max(evicted.newest_time),
+        },
+        batches,
         evicted,
     })
 }
@@ -645,33 +869,39 @@ struct Writer {
     aged: Option<(Instant, u64)>,
     /// After an error: not before then, and how long the wait after the next.
     retry: Option<(Instant, Duration)>,
+    /// Held as long as the connection is open.
+    _lock: File,
 }
 
+/// Who waits to hear that the file is closed, and how it went.
+type Closed = (mpsc::Sender<Result<(), String>>, Result<(), String>);
+
 impl Writer {
-    fn new(connection: Connection) -> Self {
+    fn new(connection: Connection, lock: File) -> Self {
         Self {
             connection,
             aged: None,
             retry: None,
+            _lock: lock,
         }
     }
 
-    /// Waits for work and does it. `true` once the store is shut down.
-    fn turn(&mut self, store: &LogDiskStore) -> bool {
+    /// Waits for work and does it. Answers once the store is to be closed.
+    fn turn(&mut self, store: &LogDiskStore) -> Option<Closed> {
         let commands = {
             let (pending, _) = store
                 .work
                 .wait_timeout_while(lock(&store.pending), RETENTION_INTERVAL, |p| p.is_idle())
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             // Let a batch gather, or after an error the disk recover.
-            let (wait, full) = match self.retry {
-                Some((at, _)) => (at.saturating_duration_since(Instant::now()), usize::MAX),
-                None => (BATCH_INTERVAL, BATCH_MAX_RECORDS),
+            let (wait, recovering) = match self.retry {
+                Some((at, _)) => (at.saturating_duration_since(Instant::now()), true),
+                None => (BATCH_INTERVAL, false),
             };
             let (mut pending, _) = store
                 .work
                 .wait_timeout_while(pending, wait, |p| {
-                    p.commands.is_empty() && p.records.len() < full
+                    p.commands.is_empty() && (recovering || !p.is_batch())
                 })
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             std::mem::take(&mut pending.commands)
@@ -681,27 +911,25 @@ impl Writer {
         }
         for command in commands {
             match command {
+                #[cfg(test)]
                 Command::Flush(answer) => {
                     let _ = answer.send(self.attempt(store, |writer| writer.work_off(store)));
                 }
                 Command::Clear(sequence, answer) => {
-                    let _ = answer.send(self.attempt(store, |writer| {
-                        writer.work_off(store)?;
-                        writer.clear(store, sequence)
-                    }));
+                    let cleared = self.attempt(store, |writer| writer.clear(store, sequence));
+                    let done = cleared.is_ok();
+                    let _ = answer.send(cleared);
+                    if done {
+                        self.shrink();
+                    }
                 }
-                Command::Stop(answer) => {
-                    let _ = answer.send(self.attempt(store, |writer| {
-                        writer.work_off(store)?;
-                        write_meta(&writer.connection, "clean", "1")?;
-                        checkpoint_truncate(&writer.connection);
-                        Ok(())
-                    }));
-                    return true;
+                Command::Stop(for_good, answer) => {
+                    let outcome = self.attempt(store, |writer| writer.close(store, for_good));
+                    return Some((answer, outcome));
                 }
             }
         }
-        false
+        None
     }
 
     /// Runs `work`, and keeps the outcome for the health check and the next
@@ -737,25 +965,28 @@ impl Writer {
     fn work_off(&mut self, store: &LogDiskStore) -> rusqlite::Result<()> {
         let mut limits_changed = false;
         loop {
-            let (batch, lost) = {
+            let batch = {
                 let mut pending = lock(&store.pending);
                 limits_changed |= std::mem::take(&mut pending.limits_changed);
-                (pending.next_batch(), std::mem::take(&mut pending.lost))
+                pending.next_batch()
             };
-            if batch.is_empty() && lost == Evicted::default() {
+            let Some(batch) = batch else {
                 break;
-            }
-            if let Err(error) = self.write(store, &batch, lost) {
-                // They wait for the next try, before what came meanwhile.
-                let mut pending = lock(&store.pending);
-                pending.lost.add(lost);
-                for log in batch.into_iter().rev() {
-                    pending.bytes += weight(&log);
-                    pending.records.push_front(log);
+            };
+            let written = self.write(&batch);
+            let mut pending = lock(&store.pending);
+            match written {
+                Ok(evicted) => {
+                    pending.writing = None;
+                    pending.batches = batch.number;
+                    *lock(&store.evicted) = evicted;
                 }
-                pending.keep_bound();
-                return Err(error);
+                Err(error) => {
+                    pending.give_back(batch);
+                    return Err(error);
+                }
             }
+            drop(pending);
             self.keep_size(store)?;
         }
         self.keep_age(store)?;
@@ -765,12 +996,12 @@ impl Writer {
         Ok(())
     }
 
-    /// Runs `work` in one transaction with what it evicts.
+    /// Runs `work` in one transaction with what it evicts, and answers what
+    /// the file has evicted by then.
     fn evicting(
         &mut self,
-        store: &LogDiskStore,
         work: impl FnOnce(&Transaction<'_>, &mut Evicted) -> rusqlite::Result<()>,
-    ) -> rusqlite::Result<()> {
+    ) -> rusqlite::Result<Evicted> {
         let transaction = self.connection.transaction()?;
         let mut evicted = read_evicted(&transaction)?;
         let before = evicted;
@@ -779,24 +1010,18 @@ impl Writer {
             write_evicted(&transaction, evicted)?;
         }
         transaction.commit()?;
-        *lock(&store.evicted) = evicted;
-        Ok(())
+        Ok(evicted)
     }
 
-    fn write(
-        &mut self,
-        store: &LogDiskStore,
-        batch: &[StoredLog],
-        lost: Evicted,
-    ) -> rusqlite::Result<()> {
-        self.evicting(store, |transaction, evicted| {
-            evicted.add(lost);
+    fn write(&mut self, batch: &Batch) -> rusqlite::Result<Evicted> {
+        self.evicting(|transaction, evicted| {
+            evicted.add(batch.lost);
             let mut insert = transaction.prepare_cached(
                 "INSERT OR REPLACE INTO logs(sequence, time_ns, effective_ns, severity,
                     severity_text, service, trace_id, span_id, payload)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             )?;
-            for log in batch {
+            for log in &batch.records {
                 let payload = serde_json::to_string(log)
                     .map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))?;
                 insert.execute(params![
@@ -811,26 +1036,74 @@ impl Writer {
                     payload,
                 ])?;
             }
-            let last = batch.last().map_or(0, |log| log.sequence);
-            let last = last.max(lost.newest_sequence);
-            if last > read_number(transaction, "last_sequence")? {
-                write_meta(transaction, "last_sequence", &last.to_string())?;
+            if batch.through > read_number(transaction, "last_sequence")? {
+                write_meta(transaction, "last_sequence", &batch.through.to_string())?;
             }
-            Ok(())
+            write_meta(transaction, "batches", &batch.number.to_string())?;
+            write_meta(transaction, "written_at", &now_ns().to_string())
         })
     }
 
+    /// Empties the file up to `sequence` in one step: deleting record by
+    /// record takes far longer than anybody waits.
     fn clear(&mut self, store: &LogDiskStore, sequence: u64) -> rusqlite::Result<()> {
-        while self.delete(store, "sequence <= ?1 ORDER BY sequence", sql(sequence))? == DELETE_CHUNK
-        {
+        lock(&store.pending).clear(sequence);
+        let evicted = self.evicting(|transaction, evicted| {
+            let (count, time, last): (i64, i64, i64) = transaction.query_row(
+                "SELECT COUNT(*), IFNULL(MAX(time_ns), 0), IFNULL(MAX(sequence), 0)
+                 FROM logs INDEXED BY logs_by_time WHERE +sequence <= ?1",
+                [sql(sequence)],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            evicted.add(Evicted {
+                count: count as u64,
+                newest_time: time as u64,
+                newest_sequence: last as u64,
+            });
+            // What arrived since, at most a batch or two, is set aside.
+            transaction.execute(
+                "CREATE TEMP TABLE later AS SELECT * FROM logs WHERE sequence > ?1",
+                [sql(sequence)],
+            )?;
+            transaction.execute_batch(
+                "DELETE FROM logs;
+                 INSERT INTO logs SELECT * FROM later;
+                 DROP TABLE later;",
+            )
+        })?;
+        *lock(&store.evicted) = evicted;
+        Ok(())
+    }
+
+    /// Gives the disk its space back after [`Self::clear`]. Little is left to
+    /// copy, so this is faster than freeing page by page.
+    fn shrink(&self) {
+        if self.connection.execute_batch("VACUUM").is_err() {
+            let _ = reclaim_free_pages(&self.connection);
         }
-        reclaim_free_pages(&self.connection)
+        checkpoint_truncate(&self.connection);
+    }
+
+    fn close(&mut self, store: &LogDiskStore, for_good: bool) -> rusqlite::Result<()> {
+        loop {
+            self.work_off(store)?;
+            let mut pending = lock(&store.pending);
+            if pending.records.is_empty() {
+                pending.stopped = true;
+                break;
+            }
+        }
+        if for_good && store.numbered.load(Ordering::Relaxed) {
+            write_meta(&self.connection, "clean", "1")?;
+        }
+        checkpoint_truncate(&self.connection);
+        Ok(())
     }
 
     /// Deletes one chunk of the records `which` selects, in its order.
     fn delete(&mut self, store: &LogDiskStore, which: &str, bound: i64) -> rusqlite::Result<usize> {
         let mut deleted = 0;
-        self.evicting(store, |transaction, evicted| {
+        let evicted = self.evicting(|transaction, evicted| {
             let mut statement = transaction.prepare_cached(&format!(
                 "DELETE FROM logs WHERE sequence IN
                     (SELECT sequence FROM logs WHERE {which} LIMIT {DELETE_CHUNK})
@@ -843,6 +1116,7 @@ impl Writer {
             }
             Ok(())
         })?;
+        *lock(&store.evicted) = evicted;
         Ok(deleted)
     }
 
@@ -991,7 +1265,7 @@ mod tests {
         }
         let id = memory.store_id();
         assert_eq!(found(&read(&archive, &after(0))).len(), 3);
-        archive.shutdown();
+        archive.close(true);
 
         let (memory, archive) = start(directory.path(), 2);
         assert_eq!(memory.store_id(), id);
@@ -1004,7 +1278,7 @@ mod tests {
         assert!(memory.archive_for(&after(3)).is_none());
         let held = memory.get_logs_page(&after(3), None, None);
         assert_eq!((found(&held), held.evicted), (vec![(4, "four")], 0));
-        archive.shutdown();
+        archive.close(true);
     }
 
     #[test]
@@ -1012,7 +1286,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let (memory, archive) = start(directory.path(), 10);
         memory.store(log("one", now_ns()));
-        archive.shutdown();
+        archive.close(true);
         Connection::open(directory.path().join(DATABASE_FILE))
             .unwrap()
             .execute(
@@ -1024,10 +1298,22 @@ mod tests {
         let (memory, archive) = start(directory.path(), 10);
         memory.store(log("two", now_ns()));
         let page = read(&archive, &after(0));
-        assert_eq!(found(&page), [(1, "one"), (CRASH_GAP + 2, "two")]);
+        let second = page.logs[1].sequence;
+        assert_eq!(found(&page), [(1, "one"), (second, "two")]);
+        // Past all the first engine could have given out.
+        assert!(second > NUMBERS_PER_SECOND);
         // A reader that had reached 1 learns that it may have missed some.
-        assert!(page.newest_evicted_sequence > 1);
-        archive.shutdown();
+        assert_eq!(page.newest_evicted_sequence, second - 1);
+        assert_eq!(page.evicted, 1);
+
+        // Once more, before anything was written: further still.
+        archive.close(false);
+        let again = open(directory.path());
+        assert!(again.opened().continue_after.unwrap() > second);
+        again.close(false);
+        let again = open(directory.path());
+        assert!(again.opened().continue_after.unwrap() > second + NUMBERS_PER_SECOND);
+        again.close(false);
     }
 
     #[test]
@@ -1164,7 +1450,7 @@ mod tests {
         }
         // Only the malformed pair selects nothing.
         assert_eq!(matched, (filters.len() - 1) * 4);
-        archive.shutdown();
+        archive.close(true);
     }
 
     #[test]
@@ -1172,7 +1458,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let (memory, archive) = start(directory.path(), 10);
         memory.store(log("earlier", now_ns()));
-        archive.shutdown();
+        archive.close(true);
 
         let memory = InMemoryLogStorage::new(2);
         let alone = memory.store_id();
@@ -1192,7 +1478,7 @@ mod tests {
 
         // Switched off for two records, of which memory keeps the second.
         memory.detach_archive();
-        archive.shutdown();
+        archive.close(false);
         memory.set_max_logs(1);
         memory.store(log("missed", now_ns()));
         memory.store(log("caught up", now_ns()));
@@ -1201,7 +1487,87 @@ mod tests {
         let page = read(&archive, &after(4));
         assert_eq!(found(&page), [(5, "new"), (7, "caught up")]);
         assert_eq!((page.evicted, page.newest_evicted_sequence), (2, 6));
-        archive.shutdown();
+
+        // Another directory is another store and starts with what comes; back
+        // in the first one nothing stands twice.
+        let elsewhere = tempfile::tempdir().unwrap();
+        memory.detach_archive();
+        archive.close(false);
+        let other = open(elsewhere.path());
+        memory.attach_archive(&other);
+        memory.store(log("elsewhere", now_ns()));
+        assert_eq!(found(&read(&other, &after(0))), [(1, "elsewhere")]);
+        memory.detach_archive();
+        other.close(false);
+        let archive = open(directory.path());
+        memory.attach_archive(&archive);
+        memory.store(log("back", now_ns()));
+        let page = read(&archive, &after(6));
+        assert_eq!(page.logs.len(), 2);
+        assert_eq!(page.logs[0].body, "caught up");
+        assert_eq!(page.logs[1].body, "back");
+        assert!(page.logs[1].sequence > NUMBERS_PER_SECOND);
+        archive.close(true);
+    }
+
+    #[test]
+    fn numbers_given_out_while_switched_off_are_not_given_out_again() {
+        let directory = tempfile::tempdir().unwrap();
+        let (memory, archive) = start(directory.path(), 10);
+        memory.store(log("one", now_ns()));
+        memory.detach_archive();
+        archive.close(false);
+        memory.store(log("only in memory", now_ns()));
+        assert_eq!(memory.last_sequence(), 2);
+
+        // The next engine has it on.
+        let (memory, archive) = start(directory.path(), 10);
+        memory.store(log("two", now_ns()));
+        assert!(memory.last_sequence() > NUMBERS_PER_SECOND);
+        archive.close(true);
+        let (memory, archive) = start(directory.path(), 10);
+        let last = memory.last_sequence();
+        memory.store(log("three", now_ns()));
+        assert_eq!(memory.last_sequence(), last + 1);
+        archive.close(true);
+    }
+
+    /// Readers that come while records arrive, are written and cleared see
+    /// each one once, wherever it is just then.
+    #[test]
+    fn a_reader_misses_nothing_while_records_move_to_the_disk() {
+        let directory = tempfile::tempdir().unwrap();
+        let (memory, archive) = start(directory.path(), 5);
+        const RECORDS: u64 = 20_000;
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for index in 0..RECORDS {
+                    memory.store(log(&index.to_string(), now_ns()));
+                }
+            });
+            let mut cursor = 0;
+            while cursor < RECORDS {
+                let page = read(&archive, &after(cursor));
+                assert_eq!((page.evicted, page.total), (0, page.logs.len()));
+                for log in &page.logs {
+                    cursor += 1;
+                    assert_eq!(log.sequence, cursor);
+                }
+                assert_eq!(page.last_sequence, cursor);
+            }
+        });
+        archive.close(true);
+    }
+
+    #[test]
+    fn a_burst_waits_for_the_disk_and_is_not_dropped() {
+        let directory = tempfile::tempdir().unwrap();
+        let (memory, archive) = start(directory.path(), 10);
+        let burst = (0..500).map(|_| log(&"x".repeat(40_000), now_ns()));
+        memory.add_logs(burst.collect());
+        let page = read(&archive, &after(0));
+        assert_eq!((page.total, page.evicted), (500, 0));
+        archive.close(true);
     }
 
     #[test]
@@ -1220,13 +1586,14 @@ mod tests {
         }
         // Too large for this limit: dropped, and no reason to drop others.
         memory.store(log(&"x".repeat(300_000), now_ns()));
+        archive.flush().unwrap();
         let page = read(&archive, &after(0));
         assert!(directory_size(directory.path()).unwrap() <= max_disk_bytes);
         let first = page.logs.first().unwrap().sequence;
         assert!(first > 200 && page.logs.last().unwrap().sequence == 300);
         assert_eq!(page.evicted, first - 1 + 1);
         assert_eq!(page.newest_evicted_sequence, 301);
-        archive.shutdown();
+        archive.close(true);
     }
 
     #[test]
@@ -1244,6 +1611,7 @@ mod tests {
             retention_seconds: 50,
             ..config(directory.path())
         });
+        archive.flush().unwrap();
         let page = read(&archive, &after(0));
         assert_eq!(found(&page), [(1, "new")]);
         assert_eq!(page.newest_evicted, Some(now - 100 * SECOND));
@@ -1254,7 +1622,34 @@ mod tests {
         let page = read(&archive, &after(0));
         assert_eq!(found(&page), [(4, "after")]);
         assert_eq!((page.evicted, page.newest_evicted_sequence), (3, 3));
-        archive.shutdown();
+        archive.close(true);
+    }
+
+    #[test]
+    fn a_full_disk_leaves_everything_readable() {
+        let directory = tempfile::tempdir().unwrap();
+        let (memory, archive) = start(directory.path(), 1);
+        memory.store(log("one", now_ns()));
+        archive.flush().unwrap();
+        // Refuses each new record, as a full disk does.
+        Connection::open(directory.path().join(DATABASE_FILE))
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER full BEFORE INSERT ON logs
+                 BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+            )
+            .unwrap();
+        memory.store(log("two", now_ns()));
+        memory.store(log("three", now_ns()));
+        assert!(archive.flush().is_err());
+        let page = read(&archive, &after(0));
+        assert_eq!(found(&page), [(1, "one"), (2, "two"), (3, "three")]);
+        assert_eq!((page.evicted, page.last_sequence), (0, 3));
+        let newest = archive
+            .page(&LogMatcher::new(&LogsFilter::default()).unwrap(), 1, 1)
+            .unwrap();
+        assert_eq!((newest.total, newest.logs[0].body.as_str()), (3, "two"));
+        archive.close(true);
     }
 
     #[test]
@@ -1262,9 +1657,12 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let archive = open(directory.path());
         let refused = LogDiskStore::open(&config(directory.path())).unwrap_err();
-        assert!(refused.contains("another engine"), "{refused}");
-        archive.shutdown();
-        open(directory.path()).shutdown();
+        assert!(refused.contains("in use"), "{refused}");
+        archive.close(true);
+        open(directory.path()).close(true);
+
+        std::fs::write(directory.path().join("traces.sqlite3"), "").unwrap();
+        assert!(LogDiskStore::open(&config(directory.path())).is_err());
     }
 
     #[test]
@@ -1282,15 +1680,15 @@ mod tests {
         memory.store(log("two", now_ns()));
         assert!(archive.flush().is_err());
         assert_eq!(archive.status().archive, "degraded");
-        // Memory answers, and says what it can't show.
-        assert_eq!(memory.get_logs_page(&after(0), None, None).total, 2);
 
         other
             .execute_batch("ALTER TABLE gone RENAME TO logs")
             .unwrap();
+        // Readable again, and written only at the next try.
         assert_eq!(found(&read(&archive, &after(0))), [(1, "one"), (2, "two")]);
+        archive.flush().unwrap();
         assert_eq!(archive.status().archive, "healthy");
-        archive.shutdown();
+        archive.close(true);
     }
 
     /// How long answers take from an archive that is full by default limits.
@@ -1343,6 +1741,7 @@ mod tests {
                 },
             ),
             ("after a cursor", after(RECORDS - 5000)),
+            ("from the start", after(0)),
         ] {
             let started = Instant::now();
             let page = archive
@@ -1360,6 +1759,11 @@ mod tests {
         println!("{} bytes on disk", status.physical_bytes);
         assert!(status.physical_bytes <= status.max_disk_bytes);
         assert!(archive.evicted().count > 0);
-        archive.shutdown();
+        let started = Instant::now();
+        archive.clear(memory.clear()).unwrap();
+        println!("cleared in {:?}", started.elapsed());
+        assert_eq!(read(&archive, &after(0)).total, 0);
+        println!("read again after {:?}", started.elapsed());
+        archive.close(true);
     }
 }

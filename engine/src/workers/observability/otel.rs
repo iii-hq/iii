@@ -3663,9 +3663,6 @@ pub fn shutdown_otel() {
     if let Some(storage) = get_trace_disk_storage() {
         storage.shutdown();
     }
-    if let Some(storage) = get_log_disk_storage() {
-        storage.shutdown();
-    }
     if let Some(provider) = TRACER_PROVIDER.get()
         && let Err(e) = provider.shutdown()
     {
@@ -5236,6 +5233,9 @@ pub struct InMemoryLogStorage {
     /// Gets a copy of every record, and answers for those this store no
     /// longer holds.
     archive: RwLock<Option<Arc<super::log_store::LogDiskStore>>>,
+    /// The last `sequence` while an archive got the records; those after it
+    /// are in none.
+    archived_through: std::sync::atomic::AtomicU64,
     tx: broadcast::Sender<StoredLog>,
 }
 
@@ -5539,6 +5539,7 @@ impl InMemoryLogStorage {
             last_sequence: std::sync::atomic::AtomicU64::new(0),
             store_id: RwLock::new(uuid::Uuid::new_v4().simple().to_string()),
             archive: RwLock::new(None),
+            archived_through: std::sync::atomic::AtomicU64::new(0),
             tx,
         }
     }
@@ -5589,54 +5590,82 @@ impl InMemoryLogStorage {
         self.archive.read().unwrap().clone()
     }
 
-    /// Hands every record to `archive` from now on, the ones held first, and
-    /// goes on with its id and numbers. Records evicted before are lost to it
-    /// and count as evicted there.
+    /// Hands every record to `archive` from now on, and those held that no
+    /// archive has. Records of that kind which are gone already count as
+    /// evicted there.
+    ///
+    /// Back at the archive it had, the store just goes on. With another one it
+    /// becomes that store: it takes over the id, goes on from its numbers, and
+    /// lets go of the records an earlier archive keeps.
     pub(super) fn attach_archive(&self, archive: &Arc<super::log_store::LogDiskStore>) {
+        use super::log_store::Evicted;
         use std::sync::atomic::Ordering::Relaxed;
         let mut logs = self.logs.write().unwrap();
         let mut store_id = self.store_id.write().unwrap();
-        let (archived, archived_time) = archive.opened_at();
+        let opened = archive.opened();
         let last = self.last_sequence();
-        let missing = |count, newest_sequence| {
-            if count > 0 {
-                archive.note_missing(super::log_store::Evicted {
-                    count,
-                    newest_time: self.newest_evicted.load(Relaxed),
-                    newest_sequence,
-                });
-            }
-        };
-        if *store_id == archive.store_id() {
-            // The same archive, back again: it lacks what came meanwhile.
-            let held = logs.iter().filter(|log| log.sequence > archived);
-            let count = last.saturating_sub(archived) - held.clone().count() as u64;
-            missing(count, self.newest_evicted_sequence());
-            for log in held {
-                archive.take(log.clone());
-            }
-            self.last_sequence.store(last.max(archived), Relaxed);
+        let back = *store_id == archive.store_id();
+        let archived = if back {
+            opened.last_sequence
         } else {
-            let before = archive.evicted().count.max(u64::from(archived > 0));
-            let mut sequence = archived + self.evicted();
-            missing(self.evicted(), sequence);
-            self.evicted.fetch_add(before, Relaxed);
-            self.newest_evicted.fetch_max(archived_time, Relaxed);
+            self.archived_through.load(Relaxed)
+        };
+        if !back {
+            logs.retain(|log| log.sequence > archived);
+        }
+        let fresh = logs.iter().filter(|log| log.sequence > archived).count() as u64;
+        let missing = last.saturating_sub(archived).saturating_sub(fresh);
+        let mut sequence = last.max(opened.last_sequence);
+        if !back {
+            sequence = opened.last_sequence;
+            if let Some(after) = opened.continue_after {
+                archive.note_missing(Evicted {
+                    count: 1,
+                    newest_time: opened.newest_time,
+                    newest_sequence: after,
+                });
+                sequence = after;
+            }
+            sequence += missing;
+        }
+        if missing > 0 {
+            archive.note_missing(Evicted {
+                count: missing,
+                newest_time: self.newest_evicted.load(Relaxed),
+                newest_sequence: if back {
+                    self.newest_evicted_sequence()
+                } else {
+                    sequence
+                },
+            });
+        }
+        if !back {
+            // Seen from memory, all that came before is evicted.
+            let before = archive.evicted().count.max(u64::from(sequence > 0));
+            self.evicted.store(before, Relaxed);
+            self.newest_evicted.fetch_max(opened.newest_time, Relaxed);
             self.newest_evicted_sequence.store(sequence, Relaxed);
             for log in logs.iter_mut() {
                 sequence += 1;
                 log.sequence = sequence;
-                archive.take(log.clone());
             }
-            self.last_sequence.store(sequence, Relaxed);
             *store_id = archive.store_id().to_string();
         }
+        self.last_sequence.store(sequence, Relaxed);
+        for log in logs.iter().filter(|log| !back || log.sequence > archived) {
+            archive.take(log.clone());
+        }
+        archive.set_numbered();
         *self.archive.write().unwrap() = Some(archive.clone());
     }
 
+    /// Goes on in memory alone, under the same id and numbers.
     pub(super) fn detach_archive(&self) {
         let _logs = self.logs.write().unwrap();
-        *self.archive.write().unwrap() = None;
+        if self.archive.write().unwrap().take().is_some() {
+            self.archived_through
+                .store(self.last_sequence(), std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// Whether this store still holds every record `matcher` could select, of
@@ -5983,7 +6012,8 @@ pub fn configure_log_storage(config: Option<LogStorageConfig>) {
         if let Some(storage) = get_log_storage() {
             storage.detach_archive();
         }
-        previous.shutdown();
+        // Memory keeps the id and gives out more numbers.
+        previous.close(false);
     }
 
     let opened = config
@@ -6006,6 +6036,14 @@ pub fn configure_log_storage(config: Option<LogStorageConfig>) {
     *LOG_DISK_STORAGE
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = next;
+}
+
+/// Closes the log archive when the engine ends, after its last line. Not with
+/// the worker: that one is also replaced while the engine runs.
+pub(crate) fn close_log_storage() {
+    if let Some(archive) = get_log_disk_storage() {
+        archive.close(true);
+    }
 }
 
 pub(super) fn log_storage_status() -> super::log_store::LogStorageStatus {

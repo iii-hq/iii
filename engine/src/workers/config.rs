@@ -467,6 +467,12 @@ fn remove_runtime_worker_after_start_failure(engine: &Engine, rw: &super::reload
     engine.remove_runtime_worker(&rw.entry.name);
 }
 
+/// The last thing an engine does, so that its last lines are kept too.
+async fn close_log_storage() {
+    let close = crate::workers::observability::otel::close_log_storage;
+    let _ = tokio::task::spawn_blocking(close).await;
+}
+
 async fn destroy_running_workers(
     engine: Arc<Engine>,
     running: &[super::reload::RunningWorker],
@@ -689,6 +695,7 @@ impl EngineBuilder {
         tracing::warn!("Shutting down engine and destroying workers");
         destroy_running_workers(self.engine.clone(), &self.running).await?;
         tracing::warn!("Engine shutdown complete");
+        close_log_storage().await;
         Ok(())
     }
 
@@ -904,6 +911,7 @@ impl EngineBuilder {
         tracing::warn!("Shutting down engine and destroying workers");
         let destroy_result = destroy_running_workers(engine.clone(), &running).await;
         tracing::warn!("Engine shutdown complete");
+        close_log_storage().await;
 
         // Drop `global_shutdown_tx` last so the relay task unblocks.
         drop(global_shutdown_tx);

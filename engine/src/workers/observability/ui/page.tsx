@@ -700,9 +700,11 @@ function LogPersistenceSection({
   if (error) {
     caption = error;
     tone = "warn";
-  } else if (health !== null) {
+  } else if (archive.archive === "healthy") {
     caption = "logs.sqlite3 + WAL";
     tone = "good";
+  } else if (health !== null) {
+    caption = "not in use: logs are off, or this isn't saved yet";
   }
 
   return (
