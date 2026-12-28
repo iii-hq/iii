@@ -1801,8 +1801,10 @@ session that cannot call the provider, the preview gives `FORBIDDEN`, and the `e
 iii call fx::tiers container=support
 ```
 
-Omit `file` to use the daemon's Compose file and `container` to show all containers. Filtering
-the report does not filter the dependency graph. Each worker result lists its trust `ceiling`,
+Without `file`, the report is of the project that the daemon has loaded. With several projects, it
+is of the `worker-compose.yaml` of the daemon's folder if that one is loaded; else the call fails
+and names the projects: pass `file=<path>`. Omit `container` to show all containers. Filtering the
+report does not filter the dependency graph. Each worker result lists its trust `ceiling`,
 ordered `tiers`, and declared calls grouped by their source function. The decision uses the
 local target's entry effects, including its transitive calls. The inspector reads the local
 Compose file, lock, and available `interface.json` files without launching another engine or

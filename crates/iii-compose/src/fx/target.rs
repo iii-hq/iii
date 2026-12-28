@@ -1802,8 +1802,9 @@ pub fn binding_names(function_id: &str, language: &str) -> Vec<String> {
 /// The text with `_` before each word that a capital letter starts:
 /// `parseJSONBody` is `parse_JSON_Body`. A capital starts a word after a small
 /// letter, and before a small letter in a run of capitals. A digit is of the
-/// letter before it (`getB2BOrders` is `get_B2B_Orders`), and the `s` of a
-/// plural is of its run (`getURLs` is `get_URLs`).
+/// letter before it (`getB2BOrders` is `get_B2B_Orders`), and an `s` alone
+/// after a run is of the run: `getURLs` is `get_URLs`, and `saveHTMLAsPDF` is
+/// `save_HTMLAs_PDF`, as nothing tells a plural from the word `As`.
 pub(crate) fn split_words(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let small = |at: usize| chars.get(at).is_some_and(|c| c.is_lowercase());
@@ -4000,6 +4001,8 @@ containers:
             ("URL", "url"),
             ("getURLs", "get_urls"),
             ("listIDsOf", "list_ids_of"),
+            ("saveHTMLAsPDF", "save_htmlas_pdf"),
+            ("saveAsPDF", "save_as_pdf"),
             ("Type", "type_"),
             ("étéÀVenir", "été_à_venir"),
         ] {
