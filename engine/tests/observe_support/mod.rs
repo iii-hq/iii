@@ -123,15 +123,20 @@ async fn free_port() -> anyhow::Result<u16> {
 /// trusted port a deployment's own workers connect to, next to `t.port`.
 /// Returns its port.
 pub async fn unrestricted_listener(t: &TestEngine) -> u16 {
+    listener(t, json!({})).await
+}
+
+/// One more worker manager on `t`'s engine, with the keys of `config` (`rbac`,
+/// `middleware_function_id`, ...). Returns its port.
+pub async fn listener(t: &TestEngine, config: Value) -> u16 {
     let mut attempt = 1;
     loop {
         let started = async {
             let port = free_port().await?;
-            let manager = WorkerManager::create(
-                t.engine.clone(),
-                Some(json!({ "port": port, "host": "127.0.0.1" })),
-            )
-            .await?;
+            let mut config = config.clone();
+            config["port"] = json!(port);
+            config["host"] = json!("127.0.0.1");
+            let manager = WorkerManager::create(t.engine.clone(), Some(config)).await?;
             let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
             manager
                 .start_background_tasks(shutdown_rx, shutdown_tx)

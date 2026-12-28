@@ -16,8 +16,8 @@ use std::{
 use axum::{
     Router,
     extract::{ConnectInfo, State, WebSocketUpgrade, ws::WebSocket},
-    http::{HeaderMap, Uri},
-    response::IntoResponse,
+    http::{HeaderMap, StatusCode, Uri},
+    response::{IntoResponse, Response},
     routing::get,
 };
 use colored::Colorize;
@@ -85,6 +85,10 @@ pub struct StreamWorker {
     apply_lock: Arc<tokio::sync::Mutex<()>>,
     /// Set by `destroy` so a late retry can't resurrect the server/adapter.
     destroyed: Arc<AtomicBool>,
+    /// Set when the stored configuration could not be read at boot, until one
+    /// is applied. It may name an `auth_function`, so the listener admits
+    /// nobody meanwhile.
+    config_unread: Arc<AtomicBool>,
 }
 
 /// True for hosts that restrict the listener to the local machine
@@ -121,8 +125,7 @@ async fn ws_handler(
     uri: Uri,
     headers: HeaderMap,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
-) -> impl IntoResponse {
-    let module = module.clone();
+) -> Response {
     // Once per client IP per interval, never per frame. The IP is the only
     // client detail logged: no headers, path or query string.
     deprecation::warn_stream_deprecated(
@@ -131,52 +134,78 @@ async fn ws_handler(
         &module.engine.worker_registry,
     );
 
-    if let Some(auth_function) = module.auth_function() {
-        let engine = module.engine.clone();
-        let input = StreamAuthInput {
-            headers: headers_to_map(&headers),
-            path: uri.path().to_string(),
-            query_params: query_to_multi_map(uri.query()),
-            addr: addr.to_string(),
-        };
-        let input = serde_json::to_value(input);
-
-        match input {
-            Ok(input) => match engine.call(&auth_function, input).await {
-                Ok(Some(result)) => {
-                    let context = serde_json::from_value::<StreamAuthContext>(result);
-
-                    match context {
-                        Ok(context) => {
-                            return ws.on_upgrade(move |socket: WebSocket| async move {
-                                    if let Err(err) = module.socket_handler(socket, Some(context)).await {
-                                        tracing::error!(addr = %addr, error = ?err, "stream socket error");
-                                    }
-                                });
-                        }
-                        Err(err) => {
-                            tracing::error!(error = ?err, "Failed to convert result to context");
-                        }
-                    }
-                }
-                Ok(None) => {
-                    tracing::debug!("No result from auth function");
-                }
-                Err(err) => {
-                    tracing::error!(error = ?err, "Failed to invoke auth function");
-                }
-            },
-            Err(err) => {
-                tracing::error!(error = ?err, "Failed to convert input to value");
-            }
-        }
+    if module.config_unread() {
+        tracing::warn!(
+            addr = %addr,
+            "refused a stream connection: the stored configuration could not be read, so its \
+             auth_function is not known"
+        );
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
 
+    let context = match module.auth_function() {
+        None => None,
+        Some(auth_function) => {
+            let input = StreamAuthInput {
+                headers: headers_to_map(&headers),
+                path: uri.path().to_string(),
+                query_params: query_to_multi_map(uri.query()),
+                addr: addr.to_string(),
+            };
+            match authenticate(&module.engine, &auth_function, input).await {
+                Ok(context) => Some(context),
+                Err(reason) => {
+                    // The client is not told why, only the operator.
+                    tracing::warn!(
+                        addr = %addr,
+                        auth_function = %auth_function,
+                        reason = %reason,
+                        "refused a stream connection"
+                    );
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
+            }
+        }
+    };
+
     ws.on_upgrade(move |socket: WebSocket| async move {
-        if let Err(err) = module.socket_handler(socket, None).await {
+        if let Err(err) = module.socket_handler(socket, context).await {
             tracing::error!(addr = %addr, error = ?err, "stream socket error");
         }
     })
+}
+
+/// Asks `auth_function` about a client. Only `{ context: <value> }` admits it:
+/// nothing after the handshake checks the connection again, so whatever else
+/// happens here (an error, a function that is not registered, no result, any
+/// other result) has to refuse it. `Err` says why, for the log.
+async fn authenticate(
+    engine: &Engine,
+    auth_function: &str,
+    input: StreamAuthInput,
+) -> Result<StreamAuthContext, String> {
+    let input = serde_json::to_value(input).map_err(|err| err.to_string())?;
+    let result = engine
+        .call(auth_function, input)
+        .await
+        .map_err(|err| format!("{}: {}", err.code, err.message))?;
+    match result {
+        Some(Value::Object(mut result))
+            if result
+                .get("unauthorized")
+                .is_none_or(|v| v == &Value::Bool(false)) =>
+        {
+            match result.remove("context") {
+                Some(context) if !context.is_null() => Ok(StreamAuthContext {
+                    context: Some(context),
+                }),
+                _ => Err("the result has no context".to_string()),
+            }
+        }
+        Some(Value::Object(_)) => Err("the result says unauthorized".to_string()),
+        Some(_) => Err("the result is not an object".to_string()),
+        None => Err("no result".to_string()),
+    }
 }
 
 #[async_trait::async_trait]
@@ -256,7 +285,8 @@ impl Worker for StreamWorker {
         // bus calls are time-bounded: worker startup is awaited serially by the
         // boot and reload pipelines, so a hung `configuration::*` provider must
         // not wedge every other worker behind this one. Failures degrade to the
-        // static config.yaml block so the stream server stays up.
+        // static config.yaml block; when a stored value could not be read, the
+        // listener starts but refuses every client (`config_unread`).
         let register = tokio::time::timeout(
             super::configuration::CONFIG_BUS_TIMEOUT,
             super::configuration::register_config(self.engine.as_ref(), self.seed.as_ref()),
@@ -279,10 +309,21 @@ impl Worker for StreamWorker {
         .and_then(|result| result);
         match fetched {
             Ok(config) => self.set_config(Arc::new(config)),
-            Err(err) => tracing::warn!(
-                error = %err,
-                "iii-stream: failed to read configuration; continuing with static config"
-            ),
+            Err(err) => {
+                // Without a configuration worker nothing is stored, and the
+                // static config is all there is.
+                let unread = self
+                    .engine
+                    .functions
+                    .get(crate::protocol::DEFAULT_NAMESPACE, "configuration::get")
+                    .is_some();
+                self.config_unread.store(unread, Ordering::SeqCst);
+                tracing::error!(
+                    error = %err,
+                    refuses_clients = unread,
+                    "iii-stream: failed to read configuration; continuing with static config"
+                );
+            }
         }
 
         // Bind after the fetch so a runtime-edited host/port survives restarts.
@@ -298,7 +339,7 @@ impl Worker for StreamWorker {
         let listener = match TcpListener::bind(&addr).await {
             Ok(listener) => listener,
             Err(err) => {
-                let Some(fallback) = self.seed.clone() else {
+                let Some(mut fallback) = self.seed.clone() else {
                     return Err(crate::workers::traits::bind_address_error(&addr, err));
                 };
                 let fallback_addr = format!("{}:{}", fallback.host, fallback.port);
@@ -322,6 +363,9 @@ impl Worker for StreamWorker {
                     "iii-stream: stored configuration address cannot be bound; serving on the \
                      seed address — fix the stored `iii-stream` configuration value"
                 );
+                // The seed usually names no `auth_function` after the first boot:
+                // the stored one still decides who connects.
+                fallback.auth_function = config.auth_function.clone();
                 self.set_config(Arc::new(fallback));
                 TcpListener::bind(&fallback_addr).await.map_err(|err| {
                     crate::workers::traits::bind_address_error(&fallback_addr, err)
@@ -436,6 +480,7 @@ impl ConfigurableWorker for StreamWorker {
             shutdown_rx: Arc::new(StdMutex::new(None)),
             apply_lock: Arc::new(tokio::sync::Mutex::new(())),
             destroyed: Arc::new(AtomicBool::new(false)),
+            config_unread: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -457,6 +502,12 @@ impl StreamWorker {
             .expect("stream live state poisoned")
             .config
             .clone()
+    }
+
+    /// Whether the stored configuration could not be read at boot, and none was
+    /// applied since.
+    pub(super) fn config_unread(&self) -> bool {
+        self.config_unread.load(Ordering::SeqCst)
     }
 
     /// Snapshot the live pub/sub adapter (cheap `Arc` clone).
@@ -676,6 +727,7 @@ impl StreamWorker {
             // Pure `auth_function` (or no-op) change: the server reads the live
             // config per connection, so a snapshot swap is all that is needed.
             self.set_config(Arc::new(new_config));
+            self.config_unread.store(false, Ordering::SeqCst);
             return Ok(());
         }
 
@@ -736,6 +788,7 @@ impl StreamWorker {
             Some(adapter) => self.set_live(new_config, adapter.clone()),
             None => self.set_config(new_config),
         }
+        self.config_unread.store(false, Ordering::SeqCst);
 
         // Adapter swap: restart the watch pump on the new backend, abort the
         // old pump (releasing its old-adapter `Arc`). Existing connections keep

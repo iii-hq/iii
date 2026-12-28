@@ -1256,6 +1256,8 @@ own writes.
 When the engine activates a target, the target's caller is the engine (`worker_name: "iii-engine"`,
 no `worker_id` or `namespace`), with the observed function and invocation as `function_id` and
 `invocation_id`. The current invocation's `activation` holds the `observer_id` and `activation_id`.
+When a listener's middleware forwards the call, the target's caller is the middleware's worker, as for
+any call it makes.
 
 The SDK propagates the caller automatically from the handler you are in, and exposes the current
 invocation (`function_id`, `invocation_id`, `caller`, `activation`, `observe_depth`) as
@@ -1373,6 +1375,11 @@ If your worker connects with RBAC, it can observe a function only when its grant
 (`expose_functions`, `namespaces`) cover both the observed function and the target. Otherwise
 `observe` fails with `FORBIDDEN`. A private function is observable by any session whose grants cover
 it. When the observed function or the target registers again later, the engine does the check again.
+
+If the listener your worker connects to has a `middleware_function_id`, a target that another worker
+hosts runs through that middleware, as when your worker calls it. The middleware decides whether the
+target runs. Your worker's own functions and the engine's `engine::*` functions run directly.
+
 To change or deny observers in the RBAC configuration, see
 [Worker manager](../creating-workers/worker-manager#intercept-calls-with-middleware).
 
