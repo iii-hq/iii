@@ -37,6 +37,10 @@ type: "reference"
   the connections `engine::workers::list` leaves out because they told no process id, such as browser
   pages.
 
+  `engine::on-workers-changed` also says `worker_disconnected` for a connection the engine refuses for its
+  namespace or rights after the auth function admitted it. So whoever keeps something about that
+  connection learns that it never came.
+
   In Rust, `AuthInput` gains a public field: code that builds one with a struct literal adds
   `connection_id: None`.
 </Update>

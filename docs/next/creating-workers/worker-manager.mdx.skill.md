@@ -126,10 +126,10 @@ A call can still be handled after its connection closed. Look the id up when the
 the answer with the work, or keep your record for a while after the connection is gone. Never record a
 new sign-in under an id that was used before.
 
-The engine can still refuse a connection after your auth function admitted it, for example for a
-namespace it may not use. No `worker_disconnected` follows then. So ask
-`engine::workers::is-connected` a while after the sign-in, and drop the record if it answers `false`. A
-maximum age alone would also drop the records of connections that are still open.
+To learn that a connection is gone, observe `engine::on-workers-changed` for `worker_disconnected`. It
+also comes, without a `worker_connected` before, for a connection the engine refuses for its namespace or
+rights after your auth function admitted it. It doesn't come when your function's answer was too late or
+unusable, so end a record that never became a connection after a while too.
 
 <Note>
   The auth function can grant multiple authorizations so a single function can be used to authorize

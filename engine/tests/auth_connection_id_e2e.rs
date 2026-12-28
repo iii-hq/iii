@@ -5,6 +5,7 @@ mod observe_support;
 
 use std::sync::{Arc, Mutex};
 
+use futures_util::StreamExt;
 use iii::observer::ObserversConfig;
 use observe_support::{
     Client, Setup, TestEngine, connect_query, eventually, in_process, registered, spawn,
@@ -33,8 +34,13 @@ async fn engine() -> (TestEngine, Asked) {
         let there = input["connection_id"]
             .as_str()
             .is_some_and(|id| workers.get_worker(&Uuid::parse_str(id).unwrap()).is_some());
+        let scoped = input["query_params"].get("scoped").is_some();
         record.lock().unwrap().push((input, there));
-        json!({})
+        if scoped {
+            json!({ "namespaces": { "orders": ["*"] } })
+        } else {
+            json!({})
+        }
     });
     (t, asked)
 }
@@ -67,11 +73,9 @@ async fn the_auth_function_knows_the_callers_id_before_the_connection_is_there()
     assert!(!ids.contains(&claimed));
 }
 
-/// Asked by another client, both under RBAC and neither with a process id.
-#[tokio::test]
-async fn is_connected_follows_a_connection_the_list_leaves_out() {
-    let (t, _) = engine().await;
-    let open = unrestricted_listener(&t).await;
+/// A worker that is told every id that is gone, as `watcher::gone`.
+async fn watcher(t: &TestEngine) -> Client {
+    let open = unrestricted_listener(t).await;
     let mut watcher = Client::connect(open, "watcher", true).await;
     watcher.register_function("watcher::gone").await;
     registered(&t.engine, "default", "watcher::gone").await;
@@ -86,6 +90,38 @@ async fn is_connected_follows_a_connection_the_list_leaves_out() {
             "target": { "function_id": "watcher::gone" },
         }))
         .await;
+    watcher
+}
+
+/// The auth function admits it and the engine doesn't, for its namespace
+/// (`billing`). Whoever noted the id learns that it's gone.
+#[tokio::test]
+async fn a_connection_refused_after_the_auth_function_is_reported_as_gone() {
+    let (t, asked) = engine().await;
+    let mut watcher = watcher(&t).await;
+    let url = format!(
+        "ws://127.0.0.1:{}/?scoped=1&iii_worker_namespace=YmlsbGluZw",
+        t.port
+    );
+    let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    let gone = watcher.invoked("watcher::gone").await;
+    let (input, _) = asked.lock().unwrap().last().unwrap().clone();
+    assert_eq!(
+        gone["data"]["input"]["worker_id"], input["connection_id"],
+        "{gone}"
+    );
+    let answer = socket.next().await.unwrap().unwrap();
+    assert!(
+        answer.to_text().unwrap().contains("NAMESPACE_FORBIDDEN"),
+        "{answer}"
+    );
+}
+
+/// Asked by another client, both under RBAC and neither with a process id.
+#[tokio::test]
+async fn is_connected_follows_a_connection_the_list_leaves_out() {
+    let (t, _) = engine().await;
+    let mut watcher = watcher(&t).await;
 
     let page = connect_query(&t, "page", true, "").await;
     let mut asker = connect_query(&t, "asker", true, "").await;

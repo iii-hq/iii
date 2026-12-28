@@ -177,7 +177,8 @@ pub fn register_engine_event_sources(engine: &Engine) {
         engine,
         ON_WORKERS_CHANGED,
         "Engine-hosted source: a worker connected (`worker_connected`), disconnected \
-         (`worker_disconnected`) or announced its metadata with engine::workers::register \
+         (`worker_disconnected`, also for a connection refused for its namespace or rights after \
+         its auth function admitted it) or announced its metadata with engine::workers::register \
          (`worker_metadata_updated`).",
         closed(json!({
             "type": "object",

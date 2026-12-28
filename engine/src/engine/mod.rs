@@ -3116,6 +3116,8 @@ impl Engine {
         if let Some(ns) = &handshake_namespace
             && let Some(rejected) = self.admission_rejection(&session, Some(ns))
         {
+            // The auth function knows this id and may keep something about it.
+            self.emit_worker_disconnected(&connection_id);
             ws_tx
                 .send(WsMessage::Text(serde_json::to_string(&rejected)?.into()))
                 .await?;
@@ -3648,6 +3650,19 @@ impl Engine {
         Ok(())
     }
 
+    fn emit_worker_disconnected(&self, id: &Uuid) {
+        self.observers.emit(
+            DEFAULT_NAMESPACE,
+            crate::observer::events::ON_WORKERS_CHANGED,
+            || {
+                Some(serde_json::json!({
+                    "event": "worker_disconnected",
+                    "worker_id": id.to_string(),
+                }))
+            },
+        );
+    }
+
     async fn cleanup_worker(&self, worker: &WorkerConnection) {
         // Run this connection's teardown exactly once, with COMPLETION
         // visible to every caller: the loser of the claim waits for the
@@ -3770,16 +3785,7 @@ impl Engine {
         // worker is gone, so there is nothing to register.
         self.namespace_states.remove(&worker.id);
 
-        self.observers.emit(
-            DEFAULT_NAMESPACE,
-            crate::observer::events::ON_WORKERS_CHANGED,
-            || {
-                Some(serde_json::json!({
-                    "event": "worker_disconnected",
-                    "worker_id": worker.id.to_string(),
-                }))
-            },
-        );
+        self.emit_worker_disconnected(&worker.id);
 
         worker.cleanup_done.send_replace(true);
         tracing::debug!(worker_id = %worker.id, "Worker cleaned up");
