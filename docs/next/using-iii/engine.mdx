@@ -101,7 +101,22 @@ engine never replaces that file:
 An engine that can't write or read the file starts all the same, says so in its log, and answers
 without `engine`.
 
-The id says which engine answers, not that the engine is genuine: anybody can repeat an id.
+Anybody can repeat an id. To see that the engine with that id is there, have it sign a random value:
+
+```bash
+iii call engine::identity::prove challenge="$(openssl rand -base64 32)"
+```
+
+The `challenge` is 16 to 64 bytes in base64, new for every call. The answer has the `id`, the
+`public_key` and a `signature`: Ed25519 over the text `iii-engine-identity-v1`, a line feed and the
+bytes of the challenge. A client checks that the `id` is the SHA-256 of the `public_key`, and the
+signature against that key.
+
+A good proof says that whoever answers can reach that engine now. It doesn't say that your connection
+ends there: a server in between can pass the challenge on and hand you the answer. So use it to
+recognise an engine, and never to send a password, a token or a key to an address you haven't signed in
+at before. And whoever can read the engine's `data/` folder can answer as that engine, an agent with
+access to its files included.
 
 ## Project workers
 

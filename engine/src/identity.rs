@@ -16,9 +16,11 @@
 //!   its key starts without an identity: a temporary one would look like
 //!   another engine after the next start.
 //! - The private key leaves this module in no form, errors included.
+//! - It signs one thing only: [`PROOF_PREFIX`] and a client's challenge.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -39,7 +41,14 @@ const PEM_END: &str = "-----END PRIVATE KEY-----";
 /// A key file has about 170 bytes. Whatever is longer isn't one.
 const MAX_FILE_BYTES: u64 = 4096;
 
-static CURRENT: OnceLock<EngineIdentity> = OnceLock::new();
+/// Comes before the challenge in what [`prove`] signs, so that a signature
+/// means nothing anywhere else.
+pub const PROOF_PREFIX: &[u8] = b"iii-engine-identity-v1\n";
+/// Bytes a challenge may have: enough that none comes twice, too few to be a
+/// document.
+const CHALLENGE_BYTES: RangeInclusive<usize> = 16..=64;
+
+static CURRENT: OnceLock<(EngineIdentity, Ed25519KeyPair)> = OnceLock::new();
 
 /// Which engine this is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
@@ -61,6 +70,43 @@ impl EngineIdentity {
     }
 }
 
+/// An engine's answer to a challenge.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct IdentityProof {
+    #[serde(flatten)]
+    pub engine: EngineIdentity,
+    /// Ed25519 signature (64 bytes, in base64) of the text
+    /// `iii-engine-identity-v1`, a line feed and the bytes of the challenge.
+    pub signature: String,
+}
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ProofError {
+    #[error("this engine has no identity; its log says why")]
+    NoIdentity,
+    #[error("`challenge` must be 16 to 64 random bytes in base64")]
+    Challenge,
+}
+
+/// Signs a client's challenge with this engine's key.
+pub fn prove(challenge: &str) -> Result<IdentityProof, ProofError> {
+    let (engine, key) = CURRENT.get().ok_or(ProofError::NoIdentity)?;
+    Ok(IdentityProof {
+        engine: engine.clone(),
+        signature: sign(key, challenge)?,
+    })
+}
+
+fn sign(key: &Ed25519KeyPair, challenge: &str) -> Result<String, ProofError> {
+    let challenge = BASE64
+        .decode(challenge)
+        .ok()
+        .filter(|bytes| CHALLENGE_BYTES.contains(&bytes.len()))
+        .ok_or(ProofError::Challenge)?;
+    let signature = key.sign(&[PROOF_PREFIX, &challenge].concat());
+    Ok(BASE64.encode(signature))
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum IdentityError {
     #[error("{action} '{}': {source}", path.display())]
@@ -79,9 +125,10 @@ pub enum IdentityError {
 /// before the engine serves. Failing is no reason not to start.
 pub fn init(path: &Path) {
     match load_or_create(path) {
-        Ok(identity) => {
+        Ok(key) => {
+            let identity = EngineIdentity::of(&key);
             tracing::info!(engine_id = %identity.id, "Engine identity loaded");
-            let _ = CURRENT.set(identity);
+            let _ = CURRENT.set((identity, key));
         }
         Err(error) => tracing::warn!(
             %error,
@@ -92,22 +139,21 @@ pub fn init(path: &Path) {
 
 /// This engine's identity; `None` when it has none.
 pub fn current() -> Option<&'static EngineIdentity> {
-    CURRENT.get()
+    CURRENT.get().map(|(identity, _)| identity)
 }
 
-fn load_or_create(path: &Path) -> Result<EngineIdentity, IdentityError> {
+fn load_or_create(path: &Path) -> Result<Ed25519KeyPair, IdentityError> {
     if let Some(key) = load(path)? {
-        return Ok(EngineIdentity::of(&key));
+        return Ok(key);
     }
     create(path)?;
     // Read back, not taken from memory: of two first starts at once one file
     // stays, and both engines have to go by that one.
-    let key = load(path)?.ok_or_else(|| IdentityError::Io {
+    load(path)?.ok_or_else(|| IdentityError::Io {
         action: "read",
         path: path.to_path_buf(),
         source: ErrorKind::NotFound.into(),
-    })?;
-    Ok(EngineIdentity::of(&key))
+    })
 }
 
 /// `None` when there is no file.
@@ -293,6 +339,10 @@ fn from_pem(text: &str) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
 
+    fn identity_at(path: &Path) -> Result<EngineIdentity, IdentityError> {
+        load_or_create(path).map(|key| EngineIdentity::of(&key))
+    }
+
     /// The key of RFC 8410, section 10.3, without its public half.
     const RFC_8410: &str = "-----BEGIN PRIVATE KEY-----\n\
         MC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC\n\
@@ -306,9 +356,9 @@ mod tests {
     fn is_made_once_and_stays() {
         let directory = tempfile::tempdir().unwrap();
         let path = file_in(&directory);
-        let first = load_or_create(&path).unwrap();
+        let first = identity_at(&path).unwrap();
         let content = fs::read(&path).unwrap();
-        assert_eq!(load_or_create(&path).unwrap(), first);
+        assert_eq!(identity_at(&path).unwrap(), first);
         assert_eq!(fs::read(&path).unwrap(), content);
         // Nothing is left beside it but what keeps it out of git.
         let folder = path.parent().unwrap();
@@ -326,7 +376,7 @@ mod tests {
         let ignore = path.with_file_name(".gitignore");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&ignore, "identity.pem\n").unwrap();
-        load_or_create(&path).unwrap();
+        identity_at(&path).unwrap();
         assert_eq!(fs::read_to_string(&ignore).unwrap(), "identity.pem\n");
     }
 
@@ -340,7 +390,7 @@ mod tests {
         // SAFETY: `name` is a C string that lives through the call.
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
         for path in [pipe.as_path(), directory.path()] {
-            let error = load_or_create(path).unwrap_err();
+            let error = identity_at(path).unwrap_err();
             assert!(matches!(error, IdentityError::NotAKey(_)), "{error}");
         }
     }
@@ -348,7 +398,7 @@ mod tests {
     #[test]
     fn the_id_is_the_hash_of_the_public_key() {
         let directory = tempfile::tempdir().unwrap();
-        let identity = load_or_create(&file_in(&directory)).unwrap();
+        let identity = identity_at(&file_in(&directory)).unwrap();
         let public_key = BASE64.decode(&identity.public_key).unwrap();
         assert_eq!(public_key.len(), 32);
         assert_eq!(identity.id, hex::encode(Sha256::digest(&public_key)));
@@ -359,7 +409,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("identity.pem");
         fs::write(&path, RFC_8410).unwrap();
-        let identity = load_or_create(&path).unwrap();
+        let identity = identity_at(&path).unwrap();
         // The public key the RFC gives for it.
         assert_eq!(
             identity.public_key,
@@ -368,12 +418,45 @@ mod tests {
     }
 
     #[test]
+    fn a_proof_is_for_one_challenge_and_for_nothing_else() {
+        use ring::signature::{ED25519, UnparsedPublicKey};
+        let directory = tempfile::tempdir().unwrap();
+        let key = load_or_create(&file_in(&directory)).unwrap();
+        let challenge = [7; 32];
+        let signature = BASE64
+            .decode(sign(&key, &BASE64.encode(challenge)).unwrap())
+            .unwrap();
+
+        let public_key = UnparsedPublicKey::new(&ED25519, key.public_key().as_ref());
+        let verify = |message: &[u8]| public_key.verify(message, &signature).is_ok();
+        // Spelled out: clients have to build the same bytes.
+        assert!(verify(
+            &[b"iii-engine-identity-v1\n", &challenge[..]].concat()
+        ));
+        assert!(!verify(
+            &[b"iii-engine-identity-v1\n", &[8; 32][..]].concat()
+        ));
+        assert!(!verify(&challenge));
+    }
+
+    #[test]
+    fn only_a_random_value_gets_signed() {
+        let directory = tempfile::tempdir().unwrap();
+        let key = load_or_create(&file_in(&directory)).unwrap();
+        for (bytes, good) in [(0, false), (15, false), (16, true), (64, true), (65, false)] {
+            let answer = sign(&key, &BASE64.encode(vec![1; bytes]));
+            assert_eq!(answer.is_ok(), good, "{bytes} bytes");
+        }
+        assert_eq!(sign(&key, "not base64!"), Err(ProofError::Challenge));
+    }
+
+    #[test]
     fn without_the_file_the_next_start_is_another_engine() {
         let directory = tempfile::tempdir().unwrap();
         let path = file_in(&directory);
-        let first = load_or_create(&path).unwrap();
+        let first = identity_at(&path).unwrap();
         fs::remove_file(&path).unwrap();
-        assert_ne!(load_or_create(&path).unwrap().id, first.id);
+        assert_ne!(identity_at(&path).unwrap().id, first.id);
     }
 
     #[test]
@@ -388,7 +471,7 @@ mod tests {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("identity.pem");
             fs::write(&path, &content).unwrap();
-            let error = load_or_create(&path).unwrap_err();
+            let error = identity_at(&path).unwrap_err();
             assert!(matches!(error, IdentityError::NotAKey(_)), "{error}");
             assert!(!format!("{error} {error:?}").contains(secret));
             assert_eq!(fs::read_to_string(&path).unwrap(), content);
@@ -405,7 +488,7 @@ mod tests {
                 .map(|_| {
                     scope.spawn(|| {
                         start.wait();
-                        load_or_create(&path).unwrap().id
+                        identity_at(&path).unwrap().id
                     })
                 })
                 .collect();
@@ -422,7 +505,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let blocked = directory.path().join("data");
         fs::write(&blocked, "a file where the folder should be").unwrap();
-        let error = load_or_create(&blocked.join("engine/identity.pem")).unwrap_err();
+        let error = identity_at(&blocked.join("engine/identity.pem")).unwrap_err();
         assert!(matches!(error, IdentityError::Io { .. }), "{error}");
     }
 
@@ -433,12 +516,12 @@ mod tests {
         let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
         let directory = tempfile::tempdir().unwrap();
         let path = file_in(&directory);
-        let identity = load_or_create(&path).unwrap();
+        let identity = identity_at(&path).unwrap();
         assert_eq!(mode(&path), 0o600);
         assert_eq!(mode(path.parent().unwrap()), 0o700);
 
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-        assert_eq!(load_or_create(&path).unwrap(), identity);
+        assert_eq!(identity_at(&path).unwrap(), identity);
         assert_eq!(mode(&path), 0o600);
     }
 }

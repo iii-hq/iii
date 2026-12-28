@@ -97,6 +97,30 @@ fn an_engine_is_the_same_after_a_restart_and_a_copy_can_be_another() {
 }
 
 #[test]
+fn an_engine_proves_its_id() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+    let project = tempfile::tempdir().unwrap();
+    let engine = Engine::start(project.path());
+    let identity = engine.health(project.path())["engine"].take();
+    let challenge = [42; 32];
+    let answer = iii(project.path())
+        .args(["call", "engine::identity::prove", "--engine"])
+        .arg(format!("ws://127.0.0.1:{}", engine.port))
+        .arg(format!("challenge={}", BASE64.encode(challenge)))
+        .output()
+        .unwrap();
+    let proof: Value = serde_json::from_slice(&answer.stdout).expect("a JSON answer");
+    assert_eq!(proof["id"], identity["id"]);
+    assert_eq!(proof["public_key"], identity["public_key"]);
+
+    let bytes = |field: &str| BASE64.decode(proof[field].as_str().unwrap()).unwrap();
+    let signed = [b"iii-engine-identity-v1\n", &challenge[..]].concat();
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, bytes("public_key"))
+        .verify(&signed, &bytes("signature"))
+        .expect("a signature of the challenge");
+}
+
+#[test]
 fn an_engine_that_cannot_keep_a_key_starts_without_an_id() {
     let project = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(project.path().join("data")).unwrap();
