@@ -42,7 +42,7 @@ engine:
 |---|---|---|
 | `port` | number | The port to listen on. Defaults to `3112`. |
 | `host` | string | The host to listen on. Defaults to `0.0.0.0`. |
-| `auth_function` | string | Function ID to authenticate WebSocket connections. |
+| `auth_function` | string | Function ID to authenticate WebSocket connections. Without it, every client that reaches the port connects. See [Authentication](#authentication). |
 | `adapter` | Adapter | Adapter for stream storage and real-time delivery. |
 
 ## Runtime configuration (hot reload)
@@ -54,6 +54,11 @@ restarting the engine. The `engine.workers` block is the **seed** used on first 
 only; afterwards the configuration entry is the runtime source of truth and a
 runtime edit survives engine restarts. Values are validated against the schema
 at set time, and `${VAR:default}` placeholders are expanded on read.
+
+When the stored address cannot be bound at start, the worker serves on the seed address and keeps
+the stored `auth_function`. When the stored value cannot be used at start (a `${VAR}` without a
+value, or a value that does not fit the schema), the listener answers every client with `503` until
+a usable value is set.
 
 Each field applies on its own tier:
 
@@ -188,6 +193,11 @@ def on_auth(input):
 
 iii.register_function("onAuth", on_auth)
 ```
+
+A client connects only when the function returns an object with a `context` that is not `null`. To
+refuse one, throw. The handshake is also answered with `401` when the function returns nothing,
+anything without a `context`, or `unauthorized: true`, and while it is not registered. The engine
+logs the reason. To admit an anonymous client, return an empty context: `{ context: {} }`.
 
 ## Engine-hosted sources
 

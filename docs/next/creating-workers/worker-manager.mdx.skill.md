@@ -275,6 +275,14 @@ to reject the connection.**
 The auth worker itself connects to the **trusted** `49134` port; it is one of your own workers. Only
 the untrusted client connects through `3110`.
 
+The engine enforces this for every function a listener names in `auth_function_id`,
+`middleware_function_id`, `on_function_registration_function_id`, and
+`on_observer_registration_function_id`. A session of any listener with `rbac` cannot register one of
+these ids, even when the worker that hosts it is away: the engine refuses the registration with
+`FUNCTION_NAMESPACE_CONFLICT`, and the session keeps its other functions. The middleware id is
+reserved in every namespace, the others in `default`. Host these functions on workers that connect
+through a listener without `rbac`.
+
 The returned object is an `AuthResult`:
 
 | Field                          | Meaning                                                                                                                                                                  |
@@ -308,6 +316,10 @@ The keys carry a second meaning: they are the namespaces the session may declare
 a call into a namespace outside the list is refused with `FORBIDDEN`. An entry with an empty list,
 like `linkly` above, grants the namespace and no functions inside it: the session registers there
 and reaches only what `expose_functions` exposes.
+
+A session that may not use `default` registers nothing until it declares one of its namespaces: the
+engine holds up to 64 MiB of its registrations and observers until then, instead of filing them in
+`default` after the grace period.
 
 Return an empty `namespaces` (or omit it) to leave the session unscoped: it declares any namespace,
 and only `allowed_functions` and `expose_functions` apply.
@@ -423,6 +435,18 @@ Every listener, trusted or RBAC, accepts three more keys:
 Set `middleware_function_id` on the listener to run a function on **every** invocation that comes
 through the RBAC port. It receives the call plus the session `context` from the auth result, and
 acts as a proxy: forward the (optionally rewritten) call and return its result, or throw to reject.
+
+The middleware also receives what the [observers](../using-iii/observers) of these workers run: each
+activation of an observer, and each
+[call through an observer](../reference/engine-protocol#calls-through-an-observer). `function_id` is
+the observer's target, and `payload` is what the target would receive. When the middleware rejects
+an activation, or is not registered, the target does not run and the observer counts a failed
+activation. The observed call keeps its result. The observer's `metadata` is the middleware's second
+argument: forward it when the target needs it.
+
+Two kinds of target run without the middleware: a function that the observing worker hosts itself,
+and the engine's own `engine::*` functions. A direct call to one of those `engine::*` functions skips
+it too.
 
 ```yaml config.yaml
 - name: iii-worker-manager
@@ -613,5 +637,6 @@ Calls a worker makes to its own functions normally run in-process
 `middleware_function_id`, the engine turns local dispatch off, so every call still passes through
 the middleware, except calls of a function the session hosts privately: those skip the middleware
 and still run in-process, because the middleware's forward would come from another connection, which
-a [private function](./observable-functions#private-functions) refuses. A session with a
-[`caller_context`](#tell-functions-who-is-calling) has no local dispatch at all.
+a [private function](./observable-functions#private-functions) refuses. When a worker observes a
+function and the target is one of its own functions, the activation skips the middleware too.
+A session with a [`caller_context`](#tell-functions-who-is-calling) has no local dispatch at all.
