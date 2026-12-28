@@ -2278,8 +2278,9 @@ async fn sealed_preflight_inner(
             key,
             Refusal::new(
                 NEEDS_MANAGED_ENGINE,
-                "a sealed worker runs only on the engine that Compose starts: add an `engine:` \
-                 section to the compose file",
+                "a sealed worker runs only on the engine that Compose starts: run \
+                 `iii compose --up` on a file with an `engine:` section, without `--engine` and \
+                 with III_URL unset",
             ),
         ));
     }
