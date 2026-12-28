@@ -85,6 +85,11 @@ const NAMESPACE_SCOPED_QUEUE_FUNCTION_IDS: &[&str] = &[
 /// them in `default`; other namespaces stay open.
 const ENGINE_RESERVED_PREFIXES: &[&str] = &[iii_sandbox_contract::PUBLIC_PREFIX];
 
+/// The `owner_worker_id` of a refusal of an id a worker listener calls itself
+/// (see [`Engine::add_listener`]): as with the reserved prefixes, no worker
+/// owns it.
+const RESERVED_FOR_LISTENER: &str = "engine (called by a worker listener)";
+
 /// Returns whether a function is an official namespace-scoped queue provider.
 fn is_namespace_scoped_queue_function(function_id: &str) -> bool {
     NAMESPACE_SCOPED_QUEUE_FUNCTION_IDS.contains(&function_id)
@@ -460,6 +465,9 @@ pub struct Engine {
     /// (`iii-observability`, `iii-stream`).
     pub configuration_listeners:
         Arc<crate::workers::configuration::listeners::ConfigurationListeners>,
+    /// The configuration of every worker listener, for as long as the listener
+    /// or a session it admitted lives. See [`Engine::add_listener`].
+    listeners: Arc<std::sync::RwLock<Vec<std::sync::Weak<WorkerManagerConfig>>>>,
     /// Records the current owning WS worker for each registered function,
     /// keyed by `(namespace, function_id)` to match `FunctionsRegistry`.
     /// Populated when a worker sends `Message::RegisterFunction`; used by
@@ -569,6 +577,7 @@ impl Engine {
             channel_manager: Arc::new(ChannelManager::new()),
             observers,
             configuration_listeners: Arc::new(Default::default()),
+            listeners: Arc::default(),
             function_owners,
             publication_gates: Arc::new(std::array::from_fn(|_| tokio::sync::Mutex::new(()))),
             #[cfg(test)]
@@ -643,6 +652,48 @@ impl Engine {
                 owner_worker_id: String::new(),
             },
         );
+    }
+
+    /// Reserves the ids the worker listener of `config` calls (see
+    /// [`WorkerManagerConfig::calls`]) for as long as `config` lives: no client
+    /// may register them from now on. One that holds such an id already keeps it.
+    pub(crate) fn add_listener(&self, config: &Arc<WorkerManagerConfig>) {
+        let mut listeners = self.listeners.write().unwrap_or_else(|e| e.into_inner());
+        listeners.retain(|listener| listener.strong_count() > 0);
+        listeners.push(Arc::downgrade(config));
+    }
+
+    /// The configuration of every worker listener. Their ids stay reserved
+    /// while the caller holds it.
+    pub(crate) fn listeners(&self) -> Vec<Arc<WorkerManagerConfig>> {
+        let listeners = self.listeners.read().unwrap_or_else(|e| e.into_inner());
+        listeners
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .collect()
+    }
+
+    /// Whether a worker listener itself calls `function_id` in `namespace`.
+    pub(crate) fn a_listener_calls(&self, namespace: &str, function_id: &str) -> bool {
+        let listeners = self.listeners.read().unwrap_or_else(|e| e.into_inner());
+        listeners
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .any(|listener| listener.calls(namespace, function_id))
+    }
+
+    /// Whether `worker_id` came through a listener with an `rbac` section, or
+    /// is not connected any more: nothing vouches for it then.
+    fn is_client(&self, worker_id: &Uuid) -> bool {
+        self.worker_registry
+            .workers
+            .get(worker_id)
+            .is_none_or(|worker| {
+                worker
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.config.rbac.is_some())
+            })
     }
 
     pub fn remove_runtime_worker(&self, worker_id: &str) {
@@ -4017,6 +4068,11 @@ impl Engine {
     /// stays. A worker's own registrations leave the registry before their
     /// entry does, under the entry's lock, so a key a worker released is
     /// never mistaken for one the engine hosts.
+    ///
+    /// A key a worker listener calls itself is refused to every client of a
+    /// listener with `rbac`, also while nobody holds it: whoever answers it
+    /// decides about the other clients. The id is the final one here, after
+    /// the registration hook and the prefix.
     fn claim_in(
         &self,
         namespace: &str,
@@ -4026,7 +4082,23 @@ impl Engine {
         kind_label: &str,
     ) -> Result<(), NamespaceConflict> {
         let key = (namespace.to_string(), function_id.to_string());
-        match self.function_owners.entry(key) {
+        let entry = self.function_owners.entry(key);
+        if self.a_listener_calls(namespace, function_id) && self.is_client(&worker_id) {
+            tracing::warn!(
+                namespace = %namespace,
+                function_id = %function_id,
+                rejected_worker_id = %worker_id,
+                "{kind_label} '{function_id}' in namespace '{namespace}' is called by a worker \
+                 listener itself; rejecting registration from worker {worker_id}. Host it on a \
+                 worker that connects through a listener without `rbac`."
+            );
+            return Err(NamespaceConflict {
+                namespace: namespace.to_string(),
+                name: function_id.to_string(),
+                owner_worker_id: RESERVED_FOR_LISTENER.to_string(),
+            });
+        }
+        match entry {
             dashmap::mapref::entry::Entry::Occupied(mut occupied) => {
                 let (previous, _prev_kind) = *occupied.get();
                 if previous != worker_id

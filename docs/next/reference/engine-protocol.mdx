@@ -681,8 +681,8 @@ The answer for a function with a deliver hook:
 
 The engine sends this message when it refuses a registration. Each message contains one identity
 field. For a conflict with a live worker in `namespace`, `owner_worker_id` identifies the worker
-that owns the identity; on every other rejection it is `""`. `code` specifies the cause and the
-severity:
+that owns the identity. For a [reserved id](#reserved-ids) it names the engine, and on every other
+rejection it is `""`. `code` specifies the cause and the severity:
 
 | `code`                        | Identity field | Connection           | Severity                                                                                                                                                                      |
 | ----------------------------- | -------------- | -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -699,7 +699,8 @@ observers only once the worker holds its name: a worker refused its name, or sti
 gets none of them back.
 
 A function id refused because it is [reserved](#reserved-ids) also arrives as
-`FUNCTION_NAMESPACE_CONFLICT`. No worker owns it, so `owner_worker_id` is `engine (reserved prefix)`.
+`FUNCTION_NAMESPACE_CONFLICT`. No worker owns it, so `owner_worker_id` is `engine (reserved prefix)`,
+or `engine (called by a worker listener)` for an id that a listener calls.
 
 A function conflict has this format:
 
@@ -1422,6 +1423,10 @@ The reserved-id check does not reject these functions.
 `sandbox::*` is reserved in `default` for the engine's sandbox router. A sandbox adapter registers
 its own `<adapter>::*` ids. A custom worker in `default` that tries to register a `sandbox::*`
 function id has that registration refused.
+
+The ids that a worker listener calls (its auth function, middleware, and registration hooks) are
+reserved for workers that connect through a listener without `rbac`. See
+[Worker manager](../creating-workers/worker-manager).
 
 ### Wire compatibility
 

@@ -275,6 +275,14 @@ to reject the connection.**
 The auth worker itself connects to the **trusted** `49134` port; it is one of your own workers. Only
 the untrusted client connects through `3110`.
 
+The engine enforces this for every function a listener names in `auth_function_id`,
+`middleware_function_id`, `on_function_registration_function_id`, and
+`on_observer_registration_function_id`. A session of any listener with `rbac` cannot register one of
+these ids, even when the worker that hosts it is away: the engine refuses the registration with
+`FUNCTION_NAMESPACE_CONFLICT`, and the session keeps its other functions. The middleware id is
+reserved in every namespace, the others in `default`. Host these functions on workers that connect
+through a listener without `rbac`.
+
 The returned object is an `AuthResult`:
 
 | Field                          | Meaning                                                                                                                                                                  |
