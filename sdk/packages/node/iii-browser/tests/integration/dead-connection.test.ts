@@ -9,7 +9,8 @@ interface Pair {
   client: Socket
   engine: Socket
   toEngine: boolean
-  toClient: boolean
+  /** `handshake`: the socket opens, and nothing the engine says after that arrives. */
+  toClient: boolean | 'handshake'
 }
 
 let line: Server
@@ -28,10 +29,17 @@ beforeEach(async () => {
     const pair: Pair = { client, engine, ...next }
     pairs.push(pair)
     client.on('data', (data) => pair.toEngine && engine.write(data))
-    engine.on('data', (data) => pair.toClient && client.write(data))
+    engine.on('data', (data) => {
+      if (pair.toClient === true) client.write(data)
+      if (pair.toClient !== 'handshake') return
+      // The answer to the upgrade ends with an empty line.
+      const end = data.indexOf('\r\n\r\n')
+      client.write(end < 0 ? data : data.subarray(0, end + 4))
+      if (end >= 0) pair.toClient = false
+    })
     // A silent line says nothing of a close either.
-    client.on('close', () => pair.toEngine && pair.toClient && engine.destroy())
-    engine.on('close', () => pair.toClient && client.destroy())
+    client.on('close', () => pair.toEngine && pair.toClient === true && engine.destroy())
+    engine.on('close', () => pair.toClient === true && client.destroy())
     for (const socket of [client, engine]) socket.on('error', () => undefined)
   })
   await new Promise<void>((resolve) => line.listen(0, '127.0.0.1', resolve))
@@ -83,9 +91,9 @@ it('gets its name back when a connection ended before the engine could say who i
   const warned = vi.spyOn(console, 'warn').mockReturnValue(undefined)
   const water = await worker()
 
-  // The engine hears the new connection and holds the name for it. The client
-  // hears nothing, and loses it.
-  next = { toEngine: true, toClient: false }
+  // The new connection opens and tells the engine its name, which holds it from
+  // then on. The client hears nothing more, and loses the connection.
+  next = { toEngine: true, toClient: 'handshake' }
   pairs[0].client.destroy()
   await vi.waitFor(() => expect(pairs).toHaveLength(2), { timeout: 5_000 })
   await sleep(1_000)
