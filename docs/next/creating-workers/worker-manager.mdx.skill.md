@@ -287,7 +287,7 @@ The engine enforces this for every function a listener names in `auth_function_i
 these ids, even when the worker that hosts it is away: the engine refuses the registration with
 `FUNCTION_NAMESPACE_CONFLICT`, and the session keeps its other functions. The middleware id is
 reserved in every namespace, the others in `default`. Host these functions on workers that connect
-through a listener without `rbac`.
+through a listener without `rbac`. A sealed worker is refused these ids too.
 
 The returned object is an `AuthResult`:
 
@@ -409,6 +409,10 @@ argument: forward it when the target needs it.
 Two kinds of target run without the middleware: a function that the observing worker hosts itself,
 and the engine's own `engine::*` functions. A direct call to one of those `engine::*` functions skips
 it too.
+
+A call with the limits of an `iii fx` tier or `bound` does not go through a middleware: the engine
+refuses it with `FX_DENIED`, and an observer in the same way. See
+[Worker tiers](../reference/engine-protocol#worker-tiers).
 
 ```yaml config.yaml
 - name: iii-worker-manager

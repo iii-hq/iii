@@ -5,6 +5,7 @@
 // See LICENSE and PATENTS files for details.
 
 mod args;
+mod middleware;
 
 use std::{sync::Arc, time::Duration};
 

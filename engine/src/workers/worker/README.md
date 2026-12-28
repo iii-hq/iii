@@ -81,7 +81,7 @@ registrations instead of continuing in the wrong namespace.
 
 `iii-worker-manager` is a `mandatory` worker. Multiple entries are supported and each opens a separate listener with its own port, host, middleware, and RBAC config. The typical production shape is one internal listener on `49134` for trusted workers and one external RBAC listener on a different port for untrusted clients.
 
-The functions a listener calls itself (`auth_function_id`, `middleware_function_id`, `on_function_registration_function_id` and `on_observer_registration_function_id`) must be hosted by workers that connect through a listener without `rbac`. The engine refuses their ids to every session of a listener with `rbac`, for the ids of all listeners and also while no worker holds them: the session gets `RegistrationRejected` with code `FUNCTION_NAMESPACE_CONFLICT` and `owner_worker_id` `engine (called by a worker listener)`, and keeps its other functions. The middleware id is reserved in every namespace, the others in `default`.
+The functions a listener calls itself (`auth_function_id`, `middleware_function_id`, `on_function_registration_function_id` and `on_observer_registration_function_id`) must be hosted by workers that connect through a listener without `rbac`. The engine refuses their ids to every session of a listener with `rbac`, for the ids of all listeners and also while no worker holds them: the session gets `RegistrationRejected` with code `FUNCTION_NAMESPACE_CONFLICT` and `owner_worker_id` `engine (called by a worker listener)`, and keeps its other functions. The middleware id is reserved in every namespace, the others in `default`. The [sealed listener](#sealed-listener) is one with `rbac`: a sealed worker cannot host these functions.
 
 ### Sealed listener
 
@@ -98,6 +98,8 @@ path" in `engine/src/workers/sandbox/README.md`.
 When `middleware_function_id` is set, every invocation routed through this listener is delivered to the middleware instead of the target function. The middleware decides whether to invoke the target (via `iii.call`) and what to return.
 
 The observers of this listener's workers go through it too: each activation, and each call through an observer, is delivered to the middleware instead of the observer's target. Two kinds of target are invoked directly: a function that the observing worker hosts itself, and the engine's own `engine::*` functions (a direct call to those skips the middleware too).
+
+A call with the limits of an `iii fx` tier or `bound` does not go through a middleware: the engine refuses it with `FX_DENIED`, and an observer in the same way.
 
 ### MiddlewareFunctionInput
 
