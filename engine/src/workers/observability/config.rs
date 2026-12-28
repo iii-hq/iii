@@ -288,6 +288,39 @@ impl Default for TraceStorageConfig {
     }
 }
 
+/// Durable log storage configuration, beside [`TraceStorageConfig`] and by
+/// the same rule: configurations written before it existed stay memory-only,
+/// and new installations get the default.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct LogStorageConfig {
+    /// Whether logs should be persisted on disk.
+    pub enabled: bool,
+
+    /// Dedicated directory for the SQLite database and its WAL sidecars.
+    /// One engine at a time uses it.
+    pub directory: String,
+
+    /// Maximum physical bytes of that directory. The oldest logs go first.
+    #[schemars(range(min = 67_108_864))]
+    pub max_disk_bytes: u64,
+
+    /// Age-based retention. Zero disables the age limit; the disk limit still
+    /// applies.
+    pub retention_seconds: u64,
+}
+
+impl Default for LogStorageConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            directory: "./data/observability/logs".to_string(),
+            max_disk_bytes: TRACE_STORAGE_DEFAULT_MAX_DISK_BYTES,
+            retention_seconds: TRACE_STORAGE_DEFAULT_RETENTION_SECONDS,
+        }
+    }
+}
+
 /// Advanced sampling configuration
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -365,6 +398,11 @@ pub struct ObservabilityWorkerConfig {
     /// fresh installations receive the enabled default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trace_storage: Option<TraceStorageConfig>,
+
+    /// Durable log storage. `None` preserves legacy memory-only behavior;
+    /// fresh installations receive the enabled default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_storage: Option<LogStorageConfig>,
 
     /// Mirror spans into the in-memory store at start as `pending` snapshots
     /// so live trace views show in-progress work. Defaults to on for the
@@ -470,6 +508,7 @@ impl Default for ObservabilityWorkerConfig {
             exporter: Some(OtelExporterType::Memory),
             memory_max_spans: Some(1_000_000),
             trace_storage: Some(TraceStorageConfig::default()),
+            log_storage: Some(LogStorageConfig::default()),
             metrics_enabled: Some(true),
             metrics_exporter: Some(MetricsExporterType::Memory),
             metrics_retention_seconds: Some(3600),
@@ -559,6 +598,15 @@ impl ObservabilityWorkerConfig {
             }
             storage.memory_low_watermark_ratio =
                 storage.memory_low_watermark_ratio.clamp(0.5, 0.95);
+        }
+        if let Some(storage) = &mut self.log_storage {
+            let default = LogStorageConfig::default();
+            if storage.directory.trim().is_empty() {
+                storage.directory = default.directory;
+            }
+            if storage.max_disk_bytes < 67_108_864 {
+                storage.max_disk_bytes = default.max_disk_bytes;
+            }
         }
         self.metrics_max_count = nonzero_usize(self.metrics_max_count);
         self.metrics_retention_seconds = nonzero_u64(self.metrics_retention_seconds);

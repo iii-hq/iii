@@ -64,7 +64,7 @@ credentials in environment variables or a secret manager, not in config files.
   service name, or attributes (`[key, value]` pairs; a key that names no attribute exactly is a
   filter path without a root, so `log\.data.order_id` (in JSON, `"log\\.data.order_id"`) reaches
   into `Logger` data); `after` reads on from a record's `sequence`, oldest first.
-- `engine::logs::clear` — wipe the in-memory log store.
+- `engine::logs::clear` — wipe the log store, in memory and on disk.
 - `engine::traces::list` — list compact trace summaries with aggregate status/counts and optional
   attribute projection.
 - `engine::traces::spans` — list full span records for detail/timeline consumers.
@@ -99,7 +99,8 @@ Reach for it when:
 Use `engine::logs::list` instead when you need to query stored entries on demand rather than react
 to each as it arrives, or to catch up: `on-log` events can be missed, so read on with `after` from
 the last answer you processed, with no `offset` and the same filters, keeping `store_id` beside it.
-When `store_id` changes or first appears, discard that answer and read the new store from `after` 0.
+The cursor outlives an engine restart when `log_storage` is on. When `store_id` changes or first
+appears, discard that answer and read the new store from `after` 0.
 Treat `newest_evicted_sequence` above your `after` as records that may be gone.
 
 ### How to observe

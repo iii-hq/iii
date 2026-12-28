@@ -235,12 +235,23 @@ The engine prints each line in its own output, labeled with the worker's OpenTel
 and the [console](../using-iii/ade) shows it next to the trace it was logged in.
 
 The engine keeps the last `logs_max_count` lines it received (1000 by default) in memory and drops
-lines older than `logs_retention_seconds`. Each `engine::logs::list` answer reports what the store
-has dropped since the engine started: `evicted` counts the lines those limits and
-`engine::logs::clear` removed, and `newest_evicted_unix_nano` is the newest timestamp among them
+lines older than `logs_retention_seconds` there. With `log_storage` in the observability worker's
+configuration it also keeps every line on disk, by default up to 30 days and 1 GiB, as
+`trace_storage` keeps traces, and a restart loses nothing. New installations have it on. If your
+configuration is older, turn it on in the console, or add the block to the `value` in
+`config/iii-observability.yaml`, leave the rest as it is, and restart the engine:
+
+```yaml title="config/iii-observability.yaml"
+value:
+  log_storage:
+    enabled: true
+```
+
+Each `engine::logs::list` answer reports what the store has dropped since it was created: `evicted`
+counts the lines its limits and `engine::logs::clear` removed, and `newest_evicted_unix_nano` is the newest timestamp among them
 (`null` when none had one). An answer with `start_time * 1_000_000 > newest_evicted_unix_nano` lost
-nothing the engine stored; one that reaches back to it may be missing lines. A restart empties the
-store and starts both again from zero.
+nothing the engine stored; one that reaches back to it may be missing lines. Without `log_storage`,
+a restart empties the store and starts both again from zero.
 
 To catch up after a reconnect or a restart, read on from a sequence. Every stored line carries a
 `sequence`, its number in the order it arrived (1, 2, 3, and so on). `iii call engine::logs::list

@@ -14,7 +14,8 @@
 //! - `memory`: Store traces in memory for API querying
 
 use super::config::{
-    LogsExporterType, ObservabilityWorkerConfig, OtelExporterType, TraceStorageConfig,
+    LogStorageConfig, LogsExporterType, ObservabilityWorkerConfig, OtelExporterType,
+    TraceStorageConfig,
 };
 use super::otlp_exporter::build_span_exporter;
 use super::redaction::{self, PAYLOAD_ATTRIBUTE_KEY};
@@ -156,6 +157,8 @@ pub struct OtelConfig {
     pub memory_max_spans: usize,
     /// Durable trace storage configuration.
     pub trace_storage: Option<TraceStorageConfig>,
+    /// Durable log storage. `None` keeps logs in memory only.
+    pub log_storage: Option<LogStorageConfig>,
     /// Mirror spans into the in-memory store at start as `pending` snapshots
     /// (`LiveSpanProcessor`), so live trace views show in-progress work.
     /// Resolved by [`resolve_live_spans`]: on by default for the Memory
@@ -255,6 +258,7 @@ impl Default for OtelConfig {
 
         let live_spans = resolve_live_spans(global_cfg.and_then(|c| c.live_spans), &exporter);
         let trace_storage = global_cfg.and_then(|c| c.trace_storage.clone());
+        let log_storage = global_cfg.and_then(|c| c.log_storage.clone());
 
         Self {
             enabled,
@@ -266,6 +270,7 @@ impl Default for OtelConfig {
             sampling_ratio,
             memory_max_spans,
             trace_storage,
+            log_storage,
             live_spans,
         }
     }
@@ -3366,6 +3371,7 @@ where
     }
 
     configure_trace_storage(config.trace_storage.clone());
+    configure_log_storage(config.log_storage.clone());
 
     // Set global propagator for W3C trace-context and baggage
     global::set_text_map_propagator(TextMapCompositePropagator::new(vec![
@@ -3655,6 +3661,9 @@ where
 /// Shutdown OpenTelemetry, flushing any pending spans.
 pub fn shutdown_otel() {
     if let Some(storage) = get_trace_disk_storage() {
+        storage.shutdown();
+    }
+    if let Some(storage) = get_log_disk_storage() {
         storage.shutdown();
     }
     if let Some(provider) = TRACER_PROVIDER.get()
@@ -5105,7 +5114,7 @@ pub async fn ingest_otlp_metrics(json_str: &str) -> anyhow::Result<()> {
 // =============================================================================
 
 /// Default maximum number of logs to keep in memory.
-const DEFAULT_MEMORY_MAX_LOGS: usize = 1000;
+pub(super) const DEFAULT_MEMORY_MAX_LOGS: usize = 1000;
 
 /// OTLP ExportLogsServiceRequest structure for JSON deserialization
 #[derive(Debug, Deserialize)]
@@ -5159,7 +5168,7 @@ struct OtlpLogRecord {
 }
 
 /// Serializable representation of a log for API responses.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredLog {
     pub timestamp_unix_nano: u64,
     pub observed_timestamp_unix_nano: u64,
@@ -5189,6 +5198,18 @@ pub struct StoredLog {
     pub observe_depth: u32,
 }
 
+impl StoredLog {
+    /// The time the record's age is counted from: its own, or the time it was
+    /// observed when it has none (0 means "unknown" in OTLP).
+    pub(super) fn effective_time(&self) -> u64 {
+        if self.timestamp_unix_nano != 0 {
+            self.timestamp_unix_nano
+        } else {
+            self.observed_timestamp_unix_nano
+        }
+    }
+}
+
 /// In-memory log storage with circular buffer and broadcast channel.
 pub struct InMemoryLogStorage {
     logs: RwLock<VecDeque<StoredLog>>,
@@ -5207,10 +5228,14 @@ pub struct InMemoryLogStorage {
     newest_evicted_sequence: std::sync::atomic::AtomicU64,
     /// The last `sequence` given out, under the write lock of `logs`.
     last_sequence: std::sync::atomic::AtomicU64,
-    /// A random id of this store. Sequences start at 1 in every store, so a
-    /// reader keeps it beside its cursor: a different id is another store
-    /// (the engine restarted), and the cursor no longer applies.
-    store_id: String,
+    /// A random id of this store, or with an archive the archive's, which
+    /// outlives the engine. Sequences start at 1 in every store, so a reader
+    /// keeps it beside its cursor: a different id is another store, and the
+    /// cursor no longer applies. Changed under the write lock of `logs`.
+    store_id: RwLock<String>,
+    /// Gets a copy of every record, and answers for those this store no
+    /// longer holds.
+    archive: RwLock<Option<Arc<super::log_store::LogDiskStore>>>,
     tx: broadcast::Sender<StoredLog>,
 }
 
@@ -5225,7 +5250,7 @@ impl std::fmt::Debug for InMemoryLogStorage {
             .field("evicted", &self.evicted())
             .field("newest_evicted", &self.newest_evicted())
             .field("newest_evicted_sequence", &self.newest_evicted_sequence())
-            .field("store_id", &self.store_id)
+            .field("store_id", &self.store_id())
             .finish()
     }
 }
@@ -5371,6 +5396,124 @@ fn attribute_path(key: &str) -> Option<Vec<String>> {
     Some(segments)
 }
 
+/// A [`LogsFilter`], parsed once per query.
+pub(super) struct LogMatcher<'a> {
+    pub after: Option<u64>,
+    pub trace_id: Option<&'a str>,
+    pub span_id: Option<&'a str>,
+    pub severity_min: Option<i32>,
+    pub severity_text: Option<&'a str>,
+    pub start_time_ns: Option<u64>,
+    pub end_time_ns: Option<u64>,
+    /// In lower case.
+    pub service_name: Option<String>,
+    /// `None` inside for a malformed pair: it matches nothing.
+    include: Option<Option<Vec<AttributeMatch<'a>>>>,
+    exclude: Vec<AttributeMatch<'a>>,
+}
+
+impl<'a> LogMatcher<'a> {
+    /// `None` when a time bound is too large to convert, which matches
+    /// nothing.
+    pub fn new(filter: &LogsFilter<'a>) -> Option<Self> {
+        let nanoseconds = |name: &str, time: Option<u64>| match time {
+            Some(ms) => {
+                let ns = ms.checked_mul(1_000_000);
+                if ns.is_none() {
+                    tracing::warn!("{name} overflow when converting to nanoseconds in log filter");
+                }
+                ns.map(Some)
+            }
+            None => Some(None),
+        };
+        Some(Self {
+            after: filter.after,
+            trace_id: filter.trace_id,
+            span_id: filter.span_id,
+            severity_min: filter.severity_min,
+            severity_text: filter.severity_text,
+            start_time_ns: nanoseconds("start_time", filter.start_time)?,
+            end_time_ns: nanoseconds("end_time", filter.end_time)?,
+            service_name: filter.service_name.map(str::to_lowercase),
+            // A malformed pair in `attributes` matches nothing, and one in
+            // `exclude_attributes` is skipped, as on traces.
+            include: filter
+                .attributes
+                .map(|pairs| pairs.iter().map(|pair| AttributeMatch::new(pair)).collect()),
+            exclude: filter
+                .exclude_attributes
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|pair| AttributeMatch::new(pair))
+                .collect(),
+        })
+    }
+
+    /// Whether it takes the record's attributes to decide.
+    pub fn reads_attributes(&self) -> bool {
+        self.include.is_some() || !self.exclude.is_empty()
+    }
+
+    /// The attribute values a record needs to match.
+    pub fn wanted_attribute_values(&self) -> impl Iterator<Item = &'a str> + '_ {
+        self.include
+            .iter()
+            .flatten()
+            .flatten()
+            .map(|pair| pair.value)
+    }
+
+    pub fn matches(&self, log: &StoredLog) -> bool {
+        // Only what arrived after the reader's cursor
+        if self.after.is_some_and(|after| log.sequence <= after) {
+            return false;
+        }
+        if self.trace_id.is_some() && log.trace_id.as_deref() != self.trace_id {
+            return false;
+        }
+        if self.span_id.is_some() && log.span_id.as_deref() != self.span_id {
+            return false;
+        }
+        // Minimum threshold
+        if self
+            .severity_min
+            .is_some_and(|min| log.severity_number < min)
+        {
+            return false;
+        }
+        // Exact match, case-insensitive
+        if self
+            .severity_text
+            .is_some_and(|text| !log.severity_text.eq_ignore_ascii_case(text))
+        {
+            return false;
+        }
+        if self
+            .start_time_ns
+            .is_some_and(|start| log.timestamp_unix_nano < start)
+            || self
+                .end_time_ns
+                .is_some_and(|end| log.timestamp_unix_nano > end)
+        {
+            return false;
+        }
+        // Case-insensitive substring
+        if let Some(service) = &self.service_name
+            && !log.service_name.to_lowercase().contains(service.as_str())
+        {
+            return false;
+        }
+        // Every [key, value] pair must match (AND, exact)
+        match &self.include {
+            Some(None) => return false,
+            Some(Some(pairs)) if !pairs.iter().all(|pair| pair.matches(log)) => return false,
+            _ => {}
+        }
+        // Any matching [key, value] pair leaves the record out (OR)
+        !self.exclude.iter().any(|pair| pair.matches(log))
+    }
+}
+
 /// What [`InMemoryLogStorage::get_logs_page`] answers: the records matching
 /// a filter, how many matched before `offset` and `limit`, and what the store
 /// had evicted (see [`InMemoryLogStorage::evicted`]), all one snapshot.
@@ -5394,7 +5537,8 @@ impl InMemoryLogStorage {
             newest_evicted: std::sync::atomic::AtomicU64::new(0),
             newest_evicted_sequence: std::sync::atomic::AtomicU64::new(0),
             last_sequence: std::sync::atomic::AtomicU64::new(0),
-            store_id: uuid::Uuid::new_v4().simple().to_string(),
+            store_id: RwLock::new(uuid::Uuid::new_v4().simple().to_string()),
+            archive: RwLock::new(None),
             tx,
         }
     }
@@ -5435,9 +5579,98 @@ impl InMemoryLogStorage {
     }
 
     /// This store's random id: a reader that keeps it beside its cursor
-    /// tells this store from another (the next engine run's).
-    pub fn store_id(&self) -> &str {
-        &self.store_id
+    /// tells this store from another (without an archive, the next engine
+    /// run's).
+    pub fn store_id(&self) -> String {
+        self.store_id.read().unwrap().clone()
+    }
+
+    pub(super) fn archive(&self) -> Option<Arc<super::log_store::LogDiskStore>> {
+        self.archive.read().unwrap().clone()
+    }
+
+    /// Hands every record to `archive` from now on, the ones held first, and
+    /// goes on with its id and numbers. Records evicted before are lost to it
+    /// and count as evicted there.
+    pub(super) fn attach_archive(&self, archive: &Arc<super::log_store::LogDiskStore>) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut logs = self.logs.write().unwrap();
+        let mut store_id = self.store_id.write().unwrap();
+        let (archived, archived_time) = archive.opened_at();
+        let last = self.last_sequence();
+        let missing = |count, newest_sequence| {
+            if count > 0 {
+                archive.note_missing(super::log_store::Evicted {
+                    count,
+                    newest_time: self.newest_evicted.load(Relaxed),
+                    newest_sequence,
+                });
+            }
+        };
+        if *store_id == archive.store_id() {
+            // The same archive, back again: it lacks what came meanwhile.
+            let held = logs.iter().filter(|log| log.sequence > archived);
+            let count = last.saturating_sub(archived) - held.clone().count() as u64;
+            missing(count, self.newest_evicted_sequence());
+            for log in held {
+                archive.take(log.clone());
+            }
+            self.last_sequence.store(last.max(archived), Relaxed);
+        } else {
+            let before = archive.evicted().count.max(u64::from(archived > 0));
+            let mut sequence = archived + self.evicted();
+            missing(self.evicted(), sequence);
+            self.evicted.fetch_add(before, Relaxed);
+            self.newest_evicted.fetch_max(archived_time, Relaxed);
+            self.newest_evicted_sequence.store(sequence, Relaxed);
+            for log in logs.iter_mut() {
+                sequence += 1;
+                log.sequence = sequence;
+                archive.take(log.clone());
+            }
+            self.last_sequence.store(sequence, Relaxed);
+            *store_id = archive.store_id().to_string();
+        }
+        *self.archive.write().unwrap() = Some(archive.clone());
+    }
+
+    pub(super) fn detach_archive(&self) {
+        let _logs = self.logs.write().unwrap();
+        *self.archive.write().unwrap() = None;
+    }
+
+    /// Whether this store still holds every record `matcher` could select, of
+    /// all that were ever stored.
+    fn covers(&self, matcher: &LogMatcher<'_>) -> bool {
+        let newest_time = self.newest_evicted().unwrap_or(0);
+        let newest_sequence = self.newest_evicted_sequence();
+        newest_sequence == 0
+            || matcher.after.is_some_and(|after| after >= newest_sequence)
+            || matcher
+                .start_time_ns
+                .is_some_and(|start| start > newest_time)
+    }
+
+    /// The archive, when `filter` may select records only it still has.
+    pub(super) fn archive_for(
+        &self,
+        filter: &LogsFilter<'_>,
+    ) -> Option<Arc<super::log_store::LogDiskStore>> {
+        let archive = self.archive()?;
+        (!self.covers(&LogMatcher::new(filter)?)).then_some(archive)
+    }
+
+    /// Numbers `log`, keeps it and passes it on. Called under the write lock
+    /// of `logs`.
+    fn push(&self, logs: &mut VecDeque<StoredLog>, mut log: StoredLog) {
+        self.assign_sequence(&mut log);
+        if let Some(archive) = &*self.archive.read().unwrap() {
+            archive.take(log.clone());
+        }
+        logs.push_back(log.clone());
+
+        // Broadcast to any listeners (ignore send errors if no receivers)
+        let _ = self.tx.send(log);
     }
 
     /// How many records the store has evicted since it was created, by its
@@ -5483,11 +5716,7 @@ impl InMemoryLogStorage {
                 self.note_evicted(&evicted);
             }
         }
-        self.assign_sequence(&mut log);
-        logs.push_back(log.clone());
-
-        // Broadcast to any listeners (ignore send errors if no receivers)
-        let _ = self.tx.send(log);
+        self.push(&mut logs, log);
     }
 
     pub fn add_logs(&self, new_logs: Vec<StoredLog>) {
@@ -5503,9 +5732,7 @@ impl InMemoryLogStorage {
                     self.note_evicted(&evicted);
                 }
             }
-            self.assign_sequence(&mut log);
-            logs.push_back(log.clone());
-            let _ = self.tx.send(log);
+            self.push(&mut logs, log);
         }
     }
 
@@ -5582,120 +5809,17 @@ impl InMemoryLogStorage {
         offset: Option<usize>,
         limit: Option<usize>,
     ) -> LogsPage {
-        // Convert time values with overflow checking before filtering
-        let start_time_ns = if let Some(start) = filter.start_time {
-            match start.checked_mul(1_000_000) {
-                Some(ns) => Some(ns),
-                None => {
-                    tracing::warn!(
-                        "start_time overflow when converting to nanoseconds in log filter"
-                    );
-                    return self.empty_page();
-                }
-            }
-        } else {
-            None
+        let Some(matcher) = LogMatcher::new(filter) else {
+            return self.empty_page();
         };
-
-        let end_time_ns = if let Some(end) = filter.end_time {
-            match end.checked_mul(1_000_000) {
-                Some(ns) => Some(ns),
-                None => {
-                    tracing::warn!(
-                        "end_time overflow when converting to nanoseconds in log filter"
-                    );
-                    return self.empty_page();
-                }
-            }
-        } else {
-            None
-        };
-
-        let service_name = filter.service_name.map(str::to_lowercase);
-        // A malformed pair in `attributes` matches nothing, and one in
-        // `exclude_attributes` is skipped, as on traces.
-        let include: Option<Option<Vec<AttributeMatch<'_>>>> = filter
-            .attributes
-            .map(|pairs| pairs.iter().map(|pair| AttributeMatch::new(pair)).collect());
-        let exclude: Vec<AttributeMatch<'_>> = filter
-            .exclude_attributes
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|pair| AttributeMatch::new(pair))
-            .collect();
         let logs = self.logs.read().unwrap();
         // Every insert and eviction updates these under the write lock, so
         // read under this read lock they describe the same snapshot as the
         // records.
-        let evicted = self.evicted();
-        let newest_evicted = self.newest_evicted();
-        let newest_evicted_sequence = self.newest_evicted_sequence();
-        let last_sequence = self.last_sequence();
-        let store_id = self.store_id.clone();
+        let empty = self.page_of(&logs, self.covers(&matcher));
         let mut result: Vec<StoredLog> = logs
             .iter()
-            .filter(|log| {
-                // Only what arrived after the reader's cursor
-                if let Some(after) = filter.after
-                    && log.sequence <= after
-                {
-                    return false;
-                }
-                // Filter by trace_id
-                if let Some(tid) = filter.trace_id
-                    && log.trace_id.as_deref() != Some(tid)
-                {
-                    return false;
-                }
-                // Filter by span_id
-                if let Some(sid) = filter.span_id
-                    && log.span_id.as_deref() != Some(sid)
-                {
-                    return false;
-                }
-                // Filter by severity number (minimum threshold)
-                if let Some(min_sev) = filter.severity_min
-                    && log.severity_number < min_sev
-                {
-                    return false;
-                }
-                // Filter by severity text (exact match, case-insensitive)
-                if let Some(sev_text) = filter.severity_text
-                    && !log.severity_text.eq_ignore_ascii_case(sev_text)
-                {
-                    return false;
-                }
-                // Filter by time range (using pre-converted nanosecond values)
-                if let Some(start_ns) = start_time_ns
-                    && log.timestamp_unix_nano < start_ns
-                {
-                    return false;
-                }
-                if let Some(end_ns) = end_time_ns
-                    && log.timestamp_unix_nano > end_ns
-                {
-                    return false;
-                }
-                // Filter by service name (case-insensitive substring)
-                if let Some(ref sn) = service_name
-                    && !log.service_name.to_lowercase().contains(sn.as_str())
-                {
-                    return false;
-                }
-                // Every [key, value] pair must match (AND, exact)
-                match &include {
-                    Some(None) => return false,
-                    Some(Some(pairs)) if !pairs.iter().all(|pair| pair.matches(log)) => {
-                        return false;
-                    }
-                    _ => {}
-                }
-                // Any matching [key, value] pair leaves the record out (OR)
-                if exclude.iter().any(|pair| pair.matches(log)) {
-                    return false;
-                }
-                true
-            })
+            .filter(|log| matcher.matches(log))
             .cloned()
             .collect();
 
@@ -5721,32 +5845,46 @@ impl InMemoryLogStorage {
         LogsPage {
             total,
             logs: paginated,
-            evicted,
-            newest_evicted,
-            newest_evicted_sequence,
-            last_sequence,
-            store_id,
+            ..empty
         }
     }
 
     /// A page with no records, for a filter that can match nothing.
     fn empty_page(&self) -> LogsPage {
-        let _logs = self.logs.read().unwrap();
+        self.page_of(&self.logs.read().unwrap(), true)
+    }
+
+    /// A page to fill, read under the lock `_logs` holds. One that `covers`
+    /// all there is to find reports what is gone for good; one that doesn't
+    /// (its archive can't be read) reports everything missing here.
+    fn page_of(&self, _logs: &VecDeque<StoredLog>, covers: bool) -> LogsPage {
+        let gone = match self.archive() {
+            Some(archive) if covers => archive.evicted(),
+            _ => super::log_store::Evicted {
+                count: self.evicted(),
+                newest_time: self.newest_evicted().unwrap_or(0),
+                newest_sequence: self.newest_evicted_sequence(),
+            },
+        };
         LogsPage {
             total: 0,
             logs: Vec::new(),
-            evicted: self.evicted(),
-            newest_evicted: self.newest_evicted(),
-            newest_evicted_sequence: self.newest_evicted_sequence(),
+            evicted: gone.count,
+            newest_evicted: (gone.newest_time > 0).then_some(gone.newest_time),
+            newest_evicted_sequence: gone.newest_sequence,
             last_sequence: self.last_sequence(),
-            store_id: self.store_id.clone(),
+            store_id: self.store_id(),
         }
     }
 
-    pub fn clear(&self) {
-        for evicted in self.logs.write().unwrap().drain(..) {
+    /// Drops every record held, and answers the last number given out until
+    /// then. The archive is cleared on its own.
+    pub fn clear(&self) -> u64 {
+        let mut logs = self.logs.write().unwrap();
+        for evicted in logs.drain(..) {
             self.note_evicted(&evicted);
         }
+        self.last_sequence()
     }
 
     pub fn len(&self) -> usize {
@@ -5784,12 +5922,7 @@ impl InMemoryLogStorage {
 
         let mut logs = self.logs.write().unwrap();
         logs.retain(|log| {
-            let effective = if log.timestamp_unix_nano != 0 {
-                log.timestamp_unix_nano
-            } else {
-                log.observed_timestamp_unix_nano
-            };
-            let keep = effective >= cutoff;
+            let keep = log.effective_time() >= cutoff;
             if !keep {
                 self.note_evicted(log);
             }
@@ -5816,10 +5949,83 @@ pub fn init_log_storage(max_logs: Option<usize>) {
         }
         return;
     }
-    let storage = Arc::new(InMemoryLogStorage::new(
-        max_logs.unwrap_or(DEFAULT_MEMORY_MAX_LOGS),
-    ));
-    let _ = LOG_STORAGE.set(storage);
+    LOG_STORAGE.get_or_init(|| {
+        let storage = InMemoryLogStorage::new(max_logs.unwrap_or(DEFAULT_MEMORY_MAX_LOGS));
+        if let Some(archive) = get_log_disk_storage() {
+            storage.attach_archive(&archive);
+        }
+        Arc::new(storage)
+    });
+}
+
+/// The durable archive beside [`LOG_STORAGE`], replaceable like the one for
+/// traces.
+static LOG_DISK_STORAGE: RwLock<Option<Arc<super::log_store::LogDiskStore>>> = RwLock::new(None);
+static LOG_STORAGE_INIT_ERROR: RwLock<Option<String>> = RwLock::new(None);
+
+pub(super) fn get_log_disk_storage() -> Option<Arc<super::log_store::LogDiskStore>> {
+    LOG_DISK_STORAGE
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+/// Opens the durable log archive `config` names and closes the one before.
+/// As for traces, a failure is not fatal: logs stay in memory, and the health
+/// check says so.
+pub fn configure_log_storage(config: Option<LogStorageConfig>) {
+    let previous = LOG_DISK_STORAGE
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    // The next one may be the same file, which has to be closed first.
+    if let Some(previous) = previous {
+        if let Some(storage) = get_log_storage() {
+            storage.detach_archive();
+        }
+        previous.shutdown();
+    }
+
+    let opened = config
+        .filter(|config| config.enabled)
+        .map(|config| super::log_store::LogDiskStore::open(&config))
+        .transpose();
+    let (next, error) = match opened {
+        Ok(next) => (next, None),
+        Err(error) => {
+            tracing::error!(%error, "logs are kept in memory only");
+            (None, Some(error))
+        }
+    };
+    if let (Some(archive), Some(storage)) = (&next, get_log_storage()) {
+        storage.attach_archive(archive);
+    }
+    *LOG_STORAGE_INIT_ERROR
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = error;
+    *LOG_DISK_STORAGE
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = next;
+}
+
+pub(super) fn log_storage_status() -> super::log_store::LogStorageStatus {
+    if let Some(archive) = get_log_disk_storage() {
+        return archive.status();
+    }
+    let last_error = LOG_STORAGE_INIT_ERROR
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    super::log_store::LogStorageStatus {
+        archive: if last_error.is_some() {
+            "degraded"
+        } else {
+            "disabled"
+        }
+        .to_string(),
+        last_error,
+        ..Default::default()
+    }
 }
 
 /// Extract resource attributes as a HashMap
@@ -8292,6 +8498,7 @@ mod tests {
             sampling_ratio: 1.0,
             memory_max_spans: 100,
             trace_storage: None,
+            log_storage: None,
             live_spans: true,
         };
 
@@ -8312,6 +8519,7 @@ mod tests {
             sampling_ratio: 0.0,
             memory_max_spans: 100,
             trace_storage: None,
+            log_storage: None,
             live_spans: true,
         };
 
@@ -8331,6 +8539,7 @@ mod tests {
             sampling_ratio: 0.5,
             memory_max_spans: 100,
             trace_storage: None,
+            log_storage: None,
             live_spans: true,
         };
 

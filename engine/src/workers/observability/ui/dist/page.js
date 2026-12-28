@@ -17,6 +17,12 @@ var DEFAULT_TRACE_STORAGE = {
   memory_low_watermark_ratio: 0.75,
   pending_max_age_seconds: 3600
 };
+var DEFAULT_LOG_STORAGE = {
+  enabled: true,
+  directory: "./data/observability/logs",
+  max_disk_bytes: GIB,
+  retention_seconds: 2592e3
+};
 var BYTE_UNITS = [
   { factor: MIB, label: "MiB" },
   { factor: GIB, label: "GiB" }
@@ -503,6 +509,113 @@ function PersistenceSection({
             value: asString(storage.directory),
             disabled: !enabled,
             onChange: (value) => updateObject(props, "trace_storage", "directory", value)
+          }
+        )
+      }
+    )
+  ] });
+}
+function LogPersistenceSection({
+  props,
+  health
+}) {
+  const block = asObject(props.value).log_storage;
+  const storage = { ...DEFAULT_LOG_STORAGE, ...asObject(block) };
+  const enabled = block !== void 0 && asBoolean(storage.enabled, true);
+  const maxDiskBytes = asNumber(storage.max_disk_bytes);
+  const archive = asObject(detailsOf(health?.components?.logs).archive);
+  const error = asString(archive.last_error);
+  let caption = "waiting for engine data\u2026";
+  let tone = "muted";
+  if (error) {
+    caption = error;
+    tone = "warn";
+  } else if (health !== null) {
+    caption = "logs.sqlite3 + WAL";
+    tone = "good";
+  }
+  return /* @__PURE__ */ jsxs("section", { className: "obs-card obs-focus-card", children: [
+    /* @__PURE__ */ jsxs("div", { className: "obs-card__header", children: [
+      /* @__PURE__ */ jsxs("div", { className: "obs-card__heading", children: [
+        /* @__PURE__ */ jsx("span", { className: `obs-card__icon${enabled ? "" : " obs-card__icon--muted"}`, children: /* @__PURE__ */ jsx(DatabaseIcon, {}) }),
+        /* @__PURE__ */ jsxs("div", { className: "obs-card__titles", children: [
+          /* @__PURE__ */ jsx("h3", { children: "Log persistence" }),
+          /* @__PURE__ */ jsx("p", { className: "obs-card__description", children: "Log history stored in a local SQLite database." })
+        ] })
+      ] }),
+      /* @__PURE__ */ jsx(
+        Toggle,
+        {
+          checked: enabled,
+          onLabel: "Enabled",
+          offLabel: "Disabled",
+          onChange: (next) => updateObject(props, "log_storage", "enabled", next)
+        }
+      )
+    ] }),
+    enabled ? /* @__PURE__ */ jsx(
+      UsageMeter,
+      {
+        label: "Storage used",
+        used: health !== null ? asNumber(archive.physical_bytes, 0) : void 0,
+        limit: maxDiskBytes,
+        caption,
+        tone
+      }
+    ) : /* @__PURE__ */ jsxs("div", { className: "obs-banner obs-banner--warn", children: [
+      /* @__PURE__ */ jsx(WarningIcon, {}),
+      /* @__PURE__ */ jsxs("div", { children: [
+        /* @__PURE__ */ jsx("strong", { children: "Memory only \u2014 logs are lost when the engine restarts." }),
+        /* @__PURE__ */ jsx("span", { children: "Until then, the engine keeps as many as \u201CLogs max count\u201D and \u201CLogs retention\u201D allow." })
+      ] })
+    ] }),
+    /* @__PURE__ */ jsx(
+      Field,
+      {
+        label: "Storage limit",
+        description: "Maximum directory size. Once the limit is reached, the oldest logs are deleted first. Minimum: 64 MiB.",
+        children: /* @__PURE__ */ jsx(
+          UnitNumberField,
+          {
+            id: "log-storage-max-disk",
+            baseValue: maxDiskBytes,
+            units: BYTE_UNITS,
+            minBase: 64 * MIB,
+            disabled: !enabled,
+            onChange: (value) => updateObject(props, "log_storage", "max_disk_bytes", value)
+          }
+        )
+      }
+    ),
+    /* @__PURE__ */ jsx(
+      Field,
+      {
+        label: "Retain logs for",
+        description: "Logs older than this are deleted even when space is available. Use 0 to retain them until the storage limit is reached.",
+        children: /* @__PURE__ */ jsx(
+          UnitNumberField,
+          {
+            id: "log-storage-retention",
+            baseValue: asNumber(storage.retention_seconds),
+            units: RETENTION_UNITS,
+            disabled: !enabled,
+            onChange: (value) => updateObject(props, "log_storage", "retention_seconds", value)
+          }
+        )
+      }
+    ),
+    /* @__PURE__ */ jsx(
+      Field,
+      {
+        label: "Data directory",
+        description: "Directory reserved for the database and WAL files. Relative paths start from the engine directory.",
+        children: /* @__PURE__ */ jsx(
+          TextField,
+          {
+            id: "log-storage-directory",
+            value: asString(storage.directory),
+            disabled: !enabled,
+            onChange: (value) => updateObject(props, "log_storage", "directory", value)
           }
         )
       }
@@ -1099,7 +1212,8 @@ function ObservabilityConfigPage({ healthCheck, ...props }) {
     /* @__PURE__ */ jsx("main", { className: "obs-content", role: "tabpanel", children: section === "overview" ? /* @__PURE__ */ jsxs("div", { className: "obs-stack", children: [
       /* @__PURE__ */ jsxs("div", { className: "obs-focus-grid", children: [
         /* @__PURE__ */ jsx(PersistenceSection, { props, health }),
-        /* @__PURE__ */ jsx(MemorySection, { props, health })
+        /* @__PURE__ */ jsx(MemorySection, { props, health }),
+        /* @__PURE__ */ jsx(LogPersistenceSection, { props, health })
       ] }),
       /* @__PURE__ */ jsx(PipelineSection, { props })
     ] }) : /* @__PURE__ */ jsx(AdvancedSections, { props }) }),

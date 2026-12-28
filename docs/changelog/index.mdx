@@ -25,6 +25,17 @@ type: "reference"
   before). The engine drops a larger one without buffering it and answers its call with
   `payload_too_large`. Set it on a listener open to the internet. An older engine refuses a config
   that sets it.
+
+  ## Logs live as long as their traces
+
+  The engine can keep its logs on disk beside its traces, with a retention and a size limit of their
+  own: `log_storage` in the configuration of `iii-observability` takes `enabled`, `directory`,
+  `max_disk_bytes`, and `retention_seconds`, with the defaults of `trace_storage` (30 days, 1 GiB).
+  `engine::logs::list` then reaches back past `logs_max_count` and `logs_retention_seconds`, and
+  over a restart: `store_id` and `sequence` stay, so a cursor goes on where it was.
+
+  New installations have it on. An existing configuration keeps logs in memory only, until you turn
+  it on in the console or add the block.
 </Update>
 
 <Update label="0.28.1" description="December 22, 2026">

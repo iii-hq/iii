@@ -28,6 +28,14 @@ const DEFAULT_TRACE_STORAGE: JsonObject = {
   pending_max_age_seconds: 3_600,
 };
 
+/** A missing block keeps logs in memory; these fill one that is there. */
+const DEFAULT_LOG_STORAGE: JsonObject = {
+  enabled: true,
+  directory: "./data/observability/logs",
+  max_disk_bytes: GIB,
+  retention_seconds: 2_592_000,
+};
+
 interface UnitOption {
   factor: number;
   label: string;
@@ -673,6 +681,108 @@ function PersistenceSection({
   );
 }
 
+function LogPersistenceSection({
+  props,
+  health,
+}: {
+  props: ConfigFormProps;
+  health: HealthCheckResult | null;
+}) {
+  const block = asObject(props.value).log_storage;
+  const storage = { ...DEFAULT_LOG_STORAGE, ...asObject(block) };
+  const enabled = block !== undefined && asBoolean(storage.enabled, true);
+  const maxDiskBytes = asNumber(storage.max_disk_bytes);
+  const archive = asObject(detailsOf(health?.components?.logs).archive);
+  const error = asString(archive.last_error);
+
+  let caption = "waiting for engine data…";
+  let tone: MeterTone = "muted";
+  if (error) {
+    caption = error;
+    tone = "warn";
+  } else if (health !== null) {
+    caption = "logs.sqlite3 + WAL";
+    tone = "good";
+  }
+
+  return (
+    <section className="obs-card obs-focus-card">
+      <div className="obs-card__header">
+        <div className="obs-card__heading">
+          <span className={`obs-card__icon${enabled ? "" : " obs-card__icon--muted"}`}>
+            <DatabaseIcon />
+          </span>
+          <div className="obs-card__titles">
+            <h3>Log persistence</h3>
+            <p className="obs-card__description">Log history stored in a local SQLite database.</p>
+          </div>
+        </div>
+        <Toggle
+          checked={enabled}
+          onLabel="Enabled"
+          offLabel="Disabled"
+          onChange={(next) => updateObject(props, "log_storage", "enabled", next)}
+        />
+      </div>
+
+      {enabled ? (
+        <UsageMeter
+          label="Storage used"
+          used={health !== null ? asNumber(archive.physical_bytes, 0) : undefined}
+          limit={maxDiskBytes}
+          caption={caption}
+          tone={tone}
+        />
+      ) : (
+        <div className="obs-banner obs-banner--warn">
+          <WarningIcon />
+          <div>
+            <strong>Memory only — logs are lost when the engine restarts.</strong>
+            <span>Until then, the engine keeps as many as “Logs max count” and “Logs retention” allow.</span>
+          </div>
+        </div>
+      )}
+
+      <Field
+        label="Storage limit"
+        description="Maximum directory size. Once the limit is reached, the oldest logs are deleted first. Minimum: 64 MiB."
+      >
+        <UnitNumberField
+          id="log-storage-max-disk"
+          baseValue={maxDiskBytes}
+          units={BYTE_UNITS}
+          minBase={64 * MIB}
+          disabled={!enabled}
+          onChange={(value) => updateObject(props, "log_storage", "max_disk_bytes", value)}
+        />
+      </Field>
+      <Field
+        label="Retain logs for"
+        description="Logs older than this are deleted even when space is available. Use 0 to retain them until the storage limit is reached."
+      >
+        <UnitNumberField
+          id="log-storage-retention"
+          baseValue={asNumber(storage.retention_seconds)}
+          units={RETENTION_UNITS}
+          disabled={!enabled}
+          onChange={(value) => updateObject(props, "log_storage", "retention_seconds", value)}
+        />
+      </Field>
+      <Field
+        label="Data directory"
+        description="Directory reserved for the database and WAL files. Relative paths start from the engine directory."
+      >
+        <TextField
+          id="log-storage-directory"
+          value={asString(storage.directory)}
+          disabled={!enabled}
+          onChange={(value) => updateObject(props, "log_storage", "directory", value)}
+        />
+      </Field>
+    </section>
+  );
+}
+
 function MemorySection({
   props,
   health,
@@ -1282,6 +1392,7 @@ export function ObservabilityConfigPage({ healthCheck, ...props }: Observability
             <div className="obs-focus-grid">
               <PersistenceSection props={props} health={health} />
               <MemorySection props={props} health={health} />
+              <LogPersistenceSection props={props} health={health} />
             </div>
             <PipelineSection props={props} />
           </div>
