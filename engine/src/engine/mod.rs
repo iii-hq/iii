@@ -12924,7 +12924,7 @@ mod tests {
 
     fn fixture_frame(name: &str) -> Message {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../sdk/fixtures/protocol/observe")
+            .join("../../sdk/fixtures/protocol/observe")
             .join(format!("{name}.json"));
         serde_json::from_str(&std::fs::read_to_string(path).expect("fixture")).expect(name)
     }

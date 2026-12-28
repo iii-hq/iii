@@ -351,7 +351,7 @@ impl Worker for WorkerManager {
         let marker = listener
             .local_addr()
             .ok()
-            .and_then(|local| iii_compose::ps::announce_engine(&format!("ws://{local}")));
+            .and_then(|local| iii_compose_base::running::announce_engine(&format!("ws://{local}")));
 
         let app = worker_router(state);
 

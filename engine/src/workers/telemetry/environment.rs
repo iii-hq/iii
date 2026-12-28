@@ -487,7 +487,7 @@ fn detect_timezone() -> String {
 
 /// The CI runner check lives in compose, which tells the registry that an
 /// install comes from CI; telemetry turns itself off on the same list.
-pub use iii_compose::ci::{CI_ENV_VARS, is_ci_environment};
+pub use iii_compose_base::ci::{CI_ENV_VARS, is_ci_environment};
 
 /// True when `III_TELEMETRY_ENABLED` is set to a value that reads as off.
 /// Accepts `false`, `0`, `no`, or `off` case-insensitively, ignoring

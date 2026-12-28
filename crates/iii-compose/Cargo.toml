@@ -10,6 +10,8 @@ name = "iii_compose"
 path = "src/lib.rs"
 
 [dependencies]
+# What the engine uses too.
+iii-compose-base = { path = "../iii-compose-base" }
 jiff = "0.2.43"
 clap = { workspace = true }
 serde = { workspace = true }

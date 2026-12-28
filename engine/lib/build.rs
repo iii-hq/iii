@@ -5,7 +5,7 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
 
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let ui_dir = manifest_dir.join("src/workers/observability/ui");
+    let ui_dir = manifest_dir.join("../src/workers/observability/ui");
     let dist_dir = ui_dir.join("dist");
     let assets = [dist_dir.join("page.js"), dist_dir.join("styles.css")];
 
@@ -19,7 +19,7 @@ fn main() {
     ] {
         println!("cargo:rerun-if-changed={}", ui_dir.join(path).display());
     }
-    println!("cargo:rerun-if-changed=../pnpm-lock.yaml");
+    println!("cargo:rerun-if-changed=../../pnpm-lock.yaml");
 
     let assets_available = assets.iter().all(|asset| asset.exists());
 

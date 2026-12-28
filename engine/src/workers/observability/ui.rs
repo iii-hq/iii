@@ -34,11 +34,11 @@ pub const STYLES_OBSERVER_ID: &str = "iii-observability::ui-styles";
 
 const PAGE_JS: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/src/workers/observability/ui/dist/page.js"
+    "/../src/workers/observability/ui/dist/page.js"
 ));
 const STYLES_CSS: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/src/workers/observability/ui/dist/styles.css"
+    "/../src/workers/observability/ui/dist/styles.css"
 ));
 
 /// Register the content function that serves both Console assets.

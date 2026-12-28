@@ -1100,7 +1100,7 @@ mod tests {
     #[test]
     fn redacts_url_credentials_from_the_shared_vectors() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../sdk/fixtures/redaction/url-credentials.json");
+            .join("../../sdk/fixtures/redaction/url-credentials.json");
         let text = std::fs::read_to_string(&path).unwrap();
         let vectors: serde_json::Value = serde_json::from_str(&text).unwrap();
         let cases = vectors["cases"].as_array().unwrap();

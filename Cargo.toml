@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
   "engine",
+  "engine/lib",
   "engine/function-macros",
   "sdk/packages/rust/iii",
   "sdk/packages/rust/macros",
@@ -10,6 +11,7 @@ members = [
   "sdk/packages/rust/helpers",
   "crates/iii-clap-docs",
   "crates/iii-compose",
+  "crates/iii-compose-base",
   "crates/iii-registry",
   "crates/iii-filter",
   "crates/iii-fx-coverage",

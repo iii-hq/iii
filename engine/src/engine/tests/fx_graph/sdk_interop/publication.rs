@@ -14,7 +14,7 @@ use crate::{
 pub(super) fn fixture() -> Value {
     serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../sdk/fixtures/fx/publication-v1.json"
+        "/../../sdk/fixtures/fx/publication-v1.json"
     )))
     .unwrap()
 }

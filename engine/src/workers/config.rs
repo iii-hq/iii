@@ -19,8 +19,8 @@ use serde_json::Value;
 
 use notify::Watcher;
 
-pub use iii_compose::config::CONFIGURABLE_ENGINE_WORKERS;
-use iii_compose::config::{engine_worker_type, valid_engine_worker_name};
+pub use iii_compose_base::engine_workers::CONFIGURABLE_ENGINE_WORKERS;
+use iii_compose_base::engine_workers::{engine_worker_type, valid_engine_worker_name};
 
 use super::{registry::WorkerRegistration, sandbox::config::SandboxRouterConfig, traits::Worker};
 use crate::engine::Engine;

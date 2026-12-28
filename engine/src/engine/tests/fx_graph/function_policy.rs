@@ -787,7 +787,7 @@ async fn delayed_prefixed_delivery_keeps_the_accepted_publication() {
     ensure_default_meter();
     let fixture: Value = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../sdk/fixtures/fx/publication-v1.json"
+        "/../../sdk/fixtures/fx/publication-v1.json"
     )))
     .unwrap();
     let ns = fixture["namespace"].as_str().unwrap();
