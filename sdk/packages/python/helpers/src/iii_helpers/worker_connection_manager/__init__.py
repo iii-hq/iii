@@ -54,14 +54,13 @@ class AuthResult(BaseModel):
             ``engine::workers::register``, matched exactly. ``None`` skips this check.
             Names that start with ``page:`` still need a grant here or in
             ``worker_name_prefixes``. An empty list allows no name: a registration that
-            names a worker is refused with ``WORKER_NAME_FORBIDDEN``. Engines without this
-            field ignore it and allow any name: every release and prerelease published so
-            far, 0.28.1 included. Enforcement starts with the first release that includes it.
+            names a worker is refused with ``WORKER_NAME_FORBIDDEN``. Engines from before
+            this field, prereleases included, ignore it and allow any name.
         worker_name_prefixes: Literal, case-sensitive prefixes. The worker name must start
             with one of them. ``None`` skips this check. An empty list allows no name, and an
             empty prefix matches nothing. If ``worker_names`` is also set, the name must match
             both. A name that starts with ``page:`` needs a prefix that also starts with
-            ``page:``. Engines through 0.28.1 ignore this field.
+            ``page:``. Engines from before this field, prereleases included, ignore it.
         context: Arbitrary context forwarded to the middleware function on every invocation.
     """
 
@@ -101,9 +100,8 @@ class AuthResult(BaseModel):
             "matched exactly. ``None`` skips this check. Names that start with ``page:`` still "
             "need a grant here or in ``worker_name_prefixes``. An empty list allows no name: a "
             "registration that names a worker is refused with ``WORKER_NAME_FORBIDDEN``. "
-            "Engines without this field ignore it and allow any name: every release and "
-            "prerelease published so far, 0.28.1 included. Enforcement starts with the "
-            "first release that includes it."
+            "Engines from before this field, prereleases included, ignore it and allow "
+            "any name."
         ),
     )
     worker_name_prefixes: list[str] | None = Field(
@@ -113,7 +111,7 @@ class AuthResult(BaseModel):
             "``None`` skips this check. An empty list allows no name, and an empty prefix "
             "matches nothing. If ``worker_names`` is also set, the name must match both. A name "
             "that starts with ``page:`` needs a prefix that also starts with ``page:``. "
-            "Engines through 0.28.1 ignore this field."
+            "Engines from before this field, prereleases included, ignore it."
         ),
     )
     context: dict[str, Any] = Field(

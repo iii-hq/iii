@@ -25,11 +25,13 @@ are mounted on every listener at `/ws/channels/{channel_id}`.
 
 ## Boundaries
 
-- Grant a `page:` name explicitly by exact name or a prefix starting with `page:`, such as `page:todos:`. A listener without an auth function cannot grant one. Engines through 0.28.1 ignore both lists and leave `page:` unreserved. Connect pages directly to the granting engine listener. The documented `rbac-proxy` setup uses an upstream listener without `rbac`, so it cannot preserve a `page:` name. For other names, check the proxy's own naming rules.
+- Grant a `page:` name explicitly by exact name or a prefix starting with `page:`, such as `page:todos:`. A listener without an auth function cannot grant one. Connect pages directly to the granting engine listener: the documented `rbac-proxy` setup uses an upstream listener without `rbac`, so it cannot preserve a `page:` name.
+- Engine releases and prereleases from before `worker_names` and `worker_name_prefixes` ignore them, allow any name and leave `page:` unreserved. If `rbac-proxy` authenticates workers, verify that the proxy itself enforces the lists before relying on them.
 - The infrastructure carve-out (`engine::channels::create`, `engine::workers::register`, `engine::log::*`, `engine::baggage::*`) is always allowed on RBAC listeners regardless of `expose_functions`. Adding one of those IDs to `forbidden_functions` denies it but logs a warning — workers may behave unpredictably (broken setup, lost logs, missing context).
 - The engine port must remain internal. Only `rbac-proxy` or an RBAC-protected `#instance` listener may face an external network.
 - The middleware is **not** a pre-handler — it must invoke the target function itself (typically via `iii.call`) and return its result. Returning early without invoking simply skips the call.
 - `forbidden_functions` from the auth result wins over both `allowed_functions` and `expose_functions`. There is no way for a session to override an operator's deny list.
+- Host the auth function, the middleware and the registration hooks on workers that connect through a listener without `rbac`. The engine refuses their ids to every session of a listener with `rbac`.
 - Registration hooks return mapped fields or **throw** to deny. Omitted result fields keep their original values; returning `{}` is a no-op (allow as-is).
 - Functions and observers registered through an RBAC session are scoped to that session: its functions are removed on disconnect, and its observers are disposed when it does not reconnect within `observers.observer_grace_ms`.
 
@@ -89,7 +91,7 @@ iii.registerFunction(
 
 ## Middleware function
 
-Runs on every invocation through this listener. Receives `MiddlewareFunctionInput { function_id, payload, action, context }`. Must call the target function itself.
+Runs on every invocation through this listener, and on every activation of an observer its workers create whose target another worker hosts. Receives `MiddlewareFunctionInput { function_id, payload, action, context }`. Must call the target function itself.
 
 ```typescript
 import type { MiddlewareFunctionInput } from 'iii-sdk'

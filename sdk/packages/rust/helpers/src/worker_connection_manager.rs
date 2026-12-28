@@ -61,17 +61,16 @@ pub struct AuthResult {
     /// Names that start with `page:` still need a grant here or in
     /// [`AuthResult::worker_name_prefixes`]. An empty list allows no name: a
     /// registration that names a worker is refused with
-    /// `WORKER_NAME_FORBIDDEN`. Engines without this field ignore it and allow
-    /// any name: every release and prerelease published so far, 0.28.1
-    /// included. Enforcement starts with the first release that includes it.
+    /// `WORKER_NAME_FORBIDDEN`. Engines from before this field, prereleases
+    /// included, ignore it and allow any name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_names: Option<Vec<String>>,
     /// Literal, case-sensitive prefixes. The worker name must start with one of
     /// them. `None` skips this check. An empty list allows no name, and an
     /// empty prefix matches nothing. If [`AuthResult::worker_names`] is also
     /// set, the name must match both. A name that starts with `page:` needs a
-    /// prefix that also starts with `page:`. Engines through 0.28.1 ignore
-    /// this field.
+    /// prefix that also starts with `page:`. Engines from before this
+    /// field, prereleases included, ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_name_prefixes: Option<Vec<String>>,
 }

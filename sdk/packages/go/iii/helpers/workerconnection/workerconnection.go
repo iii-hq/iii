@@ -73,16 +73,15 @@ type AuthResult struct {
 	// skips this check. Names that start with page: still need a grant here or in
 	// WorkerNamePrefixes. A pointer to an empty list, nil or not, sends [] and allows no
 	// name, so a lookup that finds nothing refuses every name. The engine rejects every
-	// named registration in that case with WORKER_NAME_FORBIDDEN. Engines without this
-	// field ignore it and allow any name: every release and prerelease published so
-	// far, 0.28.1 included. Enforcement starts with the first release that includes it.
+	// named registration in that case with WORKER_NAME_FORBIDDEN. Engines from before
+	// this field, prereleases included, ignore it and allow any name.
 	WorkerNames *WorkerNames `json:"worker_names,omitzero"`
 	// WorkerNamePrefixes lists literal, case-sensitive prefixes. The worker name must
 	// start with one of them. A nil pointer omits the field and skips this check. A
 	// pointer to an empty list, nil or not, sends [] and allows no name. An empty prefix
 	// matches nothing. If WorkerNames is also set, the name must match both. A name that
-	// starts with page: needs a prefix that also starts with page:. Engines through
-	// 0.28.1 ignore this field.
+	// starts with page: needs a prefix that also starts with page:. Engines from
+	// before this field, prereleases included, ignore it.
 	WorkerNamePrefixes *WorkerNamePrefixes `json:"worker_name_prefixes,omitzero"`
 }
 

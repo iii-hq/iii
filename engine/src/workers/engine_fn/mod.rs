@@ -381,7 +381,7 @@ pub struct RegisterWorkerResult {
     pub success: bool,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct RegisterWorkerInput {
     /// Caller-supplied identifier of the connecting worker.
     #[serde(rename = "_caller_worker_id")]
@@ -418,25 +418,6 @@ pub struct RegisterWorkerInput {
     /// of failing the registration.
     #[serde(default, deserialize_with = "crate::protocol::deserialize_features")]
     pub features: Vec<String>,
-}
-
-impl RegisterWorkerInput {
-    /// `data` of an `engine::workers::register` call as an object, when it
-    /// came as a positional array.
-    ///
-    /// The input's decoder also takes an array (the fields in declaration
-    /// order, so the name is at index 3). The engine reads the call as the
-    /// object from the moment it arrives, so the session's grant check, the
-    /// caller id stamp and this handler all read the same fields, whichever
-    /// form the worker sent. `None` leaves `data` as it is: an object
-    /// already, or an input the decoder refuses, which registers nothing.
-    pub(crate) fn object_form(data: &Value) -> Option<Value> {
-        if !data.is_array() {
-            return None;
-        }
-        let input: Self = serde_json::from_value(data.clone()).ok()?;
-        serde_json::to_value(input).ok()
-    }
 }
 
 // ── Worker ──────────────────────────────────────────────────────────────
@@ -1520,12 +1501,34 @@ impl EngineFunctionsWorker {
             });
         }
 
+        // A connection announces itself. An observer's activation carries what
+        // the observed call held, so it speaks for no connection.
+        if crate::observer::InvocationCtx::current().is_some_and(|ctx| ctx.activation.is_some()) {
+            return FunctionResult::Failure(ErrorBody::new(
+                crate::protocol::FORBIDDEN,
+                "an observer cannot announce a worker",
+            ));
+        }
+
         let declared = crate::protocol::effective_namespace(&input.namespace).to_string();
+        let uuid = uuid::Uuid::parse_str(&worker_id).ok();
+
+        // The engine checks this where the call arrives and closes the
+        // connection. Checked here too, for every other way to this function,
+        // and before the call has any effect.
+        if let Some(worker) = uuid.and_then(|id| self.engine.worker_registry.get_worker(&id))
+            && let Some(session) = &worker.session
+            && let Some((_, refusal)) = session.register_refusal(&serde_json::json!({
+                "namespace": declared,
+                "name": input.name,
+            }))
+        {
+            return FunctionResult::Failure(ErrorBody::new(crate::protocol::FORBIDDEN, refusal));
+        }
 
         // From here this call fixes the namespace: the grace timer must not
         // drain into `default` (or race the claim below) meanwhile. Cancelled
         // before the namespace is read, so a timer that won first is seen.
-        let uuid = uuid::Uuid::parse_str(&worker_id).ok();
         if let Some(uuid) = uuid {
             self.engine.cancel_namespace_grace_timer(&uuid);
         }
@@ -1759,36 +1762,6 @@ mod tests {
         assert_eq!(telemetry.language.as_deref(), Some("en-US"));
         assert_eq!(telemetry.project_name.as_deref(), Some("my-project"));
         assert_eq!(telemetry.framework.as_deref(), Some("express"));
-    }
-
-    /// A positional register reads as the object with the same fields; an
-    /// object, or an array the decoder refuses, is left as it is.
-    #[test]
-    fn register_worker_input_object_form_reads_a_positional_array() {
-        let id = "550e8400-e29b-41d4-a716-446655440000";
-        let object = RegisterWorkerInput::object_form(&serde_json::json!([
-            id,
-            "node",
-            "1.0.0",
-            "ops",
-            null,
-            null,
-            null,
-            null,
-            null,
-            "orders",
-            ["observe.v1"]
-        ]))
-        .expect("an array the decoder takes");
-        assert_eq!(object["_caller_worker_id"], id);
-        assert_eq!(object["name"], "ops");
-        assert_eq!(object["namespace"], "orders");
-        assert_eq!(object["features"], serde_json::json!(["observe.v1"]));
-        let input: RegisterWorkerInput = serde_json::from_value(object).expect("round trip");
-        assert_eq!(input.name.as_deref(), Some("ops"));
-
-        assert!(RegisterWorkerInput::object_form(&serde_json::json!({ "name": "ops" })).is_none());
-        assert!(RegisterWorkerInput::object_form(&serde_json::json!(["only", 1])).is_none());
     }
 
     #[test]
@@ -2291,6 +2264,157 @@ mod tests {
                 .get(crate::protocol::DEFAULT_NAMESPACE, "orders::create")
                 .is_none()
         );
+    }
+
+    /// A connection scoped to `orders`, with one function waiting for its
+    /// namespace. `worker_names` are the names it may hold; `None` sets no list.
+    async fn scoped_connection(
+        engine: &Arc<Engine>,
+        worker_names: Option<Vec<String>>,
+    ) -> crate::worker_connections::WorkerConnection {
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let session = Session {
+            engine: engine.clone(),
+            config: Arc::new(crate::workers::worker::WorkerManagerConfig::default()),
+            ip_address: "127.0.0.1".to_string(),
+            session_id: uuid::Uuid::new_v4(),
+            namespaces: HashMap::from([("orders".to_string(), vec!["*".to_string()])]),
+            allowed_functions: vec![],
+            forbidden_functions: vec![],
+            allow_function_registration: true,
+            context: serde_json::json!({}),
+            function_registration_prefix: None,
+            worker_names,
+            worker_name_prefixes: None,
+        };
+        let worker = crate::worker_connections::WorkerConnection::with_session(tx, session);
+        engine.worker_registry.register_worker(worker.clone());
+        engine.begin_namespace_resolution(&worker);
+        engine
+            .router_msg(
+                &worker,
+                &crate::protocol::Message::RegisterFunction {
+                    id: "orders::create".to_string(),
+                    description: None,
+                    request_format: None,
+                    response_format: None,
+                    metadata: None,
+                    invocation: None,
+                    args_format: None,
+                    private: false,
+                    observable: true,
+                    observe: None,
+                },
+            )
+            .await
+            .expect("buffer register");
+        worker
+    }
+
+    /// Whatever brings the announce here, a scoped connection gets no
+    /// namespace outside its scope, and can still declare its own.
+    #[tokio::test]
+    async fn register_worker_refuses_a_namespace_outside_the_sessions_scope() {
+        let (engine, module) = setup_engine_and_module();
+        let worker = scoped_connection(&engine, None).await;
+
+        for namespace in [None, Some("billing".to_string())] {
+            let result = module
+                .register_worker(register_worker_input_with_namespace(
+                    &worker.id.to_string(),
+                    namespace,
+                ))
+                .await;
+            let FunctionResult::Failure(error) = result else {
+                panic!("a namespace outside the scope was accepted");
+            };
+            assert_eq!(error.code, crate::protocol::FORBIDDEN);
+        }
+        assert!(engine.already_fixed_namespace(&worker.id).is_none());
+
+        module
+            .register_worker(register_worker_input_with_namespace(
+                &worker.id.to_string(),
+                Some("orders".to_string()),
+            ))
+            .await;
+        assert!(engine.functions.get("orders", "orders::create").is_some());
+    }
+
+    /// As above, for a worker name the session may not hold.
+    #[tokio::test]
+    async fn register_worker_refuses_a_name_the_session_may_not_hold() {
+        let (engine, module) = setup_engine_and_module();
+        let worker = scoped_connection(&engine, Some(vec!["billing".to_string()])).await;
+        let input = |name: &str| {
+            let mut input = register_worker_input_with_namespace(
+                &worker.id.to_string(),
+                Some("orders".to_string()),
+            );
+            input.name = Some(name.to_string());
+            input
+        };
+
+        let FunctionResult::Failure(error) = module.register_worker(input("ops")).await else {
+            panic!("a name outside the list was accepted");
+        };
+        assert_eq!(error.code, crate::protocol::FORBIDDEN);
+        assert!(engine.worker_registry.get_worker_name(&worker.id).is_none());
+        assert!(engine.already_fixed_namespace(&worker.id).is_none());
+
+        module.register_worker(input("billing")).await;
+        assert_eq!(
+            engine
+                .worker_registry
+                .get_worker_name(&worker.id)
+                .as_deref(),
+            Some("billing")
+        );
+    }
+
+    /// As above, for a reserved `page:` name without a grant.
+    #[tokio::test]
+    async fn register_worker_refuses_a_page_name_without_a_grant() {
+        let (engine, module) = setup_engine_and_module();
+        let worker = scoped_connection(&engine, None).await;
+        let mut input = register_worker_input_with_namespace(
+            &worker.id.to_string(),
+            Some("orders".to_string()),
+        );
+        input.name = Some("page:todos:1".to_string());
+
+        let FunctionResult::Failure(error) = module.register_worker(input).await else {
+            panic!("a page name without a grant was accepted");
+        };
+        assert_eq!(error.code, crate::protocol::FORBIDDEN);
+        assert!(engine.worker_registry.get_worker_name(&worker.id).is_none());
+        assert!(engine.already_fixed_namespace(&worker.id).is_none());
+    }
+
+    #[tokio::test]
+    async fn an_observer_activation_announces_no_worker() {
+        use crate::observer::InvocationCtx;
+        let (engine, module) = setup_engine_and_module();
+        let worker = scoped_connection(&engine, None).await;
+
+        let ctx = InvocationCtx::activation(
+            crate::protocol::Caller::default(),
+            1,
+            crate::protocol::Activation {
+                observer_id: "obs".to_string(),
+                activation_id: Some("act".to_string()),
+            },
+        );
+        let announce = module.register_worker(register_worker_input_with_namespace(
+            &worker.id.to_string(),
+            Some("orders".to_string()),
+        ));
+        let result = InvocationCtx::scope(Arc::new(ctx), announce).await;
+        let FunctionResult::Failure(error) = result else {
+            panic!("an activation announced a worker");
+        };
+        assert_eq!(error.code, crate::protocol::FORBIDDEN);
+        assert!(engine.already_fixed_namespace(&worker.id).is_none());
     }
 
     /// A legacy connection that already published functions in `default` must

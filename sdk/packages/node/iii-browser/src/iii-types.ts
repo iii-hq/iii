@@ -417,9 +417,8 @@ export type AuthResult = {
    * matched exactly. Omit the field or return `null` to skip this check. Names
    * that start with `page:` still need a grant here or in `worker_name_prefixes`.
    * An empty list rejects every named registration with `WORKER_NAME_FORBIDDEN`.
-   * Engines without this field ignore it and allow any name: every release and
-   * prerelease published so far, 0.28.1 included. Enforcement starts with the
-   * first release that includes it.
+   * Engines from before this field, prereleases included, ignore it and allow
+   * any name.
    */
   worker_names?: string[] | null
   /**
@@ -427,7 +426,8 @@ export type AuthResult = {
    * them. Omit the field or return `null` to skip this check. An empty list
    * allows no name, and an empty prefix matches nothing. If `worker_names` is
    * also set, the name must match both. A name that starts with `page:` needs a
-   * prefix that also starts with `page:`. Engines through 0.28.1 ignore this field.
+   * prefix that also starts with `page:`. Engines from before this field,
+   * prereleases included, ignore it.
    */
   worker_name_prefixes?: string[] | null
 }
