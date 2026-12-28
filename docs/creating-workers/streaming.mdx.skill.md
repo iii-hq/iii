@@ -807,6 +807,9 @@ A large message crosses the connection in WebSocket frames:
 
 Fragments do not change the function APIs.
 
+A listener can accept less than 64 MiB from its workers: set `max_message_bytes` on it. See
+[Worker manager](worker-manager#drop-silent-sessions-hand-names-over-and-limit-messages).
+
 ### Receive limit of a worker
 
 Before the engine sends a message to a worker, it compares the size of the message with the receive
@@ -831,8 +834,9 @@ For the rules that apply to older SDKs and older engines, see
 - The Rust, Node, Python, and Go SDKs do not send a message over **64 MiB**. The SDK refuses the
   message with the error `payload_too_large`, and the error message links to this section. The
   browser SDK does the same over **16 MiB**.
-- The engine drops a message over **64 MiB** that a worker sends. The connection stays open, and the
-  other calls on the connection continue. For a call, the worker that sent the call gets
+- The engine drops a message over **64 MiB**, or over the listener's `max_message_bytes`, that a
+  worker sends. The connection stays open, and the other calls on the connection continue. For a
+  call, the worker that sent the call gets
   `payload_too_large` as the result. For a result, the caller that waits for the result gets
   `payload_too_large`. The engine cannot answer other messages, such as a call that expects no
   result, so it logs them.
