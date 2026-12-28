@@ -20,6 +20,7 @@ pub mod observer;
 pub mod protocol;
 pub mod services;
 pub mod telemetry;
+mod thread_safe;
 pub mod timestamps;
 pub(crate) mod update_ops;
 pub mod version;

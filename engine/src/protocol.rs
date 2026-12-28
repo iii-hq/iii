@@ -1444,6 +1444,135 @@ impl<'de> Deserialize<'de> for RawItems {
     }
 }
 
+/// Reads the `type` of a frame that does not start with it: Python writes it
+/// last and Go sorts the keys.
+#[derive(Deserialize)]
+struct FrameTag<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: std::borrow::Cow<'a, str>,
+}
+
+/// [`Message::InvokeFunction`]'s fields, read straight off a frame's text.
+///
+/// `deny_unknown_fields` keeps the two decoders alike: a field this struct
+/// does not name is left to `Message`, which checks a value it ignores more
+/// strictly than serde_json skips one.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InvokeFunctionFrame {
+    #[serde(rename = "type")]
+    _kind: serde::de::IgnoredAny,
+    #[serde(default, deserialize_with = "crate::fx::context::FxReference::present")]
+    fx_context: Option<crate::fx::context::FxReference>,
+    #[serde(default)]
+    invocation_id: Option<Uuid>,
+    function_id: String,
+    data: Value,
+    traceparent: Option<String>,
+    baggage: Option<String>,
+    action: Option<CallAction>,
+    #[serde(default)]
+    metadata: Option<std::sync::Arc<Value>>,
+    #[serde(default)]
+    namespace: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_lenient")]
+    caller: Option<Box<Caller>>,
+    #[serde(default, deserialize_with = "deserialize_lenient")]
+    observe_depth: Option<u32>,
+    #[serde(default, deserialize_with = "deserialize_lenient")]
+    activation: Option<Activation>,
+    #[serde(default, deserialize_with = "deserialize_publication_id")]
+    publication_id: Option<Uuid>,
+}
+
+/// [`Message::InvocationResult`]'s fields, as [`InvokeFunctionFrame`] is for
+/// a call.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InvocationResultFrame {
+    #[serde(rename = "type")]
+    _kind: serde::de::IgnoredAny,
+    invocation_id: Uuid,
+    function_id: String,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    result: Option<Value>,
+    error: Option<ErrorBody>,
+    traceparent: Option<String>,
+    baggage: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_matched")]
+    matched: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_only_true")]
+    delivered: bool,
+}
+
+/// A frame of a call or a report of calls, decoded in one pass.
+///
+/// `Message` is tagged by a field inside the object, so serde first buffers
+/// the whole frame, payload included, as a tree of its own and then decodes
+/// that tree. Knowing the type first, the frame decodes straight into its
+/// fields. `None` leaves the frame to `Message`: another type, or one this
+/// pass does not take, for the same result or the same error.
+///
+/// An `invocationsobserved` frame whose `type` is not its first field comes
+/// here too, and is read by the pass [`Message::from_frame`] uses for one.
+fn hot_frame(text: &str) -> Option<Message> {
+    const INVOKE: &str = "invokefunction";
+    const RESULT: &str = "invocationresult";
+    const OBSERVED: &str = "invocationsobserved";
+
+    let object = text.trim_ascii_start();
+    if !object.starts_with('{') {
+        return None;
+    }
+    let tag;
+    let kind = match object.strip_prefix(r#"{"type":""#) {
+        // An escape in it matches neither type, and goes to `Message`.
+        Some(rest) => rest.split_once('"')?.0,
+        None => {
+            tag = serde_json::from_str::<FrameTag>(text).ok()?;
+            &*tag.kind
+        }
+    };
+    match kind {
+        INVOKE => {
+            let frame: InvokeFunctionFrame = serde_json::from_str(text).ok()?;
+            Some(Message::InvokeFunction {
+                fx_context: frame.fx_context,
+                invocation_id: frame.invocation_id,
+                function_id: frame.function_id,
+                data: frame.data,
+                traceparent: frame.traceparent,
+                baggage: frame.baggage,
+                action: frame.action,
+                metadata: frame.metadata,
+                namespace: frame.namespace,
+                caller: frame.caller,
+                observe_depth: frame.observe_depth,
+                activation: frame.activation,
+                publication_id: frame.publication_id,
+            })
+        }
+        RESULT => {
+            let frame: InvocationResultFrame = serde_json::from_str(text).ok()?;
+            Some(Message::InvocationResult {
+                invocation_id: frame.invocation_id,
+                function_id: frame.function_id,
+                result: frame.result,
+                error: frame.error,
+                traceparent: frame.traceparent,
+                baggage: frame.baggage,
+                matched: frame.matched,
+                delivered: frame.delivered,
+            })
+        }
+        OBSERVED => {
+            let ObservedFrame(items) = serde_json::from_str(text).ok()?;
+            Some(Message::InvocationsObserved { items })
+        }
+        _ => None,
+    }
+}
+
 impl Message {
     /// Decodes a frame a worker sent, as `serde_json::from_str::<Message>`
     /// does. An `invocationsobserved` frame written as the SDKs write it
@@ -1452,23 +1581,27 @@ impl Message {
     /// buffers the whole frame as a tree, which is then decoded again into
     /// values. What that pass does not take (a field given twice, malformed
     /// JSON) decodes as any other frame does, to the same result.
+    ///
+    /// The two frames of a call, `invokefunction` and `invocationresult`, are
+    /// read in one pass as well (see [`hot_frame`]).
     pub fn from_frame(text: &str) -> serde_json::Result<Message> {
         if text.as_bytes().starts_with(OBSERVED_FRAME_HEAD)
             && let Ok(ObservedFrame(items)) = serde_json::from_str(text)
         {
             return Ok(Message::InvocationsObserved { items });
         }
+        if let Some(message) = hot_frame(text) {
+            return Ok(message);
+        }
         serde_json::from_str(text)
     }
 
     /// [`Message::from_frame`] for a binary frame.
     pub fn from_frame_bytes(bytes: &[u8]) -> serde_json::Result<Message> {
-        if bytes.starts_with(OBSERVED_FRAME_HEAD)
-            && let Ok(text) = std::str::from_utf8(bytes)
-        {
-            return Self::from_frame(text);
+        match std::str::from_utf8(bytes) {
+            Ok(text) => Self::from_frame(text),
+            Err(_) => serde_json::from_slice(bytes),
         }
-        serde_json::from_slice(bytes)
     }
 }
 
@@ -2731,6 +2864,137 @@ mod tests {
             panic!("expected InvocationsObserved");
         };
         assert_eq!(binary, items);
+    }
+
+    /// The one-pass decoder of a call's frames gives what `Message` gives:
+    /// every field, every leniency and every error, whatever order the SDK
+    /// writes the keys in.
+    #[test]
+    fn a_call_frame_reads_alike_through_from_frame() {
+        const ID: &str = "7b0c0a1e-6b0a-4b8e-9c55-0f6d2f1f3a10";
+        let invoke = |fields: &str| {
+            format!(r#"{{"type":"invokefunction","function_id":"f","data":{{"n":1}},{fields}}}"#)
+        };
+        let result = |fields: &str| {
+            format!(
+                r#"{{"type":"invocationresult","invocation_id":"{ID}","function_id":"f",{fields}}}"#
+            )
+        };
+        let deep = format!("{}1{}", "[".repeat(126), "]".repeat(126));
+        let mut frames = vec![
+            r#"{"type":"invokefunction","function_id":"f","data":null}"#.to_string(),
+            // Python writes `type` last, Go sorts the keys.
+            format!(
+                r#"{{"invocation_id":"{ID}","data":[1,2.5],"function_id":"f","type":"invokefunction"}}"#
+            ),
+            format!(
+                r#"{{"function_id":"f","invocation_id":"{ID}","result":{{"a":1}},"type":"invocationresult"}}"#
+            ),
+            r#" { "type" : "invokefunction" , "function_id" : "f" , "data" : 1 } "#.to_string(),
+            r#"{"\u0074ype":"invokefunction","function_id":"f","data":1}"#.to_string(),
+            r#"{"type":"invoke\u0066unction","function_id":"f","data":1}"#.to_string(),
+            // Refused, or read by position.
+            r#"{"type":"invokefunction","data":1}"#.to_string(),
+            r#"{"type":"invokefunction","function_id":"f"}"#.to_string(),
+            r#"{"type":"invokefunction","function_id":"f","data":1"#.to_string(),
+            r#"{"type":"invokefunction","function_id":"f","data":1} trailing"#.to_string(),
+            r#"{"type":"invokefunction","type":"invokefunction","function_id":"f","data":1}"#
+                .to_string(),
+            r#"{"function_id":"f","data":1}"#.to_string(),
+            r#"{"type":7,"function_id":"f","data":1}"#.to_string(),
+            r#"{"type":"nope","function_id":"f","data":1}"#.to_string(),
+            r#"["ping"]"#.to_string(),
+            "null".to_string(),
+            String::new(),
+        ];
+        frames.extend(
+            [
+                format!(r#""invocation_id":"{ID}""#).as_str(),
+                r#""invocation_id":null"#,
+                r#""invocation_id":"nope""#,
+                r#""function_id":"g""#,
+                r#""data":{"again":true}"#,
+                r#""traceparent":"00-ab","baggage":"k=v""#,
+                r#""traceparent":null,"baggage":null"#,
+                r#""traceparent":7"#,
+                r#""action":{"type":"void"}"#,
+                r#""action":{"type":"enqueue","queue":"q"}"#,
+                r#""action":{"type":"nope"}"#,
+                r#""action":null"#,
+                r#""metadata":{"b":1,"a":2,"a":3}"#,
+                r#""metadata":null"#,
+                r#""namespace":"ns""#,
+                r#""namespace":7"#,
+                r#""caller":{"worker_name":"w","function_id":"g"}"#,
+                r#""caller":"w""#,
+                r#""caller":null"#,
+                r#""observe_depth":3"#,
+                r#""observe_depth":-1"#,
+                r#""observe_depth":1.0"#,
+                r#""activation":{"observer_id":"o-1"}"#,
+                r#""activation":7"#,
+                format!(r#""publication_id":"{ID}""#).as_str(),
+                r#""publication_id":null"#,
+                r#""publication_id":"7B0C0A1E-6B0A-4B8E-9C55-0F6D2F1F3A10""#,
+                r#""fx_context":null"#,
+                r#""fx_context":"nope""#,
+                r#""unknown":{"x":[1]}"#,
+                // Values serde_json refuses to decode but would skip.
+                r#""unknown":1e999"#,
+                r#""unknown":"\ud800""#,
+                format!(r#""metadata":{deep}"#).as_str(),
+                format!(r#""metadata":[{deep}]"#).as_str(),
+                format!(r#""unknown":[{deep}]"#).as_str(),
+            ]
+            .map(invoke),
+        );
+        frames.extend(
+            [
+                r#""result":null"#,
+                r#""result":{"z":1,"a":18446744073709551615,"b":18446744073709551616}"#,
+                r#""result":1e999"#,
+                r#""result":1,"result":2"#,
+                r#""error":{"code":"E","message":"m","details":{"k":1},"extra":1}"#,
+                r#""error":{"code":"E"}"#,
+                r#""error":null"#,
+                r#""matched":null"#,
+                r#""matched":["o-1",7,"o-2"]"#,
+                r#""matched":"o-1""#,
+                r#""delivered":true"#,
+                r#""delivered":"yes""#,
+                r#""delivered":null"#,
+                r#""unknown":"\ud800""#,
+            ]
+            .map(result),
+        );
+        let mut one_pass = 0;
+        for frame in &frames {
+            one_pass += usize::from(super::hot_frame(frame).is_some());
+            let slow = serde_json::from_str::<Message>(frame);
+            for fast in [
+                Message::from_frame(frame),
+                Message::from_frame_bytes(frame.as_bytes()),
+            ] {
+                match (fast, &slow) {
+                    (Ok(fast), Ok(slow)) => {
+                        assert_eq!(format!("{fast:?}"), format!("{slow:?}"), "{frame}");
+                    }
+                    (Err(fast), Err(slow)) => {
+                        assert_eq!(fast.to_string(), slow.to_string(), "{frame}");
+                    }
+                    (fast, slow) => panic!("{frame}: {fast:?} / {slow:?}"),
+                }
+            }
+        }
+        assert!(one_pass > 25, "only {one_pass} frames took the one pass");
+        // Not UTF-8: refused as `Message` refuses it.
+        let bytes = b"{\"type\":\"invokefunction\",\"function_id\":\"\xff\",\"data\":1}";
+        assert_eq!(
+            Message::from_frame_bytes(bytes).unwrap_err().to_string(),
+            serde_json::from_slice::<Message>(bytes)
+                .unwrap_err()
+                .to_string()
+        );
     }
 
     #[test]

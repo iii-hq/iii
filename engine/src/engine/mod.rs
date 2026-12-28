@@ -693,6 +693,36 @@ pub struct Engine {
     pub fx_seal: Arc<crate::fx::seal::SealRegistry>,
 }
 
+crate::thread_safe::thread_safe!(Engine {
+    worker_registry,
+    runtime_workers,
+    functions,
+    service_registry,
+    invocations,
+    channel_manager,
+    observers,
+    configuration_listeners,
+    function_owners,
+    fx_graphs,
+    publication_gates,
+    publication_ids,
+    publication_revision,
+    #[cfg(test)]
+    pause_prepared_http,
+    #[cfg(test)]
+    pause_admitted_call,
+    #[cfg(test)]
+    pause_after_claim,
+    worker_name_owners,
+    worker_names_released,
+    namespace_states,
+    namespace_grace_tasks,
+    active_scope,
+    registration_namespace_grace_ms,
+    calls,
+    fx_seal,
+});
+
 fn invalid_invoke_namespace() -> ErrorBody {
     ErrorBody::new(
         crate::protocol::INVALID_NAMESPACE,

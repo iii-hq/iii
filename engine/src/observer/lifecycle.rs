@@ -965,6 +965,34 @@ pub struct Observer {
     engine_owned: bool,
 }
 
+crate::thread_safe::thread_safe!(Observer {
+    id,
+    function,
+    target,
+    spec,
+    args,
+    filter,
+    capture,
+    deliver,
+    metadata,
+    policy,
+    created_at_ms,
+    warnings,
+    status,
+    active,
+    fires,
+    counters,
+    input_reads,
+    flow,
+    timers,
+    timed,
+    seq,
+    member,
+    joined,
+    in_active_set,
+    engine_owned,
+});
+
 impl Drop for Observer {
     /// The drops the registry's export task has not sent to the metric yet.
     fn drop(&mut self) {

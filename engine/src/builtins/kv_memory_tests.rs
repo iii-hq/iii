@@ -6,6 +6,7 @@
 
 //! Regression coverage for shared snapshots and cancellation-safe persistence.
 use super::*;
+use indexmap::IndexMap;
 
 fn in_memory_store() -> BuiltinKvStore {
     BuiltinKvStore::new(None)
@@ -419,7 +420,7 @@ async fn stale_delete_marker_persists_repopulated_scope() {
     assert_eq!(persisted["live"], Value::Bool(true));
     let live: IndexMap<String, Value> = store.store.read().await["scope"]
         .iter()
-        .map(|(key, value)| (key.clone(), value.as_ref().clone()))
+        .map(|(key, value)| (key.to_string(), value.as_ref().clone()))
         .collect();
     assert_eq!(persisted, live);
     std::fs::remove_dir_all(dir).unwrap();
@@ -485,7 +486,7 @@ async fn stale_release_delete_marker_preserves_live_lock_scope() {
     assert!(persisted.contains_key("live"));
     let live: IndexMap<String, Value> = store.store.read().await["locks"]
         .iter()
-        .map(|(key, value)| (key.clone(), value.as_ref().clone()))
+        .map(|(key, value)| (key.to_string(), value.as_ref().clone()))
         .collect();
     assert_eq!(persisted, live);
     std::fs::remove_dir_all(dir).unwrap();

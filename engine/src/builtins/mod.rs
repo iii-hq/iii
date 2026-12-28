@@ -6,3 +6,4 @@
 
 pub mod kv;
 pub mod pubsub_lite;
+mod scope;

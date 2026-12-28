@@ -409,6 +409,24 @@ fn ws_roundtrip_benchmark(c: &mut Criterion) {
     }
     group.finish();
 
+    // Payloads with structure, as a query's rows are: most of what a call of
+    // this size costs the engine is reading them, not moving them.
+    let mut group = c.benchmark_group("ws_roundtrip_rows");
+    for rows in [100usize, 1_000] {
+        let payload = common::rows_payload(rows);
+        group.throughput(Throughput::Elements(rows as u64));
+        group.bench_with_input(BenchmarkId::from_parameter(rows), &payload, |b, payload| {
+            b.iter(|| {
+                rt.block_on(invoke_and_wait(
+                    &mut writer.borrow_mut(),
+                    &mut reader.borrow_mut(),
+                    payload,
+                ));
+            });
+        });
+    }
+    group.finish();
+
     rt.block_on(runtime.shutdown());
 }
 

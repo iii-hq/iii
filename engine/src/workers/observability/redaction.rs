@@ -780,21 +780,21 @@ struct ScannedString {
 fn scan_string(bytes: &[u8], start: usize) -> ScannedString {
     let mut escaped = false;
     let mut i = start + 1;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' => {
-                escaped = true;
-                i += 2;
-            }
-            b'"' => {
-                return ScannedString {
-                    end: i + 1,
-                    closed: true,
-                    escaped,
-                };
-            }
-            _ => i += 1,
+    // Most of a payload is string text: looked through a word at a time.
+    while let Some(at) = bytes
+        .get(i..)
+        .and_then(|rest| memchr::memchr2(b'"', b'\\', rest))
+    {
+        i += at;
+        if bytes[i] == b'"' {
+            return ScannedString {
+                end: i + 1,
+                closed: true,
+                escaped,
+            };
         }
+        escaped = true;
+        i += 2;
     }
     ScannedString {
         end: bytes.len(),

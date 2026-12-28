@@ -12,19 +12,18 @@ use std::{
     sync::Arc,
 };
 
-use indexmap::IndexMap;
-
 use iii_helpers::stream::{StreamDeleteResult, StreamSetResult, StreamUpdateResult, UpdateOp};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::RwLock;
 
+use super::scope::Scope;
+
 const KEY_FILE_EXTENSION: &str = "bin";
 
 // Immutable entries let persistence retain a consistent view without copying
 // each JSON tree. Public operations still return owned Values in insertion order.
-type Scope = IndexMap<String, Arc<Value>>;
 type Store = Arc<RwLock<HashMap<String, Scope>>>;
 
 /// Default persistence flush cadence (ms) for file-backed stores. Used when no
@@ -151,7 +150,7 @@ fn load_store_from_dir(dir: &Path) -> HashMap<String, Scope> {
 
 // The blocking flush owns all disk/CPU work. Keep the existing archive format
 // and temporary-file/rename contract, without an additional full binary buffer.
-fn persist_index_to_disk(dir: &Path, index: &str, value: &Scope) -> anyhow::Result<()> {
+fn persist_index_to_disk(dir: &Path, index: &str, value: &impl Serialize) -> anyhow::Result<()> {
     use std::io::Write;
     std::fs::create_dir_all(dir)?;
     let file_name = index_file_name(index);
@@ -425,7 +424,7 @@ impl BuiltinKvStore {
             let index_map = store.get_mut(&index);
 
             if let Some(index_map) = index_map {
-                let removed = index_map.shift_remove(&key);
+                let removed = index_map.remove(&key);
                 let dirty_op = if removed.is_some() {
                     if index_map.is_empty() {
                         Some(DirtyOp::Delete)
@@ -467,7 +466,7 @@ impl BuiltinKvStore {
 
         let acquired = {
             let mut store = self.store.write().await;
-            let index_map = store.entry(index.to_string()).or_insert_with(IndexMap::new);
+            let index_map = store.entry(index.to_string()).or_default();
 
             let can_acquire = match index_map.get(key) {
                 None => true,
@@ -510,7 +509,7 @@ impl BuiltinKvStore {
                 };
 
                 if should_remove {
-                    index_map.shift_remove(key);
+                    index_map.remove(key);
                     let dirty = if index_map.is_empty() {
                         Some(DirtyOp::Delete)
                     } else {
@@ -544,7 +543,7 @@ impl BuiltinKvStore {
         let mut store = self.store.write().await;
 
         // Automatically create index_map if it doesn't exist
-        let index_map = store.entry(index.clone()).or_insert_with(IndexMap::new);
+        let index_map = store.entry(index.clone()).or_default();
 
         // The update needs one mutable working copy. Keep the original entry
         // untouched until the operation completes, then move its value to the
@@ -599,6 +598,7 @@ impl BuiltinKvStore {
 #[cfg(test)]
 mod test {
     use iii_helpers::stream::UpdateOp;
+    use indexmap::IndexMap;
 
     use super::*;
 
