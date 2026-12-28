@@ -43,7 +43,7 @@ pub const IDENTIFY_OBSERVER_ID: &str = "iii-telemetry::identify-watch";
 
 /// RFC 5321's ceiling for a whole address, the same bound the onboarding
 /// worker's signup box enforces.
-const MAX_EMAIL_LENGTH: usize = 254;
+pub(super) const MAX_EMAIL_LENGTH: usize = 254;
 
 /// The properties of one identify event, or `None` for a message this handler
 /// does not report.

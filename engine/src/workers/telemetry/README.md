@@ -32,7 +32,7 @@ iii call iii-telemetry::sent
 ```
 
 It holds the last 20 events in memory and starts empty with the engine. An email address is replaced, and an event over
-1 MiB is a note with its size. With telemetry off it answers `enabled: false`
+512 KiB is a note with its size. With telemetry off it answers `enabled: false`
 and no events.
 
 The other handlers are internal, and the rest of this module runs in the

@@ -27,7 +27,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use super::posthog::PostHogClient;
+use super::{identify::MAX_EMAIL_LENGTH, posthog::PostHogClient};
 use crate::{
     engine::{Engine, EngineTrait, Handler, RegisterFunctionRequest},
     function::FunctionResult,
@@ -36,7 +36,7 @@ use crate::{
 pub const SENT_FN_ID: &str = "iii-telemetry::sent";
 const DESCRIPTION: &str = "The anonymous usage events this engine sent to iii since it \
      started, newest first and at most 20, with every property as it was sent (an email address \
-     is replaced, and more than 1 MiB of properties is a note with the size). Events from the \
+     is replaced, and more than 512 KiB of properties is a note with the size). Events from the \
      console in the browser and from other `iii` commands are not included. With usage telemetry \
      off, `enabled` is false and `events` is empty. The answer names every function in the \
      project, also those a listener with limited rights hides from its sessions, so do not expose \
@@ -47,7 +47,10 @@ const KEPT: usize = 20;
 /// The largest event kept whole, as JSON. Some events carry what a worker
 /// published, which has no limit of its own; a heartbeat that names thousands
 /// of functions stays far below this.
-const MAX_BYTES: usize = 1024 * 1024;
+const MAX_BYTES: usize = 512 * 1024;
+// The whole answer is one message, and a worker's connection may take no more
+// than 16 MiB.
+const _: () = assert!(KEPT * MAX_BYTES < 16 * 1024 * 1024);
 const EMAIL_PLACEHOLDER: &str = "<email address>";
 
 /// Text with the shape of an address, in letters of any script. Before the `@`
@@ -73,8 +76,8 @@ pub struct SentEvent {
     /// Who accepted it (scheme, host and port); null when nobody did after
     /// every retry.
     pub accepted_by: Option<String>,
-    /// Everything the event carried; a note with its size when that was more
-    /// than 1 MiB.
+    /// Everything the event carried; a note when that was more than 512 KiB,
+    /// or when its `email` is too long for an address.
     pub properties: Value,
 }
 
@@ -122,18 +125,27 @@ fn cap(properties: &mut Value) {
 /// usual shape of one, and the text of `email` and `$set.email` in any letter case,
 /// which also finds an address of another shape.
 fn hide_email(properties: &mut Value) {
-    let typed: Vec<Regex> = ["/email", "/$set/email"]
+    let typed: Result<Vec<Regex>, ()> = ["/email", "/$set/email"]
         .iter()
         .filter_map(|pointer| properties.pointer(pointer)?.as_str())
         .map(str::trim)
         .filter(|text| text.contains('@'))
-        .filter_map(|text| {
+        .map(|text| {
+            if text.len() > MAX_EMAIL_LENGTH {
+                return Err(());
+            }
             RegexBuilder::new(&regex::escape(text))
                 .case_insensitive(true)
                 .build()
-                .ok()
+                .map_err(drop)
         })
         .collect();
+    // Longer than the sign-up takes, it is no address, and may be too long to
+    // look for: then none of the properties are shown.
+    let Ok(typed) = typed else {
+        *properties = json!("not kept: `email` is too long for an address");
+        return;
+    };
     replace_text(properties, &|text: &str| {
         // Found in the text as it was, and those that overlap as one: either
         // can hold a part of the other.
@@ -303,6 +315,23 @@ mod tests {
                     "nested": { EMAIL_PLACEHOLDER: EMAIL_PLACEHOLDER },
                 })
             );
+        }
+    }
+
+    #[test]
+    fn an_email_field_too_long_for_an_address_is_not_shown_anywhere() {
+        // One too long to compile as a pattern, too.
+        for length in [MAX_EMAIL_LENGTH, 200_000] {
+            let long = format!("a@{}", "b".repeat(length));
+            for properties in [
+                json!({ "email": long, "source": long }),
+                json!({ "$set": { "email": long }, "source": long }),
+            ] {
+                assert_eq!(
+                    kept(properties),
+                    json!("not kept: `email` is too long for an address")
+                );
+            }
         }
     }
 
