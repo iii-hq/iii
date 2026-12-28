@@ -1292,4 +1292,74 @@ mod tests {
         assert_eq!(archive.status().archive, "healthy");
         archive.shutdown();
     }
+
+    /// How long answers take from an archive that is full by default limits.
+    /// `cargo test -p iii --release --lib -- full_archive_answers --ignored --nocapture`
+    #[test]
+    #[ignore = "writes more than 1 GiB"]
+    fn full_archive_answers() {
+        let directory = tempfile::tempdir().unwrap();
+        let (memory, archive) = start(directory.path(), 1000);
+        let text = "a line of about the length one has, with some detail. ".repeat(6);
+        let written = Instant::now();
+        const RECORDS: u64 = 1_500_000;
+        for index in 0..RECORDS {
+            let mut log = log(&text, now_ns());
+            log.trace_id = Some(format!("{:032x}", index / 10));
+            log.span_id = Some(format!("{index:016x}"));
+            log.attributes.insert("order".to_string(), json!(index));
+            memory.store(log);
+            if index % 2000 == 0 {
+                archive.flush().unwrap();
+            }
+        }
+        archive.flush().unwrap();
+        println!("{RECORDS} records written in {:?}", written.elapsed());
+
+        let trace = format!("{:032x}", (RECORDS - 5000) / 10);
+        let order = [vec!["order".to_string(), (RECORDS - 5000).to_string()]];
+        let none = LogsFilter::default();
+        for (name, filter) in [
+            ("newest", none),
+            (
+                "one trace",
+                LogsFilter {
+                    trace_id: Some(&trace),
+                    ..none
+                },
+            ),
+            (
+                "one service",
+                LogsFilter {
+                    service_name: Some("tes"),
+                    ..none
+                },
+            ),
+            (
+                "one attribute",
+                LogsFilter {
+                    attributes: Some(&order),
+                    ..none
+                },
+            ),
+            ("after a cursor", after(RECORDS - 5000)),
+        ] {
+            let started = Instant::now();
+            let page = archive
+                .page(&LogMatcher::new(&filter).unwrap(), 0, 1000)
+                .unwrap();
+            println!(
+                "{name}: {} of {} in {:?}",
+                page.logs.len(),
+                page.total,
+                started.elapsed()
+            );
+            assert!(page.total > 0, "{name}");
+        }
+        let status = archive.status();
+        println!("{} bytes on disk", status.physical_bytes);
+        assert!(status.physical_bytes <= status.max_disk_bytes);
+        assert!(archive.evicted().count > 0);
+        archive.shutdown();
+    }
 }
