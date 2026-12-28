@@ -88,8 +88,9 @@ that is there already stays as it is). The engine never replaces the key file:
   with a `data/` folder in it.
 - **In a container:** keep `data/` on a volume, or every new container is a new engine.
 
-An engine that can't write or read the file starts all the same, says so in its log, and answers
-without `engine`.
+An engine that can't write or read the file, or can't take other users' access from it, starts all
+the same, says so in its log, and answers without `engine`. So does one on a disk without hard links
+(exFAT).
 
 Anybody can repeat an id. To see that the engine with that id is there, have it sign a random value:
 
