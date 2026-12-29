@@ -394,8 +394,8 @@ Records the engine never stored (sampled out, or below `level`) are not counted.
 `log_storage` a restart empties the store and starts both again from zero. With it both live on,
 and when the engine before didn't end properly, or `log_storage` was switched off while it ran, they count
 one record more, for what may be missing; `sequence` then skips ahead, so that no number is given out
-twice. If the clock was set back in between, nobody can tell how far, and the store gets a new
-`store_id` instead.
+twice. If the clock is behind the last write by then, nobody can tell how far, and the store gets a new
+`store_id` as well.
 
 To read on from where you left off, pass `after`. Start at `after` 0, pass no `offset`, keep the
 same filters, and next time pass the `sequence` of the last record of the last answer you processed.
