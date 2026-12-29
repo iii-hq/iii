@@ -19,7 +19,7 @@ import {
   IconTimeCircle,
 } from '@/components/icons/iconly'
 import { Logo } from '@/components/site/logo'
-import { DOCS_AI_URL, mdPath, SITE_ORIGIN } from '@/lib/docs/constants'
+import { DOCS_AI_URL, localDocsUrl, mdPath, SITE_ORIGIN } from '@/lib/docs/constants'
 import { cn } from '@/lib/utils'
 import {
   CARET_HTML,
@@ -89,7 +89,7 @@ const md = new Marked({
       const text = this.parser.parseInline(tokens)
       if (!safeHref(href)) return text
       const external = href.startsWith('https://github.com/')
-      return `<a href="${escapeHtml(href)}"${external ? ' target="_blank" rel="noopener noreferrer"' : ''}>${text}</a>`
+      return `<a href="${escapeHtml(localDocsUrl(href))}"${external ? ' target="_blank" rel="noopener noreferrer"' : ''}>${text}</a>`
     },
     image({ text }) {
       return escapeHtml(text)

@@ -206,18 +206,15 @@ export function StatLink({
 }
 
 /**
- * The site's primary links. The docs header renders the same nav; `current` marks the section the reader is in and
- * `hrefs` points a link at an in-app path (the docs link to /docs, not the absolute URL).
+ * The site's primary links. The docs header renders the same nav; `current` marks the section the reader is in.
  */
 export function DesktopNav({
   community,
   current,
-  hrefs,
   caret,
 }: {
   community: MenuLink[]
   current?: string
-  hrefs?: Record<string, string>
   /** Replaces the Community dropdown's caret (the docs draw a stroke chevron to match their sidebar). */
   caret?: React.ReactNode
 }) {
@@ -235,7 +232,7 @@ export function DesktopNav({
         {plainLinks.map((item) => (
           <NavItem key={item.label} id={item.label} pill={pill} onHover={setHovered}>
             <NavigationMenu.Link
-              href={hrefs?.[item.label] ?? item.href}
+              href={item.href}
               aria-current={current === item.label ? 'page' : undefined}
               className={cn(triggerClass, current === item.label && 'text-foreground')}
             >
