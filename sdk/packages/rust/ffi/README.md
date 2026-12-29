@@ -10,6 +10,7 @@ This version keeps the native API focused on app handlers and subscriptions. It 
 
 - `FunctionOptions` omits `private` and `observable`. Registrations use the Rust defaults of `private: false` and `observable: true`. The binding cannot restrict calls to the registering worker or turn off observation. Keep credentials out of function inputs and results.
 - `local_dispatch` stays at `true`. The engine can allow calls from the same worker to run in process. The bindings have no opt-out.
+- `trace_payloads` and `trace_payloads_when` have no equivalent. To turn off the recording of inputs and outputs on `execute` spans for the whole process, set `III_DISABLE_TRACE_PAYLOADS=1` in its environment before you create the worker. Callers and observers in other processes follow their own settings, and a failed call's error message is still recorded.
 - A function registered here has no `args_format` for observer arguments. An observer can still pass `args` to a source that declares a schema.
 - The bindings omit `on_observer_added` and `on_observer_removed`. Hosts cannot use these hooks to reject a subscription or set up and release resources for it.
 - The bindings omit `on_observation_match` and `on_observation_deliver`. A subscriber can still specify filters and capture fields.
