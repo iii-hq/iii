@@ -1398,7 +1398,7 @@ changed, the next start boots the VM anew: it does not reattach.
 #### Worker tiers
 
 A worker entry's `fx.tiers` assigns named tiers to the worker. See
-[Effects and tiers](../understanding-iii/effects) for what a tier is, and
+[Use effects and tiers](./effects) for what a tier is and a full example, and
 [Worker tiers](../reference/engine-protocol#worker-tiers) for the tiers and how the engine applies
 them. Compose puts the tiers in `III_FX`, and the worker's SDK sends them to the engine when the
 worker registers. An SDK before iii fx ignores `III_FX`.

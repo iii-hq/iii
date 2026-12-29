@@ -183,6 +183,7 @@
                   "next/using-iii/namespaces",
                   "next/using-iii/engine",
                   "next/using-iii/compose",
+                  "next/using-iii/effects",
                   "next/using-iii/configuration",
                   "next/using-iii/ade",
                   "next/using-iii/cli",

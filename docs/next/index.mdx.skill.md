@@ -89,7 +89,7 @@ Install the engine and follow the Quickstart to create your first iii-powered pr
   <Card title="Real-world tutorial" href="./tutorials/linkly/overview" icon="graduation-cap">
     Go beyond the basics and explore the full power of iii by building a real-world application.
   </Card>
-  <Card title="Effects and tiers" href="./understanding-iii/effects" icon="filter">
+  <Card title="Effects and tiers" href="./using-iii/effects" icon="filter">
     See what each function changes, and limit what a worker can cause.
   </Card>
 </CardGroup>

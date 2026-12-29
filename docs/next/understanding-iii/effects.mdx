@@ -12,7 +12,11 @@ question that the name of a function does not answer: what does this call change
 looks like a read can write three workers further down the chain, and an agent that picks functions
 at run time has no reviewer who follows that chain first.
 
-iii fx answers the question before the call runs. It has three parts:
+iii fx answers the question before the call runs. This page explains why it works as it does. To
+define effects, check them, and set a tier in a project of your own, follow
+[Use effects and tiers](../using-iii/effects).
+
+It has three parts:
 
 - **Effects**: each function carries a list of what it does.
 - **Grades**: each list says how much of it is proven.
@@ -21,51 +25,13 @@ iii fx answers the question before the call runs. It has three parts:
 A project uses as much of it as it wants. A tier limits only a worker that gets one. A seal, which
 is described below, limits a worker even without a tier.
 
-## An example
-
-A small shop has two workers. `orders` writes orders into the `state` worker, and `reports` reads
-them. The team wants the calls of `reports` to stay reads, whatever its code becomes later. A few
-lines in the compose file say so. `read-only` is a tier that iii ships: it allows reads and
-connections, and no writes.
-
-```yaml worker-compose.yaml
-containers:
-  reports:
-    worker: path://./workers/reports
-    fx:
-      tiers: [read-only]
-```
-
-From then on the engine checks the calls that `reports` makes to the functions of other workers. The
-example assumes that each of these functions has a list with the grade `declared` or better (grades
-are explained below). `read-only` refuses a function without one.
-
-```text
-reports [read-only] ── state::list ─────▶ state                       allowed: it reads
-reports [read-only] ── state::set ───✕                                FX_DENIED: it writes
-reports [read-only] ── orders::create ───✕ (orders ── state::set)     FX_DENIED: orders writes
-```
-
-The third call is the interesting one. `reports` does not touch `state` itself: it asks `orders`,
-which may write. The limit goes along the chain of calls (the call, and each call that follows from
-it), so the engine refuses the call before `orders` runs, and the error names the reason:
-
-```text
-worker reports refuses orders::create: no tier allows write of state:Entry.
-```
-
-Here `state:Entry` is the resource: the type `Entry` of the `state` worker.
-
-The tier does not cover everything. The functions that the engine itself serves, such as
-`configuration::set`, are not limited by tiers: access control (RBAC) limits them. A file or a
-database that `reports` uses by its own code is not a call, so the engine does not see it there.
-
 ## Effects: what a function does
 
 An effect is one thing that a function does to something other than its own local values: it reads,
 writes, or deletes a resource (also one that the worker keeps in memory), connects to an address,
-sends an HTTP request, or calls another function. The effects of `orders::create` are a call of
-`state::set` and, through it, a write of `state:Entry`.
+sends an HTTP request, or calls another function. The effects of a call carry over: when
+`reports::reorder` calls `orders::create`, which writes an order, the list of `reports::reorder` has
+the call and, through it, the write.
 
 Nobody has to write this list by hand. `fx::check` runs the worker in a sandbox and calls its
 functions with test inputs from the file `cases.json`, which the author of the worker writes. It
@@ -102,12 +68,27 @@ name other authors.
 ## Tiers: what a worker can cause
 
 A tier is a named limit: the effects that it allows, and the lowest grade that it accepts. Compose
-ships two, `read-only` and `enforced`, and a project can define its own, down to one resource of one
-worker.
+ships two, and a project can define its own, down to one resource of one worker. `read-only` allows
+reads and connections of functions with the grade `declared` or better, and no write, no delete, and
+no HTTP request. `enforced` allows every effect, but only of functions with the grade `enforced`.
+
+The limit goes along the chain of calls (the call, and each call that follows from it). So the
+engine refuses the first call when a function further down writes, before anything runs. Here
+`orders` saves orders, `reports` reads them, and `desk` places orders through `orders`:
+
+```text
+reports [read-only] ── orders::list ─────▶ orders                     allowed: it reads
+reports [read-only] ── orders::create ───✕                            FX_DENIED: it writes
+reports [read-only] ── desk::place ──────✕ (desk ── orders::create)   FX_DENIED: orders writes
+```
 
 A tier belongs to a worker and limits the calls that this worker makes. It does not limit who calls
 the worker. A caller under a tier can queue a function only when its tier allows that function and
 the write of the queue. The call that the queue makes later starts a new chain, without that limit.
+
+A tier does not cover everything. The functions that the engine itself serves, such as
+`configuration::set`, are not limited by tiers: access control (RBAC) limits them. A file or a
+database that `reports` uses by its own code is not a call, so the engine does not see it there.
 
 A tier also trusts the lists that it reads. That is the reason for grades, and for the next part.
 Even a list that is honest can miss a case: `read-only` protects from mistakes of the author, not
@@ -138,6 +119,7 @@ not know what a process does on its own.
 
 | Question                                                    | Page                                                                           |
 | ----------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| How do I use this in a project, step by step?               | [Use effects and tiers](../using-iii/effects)                                  |
 | How does a worker define functions that the check can read? | [Define functions with fn](../how-to/define-functions-with-fn)                 |
 | How does a worker call another one with types?              | [Call workers with worker-clients](../how-to/call-workers-with-worker-clients) |
 | How does a compose file give a worker a tier?               | [Worker tiers](../using-iii/compose#worker-tiers)                              |
