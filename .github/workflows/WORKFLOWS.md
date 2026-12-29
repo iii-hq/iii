@@ -311,6 +311,18 @@ setup (parse tag metadata, Slack notification)
 
 ---
 
+### `bench-release.yml` — Release Benchmarks
+
+**Triggers:** `iii/v*` tags, or manual dispatch
+
+Runs the engine's benches for the release and for the stable release before it, on the same machine and one bench binary at a time (`.github/scripts/bench_release.py`). A benchmark more than 20% slower runs twice more with the order of the versions swapped, and only one that is slower every time is a regression: it is commented on the release commit and counted in the Slack message.
+
+The timings, CPU and memory of the release go to the history in gh-pages (`dev/bench`), which never alerts: its runs come from different machines, and the machine alone moves the timings by up to 60%.
+
+`BENCH_RUNNER` (repository variable) names the runner, `ubuntu-latest` when unset. The job has a write token, so name a pool that gives each job a machine of its own.
+
+---
+
 ### `docker-engine.yml` — Docker Image Build & Publish
 
 **Triggers:** called by `release-iii.yml` after engine binaries are built, or manual dispatch with a release tag
