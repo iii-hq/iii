@@ -1802,6 +1802,32 @@ impl EngineFunctionsWorker {
         let worker_id = input.worker_id.clone();
         let worker_name = input.name.clone().and_then(sanitize_worker_text);
 
+        // A connection announces itself. An observer's activation carries what
+        // the observed call held, so it speaks for no connection.
+        if crate::observer::InvocationCtx::current().is_some_and(|ctx| ctx.activation.is_some()) {
+            return FunctionResult::Failure(ErrorBody::new(
+                crate::protocol::FORBIDDEN,
+                "an observer cannot announce a worker",
+            ));
+        }
+
+        let declared = crate::protocol::effective_namespace(&input.namespace).to_string();
+        let uuid = uuid::Uuid::parse_str(&worker_id).ok();
+
+        // The engine checks this where the call arrives and closes the
+        // connection. Checked here too, for every other way to this function,
+        // and before the call has any effect. A blank one is refused below.
+        if !crate::protocol::is_blank_namespace(&input.namespace)
+            && let Some(worker) = uuid.and_then(|id| self.engine.worker_registry.get_worker(&id))
+            && let Some(session) = &worker.session
+            && !session.may_declare(&declared)
+        {
+            return FunctionResult::Failure(ErrorBody::new(
+                crate::protocol::FORBIDDEN,
+                format!("namespace '{declared}' not allowed for this session"),
+            ));
+        }
+
         // Validate before fixing a namespace or draining held registrations.
         // The SDK sends this call as void, so refusal also closes the socket.
         let fx = input
@@ -1858,31 +1884,6 @@ impl EngineFunctionsWorker {
                 stacktrace: None,
                 details: None,
             });
-        }
-
-        // A connection announces itself. An observer's activation carries what
-        // the observed call held, so it speaks for no connection.
-        if crate::observer::InvocationCtx::current().is_some_and(|ctx| ctx.activation.is_some()) {
-            return FunctionResult::Failure(ErrorBody::new(
-                crate::protocol::FORBIDDEN,
-                "an observer cannot announce a worker",
-            ));
-        }
-
-        let declared = crate::protocol::effective_namespace(&input.namespace).to_string();
-        let uuid = uuid::Uuid::parse_str(&worker_id).ok();
-
-        // The engine checks this where the call arrives and closes the
-        // connection. Checked here too, for every other way to this function,
-        // and before the call has any effect.
-        if let Some(worker) = uuid.and_then(|id| self.engine.worker_registry.get_worker(&id))
-            && let Some(session) = &worker.session
-            && !session.may_declare(&declared)
-        {
-            return FunctionResult::Failure(ErrorBody::new(
-                crate::protocol::FORBIDDEN,
-                format!("namespace '{declared}' not allowed for this session"),
-            ));
         }
 
         // From here this call fixes the namespace: the grace timer must not
@@ -2814,6 +2815,54 @@ mod tests {
         };
         assert_eq!(error.code, crate::protocol::FORBIDDEN);
         assert!(engine.already_fixed_namespace(&worker.id).is_none());
+    }
+
+    /// A bad `fx` ends the connection that announces itself, and no other one: a refused call
+    /// with it changes nothing.
+    #[tokio::test]
+    async fn a_refused_announcement_with_a_bad_fx_leaves_the_connection_alone() {
+        use crate::observer::InvocationCtx;
+        use serde_json::json;
+        let (engine, module) = setup_engine_and_module();
+        let worker = scoped_connection(&engine).await;
+        let announce = |namespace: &str, fx: Option<Value>| {
+            let mut input = register_worker_input_with_namespace(
+                &worker.id.to_string(),
+                Some(namespace.to_string()),
+            );
+            input.fx = fx;
+            module.register_worker(input)
+        };
+        let bad = Some(json!({ "ceiling": 1 }));
+
+        let ctx = Arc::new(InvocationCtx::activation(
+            crate::protocol::Caller::default(),
+            1,
+            crate::protocol::Activation {
+                observer_id: "obs".to_string(),
+                activation_id: None,
+            },
+        ));
+        for result in [
+            InvocationCtx::scope(ctx, announce("orders", bad.clone())).await,
+            announce("billing", bad.clone()).await,
+        ] {
+            let FunctionResult::Failure(error) = result else {
+                panic!("the announcement was accepted");
+            };
+            assert_eq!(error.code, crate::protocol::FORBIDDEN);
+        }
+        assert!(engine.already_fixed_namespace(&worker.id).is_none());
+
+        // The function that waits for the namespace is still there.
+        let accepted = announce("orders", None).await;
+        assert!(matches!(accepted, FunctionResult::Success(_)));
+        assert!(engine.functions.get("orders", "orders::create").is_some());
+
+        let FunctionResult::Failure(error) = announce("orders", bad).await else {
+            panic!("a bad `fx` was accepted");
+        };
+        assert_eq!(error.code, "INVALID_FX");
     }
 
     /// A legacy connection that already published functions in `default` must
