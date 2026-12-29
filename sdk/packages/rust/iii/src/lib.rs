@@ -18,6 +18,7 @@ mod interface;
 pub mod observable;
 pub mod observe;
 mod observer_set;
+mod payload;
 mod payload_function_ref;
 mod process_marker;
 pub mod protocol;

@@ -3,7 +3,10 @@ use std::sync::Arc;
 use futures_util::future::BoxFuture;
 use serde_json::Value;
 
-use crate::{error::Error, observable::FunctionEntry, protocol::RegisterFunctionMessage};
+use crate::{
+    error::Error, observable::FunctionEntry, payload::PayloadHandler,
+    protocol::RegisterFunctionMessage,
+};
 
 /// A dispatchable function handler. Receives the invocation payload.
 ///
@@ -17,21 +20,26 @@ pub type RemoteFunctionHandler =
 /// per-invocation `metadata` sidecar (delivered as a distinct argument
 /// alongside the payload; `None` when the caller attached none).
 ///
-/// This is the SDK's internal dispatch shape: handlers built from
-/// metadata-unaware functions ignore the second argument.
+/// Kept for backward compatibility: the SDK dispatches to handlers that also
+/// take the payload as JSON text.
 /// <!-- docs:internal -->
 pub type RemoteFunctionHandlerWithMetadata =
     Arc<dyn Fn(Value, Option<Value>) -> BoxFuture<'static, Result<Value, Error>> + Send + Sync>;
 
-/// Decides from a call's input whether its payloads are recorded on the
-/// call's span: see
-/// [`RegisterFunction::trace_payloads_when`](crate::RegisterFunction::trace_payloads_when).
-pub(crate) type TracePayloads = Arc<dyn Fn(&Value) -> bool + Send + Sync>;
+/// Which calls' payloads are recorded on the call's span, when not all.
+#[derive(Clone)]
+pub(crate) enum TracePayloads {
+    /// See [`RegisterFunction::trace_payloads`](crate::RegisterFunction::trace_payloads).
+    Never,
+    /// Those of the inputs it returns `true` for: see
+    /// [`RegisterFunction::trace_payloads_when`](crate::RegisterFunction::trace_payloads_when).
+    When(Arc<dyn Fn(&Value) -> bool + Send + Sync>),
+}
 
 #[derive(Clone)]
 pub struct RemoteFunctionData {
     pub message: RegisterFunctionMessage,
-    pub handler: Option<RemoteFunctionHandlerWithMetadata>,
+    pub(crate) handler: Option<PayloadHandler>,
     /// Observe state: observers, deliver hook, local dispatch.
     pub(crate) observe: Arc<FunctionEntry>,
 }

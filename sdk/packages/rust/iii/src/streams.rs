@@ -53,6 +53,7 @@ use crate::{
     context,
     error::Error,
     iii::{IIIClient, MutexExt},
+    payload::Payload,
     protocol::{Activation, CallRequest},
 };
 
@@ -122,6 +123,12 @@ enum Local {
 /// process that deserializes one takes the stream itself.
 static PLACEHOLDERS: LazyLock<Mutex<HashMap<String, (Instant, Local)>>> =
     LazyLock::new(Default::default);
+
+/// Whether a result may hold a stream that this process made or received:
+/// until then it is sent as the handler wrote it, without a look inside.
+pub(crate) fn in_use() -> bool {
+    placeholders_used() || RECEIVED_LEN.load(Ordering::Acquire) != 0
+}
 
 /// Set once a placeholder was made: until then no value needs a walk.
 static PLACEHOLDERS_USED: AtomicBool = AtomicBool::new(false);
@@ -1474,7 +1481,7 @@ impl OutputInner {
     /// activation.
     fn settle(
         self: &Arc<Self>,
-        result: &Result<Value, Error>,
+        result: &Result<Payload, Error>,
         activation: bool,
     ) -> Option<BoxFuture<'static, ()>> {
         if self.kept_open.load(Ordering::SeqCst) {
@@ -1495,7 +1502,7 @@ impl OutputInner {
             // Through an observer the event source decides: for the HTTP
             // worker, an untouched response with a value is a buffered
             // response, and closing it first would win its race.
-            (Use::Unused, Ok(Value::Null)) => None,
+            (Use::Unused, Ok(value)) if value.is_null() => None,
             // Untouched on failure: the caller learns from the error.
             _ => return None,
         };
@@ -2168,7 +2175,7 @@ impl StreamGuard {
     /// Applies R2 and R3 once the handler returned `result`: cancels input
     /// it started reading, and starts closing or aborting output, without
     /// waiting for it.
-    pub(crate) fn settle(&self, result: &Result<Value, Error>) {
+    pub(crate) fn settle(&self, result: &Result<Payload, Error>) {
         let tracked = {
             let mut tracked = self.tracked.lock_or_recover();
             self.settled.store(true, Ordering::SeqCst);
@@ -3639,9 +3646,10 @@ mod tests {
 
     #[tokio::test]
     async fn the_guard_ends_an_untouched_output_by_the_kind_of_invocation() {
-        let ok_value: Result<Value, Error> = Ok(json!({ "body": "buffered" }));
-        let ok_null: Result<Value, Error> = Ok(Value::Null);
-        let failed: Result<Value, Error> = Err(Error::Handler("x".into()));
+        let ok_value = Ok(Payload::Tree(json!({ "body": "buffered" })));
+        let ok_null = Ok(Payload::Tree(Value::Null));
+        let ok_null_text = Ok(Payload::Text("null".into()));
+        let failed = Err(Error::Handler("x".into()));
         // (activation, result, the guard ends it)
         for (activation, result, ends) in [
             (false, &ok_value, true),
@@ -3649,6 +3657,7 @@ mod tests {
             (false, &failed, false),
             (true, &ok_value, false),
             (true, &ok_null, true),
+            (true, &ok_null_text, true),
             (true, &failed, false),
         ] {
             let out = OutputStream::to_writer(tokio::io::sink());
@@ -3867,7 +3876,7 @@ mod tests {
             (in_flight, later)
         });
         tokio::time::sleep(Duration::from_millis(20)).await;
-        guard.settle(&Ok(Value::Null));
+        guard.settle(&Ok(Payload::Tree(Value::Null)));
         let (in_flight, later) = reading.await.unwrap();
         assert_closed(&in_flight.unwrap().unwrap_err(), GUARD, "in flight");
         assert_closed(&later.unwrap().unwrap_err(), GUARD, "later");

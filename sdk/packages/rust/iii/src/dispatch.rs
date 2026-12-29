@@ -56,19 +56,20 @@ use crate::{
         ById, CompiledSet, DocParts, FunctionEntry, Observer, OutcomeIndex, Plan, panic_message,
     },
     observe::ObservedError,
+    payload::{Payload, PayloadHandler},
     protocol::{
         CallAction, CallRequest, Caller, DroppedReportStats, ErrorBody, InvocationStatus,
         LocalFunctionStats, Message, observe_codes,
     },
     reporter::{CaptureMask, Gate, PendingItem, STATS_INTERVAL},
     streams::{Pumps, StreamGuard},
-    types::{RemoteFunctionHandlerWithMetadata, TracePayloads},
+    types::TracePayloads,
 };
 
 /// What running a handler produced.
 pub(crate) struct Executed {
     pub pumps: Pumps,
-    pub result: Result<Value, Error>,
+    pub result: Result<Payload, Error>,
     /// The `execute <fn>` span's context, for the reply's trace headers.
     pub otel_cx: OtelContext,
     /// The invocation the handler ran as, its trace context filled in.
@@ -106,9 +107,13 @@ fn records_payloads(
 ) -> bool {
     span_recording
         && process_enabled
-        && rule.is_none_or(|record| {
-            std::panic::catch_unwind(AssertUnwindSafe(|| record(input))).unwrap_or(false)
-        })
+        && match rule {
+            None => true,
+            Some(TracePayloads::Never) => false,
+            Some(TracePayloads::When(record)) => {
+                std::panic::catch_unwind(AssertUnwindSafe(|| record(input))).unwrap_or(false)
+            }
+        }
 }
 
 /// Runs `handler` inside an `execute <fn>` span (a child of `parent_cx`) with
@@ -117,13 +122,16 @@ fn records_payloads(
 /// their pipes before the handler's own streams are settled. The call's
 /// input and output are recorded on the span unless the process or the
 /// function's `trace_payloads_rule` says no.
+///
+/// An input that is text stays text, and is answered with text, unless it may
+/// be recorded or may hold a stream: then it becomes a tree here.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute(
     client: &IIIClient,
     parent_cx: OtelContext,
-    mut data: Value,
+    payload: Payload,
     metadata: Option<Value>,
-    handler: RemoteFunctionHandlerWithMetadata,
+    handler: PayloadHandler,
     mut ctx: InvocationCtx,
     fx: Option<crate::context::FxBinding>,
     local_depth: u32,
@@ -155,17 +163,30 @@ pub(crate) async fn execute(
         let _guard = otel_cx.clone().attach();
         inject_trace_headers()
     };
-    // An observer activation of an engine-built `Observed`: its captured
-    // streams reach the handler as `StreamInfo`.
-    let observed = ctx
-        .activation
-        .as_ref()
-        .is_some_and(|activation| crate::streams::rewrite_observed(&mut data, activation));
+    let recording = otel_cx.span().is_recording();
+    let process_enabled = recording && trace_payloads_enabled();
+    let may_record = process_enabled && !matches!(trace_payloads_rule, Some(TracePayloads::Never));
+    let (mut payload, unread) = if may_record || payload.may_hold_stream() {
+        match payload.into_value() {
+            Ok(data) => (Payload::Tree(data), None),
+            Err(error) => (Payload::Tree(Value::Null), Some(error)),
+        }
+    } else {
+        (payload, None)
+    };
     let streams = Arc::new(StreamGuard::new(ctx.activation.is_some()));
-    // Every stream ref the handler receives is its own, typed or not: the
-    // guard applies to it. An `Observed` envelope copies another call's.
-    if !observed {
-        streams.track_input(client, &data);
+    if let Payload::Tree(data) = &mut payload {
+        // An observer activation of an engine-built `Observed`: its captured
+        // streams reach the handler as `StreamInfo`.
+        let observed = ctx
+            .activation
+            .as_ref()
+            .is_some_and(|activation| crate::streams::rewrite_observed(data, activation));
+        // Every stream ref the handler receives is its own, typed or not: the
+        // guard applies to it. An `Observed` envelope copies another call's.
+        if !observed {
+            streams.track_input(client, data);
+        }
     }
     let frame = Arc::new(Frame {
         ctx: Some(ctx),
@@ -177,16 +198,14 @@ pub(crate) async fn execute(
 
     // The rule runs inside the scope and the span, as the handler: a call
     // that it makes keeps the limits of this invocation.
-    let trace_payloads = {
-        let _span = otel_cx.clone().attach();
-        in_frame(frame.clone(), || {
-            records_payloads(
-                otel_cx.span().is_recording(),
-                trace_payloads_enabled(),
-                trace_payloads_rule,
-                &data,
-            )
-        })
+    let trace_payloads = match &payload {
+        Payload::Tree(data) if unread.is_none() => {
+            let _span = otel_cx.clone().attach();
+            in_frame(frame.clone(), || {
+                records_payloads(recording, process_enabled, trace_payloads_rule, data)
+            })
+        }
+        _ => false,
     };
     let payload_max_bytes = if trace_payloads {
         iii_helpers::observability::resolve_max_bytes_from_env()
@@ -195,7 +214,7 @@ pub(crate) async fn execute(
     };
 
     if trace_payloads {
-        let (input_json, truncated) = redact_and_truncate(&data, payload_max_bytes);
+        let (input_json, truncated) = redact_and_truncate(&payload.to_value(), payload_max_bytes);
         otel_cx.span().add_event(
             "iii.invocation.input",
             vec![
@@ -207,7 +226,12 @@ pub(crate) async fn execute(
 
     // The handler is called inside the scope and the span: a sync handler's
     // body runs at that call.
-    let run = scope_frame(frame.clone(), async move { handler(data, metadata).await });
+    let run = scope_frame(frame.clone(), async move {
+        match unread {
+            None => handler(payload, metadata).await,
+            Some(error) => Err(error),
+        }
+    });
     let mut result = AssertUnwindSafe(run.with_context(otel_cx.clone()))
         .catch_unwind()
         .await
@@ -217,10 +241,13 @@ pub(crate) async fn execute(
                 panic_message(&panic)
             )))
         });
+    if crate::streams::in_use() && result.as_ref().is_ok_and(Payload::may_hold_stream) {
+        result = result.and_then(Payload::into_value).map(Payload::Tree);
+    }
     let mut result_pumps = Pumps::default();
     // The streams in the result are sent: they get their pipes (and pumps)
     // first, so the guard leaves them alone. Nobody reads a void call's.
-    if let Ok(value) = &mut result {
+    if let Ok(Payload::Tree(value)) = &mut result {
         if answered {
             match scope_frame(frame.clone(), crate::streams::prepare(client, value)).await {
                 Ok(pumps) => result_pumps = pumps,
@@ -230,7 +257,7 @@ pub(crate) async fn execute(
             crate::streams::release(value);
         }
     }
-    if let Ok(value) = &result {
+    if let Ok(Payload::Tree(value)) = &result {
         crate::streams::mark_transferred(value);
     }
     // R2, R3: the streams the handler received are closed, aborted or
@@ -239,8 +266,8 @@ pub(crate) async fn execute(
 
     if trace_payloads {
         let (output_json, truncated, ok) = match &result {
-            Ok(value) => {
-                let (j, t) = redact_and_truncate(value, payload_max_bytes);
+            Ok(output) => {
+                let (j, t) = redact_and_truncate(&output.to_value(), payload_max_bytes);
                 (j, t, true)
             }
             Err(err) => {
@@ -404,13 +431,13 @@ impl Delivery {
 
 /// A call of a function this worker hosts, to run and deliver.
 pub(crate) struct Hosted {
-    pub handler: RemoteFunctionHandlerWithMetadata,
+    pub handler: PayloadHandler,
     pub entry: Arc<FunctionEntry>,
     pub ctx: InvocationCtx,
     pub fx: Option<crate::context::FxBinding>,
     pub local_depth: u32,
     pub parent_cx: OtelContext,
-    pub payload: Value,
+    pub payload: Payload,
     pub route: Route,
     /// Someone reads the result (not a void call).
     pub answered: bool,
@@ -420,7 +447,7 @@ pub(crate) struct Hosted {
 pub(crate) struct Answer {
     pub pumps: Pumps,
     /// What the caller gets: the handler's outcome, or its deliver hook's.
-    pub result: Result<Value, ErrorBody>,
+    pub result: Result<Payload, ErrorBody>,
     /// How a routed call is delivered, which its `invocationresult` says.
     pub delivery: Delivery,
     /// The `execute <fn>` span's context, for the answer's trace headers.
@@ -648,7 +675,7 @@ impl IIIClient {
         &self,
         function_id: &str,
         namespace: Option<&str>,
-    ) -> Option<(RemoteFunctionHandlerWithMetadata, Arc<FunctionEntry>)> {
+    ) -> Option<(PayloadHandler, Arc<FunctionEntry>)> {
         let functions = self.functions();
         let data = functions.get(function_id)?;
         if !data.observe.local_dispatch() {
@@ -688,7 +715,7 @@ impl IIIClient {
     /// timeout as a remote one, and a `void` call is spawned with its context.
     pub(crate) async fn invoke_local(
         &self,
-        handler: RemoteFunctionHandlerWithMetadata,
+        handler: PayloadHandler,
         entry: Arc<FunctionEntry>,
         mut request: CallRequest,
         metadata: Option<Value>,
@@ -763,7 +790,7 @@ impl IIIClient {
     #[allow(clippy::too_many_arguments)]
     async fn run_local(
         self,
-        handler: RemoteFunctionHandlerWithMetadata,
+        handler: PayloadHandler,
         entry: Arc<FunctionEntry>,
         ctx: InvocationCtx,
         local_depth: u32,
@@ -779,18 +806,16 @@ impl IIIClient {
                 fx: None,
                 local_depth,
                 parent_cx,
-                payload,
+                payload: Payload::Tree(payload),
                 route: Route::Local,
                 answered,
             })
             .await;
         hosted.pumps.mark_dispatched();
-        hosted.result.map_err(|body| Error::Remote {
-            code: body.code,
-            message: body.message,
-            stacktrace: body.stacktrace,
-            details: body.details.map(Box::new),
-        })
+        hosted
+            .result
+            .map_err(Error::from)
+            .and_then(Payload::into_value)
     }
 
     /// Runs the handler of a function this worker hosts, then delivers the
@@ -850,6 +875,18 @@ impl IIIClient {
             };
         }
 
+        // Hooks and filters read trees.
+        let payload = match payload.into_value() {
+            Ok(payload) => payload,
+            Err(error) => {
+                return Answer {
+                    pumps: Pumps::default(),
+                    result: Err(error_body(error)),
+                    delivery: Delivery::Every,
+                    otel_cx: parent_cx,
+                };
+            }
+        };
         let snapshot = entry.compiled();
         // What a filter reads, what a report carries and what a match or
         // deliver hook gets: only that is kept of the input, which the handler
@@ -869,7 +906,7 @@ impl IIIClient {
         } = execute(
             self,
             parent_cx,
-            payload,
+            Payload::Tree(payload),
             metadata,
             handler,
             ctx,
@@ -883,7 +920,7 @@ impl IIIClient {
         if local {
             entry.stats.record(result.is_ok(), elapsed);
         }
-        let result = result.map_err(error_body);
+        let result = result.and_then(Payload::into_value).map_err(error_body);
         let invocation = frame.invocation();
         let report = ReportCtx {
             entry: &entry,
@@ -909,7 +946,7 @@ impl IIIClient {
             self.report(&report, &view, select_compiled(&entry.id, &view, &snapshot));
             return Answer {
                 pumps,
-                result,
+                result: result.map(Payload::Tree),
                 delivery: Delivery::Every,
                 otel_cx,
             };
@@ -961,7 +998,7 @@ impl IIIClient {
             };
             return Answer {
                 pumps,
-                result,
+                result: result.map(Payload::Tree),
                 delivery,
                 otel_cx,
             };
@@ -985,7 +1022,7 @@ impl IIIClient {
         let result = answer.map_err(deliver_error_body);
         Answer {
             pumps: hook_pumps,
-            result,
+            result: result.map(Payload::Tree),
             delivery: Delivery::Delivered,
             otel_cx,
         }
@@ -1831,12 +1868,11 @@ mod tests {
             |rule: Option<&TracePayloads>, input: &Value| records_payloads(true, true, rule, input);
         let input = json!({ "db": "private" });
         assert!(records(None, &input));
-        let never: TracePayloads = Arc::new(|_: &Value| false);
-        assert!(!records(Some(&never), &input));
-        let by_db: TracePayloads = Arc::new(|input: &Value| input["db"] == "public");
+        assert!(!records(Some(&TracePayloads::Never), &input));
+        let by_db = TracePayloads::When(Arc::new(|input: &Value| input["db"] == "public"));
         assert!(!records(Some(&by_db), &input));
         assert!(records(Some(&by_db), &json!({ "db": "public" })));
-        let panics: TracePayloads = Arc::new(|_: &Value| panic!("a predicate that panics"));
+        let panics = TracePayloads::When(Arc::new(|_: &Value| panic!("a predicate that panics")));
         assert!(!records(Some(&panics), &input));
     }
 
@@ -1848,12 +1884,12 @@ mod tests {
         assert!(!records_payloads(true, false, None, &input));
         assert!(!records_payloads(false, true, None, &input));
         let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counted: TracePayloads = {
+        let counted = {
             let asked = asked.clone();
-            Arc::new(move |_: &Value| {
+            TracePayloads::When(Arc::new(move |_: &Value| {
                 asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 true
-            })
+            }))
         };
         assert!(!records_payloads(true, false, Some(&counted), &input));
         assert!(!records_payloads(false, true, Some(&counted), &input));

@@ -298,7 +298,9 @@ impl std::fmt::Debug for FxReference {
 
 // An explicitly invalid field is not a legacy omission. Nil can never match
 // a locally minted v4 attempt; retain that distinction to answer FX_DENIED.
-fn read_publication_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Uuid>, D::Error> {
+pub(crate) fn read_publication_id<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Uuid>, D::Error> {
     let value = Value::deserialize(d)?;
     let token = value.as_str().and_then(|s| {
         let uuid = Uuid::parse_str(s).ok()?;
