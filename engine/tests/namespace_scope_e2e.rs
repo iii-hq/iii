@@ -51,6 +51,9 @@ async fn spawn_scoped_engine() -> (u16, Arc<Engine>) {
                 if input["headers"]["x-test-session"] == "calls-only" {
                     grants["forbidden_functions"] = json!(["engine::workers::register"]);
                 }
+                if input["headers"]["x-test-session"] == "default-only" {
+                    grants["namespaces"] = json!({ "default": ["*"] });
+                }
                 FunctionResult::Success(Some(grants))
             }) as HandlerFuture
         }),
@@ -340,4 +343,84 @@ async fn a_namespace_inside_the_session_scope_registers() {
     assert!(registered.is_ok(), "a permitted namespace must register");
 
     let _ = ws.close(None).await;
+}
+
+/// A register sent as an array carries the caller id, and the namespace, where
+/// neither the engine's stamp nor the session's scope check looks. It would
+/// rename another connection, or declare a namespace that was not granted.
+#[tokio::test]
+async fn a_register_sent_as_an_array_is_refused() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let (port, engine) = spawn_scoped_engine().await;
+    let id_of = |name: &str| {
+        engine
+            .worker_registry
+            .list_workers()
+            .into_iter()
+            .find(|worker| worker.name.as_deref() == Some(name))
+            .map(|worker| worker.id)
+    };
+    let mut victim = connect(port).await;
+    announce(&mut victim, "orders-worker", "orders").await;
+    let victim_id = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(id) = id_of("orders-worker") {
+                return id;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the victim registers");
+
+    let mut req = format!("ws://127.0.0.1:{port}/")
+        .into_client_request()
+        .unwrap();
+    req.headers_mut()
+        .insert("x-test-session", "default-only".parse().unwrap());
+    let (mut intruder, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+    for (n, namespace) in ["default", "billing"].into_iter().enumerate() {
+        let invocation_id = format!("00000000-0000-4000-8000-00000000000{n}");
+        // The fields of the input in the order they are declared.
+        let data = json!([
+            victim_id,
+            "node",
+            null,
+            "renamed",
+            null,
+            null,
+            null,
+            null,
+            null,
+            namespace,
+            []
+        ]);
+        intruder
+            .send(WsMessage::text(
+                json!({
+                    "type": "invokefunction",
+                    "invocation_id": invocation_id,
+                    "function_id": "engine::workers::register",
+                    "data": data,
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(Ok(frame)) = intruder.next().await {
+                let Ok(text) = frame.to_text() else { continue };
+                let msg: Value = serde_json::from_str(text).unwrap_or_default();
+                if msg["type"] == "invocationresult" && msg["invocation_id"] == invocation_id {
+                    return msg;
+                }
+            }
+            panic!("the intruder's socket closed");
+        })
+        .await
+        .expect("an answer in time");
+        assert_eq!(answer["error"]["code"], "deserialization_error", "{answer}");
+    }
+    assert_eq!(id_of("orders-worker"), Some(victim_id));
+    assert_eq!(id_of("renamed"), None);
 }

@@ -385,7 +385,9 @@ handler must have the `caller` of that handler; a function that the worker calle
 handler as its `parent`. The engine answers `FX_DENIED` when it cannot match the `caller`. A call
 made outside any handler has no `caller`, and only the limits of the worker itself apply to it.
 
-The engine still injects `_caller_worker_id` into `data` in this release.
+The engine still injects `_caller_worker_id` into `data` in this release, but only when `data` is an
+object. In any other payload, the field is whatever the sender wrote, so do not authorize by it: use
+`caller.worker_id`, and refuse a call that has none.
 
 A routed call, as the engine forwards it. To an `observe.v2` host, every routed call carries an
 `invocation_id`, `void` calls included, so the host answers each one (see
@@ -467,6 +469,14 @@ default) for an activation never answered. The observed `input` never contains t
 }
 ```
 
+When the listener of the worker that created the observer has a `middleware_function_id`, the engine
+invokes that middleware instead of the target, in the target's namespace. The middleware's `data` is
+the input it gets for a direct call: the target as `function_id`, and the activation's `data` as
+`payload`. The frame keeps the `metadata`, `caller`, `observe_depth` and `activation` of the
+activation. A target hosted by the worker that created the observer, and the engine's own `engine::*`
+functions, are invoked directly. See
+[Worker manager](../creating-workers/worker-manager#intercept-calls-with-middleware).
+
 ### Calls through an observer
 
 A function's `onObservationDeliver` hook can run an observer's target itself with
@@ -488,8 +498,12 @@ call. The call runs as an activation of the observer: the target runs under the 
 worker that created the observer, and the payload goes as given less a top-level
 `_caller_worker_id`, so the host's identity and grants authorize nothing the target does. It is that
 worker's call: a private target takes it only when that worker hosts the target. The host is the
-call's `caller`. The deliver hook applies the observer's capture and filters with `obs.matches(call)`
-before it calls.
+call's `caller`.
+
+The middleware of that worker's listener applies as it does to an activation: it is invoked instead
+of the target, and its result or error is the answer to the call.
+
+The deliver hook applies the observer's capture and filters with `obs.matches(call)` before it calls.
 
 ```json
 {
@@ -685,8 +699,8 @@ The answer for a function with a deliver hook:
 
 The engine sends this message when it refuses a registration. Each message contains one identity
 field. For a conflict with a live worker in `namespace`, `owner_worker_id` identifies the worker
-that owns the identity; on every other rejection it is `""`. `code` specifies the cause and the
-severity:
+that owns the identity. For a [reserved id](#reserved-ids) it names the engine, and on every other
+rejection it is `""`. `code` specifies the cause and the severity:
 
 | `code`                        | Identity field | Connection           | Severity                                                                                                                                                                                    |
 | ----------------------------- | -------------- | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -704,7 +718,8 @@ observers only once the worker holds its name: a worker refused its name, or sti
 gets none of them back.
 
 A function id refused because it is [reserved](#reserved-ids) also arrives as
-`FUNCTION_NAMESPACE_CONFLICT`. No worker owns it, so `owner_worker_id` is `engine (reserved prefix)`.
+`FUNCTION_NAMESPACE_CONFLICT`. No worker owns it, so `owner_worker_id` is `engine (reserved prefix)`,
+or `engine (called by a worker listener)` for an id that a listener calls.
 
 A function conflict has this format:
 
@@ -1428,6 +1443,10 @@ The reserved-id check does not reject these functions.
 its own `<adapter>::*` ids. A custom worker in `default` that tries to register a `sandbox::*`
 function id has that registration refused.
 
+The ids that a worker listener calls (its auth function, middleware, and registration hooks) are
+reserved for workers that connect through a listener without `rbac`. See
+[Worker manager](../creating-workers/worker-manager).
+
 ### Wire compatibility
 
 Every namespace field is optional and omitted when unset. A worker built against an older SDK sends
@@ -1653,6 +1672,13 @@ named or unnamed connections without granting the separate `io` effect:
 {"tiers":[{"name":"read-only","grade":"declared","effects":{"read":"all","connects":"all"}}]}
 ```
 
+A read grant covers the operation on the resource. The tier does not classify the result.
+For example, a function can read a support ticket that includes internal notes. Check that the
+caller may see those notes before including them in the result.
+
+If only the caller may receive the result, set `observable: false` to refuse observers. Also set
+`III_DISABLE_TRACE_PAYLOADS=1` in the worker process, or restrict access to `engine::traces::*`.
+
 Each tier has `name`, `grade`, and `effects`, with optional `unknown` (function IDs or `"all"`).
 An entry under `unknown` is for a direct call only: a call of a function whose effects are not known,
 in a tier with `connects: "all"`. Each tier refuses a chain that has a known effect and a function
@@ -1701,6 +1727,13 @@ queueing and again before delivery, the engine checks the creator's current limi
 and the worker that actually produced the event, not a later owner of the same source function. The
 target contributes no effects to the source function's graph. Worker middleware and legacy executors
 that cannot preserve a restricted delivery are refused; unrestricted calls remain compatible.
+
+A direct call with limits, from its path or from a tier, is refused with `FX_DENIED` when it would go
+through the
+[middleware](../creating-workers/worker-manager#intercept-calls-with-middleware) of the worker's
+listener, also when the tier allows the middleware. The same applies to an observer: `observe` is
+refused, and an observer that exists runs nothing. It stays pending, or each activation and each
+call through it is refused. Without limits, both go through the middleware.
 
 ### Payload function references
 
@@ -1872,7 +1905,7 @@ Each event has a `kind` and `at_ms` (milliseconds since the Unix epoch):
 | `call`     | `namespace`, `function_id`, `host?`, `payload`, `invocation_id?`, `caller: { worker, proof?, function_id?, invocation_id? }`, `observer?`, `observing?: { worker, proof? }`, `attempt?`, `mock?` | A worker sent `InvokeFunction`, also one the engine refuses or no function answers. `payload` is as the worker sent it; on the engine of an `fx::check` it has only its `id` and `function_id`, when they are texts, and its `namespace`, as a text, each one whole up to 4096 bytes, and a longer one as its start, its length and its hash. `caller.function_id` and `caller.invocation_id` are what its SDK says. Through an observer: `function_id` is the observer's target, `caller.function_id` the observed function, `observer` the observer id, `observing` the worker that made it, and `attempt` the number of its `attempt` event. A call through an observer has a `call` only when it goes to the target. `host` is who has the function at that time: `"engine"` or `{ "worker": <name> }`; absent, nobody has it. `mock` is the place in the list of the mock that answered. |
 | `attempt` | `attempt`, `observer?`, `why?`, `caller` as in `call` | A worker sent `InvokeFunction` with an `activation`, a call through an observer (`observer`), or a message for which the engine itself calls a function (`why`, as in `made`). The engine writes it when it reads the message, before it looks for the observer or the function. `attempt` is a number that the engine gives. One later event with the same number says what came of it: a `call`, a `made`, or a `denied`. |
 | `denied` | `attempt`, `code` | The engine refused the call of that `attempt`, and no function got it. `code` is the one of the refusal, such as `OBSERVER_NOT_ACTIVE`. |
-| `made` | `namespace`, `function_id`, `host?`, `why`, `caller?` as in `call`, `attempt?` | The engine itself called a function of a worker, or one that nobody has. `why` is `enqueue` (a call with an `enqueue` action: the engine calls `engine::queue::enqueue`), `middleware`, `register-hook` or `observe-hook` (a hook of a listener), `sandbox` (a function of the sandbox adapter), `stream` (a `stream::*` function that a worker replaces), or `unknown`. `caller` is the worker for which the engine calls it; absent, the engine does not know. The event comes before the function gets the call, also when the engine then refuses it. The call that the worker sent has its own `call` event. |
+| `made` | `namespace`, `function_id`, `host?`, `why`, `caller?` as in `call`, `attempt?` | The engine itself called a function of a worker, or one that nobody has. `why` is `enqueue` (a call with an `enqueue` action: the engine calls `engine::queue::enqueue`), `middleware`, `register-hook` or `observe-hook` (a hook of a listener), `sandbox` (a function of the sandbox adapter), `stream` (a `stream::*` function that a worker replaces), or `unknown`. `caller` is the worker for which the engine calls it; absent, the engine does not know. An activation of an observer that goes to the middleware of a listener, and a call through an observer that does, is a `made` with `why: middleware`: `caller` is, for an activation, the worker that made the observer. The event comes before the function gets the call, also when the engine then refuses it. The call that the worker sent has its own `call` event. |
 | `unrouted` | `namespace`, `function_id`, `invocation_id?`, `worker`, `proof?` | The engine refused a `call` that a worker sent, because the function is private and the caller does not host it: `FORBIDDEN`, and no function got the call. `worker` and `proof` are the ones of `caller` in the `call`. It comes after the `call` and before the answer. A `FORBIDDEN` that a function or a mock answers, and a delivery of an observer that the engine refuses, have no such event. |
 | `deliver` | `namespace`, `function_id`, `host?`, `observer`, `observing: { worker, proof? }`, `source_function_id` | The engine called `function_id`, the target of an observer that a worker made. A target that is gone or private by then gets nothing, and has no event. A call that the host of the observed function sends is a `call`. |
 | `refused` | `namespace`, `action`, `worker?`, `function_id?`, `caller_function_id?`, `id?` | Only on the engine of an `fx::check`: the engine refused something that a worker of a check may not do. `action` is `call`, `observe`, `register` (an id of the engine, its sandbox, an adapter or Compose), `register-http` (an HTTP function), `name` (the name of another worker, in `function_id`), `namespace` (another namespace, in `namespace`), or `connect` (a connection with no token: no `worker`, and at most 8 of them). `id` is the `id` of the payload of a call; the rest of the payload is not kept. An id of more than 4096 bytes is its first 256 bytes, its length and its hash. |

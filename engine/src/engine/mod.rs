@@ -75,7 +75,8 @@ const REATTACH_EVICT_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 const REGISTRATION_REJECTION_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Maximum queued registration bytes for a connection whose admission is not
-/// bounded by the legacy grace timer (explicit namespace or name wait).
+/// bounded by the legacy grace timer (explicit namespace, name wait, or a
+/// session that may not use `default`).
 const MAX_WAITING_REGISTRATION_BYTES: usize = crate::workers::worker::MAX_JSON_MESSAGE_BYTES;
 
 /// Bound the staging overhead even when a peer sends empty or tiny frames.
@@ -114,6 +115,11 @@ const NAMESPACE_SCOPED_QUEUE_FUNCTION_IDS: &[&str] = &[
 /// them in `default`; other namespaces stay open.
 const ENGINE_RESERVED_PREFIXES: &[&str] = &[iii_sandbox_contract::PUBLIC_PREFIX];
 
+/// The `owner_worker_id` of a refusal of an id a worker listener calls itself
+/// (see [`Engine::add_listener`]): as with the reserved prefixes, no worker
+/// owns it.
+const RESERVED_FOR_LISTENER: &str = "engine (called by a worker listener)";
+
 /// Returns whether a function is an official namespace-scoped queue provider.
 fn is_namespace_scoped_queue_function(function_id: &str) -> bool {
     NAMESPACE_SCOPED_QUEUE_FUNCTION_IDS.contains(&function_id)
@@ -125,7 +131,8 @@ fn is_namespace_scoped_queue_function(function_id: &str) -> bool {
 ///
 /// Only legacy sockets without a namespace in their upgrade use this fallback.
 /// A declared socket waits for its authorized `engine::workers::register`,
-/// including while `Reattach` waits for the previous socket to be cleaned up.
+/// including while `Reattach` waits for the previous socket to be cleaned up,
+/// and so does one whose auth function does not allow it the default namespace.
 pub const REGISTRATION_NAMESPACE_GRACE: Duration = Duration::from_secs(5);
 
 /// Per-connection namespace resolution state.
@@ -193,6 +200,16 @@ fn waits_for_its_name(worker: &WorkerConnection) -> bool {
     worker.session.as_ref().is_some_and(|session| {
         session.config.worker_name_conflict == crate::workers::worker::WorkerNameConflict::Wait
     })
+}
+
+/// Whether `worker`'s auth function scoped it to namespaces without `default`:
+/// it may register nothing there, so its registrations have no namespace to
+/// fall back to and wait for its `engine::workers::register`.
+fn may_not_use_default(worker: &WorkerConnection) -> bool {
+    worker
+        .session
+        .as_ref()
+        .is_some_and(|session| !session.may_declare(DEFAULT_NAMESPACE))
 }
 
 /// The 0.25 message types this engine does not decode, with what replaces
@@ -634,6 +651,9 @@ pub struct Engine {
     /// (`iii-observability`, `iii-stream`).
     pub configuration_listeners:
         Arc<crate::workers::configuration::listeners::ConfigurationListeners>,
+    /// The configuration of every worker listener, for as long as the listener
+    /// or a session it admitted lives. See [`Engine::add_listener`].
+    listeners: Arc<std::sync::RwLock<Vec<std::sync::Weak<WorkerManagerConfig>>>>,
     /// Records the current owning WS worker for each registered function,
     /// keyed by `(namespace, function_id)` to match `FunctionsRegistry`.
     /// Populated when a worker sends `Message::RegisterFunction`; used by
@@ -731,6 +751,7 @@ crate::thread_safe::thread_safe!(Engine {
     registration_namespace_grace_ms,
     calls,
     fx_seal,
+    listeners,
 });
 
 fn invalid_invoke_namespace() -> ErrorBody {
@@ -740,27 +761,11 @@ fn invalid_invoke_namespace() -> ErrorBody {
     )
 }
 
-fn restricted_middleware_refusal() -> ErrorBody {
+pub(crate) fn restricted_middleware_refusal() -> ErrorBody {
     ErrorBody::new(
         "FX_DENIED",
         "This route does not support restricted FX continuations",
     )
-}
-
-fn middleware_input(
-    namespace: &str,
-    function_id: &str,
-    payload: &Value,
-    action: Option<&crate::protocol::CallAction>,
-    session: &Session,
-) -> Value {
-    serde_json::json!({
-        "function_id": function_id,
-        "payload": payload,
-        "action": action,
-        "context": session.context,
-        "namespace": namespace,
-    })
 }
 
 fn stamp_invocation_input(data: &mut Value, worker: Uuid) {
@@ -980,6 +985,7 @@ impl Engine {
             channel_manager: Arc::new(ChannelManager::new()),
             observers,
             configuration_listeners: Arc::new(Default::default()),
+            listeners: Arc::default(),
             function_owners,
             fx_graphs,
             publication_gates: Arc::default(),
@@ -1143,6 +1149,48 @@ impl Engine {
         self.observers.notify(owner, rejected);
     }
 
+    /// Reserves the ids the worker listener of `config` calls (see
+    /// [`WorkerManagerConfig::calls`]) for as long as `config` lives: no client
+    /// may register them from now on. One that holds such an id already keeps it.
+    pub(crate) fn add_listener(&self, config: &Arc<WorkerManagerConfig>) {
+        let mut listeners = self.listeners.write().unwrap_or_else(|e| e.into_inner());
+        listeners.retain(|listener| listener.strong_count() > 0);
+        listeners.push(Arc::downgrade(config));
+    }
+
+    /// The configuration of every worker listener. Their ids stay reserved
+    /// while the caller holds it.
+    pub(crate) fn listeners(&self) -> Vec<Arc<WorkerManagerConfig>> {
+        let listeners = self.listeners.read().unwrap_or_else(|e| e.into_inner());
+        listeners
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .collect()
+    }
+
+    /// Whether a worker listener itself calls `function_id` in `namespace`.
+    pub(crate) fn a_listener_calls(&self, namespace: &str, function_id: &str) -> bool {
+        let listeners = self.listeners.read().unwrap_or_else(|e| e.into_inner());
+        listeners
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .any(|listener| listener.calls(namespace, function_id))
+    }
+
+    /// Whether `worker_id` came through a listener with an `rbac` section, or
+    /// is not connected any more: nothing vouches for it then.
+    fn is_client(&self, worker_id: &Uuid) -> bool {
+        self.worker_registry
+            .workers
+            .get(worker_id)
+            .is_none_or(|worker| {
+                worker
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.config.rbac.is_some())
+            })
+    }
+
     pub fn remove_runtime_worker(&self, worker_id: &str) {
         self.runtime_workers.remove(worker_id);
     }
@@ -1219,7 +1267,8 @@ impl Engine {
     /// in-process. Only WS/HTTP worker registrations populate `function_owners`,
     /// so an absent entry is the "engine-owned, not worker-owned" signal that
     /// lets trusted engine builtins bypass the operator's middleware while a
-    /// worker-registered `engine::foo` does not.
+    /// worker-registered `engine::foo` does not. An observer's target follows
+    /// the same rule (`ObserverRegistry::middleware_key`).
     fn is_engine_owned_builtin(&self, namespace: &str, function_id: &str) -> bool {
         function_id.starts_with("engine::")
             && !self
@@ -1335,7 +1384,7 @@ impl Engine {
     }
 
     /// Records a call that the engine itself makes, while `iii-calls-record` runs.
-    fn record_made(&self, cause: &Cause, namespace: &str, function_id: &str) {
+    pub(crate) fn record_made(&self, cause: &Cause, namespace: &str, function_id: &str) {
         if !self.calls.is_on() {
             return;
         }
@@ -2392,6 +2441,10 @@ impl Engine {
         let still_armed = armed.clone();
         let handle = iii_compose_base::task::spawn(async move {
             tokio::time::sleep(grace).await;
+            if may_not_use_default(&worker) {
+                engine.warn_held_registrations(&worker);
+                return;
+            }
             // The transition happens here, with no await before it, and only
             // while armed: a cancel either lands first (nothing drains) or
             // finds the state `Draining`. The drain then runs detached, so the
@@ -2418,6 +2471,22 @@ impl Engine {
         });
         self.namespace_grace_tasks
             .insert(worker_id, (handle, armed));
+    }
+
+    /// Warns when the grace period ended and `worker`, which may not use
+    /// `default`, still has registrations waiting for its namespace.
+    fn warn_held_registrations(&self, worker: &WorkerConnection) {
+        if let Some(NamespaceState::Pending(queue, _)) =
+            self.namespace_states.get(&worker.id).as_deref()
+            && !queue.is_empty()
+        {
+            tracing::warn!(
+                worker_id = %worker.id,
+                held = queue.len(),
+                "Holding this connection's registrations until it declares a namespace on \
+                 `engine::workers::register`: its auth function does not allow it `default`"
+            );
+        }
     }
 
     /// Cancel the namespace-grace timer task for `worker_id`, if still armed.
@@ -2507,7 +2576,10 @@ impl Engine {
         };
         match &mut *state {
             NamespaceState::Pending(queue, bytes) => {
-                if worker.handshake_namespace.is_some() || waits_for_its_name(worker) {
+                if worker.handshake_namespace.is_some()
+                    || may_not_use_default(worker)
+                    || waits_for_its_name(worker)
+                {
                     *bytes += serde_json::to_vec(msg).map_or(0, |encoded| encoded.len());
                     if *bytes > MAX_WAITING_REGISTRATION_BYTES {
                         tracing::warn!(
@@ -3209,7 +3281,7 @@ impl Engine {
                         // matching middleware and can re-target the same namespace.
                         let ns = effective_namespace(namespace).to_string();
                         let middleware_input =
-                            middleware_input(&ns, function_id, data, action.as_ref(), session);
+                            session.middleware_input(&ns, function_id, data.clone(), action);
                         let engine = self.clone();
                         let w = worker.clone();
                         let middleware_id = middleware_id.to_owned();
@@ -5972,6 +6044,11 @@ impl Engine {
     /// stays. A worker's own registrations leave the registry before their
     /// entry does, under the entry's lock, so a key a worker released is
     /// never mistaken for one the engine hosts.
+    ///
+    /// A key a worker listener calls itself is refused to every client of a
+    /// listener with `rbac`, also while nobody holds it: whoever answers it
+    /// decides about the other clients. The id is the final one here, after
+    /// the registration hook and the prefix.
     fn check_or_claim_in(
         &self,
         namespace: &str,
@@ -5985,7 +6062,23 @@ impl Engine {
             InvocationKind::External => "External function",
         };
         let key = (namespace.to_string(), function_id.to_string());
-        match self.function_owners.entry(key) {
+        let entry = self.function_owners.entry(key);
+        if self.a_listener_calls(namespace, function_id) && self.is_client(&worker_id) {
+            tracing::warn!(
+                namespace = %namespace,
+                function_id = %function_id,
+                rejected_worker_id = %worker_id,
+                "{kind_label} '{function_id}' in namespace '{namespace}' is called by a worker \
+                 listener itself; rejecting registration from worker {worker_id}. Host it on a \
+                 worker that connects through a listener without `rbac`."
+            );
+            return Err(NamespaceConflict {
+                namespace: namespace.to_string(),
+                name: function_id.to_string(),
+                owner_worker_id: RESERVED_FOR_LISTENER.to_string(),
+            });
+        }
+        match entry {
             dashmap::mapref::entry::Entry::Occupied(mut occupied) => {
                 let (previous, _prev_kind) = *occupied.get();
                 if previous != worker_id

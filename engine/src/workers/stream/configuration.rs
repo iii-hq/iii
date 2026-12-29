@@ -57,8 +57,17 @@ pub async fn register_config(
         "schema": serde_json::to_value(schemars::schema_for!(StreamModuleConfig))?,
     });
 
-    if try_get_value(engine).await?.is_none() {
-        payload["initial_value"] = serde_json::to_value(seed.cloned().unwrap_or_default())?;
+    match try_get_value(engine).await {
+        Ok(None) => {
+            payload["initial_value"] = serde_json::to_value(seed.cloned().unwrap_or_default())?;
+        }
+        Ok(Some(_)) => {}
+        // Something is stored: keep it. `configuration::set` needs the schema
+        // to replace it, so register that all the same.
+        Err(err) => tracing::warn!(
+            error = %err,
+            "iii-stream: the stored configuration cannot be read; registering its schema only"
+        ),
     }
 
     engine

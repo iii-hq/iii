@@ -62,7 +62,7 @@ pub struct ComposeCli {
     pub ns: Option<String>,
 
     /// Serve with one project brought up first, starting its declared engine
-    /// unless `--engine` selects an existing one.
+    /// unless `--engine` or `III_URL` selects an existing one.
     #[arg(long)]
     pub up: bool,
 

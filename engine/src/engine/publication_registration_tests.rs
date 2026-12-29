@@ -370,3 +370,94 @@ async fn external_handoff_and_invalid_replacements_leave_no_stale_receipt() {
         .unwrap();
     assert!(engine.publication_ids.is_empty());
 }
+
+/// A listener has the middleware [`EFFECTIVE`]. Keep it: the id is free again without it.
+fn reserve(engine: &Engine) -> Arc<WorkerManagerConfig> {
+    let listener = Arc::new(WorkerManagerConfig {
+        middleware_function_id: Some(EFFECTIVE.into()),
+        ..Default::default()
+    });
+    engine.add_listener(&listener);
+    listener
+}
+
+/// The session of a listener with `rbac`.
+fn client(engine: &Engine) -> Session {
+    let mut session = session(engine, true, false);
+    Arc::make_mut(&mut session.config).rbac = Some(serde_json::from_value(json!({})).unwrap());
+    session
+}
+
+fn refused_as_reserved(frame: &Value, request: &Value) {
+    outcome(frame, "registrationrejected", request);
+    assert_eq!(frame["code"], FUNCTION_NAMESPACE_CONFLICT);
+    assert_eq!(frame["owner_worker_id"], RESERVED_FOR_LISTENER);
+}
+
+/// The refusal comes before the engine reads the URL, and at the commit of a publication that was
+/// prepared while the id was free.
+#[tokio::test]
+async fn an_id_that_a_listener_calls_is_refused_at_each_step_of_a_publication() {
+    let engine = Arc::new(Engine::new());
+    let (worker, mut rx) = peer(&engine, client(&engine), &[PUB]);
+    let published = |engine: &Engine| {
+        engine.functions.get_handler(NS, EFFECTIVE).is_some()
+            || engine
+                .function_owners
+                .contains_key(&(NS.into(), EFFECTIVE.into()))
+            || !engine.publication_ids.is_empty()
+    };
+    let regular = fixture("register_a");
+    let mut http = regular.clone();
+    http.as_object_mut().unwrap().remove("bound");
+    http["invocation"] = json!({"url": "https://192.0.2.1/unused"});
+
+    let listener = reserve(&engine);
+    // No HTTP functions worker is there: a later step has another refusal.
+    for request in [&regular, &http] {
+        register(&engine, &worker, request).await;
+        refused_as_reserved(&frame(&mut rx), request);
+        assert!(!published(&engine));
+    }
+    drop(listener);
+
+    install_http(&engine).await;
+    let mut paused = engine.as_ref().clone();
+    let resume = Arc::new(tokio::sync::Notify::new());
+    paused.pause_prepared_http = Some((worker.id, resume.clone()));
+    let mut pending = std::pin::pin!(register(&paused, &worker, &http));
+    assert!(futures_util::poll!(&mut pending).is_pending());
+    let _listener = reserve(&engine);
+    resume.notify_one();
+    pending.await;
+    refused_as_reserved(&frame(&mut rx), &http);
+    assert!(!published(&engine));
+
+    // A worker with no `rbac` on its listener can have it.
+    let (trusted, mut rx) = peer(&engine, session(&engine, true, false), &[PUB]);
+    register(&engine, &trusted, &regular).await;
+    outcome(&frame(&mut rx), "functionregistered", &regular);
+}
+
+/// Who has the id already keeps the publication that it has, with no change to it.
+#[tokio::test]
+async fn a_client_cannot_publish_again_an_id_that_a_listener_calls_now() {
+    let engine = Engine::new();
+    let (worker, mut rx) = peer(&engine, client(&engine), &[PUB]);
+    let a = fixture("register_a");
+    register(&engine, &worker, &a).await;
+    outcome(&frame(&mut rx), "functionregistered", &a);
+    let handler = engine.functions.get_handler(NS, EFFECTIVE).unwrap();
+
+    let _listener = reserve(&engine);
+    let b = fixture("register_b");
+    register(&engine, &worker, &b).await;
+    refused_as_reserved(&frame(&mut rx), &b);
+    let current = engine.functions.get_handler(NS, EFFECTIVE).unwrap();
+    assert!(Arc::ptr_eq(&handler, &current));
+    assert!(matches!(
+        current(None, Value::Null, None, None).await,
+        FunctionResult::Deferred
+    ));
+    assert_eq!(frame(&mut rx)["publication_id"], a["publication_id"]);
+}

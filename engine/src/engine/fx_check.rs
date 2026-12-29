@@ -265,8 +265,7 @@ impl Engine {
                 let handler = self.internal_function_handler(namespace, middleware)?;
                 self.observers.route(namespace, middleware, None)?;
                 if self.fx_graphs.has_policy() {
-                    let envelope =
-                        super::middleware_input(namespace, function_id, &payload, None, session);
+                    let envelope = session.middleware_input(namespace, function_id, payload, &None);
                     self.fx_graphs.check_route(
                         namespace,
                         middleware,

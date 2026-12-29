@@ -165,6 +165,7 @@ struct InvocationRegistration<'a> {
     caller: Option<&'a WorkerConnection>,
     request: Option<Uuid>,
     engine_generated_id: bool,
+    for_observer: bool,
     index: Arc<DeliveryIndex>,
 }
 
@@ -188,10 +189,13 @@ impl Drop for InvocationRegistration<'_> {
         // The engine does not reuse IDs it generates for observer deliveries.
         // For caller-selected IDs, reserve the execution until its reply or
         // disconnect so a late reply cannot complete a replacement call.
-        if self.engine_generated_id
-            && let Some(executor) = self.index.executor.get()
-        {
-            executor.abandon_execution(&self.id, self.generation);
+        // Neither one keeps the depth of an observer's call.
+        if let Some(executor) = self.index.executor.get() {
+            if self.engine_generated_id {
+                executor.abandon_execution(&self.id, self.generation);
+            } else if self.for_observer {
+                executor.release_depth(&self.id, self.generation);
+            }
         }
     }
 }
@@ -690,6 +694,7 @@ impl InvocationHandler {
                 caller,
                 request,
                 engine_generated_id,
+                for_observer: observer_delivery.is_some(),
                 index: index.clone(),
                 invocations: &self.invocations,
                 id: invocation_id,
@@ -960,6 +965,7 @@ mod tests {
             caller: Some(&caller),
             request: Some(request),
             engine_generated_id: false,
+            for_observer: false,
             index: Arc::default(),
         };
         let unrelated = register(other.id, 1, None);
@@ -990,6 +996,7 @@ mod tests {
             caller: Some(&caller),
             request: Some(request),
             engine_generated_id: false,
+            for_observer: false,
             index: Arc::default(),
         };
         assert!(

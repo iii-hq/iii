@@ -1166,7 +1166,7 @@ async fn a_call_through_an_observer_whose_target_never_answers_times_out() {
 }
 
 #[tokio::test]
-async fn an_idless_call_through_an_observer_releases_legacy_depth_on_timeout() {
+async fn a_call_through_an_observer_releases_legacy_depth_on_timeout() {
     let t = spawn_engine(ObserversConfig {
         activation_timeout_ms: 150,
         ..ObserversConfig::default()
@@ -1202,19 +1202,33 @@ async fn an_idless_call_through_an_observer_releases_legacy_depth_on_timeout() {
     );
     assert_eq!(target.inflight_depth(), None);
 
-    // A caller-selected ID must still be reserved until a late reply.
-    let requested = http
-        .call_with(
-            "users::get",
-            json!({}),
-            json!({ "activation": { "observer_id": "route" } }),
-        )
-        .await;
+    // An ID that the caller chose gives the depth back too, and stays
+    // reserved until the late reply, which answers no other call.
+    let id = uuid::Uuid::new_v4();
+    let call = json!({
+        "type": "invokefunction",
+        "invocation_id": id,
+        "function_id": "users::get",
+        "data": {},
+        "activation": { "observer_id": "route" },
+    });
+    http.send(call.clone()).await;
     let delivery = users.invoked("users::get").await;
-    assert_eq!(http.result(requested).await["error"]["code"], "TIMEOUT");
-    assert_eq!(target.inflight_depth(), Some(1));
-    users.reply(&delivery, Value::Null).await;
-    assert!(eventually(|| target.inflight_depth().is_none()).await);
+    assert_eq!(http.result(id).await["error"]["code"], "TIMEOUT");
+    assert_eq!(target.inflight_depth(), None);
+
+    http.send(call.clone()).await;
+    let refused = http.result(id).await;
+    assert_eq!(
+        refused["error"]["code"], "invocation_id_in_use",
+        "{refused}"
+    );
+    users.reply(&delivery, json!("late")).await;
+    get(&mut users, "route").await; // the engine has read the reply
+    http.send(call).await;
+    let again = users.invoked("users::get").await;
+    users.reply(&again, json!("in time")).await;
+    assert_eq!(http.result(id).await["result"], "in time");
 }
 
 #[tokio::test]
