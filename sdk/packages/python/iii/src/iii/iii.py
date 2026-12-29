@@ -3375,12 +3375,14 @@ class III:
         state = fn.observe if fn is not None else None
         if fn is None or fn.handler is None or not isinstance(state, FunctionObservers):
             return
-        epoch = self._connection_epoch
+        # This may be the caller's thread, while the SDK's connects: a new
+        # connection counts its epoch before it is open.
+        is_open = self._is_open()
         # Read before `local_dispatch`, which is written first.
-        decided = state.local_dispatch_epoch == epoch
+        decided = state.local_dispatch_epoch == self._connection_epoch
         if not state.local_dispatch or call.namespace not in (None, state.namespace):
             return
-        if self._is_open() and not decided:
+        if is_open and not decided:
             # An engine without observe.v1 confirms nothing: it takes the call itself.
             confirms = not self._registered_on_connection or FEATURE_OBSERVE_V1 in self._engine_features
             in_time = time.monotonic() - self._connected_at < _LOCAL_WAIT_S
