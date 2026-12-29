@@ -358,6 +358,10 @@ container's transitive dependents down. `on-failure` retries a failed start or a
 exit. A clean run-time exit with `on-failure` is recorded as `stopped`. `always` retries a clean
 run-time exit, which is the answer for a worker that is only correct while it is running.
 
+Use `restart_default` to set the policy for every container in a file that declares none itself. A
+container-level `restart` always wins, and replaces the fallback as a whole. Workers added with
+`compose::add` inherit it too, so a project that sets it doesn't stay down after one crash.
+
 A supervised restart is the same act as `compose::restart`: one container stops and starts, and the
 graph around it is left alone. So its dependents stay up while it is gone. This is the same
 reasoning that non-required starts use: `start_after` is a start order rather than a claim that the
