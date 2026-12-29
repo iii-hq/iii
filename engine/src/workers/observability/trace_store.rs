@@ -325,6 +325,13 @@ impl TraceDiskStore {
             )
         })?;
         set_private_permissions(&directory, true)?;
+        if directory.join(super::log_store::DATABASE_FILE).exists() {
+            // Each store deletes by the size of its whole directory.
+            return Err(format!(
+                "cannot open trace storage '{}': logs are kept there",
+                directory.display()
+            ));
+        }
 
         let database_path = directory.join("traces.sqlite3");
         let mut connection = Connection::open(&database_path).map_err(|err| {

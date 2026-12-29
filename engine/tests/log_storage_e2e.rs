@@ -112,6 +112,26 @@ fn an_older_configuration_needs_only_the_block() {
     logs_live_on(project);
 }
 
+/// Until the record is in the file, so that killing the engine can't lose it.
+fn wait_until_written(project: &Path, sequence: &Value) {
+    let file = project.join("data/observability/logs/logs.sqlite3");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let written = rusqlite::Connection::open(&file).and_then(|connection| {
+            connection.query_row(
+                "SELECT COUNT(*) FROM logs WHERE sequence = ?1",
+                [sequence.as_i64()],
+                |row| row.get::<_, i64>(0),
+            )
+        });
+        if written.is_ok_and(|count| count == 1) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "never written: {sequence}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn logs_live_on(project: tempfile::TempDir) {
     let ours = json!({ "service_name": "log-storage-e2e" });
     let (store_id, sequence) = {
@@ -124,8 +144,7 @@ fn logs_live_on(project: tempfile::TempDir) {
         );
         let list = engine.call(project.path(), "engine::logs::list", ours.clone());
         assert_eq!(list["total"], 1, "{list}");
-        // Records reach the disk within a quarter of a second.
-        std::thread::sleep(Duration::from_secs(1));
+        wait_until_written(project.path(), &list["logs"][0]["sequence"]);
         (
             list["store_id"].clone(),
             list["logs"][0]["sequence"].clone(),

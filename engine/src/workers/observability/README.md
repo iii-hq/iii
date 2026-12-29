@@ -122,7 +122,7 @@ engine restart. Memory-backed stores are unaffected.
 | `trace_storage.max_attribute_bytes` | number | Cap on one attribute value (span, event or link) at ingest. Longer values are cut on a char boundary and end in `…[truncated N bytes]`; a cut `iii.payload.json` also sets `iii.payload.truncated`. `0` disables. Defaults to `65536`. |
 | `log_storage.enabled`       | boolean     | Persist stored logs to SQLite (`logs.sqlite3`). Defaults to `true` for new installations; a configuration without a `log_storage` block keeps logs in memory only. |
 | `log_storage.directory`     | string      | Directory for the archive and its WAL sidecars, used by one engine at a time. Defaults to `./data/observability/logs`. |
-| `log_storage.max_disk_bytes` | number     | Limit for that directory. From 90% on, the oldest logs make room for new ones. Defaults to `1073741824` (1 GiB), minimum 64 MiB. |
+| `log_storage.max_disk_bytes` | number     | Limit for that directory. From 90% on, the oldest logs make room for new ones. Defaults to `1073741824` (1 GiB). Less than 64 MiB counts as 64 MiB, with a warning. A directory of its own, not that of the traces. |
 | `log_storage.retention_seconds` | number  | Age limit for archived logs; `0` disables it. Defaults to `2592000` (30 days). |
 
 ### OTLP Transport
@@ -394,7 +394,8 @@ Records the engine never stored (sampled out, or below `level`) are not counted.
 `log_storage` a restart empties the store and starts both again from zero. With it both live on,
 and when the engine before didn't end properly, or `log_storage` was switched off while it ran, they count
 one record more, for what may be missing; `sequence` then skips ahead, so that no number is given out
-twice.
+twice. If the clock was set back in between, nobody can tell how far, and the store gets a new
+`store_id` instead.
 
 To read on from where you left off, pass `after`. Start at `after` 0, pass no `offset`, keep the
 same filters, and next time pass the `sequence` of the last record of the last answer you processed.

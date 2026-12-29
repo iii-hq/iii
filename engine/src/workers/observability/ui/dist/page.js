@@ -521,7 +521,7 @@ function LogPersistenceSection({
 }) {
   const block = asObject(props.value).log_storage;
   const storage = { ...DEFAULT_LOG_STORAGE, ...asObject(block) };
-  const enabled = block !== void 0 && asBoolean(storage.enabled, true);
+  const enabled = block !== void 0 && block !== null && asBoolean(storage.enabled, true);
   const maxDiskBytes = asNumber(storage.max_disk_bytes);
   const archive = asObject(detailsOf(health?.components?.logs).archive);
   const error = asString(archive.last_error);

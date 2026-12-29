@@ -288,6 +288,8 @@ impl Default for TraceStorageConfig {
     }
 }
 
+const LOG_STORAGE_MIN_DISK_BYTES: u64 = 67_108_864;
+
 /// Durable log storage configuration, beside [`TraceStorageConfig`] and by
 /// the same rule: configurations written before it existed stay memory-only,
 /// and new installations get the default.
@@ -604,8 +606,13 @@ impl ObservabilityWorkerConfig {
             if storage.directory.trim().is_empty() {
                 storage.directory = default.directory;
             }
-            if storage.max_disk_bytes < 67_108_864 {
-                storage.max_disk_bytes = default.max_disk_bytes;
+            if storage.max_disk_bytes < LOG_STORAGE_MIN_DISK_BYTES {
+                tracing::warn!(
+                    asked = storage.max_disk_bytes,
+                    used = LOG_STORAGE_MIN_DISK_BYTES,
+                    "log_storage.max_disk_bytes is below its minimum of 64 MiB"
+                );
+                storage.max_disk_bytes = LOG_STORAGE_MIN_DISK_BYTES;
             }
         }
         self.metrics_max_count = nonzero_usize(self.metrics_max_count);

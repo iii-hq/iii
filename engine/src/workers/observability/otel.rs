@@ -5913,14 +5913,14 @@ impl InMemoryLogStorage {
         }
     }
 
-    /// Drops every record held, and answers the last number given out until
-    /// then. The archive is cleared on its own.
-    pub fn clear(&self) -> u64 {
+    /// Drops every record held. Answers the last number given out until then
+    /// and the archive it counts for, which is cleared on its own.
+    pub fn clear(&self) -> (u64, Option<Arc<super::log_store::LogDiskStore>>) {
         let mut logs = self.logs.write().unwrap();
         for evicted in logs.drain(..) {
             self.note_evicted(&evicted);
         }
-        self.last_sequence()
+        (self.last_sequence(), self.archive())
     }
 
     pub fn len(&self) -> usize {
