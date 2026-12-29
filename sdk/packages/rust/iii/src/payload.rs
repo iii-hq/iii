@@ -17,13 +17,18 @@ use std::{borrow::Cow, io, sync::Arc};
 
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::{Value, ser::Formatter, value::RawValue};
+use serde_json::{
+    Value,
+    ser::{CompactFormatter, Formatter},
+    value::RawValue,
+};
 use uuid::Uuid;
 
 use crate::{
     error::Error,
     iii::{handler_input, handler_output},
     protocol::{Activation, Caller, ErrorBody, FxReference, read_publication_id},
+    types::RemoteFunctionHandlerWithMetadata,
 };
 
 /// A call's input or a result: a tree, or JSON text.
@@ -38,6 +43,29 @@ pub enum Payload {
 /// text, so what was read without a tree is answered without one.
 pub type PayloadHandler =
     Arc<dyn Fn(Payload, Option<Value>) -> BoxFuture<'static, Result<Payload, Error>> + Send + Sync>;
+
+/// `handler` for payloads: a text becomes the tree it takes, and its answer a
+/// text again.
+pub(crate) fn from_tree_handler(handler: RemoteFunctionHandlerWithMetadata) -> PayloadHandler {
+    Arc::new(move |payload: Payload, metadata: Option<Value>| {
+        let form = payload.form();
+        match payload.into_value() {
+            Ok(input) => {
+                let output = handler(input, metadata);
+                Box::pin(async move { output.await.and_then(|output| form.write(output)) })
+            }
+            Err(error) => Box::pin(async move { Err(error) }),
+        }
+    })
+}
+
+/// `handler` for trees alone.
+pub(crate) fn into_tree_handler(handler: PayloadHandler) -> RemoteFunctionHandlerWithMetadata {
+    Arc::new(move |input: Value, metadata: Option<Value>| {
+        let output = handler(Payload::Tree(input), metadata);
+        Box::pin(async move { output.await.and_then(Payload::into_value) })
+    })
+}
 
 /// The form of a payload, which its answer has too.
 #[derive(Debug, Clone, Copy)]
@@ -121,22 +149,107 @@ fn to_text<R: Serialize>(output: &R) -> Result<String, Error> {
     output
         .serialize(&mut serde_json::Serializer::with_formatter(
             &mut text,
-            NumbersOfTree,
+            AsTree::default(),
         ))
         .map_err(|e| Error::Serde(e.to_string()))?;
     String::from_utf8(text).map_err(|e| Error::Serde(e.to_string()))
 }
 
-/// Writes the numbers a tree would hold: an `f32` as the `f64` it is, and no
-/// integer beyond 64 bits.
-struct NumbersOfTree;
+/// The most levels of a result that the engine reads: serde_json reads 127,
+/// and the message around the result is one.
+const DEEPEST_RESULT: usize = 126;
 
-impl Formatter for NumbersOfTree {
+/// Writes what a tree would hold: an `f32` as the `f64` it is, no integer
+/// beyond 64 bits, and a member's name as the number it was made of. A result
+/// that the engine could not read is an error here: the engine drops the
+/// message, and the caller would wait for its timeout.
+#[derive(Default)]
+struct AsTree {
+    depth: usize,
+    in_name: bool,
+}
+
+impl AsTree {
+    fn check(depth: usize) -> io::Result<()> {
+        if depth > DEEPEST_RESULT {
+            return Err(io::Error::other(format!(
+                "the result is nested deeper than {DEEPEST_RESULT} levels"
+            )));
+        }
+        Ok(())
+    }
+
+    fn open(&mut self) -> io::Result<()> {
+        self.depth += 1;
+        Self::check(self.depth)
+    }
+
+    /// An implementation of `Serialize` that says it has no members and then
+    /// writes one is closed twice: that text would be no JSON.
+    fn close(&mut self) -> io::Result<()> {
+        self.depth = self
+            .depth
+            .checked_sub(1)
+            .ok_or_else(|| io::Error::other("the result has more members than its length"))?;
+        Ok(())
+    }
+}
+
+/// How deep the arrays and objects of `value` go.
+fn levels(value: &Value) -> usize {
+    match value {
+        Value::Array(items) => 1 + items.iter().map(levels).max().unwrap_or(0),
+        Value::Object(members) => 1 + members.values().map(levels).max().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+impl Formatter for AsTree {
+    fn begin_array<W: ?Sized + io::Write>(&mut self, writer: &mut W) -> io::Result<()> {
+        self.open()?;
+        writer.write_all(b"[")
+    }
+
+    fn end_array<W: ?Sized + io::Write>(&mut self, writer: &mut W) -> io::Result<()> {
+        self.close()?;
+        writer.write_all(b"]")
+    }
+
+    fn begin_object<W: ?Sized + io::Write>(&mut self, writer: &mut W) -> io::Result<()> {
+        self.open()?;
+        writer.write_all(b"{")
+    }
+
+    fn end_object<W: ?Sized + io::Write>(&mut self, writer: &mut W) -> io::Result<()> {
+        self.close()?;
+        writer.write_all(b"}")
+    }
+
+    fn begin_object_key<W: ?Sized + io::Write>(
+        &mut self,
+        writer: &mut W,
+        first: bool,
+    ) -> io::Result<()> {
+        self.in_name = true;
+        CompactFormatter.begin_object_key(writer, first)
+    }
+
+    fn end_object_key<W: ?Sized + io::Write>(&mut self, writer: &mut W) -> io::Result<()> {
+        self.in_name = false;
+        CompactFormatter.end_object_key(writer)
+    }
+
     fn write_f32<W: ?Sized + io::Write>(&mut self, writer: &mut W, value: f32) -> io::Result<()> {
+        if self.in_name {
+            return CompactFormatter.write_f32(writer, value);
+        }
         self.write_f64(writer, f64::from(value))
     }
 
     fn write_i128<W: ?Sized + io::Write>(&mut self, writer: &mut W, value: i128) -> io::Result<()> {
+        if self.in_name {
+            return CompactFormatter.write_i128(writer, value);
+        }
         match (u64::try_from(value), i64::try_from(value)) {
             (Ok(value), _) => self.write_u64(writer, value),
             (_, Ok(value)) => self.write_i64(writer, value),
@@ -145,10 +258,24 @@ impl Formatter for NumbersOfTree {
     }
 
     fn write_u128<W: ?Sized + io::Write>(&mut self, writer: &mut W, value: u128) -> io::Result<()> {
+        if self.in_name {
+            return CompactFormatter.write_u128(writer, value);
+        }
         match u64::try_from(value) {
             Ok(value) => self.write_u64(writer, value),
             Err(_) => Err(io::Error::other("number out of range")),
         }
+    }
+
+    /// A `RawValue`, which can hold what no tree does.
+    fn write_raw_fragment<W: ?Sized + io::Write>(
+        &mut self,
+        writer: &mut W,
+        fragment: &str,
+    ) -> io::Result<()> {
+        let value: Value = serde_json::from_str(fragment)?;
+        Self::check(self.depth + levels(&value))?;
+        writer.write_all(fragment.as_bytes())
     }
 }
 
@@ -330,6 +457,106 @@ mod tests {
         }
         assert_eq!(written(()), "null");
         assert_eq!(written(json!({ "b": 1, "a": [] })), r#"{"a":[],"b":1}"#);
+    }
+
+    #[test]
+    fn a_number_that_names_a_member_is_written_as_in_a_tree() {
+        assert_eq!(
+            written(BTreeMap::from([(u128::MAX, 1)])),
+            format!(r#"{{"{}":1}}"#, u128::MAX)
+        );
+        assert_eq!(
+            written(BTreeMap::from([(i128::MIN, 1)])),
+            format!(r#"{{"{}":1}}"#, i128::MIN)
+        );
+        #[derive(Clone)]
+        struct ByF32(f32, f32);
+        impl Serialize for ByF32 {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.collect_map([(self.0, self.1)])
+            }
+        }
+        // The name is the `f32`, the member's value the `f64` it is.
+        assert_eq!(written(ByF32(0.1, 0.1)), r#"{"0.1":0.10000000149011612}"#);
+        // A value under such a name is still held to 64 bits.
+        for form in [Form::Tree, Form::Text] {
+            let error = form.write(BTreeMap::from([(u128::MAX, u128::MAX)]));
+            let error = error.unwrap_err().to_string();
+            assert!(error.contains("out of range"), "{error}");
+        }
+    }
+
+    fn nested(levels: usize) -> String {
+        format!("{}{}", "[".repeat(levels), "]".repeat(levels))
+    }
+
+    /// The deepest result that is written is the deepest that an engine reads.
+    #[test]
+    fn a_result_too_deep_for_the_engine_is_an_error() {
+        fn tree(levels: usize) -> Value {
+            (1..levels).fold(json!([]), |inner, _| json!([inner]))
+        }
+        #[derive(Serialize)]
+        struct Around {
+            raw: Box<RawValue>,
+        }
+        let around = |levels| Around {
+            raw: RawValue::from_string(nested(levels)).unwrap(),
+        };
+        let written = [
+            Form::Text.write(tree(DEEPEST_RESULT)),
+            Form::Text.write(around(DEEPEST_RESULT - 1)),
+        ];
+        for payload in written {
+            let Payload::Text(text) = payload.unwrap() else {
+                panic!("text is answered with text");
+            };
+            let tail = AnswerTail {
+                traceparent: None,
+                baggage: None,
+                matched: None,
+                delivered: false,
+            };
+            let message = answer(Uuid::nil(), "f", &text, &tail).unwrap();
+            assert!(serde_json::from_str::<Message>(&message).is_ok());
+            // So a look for streams in it, which reads its tree, can't fail.
+            assert!(Payload::Text(text.clone()).into_value().is_ok());
+            let deeper = message.replace(&text, &format!("[{text}]"));
+            assert!(serde_json::from_str::<Message>(&deeper).is_err());
+        }
+        for error in [
+            Form::Text.write(tree(DEEPEST_RESULT + 1)),
+            Form::Text.write(around(DEEPEST_RESULT)),
+        ] {
+            let error = error.unwrap_err().to_string();
+            assert!(error.contains("nested deeper than 126 levels"), "{error}");
+        }
+    }
+
+    /// What no engine reads is an error here, not a result nobody gets.
+    #[test]
+    fn a_raw_result_that_is_no_tree_is_an_error() {
+        for raw in ["1e999", r#""\ud800""#] {
+            let raw = RawValue::from_string(raw.to_string()).unwrap();
+            assert!(Form::Text.write(raw).is_err());
+        }
+        let raw = RawValue::from_string(r#"{"b": 1, "a": [2]}"#.to_string()).unwrap();
+        assert_eq!(written(raw), r#"{"b": 1, "a": [2]}"#);
+    }
+
+    #[test]
+    fn a_result_with_a_wrong_length_is_an_error_and_not_broken_text() {
+        struct Wrong;
+        impl Serialize for Wrong {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                use serde::ser::SerializeStruct;
+                let mut members = serializer.serialize_struct("Wrong", 0)?;
+                members.serialize_field("a", &1)?;
+                members.end()
+            }
+        }
+        let error = Form::Text.write(Wrong).unwrap_err().to_string();
+        assert!(error.contains("more members"), "{error}");
     }
 
     #[test]

@@ -911,7 +911,7 @@ use crate::{
     },
     reporter::Reporter,
     transport::{self, SendError, WsConnectResult, WsTx},
-    types::{RemoteFunctionData, TracePayloads},
+    types::{RemoteFunctionData, RemoteFunctionHandlerWithMetadata, TracePayloads},
 };
 
 use iii_helpers::observability as telemetry;
@@ -2029,14 +2029,22 @@ pub(crate) fn handler_output<R: serde::Serialize + 'static>(output: R) -> Result
 }
 
 /// Helper trait used internally to convert a sync function into a
-/// [`PayloadHandler`].
+/// [`RemoteFunctionHandlerWithMetadata`].
 #[doc(hidden)]
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not a sync handler of `RegisterFunction::new`",
     note = "a handler takes the request `T: Deserialize + JsonSchema`, and the metadata `Option<Value>` as an optional second argument, and returns `Result<R, iii_sdk::Error>` with `R: Serialize + JsonSchema`"
 )]
 pub trait IntoSyncHandler<Marker>: Send + Sync + 'static {
-    fn into_handler(self) -> PayloadHandler;
+    fn into_handler(self) -> RemoteFunctionHandlerWithMetadata;
+    /// The handler that the SDK calls, which also takes JSON text.
+    #[doc(hidden)]
+    fn into_payload_handler(self) -> PayloadHandler
+    where
+        Self: Sized,
+    {
+        payload::from_tree_handler(self.into_handler())
+    }
     fn request_format() -> Option<Value> {
         None
     }
@@ -2059,7 +2067,11 @@ where
     T: serde::de::DeserializeOwned + schemars::JsonSchema + Send + 'static,
     R: serde::Serialize + schemars::JsonSchema + Send + 'static,
 {
-    fn into_handler(self) -> PayloadHandler {
+    fn into_handler(self) -> RemoteFunctionHandlerWithMetadata {
+        payload::into_tree_handler(self.into_payload_handler())
+    }
+
+    fn into_payload_handler(self) -> PayloadHandler {
         Arc::new(move |payload: Payload, _metadata: Option<Value>| {
             let form = payload.form();
             let output = payload
@@ -2088,7 +2100,11 @@ where
     T: serde::de::DeserializeOwned + schemars::JsonSchema + Send + 'static,
     R: serde::Serialize + schemars::JsonSchema + Send + 'static,
 {
-    fn into_handler(self) -> PayloadHandler {
+    fn into_handler(self) -> RemoteFunctionHandlerWithMetadata {
+        payload::into_tree_handler(self.into_payload_handler())
+    }
+
+    fn into_payload_handler(self) -> PayloadHandler {
         Arc::new(move |payload: Payload, metadata: Option<Value>| {
             let form = payload.form();
             let output = payload
@@ -2113,14 +2129,22 @@ where
 // =============================================================================
 
 /// Helper trait used internally to convert an async function into a
-/// [`PayloadHandler`].
+/// [`RemoteFunctionHandlerWithMetadata`].
 #[doc(hidden)]
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not an async handler of `RegisterFunction::new_async`",
     note = "a handler takes the request `T: Deserialize + JsonSchema`, and the metadata `Option<Value>` as an optional second argument, and returns a `Send + 'static` future of `Result<R, iii_sdk::Error>` with `R: Serialize + JsonSchema`"
 )]
 pub trait IntoAsyncHandler<Marker>: Send + Sync + 'static {
-    fn into_handler(self) -> PayloadHandler;
+    fn into_handler(self) -> RemoteFunctionHandlerWithMetadata;
+    /// The handler that the SDK calls, which also takes JSON text.
+    #[doc(hidden)]
+    fn into_payload_handler(self) -> PayloadHandler
+    where
+        Self: Sized,
+    {
+        payload::from_tree_handler(self.into_handler())
+    }
     fn request_format() -> Option<Value> {
         None
     }
@@ -2198,7 +2222,11 @@ where
     Fut: std::future::Future<Output = Result<R, Error>> + Send + 'static,
     R: serde::Serialize + schemars::JsonSchema + Send + 'static,
 {
-    fn into_handler(self) -> PayloadHandler {
+    fn into_handler(self) -> RemoteFunctionHandlerWithMetadata {
+        payload::into_tree_handler(self.into_payload_handler())
+    }
+
+    fn into_payload_handler(self) -> PayloadHandler {
         async_handler(self)
     }
 
@@ -2221,7 +2249,11 @@ where
     Fut: std::future::Future<Output = Result<R, Error>> + Send + 'static,
     R: serde::Serialize + schemars::JsonSchema + Send + 'static,
 {
-    fn into_handler(self) -> PayloadHandler {
+    fn into_handler(self) -> RemoteFunctionHandlerWithMetadata {
+        payload::into_tree_handler(self.into_payload_handler())
+    }
+
+    fn into_payload_handler(self) -> PayloadHandler {
         async_handler_with_metadata(self)
     }
 
@@ -2316,7 +2348,7 @@ impl RegisterFunction {
                 request: F::request_format(),
                 response: F::response_format(),
             },
-            handler: Some(f.into_handler()),
+            handler: Some(f.into_payload_handler()),
             local_dispatch: true,
             trace_payloads: None,
         }
@@ -2336,7 +2368,7 @@ impl RegisterFunction {
                 request: F::request_format(),
                 response: F::response_format(),
             },
-            handler: Some(f.into_handler()),
+            handler: Some(f.into_payload_handler()),
             local_dispatch: true,
             trace_payloads: None,
         }
@@ -7162,6 +7194,44 @@ mod tests {
         let output = from_tree.into_value().unwrap();
         assert_eq!(from_text.into_value().unwrap(), output);
         output
+    }
+
+    /// `into_handler` gives a handler that is called with a tree, and an
+    /// implementation of its own can give one to register.
+    #[tokio::test]
+    async fn a_handler_made_with_into_handler_takes_a_tree() {
+        let sync = IntoSyncHandler::into_handler(|n: i64| Ok(n + 1));
+        assert_eq!(sync(json!(1), None).await.unwrap(), json!(2));
+        assert!(matches!(
+            sync(json!("a"), None).await.unwrap_err(),
+            Error::Serde(_)
+        ));
+        let with_metadata =
+            IntoAsyncHandler::into_handler(|n: i64, metadata: Option<Value>| async move {
+                Ok(json!([n, metadata]))
+            });
+        assert_eq!(
+            with_metadata(json!(1), Some(json!("m"))).await.unwrap(),
+            json!([1, "m"])
+        );
+
+        struct Own;
+        impl IntoSyncHandler<Own> for Own {
+            fn into_handler(self) -> RemoteFunctionHandlerWithMetadata {
+                Arc::new(|input, metadata| Box::pin(async move { Ok(json!([input, metadata])) }))
+            }
+        }
+        impl IntoAsyncHandler<Own> for Own {
+            fn into_handler(self) -> RemoteFunctionHandlerWithMetadata {
+                Arc::new(|_, _| Box::pin(async { Err(Error::Handler("no".into())) }))
+            }
+        }
+        let own = RegisterFunction::new(Own).into_parts().handler.unwrap();
+        let output = call_handler(&own, json!({ "a": 1 }), Some(json!("m"))).await;
+        assert_eq!(output, json!([{ "a": 1 }, "m"]));
+        let fails = RegisterFunction::new_async(Own).into_parts().handler;
+        let error = fails.unwrap()(Payload::Text("1".into()), None).await;
+        assert!(matches!(error.unwrap_err(), Error::Handler(_)));
     }
 
     /// `input` read by [`handler_input`], and the same from text.
