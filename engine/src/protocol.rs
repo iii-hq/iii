@@ -1526,12 +1526,11 @@ impl Message {
     /// malformed JSON) is left to `Message`, which decodes it or says what is
     /// wrong with it.
     pub fn from_frame(text: &str) -> serde_json::Result<Message> {
-        if text.as_bytes().starts_with(OBSERVED_FRAME_HEAD)
-            && let Ok(ObservedFrame(items)) = serde_json::from_str(text)
-        {
-            return Ok(Message::InvocationsObserved { items });
-        }
-        if text.len() >= PAYLOAD_ONCE_FROM_BYTES
+        if text.as_bytes().starts_with(OBSERVED_FRAME_HEAD) {
+            if let Ok(ObservedFrame(items)) = serde_json::from_str(text) {
+                return Ok(Message::InvocationsObserved { items });
+            }
+        } else if text.len() >= PAYLOAD_ONCE_FROM_BYTES
             && let Ok(PayloadOnce(message)) = serde_json::from_str(text)
         {
             return Ok(message);
@@ -1541,12 +1540,11 @@ impl Message {
 
     /// [`Message::from_frame`] for a binary frame.
     pub fn from_frame_bytes(bytes: &[u8]) -> serde_json::Result<Message> {
-        if bytes.starts_with(OBSERVED_FRAME_HEAD)
-            && let Ok(text) = std::str::from_utf8(bytes)
-        {
-            return Self::from_frame(text);
-        }
-        if bytes.len() >= PAYLOAD_ONCE_FROM_BYTES
+        if bytes.starts_with(OBSERVED_FRAME_HEAD) {
+            if let Ok(text) = std::str::from_utf8(bytes) {
+                return Self::from_frame(text);
+            }
+        } else if bytes.len() >= PAYLOAD_ONCE_FROM_BYTES
             && let Ok(PayloadOnce(message)) = serde_json::from_slice(bytes)
         {
             return Ok(message);
