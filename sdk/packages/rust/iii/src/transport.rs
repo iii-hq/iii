@@ -113,7 +113,8 @@ impl WsTx {
     /// changed once there is room.
     ///
     /// With an error comes the number of messages the system had taken whole:
-    /// what [`send`](Self::send) in a loop would have sent before failing.
+    /// what [`send`](Self::send) in a loop would have sent before failing. The
+    /// connection writes nothing after it, not even to close.
     pub(crate) async fn send_as_one(
         &mut self,
         messages: impl Iterator<Item = WsMessage>,
@@ -148,6 +149,7 @@ impl WsTx {
             Ok(Err(error)) => SendError::Socket(error),
             Err(_) => SendError::Timeout,
         };
+        hold.fail();
         let written = hold.written();
         Err((ends.iter().filter(|end| **end <= written).count(), error))
     }
@@ -203,6 +205,7 @@ struct HoldState {
     written: AtomicU64,
     /// Held bytes to forget, at the end of what is held.
     taken_back: AtomicU64,
+    failed: AtomicBool,
 }
 
 impl Hold {
@@ -237,6 +240,16 @@ impl Hold {
         self.0.taken_back.store(extra, Ordering::Relaxed);
     }
 
+    /// Ends the writes of the connection: the messages still held were
+    /// reported as not sent, so they must not go out with a later write.
+    fn fail(&self) {
+        self.0.failed.store(true, Ordering::Relaxed);
+    }
+
+    fn has_failed(&self) -> bool {
+        self.0.failed.load(Ordering::Relaxed)
+    }
+
     // The stream and its connection's loop are on one task: nothing is
     // ordered by these counts.
     fn is_held(&self) -> bool {
@@ -269,6 +282,13 @@ impl HoldableTcp {
             sent: 0,
             hold: Hold::default(),
         }
+    }
+
+    fn check(&self) -> io::Result<()> {
+        if self.hold.has_failed() {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        Ok(())
     }
 
     fn keep(&mut self, bufs: &[io::IoSlice<'_>]) -> usize {
@@ -320,6 +340,7 @@ impl AsyncWrite for HoldableTcp {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
+        this.check()?;
         if this.hold.is_held() {
             return Poll::Ready(Ok(this.keep(&[io::IoSlice::new(buf)])));
         }
@@ -335,6 +356,7 @@ impl AsyncWrite for HoldableTcp {
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
+        this.check()?;
         if this.hold.is_held() {
             return Poll::Ready(Ok(this.keep(bufs)));
         }
@@ -350,6 +372,7 @@ impl AsyncWrite for HoldableTcp {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        this.check()?;
         if this.hold.is_held() {
             return Poll::Ready(Ok(()));
         }
@@ -359,7 +382,9 @@ impl AsyncWrite for HoldableTcp {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        ready!(this.poll_held(cx))?;
+        if !this.hold.has_failed() {
+            ready!(this.poll_held(cx))?;
+        }
         Pin::new(&mut this.tcp).poll_shutdown(cx)
     }
 }
@@ -514,6 +539,40 @@ mod tests {
         for number in 0..3 {
             let message = engine.next().await.unwrap().unwrap();
             assert_eq!(message.to_text().unwrap(), number.to_string());
+        }
+    }
+
+    /// The engine reads nothing until the write timed out. What it then gets is
+    /// what was reported as sent, also after the close: with messages that can
+    /// be taken back and, as over TLS, without.
+    #[tokio::test]
+    async fn a_close_after_a_failed_write_sends_nothing_that_was_held() {
+        for can_take_back in [true, false] {
+            let (address, server) = test_engine::spawn(false).await;
+            let (stream, _) = connect(format!("ws://{address}"), None).await.unwrap();
+            let (mut tx, rx) = split(stream);
+            tx.can_take_back = can_take_back;
+            let mut engine = server.await.unwrap();
+
+            let message = WsMessage::Text("a".repeat(512 * 1024).into());
+            let messages = std::iter::repeat_n(message, 64);
+            let failed = tx.send_as_one(messages, Duration::from_millis(300)).await;
+            let Err((sent, SendError::Timeout)) = failed else {
+                panic!("the system took 32 MiB that nobody read: {failed:?}");
+            };
+
+            let reader = tokio::spawn(async move {
+                let mut read = 0;
+                while let Some(Ok(WsMessage::Text(_))) = engine.next().await {
+                    read += 1;
+                }
+                read
+            });
+            let closed = tokio::time::timeout(Duration::from_secs(5), tx.close()).await;
+            assert!(closed.expect("nothing to wait for").is_err());
+            assert!(tx.send(WsMessage::Text("b".into())).await.is_err());
+            drop((tx, rx));
+            assert_eq!(reader.await.unwrap(), sent, "taken back: {can_take_back}");
         }
     }
 
