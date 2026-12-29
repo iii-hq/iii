@@ -2896,9 +2896,25 @@ pub(crate) async fn stop_for_up(
     stop.into_error(key)
 }
 
+/// [`stop_for_up`] of a worker that an edit changes: as its restart does, it revokes a sealed run
+/// as reconfigured and stops the VM it runs in, which that `up` must boot anew.
+pub(crate) async fn stop_edited_for_up(
+    ctx: &LifecycleCtx<'_>,
+    children: &mut Children,
+    records: &mut BTreeMap<String, ChildRecord>,
+    key: &str,
+) -> Option<ComposeError> {
+    let error = stop_leaving_vm(ctx, children, records, key).await;
+    if !holds_unconfirmed_stop(records.get(key)) {
+        let _ = await_name_release(ctx, key).await;
+    }
+    error
+}
+
 /// Stops `key` and the VM it runs in, against `ctx`, the declaration it ran: for an edit that
 /// moves it out of its VM, whose next start does not look for that VM. A sealed run is revoked as
-/// reconfigured.
+/// reconfigured. As in a `down`, a VM of a sealed worker whose stop the adapter did not confirm is
+/// an error.
 pub(crate) async fn stop_leaving_vm(
     ctx: &LifecycleCtx<'_>,
     children: &mut Children,
@@ -2914,7 +2930,19 @@ pub(crate) async fn stop_leaving_vm(
     )
     .await;
     if !matches!(stop, Stop::Unconfirmed(_)) {
-        crate::sandbox::stop_own_vm(ctx, key).await;
+        let vm = crate::sandbox::stop_own_vm(ctx, key).await;
+        let sealed = ctx
+            .file
+            .containers
+            .get(key)
+            .is_some_and(|container| container.fx.sealed);
+        if let crate::sandbox::VmStop::Unconfirmed(not_ended) = vm
+            && sealed
+        {
+            let error = earlier_run_unconfirmed(key, &not_ended);
+            record_unconfirmed(records, key, &error);
+            return Some(error);
+        }
     }
     stop.into_error(key)
 }
@@ -5314,6 +5342,38 @@ containers:
         let fourth = down(&ctx, &mut children, &mut records, None, "down-4".into()).await;
         assert_eq!(fourth.status, OpStatus::Ok, "{fourth:?}");
         assert!(!fourth.changed, "{fourth:?}");
+    }
+
+    /// An edit stops a worker whose process is gone and whose VM still runs. When the adapter does
+    /// not confirm the stop of that VM, a sealed worker is failed and held, as after a `down`.
+    #[tokio::test]
+    async fn an_edit_reports_a_sealed_vm_whose_stop_is_not_confirmed() {
+        use crate::sandbox::tests::{answered, refused, status};
+        use iii_sandbox_contract::{SandboxErrorCode, State};
+        for sealed in [true, false] {
+            let mut parts = SealedParts::with_engine(|function, data| match function {
+                "engine::workers::list" => answered(serde_json::json!({ "workers": [] })),
+                // The probe asks for no instance: the answer names the one that runs.
+                "sandbox-libkrun::worker::status" if data["instance"] == 0 => {
+                    refused(SandboxErrorCode::S503, 1)
+                }
+                "sandbox-libkrun::worker::status" => answered(status(State::Running, None, None)),
+                _ => crate::sandbox::tests::not_found(),
+            })
+            .await;
+            let api = parts.file.containers.get_mut("api").unwrap();
+            api.scripts.run = Some("iii call sandbox::start worker=api".into());
+            api.fx.sealed = sealed;
+            let ctx = parts.ctx();
+            let (mut children, mut records) = Default::default();
+            let error = stop_edited_for_up(&ctx, &mut children, &mut records, "api").await;
+            assert_eq!(
+                error.as_ref().map(ComposeError::code),
+                sealed.then_some(crate::fx::seal::checks::STOP_UNCONFIRMED),
+                "{error:?}"
+            );
+            assert_eq!(holds_unconfirmed_stop(records.get("api")), sealed);
+        }
     }
 
     /// iii fx: a confirmed stop for a reconfiguration, then a start that fails, leaves the
