@@ -8,24 +8,6 @@ type: "reference"
 <Visibility for="humans">
 
 <Update label="Unreleased" description="Next release">
-  ## `compose::update-check` shows what an update would move
-
-  `compose::update-check` takes the `file`, `worker`, and `workers` of `compose::update` and answers
-  what that update would do, without doing it: for each worker the version in the lock, the version
-  it would get, the selector the file would declare, and why a worker stays (`current`, `pinned`,
-  `path`, `not_requested`, `unreached`), and whether the update would write the file or the lock
-  and restart the project. It resolves through the same steps as the update, then writes,
-  downloads, and restarts nothing. See
-  [Checking an update](/next/using-iii/compose#checking-an-update).
-
-  ## A listener can limit the size of the messages it accepts
-
-  `iii-worker-manager` takes `max_message_bytes`: the largest JSON message, in bytes, a worker may send
-  on that listener, from `65536` to `67108864` (64 MiB, the default and what every listener accepted
-  before). The engine drops a larger one without buffering it and answers its call with
-  `payload_too_large`. Set it on a listener open to the internet. An older engine refuses a config
-  that sets it.
-
   ## Logs live as long as their traces
 
   The engine can keep its logs on disk beside its traces, with a retention and a size limit of their
@@ -36,6 +18,118 @@ type: "reference"
 
   New installations have it on. An existing configuration keeps logs in memory only, until you turn
   it on in the console or add the block.
+</Update>
+
+<Update label="0.28.2" description="December 28, 2026">
+  ## Security fixes for listeners open to clients you do not trust
+
+  Upgrade the engine if such clients reach `iii-stream` or a worker listener with `rbac` or
+  `middleware_function_id`. Upgrade `iii-sdk` in Rust workers too. These changes also apply to setups
+  where you trust every client:
+
+  - **Host the auth function, the middleware, and the registration hooks on trusted workers.** A
+    session of a listener with `rbac` cannot register a function that a listener names in
+    `auth_function_id`, `middleware_function_id`, `on_function_registration_function_id`, or
+    `on_observer_registration_function_id`. The engine answers `FUNCTION_NAMESPACE_CONFLICT`. Connect
+    the workers that host them through a listener without `rbac`. See
+    [Write the auth function](../creating-workers/worker-manager#write-the-auth-function).
+  - **A listener's middleware also receives what observers run.** When a worker behind
+    `middleware_function_id` observes a function, each activation goes through the middleware, unless
+    the target is the worker's own function or an `engine::*` function. Register the middleware in the
+    target's namespace and forward the activation as you forward a direct call, or the target does
+    not run. The observer's `metadata` is the middleware's second argument: forward it when the target
+    needs it. See
+    [Intercept calls with middleware](../creating-workers/worker-manager#intercept-calls-with-middleware).
+  - **`iii-stream` admits only the clients its `auth_function` accepts.** The function must return an
+    object with a `context` that is not `null`. It can be empty: `{ context: {} }`. When the function
+    throws, returns no `context`, returns `unauthorized: true`, or is not registered, the client gets
+    `401`. When the stored configuration cannot be used at start, every client gets `503` until it is
+    fixed. Without an `auth_function`, every client still connects.
+  - **A session limited to namespaces stays out of `default`.** When its auth function does not grant
+    `default`, the engine holds what the session registers until it declares a namespace it may use.
+    Set the worker's `namespace` option, or `III_NAMESPACE`, to one that the auth function grants. See
+    [Scope a session to namespaces](../creating-workers/worker-manager#scope-a-session-to-namespaces).
+  - **Functions that take an object refuse an array.** The engine's own functions answer
+    `deserialization_error`, and a Rust handler whose input is a struct with named fields fails the
+    call. Send an object with named fields.
+
+  ## `compose::update-check` shows what an update would move
+
+  `compose::update-check` takes the `file`, `worker`, and `workers` of `compose::update` and answers
+  what that update would do, without doing it: for each worker the version in the lock, the version
+  it would get, the selector the file would declare, and why a worker stays (`current`, `pinned`,
+  `path`, `not_requested`, `unreached`), and whether the update would write the file or the lock
+  and restart the project. It resolves through the same steps as the update, then writes,
+  downloads, and restarts nothing. See
+  [Checking an update](../using-iii/compose#checking-an-update).
+
+  ## A listener can limit the size of the messages it accepts
+
+  `iii-worker-manager` takes `max_message_bytes`: the largest JSON message, in bytes, a worker may send
+  on that listener, from `65536` to `67108864` (64 MiB, the default and what every listener accepted
+  before). The engine drops a larger one without buffering it and answers its call with
+  `payload_too_large`. Set it on a listener open to the internet. An older engine refuses a config
+  that sets it.
+
+  ## One restart policy for every worker in the file
+
+  `restart_default` in `worker-compose.yaml` sets the restart policy of each worker that declares no
+  `restart` itself, including the ones `compose::add` writes:
+
+  ```yaml worker-compose.yaml
+  restart_default: on-failure
+
+  containers:
+    state:
+      worker: package://state
+      version: "0.24.4"
+    migrate:
+      worker: path://./workers/migrate
+      restart: no
+  ```
+
+  An older `iii` refuses a file that has it. See
+  [Retrying a worker that fails](../using-iii/compose#retrying-a-worker-that-fails).
+
+  ## Keep a function's payloads out of its trace
+
+  A function can keep its input and output off its own `execute` span. `false` records none of its
+  calls. A predicate gets the input and records only the calls for which it returns `true`:
+
+  ```typescript
+  iii.registerFunction('notes::read', readNote, { tracePayloads: false })
+  iii.registerFunction('store::query', query, {
+    tracePayloads: (input) => (input as { db?: string } | null)?.db === 'public',
+  })
+  ```
+
+  The option is `trace_payloads` in Python, `trace_payloads` and `trace_payloads_when` in Rust, and
+  `TracePayloads` and `TracePayloadsWhen` in Go. It covers the function's own span only: observers and
+  callers record what they receive under their own settings, and an error message can still quote the
+  input.
+
+  ## Read the logs from where you left off
+
+  Each stored log line has a `sequence` number. `engine::logs::list` takes `after` and answers the
+  lines after that number, oldest first:
+
+  ```bash
+  iii call engine::logs::list --json '{"after":41}'
+  ```
+
+  The answer also has `store_id`, `last_sequence`, and `newest_evicted_sequence`, which tell whether the
+  store is new or lines are gone. See [Logging](../creating-workers/observability#logging).
+
+  ## Other fixes
+
+  - With SDK tracing disabled, a Node worker passes the `traceparent` of an incoming call on to the
+    calls its handler makes, so the trace continues.
+  - When a function does not answer in time, `iii call` says so, and that the function may still be
+    running. Before, it reported a connection problem.
+  - Compose errors about a wrong type, duration, worker source, or base image name the field, not its
+    value, so an expanded secret does not appear in them.
+
+  [Compare 0.28.1 to 0.28.2](https://github.com/iii-hq/iii/compare/iii%2Fv0.28.1...iii%2Fv0.28.2).
 </Update>
 
 <Update label="0.28.1" description="December 22, 2026">
