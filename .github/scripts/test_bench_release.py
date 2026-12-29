@@ -15,6 +15,7 @@ from bench_release import (
     Comparison,
     Timing,
     bencher_line,
+    build_jobs,
     confirm,
     exact_filter,
     parse_timings,
@@ -57,6 +58,19 @@ def test_parse_timings_reads_a_result_split_by_engine_logs():
 def test_bencher_line_reads_back():
     timing = Timing(503761654, 481664)
     assert parse_timings(bencher_line("startup/build", timing)) == {"startup/build": timing}
+
+
+@pytest.mark.parametrize(
+    ("cores", "gib", "expected"),
+    [
+        (4, 15.6, 4),  # ubuntu-latest
+        (16, 8.7, 2),  # vultr-16cpu-release
+        (16, 2, 1),
+        (16, 64, 16),
+    ],
+)
+def test_build_jobs_fit_the_memory(cores: int, gib: float, expected: int):
+    assert build_jobs(cores, int(gib * 1024**3)) == expected
 
 
 def test_exact_filter_does_not_match_a_longer_name():
