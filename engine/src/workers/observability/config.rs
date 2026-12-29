@@ -4,7 +4,7 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
-use std::path::Path;
+use std::path::PathBuf;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -631,12 +631,26 @@ impl ObservabilityWorkerConfig {
     pub(crate) fn storages_share_a_directory(&self) -> bool {
         match (&self.trace_storage, &self.log_storage) {
             (Some(traces), Some(logs)) => {
-                let same = Path::new(&traces.directory) == Path::new(&logs.directory);
-                traces.enabled && logs.enabled && same
+                traces.enabled
+                    && logs.enabled
+                    && resolved(&traces.directory) == resolved(&logs.directory)
             }
             _ => false,
         }
     }
+}
+
+/// The place `directory` names, however it is written, also when it or the last
+/// folders of it don't exist yet.
+fn resolved(directory: &str) -> PathBuf {
+    let path = std::path::absolute(directory).unwrap_or_else(|_| PathBuf::from(directory));
+    path.ancestors()
+        .find_map(|there| {
+            let rest = path.strip_prefix(there).ok()?;
+            Some(there.canonicalize().ok()?.join(rest))
+        })
+        .map(|found| found.components().collect())
+        .unwrap_or(path)
 }
 
 fn default_logs_sampling_ratio() -> f64 {
@@ -650,6 +664,35 @@ fn default_logs_console_output() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_directory_is_one_however_it_is_written() {
+        let share = |traces: &str, logs: &str| {
+            let config: ObservabilityWorkerConfig = serde_json::from_value(serde_json::json!({
+                "trace_storage": { "enabled": true, "directory": traces },
+                "log_storage": { "enabled": true, "directory": logs },
+            }))
+            .unwrap();
+            config.storages_share_a_directory()
+        };
+        let here = std::env::current_dir().unwrap();
+        let absolute = here.join("not/there/yet");
+        let absolute = absolute.to_str().unwrap();
+        assert!(share("not/there/yet", "./not/there/yet/"));
+        assert!(share("not/there/yet", absolute));
+        assert!(!share("not/there/yet", "not/there"));
+        assert!(!share("not/there/traces", "not/there/logs"));
+
+        let directory = tempfile::tempdir().unwrap();
+        let at = |name: &str| directory.path().join(name).to_str().unwrap().to_string();
+        std::fs::create_dir(at("real")).unwrap();
+        assert!(share(&at("real"), &at("real/../real")));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(at("real"), at("link")).unwrap();
+            assert!(share(&at("real/new"), &at("link/new")));
+        }
+    }
 
     #[test]
     fn alert_operator_evaluates_all_variants() {

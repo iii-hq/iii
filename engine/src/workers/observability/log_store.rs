@@ -1010,7 +1010,7 @@ impl Writer {
 
     /// Waits for work and does it. Answers once the store is to be closed.
     fn turn(&mut self, store: &LogDiskStore) -> Option<Closed> {
-        let commands = {
+        let command = {
             let (pending, _) = store
                 .work
                 .wait_timeout_while(lock(&store.pending), RETENTION_INTERVAL, |p| p.is_idle())
@@ -1027,29 +1027,28 @@ impl Writer {
                     p.commands.is_empty() && (recovering || !p.is_batch())
                 })
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            std::mem::take(&mut pending.commands)
+            pending.commands.pop_front()
         };
-        if commands.is_empty() {
-            let _ = self.attempt(store, |writer| writer.work_off(store));
-        }
-        for command in commands {
-            match command {
-                #[cfg(test)]
-                Command::Flush(answer) => {
-                    let _ = answer.send(self.attempt(store, |writer| writer.work_off(store)));
+        // One at a time: what stands behind a stop is still there to be refused.
+        match command {
+            None => {
+                let _ = self.attempt(store, |writer| writer.work_off(store));
+            }
+            #[cfg(test)]
+            Some(Command::Flush(answer)) => {
+                let _ = answer.send(self.attempt(store, |writer| writer.work_off(store)));
+            }
+            Some(Command::Clear(sequence, answer)) => {
+                let cleared = self.attempt(store, |writer| writer.clear(store, sequence));
+                let done = cleared.is_ok();
+                let _ = answer.send(cleared);
+                if done {
+                    self.shrink();
                 }
-                Command::Clear(sequence, answer) => {
-                    let cleared = self.attempt(store, |writer| writer.clear(store, sequence));
-                    let done = cleared.is_ok();
-                    let _ = answer.send(cleared);
-                    if done {
-                        self.shrink();
-                    }
-                }
-                Command::Stop(for_good, answer) => {
-                    let outcome = self.attempt(store, |writer| writer.close(store, for_good));
-                    return Some((answer, outcome));
-                }
+            }
+            Some(Command::Stop(for_good, answer)) => {
+                let outcome = self.attempt(store, |writer| writer.close(store, for_good));
+                return Some((answer, outcome));
             }
         }
         None
@@ -1897,6 +1896,49 @@ mod tests {
                 assert_eq!(there.total, here.total);
             }
         }
+        let _ = archive.close(true);
+    }
+
+    #[test]
+    fn a_command_behind_a_stop_hears_that_the_store_closes() {
+        let directory = tempfile::tempdir().unwrap();
+        let (_memory, archive) = start(directory.path(), 10);
+        let (stop, stopped) = mpsc::channel();
+        let (clear, cleared) = mpsc::channel();
+        {
+            let mut pending = lock(&archive.pending);
+            pending.commands.push_back(Command::Stop(true, stop));
+            pending.commands.push_back(Command::Clear(0, clear));
+        }
+        archive.work.notify_one();
+        assert_eq!(stopped.recv_timeout(ANSWER_WAIT).unwrap(), Ok(()));
+        let answer = cleared.recv_timeout(ANSWER_WAIT).unwrap();
+        assert_eq!(answer, Err("the log store is closing".to_string()));
+    }
+
+    /// The file is another engine's by now, under the same id.
+    #[test]
+    fn records_from_while_somebody_else_wrote_the_file_are_kept() {
+        let directory = tempfile::tempdir().unwrap();
+        let (memory, archive) = start(directory.path(), 10);
+        memory.store(log("one", now_ns()));
+        memory.detach_archive();
+        archive.close(false).unwrap();
+        memory.set_archived_through(archive.through());
+        memory.store(log("meanwhile", now_ns()));
+        let (other, archive) = start(directory.path(), 10);
+        assert_eq!(other.store_id(), memory.store_id());
+        other.store(log("the other's", now_ns()));
+        archive.close(true).unwrap();
+
+        let archive = open(directory.path());
+        memory.attach_archive(&archive);
+        archive.flush().unwrap();
+        let page = read(&archive, &after(0));
+        let bodies: Vec<_> = page.logs.iter().map(|log| log.body.as_str()).collect();
+        assert_eq!(bodies, ["one", "the other's", "meanwhile"]);
+        assert_eq!(page.last_sequence, page.logs[2].sequence);
+        assert_eq!(memory.last_sequence(), page.last_sequence);
         let _ = archive.close(true);
     }
 

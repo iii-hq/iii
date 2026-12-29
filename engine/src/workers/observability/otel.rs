@@ -5604,7 +5604,8 @@ impl InMemoryLogStorage {
         let mut store_id = self.store_id.write().unwrap();
         let opened = archive.opened();
         let last = self.last_sequence();
-        let back = *store_id == archive.store_id();
+        // Further than this store: another engine has written there meanwhile.
+        let back = *store_id == archive.store_id() && opened.last_sequence <= last;
         let archived = if back {
             opened.last_sequence
         } else {
