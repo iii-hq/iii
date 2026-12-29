@@ -274,8 +274,7 @@ def command_run(args: argparse.Namespace) -> int:
         resources += [line for line in output.splitlines() if line.startswith("resource ")]
 
     if not current:
-        print("::error::the benchmarks gave no results")
-        return 1
+        problems.append(f"no benchmark of {args.version} gave a result")
     args.output.write_text("\n".join([bencher_line(n, t) for n, t in current.items()] + resources) + "\n")
 
     comparisons = {n: Comparison(n, [(baseline[n].value, t.value)]) for n, t in current.items() if n in baseline}
@@ -321,7 +320,8 @@ def command_run(args: argparse.Namespace) -> int:
     if regressions:
         assert baseline_label is not None
         args.comment.write_text(regression_comment(regressions, args.version, baseline_label, args.run_url))
-    return 0
+    # Without a timing there is nothing to add to the history.
+    return 0 if current else 1
 
 
 def main(argv: list[str] | None = None) -> int:

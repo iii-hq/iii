@@ -89,6 +89,24 @@ def test_a_failed_bench_is_a_problem_and_the_rest_is_kept(tmp_path: Path, monkey
     assert "works/a" in (tmp_path / "bench-output.txt").read_text()
 
 
+def test_a_release_without_any_result_fails_and_still_reports(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(bench_release, "run_bench", lambda *_: ("resource crashes wall_s=1 user_s=1 sys_s=0 maxrss_kb=1\n", 101))
+    monkeypatch.setattr(bench_release, "build", lambda repo: True)
+    monkeypatch.setattr(bench_release, "bench_targets", lambda repo: ["crashes"])
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "outputs"))
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary"))
+    monkeypatch.chdir(tmp_path)
+
+    assert bench_release.main(["run", "--version", "v2", "--scratch", "scratch"]) == 1
+    assert (tmp_path / "outputs").read_text() == "regressions=0\ncompared=0\nproblems=2\n"
+    assert json.loads((tmp_path / "bench-compare.json").read_text())["problems"] == [
+        "crashes of v2 failed (exit code 101)",
+        "no benchmark of v2 gave a result",
+    ]
+    assert "Incomplete run" in (tmp_path / "summary").read_text()
+    assert "resource crashes" in (tmp_path / "bench-output.txt").read_text()
+
+
 def confirm_with(first: tuple[int, int], rounds: list[tuple[int, int] | None]):
     comparisons = {"b": Comparison("b", [first])}
     order: list[str] = []

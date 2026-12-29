@@ -36,6 +36,7 @@
   svg { display: block; width: 100%; overflow: visible; }
   polyline { fill: none; stroke: var(--accent); stroke-width: 1.5; vector-effect: non-scaling-stroke; stroke-linejoin: round; }
   .chart { padding: 8px 16px 16px; } .chart output { display: block; min-height: 20px; } .chart svg { height: 180px; border-bottom: 1px solid var(--line); }
+  .chart input { width: 100%; margin: 8px 0 0; accent-color: var(--accent); }
   .chart line { stroke: var(--dim); vector-effect: non-scaling-stroke; }
   .archived > summary { display: block; padding: 12px 16px; } .archived { border-top: 0; }
   @media (max-width: 640px) { summary { grid-template-columns: minmax(0, 1fr) auto auto; } summary svg { display: none; } }
@@ -118,19 +119,24 @@ function chart({ points, unit }) {
   cursor.setAttribute('y2', 100)
   svg.append(cursor)
   const out = el('output', { className: 'num' })
+  // The same choice as the pointer over the chart, from the keyboard.
+  const slider = el('input', { type: 'range', min: 0, max: points.length - 1, ariaLabel: 'Run' })
   const show = (i) => {
     const { run, value } = points[i]
+    slider.value = i
+    slider.ariaValueText = `${run.label}, ${format(value, unit)}`
     cursor.setAttribute('x1', x(i))
     cursor.setAttribute('x2', x(i))
     out.replaceChildren(el('a', { href: run.commit.url, textContent: run.label }), `  ${new Date(run.date).toISOString().slice(0, 10)}  ${format(value, unit)}`)
   }
   show(points.length - 1)
+  slider.addEventListener('input', () => show(slider.valueAsNumber))
   svg.addEventListener('pointermove', (e) => {
     const box = svg.getBoundingClientRect()
     const i = Math.round(((e.clientX - box.left) / box.width) * (points.length - 1))
     show(Math.min(points.length - 1, Math.max(0, i)))
   })
-  return el('div', { className: 'chart' }, out, svg)
+  return el('div', { className: 'chart' }, out, svg, ...(points.length > 1 ? [slider] : []))
 }
 
 function row(series, change, prereleases) {

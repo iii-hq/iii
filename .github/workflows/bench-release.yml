@@ -164,6 +164,7 @@ jobs:
             git worktree add --detach "$PAGES" FETCH_HEAD
             python3 .github/scripts/publish_bench_page.py --report bench-compare.json --commit "$GITHUB_SHA" --site "$PAGES/dev/bench"
             git -C "$PAGES" add dev/bench
+            if git -C "$PAGES" diff --cached --quiet; then echo "nothing changed"; exit 0; fi
             git -C "$PAGES" -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
               commit -m "publish the benchmark page and comparison for $GITHUB_REF_NAME"
             # Another workflow may have pushed to gh-pages in between: start again from its tip.
@@ -179,6 +180,7 @@ jobs:
         run: gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/comments" -F body=@bench-comment.md --silent
 
       - name: Upload raw criterion data
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: criterion-data-${{ steps.meta.outputs.version }}
