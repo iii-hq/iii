@@ -3688,7 +3688,7 @@ impl ObservabilityWorker {
     ) -> FunctionResult<LogsClearResult, ErrorBody> {
         match otel::get_log_storage() {
             Some(storage) => {
-                let (last_sequence, archive) = storage.clear();
+                let (last_sequence, archive) = storage.clear_until_now();
                 if let Some(archive) = archive {
                     // Waits for the writer thread, as traces::clear does.
                     let cleared =

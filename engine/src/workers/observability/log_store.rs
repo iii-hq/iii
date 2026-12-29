@@ -1689,7 +1689,7 @@ mod tests {
         assert_eq!(found(&page), [(1, "new")]);
         assert_eq!(page.newest_evicted, Some(now - 100 * SECOND));
 
-        let (last, _) = memory.clear();
+        let (last, _) = memory.clear_until_now();
         memory.store(log("after", now));
         archive.clear(last).unwrap();
         let page = read(&archive, &after(0));
@@ -1834,7 +1834,7 @@ mod tests {
             });
             for _ in 0..5 {
                 std::thread::sleep(Duration::from_millis(50));
-                let (last, _) = memory.clear();
+                let (last, _) = memory.clear_until_now();
                 archive.clear(last).unwrap();
                 let left = read(&archive, &LogsFilter::default());
                 assert!(left.logs.iter().all(|log| log.sequence > last));
@@ -1960,7 +1960,7 @@ mod tests {
         assert!(status.physical_bytes <= status.max_disk_bytes);
         assert!(archive.evicted().count > 0);
         let started = Instant::now();
-        archive.clear(memory.clear().0).unwrap();
+        archive.clear(memory.clear_until_now().0).unwrap();
         println!("cleared in {:?}", started.elapsed());
         assert_eq!(read(&archive, &after(0)).total, 0);
         println!("read again after {:?}", started.elapsed());

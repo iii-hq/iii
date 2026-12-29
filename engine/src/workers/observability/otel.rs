@@ -5913,9 +5913,14 @@ impl InMemoryLogStorage {
         }
     }
 
-    /// Drops every record held. Answers the last number given out until then
-    /// and the archive it counts for, which is cleared on its own.
-    pub fn clear(&self) -> (u64, Option<Arc<super::log_store::LogDiskStore>>) {
+    /// Drops every record held. The archive keeps its own.
+    pub fn clear(&self) {
+        self.clear_until_now();
+    }
+
+    /// [`Self::clear`], with the last number given out until then and the
+    /// archive it counts for.
+    pub(super) fn clear_until_now(&self) -> (u64, Option<Arc<super::log_store::LogDiskStore>>) {
         let mut logs = self.logs.write().unwrap();
         for evicted in logs.drain(..) {
             self.note_evicted(&evicted);
