@@ -116,7 +116,28 @@ fn protocol_deserialize_benchmark(c: &mut Criterion) {
         let json = serde_json::to_string(message).expect("serialize");
         group.throughput(Throughput::Bytes(json.len() as u64));
         group.bench_with_input(BenchmarkId::from_parameter(label), &json, |b, json| {
-            b.iter(|| serde_json::from_str::<Message>(json).expect("deserialize"));
+            b.iter(|| Message::from_frame(json).expect("deserialize"));
+        });
+    }
+
+    group.finish();
+}
+
+fn protocol_deserialize_payload_benchmark(c: &mut Criterion) {
+    let mut group = c.benchmark_group("protocol_deserialize_payload");
+
+    for (label, size) in common::payload_sizes() {
+        let call = json!({
+            "type": "invokefunction",
+            "invocation_id": Uuid::new_v4(),
+            "function_id": "bench.echo",
+            "data": common::sized_rows_payload(size),
+            "traceparent": "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+        })
+        .to_string();
+        group.throughput(Throughput::Bytes(call.len() as u64));
+        group.bench_with_input(BenchmarkId::from_parameter(label), &call, |b, call| {
+            b.iter(|| Message::from_frame(call).expect("deserialize"));
         });
     }
 
@@ -169,7 +190,7 @@ fn protocol_roundtrip_benchmark(c: &mut Criterion) {
         group.bench_with_input(BenchmarkId::from_parameter(label), message, |b, msg| {
             b.iter(|| {
                 let json = serde_json::to_string(msg).expect("serialize");
-                let _: Message = serde_json::from_str(&json).expect("deserialize");
+                Message::from_frame(&json).expect("deserialize")
             });
         });
     }
@@ -182,6 +203,7 @@ criterion_group!(
     protocol_serialize_benchmark,
     protocol_deserialize_benchmark,
     protocol_frame_benchmark,
+    protocol_deserialize_payload_benchmark,
     protocol_roundtrip_benchmark,
 );
 criterion_main!(benches);
