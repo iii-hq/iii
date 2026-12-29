@@ -11,7 +11,7 @@ use std::{borrow::Cow, sync::Arc};
 
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
-use tracing::level_filters::LevelFilter;
+use tracing::Level;
 use uuid::Uuid;
 
 use super::Engine;
@@ -156,8 +156,11 @@ impl Engine {
     /// is not such a frame, or something in the engine looks into calls, and
     /// the frame takes the full path, which decides everything again.
     pub(super) fn forward_frame(&self, worker: &Arc<WorkerConnection>, text: &str) -> bool {
-        // The debug log shows each call, and so does the record of calls.
-        if LevelFilter::current() >= LevelFilter::DEBUG
+        // The debug log of the engine and of its invocations shows each call,
+        // and so does the record of calls. `enabled!` asks this thread's
+        // subscriber about those targets only.
+        if tracing::enabled!(target: "iii::engine", Level::DEBUG)
+            || tracing::enabled!(target: "iii::invocation", Level::DEBUG)
             || self.calls.is_on()
             || worker.fx_seal.is_some()
         {
@@ -585,6 +588,30 @@ mod tests {
             assert!(
                 !p.engine.forward_frame(&p.caller, &call(fields)),
                 "{fields}"
+            );
+        }
+    }
+
+    /// Debug for the engine, set for this thread only, takes the full path;
+    /// debug for another target does not.
+    #[tokio::test]
+    async fn the_debug_log_of_the_engine_takes_the_full_path() {
+        use tracing_subscriber::{EnvFilter, layer::SubscriberExt};
+
+        let p = pair(&[], 8).await;
+        let sent = call(r#""data":{}"#);
+        for (directive, forwarded) in [
+            ("iii=debug", false),
+            ("iii::engine=debug", false),
+            ("iii::invocation=debug", false),
+            ("info,hyper=debug", true),
+        ] {
+            let filter = tracing_subscriber::registry().with(EnvFilter::new(directive));
+            let _scope = tracing::subscriber::set_default(filter);
+            assert_eq!(
+                p.engine.forward_frame(&p.caller, &sent),
+                forwarded,
+                "{directive}"
             );
         }
     }
