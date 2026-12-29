@@ -7,60 +7,6 @@
 use thiserror::Error;
 
 #[derive(Error, Debug)]
-#[allow(dead_code)]
-pub enum IiiCliError {
-    #[error(transparent)]
-    Network(#[from] NetworkError),
-
-    #[error(transparent)]
-    Download(#[from] DownloadError),
-
-    #[error(transparent)]
-    Extract(#[from] ExtractError),
-
-    #[error(transparent)]
-    Storage(#[from] StorageError),
-
-    #[error(transparent)]
-    Registry(#[from] RegistryError),
-
-    #[error(transparent)]
-    State(#[from] StateError),
-}
-
-#[derive(Error, Debug)]
-pub enum NetworkError {
-    #[error("HTTP request failed: {0}")]
-    RequestFailed(#[from] reqwest::Error),
-
-    #[error(
-        "GitHub API rate limit exceeded. Set GITHUB_TOKEN or III_GITHUB_TOKEN environment variable for higher limits."
-    )]
-    RateLimited,
-
-    #[error("Release asset not found for platform {platform}: {binary}")]
-    AssetNotFound { binary: String, platform: String },
-}
-
-#[derive(Error, Debug)]
-pub enum DownloadError {
-    #[error("Download failed: {0}")]
-    Failed(String),
-
-    #[error(
-        "SHA256 checksum mismatch for {asset}. Expected: {expected}, got: {actual}. The downloaded file may be corrupted. Try running the command again."
-    )]
-    ChecksumMismatch {
-        asset: String,
-        expected: String,
-        actual: String,
-    },
-
-    #[error("HTTP error: {0}")]
-    Http(#[from] reqwest::Error),
-}
-
-#[derive(Error, Debug)]
 pub enum ExtractError {
     #[error("Failed to extract archive: {0}")]
     ExtractionFailed(String),
@@ -89,25 +35,6 @@ pub enum StorageError {
 
     #[error("Could not resolve home directory to locate the iii bin directory")]
     NoBinDir,
-}
-
-#[derive(Error, Debug)]
-pub enum RegistryError {
-    #[error("{binary} is not available for {platform}. Supported platforms: {supported}")]
-    UnsupportedPlatform {
-        binary: String,
-        platform: String,
-        supported: String,
-    },
-
-    #[error("No releases found for {binary}. This binary may not yet be available for download.")]
-    NoReleasesAvailable { binary: String },
-
-    #[error(
-        "{binary} has more releases than the {read} newest that were read, so its latest one \
-         cannot be told. Name the version to install."
-    )]
-    ReleaseListTooLong { binary: String, read: usize },
 }
 
 #[derive(Error, Debug)]

@@ -56,8 +56,6 @@ pub use workers::config::EngineBuilder;
 mod cli {
     mod download;
     mod error;
-    mod github;
     mod platform;
-    mod registry;
     mod state;
 }

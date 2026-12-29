@@ -13,7 +13,7 @@ use std::{
 };
 
 use super::{
-    ENGINE_CONTAINER, Management, ReleaseAsset, WorkerCheck, WorkerStatus,
+    ENGINE_CONTAINER, Management, ReleaseArchive, WorkerCheck, WorkerStatus,
     check::{lookup, owner_for, unavailable, workers_on},
     current_version, parse_version, phase,
     record::{self, Locked, Paths, Phase, Record, WorkerMove},
@@ -34,8 +34,7 @@ pub(crate) struct Accepted {
     owner: PathBuf,
     from: String,
     to: String,
-    archive: ReleaseAsset,
-    checksum: ReleaseAsset,
+    archive: ReleaseArchive,
     exe_path: PathBuf,
     argv: Vec<String>,
     /// Where the daemon runs, and where the restart starts it again: a relative `-f` in `argv`
@@ -109,12 +108,9 @@ pub(crate) async fn accept(
     if let Some(refused) = refusal(&from, &release.version, true) {
         return Err(refused);
     }
-    let (Some(archive), Some(checksum)) = (release.archive, release.checksum) else {
+    let Some(archive) = release.archive else {
         return Err(ComposeError::EngineReleaseUnavailable {
-            reason: format!(
-                "iii {} has no build with a checksum for this machine",
-                release.version
-            ),
+            reason: format!("iii {} has no build for this machine", release.version),
         });
     };
 
@@ -135,7 +131,6 @@ pub(crate) async fn accept(
         from,
         to: release.version,
         archive,
-        checksum,
         exe_path,
         argv,
         cwd,
@@ -358,12 +353,10 @@ async fn prepare(operation: &Arc<Operation>, accepted: &Accepted, paths: &Paths)
             format!("Checking the SHA-256 of {}", accepted.archive.name),
         )
         .await;
-    source
-        .verify(&accepted.archive.name, &accepted.checksum, &archive)
-        .await
-        .map_err(failed)?;
+    let published = accepted.archive.clone();
     let new_binary = paths.new_binary();
     blocking(move || {
+        published.verify(&archive).map_err(failed)?;
         let binary = source.extract(&archive).map_err(failed)?;
         install_staged(&new_binary, &binary)
     })
@@ -615,7 +608,7 @@ async fn states(daemon: &Daemon, file: &Path) -> Result<BTreeMap<String, String>
 async fn download(
     operation: &Arc<Operation>,
     source: &dyn release::ReleaseSource,
-    archive: &ReleaseAsset,
+    archive: &ReleaseArchive,
 ) -> Result<Vec<u8>> {
     let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
     let fetch = async move {
