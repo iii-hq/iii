@@ -90,15 +90,12 @@ fn errors(checked: &Value, text: &str) -> usize {
 #[ignore = "boots a microVM: needs /dev/kvm or HVF, the network, and III_FX_SANDBOX_ADAPTER"]
 fn only_a_connection_that_nobody_takes_is_an_effect() {
     let checked = check("cases.json", SandboxChoice::Vm).expect("a check");
-    for name in [
-        "own",
-        "own-datagram",
-        "socket-of-the-check",
-        "typed",
-        "namespace",
-    ] {
+    for name in ["own", "own-datagram", "socket-of-the-check", "namespace"] {
         assert_eq!(grade(&checked, name), "confirmed", "{name}: {checked:#}");
     }
+    // Its connection has a type, so it is no ERROR. Its only case gets no answer: not `confirmed`.
+    assert_eq!(grade(&checked, "typed"), "declared", "{checked:#}");
+    assert_eq!(errors(&checked, "lo::typed"), 0, "{checked:#}");
     for name in ["moment", "nobody", "namespace-before", "quick", "send-to"] {
         assert_eq!(grade(&checked, name), "unknown", "{name}: {checked:#}");
     }
