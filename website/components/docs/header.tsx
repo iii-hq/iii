@@ -69,7 +69,6 @@ export function DocsHeader({ stats: buildStats, sidebar }: { stats: CommunitySta
         <DesktopNav
           community={communityLinks(stats)}
           current="Docs"
-          hrefs={{ Docs: '/docs' }}
           caret={
             <Chevron
               direction="down"

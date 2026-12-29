@@ -2,7 +2,7 @@
 
 Shared vectors for the credentials that payload redaction finds inside URL string values of a
 recorded invocation payload (`iii.payload.json`). **Every implementation runs the full set**: the
-engine (`engine/src/workers/observability/redaction.rs`, on the payload's JSON text) and the Node,
+engine (`engine/observability/src/redaction.rs`, on the payload's JSON text) and the Node,
 Python, Rust and Go SDKs (`redact`, on the value before it is serialized). Changing the rule means
 changing this file first.
 

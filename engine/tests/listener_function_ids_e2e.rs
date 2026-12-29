@@ -309,6 +309,38 @@ async fn a_trusted_worker_takes_its_ids_again_after_a_reconnect() {
     assert!(!worker.has_seen(is_refusal));
 }
 
+/// The engine keeps the registrations of a worker until its
+/// `engine::workers::register` gives the namespace, and refuses the id then.
+#[tokio::test]
+async fn an_id_registered_before_the_worker_announces_itself_is_refused() {
+    let t = engine_with_middleware().await;
+    let publication = uuid::Uuid::new_v4().to_string();
+    let mut client = Client::open(t.port, "client").await;
+    client
+        .register_function_with(json!({
+            "type": "registerfunction",
+            "id": "svc::middleware",
+            "publication_id": publication,
+        }))
+        .await;
+    client.register_function("client::own").await;
+    client.announce_with(&["fx.publication.v1"]).await;
+    let rejected = client
+        .expect("registrationrejected", |f| {
+            f["type"] == "registrationrejected"
+        })
+        .await;
+    assert_eq!(rejected["function_id"], "svc::middleware");
+    assert_eq!(rejected["publication_id"], publication);
+    registered(&t.engine, "default", "client::own").await;
+    assert!(
+        t.engine
+            .functions
+            .get("default", "svc::middleware")
+            .is_none()
+    );
+}
+
 /// Listeners start one after another: the ids of one that does not listen yet
 /// are refused to the clients of the first.
 #[tokio::test]

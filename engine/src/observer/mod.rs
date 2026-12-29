@@ -22,14 +22,17 @@
 //!   `configuration::on-updated`, ...).
 //! - `engine_owned`: observers the engine creates for its own modules.
 
+#[cfg(test)]
+mod activation_race_tests;
 pub mod builtins;
 mod config;
 mod context;
 mod dispatch;
 pub mod engine_owned;
 pub mod events;
+mod fx;
 mod host_view;
-mod lifecycle;
+pub(crate) mod lifecycle;
 mod owner;
 mod persistent;
 mod registry;
@@ -58,8 +61,11 @@ pub use owner::{ActiveSet, FunctionOptions, validate_args_format};
 pub use registry::ObserveRequest;
 
 use crate::{
-    function::FunctionsRegistry, invocation::InvocationHandler, protocol::ObserverState,
-    worker_connections::WorkerConnectionRegistry, workers::observability::metrics::EngineMetrics,
+    function::FunctionsRegistry,
+    invocation::InvocationHandler,
+    protocol::ObserverState,
+    worker_connections::WorkerConnectionRegistry,
+    workers::{calls_record::CallRecord, observability::metrics::EngineMetrics},
 };
 
 /// `(namespace, function_id)`. The registry shares one per function, in an
@@ -76,6 +82,8 @@ pub(crate) struct Deps {
     /// The engine's `(namespace, function_id)` → owning connection map: who
     /// may report for, deliver for and ack observers of a function.
     pub function_owners: Arc<DashMap<FnKey, (Uuid, crate::engine::InvocationKind)>>,
+    pub fx: Arc<crate::engine::fx_graph::FxGraphs>,
+    pub calls: Arc<CallRecord>,
 }
 
 /// One observer in an index, by identity: two observers under the same id
@@ -297,6 +305,11 @@ pub struct ObserverRegistry {
     by_connection: ByConnection<HeldSet>,
     by_function: DashMap<Arc<FnKey>, Arc<owner::FunctionEntry>>,
     by_target: DashMap<Arc<FnKey>, HeldSet>,
+    /// The sources whose `args_format` marks function ids: a change of one of those functions
+    /// checks their observers again.
+    naming: lifecycle::Lock<HashSet<FnKey>>,
+    /// Whether a sealed worker ever added an observer with args.
+    sealed_args: std::sync::atomic::AtomicBool,
     /// The routed hook's view (see [`ObserverRegistry::route`]): functions
     /// with active observers and private functions a connection hosts, each
     /// with its active set, and the functions anyone may call whose last
@@ -377,6 +390,9 @@ pub struct ObserverRegistry {
     /// Invocations the engine did not send because the target worker cannot
     /// receive them, newest last (see [`ObserverRegistry::refused_send`]).
     refused_sends: Mutex<std::collections::VecDeque<dispatch::RefusedSend>>,
+    /// Tests: runs once in `create`, after its checks and before its publish.
+    #[cfg(test)]
+    pub(crate) before_publish: std::sync::Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
 }
 
 impl Default for ObserverRegistry {
@@ -396,6 +412,8 @@ impl ObserverRegistry {
             by_connection: ByConnection::default(),
             by_function: DashMap::new(),
             by_target: DashMap::new(),
+            naming: Default::default(),
+            sealed_args: Default::default(),
             routed: owner::RoutedShards::new(),
             routed_live: AtomicUsize::new(0),
             rebuild: lifecycle::Lock::new(()),
@@ -426,6 +444,8 @@ impl ObserverRegistry {
             revision_order: Mutex::new(std::collections::VecDeque::new()),
             drop_export: std::sync::atomic::AtomicBool::new(false),
             refused_sends: Mutex::new(std::collections::VecDeque::new()),
+            #[cfg(test)]
+            before_publish: std::sync::Mutex::new(None),
         }
     }
 
@@ -435,6 +455,8 @@ impl ObserverRegistry {
         workers: Arc<WorkerConnectionRegistry>,
         invocations: Weak<InvocationHandler>,
         function_owners: Arc<DashMap<FnKey, (Uuid, crate::engine::InvocationKind)>>,
+        fx: Arc<crate::engine::fx_graph::FxGraphs>,
+        calls: Arc<CallRecord>,
     ) {
         let _ = self.this.set(Arc::downgrade(self));
         let _ = self.deps.set(Deps {
@@ -442,6 +464,8 @@ impl ObserverRegistry {
             workers,
             invocations,
             function_owners,
+            fx,
+            calls,
         });
     }
 
@@ -642,11 +666,19 @@ pub(crate) mod work {
 /// ([`interleave::enable`]).
 #[cfg(test)]
 pub(crate) mod interleave {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
+
+    type Step = Box<dyn FnOnce()>;
 
     thread_local! {
         /// The thread's xorshift state; `0` while it pauses nowhere.
         static STATE: Cell<u64> = const { Cell::new(0) };
+        static ONCE: RefCell<Option<Step>> = const { RefCell::new(None) };
+    }
+
+    /// Runs `step` at the next point of this thread.
+    pub(crate) fn once(step: impl FnOnce() + 'static) {
+        ONCE.set(Some(Box::new(step)));
     }
 
     /// Pauses this thread at random at every point from now on.
@@ -657,6 +689,9 @@ pub(crate) mod interleave {
     /// One point: a yield one time in four, a sleep of up to 63 µs another,
     /// nothing otherwise.
     pub(crate) fn point() {
+        if let Some(step) = ONCE.take() {
+            return step();
+        }
         STATE.with(|state| {
             let mut x = state.get();
             if x == 0 {

@@ -108,10 +108,13 @@ async fn fill_queue(
     peer: uuid::Uuid,
     function_id: &'static str,
 ) -> tokio::task::JoinHandle<(Client, Vec<uuid::Uuid>)> {
-    let blob = "x".repeat(256 * 1024);
+    // Small enough to fill the queue well before the idle deadline drops the
+    // peer, and enough of them for the queue, the batch its writer holds and
+    // the buffers of the socket.
+    let blob = "x".repeat(64 * 1024);
     let flood = tokio::spawn(async move {
         let mut calls = Vec::new();
-        for _ in 0..240 {
+        for _ in 0..400 {
             calls.push(caller.call(function_id, json!({ "blob": blob })).await);
         }
         (caller, calls)

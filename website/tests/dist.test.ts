@@ -191,6 +191,16 @@ test("404.html is a real not-found document", async () => {
   assert.match(html, /Page not found/)
 })
 
+test("links to the docs stay on the host that serves the page, so a preview deploy opens its own docs", async () => {
+  const pages = readdirSync(DIST, { recursive: true, encoding: "utf8" }).filter((f) => f.endsWith(".html"))
+  const offenders: string[] = []
+  for (const page of pages) {
+    const link = (await read(page)).match(/<a\b[^>]*\shref="(https:\/\/(?:iii\.dev\/docs|docs\.iii\.dev)[^"]*)"/)
+    if (link) offenders.push(`${page} → ${link[1]}`)
+  }
+  assert.deepEqual(offenders, [])
+})
+
 // --- blog -------------------------------------------------------------------
 
 test("blog index emits at /blog/ and links to the sample post", async () => {

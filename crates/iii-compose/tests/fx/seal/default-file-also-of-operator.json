@@ -1,0 +1,94 @@
+{
+  "about": "The operator names the default file of an entry that has another place: the file stays with both places when it does not exist, so its mode does not change, and no line names it.",
+  "interface": {
+    "worker": "shop",
+    "functions": [
+      {
+        "id": "shop::execute",
+        "grade": "declared",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "write",
+            "name": "shop:SqliteFile",
+            "place": {
+              "file": "./data/iii.db",
+              "config": "databases.*.database",
+              "default": "./data/iii.db"
+            },
+            "evidence": "in code"
+          },
+          {
+            "kind": "connect",
+            "name": "shop:Postgres",
+            "place": {
+              "config": "databases.*.url",
+              "default": "postgres://localhost:5432",
+              "host": "localhost",
+              "port": 5432
+            },
+            "evidence": "in code"
+          }
+        ]
+      },
+      {
+        "id": "shop::export",
+        "grade": "declared",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "read",
+            "name": "shop:Source",
+            "place": {
+              "file": null,
+              "env": "SOURCE"
+            },
+            "evidence": "in code"
+          }
+        ]
+      }
+    ]
+  },
+  "env": {
+    "SOURCE": "data//iii.db"
+  },
+  "config": {
+    "databases": {
+      "live": {
+        "url": "postgres://pg.internal/shop"
+      }
+    }
+  },
+  "operator_config": {
+    "databases": {
+      "live": {
+        "url": "postgres://pg.internal/shop"
+      }
+    }
+  },
+  "expected": {
+    "seal": {
+      "network": [
+        {
+          "host": "100.96.0.1",
+          "port": 49134
+        },
+        {
+          "host": "pg.internal",
+          "port": 5432
+        }
+      ],
+      "mounts": [
+        {
+          "host_path": "/home/op/shop/data/iii.db",
+          "guest_path": "/home/op/shop/data/iii.db",
+          "kind": "file",
+          "read_only": false
+        }
+      ],
+      "digest": "sha256:093cacccb9936b5991e6438f12bbc6c050c03a946c63040e3e286df0e72e2055",
+      "source": "interface",
+      "notes": []
+    }
+  }
+}

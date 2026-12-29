@@ -1,0 +1,32 @@
+{
+  "about": "The real notes worker.",
+  "interface_file": "../notes/interface.json",
+  "env": {
+    "FEED_URL": "https://feed.notes.example/rss"
+  },
+  "expected": {
+    "seal": {
+      "network": [
+        {
+          "host": "100.96.0.1",
+          "port": 49134
+        },
+        {
+          "host": "feed.notes.example",
+          "port": 443
+        }
+      ],
+      "mounts": [
+        {
+          "host_path": "/work/pulled.txt",
+          "guest_path": "/work/pulled.txt",
+          "kind": "file",
+          "read_only": false
+        }
+      ],
+      "digest": "sha256:ef2c7acadcd69847dfab9c773444887ca662e7131dcbc7b0a4800c83b722ad23",
+      "source": "interface",
+      "notes": []
+    }
+  }
+}

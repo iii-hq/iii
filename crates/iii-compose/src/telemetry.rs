@@ -90,7 +90,7 @@ pub(crate) async fn send_waiting(reports: Vec<Report>, wait: bool) {
     if wait {
         send(reports).await;
     } else {
-        tokio::spawn(send(reports));
+        iii_compose_base::task::spawn(send(reports));
     }
 }
 

@@ -1,0 +1,11 @@
+{
+  "about": "JSON that has no functions array.",
+  "interface_text": "[]",
+  "expected": {
+    "diagnostics": [
+      {
+        "code": "interface_shape"
+      }
+    ]
+  }
+}

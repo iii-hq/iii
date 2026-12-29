@@ -20,7 +20,6 @@ pub mod build;
 pub mod build_record;
 mod build_step;
 pub mod caller_report;
-pub mod ci;
 pub mod cli;
 pub mod config;
 pub mod configuration;
@@ -32,6 +31,7 @@ pub mod engine;
 pub mod engine_compat;
 pub mod engine_update;
 pub mod error;
+pub mod fx;
 pub mod hooks;
 pub mod interpolate;
 pub mod lifecycle;
@@ -39,7 +39,6 @@ mod lockfile;
 pub mod logs;
 mod managed_engine;
 pub mod manifest;
-pub mod namespace;
 pub mod operation;
 mod parallelism;
 pub mod process;
@@ -49,6 +48,7 @@ pub mod ps;
 pub mod registry;
 pub mod remote;
 pub mod report;
+mod request;
 mod restart;
 pub mod sandbox;
 mod shutdown;
@@ -63,6 +63,7 @@ pub use build_step::run_host_build;
 pub use cli::{BuildCli, ComposeCli, ComposeCommand, ComposeLogsCli, ComposeSubcommand};
 pub use config::{ComposeFile, Container, EngineSpec, RestartConfig, RestartPolicy, WorkerSource};
 pub use error::{ComposeError, Result};
+pub use iii_compose_base::{ci, namespace};
 pub use lockfile::lock_published;
 pub use manifest::{StartSpec, ValidationReport};
 
@@ -122,6 +123,29 @@ pub fn resolve_engine_mode(
     EngineMode::External {
         url: url.to_string(),
     }
+}
+
+/// What `--up` says when `III_URL` keeps it from starting the engine that the file declares. The
+/// variable often stays in a terminal after its project stopped, and then no engine answers there.
+/// `--engine` gets no line: the caller typed it in the same command.
+fn unused_engine_section(
+    file: Option<&ComposeFile>,
+    start: bool,
+    explicit_engine_url: Option<&str>,
+    environment_engine_url: Option<&str>,
+) -> Option<String> {
+    let file = file.filter(|file| file.engine.is_some())?;
+    let url = environment_engine_url
+        .map(str::trim)
+        .filter(|url| !url.is_empty())?;
+    (start && explicit_engine_url.is_none()).then(|| {
+        format!(
+            "warning: III_URL is set, so Compose uses the engine at {url}, which must already run, \
+             and does not start the engine of the `engine:` section of {}. To start that engine, \
+             unset III_URL and run the command again.",
+            file.path.display()
+        )
+    })
 }
 
 /// Where a project's daemon is reached: its engine, its namespace and the compose file.
@@ -568,6 +592,15 @@ async fn serve_project(
         return Ok(());
     }
 
+    if let Some(warning) = unused_engine_section(
+        initial_file.as_ref(),
+        start,
+        explicit_engine_url.as_deref(),
+        environment_engine_url.as_deref(),
+    ) {
+        report::line(&warning.yellow().to_string());
+    }
+
     // Installed before the first owned process starts (by `serve`, before an engine update's
     // startup hook). Signal delivery uses separate process groups, so compose must stay alive
     // long enough to stop each child itself.
@@ -772,6 +805,10 @@ async fn serve_daemon(
         engine_policy,
         shutdown::ShutdownController::with_parent(shutdown.clone()),
     );
+    // iii fx: a sealed start needs the engine Compose manages, and its control.
+    if let Some(control) = managed_engine.and_then(managed_engine::ManagedEngine::seal_control) {
+        daemon.engine().set_seal_control(control.clone());
+    }
 
     // Announce only once the engine has accepted this daemon. A rejection
     // arrives within a round trip, and printing "serving" before hearing it
@@ -1117,6 +1154,9 @@ async fn serve_daemon(
     // remote mutation during initial --up would replace that block and interleave
     // two operations' cursor movement.
     remote::register_mutations(&daemon);
+    fx::register(&daemon);
+    fx::generate::register(&daemon);
+    fx::tiers::register(&daemon);
 
     // Serve until asked to stop, or until the engine refuses this identity.
     //
@@ -1184,7 +1224,9 @@ fn report_error(err: &ComposeError) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{ComposeFile, load_invocation_file, resolve_daemon_namespace, serve};
+    use super::{
+        ComposeFile, load_invocation_file, resolve_daemon_namespace, serve, unused_engine_section,
+    };
 
     fn compose_with_namespace() -> ComposeFile {
         ComposeFile::parse(
@@ -1192,6 +1234,40 @@ mod tests {
             "/srv/app/worker-compose.yaml",
         )
         .unwrap()
+    }
+
+    #[test]
+    fn only_an_environment_engine_that_beats_the_file_one_gives_a_warning() {
+        let managed = ComposeFile::parse(
+            "engine: { url: 'ws://127.0.0.1:35711', workers: {} }\ncontainers: {}\n",
+            "/srv/app/worker-compose.yaml",
+        )
+        .unwrap();
+        let external = compose_with_namespace();
+        let set = Some("ws://127.0.0.1:35700");
+
+        let warning = unused_engine_section(Some(&managed), true, None, set).unwrap();
+        for part in [
+            "III_URL is set",
+            "ws://127.0.0.1:35700",
+            "/srv/app/worker-compose.yaml",
+            "unset III_URL",
+        ] {
+            assert!(warning.contains(part), "{part}: {warning}");
+        }
+
+        // The file has no engine, Compose was not asked to start one, the caller typed the
+        // address, or the variable holds nothing.
+        for (file, start, flag, environment) in [
+            (Some(&external), true, None, set),
+            (None, true, None, set),
+            (Some(&managed), false, None, set),
+            (Some(&managed), true, Some("ws://flag:1"), set),
+            (Some(&managed), true, None, Some("  ")),
+            (Some(&managed), true, None, None),
+        ] {
+            assert_eq!(unused_engine_section(file, start, flag, environment), None);
+        }
     }
 
     #[test]

@@ -1,0 +1,63 @@
+{
+  "about": "A path under a file is a conflict, also when a folder above both covers them.",
+  "interface": {
+    "worker": "w",
+    "functions": [
+      {
+        "id": "w::a",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "read",
+            "name": "w:Data",
+            "place": {
+              "folder": "/srv/data"
+            },
+            "evidence": "seen"
+          }
+        ]
+      },
+      {
+        "id": "w::b",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "read",
+            "name": "w:Sub",
+            "place": {
+              "file": "/srv/data/sub"
+            },
+            "evidence": "seen"
+          }
+        ]
+      },
+      {
+        "id": "w::c",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "read",
+            "name": "w:X",
+            "place": {
+              "file": "/srv/data/sub/x"
+            },
+            "evidence": "seen"
+          }
+        ]
+      }
+    ]
+  },
+  "expected": {
+    "diagnostics": [
+      {
+        "code": "kind_conflict",
+        "function": "w::c",
+        "item": 0,
+        "effect": "w:X"
+      }
+    ]
+  }
+}

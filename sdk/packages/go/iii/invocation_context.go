@@ -3,6 +3,8 @@ package iii
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 )
 
 // This file is the current-invocation context: a context.Context value, set around
@@ -14,7 +16,16 @@ import (
 type invocationKey struct{}
 
 // invocation is the context value.
+type fxContinuation struct {
+	owner *Client
+	epoch uint64
+	ref   string
+}
+
+var errFXConnection = errors.New("iii: restricted invocation context requires its original negotiated connection")
+
 type invocation struct {
+	fx           *fxContinuation
 	functionID   string
 	invocationID string
 	caller       *Caller
@@ -27,6 +38,8 @@ type invocation struct {
 	trace traceContext
 	// localDepth counts the local calls nested above this one (0 for a remote one).
 	localDepth int
+	// client runs the handler: CurrentClient gives it.
+	client *Client
 }
 
 func withInvocation(ctx context.Context, inv *invocation) context.Context {
@@ -66,6 +79,40 @@ func InvocationFromContext(ctx context.Context) (Invocation, bool) {
 		out.Activation = &a
 	}
 	return out, true
+}
+
+// CurrentClient returns the client of the place where the caller runs:
+//
+//  1. With the ctx of a handler (or a ctx made from it): the client that runs the
+//     handler.
+//  2. Else, when the process has one client: that client.
+//  3. Else an error: the process has no client, or more than one and the SDK does not
+//     pick one. Pass the client to the call.
+//
+// A client is of the process from [New] (or [RegisterWorker]) until its [Client.Close]
+// or [Client.Shutdown]. The shutdown takes it out of step 2 only: a handler of it that
+// still runs keeps it in step 1.
+//
+//	func handler(ctx context.Context, data json.RawMessage) (any, error) {
+//	    client, err := iii.CurrentClient(ctx)
+//	    if err != nil {
+//	        return nil, err
+//	    }
+//	    return client.Call(ctx, iii.CallRequest{FunctionID: "state::get", Payload: data})
+//	}
+func CurrentClient(ctx context.Context) (*Client, error) {
+	if inv := invocationFrom(ctx); inv != nil && inv.client != nil {
+		return inv.client, nil
+	}
+	clients := processClients()
+	switch len(clients) {
+	case 1:
+		return clients[0], nil
+	case 0:
+		return nil, errors.New("iii: this process has no iii client: call iii.RegisterWorker first")
+	default:
+		return nil, fmt.Errorf("iii: this process has %d iii clients and no handler runs here: pass the client to the call", len(clients))
+	}
 }
 
 func cloneCaller(c *Caller) *Caller {

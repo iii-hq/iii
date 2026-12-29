@@ -1052,11 +1052,9 @@ export function releaseInput(s: InputStream, failure?: Error): Promise<void> {
 }
 
 /**
- * Ends `s`, an end a call took to send as its ref and never sent (its pipes
- * could not be created): nothing else will. An InputStream is cancelled, and
- * one that never opened attaches first, so its writer learns the reader left;
- * an OutputStream is aborted with `reason`, opened first so its reader learns
- * of it.
+ * Ends `s`, an end taken for an envelope that never went out: nothing else will.
+ * An InputStream is cancelled, attaching first if needed so its writer learns
+ * the reader left; an OutputStream is opened and aborted with `reason`.
  */
 export function releaseUnsent(s: InputStream | OutputStream, reason: string): Promise<void> {
   if (s instanceof InputStream) return handled(cancelInput(inputState(s), true))

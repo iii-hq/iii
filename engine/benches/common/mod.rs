@@ -43,6 +43,39 @@ pub fn sized_payload(target_bytes: usize) -> Value {
     })
 }
 
+pub fn rows_payload(rows: usize) -> Value {
+    let rows: Vec<Value> = (0..rows)
+        .map(|id| {
+            serde_json::json!({
+                "id": id,
+                "name": "customer record",
+                "active": true,
+                "tags": ["a", "b"],
+            })
+        })
+        .collect();
+
+    serde_json::json!({ "rows": rows })
+}
+
+/// A list of small objects of about `target_bytes` as JSON, as a query answers.
+pub fn sized_rows_payload(target_bytes: usize) -> Value {
+    let row = |n: usize| {
+        serde_json::json!({
+            "id": format!("order-{n:06}"),
+            "customer": format!("Customer \"{n}\""),
+            "total": n * 100,
+            "paid": n.is_multiple_of(2),
+            "note": null,
+        })
+    };
+    let row_bytes = row(0).to_string().len() + 1;
+
+    serde_json::json!({
+        "rows": (0..target_bytes / row_bytes).map(row).collect::<Vec<_>>(),
+    })
+}
+
 pub fn concurrency_levels() -> [usize; 4] {
     [1, 8, 32, 128]
 }

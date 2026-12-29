@@ -96,7 +96,7 @@ impl PostRunSupervisor {
                 return;
             }
         };
-        state.tasks.push(tokio::spawn(async move {
+        state.tasks.push(iii_compose_base::task::spawn(async move {
             let child = &mut hook.child;
             let mut stdout = child.stdout.take();
             let mut stderr = child.stderr.take();

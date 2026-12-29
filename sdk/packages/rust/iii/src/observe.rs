@@ -331,8 +331,13 @@ pub(crate) struct ObserverEntry {
     pub(crate) send_lock: Mutex<()>,
 }
 
-/// The next [`ObserverEntry::seq`].
-static NEXT_OBSERVER_SEQ: AtomicU64 = AtomicU64::new(0);
+static NEXT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// The next number for an observer ([`ObserverEntry::seq`]) or a frame: which
+/// of two was made first.
+pub(crate) fn next_seq() -> u64 {
+    NEXT_SEQ.fetch_add(1, Ordering::Relaxed)
+}
 
 /// [`ObserverEntry::sent_epoch`] of an observer not sent yet.
 pub(crate) const NOT_SENT: u64 = u64::MAX;
@@ -346,7 +351,7 @@ impl ObserverEntry {
         });
         Self {
             id,
-            seq: NEXT_OBSERVER_SEQ.fetch_add(1, Ordering::Relaxed),
+            seq: next_seq(),
             message,
             status,
             warnings: Mutex::new(Vec::new()),

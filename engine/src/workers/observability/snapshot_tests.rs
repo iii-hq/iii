@@ -76,6 +76,7 @@ async fn serialized_selfmetrics_excludes_current_and_includes_previous_call() {
                 None,
                 None,
                 InvocationCtx::engine_internal(),
+                None,
             )
             .await
             .unwrap()

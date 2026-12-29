@@ -674,6 +674,7 @@ mod tests {
                 code: "GET_FAILED".to_string(),
                 message: "custom get failed".to_string(),
                 stacktrace: None,
+                details: None,
             })
         });
 
@@ -700,6 +701,7 @@ mod tests {
                 code: "LIST_FAILED".to_string(),
                 message: "custom list failed".to_string(),
                 stacktrace: None,
+                details: None,
             })
         });
 

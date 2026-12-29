@@ -1,0 +1,19 @@
+{
+  "fixtures": [
+    {
+      "type": "service",
+      "host": "redis",
+      "port": 6379,
+      "image": "docker.io/library/redis:7.4-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe",
+      "command": ["redis-server", "/etc/redis/notes.conf"],
+      "files": { "/etc/redis/notes.conf": "cases/redis.conf" }
+    }
+  ],
+  "cases": [
+    { "function": "notes-redis::put", "name": "a note", "payload": { "id": "n-1", "text": "salt" } },
+    { "function": "notes-redis::length", "name": "a text", "payload": { "text": "salt" } },
+    { "function": "notes-redis::get", "name": "the note", "payload": { "id": "n-1" } },
+    { "function": "notes-redis::get", "name": "no Redis", "payload": { "id": "n-1" }, "down": ["redis:6379"] },
+    { "function": "notes-redis::remove-silently", "name": "the note", "payload": { "id": "n-1" } }
+  ]
+}

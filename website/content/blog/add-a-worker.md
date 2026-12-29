@@ -223,4 +223,4 @@ Collapsing the cloud into a primitive is another.
 One primitive, one engine, and one answer to every question: **add a
 worker.**
 
-iii is open source. Get started with our [quickstart](https://docs.iii.dev).
+iii is open source. Get started with our [quickstart](https://iii.dev/docs/quickstart).

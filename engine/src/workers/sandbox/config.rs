@@ -34,7 +34,7 @@ impl SandboxRouterConfig {
         let invalid = if self.namespace.is_empty() {
             Err("it is blank")
         } else {
-            iii_compose::namespace::check(&self.namespace)
+            iii_compose_base::namespace::check(&self.namespace)
         };
         if let Err(reason) = invalid {
             anyhow::bail!(

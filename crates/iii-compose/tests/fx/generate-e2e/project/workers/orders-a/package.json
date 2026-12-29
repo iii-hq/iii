@@ -1,0 +1,12 @@
+{
+  "name": "orders-a",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "iii-sdk": "file:vendor/iii-sdk.tgz"
+  },
+  "devDependencies": {
+    "@types/node": "24.11.0",
+    "typescript": "5.9.3"
+  }
+}

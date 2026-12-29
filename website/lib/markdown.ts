@@ -11,6 +11,7 @@ import remarkParse from 'remark-parse'
 import remarkRehype from 'remark-rehype'
 import type { BundledLanguage } from 'shiki'
 import { unified } from 'unified'
+import { localDocsUrl } from './docs/constants'
 import { codeThemes } from './highlight'
 
 // The hast node types, taken from `toJsxRuntime`'s signature: `@types/hast` is
@@ -86,6 +87,7 @@ export async function renderMarkdown(markdown: string, options: Options = {}): P
   wrapTables(tree)
   breakInlineCode(tree)
   lazyImages(tree, options.image)
+  localDocsLinks(tree)
   if (options.idPrefix) prefixIds(tree, options.idPrefix)
   const content = toJsxRuntime(tree, { Fragment, jsx, jsxs, development: false })
   return { content, headings: extractHeadings(tree) }
@@ -147,6 +149,13 @@ function lazyImages(tree: Root, image?: (src: string) => string) {
     if (image && typeof node.properties.src === 'string') node.properties.src = image(node.properties.src)
     node.properties.loading ??= 'lazy'
     node.properties.decoding ??= 'async'
+  })
+}
+
+/** Posts write docs links as `https://iii.dev/docs/…`; the page links to the docs it was built with. */
+function localDocsLinks(tree: Root) {
+  visit(tree, (node) => {
+    if (typeof node.properties.href === 'string') node.properties.href = localDocsUrl(node.properties.href)
   })
 }
 

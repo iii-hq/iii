@@ -424,10 +424,8 @@ async fn an_error_answer_activates_the_on_error_observers_whose_filters_match() 
     );
 }
 
-/// `matched` is read from the connection that hosts the function only: an
-/// answer anyone else sends (here the caller answering its own call) has its
-/// result delivered as before, but activates none of the observers it names
-/// (`REPORTER_NOT_OWNER`).
+/// The original caller's reply counts as `REPORTER_NOT_OWNER`, even when it
+/// supplies `matched`. Only the executor's answer completes the call or fires observers.
 #[tokio::test]
 async fn a_list_from_a_connection_that_does_not_host_the_function_is_refused() {
     let t = spawn_engine(ObserversConfig::default()).await;
@@ -452,27 +450,25 @@ async fn a_list_from_a_connection_that_does_not_host_the_function_is_refused() {
             "matched": ["watched"],
         }))
         .await;
-    assert_eq!(forger.result(call).await["result"]["forged"], true);
     assert!(eventually(|| dropped(&t, "watched", "REPORTER_NOT_OWNER") == 1).await);
     assert_eq!(fires(&t, "watched"), 0);
-
-    // The host's own answer finds nobody waiting. The engine handles one
-    // connection's frames in order: once the host has the answer to a call
-    // it sent next, its answer was handled.
-    orders.reply_matched(&invoke, json!({}), &["watched"]).await;
-    let barrier = orders.call("engine::workers::list", json!({})).await;
-    orders.result(barrier).await;
-    assert_eq!(fires(&t, "watched"), 0);
     assert!(!invoked_already(&mut sink, "sink::orders"));
+
+    orders
+        .reply_matched(&invoke, json!({ "status": "placed" }), &["watched"])
+        .await;
+    assert_eq!(
+        forger.result(call).await["result"],
+        json!({ "status": "placed" })
+    );
+    let activation = sink.invoked("sink::orders").await;
+    assert_eq!(activation["data"]["output"], json!({ "status": "placed" }));
+    sink.reply(&activation, Value::Null).await;
 }
 
-/// Only the function's host answers for its observers. An `observe.v2`
-/// answer from any other connection (here the caller answering its own call
-/// by its id) that names no observer, without `matched` or with
-/// `delivered`, activates nothing and is not evaluated, though the caller
-/// gets its result: each active observer counts `REPORTER_NOT_OWNER`. That
-/// holds for a host without `observe.v2` too. The host's own answer is
-/// evaluated as usual.
+/// A reply from the original caller cannot complete its own call, with or
+/// without a delivery-hook claim. The rejection is counted and never evaluated.
+/// A real executor's reply is still accepted, even from a legacy host.
 #[tokio::test]
 async fn an_answer_from_a_connection_that_does_not_host_the_function_activates_nothing() {
     let t = spawn_engine(ObserversConfig::default()).await;
@@ -504,7 +500,7 @@ async fn an_answer_from_a_connection_that_does_not_host_the_function_activates_n
         } else {
             &mut legacy
         };
-        host.invoked(function).await;
+        let invoke = host.invoked(function).await;
         let mut answer = json!({
             "type": "invocationresult",
             "invocation_id": call.to_string(),
@@ -516,11 +512,20 @@ async fn an_answer_from_a_connection_that_does_not_host_the_function_activates_n
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
         let refused = dropped(&t, id, "REPORTER_NOT_OWNER");
+        let before_reply = t.engine.observers.evaluated();
         forger.send(answer).await;
-        assert_eq!(forger.result(call).await["result"]["status"], "refunded");
         assert!(eventually(|| dropped(&t, id, "REPORTER_NOT_OWNER") == refused + 1).await);
+        assert_eq!(t.engine.observers.evaluated(), before_reply);
+        assert_eq!(fires(&t, id), 0);
+
+        // Only the executor can complete this pending call. Its result does not match the filter.
+        host.reply(&invoke, json!({ "status": "pending" })).await;
+        assert_eq!(
+            forger.result(call).await["result"],
+            json!({ "status": "pending" })
+        );
+        evaluated(&t.engine, before_reply + 1).await;
     }
-    assert_eq!(t.engine.observers.evaluated(), before, "nothing evaluated");
     assert_eq!((fires(&t, "refunds"), fires(&t, "legacy-refunds")), (0, 0));
     assert!(!invoked_already(&mut sink, "sink::refunds"));
     assert!(!invoked_already(&mut sink, "sink::legacy"));
@@ -534,7 +539,7 @@ async fn an_answer_from_a_connection_that_does_not_host_the_function_activates_n
     let activation = sink.invoked("sink::refunds").await;
     assert_eq!(activation["data"]["output"]["status"], "refunded");
     sink.reply(&activation, Value::Null).await;
-    evaluated(&t.engine, before + 1).await;
+    evaluated(&t.engine, before + 4).await;
     assert_eq!(fires(&t, "refunds"), 1);
 }
 

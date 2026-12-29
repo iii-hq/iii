@@ -13,7 +13,6 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -1300,93 +1299,10 @@ pub fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
 
 /// [`write_atomically`], with `mode` for the file when given instead of the one it had.
 pub fn write_atomically_with_mode(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()> {
-    use std::io::Write;
-
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-
-    let target = through_symlinks(path);
-    let dir = target.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(dir).map_err(io(dir))?;
-    let temporary = dir.join(format!(
-        ".{}.{}.{}.tmp",
-        target
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default(),
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    #[cfg(unix)]
-    let mode = {
-        use std::os::unix::fs::PermissionsExt;
-        mode.or_else(|| {
-            std::fs::metadata(&target)
-                .ok()
-                .map(|metadata| metadata.permissions().mode() & 0o7777)
-        })
-    };
-    let written = (|| {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        // Created with its mode, never wider for an instant; the umask may only narrow it, which
-        // `set_permissions` below undoes.
-        #[cfg(unix)]
-        if let Some(mode) = mode {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(mode);
-        }
-        let mut file = options.open(&temporary)?;
-        file.write_all(bytes)?;
-        #[cfg(unix)]
-        if let Some(mode) = mode {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(mode))?;
-        }
-        #[cfg(not(unix))]
-        let _ = mode;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&temporary, &target)?;
-        sync_dir(dir)
-    })();
-    written.map_err(|error| {
-        let _ = std::fs::remove_file(&temporary);
-        io(&target)(error)
+    iii_compose_base::file::write_atomically(path, bytes, mode).map_err(|error| ComposeError::Io {
+        path: error.path,
+        source: error.source,
     })
-}
-
-/// `path`, or the file it links to when it is a symlink, however many links deep.
-fn through_symlinks(path: &Path) -> PathBuf {
-    let mut current = path.to_path_buf();
-    for _ in 0..40 {
-        match std::fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata.file_type().is_symlink() => match std::fs::read_link(&current)
-            {
-                Ok(link) => {
-                    current = match current.parent() {
-                        Some(parent) if link.is_relative() => parent.join(link),
-                        _ => link,
-                    };
-                }
-                Err(_) => break,
-            },
-            _ => break,
-        }
-    }
-    current
-}
-
-/// Makes a rename in `dir` durable.
-fn sync_dir(dir: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        std::fs::File::open(dir)?.sync_all()
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = dir;
-        Ok(())
-    }
 }
 
 pub fn io(path: &Path) -> impl FnOnce(std::io::Error) -> ComposeError + '_ {

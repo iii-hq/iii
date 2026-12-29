@@ -102,6 +102,10 @@ MODULES = {
     'observe-wire.ts': [
         ('  InvokeFunctionMessage,\n  JsonValue,\n', '  InvokeFunctionMessage,\n', 1),
         ('msg.metadata = v.metadata as JsonValue', 'msg.metadata = v.metadata', 1),
+        # The browser does not negotiate fx.context.v1 or carry its opaque reference.
+        ("  if (typeof v.fx_context === 'string') msg.fx_context = v.fx_context\n", '', 1),
+        ('  fx_context?: string\n', '', 1),
+        ('  if (init.fx_context !== undefined) msg.fx_context = init.fx_context\n', '', 1),
     ],
     'reporter.ts': [
         (
@@ -120,54 +124,6 @@ MODULES = {
             1,
         ),
         ('timer.unref?.()', 'unrefTimer(timer)', 1),
-        # The browser's error bodies of a failure (src/errors.ts). A handler's:
-        # an `Error` from any realm, an engine error body rethrown, anything
-        # else; it never throws. A deliver hook's also keeps the code of the
-        # browser's own rejections: an engine error body and a timed-out call.
-        (
-            "import { InvocationError, ObserveRejection } from './errors'\n",
-            "import { deliverErrorBody, ObserveRejection } from './errors'\n",
-            1,
-        ),
-        (
-            """/**
- * The error a handler's failure becomes, the same on the local and the remote
- * path: an {@link InvocationError} (thrown by the handler, or a call it made
- * that failed, rethrown) keeps its code, message and stacktrace; anything else
- * is `invocation_failed`. The Go and Rust SDKs do the same. A code or message
- * that is not a string is not kept: the engine could not decode the answer.
- */
-export function handlerErrorBody(error: unknown): ErrorBody {
-  if (error instanceof InvocationError && typeof error.code === 'string' && typeof error.message === 'string') {
-    const prefix = `${error.code}: `
-    return {
-      code: error.code,
-      message: error.message.startsWith(prefix) ? error.message.slice(prefix.length) : error.message,
-      stacktrace: typeof error.stacktrace === 'string' ? error.stacktrace : undefined,
-    }
-  }
-  const isError = error instanceof Error
-  return {
-    code: 'invocation_failed',
-    message: isError ? error.message : String(error),
-    stacktrace: isError ? error.stack : undefined,
-  }
-}
-
-/**
- * The error a deliver hook's failure becomes: an {@link ObserveRejection}
- * keeps its code and message; anything else is a handler failure
- * ({@link handlerErrorBody}).
- */
-export function deliverErrorBody(error: unknown): ErrorBody {
-  if (error instanceof ObserveRejection) return { code: error.code, message: error.message }
-  return handlerErrorBody(error)
-}
-
-""",
-            '',
-            1,
-        ),
     ],
     'observe-types.ts': [
         (
@@ -502,10 +458,8 @@ PROTOCOL_FIXTURES = UNIT + [
     expect({ ...frame, data: null }).toEqual({ ...expected, data: null })
     expect(Object.keys(data).filter((k) => !(k in want))).toEqual([])
     expect(data).toMatchObject({ runtime: 'browser', name: 'billing', namespace: 'default' })
-    // The fixture is a native SDK's. A browser receives one 16 MiB frame at
-    // most, so it declares every feature but `large-messages.v1`; it also
-    // announces `observe.capture` (decision 61), which the shared fixture
-    // gains as each SDK does.
+    // The historical native fixture includes large-messages.v1. The browser supports
+    // neither large messages nor restricted FX contexts; check its actual announcement.
     expect(data.features).toEqual(['observe.v1', 'observe.v2', 'observe.capture', 'local-dispatch.v1'])
     expect([...(data.features as string[]), 'large-messages.v1']).toEqual(
       expect.arrayContaining(want.features as string[]),

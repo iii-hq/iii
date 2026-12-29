@@ -1,0 +1,67 @@
+{
+  "about": "No grant at, under or above a protected project path.",
+  "interface": {
+    "worker": "w",
+    "functions": [
+      {
+        "id": "w::f",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "read",
+            "name": "w:Env",
+            "place": {
+              "file": ".env"
+            },
+            "evidence": "seen"
+          },
+          {
+            "kind": "read",
+            "name": "w:Project",
+            "place": {
+              "folder": "."
+            },
+            "evidence": "seen"
+          },
+          {
+            "kind": "write",
+            "name": "w:State",
+            "place": {
+              "folder": ".iii/state"
+            },
+            "evidence": "seen"
+          }
+        ]
+      }
+    ]
+  },
+  "protected": [
+    "/home/op/shop/.env",
+    "/home/op/shop/worker-compose.yaml",
+    "/home/op/shop/worker-compose.lock",
+    "/home/op/shop/.iii"
+  ],
+  "expected": {
+    "diagnostics": [
+      {
+        "code": "path_protected",
+        "function": "w::f",
+        "item": 0,
+        "effect": "w:Env"
+      },
+      {
+        "code": "path_protected",
+        "function": "w::f",
+        "item": 1,
+        "effect": "w:Project"
+      },
+      {
+        "code": "path_protected",
+        "function": "w::f",
+        "item": 2,
+        "effect": "w:State"
+      }
+    ]
+  }
+}

@@ -21,6 +21,7 @@ type Internal = {
   messagesToSend: Record<string, unknown>[]
   invocations: Map<string, unknown>
   onSocketOpen: () => void
+  onEngineFeatures: (features: string[]) => void
   registerWorkerMetadata: () => void
   ws: unknown
   engineFeatures: ReadonlySet<string>
@@ -108,6 +109,24 @@ describe('JSON frame size', () => {
     expect(() => sdk.prepareJson(rejected)).toThrow(
       `Serialized JSON envelope is ${size} bytes; limit is ${LIMIT} bytes. Use streams for larger payloads: https://iii.dev/docs/creating-workers/streaming#payload-size`,
     )
+  })
+
+  it('refuses a registration without room for its publication_id', () => {
+    const s = makeSdk() as unknown as {
+      registerFunction: (id: string, handler: () => unknown, options?: Record<string, unknown>) => unknown
+      prepareJson: (message: Record<string, unknown>) => string
+      functions: Map<string, unknown>
+    }
+    const spy = vi.spyOn(s, 'prepareJson')
+    s.registerFunction('size::aaaa', () => null)
+    const base = Buffer.byteLength(spy.mock.results[0].value as string)
+    // 10 bytes under the limit without the id, over it with the id
+    expect(base).toBeLessThan(LIMIT)
+    const description = 'x'.repeat(LIMIT - 10 - base - '"description":"",'.length)
+    // fits without the id (checked below by the same size), not with it
+    expect(Buffer.byteLength(JSON.stringify({ description }))).toBeLessThan(LIMIT)
+    expect(() => s.registerFunction('size::bbbb', () => null, { description })).toThrow('Serialized JSON envelope')
+    expect(s.functions.has('size::bbbb')).toBe(false)
   })
 
   it('accepts 16 MiB plus one byte and approximately 40 MiB', () => {
@@ -342,6 +361,8 @@ describe('JSON frame size', () => {
       { type: MessageType.InvokeFunction, function_id: 'f', data: {} },
     ]
     sdk.onSocketOpen()
+    expect(send).not.toHaveBeenCalled()
+    sdk.onEngineFeatures([])
     expect(sdk.messagesToSend).toHaveLength(0)
     expect(JSON.parse(send.mock.calls[0][0])).toMatchObject({
       invocation_id: 'queued',

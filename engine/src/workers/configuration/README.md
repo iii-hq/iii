@@ -49,9 +49,16 @@ config:
 |---|---|---|
 | `directory` | string | Directory holding `<id>.yaml` files. Created on boot. Defaults to `./config`. |
 
-The default location was previously `./data/configuration`. When running on the default `./config`, the adapter performs a one-time soft migration on boot: every `<id>.yaml` still in `./data/configuration` is moved across (logged at INFO). If a file with the same name already exists in `./config`, that file is **skipped with a WARNING** and the legacy copy is left untouched for you to reconcile. An explicit `directory:` override disables the migration.
+The default location was previously `./data/configuration`. When running on the default `./config`, the adapter performs a one-time soft migration on boot: every `<id>.yaml` still in `./data/configuration` is moved across (logged at INFO). If a file with the same name already exists in `./config`, that file is **skipped with a WARNING** and the legacy copy is left untouched for you to reconcile. An explicit `directory:` override disables the migration. A file that cannot be moved is not taken for an absent one: its id answers `ADAPTER_ERROR` until you move or remove the file. When the folder is there and cannot be read, this applies to every id without a file in `./config`.
 
 External writes / edits / removals to the watched directory are debounced (500 ms) and replayed as `configuration:registered`, `configuration:updated`, or `configuration:deleted` events through the same fan-out as SDK calls. A hand-edit that fails schema validation (after `${VAR}` expansion) is **rejected with a WARNING** — the previous good value is kept rather than loaded.
+
+A file that is there and cannot be used is **not an absent entry**: invalid YAML, one of the keys `id`, `name`, `description`, and `value` missing, a top-level key that is not one of these, `schema`, or `metadata` (a line of `value` that lost its indentation), an `id` that is not the file name, no read permission, a link to a missing file.
+
+- For its id, `get`, `schema`, `register`, `ensure`, `set`, and `migrate` answer `ADAPTER_ERROR`. The message names the file and where the parser stopped, never what the file holds.
+- The file is never written over, moved, or deleted.
+- Repair the file, and the id works again without an engine restart. Remove it, and the entry is absent: restart the engine, so that the worker of the entry starts from its defaults. A repaired file fires `configuration:registered`; it has no schema until its worker registers again, and `set` answers `SCHEMA_UNAVAILABLE` until then.
+- When a file breaks while the engine runs, the last good value stays in force: `get` still answers it, no event fires, and only the calls that would write the file are refused.
 
 ### bridge
 
@@ -68,6 +75,8 @@ config:
 | `bridge_url` | string | WebSocket URL of the remote III Engine. Defaults to `ws://localhost:49134`. |
 
 The `bridge` adapter cannot delete configurations on the remote engine; delete them by operating on the remote engine directly.
+
+An id is absent only when the remote engine answers `NOT_FOUND`. When it answers another error, or does not answer, the call fails with `ADAPTER_ERROR` (or times out), so a worker does not register its defaults over a remote value that could not be read.
 
 `configuration::ensure` over the `bridge` is forwarded to the remote engine's own `configuration::ensure` — the original seed candidate is sent to the remote and the seed-vs-preserve decision is made at the authoritative engine, so a stale local cache can never overwrite an operator value on the remote engine. If the remote engine does not expose `configuration::ensure` (an older engine), the call fails closed with `ADAPTER_ERROR`; the bridge deliberately does **not** fall back to a legacy `configuration::register`, which would risk overwriting remote state.
 
@@ -89,7 +98,7 @@ Atomically ensure an id exists with a schema, name, description, and metadata, s
 
 Parameters: `id` (string), `name` (string), `description` (string), `schema` (object — JSON Schema), `initial_value` (any, optional — the seed candidate), `metadata` (any, optional)
 
-Returns: `action` (one of `seeded`, `preserved`, `registered`) and `entry` (the stored `{ id, name, description, schema, value, metadata }`). `seeded` means the candidate was installed; `preserved` means an existing value was kept; `registered` means the entry was created or refreshed with a null value because no seed was supplied.
+Returns: `action` (one of `seeded`, `preserved`, `registered`) and `entry` (the stored `{ id, name, description, schema, value, metadata }`). `seeded` means the candidate was installed; `preserved` means an existing value was kept; `registered` means the entry was created or refreshed with a null value because no seed was supplied. A sealed run gets the active value in `entry.value`, as `configuration::get` with `raw: true` gives it.
 
 ### `configuration::set`
 
@@ -97,7 +106,7 @@ Replace the stored value for a registered id. Validates `value` against the regi
 
 Parameters: `id` (string), `value` (any)
 
-Returns: `old_value` (any, or `null` if the entry had no prior value), `new_value` (any)
+Returns: `old_value` (the active value before the call, as `configuration::get` with `raw: true` gives it, or `null` if the entry had no prior value), `new_value` (any)
 
 ### `configuration::get`
 
@@ -130,7 +139,7 @@ Returns: `id` (string), `name` (string), `description` (string), `schema` (objec
 | `SCHEMA_INVALID` | The supplied value does not satisfy the registered JSON Schema. The error message lists each violation. |
 | `SCHEMA_UNAVAILABLE` | `set` was called for an id whose schema is not yet known — the owning worker has not registered it this session. The `fs` adapter does not persist the schema, so it is absent until a worker re-registers after boot. |
 | `NOT_FOUND` | `get` or `schema` was called against an id that is not registered. |
-| `ADAPTER_ERROR` | The adapter failed to persist the change (disk error, bridge unreachable, etc.). |
+| `ADAPTER_ERROR` | The adapter failed to read or persist the entry (disk error, bridge unreachable, etc.), or the entry's file is there and cannot be used. |
 
 ## Engine-hosted source: `configuration::on-updated`
 

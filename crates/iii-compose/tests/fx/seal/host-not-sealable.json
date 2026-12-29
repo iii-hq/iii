@@ -1,0 +1,66 @@
+{
+  "about": "A zone id and a numeric IPv4 shorthand that the operator set cannot be sealed: refused. The host with an underscore is the author's: not a reason of the refusal.",
+  "interface": {
+    "worker": "w",
+    "functions": [
+      {
+        "id": "w::f",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "get",
+            "name": "w:H1",
+            "place": {
+              "env": "H1"
+            },
+            "evidence": "seen"
+          },
+          {
+            "kind": "get",
+            "name": "w:H2",
+            "place": {
+              "env": "H2"
+            },
+            "evidence": "seen"
+          },
+          {
+            "kind": "get",
+            "name": "w:H3",
+            "place": {
+              "host": "CANARY_host.example",
+              "port": 80
+            },
+            "evidence": "seen"
+          }
+        ]
+      }
+    ]
+  },
+  "env": {
+    "H1": "http://[fe80::1%eth0]:80",
+    "H2": "http://0x7f.1:80"
+  },
+  "expected": {
+    "diagnostics": [
+      {
+        "code": "host_not_sealable",
+        "function": "w::f",
+        "item": 0,
+        "effect": "w:H1",
+        "key": {
+          "env": "H1"
+        }
+      },
+      {
+        "code": "host_not_sealable",
+        "function": "w::f",
+        "item": 1,
+        "effect": "w:H2",
+        "key": {
+          "env": "H2"
+        }
+      }
+    ]
+  }
+}

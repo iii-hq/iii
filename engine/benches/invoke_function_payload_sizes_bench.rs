@@ -36,7 +36,7 @@ fn invoke_function_payload_sizes_benchmark(c: &mut Criterion) {
             |b, payload| {
                 b.to_async(&rt).iter(|| async {
                     let response = engine
-                        .call("bench.echo", payload.clone())
+                        .call(iii::engine::Cause::unknown(), "bench.echo", payload.clone())
                         .await
                         .expect("engine call should succeed");
 

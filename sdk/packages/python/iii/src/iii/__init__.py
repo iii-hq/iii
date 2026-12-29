@@ -2,6 +2,7 @@
 
 from iii_helpers.queue import EnqueueResult
 
+from ._fn import fn
 from .errors import (
     InvocationError,
     ObserveRejection,
@@ -14,6 +15,11 @@ from .iii import CallAction, TriggerAction, register_worker
 from .iii_constants import (
     DEFAULT_ENGINE_URL,
     ConnectionStateCallback,
+    FxEffects,
+    FxGrant,
+    FxOptions,
+    FxTier,
+    FxTierGrade,
     IIIConnectionState,
     InitOptions,
     TelemetryOptions,
@@ -26,7 +32,7 @@ from .iii_types import (
     TriggerActionEnqueue,
     TriggerActionVoid,
 )
-from .invocation_context import InvocationContext, current_invocation
+from .invocation_context import InvocationContext, current_client, current_invocation
 from .observable import Observer
 from .observe_types import (
     AddedHook,
@@ -47,6 +53,7 @@ from .observe_types import (
     Target,
 )
 from .observer_handle import ObserverHandle
+from .payload_function_ref import PayloadFunctionRef
 from .stream import IStream
 from .streams import InputStream, OutputStream, Pipe, StreamInfo
 from .types import (
@@ -67,6 +74,12 @@ __all__ = [
     "CallAction",
     "ConnectionStateCallback",
     "DEFAULT_ENGINE_URL",
+    "fn",
+    "FxEffects",
+    "FxGrant",
+    "FxOptions",
+    "FxTier",
+    "FxTierGrade",
     "IIIConnectionState",
     "InitOptions",
     "register_worker",
@@ -84,6 +97,7 @@ __all__ = [
     "EnqueueResult",
     # Types
     "IIIClient",
+    "PayloadFunctionRef",
     "StreamRequest",
     "StreamResponse",
     # Streams
@@ -98,6 +112,7 @@ __all__ = [
     "Call",
     "Caller",
     "Capture",
+    "current_client",
     "current_invocation",
     "DeliverHook",
     "Filter",

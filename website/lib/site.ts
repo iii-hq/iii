@@ -1,9 +1,9 @@
 export const links = {
-  quickstart: 'https://iii.dev/docs/quickstart',
-  install: 'https://iii.dev/docs/install',
-  /* Served by this app (app/(site)/manifesto, blog, roadmap, benchmarks, privacy-policy). */
+  /* Served by this app, so a path: a Vercel preview then links to its own pages and docs, not to iii.dev. */
+  quickstart: '/docs/quickstart',
+  install: '/docs/install',
   manifesto: '/manifesto',
-  docs: 'https://iii.dev/docs',
+  docs: '/docs',
   registry: 'https://iii.dev/registry',
   blog: '/blog',
   roadmap: '/roadmap',
@@ -14,7 +14,7 @@ export const links = {
   discord: 'https://discord.gg/iiidev',
   x: 'https://x.com/iiidevs',
   linkedin: 'https://www.linkedin.com/company/iii-dev',
-  agentGuide: 'https://iii.dev/docs/quickstart',
+  agentGuide: '/docs/quickstart',
   privacy: '/privacy-policy',
 } as const
 
