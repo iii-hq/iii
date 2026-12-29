@@ -391,14 +391,34 @@ impl Project {
     /// Cancellation while waiting for the metadata lock leaves disk untouched;
     /// after it is acquired, persistence and attachment have no cancellation point.
     /// The declarations of `rewritten`, the containers the explicit VM mode was just written for
-    /// (spec 7.3) and the adapter it added or updated, are taken whole from `resolved`.
+    /// (spec 7.3) and the adapter it added or updated, are taken whole from `resolved`. One that
+    /// `written`, the file before that rewrite, already declared in another way than this project
+    /// holds is an edit that nothing applied yet: it stays marked for the next `up`, which finds
+    /// no difference any more. A worker the edit seals never keeps running unsealed that way.
     pub(crate) async fn commit_prepared_packages(
         &self,
+        written: &ComposeFile,
         resolved: &ComposeFile,
         prepared: &crate::lockfile::PreparedLock,
         rewritten: &[String],
     ) -> Result<()> {
+        // Before the file, as every other holder of both takes them.
+        let inner = if rewritten.is_empty() {
+            None
+        } else {
+            Some(self.inner.lock().await)
+        };
         let mut current = self.file.write().await;
+        let edited: Vec<String> = rewritten
+            .iter()
+            .filter(
+                |key| match (current.containers.get(*key), written.containers.get(*key)) {
+                    (Some(held), Some(now)) => !edit::same(&current, held, written, now),
+                    _ => false,
+                },
+            )
+            .cloned()
+            .collect();
         // Built aside and swapped in, so a dependency cycle leaves both the lock and
         // the held file as they were.
         let mut next = current.clone();
@@ -426,6 +446,9 @@ impl Project {
         crate::dag::validate_dependencies(&next)?;
         prepared.write_if_changed()?;
         *current = next;
+        if let Some(mut inner) = inner {
+            inner.unapplied.extend(edited);
+        }
         Ok(())
     }
 
@@ -1865,9 +1888,33 @@ impl Project {
             legacy_vms: &self.legacy_vms,
         };
 
+        // A worker that needs one this edit adds, or a VM whose adapter does not run, cannot
+        // restart before it: it stops here, and the `up` below starts both in their order. One
+        // whose dependency ran before and failed or ended restarts as ever. Nor when one of them
+        // may still run after a stop nobody confirmed: the holds below decide about those.
+        let adapter = crate::sandbox::adapter_key(&file, crate::sandbox::adapter_name(&file))
+            .ok()
+            .flatten();
+        let late: Vec<&String> = restart
+            .iter()
+            .filter(|key| !vms.contains(key))
+            .filter(|key| {
+                let mut needs = crate::dag::dependency_closure(&file, key);
+                needs.remove(*key);
+                let unconfirmed =
+                    |key| lifecycle::holds_unconfirmed_stop(state.containers.get(key));
+                !unconfirmed(*key)
+                    && !needs.iter().any(unconfirmed)
+                    && needs.iter().any(|need| {
+                        !child_runs(children, need)
+                            && (!state.containers.contains_key(need)
+                                || adapter.as_ref() == Some(need))
+                    })
+            })
+            .collect();
         // A VM ends with its adapter, so one being restarted stops them first, and the `up` below
         // boots them on its replacement. This one lock keeps the reaper from seeing them gone.
-        for vm in vms.iter().rev() {
+        for vm in vms.iter().chain(late.iter().copied()).rev() {
             if let Some(error) =
                 lifecycle::stop_for_up(&ctx, children, &mut state.containers, vm).await
             {
@@ -1904,7 +1951,10 @@ impl Project {
             .enumerate()
             .map(|(rank, key)| (key, rank))
             .collect();
-        let mut keys: Vec<&String> = restart.iter().filter(|key| !vms.contains(key)).collect();
+        let mut keys: Vec<&String> = restart
+            .iter()
+            .filter(|key| !vms.contains(key) && !late.contains(key))
+            .collect();
         keys.sort_by_key(|key| rank.get(*key).copied().unwrap_or(usize::MAX));
         let mut interrupted = false;
         let mut unreached = Vec::new();
@@ -1999,6 +2049,7 @@ impl Project {
                 let targets: Option<Vec<&str>> = target.map(|target| {
                     std::iter::once(target)
                         .chain(vms.iter().chain(&stopped).map(String::as_str))
+                        .chain(late.iter().map(|key| key.as_str()))
                         .filter(|key| file.containers.contains_key(*key))
                         .collect()
                 });
@@ -2269,8 +2320,12 @@ fn outdated_trust(inner: &Inner, file: &ComposeFile) -> Vec<String> {
 
 /// Whether container `key` has a process that has not exited.
 fn runs(inner: &Inner, key: &str) -> bool {
-    inner
-        .children
+    child_runs(&inner.children, key)
+}
+
+/// [`runs`], for a caller that holds only the children.
+fn child_runs(children: &Children, key: &str) -> bool {
+    children
         .get(key)
         .is_some_and(|child| !matches!(child.poll(), crate::process::Outcome::Exited(_)))
 }

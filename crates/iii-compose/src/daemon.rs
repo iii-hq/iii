@@ -1287,6 +1287,7 @@ impl Daemon {
         }
         let package_cache = crate::state::StateStore::package_cache()?;
         let mut edited = text.clone();
+        let written = compose.clone();
         // Declarations the held project takes whole: what the explicit VM mode rewrote.
         let mut rewritten = Vec::new();
         let mut updated_adapter = None;
@@ -1351,7 +1352,7 @@ impl Daemon {
             persist_mutation(file, &text, &edited, &prepared)?;
         }
         project
-            .commit_prepared_packages(&compose, &prepared, &rewritten)
+            .commit_prepared_packages(&written, &compose, &prepared, &rewritten)
             .await?;
         Ok((project, updated_adapter, compose))
     }
@@ -7728,6 +7729,22 @@ containers:
         daemon.shutdown().await;
     }
 
+    /// A stand-in `iii` in `<root>/bin` for the scripts of the VM container `key`: its
+    /// `sandbox::build` writes a finished build, and its `sandbox::start` runs until it is stopped.
+    #[cfg(unix)]
+    fn vm_scripts(root: &Path, key: &str) -> PathBuf {
+        let bin = root.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let script = "#!/bin/sh\nif [ \"$2\" = sandbox::build ]; then\nmkdir -p \"$III_BUILD_DIR\" && printf '{\"schema\":1,\"container\":\"CONTAINER\",\"source\":{\"kind\":\"path\",\"dir\":\"./CONTAINER\"},\"command\":\"iii call sandbox::build\",\"dependency_files\":{},\"image\":{\"file\":\"image.erofs\",\"build_id\":\"sha256:1\",\"base_image\":{\"declared\":null,\"reference\":\"python\",\"digest\":null},\"adapter\":{\"name\":\"sandbox-libkrun\",\"version\":\"0.5.0\"},\"contract\":{\"major\":1,\"minor\":3}},\"built_at\":\"2026-11-10T00:00:00Z\"}' > \"$III_BUILD_DIR/build.json\" && printf sha256:1 > \"$III_BUILD_DIR/image.id\"\nexit 0\nfi\necho \"$III_WORKER_NAME\" >> ../started\necho $$ > pid\nexec sleep 60\n";
+        std::fs::write(bin.join("iii"), script.replace("CONTAINER", key)).unwrap();
+        std::fs::set_permissions(
+            bin.join("iii"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        bin
+    }
+
     /// Spec 7.2: an `up` that moves a running generated adapter into ADAPTER_RANGE restarts it
     /// on the new release, and the container that runs its VM through it follows.
     // Writes an executable shell script, which needs Unix permissions.
@@ -7753,18 +7770,7 @@ containers:
             "app",
             "runtime: {base_image: python}\nscripts: {start: run}\n",
         );
-        let bin = root.join("bin");
-        std::fs::create_dir(&bin).unwrap();
-        std::fs::write(
-            bin.join("iii"),
-            "#!/bin/sh\nif [ \"$2\" = sandbox::build ]; then\nmkdir -p \"$III_BUILD_DIR\" && printf '{\"schema\":1,\"container\":\"app\",\"source\":{\"kind\":\"path\",\"dir\":\"./app\"},\"command\":\"iii call sandbox::build\",\"dependency_files\":{},\"image\":{\"file\":\"image.erofs\",\"build_id\":\"sha256:1\",\"base_image\":{\"declared\":null,\"reference\":\"python\",\"digest\":null},\"adapter\":{\"name\":\"sandbox-libkrun\",\"version\":\"0.5.0\"},\"contract\":{\"major\":1,\"minor\":3}},\"built_at\":\"2026-11-10T00:00:00Z\"}' > \"$III_BUILD_DIR/build.json\" && printf sha256:1 > \"$III_BUILD_DIR/image.id\"\nexit 0\nfi\necho \"$III_WORKER_NAME\" >> ../started\necho $$ > pid\nexec sleep 60\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(
-            bin.join("iii"),
-            std::os::unix::fs::PermissionsExt::from_mode(0o755),
-        )
-        .unwrap();
+        let bin = vm_scripts(&root, "app");
         let path = root.join("worker-compose.yaml");
         std::fs::write(
             &path,
@@ -7922,6 +7928,113 @@ containers:
                 assert_ne!(pid_of(&root, "b"), b, "b did not restart");
                 assert_eq!(label_of(&root, "b"), "v2");
             })
+            .await;
+        daemon.shutdown().await;
+    }
+
+    /// An edit that adds a worker and makes a running one start after it: the new one starts first.
+    /// The running one stops, and starts once what it now depends on runs.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn up_starts_a_new_dependency_before_the_worker_that_now_needs_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("worker-compose.yaml");
+        std::fs::write(&path, label_project(&root, "", &[("a", "", "v1")])).unwrap();
+        let daemon = connected_daemon("up-new-dependency", pid_engine(&root).await).await;
+        let cache = tempfile::tempdir().unwrap();
+        crate::state::TEST_PACKAGE_CACHE
+            .scope(cache.path().to_path_buf(), async {
+                let up = daemon.up(Some(&path), None, "first".into()).await.unwrap();
+                assert_eq!(up.status, OpStatus::Ok, "{up:?}");
+                let old = pid_of(&root, "a");
+
+                let edited = label_project(&root, "", &[("a", "c", "v2"), ("c", "", "v1")]);
+                std::fs::write(&path, edited).unwrap();
+                let up = daemon.up(Some(&path), None, "edit".into()).await.unwrap();
+                assert_eq!(up.status, OpStatus::Ok, "{up:?}");
+                assert!(!crate::process::is_running(old), "the old a still runs");
+                assert_eq!(label_of(&root, "a"), "v2");
+                let started = |key: &str| {
+                    std::fs::metadata(root.join(key).join("pid"))
+                        .unwrap()
+                        .modified()
+                        .unwrap()
+                };
+                assert!(started("c") < started("a"), "a started before c");
+            })
+            .await;
+        daemon.shutdown().await;
+    }
+
+    /// iii fx: an edit seals a running worker of a project with no sandbox adapter. The `up` that
+    /// adds the adapter by itself also ends the unsealed run: it never reports the worker ready
+    /// while the old process goes on.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn up_ends_the_unsealed_run_of_a_worker_that_an_edit_seals() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let archive = archive_of(
+            &format!("sandbox-libkrun{}", std::env::consts::EXE_SUFFIX),
+            0o755,
+            format!(
+                "#!/bin/sh\necho $$ >> {}/adapter.pids\nexec sleep 60\n",
+                root.display()
+            )
+            .as_bytes(),
+        );
+        let server = crate::sandbox::tests::adapter_registry(&archive).await;
+        let path = root.join("worker-compose.yaml");
+        let open = label_project(&root, "", &[("a", "", "v1"), ("b", "", "v1")]);
+        std::fs::write(&path, &open).unwrap();
+        let daemon = connected_daemon("up-seals", pid_engine(&root).await).await;
+        let cache = tempfile::tempdir().unwrap();
+        crate::state::TEST_PACKAGE_CACHE
+            .scope(
+                cache.path().to_path_buf(),
+                crate::registry::TEST_REGISTRY.scope(server.uri(), async {
+                    let up = daemon.up(Some(&path), None, "first".into()).await.unwrap();
+                    assert_eq!(up.status, OpStatus::Ok, "{up:?}");
+                    let (a, b) = (pid_of(&root, "a"), pid_of(&root, "b"));
+
+                    let of_b = open.find("  b:\n").unwrap();
+                    let sealed = format!(
+                        "{}containers:\n  a:\n    worker: path://./a\n    \
+                         runtime: {{base_image: python}}\n    fx: {{sealed: true}}\n    \
+                         environment: {{PATH: '{}:/usr/bin:/bin'}}\n    \
+                         scripts: {{build: iii call sandbox::build, run: iii call sandbox::start}}\n{}",
+                        &open[..open.find("containers:\n").unwrap()],
+                        vm_scripts(&root, "a").display(),
+                        &open[of_b..]
+                    );
+                    assert_ne!(sealed, open);
+                    std::fs::write(&path, sealed).unwrap();
+                    // The stand-in adapter cannot seal, so `a` does not come up: what counts is
+                    // that its unsealed run ended and that nobody reports it ready.
+                    let up = daemon.up(Some(&path), None, "seal".into()).await.unwrap();
+                    assert!(
+                        !crate::process::is_running(a),
+                        "a still runs unsealed: {up:?}"
+                    );
+                    let of_a = |up: &OpResult| {
+                        up.containers
+                            .iter()
+                            .filter(|result| result.container == "a")
+                            .map(|result| result.state)
+                            .collect::<Vec<_>>()
+                    };
+                    assert!(
+                        !of_a(&up).is_empty()
+                            && !of_a(&up).contains(&crate::state::ChildStatus::Ready),
+                        "{up:?}"
+                    );
+                    assert!(root.join("adapter.pids").exists(), "no adapter ran");
+                    assert_eq!(pid_of(&root, "b"), b, "b restarted");
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    assert!(text.contains("sandbox-libkrun"), "{text}");
+                }),
+            )
             .await;
         daemon.shutdown().await;
     }
