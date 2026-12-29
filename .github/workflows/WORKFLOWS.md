@@ -315,7 +315,7 @@ setup (parse tag metadata, Slack notification)
 
 **Triggers:** `iii/v*` tags, or manual dispatch
 
-Runs the engine's benches for the release and for the stable release before it, on the same machine and one bench binary at a time (`.github/scripts/bench_release.py`). A benchmark more than 20% slower runs twice more with the order of the versions swapped, and only one that is slower every time is a regression: it is commented on the release commit and counted in the Slack message.
+Runs the engine's benches for the release and for the stable release before it, on the same machine and one bench binary at a time (`.github/scripts/bench_release.py`). A benchmark more than 20% slower runs twice more with the order of the versions swapped, and only one that is slower every time is a regression: it is commented on the release commit and counted in the Slack message. When a bench fails or the baseline does not build, what was measured is published and the job fails as incomplete.
 
 The timings, CPU and memory of the release go to the history in gh-pages (`dev/bench`), which never alerts: its runs come from different machines, and the machine alone moves the timings by up to 60%.
 

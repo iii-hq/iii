@@ -12,6 +12,10 @@ slower runner. This script measures both versions in the same job:
    times with the order of the versions swapped. It is a regression only when
    it is slower than the threshold every time.
 
+What could not be measured (a bench that crashed, a baseline that does not
+build) is a problem: the results are still written, and the workflow publishes
+them, says the run is incomplete and fails.
+
 Subcommands:
   baseline   print the tag of the stable release to compare with
   run        run the benchmarks and write the results
@@ -117,15 +121,17 @@ def confirm(
     comparisons: dict[str, Comparison],
     measure: Callable[[str, list[str]], dict[str, Timing]],
     rounds: int = CONFIRM_ROUNDS,
-) -> None:
+) -> list[str]:
     """Measure again what looks slower, swapping the order of the versions, until it stops looking slower.
 
-    `measure(version, names)` runs `names` for "baseline" or "current".
+    `measure(version, names)` runs `names` for "baseline" or "current". Returns the benchmarks that gave no
+    result when run again: whether they are regressions is not known.
     """
+    unknown: list[str] = []
     suspects = [c for c in comparisons.values() if c.pairs and is_slower(*c.pairs[0])]
     for i in range(rounds):
         if not suspects:
-            return
+            break
         names = [c.name for c in suspects]
         print(f"\nConfirming {len(names)} benchmark(s), round {i + 1} of {rounds}: {', '.join(names)}", flush=True)
         order = ("current", "baseline") if i % 2 == 0 else ("baseline", "current")
@@ -134,12 +140,13 @@ def confirm(
         for c in suspects:
             b, n = results["baseline"].get(c.name), results["current"].get(c.name)
             if b is None or n is None:
-                print(f"::warning::{c.name} gave no result when run again: not counted as a regression")
+                unknown.append(c.name)
                 continue
             c.pairs.append((b.value, n.value))
             if is_slower(b.value, n.value):
                 still.append(c)
         suspects = still
+    return unknown
 
 
 def format_ns(ns: float) -> str:
@@ -163,16 +170,24 @@ def regression_comment(regressions: list[Comparison], version: str, baseline: st
     )
 
 
-def summary(comparisons: dict[str, Comparison], regressions: list[Comparison], version: str, baseline: str | None) -> str:
+def summary(
+    comparisons: dict[str, Comparison],
+    regressions: list[Comparison],
+    problems: list[str],
+    version: str,
+    baseline: str | None,
+) -> str:
+    incomplete = "".join(["\n**Incomplete run**\n\n", *(f"- {p}\n" for p in problems)]) if problems else ""
     if baseline is None:
-        return "No earlier stable release to compare with.\n"
+        return "No earlier stable release to compare with.\n" + incomplete
     if not comparisons:
-        return f"The benchmarks of {baseline} gave no results: {version} was not compared.\n"
+        return f"{version} was not compared with {baseline}.\n" + incomplete
     first = sum(1 for c in comparisons.values() if is_slower(*c.pairs[0]))
     names = "".join(f"\n- `{c.name}`" for c in regressions)
     return (
         f"{version} against {baseline}, on the same machine: {len(comparisons)} benchmarks compared, "
         f"{first} looked slower at first, **{len(regressions)}** confirmed.\n{names}\n"
+        + incomplete
     )
 
 
@@ -192,8 +207,8 @@ def build(repo: Path) -> bool:
     return code == 0
 
 
-def run_bench(repo: Path, target: str, names: list[str] | None = None, env: dict[str, str] | None = None) -> str:
-    """Run one bench binary (only `names` of it, when given), echo its output and return it."""
+def run_bench(repo: Path, target: str, names: list[str] | None = None, env: dict[str, str] | None = None) -> tuple[str, int]:
+    """Run one bench binary (only `names` of it, when given), echo its output and return it with the exit code."""
     cmd = ["cargo", "bench", "--locked", "-p", PACKAGE, "--bench", target, "--", "--output-format", "bencher"]
     if names is not None:
         cmd.append(exact_filter(names))
@@ -205,9 +220,7 @@ def run_bench(repo: Path, target: str, names: list[str] | None = None, env: dict
         for line in proc.stdout:
             print(line, end="", flush=True)
             lines.append(line)
-    if proc.returncode != 0:
-        print(f"\n::warning::{target} failed in {repo} (exit code {proc.returncode})", flush=True)
-    return "".join(lines)
+    return "".join(lines), proc.returncode
 
 
 def cpu_model() -> str:
@@ -230,12 +243,21 @@ def command_run(args: argparse.Namespace) -> int:
     if not build(current_dir):
         print("::error::the benchmarks do not build")
         return 1
+    problems: list[str] = []
+
+    def bench(repo: Path, label: str, target: str, names: list[str] | None = None, env: dict[str, str] | None = None) -> str:
+        print(f"\n== {target}: {label}", flush=True)
+        output, code = run_bench(repo, target, names, env)
+        if code != 0:
+            problems.append(f"{target} of {label} failed (exit code {code})")
+        return output
+
     baseline_targets: set[str] = set()
     if baseline_dir:
         if build(baseline_dir):
             baseline_targets = set(bench_targets(baseline_dir))
         else:
-            print(f"::warning::the benchmarks of {baseline_label} do not build: this release is not compared")
+            problems.append(f"the benchmarks of {baseline_label} do not build")
 
     current: dict[str, Timing] = {}
     baseline: dict[str, Timing] = {}
@@ -243,10 +265,8 @@ def command_run(args: argparse.Namespace) -> int:
     resources: list[str] = []
     for target in bench_targets(current_dir):
         if baseline_dir and target in baseline_targets:
-            print(f"\n== {target}: {baseline_label}", flush=True)
-            baseline |= parse_timings(run_bench(baseline_dir, target))
-        print(f"\n== {target}: {args.version}", flush=True)
-        output = run_bench(current_dir, target)
+            baseline |= parse_timings(bench(baseline_dir, baseline_label, target))
+        output = bench(current_dir, args.version, target)
         timings = parse_timings(output)
         current |= timings
         target_of |= dict.fromkeys(timings, target)
@@ -268,13 +288,13 @@ def command_run(args: argparse.Namespace) -> int:
             by_target.setdefault(target_of[name], []).append(name)
         results: dict[str, Timing] = {}
         for target, selected in by_target.items():
-            print(f"\n== {target}: {baseline_label if version == 'baseline' else args.version}", flush=True)
             # Kept out of target/criterion, which is uploaded as the raw data of the full run.
             env = {"CRITERION_HOME": str(args.scratch.resolve() / version)}
-            results |= parse_timings(run_bench(repo, target, selected, env))
+            label = args.version if version == "current" else baseline_label
+            results |= parse_timings(bench(repo, label, target, selected, env))
         return results
 
-    confirm(comparisons, measure)
+    problems += [f"{name} looked slower and gave no result when run again" for name in confirm(comparisons, measure)]
     regressions = [c for c in comparisons.values() if c.is_regression()]
 
     args.report.write_text(json.dumps({
@@ -283,18 +303,21 @@ def command_run(args: argparse.Namespace) -> int:
         "baseline": baseline_label,
         "machine": machine,
         "threshold": THRESHOLD,
+        "problems": problems,
         "benches": [
             {"name": c.name, "runs": c.pairs, "regression": c.is_regression()} for c in comparisons.values()
         ],
     }, indent=1) + "\n")
-    text = summary(comparisons, regressions, args.version, baseline_label)
+    text = summary(comparisons, regressions, problems, args.version, baseline_label)
     print("\n" + text)
+    for problem in problems:
+        print(f"::error::{problem}")
     if path := os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(path, "a") as f:
             f.write(text)
     if path := os.environ.get("GITHUB_OUTPUT"):
         with open(path, "a") as f:
-            f.write(f"regressions={len(regressions)}\ncompared={len(comparisons)}\n")
+            f.write(f"regressions={len(regressions)}\ncompared={len(comparisons)}\nproblems={len(problems)}\n")
     if regressions:
         assert baseline_label is not None
         args.comment.write_text(regression_comment(regressions, args.version, baseline_label, args.run_url))
