@@ -5,6 +5,7 @@
 
 iii 0.29 adds iii fx: a worker says what its functions read, write, and delete, `fx::check` proves it,
 and a tier limits what a worker can call. A project that uses none of it needs no change in its files.
+For what each part is for, see [Effects and tiers](../understanding-iii/effects).
 
 ## Step 1: Upgrade iii
 
