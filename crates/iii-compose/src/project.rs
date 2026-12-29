@@ -220,8 +220,8 @@ struct Inner {
     children: Children,
     state: DaemonState,
     restarts: RestartBookkeeping,
-    /// Workers that a `compose::up` gave a new declaration and did not restart, as it was
-    /// cancelled first: the next `compose::up` restarts them.
+    /// Workers that an edit gave a new declaration and did not restart, as it was cancelled
+    /// first: the next `compose::up` restarts them.
     unapplied: std::collections::BTreeSet<String>,
 }
 
@@ -1595,6 +1595,7 @@ impl Project {
                 inner.unapplied.remove(key);
             }
         }
+        inner.unapplied.extend(reconciled.unreached);
         let snapshot = inner.state.clone();
         drop(inner);
         let _ = self.store.save(&snapshot);

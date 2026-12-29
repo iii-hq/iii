@@ -8177,27 +8177,24 @@ containers:
         }
     }
 
-    /// One `up` makes `a` and `b` depend on a new worker, and is cancelled while the first of them
+    /// An edit makes `a` and `b` depend on a new worker, and is cancelled while the first of them
     /// stops. The other keeps running, and the next `up` applies the edit to both.
     #[cfg(unix)]
-    #[tokio::test]
-    async fn a_cancel_during_a_stop_keeps_the_next_worker_running() {
+    async fn cancelled_during_a_stop(name: &str, by_add: bool) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let path = root.join("worker-compose.yaml");
         let slow_stop = |text: String| {
+            let trap = format!(
+                "trap 'touch {}/stopping; sleep 2; exit' TERM; while :; do sleep 0.1; done",
+                root.display()
+            );
             text.replace("stop_timeout: 100ms", "stop_timeout: 10s")
-                .replace(
-                    "exec sleep 60",
-                    &format!(
-                        "trap 'touch {}/stopping; sleep 1; exit' TERM; while :; do sleep 0.1; done",
-                        root.display()
-                    ),
-                )
+                .replace("exec sleep 60", &trap)
         };
         let open = label_project(&root, "", &[("a", "", "v1"), ("b", "", "v1")]);
         std::fs::write(&path, slow_stop(open)).unwrap();
-        let daemon = connected_daemon("cancel-during-stop", pid_engine(&root).await).await;
+        let daemon = connected_daemon(name, pid_engine(&root).await).await;
         let cache = tempfile::tempdir().unwrap();
         crate::state::TEST_PACKAGE_CACHE
             .scope(cache.path().to_path_buf(), async {
@@ -8210,14 +8207,33 @@ containers:
                     &[("c", "", "v1"), ("a", "c", "v2"), ("b", "c", "v2")],
                 );
                 std::fs::write(&path, slow_stop(edited)).unwrap();
-                let (sender, receiver) = tokio::sync::watch::channel(false);
-                let signal = crate::shutdown::ShutdownSignal::from_receiver(receiver);
-                let up = daemon.up_until_shutdown(Some(&path), None, "edit".into(), signal, false);
-                let cancel = async {
-                    until_exists(&root.join("stopping")).await;
-                    sender.send(true).unwrap();
-                };
-                let (_, ()) = tokio::join!(up, cancel);
+                let stopping = root.join("stopping");
+                if by_add {
+                    let project = daemon.loaded_project(&path).await.unwrap();
+                    let client = iii_sdk::IIIClient::new("ws://127.0.0.1:1/ws");
+                    let operation = crate::operation::OperationManager::new(&client)
+                        .create(1)
+                        .await;
+                    let file = ComposeFile::load(&path).unwrap();
+                    let restart = ["a".to_string(), "b".to_string()];
+                    let add = project.reconcile_file(file, &restart, operation.id().to_string());
+                    let cancel = async {
+                        until_exists(&stopping).await;
+                        operation.cancel();
+                    };
+                    let ((_, _, interrupted), ()) = tokio::join!(add, cancel);
+                    assert!(interrupted);
+                } else {
+                    let (sender, receiver) = tokio::sync::watch::channel(false);
+                    let signal = crate::shutdown::ShutdownSignal::from_receiver(receiver);
+                    let up =
+                        daemon.up_until_shutdown(Some(&path), None, "edit".into(), signal, false);
+                    let cancel = async {
+                        until_exists(&stopping).await;
+                        sender.send(true).unwrap();
+                    };
+                    let (_, ()) = tokio::join!(up, cancel);
+                }
                 let running = old.map(crate::process::is_running);
                 assert_eq!(
                     running.iter().filter(|runs| **runs).count(),
@@ -8231,6 +8247,18 @@ containers:
             })
             .await;
         daemon.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_up_cancelled_during_a_stop_keeps_the_next_worker_running() {
+        cancelled_during_a_stop("up-cancelled-during-stop", false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_add_cancelled_during_a_stop_keeps_the_next_worker_running() {
+        cancelled_during_a_stop("add-cancelled-during-stop", true).await;
     }
 
     /// The worker that an edit made depend on a new one stops, and the new one fails: the answer
