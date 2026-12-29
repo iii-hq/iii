@@ -467,6 +467,29 @@ def test_an_interrupted_call_is_not_made_later(engine: FakeEngine, connect: Any)
     assert [f["data"] for f in _invocations(engine)] == [1]
 
 
+@pytest.mark.parametrize("woken_first", [False, True])
+def test_a_call_cancelled_as_it_is_woken_is_not_made(engine: FakeEngine, connect: Any, woken_first: bool) -> None:
+    again = _Reconnected(engine, connect)
+    client = again.client
+
+    async def main() -> None:
+        request = {"function_id": "again::fn", "payload": "cancelled", "timeout_ms": 1000}
+        call = asyncio.ensure_future(client.call_async(request))
+        while len(client._local_waiters) < 2:
+            await asyncio.sleep(0.01)
+        # In one step of the loop, as when the engine's answer meets the cancellation.
+        steps = [client._wake_local_calls, call.cancel]
+        for step in steps if woken_first else reversed(steps):
+            step()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+
+    client._run_on_loop(main())
+    engine.deliver(function_registered("again::fn", local_dispatch=False))
+    assert again.outcome.result(5) == "remote"
+    assert [f["data"] for f in _invocations(engine)] == [1]
+
+
 def test_a_waiting_call_reaches_the_engine_without_the_callers_loop(engine: FakeEngine, connect: Any) -> None:
     again = _Reconnected(engine, connect)
 

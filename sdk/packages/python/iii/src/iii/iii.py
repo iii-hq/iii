@@ -3413,9 +3413,9 @@ class III:
             woken: asyncio.Future[None] = self._loop.create_future()
             self._local_waiters.add(woken)
             try:
-                await asyncio.wait_for(woken, left)
-            except asyncio.TimeoutError:
-                pass
+                # Not `wait_for`: before Python 3.12 it swallows a cancellation
+                # that comes in the same step as the wake-up.
+                await asyncio.wait({woken}, timeout=left)
             finally:
                 self._local_waiters.discard(woken)
         call.waits = False
