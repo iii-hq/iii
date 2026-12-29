@@ -1441,7 +1441,7 @@ impl TraceDiskStore {
         state.unpersisted_dropped = state.unpersisted_dropped.saturating_sub(count);
     }
 
-    #[cfg(any(test, feature = "test-adapters"))]
+    #[cfg(test)]
     fn warnings_emitted(&self) -> u64 {
         self.state
             .lock()
@@ -2632,7 +2632,7 @@ impl Drop for ScratchFile {
 /// misses page, overflow and index overhead (1,500 attributes of 5 KiB: bound
 /// 22.9 MB, image 29.2 MB), and judging such a trace on the live archive would
 /// evict unrelated history before learning it can never fit.
-#[cfg(any(test, feature = "test-adapters"))]
+#[cfg(test)]
 fn isolated_image_bytes(rows: &[(&StoredSpan, &str)]) -> Result<u64, String> {
     isolated_image_bytes_in(&std::env::temp_dir(), rows)
 }
