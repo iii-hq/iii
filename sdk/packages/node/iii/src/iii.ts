@@ -1862,10 +1862,14 @@ class Sdk implements IIIClient {
         const timer = setTimeout(wake, left)
         this.localWaiters.add(wake)
       })
-      // It ends as the calls that wait for a result do.
-      if (this.fatalError) throw this.fatalError
-      if (this.isShuttingDown) throw new Error('iii is shutting down')
+      this.throwIfStopped()
     }
+  }
+
+  /** Ends a call that waited as the calls that wait for a result end. */
+  private throwIfStopped(): void {
+    if (this.fatalError) throw this.fatalError
+    if (this.isShuttingDown) throw new Error('iii is shutting down')
   }
 
   /**
@@ -1888,6 +1892,8 @@ class Sdk implements IIIClient {
     }
     const call = async (): Promise<TOutput> => {
       const local = await this.localDispatchDecided(fn.observe, timeoutMs / 2)
+      // Once more: other code may have run since it was decided.
+      this.throwIfStopped()
       const left = deadline - performance.now()
       // A void call has no timeout to miss: it is made whenever it may be.
       if (left <= 0 && !isVoid) throw this.timeoutError(held.function_id, timeoutMs)

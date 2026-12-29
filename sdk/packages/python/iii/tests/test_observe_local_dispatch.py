@@ -9,6 +9,7 @@ import concurrent.futures
 import contextlib
 import threading
 import time
+from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -398,6 +399,52 @@ def test_a_waiting_void_call_returns_at_once(engine: FakeEngine, connect: Any, f
         wait_until(lambda: len(again.ran) == 2, what="both calls")
     assert {"n": 1} in again.ran
     assert again.outcome.result(5) == "local"
+
+
+def _busy_after_the_answer(again: _Reconnected, answer: dict[str, Any], busy: Callable[[], None]) -> Any:
+    """The outcome of a call from an event loop that is kept ``busy`` from the
+    engine's answer on: it only learns of it afterwards."""
+
+    async def main() -> Any:
+        request = {"function_id": "again::fn", "payload": 2, "timeout_ms": 1000}
+        call = asyncio.ensure_future(again.client.call_async(request))
+        while len(again.client._local_waiters) < 2:
+            await asyncio.sleep(0.01)
+        again.engine.deliver(answer)
+        again.outcome.result(5)  # the other call got its answer in the same step
+        busy()
+        return await call
+
+    return asyncio.run(main())
+
+
+def test_a_call_is_not_made_when_its_timeout_passed_on_the_callers_loop(engine: FakeEngine, connect: Any) -> None:
+    again = _Reconnected(engine, connect)
+    with pytest.raises(InvocationError) as failed:
+        _busy_after_the_answer(again, function_registered("again::fn"), lambda: time.sleep(1.2))
+    assert failed.value.code == "TIMEOUT"
+    assert "1000ms" in str(failed.value)
+    assert again.ran == [1]
+
+
+def test_a_call_is_not_made_when_the_worker_stopped_before_the_callers_loop_went_on(
+    engine: FakeEngine, connect: Any
+) -> None:
+    again = _Reconnected(engine, connect)
+    with pytest.raises(InvocationError) as failed:
+        _busy_after_the_answer(again, function_registered("again::fn"), again.client.shutdown)
+    assert failed.value.code == "SHUTDOWN"
+    assert again.ran == [1]
+
+
+def test_a_waiting_call_reaches_the_engine_without_the_callers_loop(engine: FakeEngine, connect: Any) -> None:
+    again = _Reconnected(engine, connect)
+
+    def sent() -> None:
+        engine.wait_for(lambda: len(_invocations(engine)) == 2, what="both calls")
+
+    assert _busy_after_the_answer(again, function_registered("again::fn", local_dispatch=False), sent) == "remote"
+    assert again.ran == []
 
 
 @pytest.mark.parametrize("is_async", [False, True])

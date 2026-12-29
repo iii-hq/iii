@@ -361,6 +361,8 @@ class _Request:
     carries_streams: bool = False
     #: When the call was made (`time.monotonic`): what its timeout runs from while it waits.
     started: float = field(default_factory=time.monotonic)
+    #: The whole timeout of a call that waited: ``timeout_ms`` is what is left of it then.
+    whole_ms: int = 0
 
 
 @dataclass
@@ -3146,7 +3148,10 @@ class III:
             if isinstance(req.action, CallActionVoid):
                 self._schedule_on_loop(self._call_once_decided(req))
                 return None
-            self._run_on_loop(self._wait_for_path(req))
+            made, result = self._run_on_loop(self._wait_or_call(req))
+            if made:
+                return result
+            self._still_due(req)
         if req.local is not None:
             return self._invoke_local_sync(req)
         return self._run_on_loop(self._invoke_remote_call(req))
@@ -3211,7 +3216,11 @@ class III:
                 # On the SDK loop: the caller's may end before the call is made.
                 self._schedule_on_loop(self._call_once_decided(req))
                 return None
-            await self._on_sdk_loop(self._wait_for_path(req))
+            made, result = await self._on_sdk_loop(self._wait_or_call(req))
+            if made:
+                return result
+            # The caller's loop may have been busy since.
+            self._still_due(req)
         if req.local is not None:
             return await self._invoke_local_async(req)
         return await self._on_sdk_loop(self._invoke_remote_call(req))
@@ -3374,6 +3383,7 @@ class III:
     def _hold(self, call: _Request) -> None:
         """A call that waits works on its payload and metadata as the caller
         passed them, whatever it makes of them meanwhile."""
+        call.whole_ms = call.timeout_ms
         fn = self._functions.get(call.function_id)
         if fn is None or not cast(FunctionObservers, fn.observe).private:
             call.payload = _clone_value(call.payload)
@@ -3383,12 +3393,9 @@ class III:
         """SDK loop: waits until ``call`` has a path, for half its timeout at
         most; then it goes to the engine."""
         started = call.started
-        timeout = call.timeout_ms / 1000.0
+        timeout = call.whole_ms / 1000.0
         while True:
-            if self._fatal_error is not None:
-                raise self._fatal_error
-            if not self._running:
-                raise InvocationError(code="SHUTDOWN", message="iii is shutting down", function_id=call.function_id)
+            self._raise_if_stopped(call)
             self._choose_path(call)
             until = min(started + timeout / 2, self._connected_at + _LOCAL_WAIT_S)
             left = until - time.monotonic()
@@ -3403,12 +3410,34 @@ class III:
             finally:
                 self._local_waiters.discard(woken)
         call.waits = False
-        budget = started + timeout - time.monotonic()
+        self._still_due(call)
+
+    async def _wait_or_call(self, call: _Request) -> tuple[bool, Any]:
+        """SDK loop: waits until ``call`` has a path, and makes it when that
+        leads to the engine: ``(True, its result)``. Not in two steps from the
+        caller's loop: if this loop stopped in between, the second would never
+        start and never end."""
+        await self._wait_for_path(call)
+        if call.local is not None:
+            return False, None
+        return True, await self._invoke_remote_call(call)
+
+    def _raise_if_stopped(self, call: _Request) -> None:
+        if self._fatal_error is not None:
+            raise self._fatal_error
+        if not self._running:
+            raise InvocationError(code="SHUTDOWN", message="iii is shutting down", function_id=call.function_id)
+
+    def _still_due(self, call: _Request) -> None:
+        """Whether a call that waited may still be made, and in what is left of
+        its timeout, which runs from the start of the call."""
+        self._raise_if_stopped(call)
+        budget = call.started + call.whole_ms / 1000.0 - time.monotonic()
         # A void call has no timeout to miss: it is made whenever it may be.
         if budget <= 0 and not isinstance(call.action, CallActionVoid):
             raise InvocationError(
                 code="TIMEOUT",
-                message=f"invocation timed out after {call.timeout_ms}ms",
+                message=f"invocation timed out after {call.whole_ms}ms",
                 function_id=call.function_id,
             )
         call.timeout_ms = max(1, math.ceil(budget * 1000))
