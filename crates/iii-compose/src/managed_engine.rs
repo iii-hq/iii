@@ -2366,9 +2366,10 @@ port: 60123
     }
 
     /// A start cancelled while the engine boots leaves no configuration: the engine, which writes
-    /// a default one when it finds none, ends before the configuration goes.
+    /// a default one when it finds none, ends before the configuration goes. The cancel does not wait
+    /// for the grace of the stop, on the one thread that also reaps the engine.
     #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test]
     async fn a_start_cancelled_while_the_engine_boots_leaves_no_configuration() {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("fake-iii");
@@ -2385,6 +2386,7 @@ port: 60123
             ),
         );
         let held = std::sync::Mutex::new(Vec::new());
+        let mut cancelled = std::time::Instant::now();
         tokio::select! {
             started = spawn_racing(dir.path(), &script, &held) => {
                 panic!("it started: {:?}", started.is_ok())
@@ -2393,8 +2395,11 @@ port: 60123
                 while !booting.exists() {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
+                cancelled = std::time::Instant::now();
             } => {}
         }
+        let took = cancelled.elapsed();
+        assert!(took < DEFAULT_STOP_GRACE / 2, "the cancel took {took:?}");
 
         assert!(!config.exists(), "the configuration stayed");
         tokio::time::sleep(Duration::from_millis(700)).await;

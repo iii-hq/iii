@@ -2896,6 +2896,21 @@ pub(crate) async fn stop_for_up(
     stop.into_error(key)
 }
 
+/// [`stop_for_up`] of a worker that an edit changes: as its restart does, it revokes a sealed run
+/// as reconfigured and stops the VM it runs in, which that `up` must boot anew.
+pub(crate) async fn stop_edited_for_up(
+    ctx: &LifecycleCtx<'_>,
+    children: &mut Children,
+    records: &mut BTreeMap<String, ChildRecord>,
+    key: &str,
+) -> Option<ComposeError> {
+    let error = stop_leaving_vm(ctx, children, records, key).await;
+    if !holds_unconfirmed_stop(records.get(key)) {
+        let _ = await_name_release(ctx, key).await;
+    }
+    error
+}
+
 /// Stops `key` and the VM it runs in, against `ctx`, the declaration it ran: for an edit that
 /// moves it out of its VM, whose next start does not look for that VM. A sealed run is revoked as
 /// reconfigured.

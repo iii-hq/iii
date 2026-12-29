@@ -394,7 +394,9 @@ impl Project {
     /// (spec 7.3) and the adapter it added or updated, are taken whole from `resolved`. One that
     /// `written`, the file before that rewrite, already declared in another way than this project
     /// holds is an edit that nothing applied yet: it stays marked for the next `up`, which finds
-    /// no difference any more. A worker the edit seals never keeps running unsealed that way.
+    /// no difference any more. A worker the edit seals never keeps running unsealed that way. No
+    /// edit is a file that only lost what an earlier rewrite added: rewritten again, it is the
+    /// declaration held.
     pub(crate) async fn commit_prepared_packages(
         &self,
         written: &ComposeFile,
@@ -413,7 +415,12 @@ impl Project {
             .iter()
             .filter(
                 |key| match (current.containers.get(*key), written.containers.get(*key)) {
-                    (Some(held), Some(now)) => !edit::same(&current, held, written, now),
+                    (Some(held), Some(now)) => {
+                        !edit::same(&current, held, written, now)
+                            && resolved.containers.get(*key).is_some_and(|rewritten| {
+                                !edit::same(&current, held, resolved, rewritten)
+                            })
+                    }
                     _ => false,
                 },
             )
@@ -1897,7 +1904,8 @@ impl Project {
             .flatten();
         let late: Vec<&String> = restart
             .iter()
-            .filter(|key| !vms.contains(key))
+            // Cancelled: each keeps running its previous declaration, as `unreached` below says.
+            .filter(|key| !shutdown.requested() && !vms.contains(key))
             .filter(|key| {
                 let mut needs = crate::dag::dependency_closure(&file, key);
                 needs.remove(*key);
@@ -1915,13 +1923,34 @@ impl Project {
         // A VM ends with its adapter, so one being restarted stops them first, and the `up` below
         // boots them on its replacement. This one lock keeps the reaper from seeing them gone.
         for vm in vms.iter().chain(late.iter().copied()).rev() {
-            if let Some(error) =
+            let stop = if late.contains(&vm) {
+                lifecycle::stop_edited_for_up(&ctx, children, &mut state.containers, vm).await
+            } else {
                 lifecycle::stop_for_up(&ctx, children, &mut state.containers, vm).await
-            {
+            };
+            if let Some(error) = stop {
                 failed_stops.push((vm.clone(), error));
             }
         }
-        let mut restarted = Vec::with_capacity(restart.len() + 1);
+        let mut restarted = Vec::with_capacity(restart.len() + 2);
+        // Said even when the `up` below never reaches them, as after the failure of what they need.
+        if !late.is_empty() {
+            restarted.push(OpResult {
+                operation_id: format!("{operation_id}-stop-edited"),
+                status: OpStatus::Ok,
+                changed: true,
+                containers: late
+                    .iter()
+                    .map(|key| lifecycle::ContainerResult {
+                        container: (*key).clone(),
+                        state: ChildStatus::Stopped,
+                        changed: true,
+                        error: None,
+                    })
+                    .collect(),
+                primary_error: None,
+            });
+        }
         restarted.extend(lifecycle::unconfirmed_stops_op(
             format!("{operation_id}-stop-vms"),
             &failed_stops,
@@ -2032,8 +2061,11 @@ impl Project {
                 let mut skip = fresh;
                 for result in &restarted {
                     for container in &result.containers {
+                        // One that only stopped above starts now, whatever its stop said: `fresh`
+                        // holds those that may still run.
                         if container.state != ChildStatus::Failed
                             || !restart.contains(&container.container)
+                            || late.contains(&&container.container)
                         {
                             continue;
                         }
@@ -2235,12 +2267,16 @@ impl Project {
         };
         let vms = self.vms_hosted_by(&inner, key).await;
         inner.restarts.operator_took_control(Some(key));
-        // They start from the declaration this project holds: no `compose::up` restarts them again.
-        inner.unapplied.remove(key);
         for vm in &vms {
             inner.restarts.operator_took_control(Some(vm));
-            inner.unapplied.remove(vm);
         }
+        // One that starts from the declaration this project holds: no `compose::up` restarts it
+        // again. One that a cancel left as it was keeps its mark.
+        let applied = |inner: &mut Inner, key: &str, result: &OpResult| {
+            if result.changed || !runs(inner, key) {
+                inner.unapplied.remove(key);
+            }
+        };
         let mut result = self
             .restart_one_locked(
                 &mut inner,
@@ -2250,6 +2286,7 @@ impl Project {
                 shutdown.clone(),
             )
             .await;
+        applied(&mut inner, key, &result);
 
         let ready = result
             .containers
@@ -2272,6 +2309,7 @@ impl Project {
                     )
                     .await
                 };
+                applied(&mut inner, vm, &bounced);
                 held.extend(lifecycle::held_by_unconfirmed_stops(
                     &*self.file.read().await,
                     &bounced.containers,

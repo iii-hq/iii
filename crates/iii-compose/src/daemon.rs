@@ -7975,16 +7975,7 @@ containers:
     async fn up_ends_the_unsealed_run_of_a_worker_that_an_edit_seals() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        let archive = archive_of(
-            &format!("sandbox-libkrun{}", std::env::consts::EXE_SUFFIX),
-            0o755,
-            format!(
-                "#!/bin/sh\necho $$ >> {}/adapter.pids\nexec sleep 60\n",
-                root.display()
-            )
-            .as_bytes(),
-        );
-        let server = crate::sandbox::tests::adapter_registry(&archive).await;
+        let server = crate::sandbox::tests::adapter_registry(&pid_adapter(&root)).await;
         let path = root.join("worker-compose.yaml");
         let open = label_project(&root, "", &[("a", "", "v1"), ("b", "", "v1")]);
         std::fs::write(&path, &open).unwrap();
@@ -8035,6 +8026,172 @@ containers:
                     assert!(text.contains("sandbox-libkrun"), "{text}");
                 }),
             )
+            .await;
+        daemon.shutdown().await;
+    }
+
+    /// A `sandbox-libkrun` release that writes its pid to `<root>/adapter.pids` and stays up.
+    #[cfg(unix)]
+    fn pid_adapter(root: &Path) -> Vec<u8> {
+        archive_of(
+            &format!("sandbox-libkrun{}", std::env::consts::EXE_SUFFIX),
+            0o755,
+            format!(
+                "#!/bin/sh\necho $$ >> {}/adapter.pids\nexec sleep 60\n",
+                root.display()
+            )
+            .as_bytes(),
+        )
+    }
+
+    /// A file that lost only what Compose had written on a VM worker, such as one that git restored,
+    /// is no edit: the worker keeps its process.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn up_restarts_no_vm_whose_file_only_lost_its_vm_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let server = crate::sandbox::tests::adapter_registry(&pid_adapter(&root)).await;
+        crate::sandbox::tests::manifest(
+            &root,
+            "app",
+            "runtime: {base_image: python}\nscripts: {start: run}\n",
+        );
+        let bin = vm_scripts(&root, "app");
+        let path = root.join("worker-compose.yaml");
+        let text = format!(
+            "startup_timeout: 5s\nstop_timeout: 100ms\ncontainers:\n  app:\n    worker: path://./app\n    environment: {{PATH: '{}:/usr/bin:/bin'}}\n",
+            bin.display()
+        );
+        std::fs::write(&path, &text).unwrap();
+        let daemon = connected_daemon("up-lost-vm-mode", pid_engine(&root).await).await;
+        let cache = tempfile::tempdir().unwrap();
+        crate::state::TEST_PACKAGE_CACHE
+            .scope(
+                cache.path().to_path_buf(),
+                crate::registry::TEST_REGISTRY.scope(server.uri(), async {
+                    let up = daemon.up(Some(&path), None, "first".into()).await.unwrap();
+                    assert_eq!(up.status, OpStatus::Ok, "{up:?}");
+                    let app = pid_of(&root, "app");
+                    let migrated = std::fs::read_to_string(&path).unwrap();
+                    assert_ne!(migrated, text);
+                    // Only what Compose wrote on `app` is gone: the adapter stays.
+                    let adapter = &migrated[migrated.find("  sandbox-libkrun:\n").unwrap()..];
+                    let restored = format!("{text}  # added by compose::add\n{adapter}");
+                    for operation in ["again", "once-more"] {
+                        std::fs::write(&path, &restored).unwrap();
+                        let up = daemon
+                            .up(Some(&path), None, operation.into())
+                            .await
+                            .unwrap();
+                        assert_eq!(up.status, OpStatus::Ok, "{up:?}");
+                        assert_eq!(pid_of(&root, "app"), app, "app restarted: {up:?}");
+                    }
+                }),
+            )
+            .await;
+        daemon.shutdown().await;
+    }
+
+    /// One `up` seals `a`, moves `x` to a VM too and replaces the running adapter, and is cancelled
+    /// while `x` starts. The next `up` still ends the unsealed run of `a`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_up_after_a_cancelled_one_ends_the_unsealed_run() {
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let archive = pid_adapter(&root);
+        let server = crate::sandbox::tests::adapter_registry(&archive).await;
+        let path = root.join("worker-compose.yaml");
+        let adapter = "  # added by compose::add\n  sandbox-libkrun:\n    worker: package://api.workers.iii.dev/sandbox-libkrun\n    version: \"0.3.1\"\n";
+        let open = label_project(&root, "", &[("x", "", "v1"), ("a", "", "v1")]) + adapter;
+        std::fs::write(&path, &open).unwrap();
+        std::fs::write(
+            crate::lockfile::lock_path(&path),
+            format!(
+                "version: 1\ncontainers:\n  sandbox-libkrun:\n    worker: package://api.workers.iii.dev/sandbox-libkrun\n    requested: 0.3.1\n    resolved:\n      name: sandbox-libkrun\n      version: 0.3.1\n      type: binary\n      artifacts:\n        {}:\n          url: {}/artifact\n          sha256: \"{}\"\n",
+                crate::registry::host_targets()[0],
+                server.uri(),
+                hex::encode(Sha256::digest(&archive))
+            ),
+        )
+        .unwrap();
+        let bin = root.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::write(
+            bin.join("iii"),
+            format!("#!/bin/sh\nif [ \"$2\" = sandbox::build ]; then\ntouch {}/building\nsleep 30\nexit 1\nfi\necho $$ > pid\nexec sleep 60\n", root.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            bin.join("iii"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        let daemon = connected_daemon("up-after-cancel", pid_engine(&root).await).await;
+        let cache = tempfile::tempdir().unwrap();
+        crate::state::TEST_PACKAGE_CACHE
+            .scope(
+                cache.path().to_path_buf(),
+                crate::registry::TEST_REGISTRY.scope(server.uri(), async {
+                    let project = daemon.project(&path).await.unwrap();
+                    let up = project.up(None, "first".into()).await;
+                    assert_eq!(up.status, OpStatus::Ok, "{up:?}");
+                    let a = pid_of(&root, "a");
+                    let vm = |key: &str| format!(
+                        "  {key}:\n    worker: path://./{key}\n    runtime: {{base_image: python}}\n    fx: {{sealed: {}}}\n    environment: {{PATH: '{}:/usr/bin:/bin'}}\n    scripts: {{build: iii call sandbox::build, run: iii call sandbox::start}}\n",
+                        key == "a", bin.display());
+                    std::fs::write(&path, format!("startup_timeout: 5s\nstop_timeout: 100ms\ncontainers:\n{}{}{adapter}", vm("x"), vm("a"))).unwrap();
+                    let (sender, receiver) = tokio::sync::watch::channel(false);
+                    let up = daemon.up_until_shutdown(Some(&path), None, "seal".into(), crate::shutdown::ShutdownSignal::from_receiver(receiver), false);
+                    let cancel = async {
+                        while !root.join("building").exists() {
+                            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                        }
+                        sender.send(true).unwrap();
+                    };
+                    let (_, ()) = tokio::join!(up, cancel);
+                    assert!(crate::process::is_running(a), "the cancel came too late");
+                    // The next `up` of the same file. The build of x fails at once now.
+                    std::fs::write(bin.join("iii"), "#!/bin/sh\nexit 1\n").unwrap();
+                    let up = daemon.up(Some(&path), None, "next".into()).await.unwrap();
+                    assert!(!crate::process::is_running(a), "a still runs unsealed: {up:?}");
+                }),
+            )
+            .await;
+        daemon.shutdown().await;
+    }
+
+    /// The worker that an edit made depend on a new one stops, and the new one fails: the answer
+    /// says that it stopped.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn up_says_that_a_worker_stopped_whose_new_dependency_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("worker-compose.yaml");
+        std::fs::write(&path, label_project(&root, "", &[("a", "", "v1")])).unwrap();
+        let daemon = connected_daemon("up-new-dependency-fails", pid_engine(&root).await).await;
+        let cache = tempfile::tempdir().unwrap();
+        crate::state::TEST_PACKAGE_CACHE
+            .scope(cache.path().to_path_buf(), async {
+                let up = daemon.up(Some(&path), None, "first".into()).await.unwrap();
+                assert_eq!(up.status, OpStatus::Ok, "{up:?}");
+                let old = pid_of(&root, "a");
+                let edited = label_project(&root, "", &[("a", "c", "v2")])
+                    + "  c: {worker: path://./c, required: true, restart: 'no', scripts: {run: exit 3}}\n";
+                std::fs::create_dir_all(root.join("c")).unwrap();
+                std::fs::write(&path, edited).unwrap();
+                let up = daemon.up(Some(&path), None, "edit".into()).await.unwrap();
+                assert_eq!(up.status, OpStatus::Failed, "{up:?}");
+                assert!(!crate::process::is_running(old), "the old a still runs");
+                let a = up.containers.iter().find(|result| result.container == "a");
+                assert!(
+                    a.is_some_and(|a| a.changed && a.state == crate::state::ChildStatus::Stopped),
+                    "{up:?}"
+                );
+            })
             .await;
         daemon.shutdown().await;
     }
