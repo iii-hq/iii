@@ -3,6 +3,9 @@ headerPath = "header.txt"
 
 includes = [
   "src/**/*.rs",
+  "base/src/**/*.rs",
+  "cli/src/**/*.rs",
+  "observability/src/**/*.rs",
   "function-macros/src/**/*.rs",
 ]
 
