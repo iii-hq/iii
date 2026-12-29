@@ -44,6 +44,17 @@ tokio::task_local! {
     static PROJECT_SCOPE: String;
 }
 
+tokio::task_local! {
+    /// Set by [`quietly`]: the task prints no [`daemon_line`].
+    static QUIET: ();
+}
+
+/// Runs `future` without printing its [`daemon_line`]s, for work that only looks, such as
+/// `compose::update-check`: the steps it shares with an update would describe what it does not do.
+pub(crate) async fn quietly<T>(future: impl std::future::Future<Output = T>) -> T {
+    QUIET.scope((), future).await
+}
+
 #[cfg(test)]
 tokio::task_local! {
     /// The daemon lines a test reads back, through [`capture_daemon_lines`].
@@ -1657,6 +1668,9 @@ fn animated() -> bool {
 /// engine, which is where it is read from. Interleaving the two made the
 /// console useless for both.
 pub fn daemon_line(message: &str, warn: bool) {
+    if QUIET.try_with(|_| ()).is_ok() {
+        return;
+    }
     #[cfg(test)]
     let _ = CAPTURED.try_with(|lines| {
         lines
@@ -2165,6 +2179,15 @@ mod terminal_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn quietly_prints_no_daemon_line() {
+        let ((), quiet) =
+            capture_daemon_lines(quietly(async { daemon_line("checked", false) })).await;
+        assert!(quiet.is_empty(), "{quiet:?}");
+        let ((), said) = capture_daemon_lines(async { daemon_line("updated", false) }).await;
+        assert_eq!(said, ["updated"]);
+    }
 
     #[test]
     fn final_warning_rows_are_nested_under_each_matching_worker_in_order() {

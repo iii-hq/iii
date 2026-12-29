@@ -55,6 +55,7 @@ mod shutdown;
 pub mod spawn;
 pub mod state;
 pub mod telemetry;
+pub mod update_plan;
 pub mod vm_binary;
 pub mod vm_call;
 

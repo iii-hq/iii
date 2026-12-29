@@ -5177,6 +5177,9 @@ pub struct StoredLog {
     /// Instrumentation scope version
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instrumentation_scope_version: Option<String>,
+    /// The store's number for the record, in the order it arrived: 1 for the
+    /// store's first record, one more for each after. 0 until stored.
+    pub sequence: u64,
     /// The observe depth of what produced the record (the invocation it was
     /// logged from, or the activation its worker was running when it
     /// arrived): `observability::on-log` events take it, so a target that
@@ -5200,6 +5203,14 @@ pub struct InMemoryLogStorage {
     /// holding its read lock sees them agree with each other and with the
     /// records.
     newest_evicted: std::sync::atomic::AtomicU64,
+    /// The highest `sequence` among those records (0 when none).
+    newest_evicted_sequence: std::sync::atomic::AtomicU64,
+    /// The last `sequence` given out, under the write lock of `logs`.
+    last_sequence: std::sync::atomic::AtomicU64,
+    /// A random id of this store. Sequences start at 1 in every store, so a
+    /// reader keeps it beside its cursor: a different id is another store
+    /// (the engine restarted), and the cursor no longer applies.
+    store_id: String,
     tx: broadcast::Sender<StoredLog>,
 }
 
@@ -5213,6 +5224,8 @@ impl std::fmt::Debug for InMemoryLogStorage {
             )
             .field("evicted", &self.evicted())
             .field("newest_evicted", &self.newest_evicted())
+            .field("newest_evicted_sequence", &self.newest_evicted_sequence())
+            .field("store_id", &self.store_id)
             .finish()
     }
 }
@@ -5263,6 +5276,9 @@ pub struct LogsFilter<'a> {
     pub attributes: Option<&'a [Vec<String>]>,
     /// `[key, value]` pairs of which any match leaves the record out (exact).
     pub exclude_attributes: Option<&'a [Vec<String>]>,
+    /// Only records whose `sequence` is above this, answered in sequence
+    /// order (oldest first) so `limit` pages forward.
+    pub after: Option<u64>,
 }
 
 /// One `[key, value]` pair of `engine::logs::list`, parsed once per query.
@@ -5363,6 +5379,9 @@ pub struct LogsPage {
     pub logs: Vec<StoredLog>,
     pub evicted: u64,
     pub newest_evicted: Option<u64>,
+    pub newest_evicted_sequence: u64,
+    pub last_sequence: u64,
+    pub store_id: String,
 }
 
 impl InMemoryLogStorage {
@@ -5373,6 +5392,9 @@ impl InMemoryLogStorage {
             max_logs: std::sync::atomic::AtomicUsize::new(max_logs),
             evicted: std::sync::atomic::AtomicU64::new(0),
             newest_evicted: std::sync::atomic::AtomicU64::new(0),
+            newest_evicted_sequence: std::sync::atomic::AtomicU64::new(0),
+            last_sequence: std::sync::atomic::AtomicU64::new(0),
+            store_id: uuid::Uuid::new_v4().simple().to_string(),
             tx,
         }
     }
@@ -5384,6 +5406,38 @@ impl InMemoryLogStorage {
             log.timestamp_unix_nano,
             std::sync::atomic::Ordering::Relaxed,
         );
+        self.newest_evicted_sequence
+            .fetch_max(log.sequence, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Give `log` the next sequence. Called under the write lock of `logs`,
+    /// so sequences follow the order records enter the store.
+    fn assign_sequence(&self, log: &mut StoredLog) {
+        log.sequence = self
+            .last_sequence
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+    }
+
+    /// The highest `sequence` among the records counted by
+    /// [`Self::evicted`], or 0 when there are none. A reader of this store
+    /// whose cursor is at or above it has lost nothing; one below it may
+    /// have.
+    pub fn newest_evicted_sequence(&self) -> u64 {
+        self.newest_evicted_sequence
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The newest `sequence` the store has given out, or 0 when none.
+    pub fn last_sequence(&self) -> u64 {
+        self.last_sequence
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// This store's random id: a reader that keeps it beside its cursor
+    /// tells this store from another (the next engine run's).
+    pub fn store_id(&self) -> &str {
+        &self.store_id
     }
 
     /// How many records the store has evicted since it was created, by its
@@ -5429,6 +5483,7 @@ impl InMemoryLogStorage {
                 self.note_evicted(&evicted);
             }
         }
+        self.assign_sequence(&mut log);
         logs.push_back(log.clone());
 
         // Broadcast to any listeners (ignore send errors if no receivers)
@@ -5448,6 +5503,7 @@ impl InMemoryLogStorage {
                     self.note_evicted(&evicted);
                 }
             }
+            self.assign_sequence(&mut log);
             logs.push_back(log.clone());
             let _ = self.tx.send(log);
         }
@@ -5506,8 +5562,8 @@ impl InMemoryLogStorage {
         )
     }
 
-    /// The records matching `filter`, newest first, and how many matched
-    /// before `offset` and `limit`.
+    /// The records matching `filter`, and how many matched before `offset`
+    /// and `limit`: newest first, or in sequence order with `after`.
     pub fn get_logs_where(
         &self,
         filter: &LogsFilter<'_>,
@@ -5568,13 +5624,23 @@ impl InMemoryLogStorage {
             .filter_map(|pair| AttributeMatch::new(pair))
             .collect();
         let logs = self.logs.read().unwrap();
-        // Every eviction updates both under the write lock, so read under
-        // this read lock they describe the same snapshot as the records.
+        // Every insert and eviction updates these under the write lock, so
+        // read under this read lock they describe the same snapshot as the
+        // records.
         let evicted = self.evicted();
         let newest_evicted = self.newest_evicted();
+        let newest_evicted_sequence = self.newest_evicted_sequence();
+        let last_sequence = self.last_sequence();
+        let store_id = self.store_id.clone();
         let mut result: Vec<StoredLog> = logs
             .iter()
             .filter(|log| {
+                // Only what arrived after the reader's cursor
+                if let Some(after) = filter.after
+                    && log.sequence <= after
+                {
+                    return false;
+                }
                 // Filter by trace_id
                 if let Some(tid) = filter.trace_id
                     && log.trace_id.as_deref() != Some(tid)
@@ -5633,8 +5699,13 @@ impl InMemoryLogStorage {
             .cloned()
             .collect();
 
-        // Sort by timestamp (newest first)
-        result.sort_by_key(|b| std::cmp::Reverse(b.timestamp_unix_nano));
+        // A cursor reads forward in arrival order (the order the store holds
+        // records in; sorting keeps that explicit); otherwise newest first
+        if filter.after.is_some() {
+            result.sort_by_key(|log| log.sequence);
+        } else {
+            result.sort_by_key(|b| std::cmp::Reverse(b.timestamp_unix_nano));
+        }
 
         // Get total before pagination
         let total = result.len();
@@ -5652,6 +5723,9 @@ impl InMemoryLogStorage {
             logs: paginated,
             evicted,
             newest_evicted,
+            newest_evicted_sequence,
+            last_sequence,
+            store_id,
         }
     }
 
@@ -5663,6 +5737,9 @@ impl InMemoryLogStorage {
             logs: Vec::new(),
             evicted: self.evicted(),
             newest_evicted: self.newest_evicted(),
+            newest_evicted_sequence: self.newest_evicted_sequence(),
+            last_sequence: self.last_sequence(),
+            store_id: self.store_id.clone(),
         }
     }
 
@@ -5945,6 +6022,7 @@ pub async fn ingest_otlp_logs(json_str: &str) -> anyhow::Result<()> {
                     service_name: service_name.clone(),
                     instrumentation_scope_name: scope_name.clone(),
                     instrumentation_scope_version: scope_version.clone(),
+                    sequence: 0,
                     observe_depth: crate::observer::InvocationCtx::current_depth(),
                 };
 
@@ -6622,6 +6700,7 @@ mod tests {
                 service_name: "test".to_string(),
                 instrumentation_scope_name: None,
                 instrumentation_scope_version: None,
+                sequence: 0,
                 observe_depth: 0,
             });
         }
@@ -6708,6 +6787,7 @@ mod tests {
                 service_name: "test".to_string(),
                 instrumentation_scope_name: None,
                 instrumentation_scope_version: None,
+                sequence: 0,
                 observe_depth: 0,
             });
         }
@@ -7341,6 +7421,7 @@ mod tests {
                 service_name: "test".to_string(),
                 instrumentation_scope_name: None,
                 instrumentation_scope_version: None,
+                sequence: 0,
                 observe_depth: 0,
             });
         }
@@ -7367,6 +7448,7 @@ mod tests {
             service_name: "test".to_string(),
             instrumentation_scope_name: None,
             instrumentation_scope_version: None,
+            sequence: 0,
             observe_depth: 0,
         }
     }
@@ -10506,6 +10588,7 @@ mod tests {
             service_name: "test-service".to_string(),
             instrumentation_scope_name: None,
             instrumentation_scope_version: None,
+            sequence: 0,
             observe_depth: 0,
         }
     }

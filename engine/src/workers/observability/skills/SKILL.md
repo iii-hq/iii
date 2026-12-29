@@ -11,9 +11,9 @@ description: >-
 The `iii-observability` worker provides OpenTelemetry-backed observability for the iii engine:
 distributed tracing, structured logs, metrics with rollups, alert rules, sampling configuration, and
 baggage propagation. Every surface is a callable `engine::*` function, plus two engine-hosted
-sources: `observability::on-log`, called once per ingested log record, and `observability::on-span`,
-called once per coalesced window of span activity. Functions span nine sub-namespaces — emit, query
-stored telemetry, inspect configuration, and propagate context.
+sources: `observability::on-log`, called with ingested log records (best-effort), and
+`observability::on-span`, called once per coalesced window of span activity. Functions span nine
+sub-namespaces — emit, query stored telemetry, inspect configuration, and propagate context.
 
 The worker is on by default (`enabled: true`). When disabled, the emit and read functions still
 register but become no-ops and the sources are never called. Core config:
@@ -40,7 +40,7 @@ credentials in environment variables or a secret manager, not in config files.
 
 - Emit structured logs or read back stored logs/spans/metrics from inside a function instead of
   shelling out to a collector.
-- React in real time to log entries (page on errors, archive everything) without polling.
+- React in real time to log entries (page on errors, forward to a sink) without polling.
 - Inspect engine health, active sampling rules, or alert state operationally.
 - Propagate OpenTelemetry baggage across calls for cross-cutting context.
 
@@ -63,7 +63,7 @@ credentials in environment variables or a secret manager, not in config files.
 - `engine::logs::list` — read stored OTel logs, filtered by time, trace correlation, severity,
   service name, or attributes (`[key, value]` pairs; a key that names no attribute exactly is a
   filter path without a root, so `log\.data.order_id` (in JSON, `"log\\.data.order_id"`) reaches
-  into `Logger` data).
+  into `Logger` data); `after` reads on from a record's `sequence`, oldest first.
 - `engine::logs::clear` — wipe the in-memory log store.
 - `engine::traces::list` — list compact trace summaries with aggregate status/counts and optional
   attribute projection.
@@ -92,11 +92,15 @@ handlers can route by severity, attribute, or trace correlation.
 Reach for it when:
 
 - A specific severity (typically `error`) should page a human, post to Slack, or open a ticket.
-- You want real-time fan-out of log entries to a downstream sink (archive, analytics, transformer)
-  without polling `engine::logs::list`.
+- You want real-time fan-out of log entries to a downstream sink (archive, analytics, transformer).
+  Events are best-effort, so a sink that must not miss records also catches up with
+  `engine::logs::list` now and then.
 
 Use `engine::logs::list` instead when you need to query stored entries on demand rather than react
-to each as it arrives.
+to each as it arrives, or to catch up: `on-log` events can be missed, so read on with `after` from
+the last answer you processed, with no `offset` and the same filters, keeping `store_id` beside it.
+When `store_id` changes or first appears, discard that answer and read the new store from `after` 0.
+Treat `newest_evicted_sequence` above your `after` as records that may be gone.
 
 ### How to observe
 
