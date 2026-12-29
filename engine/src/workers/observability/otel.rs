@@ -5628,18 +5628,19 @@ impl InMemoryLogStorage {
             }
             sequence += missing;
         }
-        if missing > 0 {
-            archive.note_missing(Evicted {
-                count: missing,
-                newest_time: self.newest_evicted.load(Relaxed),
-                newest_sequence: if back {
-                    self.newest_evicted_sequence()
-                } else {
-                    sequence
-                },
-            });
-        }
-        if !back {
+        let note_missing = |count, newest_sequence| {
+            if count > 0 {
+                archive.note_missing(Evicted {
+                    count,
+                    newest_time: self.newest_evicted.load(Relaxed),
+                    newest_sequence,
+                });
+            }
+        };
+        if back {
+            archive.go_on_from_file();
+        } else {
+            note_missing(missing, sequence);
             // Seen from memory, all that came before is evicted.
             let before = archive.evicted().count.max(u64::from(sequence > 0));
             self.evicted.store(before, Relaxed);
@@ -5652,8 +5653,17 @@ impl InMemoryLogStorage {
             *store_id = archive.store_id().to_string();
         }
         self.last_sequence.store(sequence, Relaxed);
+        // Back at its archive, each record that is gone is missing at its place.
+        let mut next = archived + 1;
         for log in logs.iter().filter(|log| !back || log.sequence > archived) {
+            if back {
+                note_missing(log.sequence - next, log.sequence - 1);
+                next = log.sequence + 1;
+            }
             archive.take(log.clone());
+        }
+        if back {
+            note_missing((last + 1).saturating_sub(next), last);
         }
         archive.set_numbered();
         *self.archive.write().unwrap() = Some(archive.clone());

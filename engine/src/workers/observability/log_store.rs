@@ -101,6 +101,14 @@ pub struct Evicted {
 }
 
 impl Evicted {
+    fn one(log: &StoredLog) -> Self {
+        Self {
+            count: 1,
+            newest_time: log.timestamp_unix_nano,
+            newest_sequence: log.sequence,
+        }
+    }
+
     fn note(&mut self, time: u64, sequence: u64) {
         self.add(Self {
             count: 1,
@@ -113,6 +121,12 @@ impl Evicted {
         self.count = self.count.saturating_add(other.count);
         self.newest_time = self.newest_time.max(other.newest_time);
         self.newest_sequence = self.newest_sequence.max(other.newest_sequence);
+    }
+
+    fn sum<'a>(all: impl IntoIterator<Item = &'a Self>) -> Self {
+        let mut sum = Self::default();
+        all.into_iter().for_each(|one| sum.add(*one));
+        sum
     }
 }
 
@@ -150,11 +164,7 @@ impl Command {
 /// What the writer commits at once.
 #[derive(Clone)]
 struct Batch {
-    /// Higher than any before, also when one is handed out again; the file
-    /// keeps that of the last one written.
-    number: u64,
     records: Vec<Arc<StoredLog>>,
-    lost: Evicted,
     gaps: Vec<Evicted>,
     /// Every record up to this sequence is in the file with this batch, or
     /// counted as evicted there.
@@ -166,17 +176,12 @@ struct Pending {
     /// Shared, so that a query copies them without holding everybody up.
     records: VecDeque<Arc<StoredLog>>,
     bytes: u64,
-    /// Dropped before they reached the disk, all older than what waits;
-    /// written with the next batch.
-    lost: Evicted,
-    /// Records too large to keep. Each waits at its place among the others,
-    /// or the file would know of it before the records in front of it. Those
-    /// with no record in between are one.
+    /// Records that never reach the disk. Each waits at its place among the
+    /// others, or the file would know of it before the records in front of
+    /// it. Those with no record in between are one.
     gaps: VecDeque<Evicted>,
     /// What the writer has in hand, until it is in the file or given back.
     writing: Option<Arc<Batch>>,
-    /// The number of the last batch handed out.
-    batches: u64,
     /// Every record up to this sequence is in the file, or counted there.
     through: u64,
     commands: VecDeque<Command>,
@@ -236,12 +241,17 @@ fn sql(value: u64) -> i64 {
 
 /// About what a record takes in memory and on disk.
 fn weight(log: &StoredLog) -> u64 {
+    const STRING: usize = std::mem::size_of::<String>();
     let attributes: usize = log
         .attributes
         .iter()
-        .map(|(key, value)| key.len() + json_weight(value))
+        .map(|(key, value)| STRING + key.len() + json_weight(value))
         .sum();
-    let resource: usize = log.resource.iter().map(|(k, v)| k.len() + v.len()).sum();
+    let resource: usize = log
+        .resource
+        .iter()
+        .map(|(key, value)| 2 * STRING + key.len() + value.len())
+        .sum();
     let names = [
         &log.trace_id,
         &log.span_id,
@@ -316,7 +326,6 @@ impl LogDiskStore {
             max_disk_bytes: AtomicU64::new(config.max_disk_bytes),
             retention_seconds: AtomicU64::new(config.retention_seconds),
             pending: Mutex::new(Pending {
-                batches: opened.batches,
                 // What is missing in the gap counts as one.
                 through: opened.at.continue_after.unwrap_or(opened.at.last_sequence),
                 ..Pending::default()
@@ -358,6 +367,12 @@ impl LogDiskStore {
         self.opened
     }
 
+    /// Back at the store that has been numbering on, the file is only as far
+    /// as it was found.
+    pub fn go_on_from_file(&self) {
+        lock(&self.pending).through = self.opened.last_sequence;
+    }
+
     /// The last sequence whose record is in the file or counted there.
     pub fn through(&self) -> u64 {
         lock(&self.pending).through
@@ -372,10 +387,9 @@ impl LogDiskStore {
     pub fn evicted(&self) -> Evicted {
         let pending = lock(&self.pending);
         let mut evicted = *lock(&self.evicted);
-        evicted.add(pending.lost);
-        pending.gaps.iter().for_each(|gap| evicted.add(*gap));
+        evicted.add(Evicted::sum(&pending.gaps));
         if let Some(batch) = &pending.writing {
-            evicted.add(batch.all_lost());
+            evicted.add(Evicted::sum(&batch.gaps));
         }
         evicted
     }
@@ -401,7 +415,7 @@ impl LogDiskStore {
         }
         let share = self.max_disk_bytes.load(Ordering::Relaxed) / LARGE_RECORD_DIVISOR;
         if weight > share.min(RECORD_MAX_BYTES) {
-            pending.leave_out(&log);
+            pending.leave_out(Evicted::one(&log));
             return;
         }
         pending.bytes += weight;
@@ -413,10 +427,10 @@ impl LogDiskStore {
         }
     }
 
-    /// Records the store numbered that this archive never got, older than all
-    /// it gets.
+    /// Records the store numbered that this archive never got, behind those it
+    /// has got so far.
     pub fn note_missing(&self, evicted: Evicted) {
-        lock(&self.pending).lost.add(evicted);
+        lock(&self.pending).leave_out(evicted);
     }
 
     fn ask(
@@ -516,7 +530,7 @@ impl LogDiskStore {
     ) -> rusqlite::Result<LogsPage> {
         let through = read_number(snapshot, "last_sequence")?;
         let last_sequence = through.max(waiting.last_sequence);
-        let (waiting, lost) = waiting.beyond(through, read_number(snapshot, "batches")?, matcher);
+        let (waiting, lost) = waiting.beyond(through, matcher);
         let mut evicted = read_evicted(snapshot)?;
         evicted.add(lost);
         // Each record to add may move the page by one. So the file is read from
@@ -616,39 +630,15 @@ struct Waiting {
     records: Vec<Arc<StoredLog>>,
     /// The newest sequence of all of them.
     last_sequence: u64,
-    /// The batch in the writer's hand and what it counts as lost.
-    writing: Option<(u64, Evicted)>,
-    /// Lost since, for a batch with a number above `batches`.
-    lost: Evicted,
-    batches: u64,
-    /// In the file once it is written that far, like a record.
     gaps: Vec<Evicted>,
 }
 
 impl Waiting {
-    /// What the file didn't have yet when its last batch was `batches` and it
-    /// held everything up to `through`: the records that match, and what is
-    /// lost.
-    fn beyond(
-        self,
-        through: u64,
-        batches: u64,
-        matcher: &LogMatcher<'_>,
-    ) -> (Vec<StoredLog>, Evicted) {
-        let mut lost = Evicted::default();
-        if let Some((number, evicted)) = self.writing
-            && batches < number
-        {
-            lost.add(evicted);
-        }
-        if batches <= self.batches {
-            lost.add(self.lost);
-        }
-        for gap in self.gaps {
-            if gap.newest_sequence > through {
-                lost.add(gap);
-            }
-        }
+    /// What a file that holds everything up to `through` doesn't have yet: the
+    /// records that match, and what is lost.
+    fn beyond(self, through: u64, matcher: &LogMatcher<'_>) -> (Vec<StoredLog>, Evicted) {
+        let missing = self.gaps.iter().filter(|gap| gap.newest_sequence > through);
+        let lost = Evicted::sum(missing);
         let records = self
             .records
             .into_iter()
@@ -659,27 +649,13 @@ impl Waiting {
     }
 }
 
-impl Batch {
-    fn all_lost(&self) -> Evicted {
-        let mut lost = self.lost;
-        self.gaps.iter().for_each(|gap| lost.add(*gap));
-        lost
-    }
-}
-
 impl Pending {
-    /// Counts `log`, which is too large to keep, at its place.
-    fn leave_out(&mut self, log: &StoredLog) {
+    /// Counts what is missing behind all that came so far.
+    fn leave_out(&mut self, gone: Evicted) {
         let last = self.records.back().map_or(0, |log| log.sequence);
-        if self
-            .gaps
-            .back()
-            .is_none_or(|gap| gap.newest_sequence < last)
-        {
-            self.gaps.push_back(Evicted::default());
-        }
-        if let Some(gap) = self.gaps.back_mut() {
-            gap.note(log.timestamp_unix_nano, log.sequence);
+        match self.gaps.back_mut() {
+            Some(gap) if gap.newest_sequence > last => gap.add(gone),
+            _ => self.gaps.push_back(gone),
         }
     }
 
@@ -719,14 +695,11 @@ impl Pending {
         }
         self.bytes = self.bytes.saturating_sub(bytes);
         let mut batch = Batch {
-            number: self.batches + 1,
             through: records.last().map_or(0, |log| log.sequence),
             records,
-            lost: std::mem::take(&mut self.lost),
             gaps: self.gaps_in_front(),
         };
-        batch.through = batch.through.max(batch.all_lost().newest_sequence);
-        self.batches = batch.number;
+        batch.through = batch.through.max(Evicted::sum(&batch.gaps).newest_sequence);
         let batch = Arc::new(batch);
         self.writing = Some(batch.clone());
         Some(batch)
@@ -736,7 +709,6 @@ impl Pending {
     fn give_back(&mut self, batch: Arc<Batch>) {
         self.writing = None;
         let batch = Arc::unwrap_or_clone(batch);
-        self.lost.add(batch.lost);
         for gap in batch.gaps.into_iter().rev() {
             self.gaps.push_front(gap);
         }
@@ -760,12 +732,8 @@ impl Pending {
                 .records
                 .back()
                 .map_or(0, |log| log.sequence)
-                .max(self.lost.newest_sequence)
                 .max(self.gaps.back().map_or(0, |gap| gap.newest_sequence))
                 .max(writing.map_or(0, |batch| batch.through)),
-            writing: writing.map(|batch| (batch.number, batch.lost)),
-            lost: self.lost,
-            batches: self.batches,
             gaps: writing
                 .map_or(&[][..], |batch| &batch.gaps)
                 .iter()
@@ -775,8 +743,9 @@ impl Pending {
         }
     }
 
-    /// Forgets the records up to `sequence`.
-    fn clear(&mut self, sequence: u64) {
+    /// Forgets the records up to `sequence`, in a batch without records: a list
+    /// or a count beside the writer still finds what it drops.
+    fn clear(&mut self, sequence: u64) -> Arc<Batch> {
         while self
             .records
             .front()
@@ -784,21 +753,23 @@ impl Pending {
         {
             self.drop_oldest();
         }
-        self.settle_gaps();
-    }
-
-    /// Nothing waits in front of these any more.
-    fn settle_gaps(&mut self) {
-        for gap in self.gaps_in_front() {
-            self.lost.add(gap);
-        }
+        let gaps = self.gaps_in_front();
+        let batch = Arc::new(Batch {
+            records: Vec::new(),
+            // A gap may be newer. Nothing waits in front of it.
+            through: sequence.max(Evicted::sum(&gaps).newest_sequence),
+            gaps,
+        });
+        self.writing = Some(batch.clone());
+        batch
     }
 
     fn drop_oldest(&mut self) {
         if let Some(oldest) = self.records.pop_front() {
             self.bytes = self.bytes.saturating_sub(weight(&oldest));
-            self.lost.note(oldest.timestamp_unix_nano, oldest.sequence);
-            self.settle_gaps();
+            let mut gap = Evicted::sum(&self.gaps_in_front());
+            gap.add(Evicted::one(&oldest));
+            self.gaps.push_front(gap);
         }
     }
 
@@ -808,7 +779,7 @@ impl Pending {
     }
 
     fn is_written(&self) -> bool {
-        self.records.is_empty() && self.gaps.is_empty() && self.lost == Evicted::default()
+        self.records.is_empty() && self.gaps.is_empty()
     }
 
     fn is_idle(&self) -> bool {
@@ -869,7 +840,6 @@ fn condition(matcher: &LogMatcher<'_>) -> (String, Vec<Box<dyn ToSql>>) {
 struct Opened {
     store_id: String,
     at: OpenedAt,
-    batches: u64,
     evicted: Evicted,
 }
 
@@ -941,7 +911,6 @@ fn open_file(connection: &mut Connection) -> rusqlite::Result<Opened> {
     write_meta(&transaction, "last_sequence", &last_sequence.to_string())?;
     write_meta(&transaction, "written_at", &now.to_string())?;
     write_meta(&transaction, "clean", "0")?;
-    let batches = read_number(&transaction, "batches")?;
     transaction.commit()?;
     Ok(Opened {
         store_id,
@@ -951,7 +920,6 @@ fn open_file(connection: &mut Connection) -> rusqlite::Result<Opened> {
             newest_time: (newest as u64).max(evicted.newest_time),
             opened_time: now,
         },
-        batches,
         evicted,
     })
 }
@@ -1191,7 +1159,7 @@ impl Writer {
 
     fn write(&mut self, batch: &Batch) -> rusqlite::Result<Evicted> {
         self.evicting(|transaction, evicted| {
-            evicted.add(batch.all_lost());
+            evicted.add(Evicted::sum(&batch.gaps));
             let mut insert = transaction.prepare_cached(
                 "INSERT OR REPLACE INTO logs(sequence, time_ns, effective_ns, severity,
                     severity_text, service, trace_id, span_id, payload)
@@ -1215,7 +1183,6 @@ impl Writer {
             if batch.through > read_number(transaction, "last_sequence")? {
                 write_meta(transaction, "last_sequence", &batch.through.to_string())?;
             }
-            write_meta(transaction, "batches", &batch.number.to_string())?;
             write_meta(transaction, "written_at", &now_ns().to_string())
         })
     }
@@ -1223,18 +1190,9 @@ impl Writer {
     /// Empties the file up to `sequence` in one step: deleting record by
     /// record takes far longer than anybody waits.
     fn clear(&mut self, store: &LogDiskStore, sequence: u64) -> rusqlite::Result<()> {
-        // As a batch of its own, so that a list which copied what waited
-        // finds all of it settled in the file.
-        let (lost, number) = {
-            let mut pending = lock(&store.pending);
-            pending.clear(sequence);
-            pending.batches += 1;
-            (std::mem::take(&mut pending.lost), pending.batches)
-        };
-        // What is lost may be newer. Nothing waits in front of it any more.
-        let through = sequence.max(lost.newest_sequence);
+        let batch = lock(&store.pending).clear(sequence);
         let cleared = self.evicting(|transaction, evicted| {
-            evicted.add(lost);
+            evicted.add(Evicted::sum(&batch.gaps));
             let (count, time, last): (i64, i64, i64) = transaction.query_row(
                 "SELECT COUNT(*), IFNULL(MAX(time_ns), 0), IFNULL(MAX(sequence), 0)
                  FROM logs INDEXED BY logs_by_time WHERE +sequence <= ?1",
@@ -1246,9 +1204,8 @@ impl Writer {
                 newest_time: time as u64,
                 newest_sequence: last as u64,
             });
-            let settled = read_number(transaction, "last_sequence")?.max(through);
+            let settled = read_number(transaction, "last_sequence")?.max(batch.through);
             write_meta(transaction, "last_sequence", &settled.to_string())?;
-            write_meta(transaction, "batches", &number.to_string())?;
             // What arrived since, at most a batch or two, is set aside.
             transaction.execute(
                 "CREATE TEMP TABLE later AS SELECT * FROM logs WHERE sequence > ?1",
@@ -1263,13 +1220,14 @@ impl Writer {
         let mut pending = lock(&store.pending);
         match cleared {
             Ok(evicted) => {
-                pending.through = pending.through.max(through);
+                pending.writing = None;
+                pending.through = pending.through.max(batch.through);
                 pending.overflowed &= pending.is_batch();
                 *lock(&store.evicted) = evicted;
                 Ok(())
             }
             Err(error) => {
-                pending.lost.add(lost);
+                pending.give_back(batch);
                 Err(error)
             }
         }
@@ -2042,8 +2000,14 @@ mod tests {
             pending.records.push_back(Arc::new(log.clone()));
         }
         log.sequence = count + 1;
-        pending.leave_out(&log);
+        pending.leave_out(Evicted::one(&log));
         pending
+    }
+
+    /// How many are lost, and the newest of them.
+    fn lost(gaps: &[Evicted]) -> (u64, u64) {
+        let sum = Evicted::sum(gaps);
+        (sum.count, sum.newest_sequence)
     }
 
     /// The loss comes after more records than one batch takes.
@@ -2051,18 +2015,25 @@ mod tests {
     fn the_file_knows_of_no_loss_before_the_records_in_front_of_it() {
         let batch = BATCH_MAX_RECORDS as u64;
         let mut pending = a_gap_behind(batch + 1);
-        // Older than all that waits, so it goes at once.
-        pending.lost.note(1, 0);
+        pending.drop_oldest();
         let first = pending.next_batch().unwrap();
-        assert_eq!((first.lost.count, first.gaps.len()), (1, 0));
-        assert_eq!(first.through, batch);
+        assert_eq!(first.records.len(), BATCH_MAX_RECORDS);
+        assert_eq!(
+            (lost(&first.gaps), first.through),
+            ((2, batch + 2), batch + 2)
+        );
+        assert!(pending.next_batch().is_none());
+
+        let mut pending = a_gap_behind(batch + 1);
+        let first = pending.next_batch().unwrap();
+        assert_eq!((lost(&first.gaps), first.through), ((0, 0), batch));
         // Handed back, everything is at its place again.
         pending.give_back(first);
         let first = pending.next_batch().unwrap();
-        assert_eq!((first.lost.count, first.gaps.len()), (1, 0));
+        assert_eq!((lost(&first.gaps), first.through), ((0, 0), batch));
         let second = pending.next_batch().unwrap();
-        assert_eq!((second.records.len(), second.all_lost().count), (1, 1));
-        assert_eq!(second.through, batch + 2);
+        assert_eq!((second.records.len(), second.through), (1, batch + 2));
+        assert_eq!(lost(&second.gaps), (1, batch + 2));
         assert!(pending.next_batch().is_none());
     }
 
@@ -2071,21 +2042,74 @@ mod tests {
         let mut pending = a_gap_behind(1);
         let mut log = log("small", 1);
         log.sequence = 3;
-        pending.leave_out(&log);
+        pending.leave_out(Evicted::one(&log));
         assert_eq!(pending.gaps.len(), 1);
         log.sequence = 4;
         pending.records.push_back(Arc::new(log.clone()));
         log.sequence = 5;
-        pending.leave_out(&log);
-        assert_eq!(pending.gaps.len(), 2);
+        pending.leave_out(Evicted::one(&log));
         assert_eq!(pending.waiting().last_sequence, 5);
-        // The first record goes, and with it what stood behind it.
+        // The first record goes, and is one with what stood behind it.
         pending.drop_oldest();
-        assert_eq!((pending.lost.count, pending.lost.newest_sequence), (3, 3));
-        assert_eq!(pending.gaps.len(), 1);
-        pending.clear(4);
-        assert_eq!((pending.lost.count, pending.lost.newest_sequence), (5, 5));
-        assert!(pending.gaps.is_empty());
+        assert_eq!(pending.gaps.len(), 2);
+        assert_eq!(lost(&[pending.gaps[0]]), (3, 3));
+        // While a clear is written, a list still finds what it drops.
+        let batch = pending.clear(4);
+        assert_eq!((lost(&batch.gaps), batch.through), ((5, 5), 5));
+        let waiting = pending.waiting();
+        assert_eq!((waiting.records.len(), waiting.last_sequence), (0, 5));
+        assert_eq!(lost(&waiting.gaps), (5, 5));
+        pending.give_back(batch);
+        assert_eq!(lost(&pending.waiting().gaps), (5, 5));
+    }
+
+    /// The disk is slow, records are dropped behind the batch it has, and then
+    /// it fails.
+    #[test]
+    fn a_batch_handed_back_waits_in_front_of_what_was_dropped_meanwhile() {
+        let mut pending = Pending::default();
+        let mut log = log("small", 1);
+        let mut take = |pending: &mut Pending, sequence| {
+            log.sequence = sequence;
+            pending.records.push_back(Arc::new(log.clone()));
+        };
+        take(&mut pending, 1);
+        take(&mut pending, 2);
+        let batch = pending.next_batch().unwrap();
+        take(&mut pending, 3);
+        take(&mut pending, 4);
+        pending.drop_oldest();
+        pending.give_back(batch);
+        let cleared = pending.clear(1);
+        assert_eq!((lost(&cleared.gaps), cleared.through), ((1, 1), 1));
+        let rest = pending.next_batch().unwrap();
+        assert_eq!((rest.records.len(), rest.through), (2, 4));
+        assert_eq!(lost(&rest.gaps), (1, 3));
+    }
+
+    /// Records leave memory by their age, so from the middle too.
+    #[test]
+    fn what_memory_lost_while_the_archive_was_off_is_missing_there() {
+        let directory = tempfile::tempdir().unwrap();
+        let (memory, archive) = start(directory.path(), 10);
+        memory.store(log("written", now_ns()));
+        memory.detach_archive();
+        archive.close(false).unwrap();
+        for (body, time) in [("a", now_ns()), ("old", 1), ("b", now_ns()), ("old", 1)] {
+            memory.store(log(body, time));
+        }
+        memory.apply_retention(3_600 * SECOND);
+        let archive = open(directory.path());
+        memory.attach_archive(&archive);
+        for _ in 0..2 {
+            let page = read(&archive, &after(1));
+            assert_eq!(found(&page), [(2, "a"), (4, "b")]);
+            assert_eq!((page.evicted, page.newest_evicted_sequence), (2, 5));
+            assert_eq!(page.last_sequence, 5);
+            archive.flush().unwrap();
+        }
+        assert_eq!(archive.through(), 5);
+        let _ = archive.close(true);
     }
 
     /// A list that copied what waited, and reads the file one batch later,
@@ -2101,9 +2125,7 @@ mod tests {
         {
             // As the writer stores it.
             let connection = Connection::open(&archive.database_path).unwrap();
-            for (key, value) in [("last_sequence", first.through), ("batches", first.number)] {
-                write_meta(&connection, key, &value.to_string()).unwrap();
-            }
+            write_meta(&connection, "last_sequence", &first.through.to_string()).unwrap();
         }
         let mut connection = Connection::open(&archive.database_path).unwrap();
         let snapshot = connection.transaction().unwrap();
@@ -2128,7 +2150,7 @@ mod tests {
         assert!(!pending.overflowed);
         pending.bytes = PENDING_MAX_BYTES + 1;
         pending.keep_bound();
-        assert!(pending.overflowed && pending.lost.count == 1);
+        assert!(pending.overflowed && lost(&[pending.gaps[0]]).0 == 1);
 
         let directory = tempfile::tempdir().unwrap();
         let (memory, archive) = start(directory.path(), 1);
