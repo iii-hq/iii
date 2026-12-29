@@ -110,8 +110,10 @@ iii-compose = { path = "../crates/iii-compose" }
 iii-sandbox-contract = { path = "../crates/iii-sandbox-contract" }
 libc = "0.2"
 # The allocator of the `iii` binary: a message is often allocated on one thread
-# and freed on another, which contends on the locks of glibc's arenas.
-mimalloc = "3.7"
+# and freed on another, which contends on the locks of glibc's arenas, and musl
+# has one lock for every allocation. `no_thp`: it does not ask for huge pages,
+# which held twice the memory at the same speed.
+mimalloc = { version = "3.7", features = ["no_thp"] }
 
 [dev-dependencies]
 iii-engine = { path = "lib", features = ["test-adapters"] }

@@ -93,7 +93,7 @@ pub enum Published {
 
 /// The first release, or release candidate, that has the current client. An
 /// earlier version that is not an alpha counts as one without it.
-const FIRST_RELEASE: Option<&str> = Some("0.29.0");
+const FIRST_RELEASE: Option<&str> = Some("0.29.0-rc.1");
 
 /// The first alpha that has it.
 const FIRST_ALPHA: &str = "0.27.1-alpha.2";
@@ -580,6 +580,9 @@ mod tests {
             assert_eq!(published_since(version, None), Published::Nowhere);
             assert_eq!(published_since(version, Some("0.29.0-rc.1")), after);
         }
+        assert_eq!(published("0.28.2"), Published::Nowhere);
+        assert_eq!(published("0.29.0-rc.1"), Published::From);
+        assert_eq!(published("0.29.0"), Published::From);
     }
 
     #[test]
