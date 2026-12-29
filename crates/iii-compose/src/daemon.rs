@@ -8294,6 +8294,44 @@ containers:
         daemon.shutdown().await;
     }
 
+    /// An edit makes a worker that does not run depend on a new one, and the new one fails: the
+    /// answer reports no change of the first.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_edit_does_not_say_that_it_stopped_a_worker_that_did_not_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("worker-compose.yaml");
+        std::fs::write(&path, label_project(&root, "", &[("a", "", "v1")])).unwrap();
+        let daemon = connected_daemon("edit-of-a-stopped-one", pid_engine(&root).await).await;
+        let cache = tempfile::tempdir().unwrap();
+        crate::state::TEST_PACKAGE_CACHE
+            .scope(cache.path().to_path_buf(), async {
+                let up = daemon.up(Some(&path), None, "first".into()).await.unwrap();
+                assert_eq!(up.status, OpStatus::Ok, "{up:?}");
+                let down = daemon.down(Some(&path), Some("a"), "down".into()).await;
+                assert_eq!(down.unwrap().status, OpStatus::Ok);
+                let edited = label_project(&root, "", &[("a", "c", "v2")])
+                    + "  c: {worker: path://./c, required: true, restart: 'no', scripts: {run: exit 3}}\n";
+                std::fs::create_dir_all(root.join("c")).unwrap();
+                std::fs::write(&path, edited).unwrap();
+                let project = daemon.loaded_project(&path).await.unwrap();
+                let file = ComposeFile::load(&path).unwrap();
+                let (mut parts, up, _) = project
+                    .reconcile_file(file, &["a".to_string()], "edit".into())
+                    .await;
+                assert_eq!(up.status, OpStatus::Failed, "{up:?}");
+                parts.push(up);
+                let mut of_a = parts
+                    .iter()
+                    .flat_map(|part| &part.containers)
+                    .filter(|result| result.container == "a");
+                assert!(!of_a.any(|a| a.changed), "{parts:?}");
+            })
+            .await;
+        daemon.shutdown().await;
+    }
+
     /// F5: a file that does not load, and a change that is the whole project's, are refused
     /// before anything stops: every worker keeps its process and Compose keeps the file it held.
     #[cfg(unix)]

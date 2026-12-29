@@ -1937,7 +1937,10 @@ impl Project {
                     unreached.push(vm.clone());
                     continue;
                 }
-                stopped_late.push(vm);
+                // `compose::add` restarts also a worker that does not run.
+                if children.contains_key(vm) {
+                    stopped_late.push(vm);
+                }
                 lifecycle::stop_edited_for_up(&ctx, children, &mut state.containers, vm).await
             } else {
                 lifecycle::stop_for_up(&ctx, children, &mut state.containers, vm).await
