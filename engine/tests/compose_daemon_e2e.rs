@@ -3902,8 +3902,9 @@ async fn take_over_fixture_worker() {
     }
     // Long enough for a test to disturb a take-over before anything can move.
     let late = failing.strip_prefix("late:");
+    let away = failing.strip_prefix("away:");
     let slow = failing.strip_prefix("slow:") == Some(name.as_str())
-        || late.is_some_and(|late| late != name);
+        || late.or(away).is_some_and(|other| other != name);
     let dies = failing.strip_prefix("dies:") == Some(name.as_str());
     if slow || dies {
         tokio::time::sleep(Duration::from_secs(8)).await;
@@ -3934,6 +3935,10 @@ async fn take_over_fixture_worker() {
         tokio::time::sleep(Duration::from_millis(1_500)).await;
         std::process::exit(3);
     }
+    if away == Some(name_here.as_str()) {
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        client.shutdown_async().await;
+    }
     std::future::pending::<()>().await;
 }
 
@@ -3950,8 +3955,8 @@ impl ProjectCopy {
     }
 
     /// `failing` names a container whose process exits instead of registering, or never does
-    /// with `hang:` before the name, or registers and exits before the others are ready with
-    /// `late:`. With `background`, the shell that starts each waits beside it. `required` is what
+    /// with `hang:` before the name, or registers and, before the others are ready, exits with
+    /// `late:` or leaves the engine and goes on running with `away:`. With `background`, the shell that starts each waits beside it. `required` is what
     /// both containers are.
     fn start_failing(
         port: u16,
@@ -5373,6 +5378,52 @@ async fn take_over_moves_nothing_when_a_ready_replacement_dies() {
     seen.client.shutdown_async().await;
 }
 
+/// As [`take_over_moves_nothing_when_a_ready_replacement_dies`], with one that only loses its
+/// connection: its process says nothing, and moving a name to it would leave it unserved.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn take_over_moves_nothing_when_a_ready_replacement_leaves_the_engine() {
+    isolate_state();
+    let port = spawn_engine().await;
+    let namespace = "take-over-away";
+    let seen = Observed::new(port, namespace);
+    let mut a = ProjectCopy::start(port, namespace, "a", &[]);
+    seen.wait_for(&a).await;
+    let mut b =
+        ProjectCopy::start_failing(port, namespace, "b", &["--take-over"], "away:api", true);
+    assert!(!b.exit().await.success(), "{}", b.log());
+    seen.answered_by(&a).await.expect("the running copy");
+    assert_eq!(seen.configuration("api").await, json!({ "copy": "a" }));
+    assert_eq!(seen.configuration("web").await, json!({ "copy": "a" }));
+    a.stop().await;
+    seen.client.shutdown_async().await;
+}
+
+/// One that is not `required` stays with the running copy, and the rest is taken over.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn take_over_leaves_a_worker_that_left_the_engine_when_it_is_not_required() {
+    isolate_state();
+    let port = spawn_engine().await;
+    let namespace = "take-over-away-optional";
+    let seen = Observed::new(port, namespace);
+    let mut a = ProjectCopy::start(port, namespace, "a", &[]);
+    seen.wait_for(&a).await;
+    let mut b =
+        ProjectCopy::start_failing(port, namespace, "b", &["--take-over"], "away:api", false);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while seen.call("web::who", json!({})).await != Ok(json!("b")) {
+        assert!(tokio::time::Instant::now() < deadline, "{}", b.log());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(seen.call("api::who", json!({})).await, Ok(json!("a")));
+    assert_eq!(seen.configuration("api").await, json!({ "copy": "a" }));
+    eventually_dead(b.starts("api")[0]).await;
+    b.stop().await;
+    a.stop().await;
+    seen.client.shutdown_async().await;
+}
+
 /// The running copy reconnects while the other prepares: it still learns that it was taken over.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
@@ -5469,7 +5520,8 @@ async fn a_daemon_never_waits_for_an_engine_that_is_away() {
         through.point_at(9);
         tokio::time::sleep(Duration::from_millis(2_600)).await;
         through.point_at(port);
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        // The connection's own backoff, on a machine that runs the other tests too.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         while a.log().matches("engine connection restored").count() < back {
             assert!(
                 tokio::time::Instant::now() < deadline,

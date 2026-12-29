@@ -723,7 +723,15 @@ async fn up_scoped(
     // The project as the running copy names it: its own compose file.
     let mut peer_file = None;
     if ctx.take_over.is_some() {
-        let conflicts = conflicts(ctx, children, &started, &take_over, &mut peer_file);
+        let mut not_ready = Vec::new();
+        let conflicts = conflicts(
+            ctx,
+            children,
+            &started,
+            &take_over,
+            &mut peer_file,
+            &mut not_ready,
+        );
         let conflicts = match shutdown.clone() {
             Some(signal) => signal.run(conflicts).await,
             None => Some(conflicts.await),
@@ -770,6 +778,20 @@ async fn up_scoped(
                 primary_error: Some(OpError::from(&error)),
             });
         }
+        if !not_ready.is_empty() {
+            not_required_failures.extend(not_ready.iter().map(|(key, _)| key.clone()));
+            // On the heap: this function's own state is near what a test thread's stack holds.
+            let left = leave_with_the_running_copy(
+                ctx,
+                children,
+                records,
+                &mut take_over,
+                &mut results,
+                not_ready,
+                &operation_id,
+            );
+            Box::pin(left).await;
+        }
     }
 
     let left = if take_over.held.is_empty() {
@@ -815,6 +837,38 @@ async fn up_scoped(
         containers: results,
         primary_error: incomplete.as_ref().map(OpError::from),
     })
+}
+
+/// Gives up on each worker of the new copy that is `not_ready`, and not `required`: its name stays
+/// where it is, as that of one that never got ready does.
+async fn leave_with_the_running_copy(
+    ctx: &LifecycleCtx<'_>,
+    children: &mut Children,
+    records: &mut BTreeMap<String, ChildRecord>,
+    take_over: &mut TakeOver,
+    results: &mut [ContainerResult],
+    not_ready: Vec<(String, ComposeError)>,
+    operation_id: &str,
+) {
+    for (key, error) in not_ready {
+        stop_one(ctx, children, records, &key).await;
+        if let Some(handover) = take_over.held.remove(&key) {
+            ctx.engine.cancel_handover(&handover.id).await;
+        }
+        take_over.restore(ctx, &key).await;
+        report::failed(
+            &key,
+            error.code(),
+            &strip_container_prefix(&error.to_string(), &key),
+        );
+        record_start_failure(ctx, records, &key, &error);
+        emit(operation_id, &key, "failed", &error.to_string()).await;
+        if let Some(result) = results.iter_mut().find(|result| result.container == key) {
+            result.state = ChildStatus::Failed;
+            result.changed = false;
+            result.error = Some(OpError::from(&error));
+        }
+    }
 }
 
 /// Why a take-over with no daemon to take over cannot go on: workers of the project are running.
@@ -865,14 +919,17 @@ const ROLLBACK_WAITS: std::time::Duration = std::time::Duration::from_secs(15);
 /// How long a worker started under a new name is given to have its registrations answered.
 const REGISTRATIONS_SETTLE: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// The first function a worker of the new copy registers that another worker of the running
-/// copy serves: a name is what moves, so such a function would be left with neither.
+/// Why nothing may move: a `required` worker of the new copy that is no longer ready, or the first
+/// function one registers that another worker of the running copy serves, since a name is what
+/// moves and such a function would be left with neither. The others that are not ready, whatever
+/// the reason, go to `not_ready`: moving a name to one would leave it unserved.
 async fn conflicts(
     ctx: &LifecycleCtx<'_>,
     children: &Children,
     started: &[String],
     take_over: &TakeOver,
     peer_file: &mut Option<String>,
+    not_ready: &mut Vec<(String, ComposeError)>,
 ) -> Option<(String, ComposeError)> {
     // Nothing to take over, nothing to compare with.
     if !ctx.engine.holds_handover() {
@@ -908,13 +965,15 @@ async fn conflicts(
                 );
                 match ready.await {
                     Ok(replacement) => replacement,
-                    // It was ready and died since: nothing has moved yet, so nothing does.
-                    Err(error @ ComposeError::ChildExitedBeforeReady { .. })
-                        if is_required(ctx.file, key) =>
-                    {
+                    // It was ready, and died or lost its connection since: nothing has moved yet,
+                    // so nothing does.
+                    Err(error) if is_required(ctx.file, key) => {
                         return Some((key.clone(), error));
                     }
-                    Err(_) => Replacement::default(),
+                    Err(error) => {
+                        not_ready.push((key.clone(), error));
+                        Replacement::default()
+                    }
                 }
             }
             _ => Replacement {

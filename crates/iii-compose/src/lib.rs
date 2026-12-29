@@ -565,9 +565,8 @@ async fn serve_project(
         explicit_engine_url.as_deref(),
         environment_engine_url.as_deref(),
     );
-    // A second engine would share nothing with the copy to take over.
-    if take_over && matches!(engine_mode, EngineMode::Managed { .. }) {
-        return Err(ComposeError::TakeOverNeedsEngine);
+    if take_over {
+        shares_an_engine(&engine_mode)?;
     }
     let engine_url = match &engine_mode {
         EngineMode::Managed { url } | EngineMode::External { url } => url.clone(),
@@ -775,6 +774,14 @@ fn resolve_daemon_namespace(
         explicit_daemon_namespace.as_deref(),
         initial_file.and_then(|file| file.namespace.as_deref()),
     )
+}
+
+/// A second engine would share nothing with the copy to take over.
+fn shares_an_engine(mode: &EngineMode) -> Result<()> {
+    match mode {
+        EngineMode::Managed { .. } => Err(ComposeError::TakeOverNeedsEngine),
+        EngineMode::External { .. } => Ok(()),
+    }
 }
 
 fn load_invocation_file(file: &std::path::Path, required: bool) -> Result<Option<ComposeFile>> {
@@ -1450,29 +1457,19 @@ mod tests {
         assert!(loaded.is_none());
     }
 
-    /// A second engine would share nothing with the copy to take over.
-    #[tokio::test]
-    async fn take_over_refuses_a_file_that_starts_its_own_engine() {
+    /// Asked of the mode alone: with `III_URL` set, a whole `serve_project` would reach for a real
+    /// engine and take over what runs there.
+    #[test]
+    fn take_over_refuses_a_file_that_starts_its_own_engine() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("worker-compose.yaml");
         std::fs::write(&path, "engine: { workers: {} }\ncontainers: {}\n").unwrap();
+        let file = ComposeFile::load(&path).unwrap();
+        let mode = |url| super::resolve_engine_mode(Some(&file), true, url, None);
 
-        let error = super::serve_project(
-            None,
-            None,
-            path,
-            true,
-            false,
-            true,
-            vec![],
-            None,
-            None,
-            None,
-        )
-        .await
-        .unwrap_err();
-
+        let error = super::shares_an_engine(&mode(None)).unwrap_err();
         assert_eq!(error.code(), "TAKE_OVER_NEEDS_ENGINE");
+        super::shares_an_engine(&mode(Some("ws://127.0.0.1:1"))).unwrap();
     }
 
     #[tokio::test]
