@@ -3,9 +3,10 @@
 # Use effects and tiers (iii fx)
 
 
-In iii, any worker can call any function, and the name of a function does not say what the call
-changes. iii fx answers that question before the call runs. This page starts with an empty folder
-and ends with a worker that the engine stops when it goes over its limit, all on your computer.
+Use iii fx when a worker must not change everything that it can reach. In iii, any worker can call
+any function, and the name of a function does not say what the call changes. With iii fx, each
+function has a list of its effects, and the engine refuses a call that is over the limit of its
+caller.
 
 ## The idea
 
@@ -121,15 +122,15 @@ import { fn, registerWorker } from "iii-sdk";
 
 type Order = { id: string; total: number };
 
-const iii = registerWorker();
+const worker = registerWorker();
 
 async function summary() {
-  const orders: Order[] = await iii.call({ function_id: "orders::list", payload: {} });
+  const orders: Order[] = await worker.call({ function_id: "orders::list", payload: {} });
   return { orders: orders.length, total: orders.reduce((sum, order) => sum + order.total, 0) };
 }
 
 async function reorder({ id, total }: Order): Promise<Order> {
-  return iii.call({ function_id: "orders::create", payload: { id, total } });
+  return worker.call({ function_id: "orders::create", payload: { id, total } });
 }
 
 fn(summary, { description: "Add up the orders" });
@@ -430,8 +431,8 @@ from, ask for its help: `iii call reports::reorder --help`.
 
 ## 7. Let a worker write
 
-When `reports` really has to place orders, add a tier with that one write. Put this block at the top
-level of the file, and change the tiers of `reports` to `[read-only, orders-writer]`:
+When `reports` has to place orders, add a tier with that one write. Put this block at the top level
+of the file, and change the tiers of `reports` to `[read-only, orders-writer]`:
 
 ```yaml
 fx:
