@@ -151,8 +151,8 @@ function bench(series, change, prereleases) {
   // Back to the latest run, but not on the way to the link of an older one. A finger always leaves
   // when it lifts, so a touch keeps its run.
   cell.addEventListener('pointerleave', (e) => e.pointerType === 'touch' || cell.contains(document.activeElement) || show(last))
-  // Safari does not focus a clicked link: under the pointer, a lost focus must not change its target.
-  cell.addEventListener('focusout', (e) => cell.contains(e.relatedTarget) || cell.matches(':hover') || show(last))
+  // Safari does not focus a clicked link: losing the focus to that click must not change its target.
+  cell.addEventListener('focusout', (e) => cell.contains(e.relatedTarget) || link.matches(':hover') || show(last))
   return cell
 }
 
