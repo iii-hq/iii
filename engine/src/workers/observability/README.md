@@ -381,8 +381,8 @@ the oldest go), lists show them together with what is on disk, and `engine::heal
 `degraded` with the reason. When it can't be read either, lists show what memory holds. A record over
 8 MiB, or over a sixteenth of `max_disk_bytes`, isn't kept on disk.
 
-Another `log_storage.directory` is another store: a new one starts empty, and the old one stays where
-it is.
+Another `log_storage.directory` is another store, and the old one stays where it is. A new one starts
+with the logs in memory that the old one couldn't write any more, if there are any.
 
 Each `engine::logs::list` answer also reports what the store has dropped since it was created:
 `evicted` counts the records its limits evicted (those of `log_storage`, or without it

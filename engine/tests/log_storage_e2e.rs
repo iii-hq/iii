@@ -57,6 +57,22 @@ impl Engine {
     }
 }
 
+impl Engine {
+    /// It opens with the stored configuration, a moment after the start.
+    fn wait_for_archive(&self, project: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let health = self.call(project, "engine::health::check", json!({}));
+            let archive = &health["components"]["logs"]["details"]["archive"];
+            if archive["archive"] == "healthy" {
+                return;
+            }
+            assert!(Instant::now() < deadline, "no archive: {health}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
 impl Drop for Engine {
     /// No goodbye: what is on disk by now has to do.
     fn drop(&mut self) {
@@ -70,6 +86,7 @@ fn iii(project: &Path) -> Command {
     command
         .current_dir(project)
         .env("III_TELEMETRY_ENABLED", "false")
+        .env_remove("OTEL_ENABLED")
         .env_remove("III_URL")
         .env_remove("III_CALL_DEFAULTS");
     command
@@ -77,10 +94,29 @@ fn iii(project: &Path) -> Command {
 
 #[test]
 fn logs_live_on_after_the_engine_was_killed() {
+    logs_live_on(tempfile::tempdir().unwrap());
+}
+
+/// A stored configuration from before `log_storage`, with the block added by
+/// hand and nothing else in it.
+#[test]
+fn an_older_configuration_needs_only_the_block() {
     let project = tempfile::tempdir().unwrap();
+    std::fs::create_dir(project.path().join("config")).unwrap();
+    std::fs::write(
+        project.path().join("config/iii-observability.yaml"),
+        "id: iii-observability\nname: Observability\ndescription: Telemetry\n\
+         value:\n  logs_max_count: 500\n  log_storage:\n    enabled: true\n",
+    )
+    .unwrap();
+    logs_live_on(project);
+}
+
+fn logs_live_on(project: tempfile::TempDir) {
     let ours = json!({ "service_name": "log-storage-e2e" });
     let (store_id, sequence) = {
         let engine = Engine::start(project.path());
+        engine.wait_for_archive(project.path());
         engine.call(
             project.path(),
             "engine::log::info",
@@ -97,14 +133,10 @@ fn logs_live_on_after_the_engine_was_killed() {
     };
 
     let engine = Engine::start(project.path());
+    engine.wait_for_archive(project.path());
     let list = engine.call(project.path(), "engine::logs::list", ours);
     assert_eq!(list["total"], 1, "{list}");
     assert_eq!(list["logs"][0]["body"], "before");
     assert_eq!(list["logs"][0]["sequence"], sequence);
     assert_eq!(list["store_id"], store_id);
-    let health = engine.call(project.path(), "engine::health::check", json!({}));
-    assert_eq!(
-        health["components"]["logs"]["details"]["archive"]["archive"], "healthy",
-        "{health}"
-    );
 }

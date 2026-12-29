@@ -280,7 +280,8 @@ impl LogDiskStore {
             retention_seconds: AtomicU64::new(config.retention_seconds),
             pending: Mutex::new(Pending {
                 batches: opened.batches,
-                through: opened.at.last_sequence,
+                // What is missing in the gap counts as one.
+                through: opened.at.continue_after.unwrap_or(opened.at.last_sequence),
                 ..Pending::default()
             }),
             work: Condvar::new(),

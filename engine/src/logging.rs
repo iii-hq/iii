@@ -582,6 +582,7 @@ fn read_persisted_observability_value(cfg: &EngineConfig) -> Option<serde_json::
 }
 
 pub fn init_log_from_engine_config(cfg: &EngineConfig) {
+    crate::workers::observability::otel::keep_project_logs();
     // Resolve the authoritative boot configuration (persisted entry over
     // yaml block) and publish it as the global BEFORE any pipeline or layer
     // construction, so the sampler, log storage sizing, and metric store

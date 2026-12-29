@@ -6000,9 +6000,16 @@ static LOG_DISK_STORAGE: RwLock<Option<Arc<super::log_store::LogDiskStore>>> = R
 static LOG_STORAGE_CONFIGURED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Whether this process has said what to do with its logs. One that only uses
-/// an engine for a moment, as `iii build` does, hasn't, and leaves the
-/// project's logs alone.
+/// This process is a project's engine, and keeps its logs where the project
+/// says. Set at its start, whatever else is configured there: tracing can be
+/// off while logs are on.
+pub(crate) fn keep_project_logs() {
+    LOG_STORAGE_CONFIGURED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether [`keep_project_logs`] was called, or an archive configured. A
+/// process that only uses an engine for a moment, as `iii build` does, leaves
+/// the project's logs alone.
 pub(super) fn is_log_storage_configured() -> bool {
     LOG_STORAGE_CONFIGURED.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -6020,7 +6027,7 @@ pub(super) fn get_log_disk_storage() -> Option<Arc<super::log_store::LogDiskStor
 /// As for traces, a failure is not fatal: logs stay in memory, and the health
 /// check says so.
 pub fn configure_log_storage(config: Option<LogStorageConfig>) {
-    LOG_STORAGE_CONFIGURED.store(true, std::sync::atomic::Ordering::Relaxed);
+    keep_project_logs();
     let previous = LOG_DISK_STORAGE
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
