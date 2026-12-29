@@ -43,7 +43,7 @@ use tower::Service as _;
 
 use crate::{
     engine::Engine,
-    protocol::StreamChannelRef,
+    protocol::{DEFAULT_NAMESPACE, StreamChannelRef},
     worker_connections::WorkerFeatures,
     workers::{
         traits::Worker,
@@ -280,10 +280,27 @@ impl Default for WorkerManagerConfig {
     }
 }
 
+impl WorkerManagerConfig {
+    /// Whether this listener itself calls `function_id` in `namespace`: its
+    /// middleware, which resolves in the namespace of each call it wraps, or
+    /// its auth function or a registration hook, which resolve in
+    /// [`DEFAULT_NAMESPACE`].
+    pub(crate) fn calls(&self, namespace: &str, function_id: &str) -> bool {
+        let is = |id: &Option<String>| id.as_deref() == Some(function_id);
+        is(&self.middleware_function_id)
+            || namespace == DEFAULT_NAMESPACE
+                && self.rbac.as_ref().is_some_and(|rbac| {
+                    is(&rbac.auth_function_id)
+                        || is(&rbac.on_function_registration_function_id)
+                        || is(&rbac.on_observer_registration_function_id)
+                })
+    }
+}
+
 #[derive(Clone)]
 pub struct WorkerManager {
     engine: Arc<Engine>,
-    config: WorkerManagerConfig,
+    config: Arc<WorkerManagerConfig>,
     server_abort: Arc<StdMutex<Option<AbortHandle>>>,
 }
 
@@ -316,6 +333,11 @@ impl Worker for WorkerManager {
             );
         }
 
+        // Here, not when it starts: listeners start one after another, and the
+        // clients of the first must find the ids of all of them reserved.
+        let config = Arc::new(config);
+        engine.add_listener(&config);
+
         Ok(Box::new(WorkerManager {
             engine,
             config,
@@ -328,7 +350,7 @@ impl Worker for WorkerManager {
         mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
         shutdown_tx: tokio::sync::watch::Sender<bool>,
     ) -> anyhow::Result<()> {
-        let config = Arc::new(self.config.clone());
+        let config = self.config.clone();
         let state = AppState {
             engine: self.engine.clone(),
             config: config.clone(),
