@@ -1365,21 +1365,171 @@ impl<'de> Deserialize<'de> for RawItems {
     }
 }
 
+/// A frame whose payload (a call's `data`, an answer's `result`) is decoded
+/// once. A field, `type`, says which message a frame is, so the decoder
+/// derived for `Message` first keeps the whole frame as a tree and then builds
+/// the message out of it: a payload is built twice. Here the same decoder is
+/// given the frame with `null` in the payload's place, while the payload is
+/// read straight into the [`Value`] the message ends up with.
+///
+/// Every other field is still read by `Message` itself, whatever the order.
+/// There is no second list of its fields that a new one could be missing from.
+/// Only the two payload fields are filled in here, with the value as it is: a
+/// `deserialize_with` that changes it would have to be applied here too.
+struct PayloadOnce(Message);
+
+impl<'de> Deserialize<'de> for PayloadOnce {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Frame;
+
+        impl<'de> serde::de::Visitor<'de> for Frame {
+            type Value = PayloadOnce;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a message")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                use serde::de::{Error, value::MapAccessDeserializer};
+                let mut payload = None;
+                let mut message = Message::deserialize(MapAccessDeserializer::new(FrameFields {
+                    map,
+                    payload: &mut payload,
+                    next: None,
+                }))?;
+                match (&mut message, payload) {
+                    (_, None) => {}
+                    (Message::InvokeFunction { data, .. }, Some((PayloadField::Data, value))) => {
+                        *data = value;
+                    }
+                    (
+                        Message::InvocationResult { result, .. },
+                        Some((PayloadField::Result, value)),
+                    ) => *result = Some(value),
+                    // A field of that name in another message.
+                    _ => return Err(A::Error::custom("not this message's payload")),
+                }
+                Ok(PayloadOnce(message))
+            }
+        }
+
+        deserializer.deserialize_map(Frame)
+    }
+}
+
+/// The fields a payload is in: `InvokeFunction.data`, `InvocationResult.result`.
+#[derive(Clone, Copy)]
+enum PayloadField {
+    Data,
+    Result,
+}
+
+impl PayloadField {
+    fn of(key: &str) -> Option<Self> {
+        match key {
+            "data" => Some(Self::Data),
+            "result" => Some(Self::Result),
+            _ => None,
+        }
+    }
+}
+
+/// The fields of a frame as [`PayloadOnce`] gives them to `Message`: the
+/// payload as `null`, its value set aside in `payload`.
+struct FrameFields<'p, A> {
+    map: A,
+    payload: &'p mut Option<(PayloadField, Value)>,
+    /// The payload whose key was just read.
+    next: Option<PayloadField>,
+}
+
+impl<'de, A: serde::de::MapAccess<'de>> serde::de::MapAccess<'de> for FrameFields<'_, A> {
+    type Error = A::Error;
+
+    fn next_key_seed<K: serde::de::DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, A::Error> {
+        self.map.next_key_seed(FrameKey {
+            seed,
+            next: &mut self.next,
+        })
+    }
+
+    fn next_value_seed<V: serde::de::DeserializeSeed<'de>>(
+        &mut self,
+        seed: V,
+    ) -> Result<V::Value, A::Error> {
+        use serde::de::{Error, IntoDeserializer};
+        let Some(field) = self.next.take() else {
+            return self.map.next_value_seed(seed);
+        };
+        if self.payload.is_some() {
+            return Err(A::Error::custom("more than one payload"));
+        }
+        *self.payload = Some((field, self.map.next_value()?));
+        seed.deserialize(().into_deserializer())
+    }
+}
+
+/// A key of [`FrameFields`], noted in `next` if it is a payload's on its way
+/// to `seed`.
+struct FrameKey<'p, K> {
+    seed: K,
+    next: &'p mut Option<PayloadField>,
+}
+
+impl<'de, K: serde::de::DeserializeSeed<'de>> serde::de::DeserializeSeed<'de> for FrameKey<'_, K> {
+    type Value = K::Value;
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, key: D) -> Result<K::Value, D::Error> {
+        key.deserialize_str(self)
+    }
+}
+
+impl<'de, K: serde::de::DeserializeSeed<'de>> serde::de::Visitor<'de> for FrameKey<'_, K> {
+    type Value = K::Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a field's name")
+    }
+
+    fn visit_borrowed_str<E: serde::de::Error>(self, key: &'de str) -> Result<K::Value, E> {
+        *self.next = PayloadField::of(key);
+        self.seed
+            .deserialize(serde::de::value::BorrowedStrDeserializer::new(key))
+    }
+
+    /// A key with escapes in it.
+    fn visit_str<E: serde::de::Error>(self, key: &str) -> Result<K::Value, E> {
+        *self.next = PayloadField::of(key);
+        self.seed
+            .deserialize(serde::de::value::StrDeserializer::new(key))
+    }
+}
+
 impl Message {
     /// Decodes a frame a worker sent, as `serde_json::from_str::<Message>`
-    /// does. An `invocationsobserved` frame written as the SDKs write it
-    /// (`type` first) is read in one pass instead, its items' payloads kept as
-    /// the raw text they came in ([`RawJson`]): through `Message`, its tag
-    /// buffers the whole frame as a tree, which is then decoded again into
-    /// values. What that pass does not take (a field given twice, malformed
-    /// JSON) decodes as any other frame does, to the same result.
+    /// does: the same message, or the same error. The payload of a call or an
+    /// answer is decoded once instead of twice ([`PayloadOnce`]). An
+    /// `invocationsobserved` frame written as the SDKs write it (`type` first)
+    /// is read in one pass, its items' payloads kept as the raw text they came
+    /// in ([`RawJson`]). What those two don't take (a field given twice,
+    /// malformed JSON) is left to `Message`, which decodes it or says what is
+    /// wrong with it.
     pub fn from_frame(text: &str) -> serde_json::Result<Message> {
         if text.as_bytes().starts_with(OBSERVED_FRAME_HEAD)
             && let Ok(ObservedFrame(items)) = serde_json::from_str(text)
         {
             return Ok(Message::InvocationsObserved { items });
         }
-        serde_json::from_str(text)
+        match serde_json::from_str(text) {
+            Ok(PayloadOnce(message)) => Ok(message),
+            Err(_) => serde_json::from_str(text),
+        }
     }
 
     /// [`Message::from_frame`] for a binary frame.
@@ -1389,7 +1539,10 @@ impl Message {
         {
             return Self::from_frame(text);
         }
-        serde_json::from_slice(bytes)
+        match serde_json::from_slice(bytes) {
+            Ok(PayloadOnce(message)) => Ok(message),
+            Err(_) => serde_json::from_slice(bytes),
+        }
     }
 }
 
@@ -1935,8 +2088,8 @@ mod tests {
     // ── observe (0.25) wire compatibility ─────────────────────────────────
 
     use super::{
-        Activation, Caller, Capture, InvocationStatus, ObserveDescriptor, ObservedItem,
-        ObserverState, RawJson, default_capture,
+        Activation, Caller, Capture, ErrorBody, InvocationStatus, ObserveDescriptor, ObservedItem,
+        ObserverState, ParentCaller, RawJson, default_capture,
     };
     use serde_json::{Value, json};
 
@@ -2475,6 +2628,397 @@ mod tests {
         let value = |item: &ObservedItem| item.input.as_ref().and_then(RawJson::to_value);
         assert_eq!(value(&through.items[0]), value(item));
         assert_eq!(value(item), Some(json!({ "z": 1, "a": [1.5, "\u{e9}"] })));
+    }
+
+    /// A call and an answer with every field given, as the engine and the Rust
+    /// SDK write them. A field added to either has to be added here, and is
+    /// then part of every test below.
+    fn whole_frames() -> [String; 2] {
+        let id = uuid::Uuid::from_u128(0x8d3c6f9e_0f4b_4e6a_9c1d_2b3a4c5d6e7f);
+        let call = Message::InvokeFunction {
+            invocation_id: Some(id),
+            function_id: "orders::create".into(),
+            data: json!({ "sku": "A-1", "qty": [1, 2.5, null] }),
+            traceparent: Some("00-ab".into()),
+            baggage: Some("k=v".into()),
+            action: Some(CallAction::Enqueue { queue: "q".into() }),
+            metadata: Some(std::sync::Arc::new(json!({ "t": 1 }))),
+            namespace: Some("ns".into()),
+            caller: Some(Box::new(Caller {
+                worker_name: Some("w".into()),
+                function_id: Some("f".into()),
+                parent: Some(ParentCaller {
+                    worker_id: Some("p".into()),
+                    ..ParentCaller::default()
+                }),
+                ..Caller::default()
+            })),
+            observe_depth: Some(2),
+            activation: Some(Activation {
+                observer_id: "o-1".into(),
+                activation_id: Some("a-1".into()),
+            }),
+        };
+        let answer = Message::InvocationResult {
+            invocation_id: id,
+            function_id: "orders::create".into(),
+            result: Some(json!({ "id": 7, "lines": [{ "n": 1 }] })),
+            error: Some(ErrorBody {
+                code: "E".into(),
+                message: "m".into(),
+                stacktrace: Some("s".into()),
+            }),
+            traceparent: Some("00-ab".into()),
+            baggage: Some("k=v".into()),
+            matched: Some(vec!["o-1".into(), "o-2".into()]),
+            delivered: true,
+        };
+        [call, answer].map(|message| {
+            let frame = serde_json::to_string(&message).unwrap();
+            assert_eq!(reads_alike(frame.as_bytes()), Ok(format!("{message:?}")));
+            frame
+        })
+    }
+
+    /// Checks that `from_frame` and `from_frame_bytes` make of `frame` what
+    /// `Message`'s own decoder does, the same message or the same error, and
+    /// returns that, in its `Debug` form: it tells `null` from absent and `1`
+    /// from `1.0`.
+    fn reads_alike(frame: &[u8]) -> Result<String, String> {
+        let shown = |read: serde_json::Result<Message>| match read {
+            Ok(message) => Ok(format!("{message:?}")),
+            Err(error) => Err(error.to_string()),
+        };
+        let own = shown(serde_json::from_slice(frame));
+        assert_eq!(
+            shown(Message::from_frame_bytes(frame)),
+            own,
+            "bytes: {}",
+            String::from_utf8_lossy(frame)
+        );
+        if let Ok(text) = std::str::from_utf8(frame) {
+            let own = shown(serde_json::from_str(text));
+            assert_eq!(shown(Message::from_frame(text)), own, "text: {text}");
+        }
+        own
+    }
+
+    /// Whether `frame` is read with its payload decoded once, and not left to
+    /// `Message`.
+    fn is_read_once(frame: &str) -> bool {
+        serde_json::from_str::<super::PayloadOnce>(frame).is_ok()
+            && serde_json::from_slice::<super::PayloadOnce>(frame.as_bytes()).is_ok()
+    }
+
+    /// Calls and answers are decoded once however an SDK orders their fields:
+    /// `type` first (Node, browser, Rust) or last (Go, Python).
+    #[test]
+    fn a_payload_is_decoded_once_wherever_type_is() {
+        let [call, answer] = whole_frames();
+        let id = "8d3c6f9e-0f4b-4e6a-9c1d-2b3a4c5d6e7f";
+        for frame in [
+            call.clone(),
+            answer.clone(),
+            r#"{"type":"invokefunction","function_id":"f","data":null}"#.to_string(),
+            r#"{"function_id":"f","data":{"a":1},"type":"invokefunction"}"#.to_string(),
+            format!(
+                r#"{{"invocation_id":"{id}","function_id":"f","result":[1],"type":"invocationresult"}}"#
+            ),
+            format!(r#"{{"invocation_id":"{id}","function_id":"f","type":"invocationresult"}}"#),
+            r#" { "data" : { "a" : 1 } , "type" : "invokefunction" , "function_id" : "f" } "#
+                .to_string(),
+            r#"{"type":"invokefunction","function_id":"f","data":{},"a_newer_sdks_field":{"x":1}}"#
+                .to_string(),
+        ] {
+            assert!(is_read_once(&frame), "{frame}");
+            reads_alike(frame.as_bytes()).expect(&frame);
+        }
+        let Message::InvokeFunction { data, caller, .. } = Message::from_frame(&call).unwrap()
+        else {
+            panic!("expected InvokeFunction");
+        };
+        assert_eq!(data, json!({ "sku": "A-1", "qty": [1, 2.5, null] }));
+        assert_eq!(caller.unwrap().parent.unwrap().worker_id.unwrap(), "p");
+        let Message::InvocationResult {
+            result, matched, ..
+        } = Message::from_frame(&answer).unwrap()
+        else {
+            panic!("expected InvocationResult");
+        };
+        assert_eq!(result, Some(json!({ "id": 7, "lines": [{ "n": 1 }] })));
+        assert_eq!(matched.unwrap(), ["o-1", "o-2"]);
+    }
+
+    /// What a decoder that reads the payload apart could get wrong, each frame
+    /// against `Message`'s own decoder.
+    #[test]
+    fn a_call_and_an_answer_read_as_message_reads_them() {
+        let call =
+            |field: &str| format!(r#"{{"type":"invokefunction","function_id":"f",{field}}}"#);
+        let answer = |field: &str| {
+            format!(
+                r#"{{"type":"invocationresult","invocation_id":"8d3c6f9e-0f4b-4e6a-9c1d-2b3a4c5d6e7f","function_id":"f",{field}}}"#
+            )
+        };
+        let nested = |levels: usize| format!("{}1{}", "[".repeat(levels), "]".repeat(levels));
+
+        // What each payload reads as, the same in a call and in an answer.
+        for (payload, read) in [
+            ("null", true),
+            (r#""text""#, true),
+            (r#"{"a":1,"b":2,"a":3}"#, true),
+            (r#"{"\u0061":"\u00e9\ud83d\ude00\n\"","é":"é"}"#, true),
+            (r#""\ud83d""#, false),
+            ("\"a\nb\"", false),
+            ("[0,-0,-0.0,1.0,1e3,0.1,1e-400]", true),
+            ("[18446744073709551615,-9223372036854775808]", true),
+            ("[18446744073709551616,-9223372036854775809]", true),
+            ("123456789012345678901234567890.5", true),
+            ("1e400", false),
+            ("01", false),
+            // The frame is a level too, and the decoder takes 127.
+            (&nested(126), true),
+            (&nested(127), false),
+            (&nested(5000), false),
+            ("[1,2", false),
+            ("[1,]", false),
+            // A key `serde_json` gives a meaning of its own.
+            (r#"{"$serde_json::private::RawValue":"[1,2]"}"#, true),
+            (r#"{"$serde_json::private::RawValue":5}"#, false),
+            (r#"{"$serde_json::private::Number":"5"}"#, true),
+        ] {
+            for frame in [
+                call(&format!(r#""data":{payload}"#)),
+                answer(&format!(r#""result":{payload}"#)),
+                format!(r#"{{"data":{payload},"function_id":"f","type":"invokefunction"}}"#),
+            ] {
+                assert_eq!(reads_alike(frame.as_bytes()).is_ok(), read, "{frame}");
+                assert_eq!(is_read_once(&frame), read, "{frame}");
+            }
+        }
+
+        // An escaped key is its name.
+        let escaped = call(r#""d\u0061ta":[1]"#);
+        assert!(is_read_once(&escaped));
+        assert!(
+            reads_alike(escaped.as_bytes())
+                .unwrap()
+                .contains("data: Array [Number(1)]")
+        );
+
+        // Fields given twice, missing, or of another message.
+        for (frame, read) in [
+            (call(r#""data":1,"data":2"#), false),
+            (answer(r#""result":1,"result":2"#), false),
+            (call(r#""data":1,"type":"invokefunction""#), false),
+            (call(r#""data":1,"type":"ping""#), false),
+            (call(r#""data":1,"function_id":"g""#), false),
+            (call(r#""unknown":1,"data":2,"unknown":3"#), true),
+            (call(r#""data":1,"result":2"#), true),
+            (call(r#""result":1,"result":2,"data":3"#), true),
+            (answer(r#""result":1,"data":2"#), true),
+            (answer(r#""data":2"#), true),
+            (call(r#""result":2"#), false),
+            (answer(r#""delivered":false"#), true),
+            (r#"{"type":"ping","data":{"a":1}}"#.to_string(), true),
+            (
+                r#"{"type":"ping","result":1,"data":{"a":1}}"#.to_string(),
+                true,
+            ),
+            (
+                r#"{"type":"unobserve","id":"o-1","data":1}"#.to_string(),
+                true,
+            ),
+            (r#"{"type":"nope","data":1}"#.to_string(), false),
+            (r#"{"type":7,"data":1}"#.to_string(), false),
+            (r#"{"data":1,"function_id":"f"}"#.to_string(), false),
+            (r#"{"type":"invokefunction","data":1}"#.to_string(), false),
+            // An unknown field is checked as any other, not skipped.
+            (call(r#""data":1,"unknown":1e400"#), false),
+            (call(r#""data":1,"unknown":"\ud83d""#), false),
+            (
+                call(&format!(r#""data":1,"unknown":{}"#, nested(126))),
+                true,
+            ),
+            (
+                call(&format!(r#""data":1,"unknown":{}"#, nested(127))),
+                false,
+            ),
+            // Not a frame, or not all of one.
+            (format!("{} {{}}", call(r#""data":1"#)), false),
+            (format!("\u{feff}{}", call(r#""data":1"#)), false),
+            (r#"["ping"]"#.to_string(), true),
+            (r#""ping""#.to_string(), false),
+            ("{}".to_string(), false),
+            ("null".to_string(), false),
+            (String::new(), false),
+        ] {
+            assert_eq!(reads_alike(frame.as_bytes()).is_ok(), read, "{frame}");
+        }
+
+        // Each field with a value of every kind.
+        for whole in whole_frames().map(|text| serde_json::from_str::<Value>(&text).unwrap()) {
+            for key in whole.as_object().unwrap().keys() {
+                for value in [
+                    json!(null),
+                    json!(true),
+                    json!(7),
+                    json!(-1),
+                    json!(1.5),
+                    json!("text"),
+                    json!([]),
+                    json!(["a", 1]),
+                    json!({}),
+                    json!({ "type": "void", "code": "E", "message": "m", "observer_id": "o" }),
+                ] {
+                    let mut changed = whole.clone();
+                    changed[key] = value;
+                    let _ = reads_alike(changed.to_string().as_bytes());
+                }
+                let mut without = whole.clone();
+                without.as_object_mut().unwrap().remove(key);
+                let _ = reads_alike(without.to_string().as_bytes());
+            }
+        }
+
+        // Every place a frame can be cut at, and bytes that are not UTF-8.
+        for whole in whole_frames() {
+            for end in 0..whole.len() {
+                assert!(reads_alike(&whole.as_bytes()[..end]).is_err());
+            }
+            for at in 0..whole.len() {
+                let mut bytes = whole.as_bytes().to_vec();
+                bytes[at] = 0xff;
+                assert!(reads_alike(&bytes).is_err());
+            }
+        }
+    }
+
+    /// Frames nobody thought of: calls and answers with fields left out,
+    /// added, given twice, reordered and damaged, from a fixed seed.
+    #[test]
+    fn generated_frames_read_as_message_reads_them() {
+        use rand::{Rng, SeedableRng, rngs::StdRng, seq::SliceRandom};
+
+        fn value(rng: &mut StdRng, levels: usize) -> String {
+            let leaves = [
+                "null",
+                "true",
+                "false",
+                "0",
+                "-0",
+                "7",
+                "-1",
+                "1.0",
+                "4294967296",
+                "18446744073709551616",
+                "1e400",
+                r#""""#,
+                r#""o-1""#,
+                r#""\u0064ata""#,
+                r#""\ud83d\ude00""#,
+                r#""\udc00""#,
+                "\"é\"",
+                r#""8d3c6f9e-0f4b-4e6a-9c1d-2b3a4c5d6e7f""#,
+            ];
+            let items = rng.gen_range(0..4);
+            match rng.gen_range(0..4) {
+                0 if levels > 0 => {
+                    let items: Vec<_> = (0..items).map(|_| value(rng, levels - 1)).collect();
+                    format!("[{}]", items.join(","))
+                }
+                1 if levels > 0 => {
+                    let items: Vec<_> = (0..items)
+                        .map(|_| format!("{}:{}", key(rng), value(rng, levels - 1)))
+                        .collect();
+                    format!("{{{}}}", items.join(", "))
+                }
+                _ => leaves.choose(rng).unwrap().to_string(),
+            }
+        }
+        fn key(rng: &mut StdRng) -> &'static str {
+            [
+                r#""type""#,
+                r#""data""#,
+                r#""d\u0061ta""#,
+                r#""result""#,
+                r#""function_id""#,
+                r#""invocation_id""#,
+                r#""error""#,
+                r#""traceparent""#,
+                r#""action""#,
+                r#""metadata""#,
+                r#""namespace""#,
+                r#""caller""#,
+                r#""observe_depth""#,
+                r#""activation""#,
+                r#""matched""#,
+                r#""delivered""#,
+                r#""id""#,
+                r#""new""#,
+            ]
+            .choose(rng)
+            .unwrap()
+        }
+
+        let wholes = whole_frames().map(|text| {
+            let whole: Value = serde_json::from_str(&text).unwrap();
+            let fields = whole.as_object().unwrap().iter();
+            fields
+                .map(|(key, value)| (format!("\"{key}\""), value.to_string()))
+                .collect::<Vec<_>>()
+        });
+        let mut rng = StdRng::seed_from_u64(7);
+        let (mut read, mut once, mut refused) = (0, 0, 0);
+        for _ in 0..20_000 {
+            let mut fields = wholes.choose(&mut rng).unwrap().clone();
+            fields.retain(|(key, _)| {
+                matches!(
+                    &**key,
+                    r#""type""# | r#""function_id""# | r#""invocation_id""# | r#""data""#
+                ) || rng.gen_bool(0.5)
+            });
+            for (key, payload) in &mut fields {
+                if matches!(&**key, r#""data""# | r#""result""#) {
+                    *payload = value(&mut rng, 4);
+                }
+            }
+            for _ in 0..rng.gen_range(0..3) {
+                let at = rng.gen_range(0..fields.len());
+                match rng.gen_range(0..4) {
+                    0 => fields.push((key(&mut rng).to_string(), value(&mut rng, 2))),
+                    1 => fields[at].1 = value(&mut rng, 2),
+                    2 => fields.push(fields[at].clone()),
+                    _ => fields.push((r#""new""#.to_string(), value(&mut rng, 2))),
+                }
+            }
+            fields.shuffle(&mut rng);
+            let space = ["", " ", "\n\t"].choose(&mut rng).unwrap();
+            let fields: Vec<_> = fields
+                .iter()
+                .map(|(key, value)| format!("{space}{key}{space}:{space}{value}{space}"))
+                .collect();
+            let mut frame = format!("{space}{{{}}}{space}", fields.join(",")).into_bytes();
+            if rng.gen_bool(0.1) {
+                let at = rng.gen_range(0..frame.len());
+                match rng.gen_bool(0.5) {
+                    true => frame.truncate(at),
+                    false => frame[at] = rng.r#gen(),
+                }
+            }
+            match reads_alike(&frame) {
+                Ok(_) => read += 1,
+                Err(_) => refused += 1,
+            }
+            once += usize::from(std::str::from_utf8(&frame).is_ok_and(is_read_once));
+        }
+        // The frames are neither all good nor all bad, and most good ones are
+        // read once.
+        assert!(
+            read > 5_000 && refused > 5_000,
+            "{read} read, {refused} refused"
+        );
+        assert!(once * 10 > read * 9, "{once} of {read} read once");
     }
 
     /// `Message::from_frame` reads every frame as `Message` does: the same
