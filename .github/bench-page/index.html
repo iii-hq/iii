@@ -138,7 +138,8 @@ function bench(series, change, prereleases) {
     show(Math.round(((e.clientX - box.left) / box.width) * last))
   }
   svg.addEventListener('pointerdown', point)
-  svg.addEventListener('pointermove', point)
+  // A pointer passing by must not change the link that has the keyboard focus.
+  svg.addEventListener('pointermove', (e) => document.activeElement === link || point(e))
   svg.addEventListener('keydown', (e) => {
     const to = { ArrowLeft: selected - 1, ArrowDown: selected - 1, ArrowRight: selected + 1, ArrowUp: selected + 1, Home: 0, End: last }[e.key]
     if (to === undefined) return
