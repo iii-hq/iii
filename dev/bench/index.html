@@ -44,7 +44,7 @@
 <div id="status"></div>
 <div class="tools">
   <input type="search" id="filter" placeholder="Filter benchmarks" aria-label="Filter benchmarks">
-  <label><input type="checkbox" id="stable"> Only stable releases</label>
+  <label><input type="checkbox" id="prereleases"> Include release candidates</label>
 </div>
 <main id="main"></main>
 
@@ -155,8 +155,9 @@ const visible = new IntersectionObserver((entries) => {
 }, { rootMargin: '1200px' })
 
 /** A benchmark: its name, latest value and change, over a large chart of every run. */
-function bench(series, suite, change, baseline, stable) {
-  const points = series.points.filter((p, i) => !stable || p.run.stable || i === series.points.length - 1)
+function bench(series, suite, change, baseline, prereleases) {
+  // The latest run always shows, a stable release or not.
+  const points = series.points.filter((p, i) => prereleases || p.run.stable || i === series.points.length - 1)
   const last = points.at(-1)
   const canvas = el('canvas', { tabIndex: 0 })
   const aria = { role: 'slider', 'aria-label': `${series.name}, run`, 'aria-valuemin': 0, 'aria-valuemax': points.length - 1, 'aria-valuenow': points.length - 1, 'aria-valuetext': `${last.run.label}, ${format(last.value, series.unit)}` }
@@ -215,7 +216,7 @@ const timings = read(TIMINGS)
 const resources = read(RESOURCES)
 
 function render() {
-  const stable = $('stable').checked
+  const prereleases = $('prereleases').checked
   const wanted = $('filter').value.trim().toLowerCase()
   const match = (s) => s.name.toLowerCase().includes(wanted)
   const comparison = comparisons.findLast((c) => c.commit === timings.latest.commit.id)
@@ -228,22 +229,22 @@ function render() {
   $('main').replaceChildren(
     el('h1', { textContent: timings.name }),
     el('p', { textContent: 'Lower is better. Runs of different machines share a chart: it shows a trend, and the percentage is the comparison.' }),
-    ...timings.live.filter(match).map((s) => bench(s, TIMINGS, changes.get(s.name), comparison?.baseline, stable)),
+    ...timings.live.filter(match).map((s) => bench(s, TIMINGS, changes.get(s.name), comparison?.baseline, prereleases)),
     el('h1', { textContent: resources.name }),
     el('p', { textContent: 'Peak memory and the cores each bench binary kept busy. Both depend on the machine.' }),
-    ...resources.live.filter(match).map((s) => bench(s, RESOURCES, null, null, stable)),
+    ...resources.live.filter(match).map((s) => bench(s, RESOURCES, null, null, prereleases)),
   )
   const archived = [...timings.archived.map((s) => [s, TIMINGS]), ...resources.archived.map((s) => [s, RESOURCES])].filter(([s]) => match(s))
   if (archived.length) {
     const box = el('details', {}, el('summary', { textContent: `Archived: ${archived.length} benchmarks that no longer run` }))
-    box.addEventListener('toggle', () => box.open && box.children.length === 1 && box.append(...archived.map(([s, suite]) => bench(s, suite, null, null, false))))
+    box.addEventListener('toggle', () => box.open && box.children.length === 1 && box.append(...archived.map(([s, suite]) => bench(s, suite, null, null, true))))
     $('main').append(box)
   }
 }
 
 if (timings.latest) {
   $('updated').textContent = `${new Date(timings.latest.date).toLocaleString()} (${timings.latest.label})`
-  $('stable').addEventListener('change', render)
+  $('prereleases').addEventListener('change', render)
   $('filter').addEventListener('input', render)
   matchMedia('(prefers-color-scheme: dark)').addEventListener('change', render)
   render()
