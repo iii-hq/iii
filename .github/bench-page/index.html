@@ -115,7 +115,9 @@ function bench(series, change, prereleases) {
   const svg = svgEl('svg', { viewBox: '0 0 100 100', preserveAspectRatio: 'none', tabindex: 0, role: 'slider', 'aria-label': `${name}, run`, 'aria-valuemin': 0, 'aria-valuemax': last })
   svg.append(svgEl('polyline', { points: path.join(' ') }), cursor)
 
-  const reading = el('span', { className: 'num' })
+  // Updated in place: replacing the link would drop the keyboard focus from it.
+  const [amount, link, day] = [el('strong'), el('a'), el('span')]
+  const reading = el('span', { className: 'num' }, amount, '  ', link, ' ', day)
   let selected
   const show = (i) => {
     selected = Math.min(last, Math.max(0, i))
@@ -125,15 +127,20 @@ function bench(series, change, prereleases) {
     cursor.setAttribute('x2', x(selected))
     svg.setAttribute('aria-valuenow', selected)
     svg.setAttribute('aria-valuetext', `${run.label}, ${date}, ${format(value, unit)}`)
-    reading.replaceChildren(el('strong', { textContent: format(value, unit) }), '  ', el('a', { href: run.commit.url, textContent: run.label }), ` ${date}`)
+    amount.textContent = format(value, unit)
+    link.href = run.commit.url
+    link.textContent = run.label
+    day.textContent = date
   }
   show(last)
-  svg.addEventListener('pointermove', (e) => {
+  const point = (e) => {
     const box = svg.getBoundingClientRect()
     show(Math.round(((e.clientX - box.left) / box.width) * last))
-  })
+  }
+  svg.addEventListener('pointerdown', point)
+  svg.addEventListener('pointermove', point)
   svg.addEventListener('keydown', (e) => {
-    const to = { ArrowLeft: selected - 1, ArrowRight: selected + 1, Home: 0, End: last }[e.key]
+    const to = { ArrowLeft: selected - 1, ArrowDown: selected - 1, ArrowRight: selected + 1, ArrowUp: selected + 1, Home: 0, End: last }[e.key]
     if (to === undefined) return
     e.preventDefault()
     show(to)
@@ -141,8 +148,9 @@ function bench(series, change, prereleases) {
 
   const delta = el('span', { className: change?.regression ? 'num bad' : 'num dim', textContent: change ? percent(change.ratio) : '' })
   const cell = el('div', { className: 'bench' }, el('code', { textContent: name }), el('div', { className: 'reading' }, reading, delta), svg)
-  // Back to the latest run, but not on the way to the link of an older one.
-  cell.addEventListener('pointerleave', () => show(last))
+  // Back to the latest run, but not on the way to the link of an older one. A finger always leaves
+  // when it lifts, so a touch keeps its run.
+  cell.addEventListener('pointerleave', (e) => e.pointerType === 'touch' || cell.contains(document.activeElement) || show(last))
   cell.addEventListener('focusout', (e) => cell.contains(e.relatedTarget) || show(last))
   return cell
 }
