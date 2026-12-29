@@ -104,6 +104,7 @@ async fn set_value(harness: &Harness, value: Value) {
             flush: true,
             id: "iii-observability".to_string(),
             value,
+            caller_worker_id: None,
         })
         .await;
     match result {
@@ -120,6 +121,7 @@ async fn set_value_expect_rejection(harness: &Harness, value: Value) {
             flush: true,
             id: "iii-observability".to_string(),
             value: value.clone(),
+            caller_worker_id: None,
         })
         .await;
     match result {
@@ -182,7 +184,11 @@ async fn first_boot_seeds_configuration_entry() {
 
     let stored = harness
         .engine
-        .call("configuration::get", json!({ "id": "iii-observability" }))
+        .call(
+            iii::engine::Cause::unknown(),
+            "configuration::get",
+            json!({ "id": "iii-observability" }),
+        )
         .await
         .expect("configuration::get")
         .expect("get returns a body");
@@ -219,7 +225,11 @@ async fn runtime_edit_survives_worker_restart() {
     assert_eq!(restarted.current_config().logs_max_count, Some(4321));
     let stored = harness
         .engine
-        .call("configuration::get", json!({ "id": "iii-observability" }))
+        .call(
+            iii::engine::Cause::unknown(),
+            "configuration::get",
+            json!({ "id": "iii-observability" }),
+        )
         .await
         .expect("configuration::get")
         .expect("get returns a body");
@@ -243,7 +253,11 @@ async fn disabled_boot_still_registers_the_configuration_entry() {
 
     let stored = harness
         .engine
-        .call("configuration::get", json!({ "id": "iii-observability" }))
+        .call(
+            iii::engine::Cause::unknown(),
+            "configuration::get",
+            json!({ "id": "iii-observability" }),
+        )
         .await
         .expect("configuration::get must succeed even when observability booted disabled")
         .expect("get returns a body");
@@ -368,7 +382,11 @@ async fn env_placeholders_expand_on_read() {
 
     let expanded = harness
         .engine
-        .call("configuration::get", json!({ "id": "iii-observability" }))
+        .call(
+            iii::engine::Cause::unknown(),
+            "configuration::get",
+            json!({ "id": "iii-observability" }),
+        )
         .await
         .expect("configuration::get")
         .expect("get returns a body");
@@ -378,6 +396,7 @@ async fn env_placeholders_expand_on_read() {
     let raw = harness
         .engine
         .call(
+            iii::engine::Cause::unknown(),
             "configuration::get",
             json!({ "id": "iii-observability", "raw": true }),
         )
@@ -485,6 +504,7 @@ async fn ingest_log(harness: &Harness, level_fn: &str, message: &str) {
     harness
         .engine
         .call(
+            iii::engine::Cause::unknown(),
             level_fn,
             json!({ "message": message, "service_name": "e2e" }),
         )

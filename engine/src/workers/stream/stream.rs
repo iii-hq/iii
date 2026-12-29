@@ -30,7 +30,7 @@ use tokio::{net::TcpListener, task::AbortHandle};
 
 use crate::{
     deprecation::{self, Caller},
-    engine::{Engine, EngineTrait, Handler, RegisterFunctionRequest},
+    engine::{Cause, Engine, EngineTrait, Handler, RegisterFunctionRequest},
     event_formats::StreamChangedEvent,
     function::FunctionResult,
     observer::{
@@ -40,6 +40,7 @@ use crate::{
     protocol::{DEFAULT_NAMESPACE, ErrorBody},
     telemetry::inject_traceparent_from_context,
     workers::{
+        calls_record::Why,
         stream::{
             StreamOutboundMessage, StreamSocketManager, StreamWrapperMessage,
             adapters::StreamAdapter,
@@ -186,7 +187,7 @@ async fn authenticate(
 ) -> Result<StreamAuthContext, String> {
     let input = serde_json::to_value(input).map_err(|err| err.to_string())?;
     let result = engine
-        .call(auth_function, input)
+        .call(Cause::unknown(), auth_function, input)
         .await
         .map_err(|err| format!("{}: {}", err.code, err.message))?;
     match result {
@@ -600,7 +601,7 @@ impl StreamWorker {
         let app = Router::new()
             .route("/", get(ws_handler))
             .with_state(socket_manager);
-        let handle = tokio::spawn(async move {
+        let handle = iii_compose_base::task::spawn(async move {
             tracing::info!("Stream API listening on address: {}", addr_display.purple());
             let serve = axum::serve(
                 listener,
@@ -628,7 +629,7 @@ impl StreamWorker {
         adapter: Arc<dyn StreamAdapter>,
         mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
     ) -> AbortHandle {
-        let handle = tokio::spawn(async move {
+        let handle = iii_compose_base::task::spawn(async move {
             tokio::select! {
                 result = adapter.watch_events() => {
                     if let Err(e) = result {
@@ -664,7 +665,7 @@ impl StreamWorker {
     fn schedule_adapter_teardown(previous_adapter: Arc<dyn StreamAdapter>) {
         const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
         const MAX_DRAIN: std::time::Duration = std::time::Duration::from_secs(600);
-        tokio::spawn(async move {
+        iii_compose_base::task::spawn(async move {
             let deadline = tokio::time::Instant::now() + MAX_DRAIN;
             // strong_count == 1 means only this task holds the previous backend.
             while Arc::strong_count(&previous_adapter) > 1 {
@@ -886,6 +887,33 @@ fn changed_event(message: &StreamWrapperMessage) -> Option<Value> {
     .ok()
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+struct CallbackFailure {
+    message: String,
+    details: Option<Box<serde_json::Map<String, Value>>>,
+}
+
+impl CallbackFailure {
+    fn custom(error: ErrorBody) -> anyhow::Error {
+        Self {
+            message: format!("Failed to invoke function: {:?}", error),
+            details: error.details,
+        }
+        .into()
+    }
+}
+
+fn callback_details(error: anyhow::Error) -> Option<Box<serde_json::Map<String, Value>>> {
+    if error.is::<CallbackFailure>() {
+        return error.downcast::<CallbackFailure>().ok()?.details;
+    }
+    match error.downcast::<iii_sdk::Error>().ok()? {
+        iii_sdk::Error::Remote { details, .. } => details,
+        _ => None,
+    }
+}
+
 #[service(name = "stream")]
 impl StreamWorker {
     #[function(id = "stream::set", description = "Set a value in a stream")]
@@ -915,10 +943,18 @@ impl StreamWorker {
                             message: format!("Failed to convert input to value: {}", e),
                             code: "JSON_ERROR".to_string(),
                             stacktrace: None,
+                            details: None,
                         });
                     }
                 };
-                let result = self.engine.call(&function_id, input).await;
+                let result = self
+                    .engine
+                    .call(
+                        self.engine.cause_of_invocation(Why::Stream),
+                        &function_id,
+                        input,
+                    )
+                    .await;
 
                 match result {
                     Ok(Some(result)) => match serde_json::from_value::<StreamSetResult>(result) {
@@ -928,11 +964,12 @@ impl StreamWorker {
                                 message: format!("Failed to convert result to value: {}", e),
                                 code: "JSON_ERROR".to_string(),
                                 stacktrace: None,
+                                details: None,
                             });
                         }
                     },
                     Ok(None) => Err(anyhow::anyhow!("Function returned no result")),
-                    Err(error) => Err(anyhow::anyhow!("Failed to invoke function: {:?}", error)),
+                    Err(error) => Err(CallbackFailure::custom(error)),
                 }
             }
             None => {
@@ -983,6 +1020,7 @@ impl StreamWorker {
                 message: format!("Failed to set value: {}", error),
                 code: "STREAM_SET_ERROR".to_string(),
                 stacktrace: None,
+                details: callback_details(error),
             }),
         }
     }
@@ -1023,11 +1061,19 @@ impl StreamWorker {
                             message: format!("Failed to convert input to value: {}", e),
                             code: "JSON_ERROR".to_string(),
                             stacktrace: None,
+                            details: None,
                         });
                     }
                 };
 
-                let result = self.engine.call(&function_id, input).await;
+                let result = self
+                    .engine
+                    .call(
+                        self.engine.cause_of_invocation(Why::Stream),
+                        &function_id,
+                        input,
+                    )
+                    .await;
 
                 match result {
                     Ok(result) => FunctionResult::Success(result),
@@ -1042,6 +1088,7 @@ impl StreamWorker {
                         message: format!("Failed to get value: {}", e),
                         code: "STREAM_GET_ERROR".to_string(),
                         stacktrace: None,
+                        details: callback_details(e),
                     })
                 }
             },
@@ -1076,10 +1123,18 @@ impl StreamWorker {
                             message: format!("Failed to convert input to value: {}", e),
                             code: "JSON_ERROR".to_string(),
                             stacktrace: None,
+                            details: None,
                         });
                     }
                 };
-                let result = self.engine.call(&function_id, input).await;
+                let result = self
+                    .engine
+                    .call(
+                        self.engine.cause_of_invocation(Why::Stream),
+                        &function_id,
+                        input,
+                    )
+                    .await;
                 match result {
                     Ok(Some(result)) => {
                         let result = match serde_json::from_value::<StreamDeleteResult>(result) {
@@ -1089,13 +1144,14 @@ impl StreamWorker {
                                     message: format!("Failed to convert result to value: {}", e),
                                     code: "JSON_ERROR".to_string(),
                                     stacktrace: None,
+                                    details: None,
                                 });
                             }
                         };
                         Ok(result)
                     }
                     Ok(None) => Err(anyhow::anyhow!("Function returned no result")),
-                    Err(error) => Err(anyhow::anyhow!("Failed to invoke function: {:?}", error)),
+                    Err(error) => Err(CallbackFailure::custom(error)),
                 }
             }
             None => adapter.delete(&stream_name, &group_id, &item_id).await,
@@ -1134,6 +1190,7 @@ impl StreamWorker {
                 message: format!("Failed to delete value: {}", error),
                 code: "STREAM_DELETE_ERROR".to_string(),
                 stacktrace: None,
+                details: callback_details(error),
             }),
         }
     }
@@ -1173,11 +1230,19 @@ impl StreamWorker {
                             message: format!("Failed to convert input to value: {}", e),
                             code: "JSON_ERROR".to_string(),
                             stacktrace: None,
+                            details: None,
                         });
                     }
                 };
 
-                let result = self.engine.call(&function_id, input).await;
+                let result = self
+                    .engine
+                    .call(
+                        self.engine.cause_of_invocation(Why::Stream),
+                        &function_id,
+                        input,
+                    )
+                    .await;
 
                 match result {
                     Ok(result) => FunctionResult::Success(result),
@@ -1192,6 +1257,7 @@ impl StreamWorker {
                         message: format!("Failed to get group: {}", e),
                         code: "STREAM_GET_GROUP_ERROR".to_string(),
                         stacktrace: None,
+                        details: callback_details(e),
                     })
                 }
             },
@@ -1228,10 +1294,18 @@ impl StreamWorker {
                             message: format!("Failed to convert input to value: {}", e),
                             code: "JSON_ERROR".to_string(),
                             stacktrace: None,
+                            details: None,
                         });
                     }
                 };
-                let result = self.engine.call(&function_id, input).await;
+                let result = self
+                    .engine
+                    .call(
+                        self.engine.cause_of_invocation(Why::Stream),
+                        &function_id,
+                        input,
+                    )
+                    .await;
 
                 match result {
                     Ok(result) => FunctionResult::Success(result),
@@ -1246,6 +1320,7 @@ impl StreamWorker {
                         message: format!("Failed to list groups: {}", e),
                         code: "STREAM_LIST_GROUPS_ERROR".to_string(),
                         stacktrace: None,
+                        details: callback_details(e),
                     })
                 }
             },
@@ -1274,6 +1349,7 @@ impl StreamWorker {
                     message: format!("Failed to list stream: {}", e),
                     code: "STREAM_LIST_ALL_ERROR".to_string(),
                     stacktrace: None,
+                    details: None,
                 })
             }
         }
@@ -1307,6 +1383,7 @@ impl StreamWorker {
                 message: format!("Failed to send event: {}", e),
                 code: "STREAM_SEND_ERROR".to_string(),
                 stacktrace: None,
+                details: callback_details(e),
             });
         }
 
@@ -1348,10 +1425,18 @@ impl StreamWorker {
                             message: format!("Failed to convert input to value: {}", e),
                             code: "JSON_ERROR".to_string(),
                             stacktrace: None,
+                            details: None,
                         });
                     }
                 };
-                let result = self.engine.call(&function_id, input).await;
+                let result = self
+                    .engine
+                    .call(
+                        self.engine.cause_of_invocation(Why::Stream),
+                        &function_id,
+                        input,
+                    )
+                    .await;
 
                 match result {
                     Ok(Some(result)) => {
@@ -1362,12 +1447,13 @@ impl StreamWorker {
                                     message: format!("Failed to convert result to value: {}", e),
                                     code: "JSON_ERROR".to_string(),
                                     stacktrace: None,
+                                    details: None,
                                 });
                             }
                         }
                     }
                     Ok(None) => Err(anyhow::anyhow!("Function returned no result")),
-                    Err(error) => Err(anyhow::anyhow!("Failed to invoke function: {:?}", error)),
+                    Err(error) => Err(CallbackFailure::custom(error)),
                 }
             }
             None => adapter.update(&stream_name, &group_id, &item_id, ops).await,
@@ -1414,6 +1500,7 @@ impl StreamWorker {
                 message: format!("Failed to update value: {}", error),
                 code: "STREAM_UPDATE_ERROR".to_string(),
                 stacktrace: None,
+                details: callback_details(error),
             }),
         }
     }
@@ -2221,6 +2308,133 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn custom_mutation_callback_details_round_trip() {
+        let module = create_test_module();
+        module.register_functions(module.engine.clone());
+        for (index, details) in [
+            Some(serde_json::json!({"nested": {"n": [1]}})),
+            Some(serde_json::json!({})),
+            None,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let name = format!("custom_{index}");
+            for op in ["set", "delete", "update"] {
+                let mut body = ErrorBody::new("REMOTE", "rejected");
+                body.stacktrace = Some("callback trace".into());
+                body.details = details
+                    .as_ref()
+                    .map(|v| Box::new(v.as_object().unwrap().clone()));
+                let expected = format!("Failed to {op} value: Failed to invoke function: {body:?}");
+                module.engine.register_function_handler(
+                    RegisterFunctionRequest {
+                        function_id: format!("stream::{op}({name})"),
+                        description: None,
+                        request_format: None,
+                        response_format: None,
+                        metadata: None,
+                    },
+                    Handler::new(move |_| {
+                        let body = body.clone();
+                        async move { FunctionResult::Failure(body) }
+                    }),
+                );
+                let error = module.engine.call(crate::engine::Cause::unknown(), &format!("stream::{op}"), serde_json::json!({"stream_name": name, "group_id":"g", "item_id":"i", "ops":[], "data":1})).await.unwrap_err();
+                assert_eq!(error.code, format!("STREAM_{}_ERROR", op.to_uppercase()));
+                assert_eq!(error.message, expected);
+                assert_eq!(error.stacktrace, None);
+                assert_eq!(
+                    serde_json::to_value(error).unwrap().get("details"),
+                    details.as_ref()
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bridge_callback_details_round_trip() {
+        use crate::workers::stream::adapters::bridge::BridgeAdapter;
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let cases = [
+            Some(serde_json::json!({"nested":{"n":[1]}})),
+            Some(serde_json::json!({})),
+            None,
+        ];
+        let responses = cases.clone();
+        let server = tokio::spawn(async move {
+            let mut socket = accept_async(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            // The first message of an engine on each worker connection.
+            let hello = crate::protocol::Message::WorkerRegistered {
+                worker_id: "worker".into(),
+                reattach_token: None,
+                features: crate::protocol::engine_features(),
+            };
+            let hello = serde_json::to_string(&hello).unwrap();
+            socket.send(Message::Text(hello.into())).await.unwrap();
+            for details in responses {
+                loop {
+                    let frame = socket.next().await.unwrap().unwrap();
+                    if !frame.is_text() && !frame.is_binary() {
+                        continue;
+                    }
+                    let request: Value = serde_json::from_slice(&frame.into_data()).unwrap();
+                    if request["type"] != "invokefunction"
+                        || request["function_id"] == "engine::workers::register"
+                    {
+                        continue;
+                    }
+                    assert_eq!(request["function_id"], "stream::get");
+                    let mut error = serde_json::json!({"code":"REMOTE","message":"rejected","stacktrace":"callback trace"});
+                    if let Some(details) = details {
+                        error["details"] = details;
+                    }
+                    let reply = serde_json::json!({"type":"invocationresult", "function_id":"stream::get", "invocation_id":request["invocation_id"], "error":error});
+                    socket
+                        .send(Message::Text(reply.to_string().into()))
+                        .await
+                        .unwrap();
+                    break;
+                }
+            }
+        });
+        let bridge = Arc::new(BridgeAdapter::new(url).await.unwrap());
+        let module = create_module_with_adapter(bridge.clone());
+        module.register_functions(module.engine.clone());
+        for details in cases {
+            let error = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                module.engine.call(
+                    crate::engine::Cause::unknown(),
+                    "stream::get",
+                    serde_json::json!({"stream_name":"s","group_id":"g","item_id":"i"}),
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap_err();
+            assert_eq!(error.code, "STREAM_GET_ERROR");
+            assert_eq!(
+                error.message,
+                "Failed to get value: Failed to get value via bridge: remote error (REMOTE): rejected"
+            );
+            assert_eq!(error.stacktrace, None);
+            assert_eq!(
+                serde_json::to_value(error).unwrap().get("details"),
+                details.as_ref()
+            );
+        }
+        server.await.unwrap();
+        bridge.destroy().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn test_stream_custom_functions_override_adapter() {
         let module = create_test_module();
         let stream_name = "custom_stream";
@@ -2585,7 +2799,11 @@ mod tests {
         for _ in 0..2 {
             let value = module
                 .engine
-                .call("stream::set", call_input.clone())
+                .call(
+                    crate::engine::Cause::unknown(),
+                    "stream::set",
+                    call_input.clone(),
+                )
                 .await
                 .expect("stream::set must still succeed")
                 .expect("stream::set returns its result");

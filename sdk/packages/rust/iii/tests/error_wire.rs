@@ -3,8 +3,8 @@
 //! `Error::Remote` is a structured, expected error owned by the handler:
 //! its `code` must reach the wire `ErrorBody.code` verbatim and
 //! `stacktrace: None` must NOT be backfilled with a dispatch-loop backtrace.
-//! Non-`Remote` handler errors keep the legacy `invocation_failed` code with
-//! a backfilled backtrace.
+//! Non-`Remote` handler errors keep the legacy `invocation_failed` code and
+//! carry no backtrace; the backtrace stays on the worker's span.
 
 mod common;
 
@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use common::mock_engine::{MockEngine, count_type};
+use common::mock_engine::{MockEngine, count_type, legacy_hello};
 use iii_sdk::{Error, InitOptions, RegisterFunction, register_worker};
 
 fn find_result<'a>(msgs: &'a [Value], invocation_id: &str) -> Option<&'a Value> {
@@ -22,7 +22,7 @@ fn find_result<'a>(msgs: &'a [Value], invocation_id: &str) -> Option<&'a Value> 
 
 #[tokio::test]
 async fn remote_error_passes_code_through_without_backfilled_stacktrace() {
-    let mock = MockEngine::start().await;
+    let mock = MockEngine::start_with_hello(legacy_hello()).await;
     let iii = register_worker(mock.url(), InitOptions::default());
 
     let _f = iii.register_function(
@@ -32,6 +32,7 @@ async fn remote_error_passes_code_through_without_backfilled_stacktrace() {
                 code: "W105".to_string(),
                 message: "{\"code\":\"W105\",\"type\":\"WorkerOpError\"}".to_string(),
                 stacktrace: None,
+                details: None,
             })
         }),
     );
@@ -75,8 +76,8 @@ async fn remote_error_passes_code_through_without_backfilled_stacktrace() {
 }
 
 #[tokio::test]
-async fn non_remote_error_keeps_invocation_failed_with_backfilled_stacktrace() {
-    let mock = MockEngine::start().await;
+async fn non_remote_error_is_invocation_failed_without_a_backtrace() {
+    let mock = MockEngine::start_with_hello(legacy_hello()).await;
     let iii = register_worker(mock.url(), InitOptions::default());
 
     let _f = iii.register_function(
@@ -114,8 +115,8 @@ async fn non_remote_error_keeps_invocation_failed_with_backfilled_stacktrace() {
         "handler message preserved: {error}"
     );
     assert!(
-        error["stacktrace"].as_str().is_some_and(|s| !s.is_empty()),
-        "non-Remote errors keep the backfilled stacktrace: {error}"
+        error.get("stacktrace").is_none_or(Value::is_null),
+        "the caller gets the message, not the worker's backtrace: {error}"
     );
 
     iii.shutdown_async().await;

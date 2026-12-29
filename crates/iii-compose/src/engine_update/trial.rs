@@ -761,7 +761,7 @@ pub(crate) async fn resume(daemon: &Arc<Daemon>, resume: &Resume) -> Result<Arc<
                 })
             })
             .await?;
-            tokio::spawn(heartbeat(paths.clone(), record.operation_id.clone()));
+            iii_compose_base::task::spawn(heartbeat(paths.clone(), record.operation_id.clone()));
             crash_for_tests("stop-in-up");
             Ok(operation)
         }
@@ -908,7 +908,9 @@ pub(crate) fn spawn_verification(
     let daemon = Arc::clone(daemon);
     let paths = paths.clone();
     let record = record.clone();
-    tokio::spawn(async move { verify(daemon, operation, paths, record, ready_in_up).await });
+    iii_compose_base::task::spawn(async move {
+        verify(daemon, operation, paths, record, ready_in_up).await
+    });
 }
 
 /// The workers `result`'s up saw register with the engine: `ready` in it means they did,

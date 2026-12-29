@@ -83,7 +83,11 @@ impl CustomQueueAdapter for InMemoryQueueAdapter {
         if let Some(subs) = subscribers.get(topic) {
             let mut invokes = vec![];
             for (_id, function_id) in subs {
-                let invoke = self.engine.call(function_id, event_data.clone());
+                let invoke = self.engine.call(
+                    iii::engine::Cause::unknown(),
+                    function_id,
+                    event_data.clone(),
+                );
                 invokes.push(invoke);
             }
             futures::future::join_all(invokes).await;
@@ -301,6 +305,7 @@ impl FunctionHandler for CustomQueueModule {
                     code: "topic_not_set".into(),
                     message: "Topic is not set".into(),
                     stacktrace: None,
+                    details: None,
                 });
             }
 

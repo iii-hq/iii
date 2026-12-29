@@ -1,0 +1,56 @@
+{
+  "about": "A writable grant under a read-only folder is refused, not widened.",
+  "interface": {
+    "worker": "w",
+    "functions": [
+      {
+        "id": "w::r",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "read",
+            "name": "w:Data",
+            "place": {
+              "folder": "/srv/data"
+            },
+            "evidence": "seen"
+          }
+        ]
+      },
+      {
+        "id": "w::w",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "write",
+            "name": "w:Out",
+            "place": {
+              "file": "/srv/data/out.log"
+            },
+            "evidence": "seen"
+          },
+          {
+            "kind": "read",
+            "name": "w:Out",
+            "place": {
+              "file": "/srv/data/out.log"
+            },
+            "evidence": "seen"
+          }
+        ]
+      }
+    ]
+  },
+  "expected": {
+    "diagnostics": [
+      {
+        "code": "nested_mode_conflict",
+        "function": "w::w",
+        "item": 0,
+        "effect": "w:Out"
+      }
+    ]
+  }
+}

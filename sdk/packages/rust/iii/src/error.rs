@@ -2,6 +2,17 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+impl From<crate::protocol::ErrorBody> for Error {
+    fn from(body: crate::protocol::ErrorBody) -> Self {
+        Self::Remote {
+            code: body.code,
+            message: body.message,
+            stacktrace: body.stacktrace,
+            details: body.details.map(Box::new),
+        }
+    }
+}
+
 /// Errors returned by the III SDK.
 #[derive(Debug, Error, Clone, Serialize, JsonSchema)]
 pub enum Error {
@@ -16,6 +27,8 @@ pub enum Error {
         code: String,
         message: String,
         stacktrace: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        details: Option<Box<serde_json::Map<String, serde_json::Value>>>,
     },
     #[error("handler error: {0}")]
     Handler(String),
@@ -113,6 +126,8 @@ pub struct InvocationError {
     pub function_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stacktrace: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 impl std::fmt::Display for InvocationError {
@@ -148,11 +163,13 @@ impl Error {
                 code,
                 message,
                 stacktrace,
+                details,
             } => Some(InvocationError {
                 code: code.clone(),
                 message: message.clone(),
                 function_id: None,
                 stacktrace: stacktrace.clone(),
+                details: details.as_deref().cloned(),
             }),
             _ => None,
         }
@@ -169,12 +186,20 @@ mod invocation_error_tests {
             code: "FORBIDDEN".into(),
             message: "nope".into(),
             stacktrace: Some("trace".into()),
+            details: None,
         };
         let inv = err.invocation_error().expect("remote -> invocation");
         assert_eq!(inv.code, "FORBIDDEN");
         assert_eq!(inv.message, "nope");
         assert_eq!(inv.stacktrace.as_deref(), Some("trace"));
         assert_eq!(inv.to_string(), "FORBIDDEN: nope");
+    }
+
+    #[test]
+    fn sdk_error_stays_small_and_thread_safe() {
+        fn assert_traits<T: Send + Sync + 'static>() {}
+        assert_traits::<Error>();
+        assert!(std::mem::size_of::<Error>() < 128);
     }
 
     #[test]

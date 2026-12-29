@@ -43,8 +43,23 @@ pub fn sized_payload(target_bytes: usize) -> Value {
     })
 }
 
+pub fn rows_payload(rows: usize) -> Value {
+    let rows: Vec<Value> = (0..rows)
+        .map(|id| {
+            serde_json::json!({
+                "id": id,
+                "name": "customer record",
+                "active": true,
+                "tags": ["a", "b"],
+            })
+        })
+        .collect();
+
+    serde_json::json!({ "rows": rows })
+}
+
 /// A list of small objects of about `target_bytes` as JSON, as a query answers.
-pub fn rows_payload(target_bytes: usize) -> Value {
+pub fn sized_rows_payload(target_bytes: usize) -> Value {
     let row = |n: usize| {
         serde_json::json!({
             "id": format!("order-{n:06}"),

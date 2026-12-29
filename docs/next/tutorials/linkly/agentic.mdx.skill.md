@@ -616,7 +616,7 @@ Turn a browser tab into a worker.
   react-ts --no-interactive`, install iii-browser-sdk@0.27.0, and write frontend/src/iii.ts and
   frontend/src/App.tsx that connect in a per-tab `browser-<session>` namespace, call link::create
   in the default namespace, and register user::confirm_destructive_op. For a live click counter,
-  observe click-streamer::on-click (namespace "default", deliver "output") with ui::on_click as the
+  observe click-streamer::on-click (namespace "default", capture: ["output"]) with ui::on_click as the
   target, wait for the observer's ready(), then read the starting count with link::click_summary
   (default namespace); skip clicks whose id is at or below the last_id that read returned, count every
   later click id once (clicks can arrive out of order, so remember the ids counted rather than only

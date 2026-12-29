@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 
 use super::{ObservabilityWorker, config::ObservabilityWorkerConfig};
 use crate::{
-    engine::{Engine, EngineTrait},
+    engine::{Cause, Engine, EngineTrait},
     workers::configuration::structs::ConfigurationEventType,
 };
 
@@ -68,7 +68,7 @@ pub async fn register_config(
     }
 
     engine
-        .call("configuration::register", payload)
+        .call(Cause::unknown(), "configuration::register", payload)
         .await
         .map_err(|err| {
             anyhow!(
@@ -107,7 +107,11 @@ pub async fn fetch_config(
 
 async fn try_get_value(engine: &Engine) -> anyhow::Result<Option<Value>> {
     match engine
-        .call("configuration::get", json!({ "id": CONFIG_ID }))
+        .call(
+            Cause::unknown(),
+            "configuration::get",
+            json!({ "id": CONFIG_ID }),
+        )
         .await
     {
         Ok(response) => Ok(response
@@ -140,7 +144,7 @@ pub async fn on_config_change(worker: &ObservabilityWorker) {
                 "iii-observability: configuration apply timed out; retrying once in {APPLY_RETRY_DELAY:?}"
             );
             let worker = worker.clone();
-            tokio::spawn(async move {
+            iii_compose_base::task::spawn(async move {
                 tokio::time::sleep(APPLY_RETRY_DELAY).await;
                 // Best-effort: skip the retry if the worker was already
                 // destroyed during the delay. This is a point-in-time check,
@@ -183,7 +187,7 @@ pub fn listen_for_changes(worker: &ObservabilityWorker) {
         &[ConfigurationEventType::Updated],
         Arc::new(move |_event| {
             let worker = listener.clone();
-            tokio::spawn(async move { on_config_change(&worker).await });
+            iii_compose_base::task::spawn(async move { on_config_change(&worker).await });
         }),
     );
 }
@@ -232,6 +236,7 @@ mod tests {
                             message: format!("configuration '{CONFIG_ID}' not found"),
                             code: "NOT_FOUND".to_string(),
                             stacktrace: None,
+                            details: None,
                         }),
                     }
                 }

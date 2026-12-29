@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 
 use super::{config::StreamModuleConfig, stream::StreamWorker};
 use crate::{
-    engine::{Engine, EngineTrait},
+    engine::{Cause, Engine, EngineTrait},
     workers::configuration::structs::ConfigurationEventType,
 };
 
@@ -71,7 +71,7 @@ pub async fn register_config(
     }
 
     engine
-        .call("configuration::register", payload)
+        .call(Cause::unknown(), "configuration::register", payload)
         .await
         .map_err(|err| {
             anyhow!(
@@ -110,7 +110,11 @@ pub async fn fetch_config(
 
 async fn try_get_value(engine: &Engine) -> anyhow::Result<Option<Value>> {
     match engine
-        .call("configuration::get", json!({ "id": CONFIG_ID }))
+        .call(
+            Cause::unknown(),
+            "configuration::get",
+            json!({ "id": CONFIG_ID }),
+        )
         .await
     {
         Ok(response) => Ok(response
@@ -144,7 +148,7 @@ pub async fn on_config_change(worker: &StreamWorker) {
                 "iii-stream: configuration apply timed out; retrying once in {APPLY_RETRY_DELAY:?}"
             );
             let worker = worker.clone();
-            tokio::spawn(async move {
+            iii_compose_base::task::spawn(async move {
                 tokio::time::sleep(APPLY_RETRY_DELAY).await;
                 match worker.apply_config().await {
                     Ok(()) => {
@@ -175,7 +179,7 @@ pub fn listen_for_changes(worker: &StreamWorker) {
         &[ConfigurationEventType::Updated],
         Arc::new(move |_event| {
             let worker = listener.clone();
-            tokio::spawn(async move { on_config_change(&worker).await });
+            iii_compose_base::task::spawn(async move { on_config_change(&worker).await });
         }),
     );
 }
@@ -224,6 +228,7 @@ mod tests {
                             message: format!("configuration '{CONFIG_ID}' not found"),
                             code: "NOT_FOUND".to_string(),
                             stacktrace: None,
+                            details: None,
                         }),
                     }
                 }

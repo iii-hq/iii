@@ -1,0 +1,13 @@
+iii: v1
+name: orders-b
+language: javascript
+manifest: package.json
+description: Reads an order total with the typed call state.get of the library worker-clients, with an explicit client.
+
+runtime:
+  base_image: docker.io/iiidev/node:latest
+
+scripts:
+  # In a VM only: the image has corepack, and no pnpm.
+  install: COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack pnpm install --prod
+  start: node worker.js

@@ -53,6 +53,16 @@ impl ConfigurationListeners {
         });
     }
 
+    /// Whether a listener of `configuration_id` is registered: an entry the engine applies
+    /// itself.
+    pub fn listens_to(&self, configuration_id: &str) -> bool {
+        self.listeners
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|listener| listener.configuration_id == configuration_id)
+    }
+
     /// Stops the listener registered under `key`, if any.
     pub fn unlisten(&self, key: &str) {
         self.listeners

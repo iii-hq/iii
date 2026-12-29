@@ -208,7 +208,7 @@ def test_queued_observe_frames_are_held_until_the_engine_says_it_supports_them(
     wait_until(lambda: len(engine.connections) == 2 and client._registered_on_connection, what="the reconnect")
     settle(client, engine)
     assert engine.frames_of("unobserve") == []  # dropped: that engine would not decode it
-    assert client._held_observe_frames == []
+    assert client._queue == []
 
 
 async def _close(client: III) -> None:
@@ -540,7 +540,7 @@ def test_an_answer_with_no_observe_waiting_for_it_is_dropped(engine: FakeEngine,
     assert handle.state == "active"
 
 
-def test_queued_unobserves_go_out_before_the_replays(engine_factory: Any, connect: Any) -> None:
+def test_a_queued_unobserve_goes_out_before_the_next_observe_of_its_id(engine_factory: Any, connect: Any) -> None:
     engine = engine_factory()
     client = connect(
         engine, reconnection_config=ReconnectionConfig(initial_delay_ms=400, max_delay_ms=400, jitter_factor=0.0)
@@ -555,9 +555,7 @@ def test_queued_unobserves_go_out_before_the_replays(engine_factory: Any, connec
     wait_until(lambda: len(engine.connections) == 2 and client._registered_on_connection, what="the reconnect")
     engine.wait_for(lambda: len(engine.frames_of("observe", 1)) == 2, what="the replays")
     settle(client, engine)
-    sent = _types_and_ids(engine, 1)
-    assert sent[0] == ("unobserve", "x")
-    assert sorted(sent[1:]) == [("observe", "x"), ("observe", "y")]
+    assert _types_and_ids(engine, 1) == [("observe", "y"), ("unobserve", "x"), ("observe", "x")]
     assert client._observers == {"y": kept, "x": second}
 
 

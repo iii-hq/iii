@@ -89,7 +89,10 @@ async fn the_engine_advertises_its_features_and_records_the_workers() {
             "observe.v1",
             "observe.v2",
             "observe.capture",
-            "local-dispatch.v1"
+            "local-dispatch.v1",
+            "fx.context.v1",
+            "fx.function-policy.v1",
+            "fx.publication.v1"
         ])
     );
     let worker_id: Uuid = registered["worker_id"]
@@ -370,7 +373,11 @@ async fn the_receive_limit_follows_the_declared_sdk_not_the_reported_version() {
 
         let result = tokio::time::timeout(
             Duration::from_secs(30),
-            engine.call(&function_id, payload.as_str()),
+            engine.call(
+                iii::engine::Cause::unknown(),
+                &function_id,
+                payload.as_str(),
+            ),
         )
         .await
         .unwrap_or_else(|_| panic!("{case}: the call completes"));

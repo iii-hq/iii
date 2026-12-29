@@ -1,11 +1,14 @@
 """III message types."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, ClassVar, Literal
+from typing import Annotated, Any, ClassVar, Literal
 
 from iii_helpers.http import HttpInvocationConfig
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+_PublicationId = Annotated[str, Field(strict=True, pattern=r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$")]
 
 
 class MessageType(str, Enum):
@@ -48,6 +51,10 @@ FEATURE_LOCAL_DISPATCH_V1 = "local-dispatch.v1"
 #: Declared by the SDK only: it receives JSON messages up to 64 MiB, so the engine sends it
 #: messages of that size whatever version it reports.
 FEATURE_LARGE_MESSAGES_V1 = "large-messages.v1"
+FEATURE_FX_CONTEXT_V1 = "fx.context.v1"
+FEATURE_FX_PUBLICATION_V1 = "fx.publication.v1"
+#: Engine acknowledgment only: marked request schemas are enforced.
+FEATURE_FX_FUNCTION_POLICY_V1 = "fx.function-policy.v1"
 #: What this SDK declares in the ``engine::workers::register`` payload.
 SDK_FEATURES: tuple[str, ...] = (
     FEATURE_OBSERVE_V1,
@@ -55,6 +62,8 @@ SDK_FEATURES: tuple[str, ...] = (
     FEATURE_OBSERVE_CAPTURE,
     FEATURE_LOCAL_DISPATCH_V1,
     FEATURE_LARGE_MESSAGES_V1,
+    FEATURE_FX_CONTEXT_V1,
+    FEATURE_FX_PUBLICATION_V1,
 )
 
 #: What an absent ``capture`` means (decision 62): ``input``, ``output`` and ``caller``
@@ -176,11 +185,12 @@ class RegisterFunctionInput(BaseModel):
 
 
 class ErrorBody(_WireModel):
-    """``{code, message, stacktrace?}``: an error or a state reason."""
+    """``{code, message, stacktrace?, details?}``: an error or a state reason."""
 
     code: str = ""
     message: str = ""
     stacktrace: str | None = None
+    details: dict[str, Any] | None = None
 
     @field_validator("code", "message", mode="before")
     @classmethod
@@ -335,6 +345,7 @@ class FunctionRegisteredMessage(_WireModel):
     revision: int = 0
     local_dispatch: bool = False
     observers: list[ObserverInfoWire] = Field(default_factory=list)
+    publication_id: _PublicationId | None = Field(default=None, repr=False)
     message_type: MessageType = Field(default=MessageType.FUNCTION_REGISTERED, alias="type")
 
 
@@ -441,7 +452,22 @@ class RegisterFunctionMessage(BaseModel):
     private: bool | None = None
     #: ``False``: nobody may observe the function (``NOT_OBSERVABLE``). Left out when ``True``.
     observable: bool | None = None
+    #: What the function does outside its process (iii fx): its entry of the worker's
+    #: ``interface.json``, ``{"list", "grade", "laws"}``. The SDK fills it; it is not an
+    #: argument of ``register_function``. A malformed value registers the function as ``unknown``.
+    effects: dict[str, Any] | None = None
+    publication_id: _PublicationId | None = Field(default=None, repr=False)
     message_type: MessageType = Field(default=MessageType.REGISTER_FUNCTION, alias="type")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _refuse_bound(cls, data: Any) -> Any:
+        # Pydantic drops an unknown key in silence; a limit must not be.
+        if isinstance(data, Mapping) and "bound" in data:
+            raise ValueError(
+                "`bound` is not supported: `fx.tiers` in worker-compose.yaml limits what the calls of a worker may do"
+            )
+        return data
 
 
 class RegistrationRejectedMessage(_WireModel):
@@ -453,6 +479,7 @@ class RegistrationRejectedMessage(_WireModel):
     worker_name: str | None = None
     function_id: str | None = None
     owner_worker_id: str = ""
+    publication_id: _PublicationId | None = Field(default=None, repr=False)
     message_type: MessageType = Field(default=MessageType.REGISTRATION_REJECTED, alias="type")
 
 
@@ -612,6 +639,7 @@ class InvokeFunctionMessage(BaseModel):
 
     function_id: str = Field()
     data: Any
+    fx_context: str | None = Field(default=None, repr=False)
     metadata: Any | None = Field(default=None)
     invocation_id: str | None = Field(default=None)
     traceparent: str | None = Field(default=None)
@@ -626,6 +654,7 @@ class InvokeFunctionMessage(BaseModel):
     #: Present on every activation (engine → worker) and on a call through an
     #: observer (worker → engine).
     activation: ActivationWire | None = Field(default=None)
+    publication_id: _PublicationId | None = Field(default=None, repr=False)
     message_type: MessageType = Field(default=MessageType.INVOKE_FUNCTION, alias="type")
 
 

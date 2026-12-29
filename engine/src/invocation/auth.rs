@@ -38,6 +38,7 @@ impl HttpAuthConfig {
                         secret_key
                     ),
                     stacktrace: None,
+                    details: None,
                 })?;
             }
             HttpAuthConfig::Bearer { token_key } => {
@@ -49,6 +50,7 @@ impl HttpAuthConfig {
                         token_key
                     ),
                     stacktrace: None,
+                    details: None,
                 })?;
             }
             HttpAuthConfig::ApiKey { value_key, .. } => {
@@ -60,6 +62,7 @@ impl HttpAuthConfig {
                         value_key
                     ),
                     stacktrace: None,
+                    details: None,
                 })?;
             }
         }
@@ -74,6 +77,7 @@ pub fn resolve_auth_ref(auth_ref: &HttpAuthConfig) -> Result<HttpAuth, ErrorBody
                 code: "secret_not_found".into(),
                 message: format!("Secret not found: {}", secret_key),
                 stacktrace: None,
+                details: None,
             })?;
             Ok(HttpAuth::Hmac { secret })
         }
@@ -82,6 +86,7 @@ pub fn resolve_auth_ref(auth_ref: &HttpAuthConfig) -> Result<HttpAuth, ErrorBody
                 code: "token_not_found".into(),
                 message: format!("Token not found: {}", token_key),
                 stacktrace: None,
+                details: None,
             })?;
             Ok(HttpAuth::Bearer { token })
         }
@@ -90,6 +95,7 @@ pub fn resolve_auth_ref(auth_ref: &HttpAuthConfig) -> Result<HttpAuth, ErrorBody
                 code: "api_key_not_found".into(),
                 message: format!("API key not found: {}", value_key),
                 stacktrace: None,
+                details: None,
             })?;
             Ok(HttpAuth::ApiKey {
                 header: header.clone(),

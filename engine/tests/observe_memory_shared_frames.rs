@@ -113,6 +113,7 @@ async fn queued(size: usize, k: usize) -> (isize, isize) {
         .router_msg(
             &target,
             &Message::RegisterFunction {
+                publication_id: None,
                 id: SINK.to_string(),
                 description: None,
                 request_format: None,
@@ -123,6 +124,8 @@ async fn queued(size: usize, k: usize) -> (isize, isize) {
                 private: false,
                 observable: true,
                 observe: None,
+                bound: None,
+                effects: None,
             },
         )
         .await
@@ -155,7 +158,7 @@ async fn queued(size: usize, k: usize) -> (isize, isize) {
     let input = event(size);
     assert_eq!(input.to_string().len(), size);
     engine
-        .call(SOURCE, input)
+        .call(iii::engine::Cause::unknown(), SOURCE, input)
         .await
         .expect("the source answers");
     let deadline = Instant::now() + Duration::from_secs(10);

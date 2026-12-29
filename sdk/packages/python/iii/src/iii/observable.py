@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import functools
 import inspect
 import json
 import logging
@@ -112,6 +113,9 @@ class ObserveHost(Protocol):
 
 
 def is_async_callable(fn: Callable[..., Any]) -> bool:
+    # A partial runs its callable: an async callable object in a partial is async too.
+    while isinstance(fn, functools.partial):
+        fn = fn.func
     return inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(getattr(fn, "__call__", None))
 
 
@@ -571,6 +575,11 @@ class FunctionObservers:
         self.confirmed_epoch = -1
         #: The connection (epoch) the ``registerfunction`` went out on.
         self.sent_epoch = -1
+        # Policy readiness is synchronous with the exact publication's ack,
+        # independent of the async observer hooks run to apply its snapshot.
+        self.publication_id: str | None = None
+        self.effective_id: str | None = None
+        self.policy_rejection: tuple[int, str] | None = None
         #: In-process dispatch: ``functionregistered.local_dispatch`` ∧ the option. Survives a disconnect.
         self.local_dispatch = False
         #: The namespace the engine registered the function in.
@@ -853,7 +862,7 @@ class FunctionObservers:
         error: dict[str, str] | None = None,
     ) -> None:
         on_sent = obs._mark_acked if error is None else None
-        self.host.send_ack(self.function_id, namespace, obs.id, revision, error, on_sent)
+        self.host.send_ack(self.effective_id or self.function_id, namespace, obs.id, revision, error, on_sent)
 
     def _released_since(self, releases: int) -> bool:
         """The function was released (or unregistered) after a message was queued."""
@@ -955,7 +964,8 @@ class FunctionObservers:
             filter_ = compile_filter(info.filters, trusted=True)
         except Exception as error:
             self.host.send_ack(
-                self.function_id, namespace, info.id, revision, {"code": "INVALID_FILTER", "message": str(error)}
+                self.effective_id or self.function_id, namespace, info.id, revision,
+                {"code": "INVALID_FILTER", "message": str(error)},
             )
             return
         obs = Observer(self, info, filter_, revision)

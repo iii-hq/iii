@@ -1,0 +1,72 @@
+{
+  "about": "Only own items grant: the inherited audit file, memory and calls give nothing.",
+  "interface_file": "../orders/interface.json",
+  "env": {
+    "CARRIER_URL": "https://api.carrier.example"
+  },
+  "expected": {
+    "seal": {
+      "network": [
+        {
+          "host": "100.96.0.1",
+          "port": 49134
+        },
+        {
+          "host": "api.carrier.example",
+          "port": 443
+        },
+        {
+          "host": "api.fiscal.example",
+          "port": 443
+        },
+        {
+          "host": "api.shipfast.example",
+          "port": 443
+        },
+        {
+          "host": "cache.orders.internal",
+          "port": 6379
+        },
+        {
+          "host": "pg.orders.internal",
+          "port": 5432
+        },
+        {
+          "host": "sftp.partner.example",
+          "port": 22
+        },
+        {
+          "host": "sms.gateway.example",
+          "port": 443
+        },
+        {
+          "host": "smtp.mail.example",
+          "port": 587
+        }
+      ],
+      "mounts": [
+        {
+          "host_path": "/work/data/drafts",
+          "guest_path": "/work/data/drafts",
+          "kind": "directory",
+          "read_only": false
+        },
+        {
+          "host_path": "/work/data/export.csv",
+          "guest_path": "/work/data/export.csv",
+          "kind": "file",
+          "read_only": false
+        },
+        {
+          "host_path": "/work/data/health.log",
+          "guest_path": "/work/data/health.log",
+          "kind": "file",
+          "read_only": false
+        }
+      ],
+      "digest": "sha256:f5131740b2ef7b556370cf0308a3888ef8bce6433ad887b83d40aeaf1a582b5a",
+      "source": "interface",
+      "notes": []
+    }
+  }
+}

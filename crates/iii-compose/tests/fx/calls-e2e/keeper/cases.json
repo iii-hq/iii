@@ -1,0 +1,28 @@
+{
+  "cases": [
+    { "function": "keeper::take", "mocks": [
+      { "type": "function", "function": "stock::take", "response": { "result": { "left": 1 } } }
+    ] },
+    { "function": "keeper::take", "name": "no answer", "fails": [
+      { "op": "call", "function": "stock::take", "error": { "code": "TIMEOUT", "message": "no answer" } }
+    ] },
+    { "function": "keeper::lost", "payload": { "skip": true } },
+    { "function": "keeper::lost", "name": "no count", "fails": [
+      { "op": "call", "function": "stock::count", "error": { "code": "TIMEOUT", "message": "no answer" } }
+    ] },
+    { "function": "keeper::silent" },
+    { "function": "keeper::silent", "name": "no bank", "payload": { "pay": true }, "fails": [
+      { "op": "call", "function": "bank::pay", "error": { "code": "TIMEOUT", "message": "no answer" } }
+    ] },
+    { "function": "keeper::job" },
+    { "function": "keeper::job", "name": "the engine starts again", "fails": [
+      { "op": "call", "function": "engine::workers::info", "error": { "restart": {} }, "times": 1 }
+    ] },
+    { "function": "keeper::who" },
+    { "function": "keeper::who", "name": "an observer", "caller": { "observer": {} } },
+    { "function": "keeper::names" },
+    { "function": "keeper::names", "name": "no worker", "mocks": [
+      { "type": "function", "function": "engine::workers::list", "response": { "result": { "workers": [] } } }
+    ] }
+  ]
+}

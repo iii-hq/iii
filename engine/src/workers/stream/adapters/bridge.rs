@@ -52,6 +52,11 @@ pub struct BridgeAdapter {
     bridge: Arc<IIIClient>,
 }
 
+fn bridge_error(context: &str, error: iii_sdk::Error) -> anyhow::Error {
+    let message = format!("{context}: {error}");
+    anyhow::Error::new(error).context(message)
+}
+
 impl BridgeAdapter {
     pub async fn new(bridge_url: String) -> anyhow::Result<Self> {
         tracing::info!(bridge_url = %bridge_url, "Connecting to bridge");
@@ -96,7 +101,7 @@ impl StreamAdapter for BridgeAdapter {
                 timeout_ms: None,
             })
             .await
-            .map_err(|e| anyhow::anyhow!("Failed to update value via bridge: {}", e))?;
+            .map_err(|e| bridge_error("Failed to update value via bridge", e))?;
 
         serde_json::from_value::<StreamUpdateResult>(result)
             .map_err(|e| anyhow::anyhow!("Failed to deserialize update result: {}", e))
@@ -124,7 +129,7 @@ impl StreamAdapter for BridgeAdapter {
                 timeout_ms: None,
             })
             .await
-            .map_err(|e| anyhow::anyhow!("Failed to publish event: {}", e))?;
+            .map_err(|e| bridge_error("Failed to publish event", e))?;
         Ok(())
     }
 
@@ -151,7 +156,7 @@ impl StreamAdapter for BridgeAdapter {
                 timeout_ms: None,
             })
             .await
-            .map_err(|e| anyhow::anyhow!("Failed to set value via bridge: {}", e))?;
+            .map_err(|e| bridge_error("Failed to set value via bridge", e))?;
 
         serde_json::from_value::<StreamSetResult>(result)
             .map_err(|e| anyhow::anyhow!("Failed to deserialize set result: {}", e))
@@ -178,7 +183,7 @@ impl StreamAdapter for BridgeAdapter {
                 timeout_ms: None,
             })
             .await
-            .map_err(|e| anyhow::anyhow!("Failed to get value via bridge: {}", e))?;
+            .map_err(|e| bridge_error("Failed to get value via bridge", e))?;
 
         serde_json::from_value::<Option<Value>>(result)
             .map_err(|e| anyhow::anyhow!("Failed to deserialize get result: {}", e))
@@ -205,7 +210,7 @@ impl StreamAdapter for BridgeAdapter {
                 timeout_ms: None,
             })
             .await
-            .map_err(|e| anyhow::anyhow!("Failed to delete value via bridge: {}", e))?;
+            .map_err(|e| bridge_error("Failed to delete value via bridge", e))?;
 
         serde_json::from_value::<StreamDeleteResult>(result)
             .map_err(|e| anyhow::anyhow!("Failed to deserialize delete result: {}", e))
@@ -227,7 +232,7 @@ impl StreamAdapter for BridgeAdapter {
                 timeout_ms: None,
             })
             .await
-            .map_err(|e| anyhow::anyhow!("Failed to get group via bridge: {}", e))?;
+            .map_err(|e| bridge_error("Failed to get group via bridge", e))?;
 
         serde_json::from_value::<Vec<Value>>(result)
             .map_err(|e| anyhow::anyhow!("Failed to deserialize get group result: {}", e))
@@ -247,7 +252,7 @@ impl StreamAdapter for BridgeAdapter {
                 timeout_ms: None,
             })
             .await
-            .map_err(|e| anyhow::anyhow!("Failed to list groups via bridge: {}", e))?;
+            .map_err(|e| bridge_error("Failed to list groups via bridge", e))?;
 
         serde_json::from_value::<Vec<String>>(result)
             .map_err(|e| anyhow::anyhow!("Failed to deserialize list groups result: {}", e))
@@ -290,6 +295,7 @@ impl StreamAdapter for BridgeAdapter {
                             Err(iii_sdk::Error::Remote {
                                 code: "DESERIALIZATION_ERROR".to_string(),
                                 message: format!("Failed to deserialize stream message: {}", e),
+                                details: None,
                                 stacktrace: None,
                             })
                         }

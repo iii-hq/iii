@@ -271,9 +271,36 @@ func TestUnmarshalRoundtrip(t *testing.T) {
 		}
 	})
 
+	t.Run("a registration with a bound is refused", func(t *testing.T) {
+		for _, bound := range []string{`"read-only"`, `{"grade":"declared","effects":{}}`, `null`} {
+			body := `{"type":"registerfunction","id":"notes::save","bound":` + bound + `}`
+			if _, err := UnmarshalMessage([]byte(body)); err == nil {
+				t.Errorf("UnmarshalMessage dropped the bound %s", bound)
+			}
+			if err := json.Unmarshal([]byte(body), new(RegisterFunctionMessage)); err == nil {
+				t.Errorf("json.Unmarshal dropped the bound %s", bound)
+			}
+		}
+	})
+
 	t.Run("unknown type errors", func(t *testing.T) {
 		if _, err := UnmarshalMessage([]byte(`{"type":"nope"}`)); err == nil {
 			t.Error("expected error for unknown message type")
 		}
 	})
+}
+
+func TestRegisterFunctionSendsEffectsOnlyWhenSet(t *testing.T) {
+	plain, err := json.Marshal(RegisterFunctionMessage{ID: "notes::save"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jsonEqual(t, plain, `{"id":"notes::save"}`)
+
+	effects := `{"list":[{"kind":"write","name":"notes:Notes"}],"grade":"confirmed","laws":["idempotent"]}`
+	withEffects, err := json.Marshal(RegisterFunctionMessage{ID: "notes::save", Effects: json.RawMessage(effects)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jsonEqual(t, withEffects, `{"id":"notes::save","effects":`+effects+`}`)
 }

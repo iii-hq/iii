@@ -92,6 +92,7 @@ impl ConfigurationAdapter for BridgeAdapter {
             .call(
                 "configuration::register",
                 ConfigurationRegisterInput {
+                    caller_worker_id: None,
                     id: entry.id.clone(),
                     name: entry.name.clone(),
                     description: entry.description.clone(),
@@ -162,6 +163,7 @@ impl ConfigurationAdapter for BridgeAdapter {
             "upgrade remote configuration authority: source-priority archival contract is unknown"
         );
         let raw = self.call("configuration::migrate", ConfigurationMigrateInput {
+            caller_worker_id: None,
             from_id: from_id.to_string(), to_id: to_id.to_string(),
         }).await.map_err(|e| anyhow::anyhow!("remote configuration::migrate failed; upgrade the remote engine if unavailable; no copy/delete fallback: {e}"))?;
         serde_json::from_value(raw).map_err(|e| anyhow::anyhow!("decode migration response: {e}"))
@@ -176,6 +178,7 @@ impl ConfigurationAdapter for BridgeAdapter {
                     flush: true,
                     id: id.to_string(),
                     value,
+                    caller_worker_id: None,
                 },
             )
             .await?;
@@ -205,6 +208,7 @@ impl ConfigurationAdapter for BridgeAdapter {
                 ConfigurationGetInput {
                     id: id.to_string(),
                     raw: true,
+                    caller_worker_id: None,
                 },
             )
             .await
@@ -277,6 +281,7 @@ impl ConfigurationAdapter for BridgeAdapter {
                     ConfigurationGetInput {
                         id: view.id.clone(),
                         raw: true,
+                        caller_worker_id: None,
                     },
                 )
                 .await
@@ -412,6 +417,7 @@ fn decode_relayed(mut payload: Value) -> serde_json::Result<ConfigurationEventDa
 /// local cache value is ever substituted.
 fn build_ensure_input(candidate: EnsureCandidate) -> ConfigurationEnsureInput {
     ConfigurationEnsureInput {
+        caller_worker_id: None,
         id: candidate.id,
         name: candidate.name,
         description: candidate.description,

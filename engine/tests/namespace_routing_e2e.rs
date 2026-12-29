@@ -380,6 +380,7 @@ async fn rbac_metadata_filters_see_the_function_from_the_requested_namespace() {
             handshake_timeout_ms: 10_000,
             idle_timeout_ms: 60_000,
             worker_name_conflict: Default::default(),
+            fx_sealed: false,
             allowed_origins: None,
             max_message_bytes: 64 * 1024 * 1024,
         }),
@@ -391,9 +392,12 @@ async fn rbac_metadata_filters_see_the_function_from_the_requested_namespace() {
         allow_function_registration: true,
         context: json!({}),
         function_registration_prefix: None,
+        fx_seal: None,
     }));
 
     let invoke = |namespace: Option<&str>| Message::InvokeFunction {
+        publication_id: None,
+        fx_context: None,
         invocation_id: Some(uuid::Uuid::new_v4()),
         function_id: "reports::render".to_string(),
         data: json!({}),

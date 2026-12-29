@@ -1,0 +1,8 @@
+iii: v1
+name: usual-pg
+language: typescript
+manifest: package.json
+description: What a usual worker does with a test Postgres, with two drivers, and statements that hide what they do.
+
+scripts:
+  start: node src/worker.ts

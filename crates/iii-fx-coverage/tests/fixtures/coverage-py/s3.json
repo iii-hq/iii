@@ -1,0 +1,1 @@
+{"last":{"main.py":[18,19,21,29,30,31,32]},"total":{"main.py":{"lines":24,"ran":18,"partly":[[19,"if kind == \"long\":"],[29,"for line in sys.stdin:"]],"not_run":[[20,"print(\"long\", file=sys.stderr)"],[25,"return \"not run\""],[33,"if len(sys.argv) > 99:"],[34,"never()"]]}}}

@@ -1,0 +1,118 @@
+{
+  "about": "Untrusted author: a configuration value the operator did not set (a package default) is the author's.",
+  "interface": {
+    "worker": "w",
+    "functions": [
+      {
+        "id": "w::f",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "read",
+            "name": "w:Fixed",
+            "place": {
+              "file": "/srv/fixed.txt"
+            },
+            "evidence": "seen"
+          }
+        ]
+      },
+      {
+        "id": "w::g",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "write",
+            "name": "w:Data",
+            "place": {
+              "folder": "/srv/CANARY-recorded",
+              "config": "data.dir",
+              "default": "data"
+            },
+            "evidence": "seen"
+          }
+        ]
+      },
+      {
+        "id": "w::h",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "read",
+            "name": "w:Notes",
+            "place": {
+              "folder": "/srv/CANARY-recorded",
+              "env": "NOTES_DIR"
+            },
+            "evidence": "seen"
+          }
+        ]
+      },
+      {
+        "id": "w::i",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "post",
+            "name": "w:Api",
+            "place": {
+              "host": "api.example",
+              "port": 443
+            },
+            "evidence": "seen"
+          }
+        ]
+      },
+      {
+        "id": "w::j",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "read",
+            "name": "w:Cache",
+            "place": {
+              "folder": "/srv/CANARY-recorded",
+              "env": "CACHE_DIR",
+              "default": "cache"
+            },
+            "evidence": "seen"
+          }
+        ]
+      }
+    ]
+  },
+  "ceiling": "self-declared",
+  "env": {
+    "NOTES_DIR": "/srv/notes",
+    "CACHE_DIR": "/srv/cache"
+  },
+  "config": {
+    "data": {
+      "dir": "/home/op/.aws"
+    }
+  },
+  "expected": {
+    "diagnostics": [
+      {
+        "code": "untrusted_path",
+        "function": "w::f",
+        "item": 0,
+        "effect": "w:Fixed"
+      },
+      {
+        "code": "untrusted_path",
+        "function": "w::g",
+        "item": 0,
+        "effect": "w:Data",
+        "key": {
+          "config": "data.dir"
+        }
+      }
+    ]
+  }
+}

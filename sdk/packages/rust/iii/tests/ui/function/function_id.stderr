@@ -1,0 +1,11 @@
+error: `function_id` is empty
+  --> tests/ui/function/function_id.rs:10:35
+   |
+10 | #[iii_sdk::function(function_id = "")]
+   |                                   ^^
+
+error: `function_id` takes a string literal
+  --> tests/ui/function/function_id.rs:17:35
+   |
+17 | #[iii_sdk::function(function_id = ID)]
+   |                                   ^^

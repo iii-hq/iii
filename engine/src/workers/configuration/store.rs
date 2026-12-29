@@ -12,127 +12,22 @@
 //! back to the adapter; writes update both atomically.
 
 use std::collections::HashMap;
-use std::env;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use jsonschema::Validator;
-use regex::Regex;
-use serde_json::{Map, Value};
+use serde_json::Value;
 use tokio::sync::{Mutex as TokioMutex, RwLock};
 
 use crate::workers::configuration::adapters::{
     AdapterEnsureOutcome, ConfigurationAdapter, EnsureCandidate, EnsureSupport, ExternalChange,
     RegisterKind, RegisterOutcome, SetOutcome,
 };
+pub(crate) use iii_engine_base::env_template::{expand_value, holds_placeholder};
+
 use crate::workers::configuration::structs::{
     ConfigurationEntry, ConfigurationMigrateResult, ConfigurationSchemaView, EnsureAction,
     MigrateAction,
 };
-
-/// Regex matching a single `${VAR}` / `${VAR:default}` reference. The class
-/// `[^}:]+` / `[^}]*` mirrors `EngineConfig::expand_env_vars`
-/// (`engine/src/workers/config.rs`) and the console's `env-template.ts`
-/// parser, so all three readers agree on the grammar.
-static ENV_VAR_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\$\{([^}:]+)(?::([^}]*))?\}").unwrap());
-
-/// Matches a string that is a single whole `${...}` placeholder (optionally
-/// padded by whitespace) and nothing else. Only such "lone" placeholders get
-/// scalar type-coercion after substitution — mirroring how an unquoted YAML
-/// scalar (`port: ${HTTP_PORT:3111}`) used to infer its type back when
-/// `config.yaml` expanded env vars on raw text *before* parsing. Mixed /
-/// embedded templates (surrounding text or multiple placeholders) stay strings.
-static LONE_PLACEHOLDER: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\s*\$\{[^}]*\}\s*$").unwrap());
-
-/// Non-panicking env-var substitution for one string. Mirrors the legacy
-/// worker CLI's `expand_env_vars`: on a missing
-/// var with no default, the var name is recorded in `missing` and the literal
-/// `${VAR}` is left in place so partial output stays usable. The engine-only
-/// `__III_ENGINE_VERSION__` sentinel default is honored (config.rs parity).
-///
-/// Unlike `EngineConfig::expand_env_vars` this NEVER panics — the configuration
-/// worker's read/boot paths must surface a missing var as a loggable error, not
-/// brick the engine.
-fn expand_leaf(s: &str, missing: &mut Vec<String>) -> String {
-    ENV_VAR_RE
-        .replace_all(s, |caps: &regex::Captures| {
-            let var_name = &caps[1];
-            let default_value = caps.get(2).map(|m| m.as_str());
-            match env::var(var_name) {
-                Ok(value) => value,
-                Err(_) => match default_value {
-                    Some("__III_ENGINE_VERSION__") => env!("CARGO_PKG_VERSION").to_string(),
-                    Some(default) => default.to_string(),
-                    None => {
-                        missing.push(var_name.to_string());
-                        caps[0].to_string()
-                    }
-                },
-            }
-        })
-        .to_string()
-}
-
-/// Expand one string leaf, coercing scalar types when the original is a lone
-/// `${...}` placeholder. The substituted text of a lone placeholder is
-/// re-parsed as a YAML 1.2 scalar (`serde_yaml`) so `"8080"`→`8080`,
-/// `"true"`→`true`, while bare words / `007` / `on`/`off` stay strings — the
-/// same type inference unquoted YAML applied to the legacy `config.yaml` reader.
-///
-/// IMPORTANT: keep this coercion in lock-step with the console's
-/// `coerceScalar` in
-/// `workers/console/web/.../schema-form/validate.ts`, or UI and engine will
-/// disagree about which env-driven values are valid.
-fn expand_string(s: &str, missing: &mut Vec<String>) -> Value {
-    let substituted = expand_leaf(s, missing);
-    if LONE_PLACEHOLDER.is_match(s) {
-        let trimmed = substituted.trim();
-        // `${X:}` (empty default) keeps an empty string; YAML would read "" as null.
-        if trimmed.is_empty() {
-            return Value::String(substituted);
-        }
-        if let Ok(parsed) = serde_yaml::from_str::<Value>(trimmed) {
-            return parsed;
-        }
-    }
-    Value::String(substituted)
-}
-
-/// Walk a JSON value, replacing every string leaf with its env-expanded +
-/// type-coerced form (`${VAR:default}` → process env or default). Maps and
-/// arrays are walked recursively; non-string scalars pass through unchanged.
-///
-/// Returns the expanded value plus the list of `${VAR}` references that had no
-/// env value and no default (deduplicated by occurrence order). A non-empty
-/// list means the value cannot be fully evaluated: read/boot callers must log
-/// an ERROR and skip loading rather than handing back a value still carrying
-/// literal `${VAR}` text.
-pub fn expand_value(v: &Value) -> (Value, Vec<String>) {
-    let mut missing: Vec<String> = Vec::new();
-    let expanded = expand_value_inner(v, &mut missing);
-    (expanded, missing)
-}
-
-fn expand_value_inner(v: &Value, missing: &mut Vec<String>) -> Value {
-    match v {
-        Value::String(s) => expand_string(s, missing),
-        Value::Array(items) => Value::Array(
-            items
-                .iter()
-                .map(|i| expand_value_inner(i, missing))
-                .collect(),
-        ),
-        Value::Object(map) => {
-            let mut out: Map<String, Value> = Map::with_capacity(map.len());
-            for (k, val) in map {
-                out.insert(k.clone(), expand_value_inner(val, missing));
-            }
-            Value::Object(out)
-        }
-        other => other.clone(),
-    }
-}
 
 /// Validate `value` against `schema`. Returns a list of human-readable
 /// error strings; an empty list means the value is valid.
@@ -574,6 +469,10 @@ impl ConfigurationStore {
         // Only a successful explicit save supersedes execution-time injection.
         if let Some(active) = self.runtime_values.write().await.remove(id) {
             outcome.old_value = Some(active);
+        } else {
+            // The adapter's copy can hold a value that `get` never gave: a file edit that the
+            // schema refused, or a newer value of the remote.
+            outcome.old_value = Some(entry.value);
         }
         self.entries
             .write()
@@ -1785,9 +1684,12 @@ mod tests {
         async fn register(&self, _entry: ConfigurationEntry) -> anyhow::Result<RegisterOutcome> {
             panic!("delegated ensure must never fall back to register");
         }
-        /// Initialization is not allowed to use unconditional set as an alternative write path.
-        async fn set(&self, _id: &str, _value: Value) -> anyhow::Result<SetOutcome> {
-            unreachable!()
+        /// A remote that held another value than the local mirror.
+        async fn set(&self, id: &str, value: Value) -> anyhow::Result<SetOutcome> {
+            Ok(SetOutcome {
+                entry: mk_entry(id, value),
+                old_value: Some(json!({ "port": 1 })),
+            })
         }
         /// Model an empty local mirror without supplying authority for the remote seed decision.
         async fn get(&self, _id: &str) -> anyhow::Result<Option<ConfigurationEntry>> {
@@ -1817,6 +1719,22 @@ mod tests {
             value,
             metadata: None,
         }
+    }
+
+    /// `set` answers with the value that `get` gave, never with one that only the remote holds.
+    #[tokio::test]
+    async fn a_delegated_set_answers_with_the_value_of_get() {
+        let reply = mk_entry("demo", json!({ "port": 5000 }));
+        let adapter = RecordingDelegatedAdapter::new(reply, EnsureAction::Preserved);
+        let store = ConfigurationStore::new(adapter as Arc<dyn ConfigurationAdapter>);
+        let schema = any_object_schema();
+        store
+            .ensure("demo".into(), "d".into(), "".into(), schema, None, None)
+            .await
+            .unwrap();
+        let written = store.set("demo", json!({ "port": 6000 })).await.unwrap();
+        assert_eq!(written.old_value, Some(json!({ "port": 5000 })));
+        assert_eq!(written.entry.value, json!({ "port": 6000 }));
     }
 
     /// Preserve the remote decision even when the local cache contains a conflicting stale value.

@@ -1,0 +1,32 @@
+{
+  "description": "Invocation error transport. A missing details field stays absent on re-encode. A present JSON object, including an empty one, travels unchanged. Details are data for the caller, not authority.",
+  "cases": [
+    {
+      "name": "legacy error without details",
+      "error": {"code": "FORBIDDEN", "message": "not allowed"}
+    },
+    {
+      "name": "explicit empty details object",
+      "error": {"code": "WORKER_ERROR", "message": "no further information", "details": {}}
+    },
+    {
+      "name": "structured refusal with a nested object and an ordered path",
+      "error": {
+        "code": "FX_DENIED",
+        "message": "write not allowed",
+        "stacktrace": "example trace",
+        "details": {
+          "function_id": "orders::create",
+          "tier": "read-only",
+          "tier_from": {"worker": "support"},
+          "missing": [{"kind": "write", "name": "orders:Orders"}],
+          "grade_required": "declared",
+          "grade_found": "declared",
+          "path": ["support::run", "orders::create"],
+          "change": "allow write orders:Orders",
+          "graph_version": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+        }
+      }
+    }
+  ]
+}

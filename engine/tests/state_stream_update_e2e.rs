@@ -6,7 +6,7 @@
 // op-batch interleaving, error plumbing into `StreamUpdateResult`). The
 // in-batch nested-merge mechanics — auto-create intermediates, replace
 // non-object intermediates, validation rejections — are covered by
-// the unit tests in `engine/src/update_ops.rs`.
+// the unit tests in `engine/base/src/update_ops.rs`.
 
 use serde_json::json;
 

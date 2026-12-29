@@ -1,0 +1,66 @@
+{
+  "worker": "notes-py",
+  "source": {
+    "cases.json": "sha256:e6d32b55e2a16561e2ad6584191cf4f4ec6b001de91bd0a11801706a73db2cfa",
+    "iii.worker.yaml": "sha256:9ee96437802df720ef1280e05db87e7993a7dcda42a78efd62778f5b83bb0e32",
+    "main.py": "sha256:c517d16d007df81a849c40db40a6e2a7c9a509eadf49b827534faf8758df9d4c",
+    "requirements.txt": "sha256:89ec4c1ef84ce8b1d37c84c931b8f36b820fd7f8310fd5b82e858308a4b3e324"
+  },
+  "build": {},
+  "functions": [
+    {
+      "id": "notes-py::get",
+      "description": null,
+      "request": null,
+      "response": null,
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "read",
+          "name": "notes-py:Files",
+          "place": {
+            "folder": "/work/files"
+          },
+          "evidence": "ran"
+        }
+      ]
+    },
+    {
+      "id": "notes-py::put",
+      "description": null,
+      "request": null,
+      "response": null,
+      "grade": "confirmed",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "write",
+          "name": "notes-py:Files",
+          "place": {
+            "folder": "/work/files"
+          },
+          "evidence": "seen"
+        }
+      ]
+    },
+    {
+      "id": "notes-py::size",
+      "description": null,
+      "request": null,
+      "response": null,
+      "grade": "declared",
+      "laws": [],
+      "effects": [
+        {
+          "kind": "read",
+          "name": "notes-py:Files",
+          "place": {
+            "folder": "/work/files"
+          },
+          "evidence": "ran"
+        }
+      ]
+    }
+  ]
+}

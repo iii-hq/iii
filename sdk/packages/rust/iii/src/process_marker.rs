@@ -15,8 +15,8 @@ pub(crate) struct Marker(pub(crate) Option<PathBuf>);
 
 impl Marker {
     pub(crate) fn announce(url: &str, name: Option<&str>) -> Self {
-        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
-        Self(home.and_then(|home| write(&PathBuf::from(home).join(".iii").join("run"), url, name)))
+        let home = home_dir(|name| std::env::var_os(name));
+        Self(home.and_then(|home| write(&home.join(".iii").join("run"), url, name)))
     }
 }
 
@@ -26,6 +26,15 @@ impl Drop for Marker {
             let _ = std::fs::remove_file(path);
         }
     }
+}
+
+/// The variable is the one of the other SDKs and of `iii ps`: on Windows they do not read `HOME`. An
+/// empty or relative value is no home: the marker would go under the current folder.
+fn home_dir(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let name = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    var(name)
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
 }
 
 static ANNOUNCED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -52,6 +61,29 @@ fn write(dir: &std::path::Path, url: &str, name: Option<&str>) -> Option<PathBuf
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_home_that_is_not_an_absolute_path_is_no_home() {
+        let home = |vars: &[(&str, &str)]| {
+            super::home_dir(|name| {
+                let (_, value) = vars.iter().find(|(var, _)| *var == name)?;
+                Some((*value).into())
+            })
+        };
+        let absolute = std::env::temp_dir();
+        let absolute = absolute.to_str().unwrap();
+        let (own, other) = match cfg!(windows) {
+            true => ("USERPROFILE", "HOME"),
+            false => ("HOME", "USERPROFILE"),
+        };
+        for bad in ["", "relative/home"] {
+            assert_eq!(home(&[(own, bad)]), None, "{bad:?}");
+            assert_eq!(home(&[(own, bad), (other, absolute)]), None, "{bad:?}");
+        }
+        assert_eq!(home(&[(other, absolute)]), None);
+        assert_eq!(home(&[(own, absolute)]), Some(absolute.into()));
+        assert_eq!(home(&[]), None);
+    }
+
     #[test]
     fn a_marker_names_this_process_until_it_is_dropped() {
         let dir = std::env::temp_dir().join(format!("iii-marker-{}", uuid::Uuid::new_v4()));

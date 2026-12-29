@@ -18,20 +18,19 @@ for is refused with `ObserveRejection` and `UNKNOWN_DB`, and the refused observe
 `onObservationMatch` files an observer under the keys of its database, table and operation, and
 gives each change the keys it is: `db|table|op`, with `*` in place of a table or an operation the
 observer does not name. It selects the observers of a change; it cannot change the call. Before the
-worker builds a change, `isObserved(call)` answers whether an observer is filed under one of its
-keys.
+worker builds a change, `isObserved(id, call)` on the client answers whether an observer is filed
+under one of its keys.
+
+The example is the worker `database`. The id `database::on-row-changed` has a `-`, so the definition
+gives it as `function_id`.
 
 To observe this function from another worker, see [Observers](../using-iii/observers).
 
 <Tabs>
   <Tab title="Node / TypeScript">
     ```typescript
-    import { ObserveRejection, registerWorker } from "iii-sdk";
+    import { fn, ObserveRejection, registerWorker } from "iii-sdk";
     import { Client, Pool } from "pg";
-
-    const url = process.env.III_URL;
-    if (!url) throw new Error("III_URL must be set");
-    const worker = registerWorker(url, { namespace: "orders" });
 
     type RowChangedArgs = {
       db: string;
@@ -47,7 +46,7 @@ To observe this function from another worker, see [Observers](../using-iii/obser
     };
 
     const argsSchema = {
-      type: "object",
+      type: "object" as const,
       additionalProperties: false,
       required: ["db"],
       properties: {
@@ -58,7 +57,7 @@ To observe this function from another worker, see [Observers](../using-iii/obser
     };
 
     const changeSchema = {
-      type: "object",
+      type: "object" as const,
       required: ["db", "table", "op", "row"],
       properties: {
         db: { type: "string" },
@@ -86,13 +85,17 @@ To observe this function from another worker, see [Observers](../using-iii/obser
       return rows.map((row) => row.tablename);
     }
 
-    const rowChanged = worker
-      .registerFunction("database::on-row-changed", (change: RowChange) => change, {
-        request_format: changeSchema,
-        response_format: changeSchema,
-        args_format: argsSchema,
-        private: true,
-      })
+    function onRowChanged(change: RowChange) {
+      return change;
+    }
+
+    fn(onRowChanged, {
+      function_id: "database::on-row-changed",
+      request_format: changeSchema,
+      response_format: changeSchema,
+      args_format: argsSchema,
+      private: true,
+    })
       .onObserverAdded(async (obs) => {
         const { db, table } = obs.args as RowChangedArgs;
         const pool = pools.get(db);
@@ -135,13 +138,17 @@ To observe this function from another worker, see [Observers](../using-iii/obser
           ),
       });
 
+    const url = process.env.III_URL;
+    if (!url) throw new Error("III_URL must be set");
+    const worker = registerWorker(url, { workerName: "database" });
+
     // each notification of the database becomes a call, when an observer wants it
     const listener = new Client({ connectionString: process.env.PRIMARY_DATABASE_URL });
     await listener.connect();
     await listener.query("LISTEN iii_row_changed");
     listener.on("notification", async (notification) => {
       const change = JSON.parse(notification.payload ?? "{}") as RowChange;
-      if (!rowChanged.isObserved({ input: change })) return;
+      if (!worker.isObserved("database::on-row-changed", { input: change })) return;
       await worker.call({ function_id: "database::on-row-changed", payload: change });
     });
     ```
@@ -155,11 +162,11 @@ To observe this function from another worker, see [Observers](../using-iii/obser
 
     import psycopg
 
-    from iii import InitOptions, ObserveRejection, register_worker
+    from iii import InitOptions, ObserveRejection, fn, register_worker
 
     worker = register_worker(
         os.environ.get("III_URL"),
-        InitOptions(worker_name="database-worker", namespace="orders"),
+        InitOptions(worker_name="database"),
     )
 
     ROW_CHANGED_ARGS = {
@@ -208,7 +215,7 @@ To observe this function from another worker, see [Observers](../using-iii/obser
         return [row[0] for row in rows]
 
 
-    # set by id, before the function is registered, so the hooks run for every observer
+    # set by id, before the function is defined, so the hooks run for every observer
     @worker.on_observer_added("database::on-row-changed")
     def install(obs):
         db, table = obs.args["db"], obs.args.get("table")
@@ -256,14 +263,16 @@ To observe this function from another worker, see [Observers](../using-iii/obser
         ],
     )
 
-    row_changed = worker.register_function(
-        "database::on-row-changed",
-        lambda change: change,
+    # defined after the hooks, so no observer is active before them; the client registers it at once
+    @fn(
+        function_id="database::on-row-changed",
         request_format=ROW_CHANGE,
         response_format=ROW_CHANGE,
         args_format=ROW_CHANGED_ARGS,
         private=True,
     )
+    def on_row_changed(change):
+        return change
 
     # each notification of the database becomes a call, when an observer wants it
     listener = psycopg.connect(os.environ["PRIMARY_DATABASE_URL"], autocommit=True)
@@ -273,7 +282,7 @@ To observe this function from another worker, see [Observers](../using-iii/obser
     def on_notifications() -> None:
         for notification in listener.notifies():
             change = json.loads(notification.payload)
-            if not row_changed.is_observed({"input": change}):
+            if not worker.is_observed("database::on-row-changed", {"input": change}):
                 continue
             worker.call({"function_id": "database::on-row-changed", "payload": change})
 
@@ -290,22 +299,13 @@ To observe this function from another worker, see [Observers](../using-iii/obser
     use iii_sdk::protocol::CallRequest;
     use iii_sdk::{
         register_worker, AddedHook, Call, Error, InitOptions, Keys, Match, ObserveRejection,
-        Observer, RegisterFunction, RemovedHook,
+        Observer, RemovedHook,
     };
     use schemars::JsonSchema;
     use serde::{Deserialize, Serialize};
     use serde_json::Value;
     use sqlx::postgres::{PgListener, PgPool};
     use tokio::sync::Mutex;
-
-    let url = std::env::var("III_URL").expect("III_URL must be set");
-    let worker = register_worker(
-        &url,
-        InitOptions {
-            namespace: Some("orders".into()),
-            ..Default::default()
-        },
-    );
 
     #[derive(Deserialize, JsonSchema)]
     struct RowChangedArgs {
@@ -320,6 +320,15 @@ To observe this function from another worker, see [Observers](../using-iii/obser
         table: String,
         op: String,
         row: Value,
+    }
+
+    #[iii_sdk::function(
+        function_id = "database::on-row-changed",
+        args_format = RowChangedArgs,
+        private
+    )]
+    fn on_row_changed(change: RowChange) -> Result<RowChange, Error> {
+        Ok(change)
     }
 
     fn row_key(db: &str, table: &str, op: &str) -> String {
@@ -441,18 +450,19 @@ To observe this function from another worker, see [Observers](../using-iii/obser
         holds: Arc::new(Mutex::new(HashMap::new())),
     };
 
-    // set by id, before the function is registered, so the hooks run for every observer
+    // the client registers the function when it is made
+    let url = std::env::var("III_URL").expect("III_URL must be set");
+    let worker = register_worker(
+        &url,
+        InitOptions::default(),
+    );
+
+    // set by id after `#[iii_sdk::function]` registered the function: for an observer that is
+    // already active, the SDK runs the added hook late and logs a warning
     worker.on_observer_added_for("database::on-row-changed", capture.clone());
     worker.on_observer_removed_for("database::on-row-changed", capture.clone());
     // an observer gets the changes of its database, table and operation
     worker.on_observation_match_for("database::on-row-changed", Match::keys(observer_keys, call_keys));
-
-    let row_changed = worker.register_function(
-        "database::on-row-changed",
-        RegisterFunction::new(|change: RowChange| Ok::<_, Error>(change))
-            .args_format::<RowChangedArgs>()
-            .private(),
-    );
 
     // each notification of the database becomes a call, when an observer wants it
     let mut listener = PgListener::connect(&std::env::var("PRIMARY_DATABASE_URL")?).await?;
@@ -464,7 +474,7 @@ To observe this function from another worker, see [Observers](../using-iii/obser
             input,
             ..Call::default()
         };
-        if !row_changed.is_observed_for(&call) {
+        if !worker.is_observed_for("database::on-row-changed", &call) {
             continue;
         }
         worker
@@ -528,9 +538,14 @@ To observe this function from another worker, see [Observers](../using-iii/obser
         return pgx.CollectRows(rows, pgx.RowTo[string])
     }
 
+    var _ = iii.Fn(iii.Identity, iii.RegisterFunctionOptions{
+        FunctionID: "database::on-row-changed",
+        ArgsFormat: rowChangedArgsSchema,
+        Private:    true,
+    })
+
     func main() {
         ctx := context.Background()
-        worker := iii.RegisterWorker(os.Getenv("III_URL"), iii.WithNamespace("orders"))
 
         primary, err := pgx.Connect(ctx, os.Getenv("PRIMARY_DATABASE_URL"))
         if err != nil {
@@ -542,7 +557,13 @@ To observe this function from another worker, see [Observers](../using-iii/obser
         var mu sync.Mutex
         holds := map[string]int{}
 
-        // set by id, before the function is registered, so the hooks run for every observer
+        // the client registers the function when it is made
+        worker := iii.RegisterWorker(os.Getenv("III_URL"),
+            iii.WithName("database"),
+        )
+
+        // set by id after `iii.Fn` registered the function: for an observer that is already active, the
+        // SDK runs the added hook late and logs a warning
         worker.OnObserverAddedFor("database::on-row-changed", func(ctx context.Context, obs *iii.Observer) error {
             var args rowChangedArgs
             if err := obs.DecodeArgs(&args); err != nil {
@@ -634,12 +655,6 @@ To observe this function from another worker, see [Observers](../using-iii/obser
             },
         ))
 
-        rowChanged, err := worker.RegisterFunction("database::on-row-changed", iii.Identity,
-            iii.FunctionOptions{ArgsFormat: rowChangedArgsSchema, Private: true})
-        if err != nil {
-            log.Fatal(err)
-        }
-
         // each notification of the database becomes a call, when an observer wants it
         if _, err := primary.Exec(ctx, "LISTEN iii_row_changed"); err != nil {
             log.Fatal(err)
@@ -654,7 +669,7 @@ To observe this function from another worker, see [Observers](../using-iii/obser
                 continue
             }
             payload, _ := json.Marshal(change)
-            if !rowChanged.IsObservedFor(&iii.Call{Input: payload}) {
+            if !worker.IsObservedFor("database::on-row-changed", &iii.Call{Input: payload}) {
                 continue
             }
             worker.Call(ctx, iii.CallRequest{FunctionID: "database::on-row-changed", Payload: payload})

@@ -82,7 +82,7 @@ impl ShutdownSignal {
             // its own process group precisely so it is not signalled with
             // us, would keep serving on its port with nobody owning it.
             let mut hung_up = signal(SignalKind::hangup()).map_err(signal_error)?;
-            tokio::spawn(async move {
+            iii_compose_base::task::spawn(async move {
                 loop {
                     let exit_code = tokio::select! {
                         Some(()) = interrupted.recv() => 130,
@@ -100,7 +100,7 @@ impl ShutdownSignal {
             // returns, rather than waiting for an async `ctrl_c()` future to
             // receive its first poll.
             let mut interrupted = tokio::signal::windows::ctrl_c().map_err(signal_error)?;
-            tokio::spawn(async move {
+            iii_compose_base::task::spawn(async move {
                 while interrupted.recv().await.is_some() {
                     request_shutdown(&sender, 130);
                 }
@@ -108,7 +108,7 @@ impl ShutdownSignal {
         }
 
         #[cfg(not(any(unix, windows)))]
-        tokio::spawn(async move {
+        iii_compose_base::task::spawn(async move {
             while tokio::signal::ctrl_c().await.is_ok() {
                 request_shutdown(&sender, 130);
             }

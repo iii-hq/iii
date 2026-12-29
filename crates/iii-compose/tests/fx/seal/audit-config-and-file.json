@@ -1,0 +1,34 @@
+{
+  "about": "The real audit worker.",
+  "interface_file": "../audit/interface.json",
+  "config": {
+    "log_service": {
+      "url": "https://logs.audit.example"
+    }
+  },
+  "expected": {
+    "seal": {
+      "network": [
+        {
+          "host": "100.96.0.1",
+          "port": 49134
+        },
+        {
+          "host": "logs.audit.example",
+          "port": 443
+        }
+      ],
+      "mounts": [
+        {
+          "host_path": "/work/audit.log",
+          "guest_path": "/work/audit.log",
+          "kind": "file",
+          "read_only": false
+        }
+      ],
+      "digest": "sha256:ed6c0280a651f5097d82cb9b6f1344fc8f268c3a0e6f60b46f48019766520639",
+      "source": "interface",
+      "notes": []
+    }
+  }
+}

@@ -72,9 +72,32 @@ pub async fn hosted_worker(mock: &MockEngine) -> IIIClient {
     .await;
     mock.send_to_client(json!({
         "type": "workerregistered", "worker_id": "w-1",
-        "features": ["observe.v1", "observe.v2", "local-dispatch.v1"]
+        "features": ["observe.v1", "observe.v2", "local-dispatch.v1", "fx.context.v1",
+                     "fx.function-policy.v1", "fx.publication.v1"]
     }));
     iii
+}
+
+/// The `publication_id` of `id`'s registration.
+async fn publication_id(mock: &MockEngine, id: &str) -> String {
+    let registered = |f: &Value| f["type"] == "registerfunction" && f["id"] == id;
+    let frames = mock.wait_for(|m| m.iter().any(registered), WAIT).await;
+    let frame = frames.iter().find(|f| registered(f));
+    let token = frame.and_then(|f| f["publication_id"].as_str());
+    token
+        .unwrap_or_else(|| panic!("{id} has no publication_id"))
+        .to_string()
+}
+
+/// Has the engine confirm the function `id`, and returns the
+/// `publication_id` that its deliveries carry.
+pub async fn confirm(mock: &MockEngine, id: &str) -> String {
+    let publication_id = publication_id(mock, id).await;
+    mock.send_to_client(json!({
+        "type": "functionregistered", "id": id, "namespace": "default", "revision": 1,
+        "local_dispatch": true, "observers": [], "publication_id": publication_id
+    }));
+    publication_id
 }
 
 /// Registers `id` with `registration` and has the engine confirm it, with
@@ -94,17 +117,11 @@ pub async fn host_with(
 ) {
     let observed = observers.as_array().is_some_and(|o| !o.is_empty());
     let function = iii.register_function(id, registration);
-    mock.wait_for(
-        |m| {
-            m.iter()
-                .any(|f| f["type"] == "registerfunction" && f["id"] == id)
-        },
-        WAIT,
-    )
-    .await;
+    let publication_id = publication_id(mock, id).await;
     mock.send_to_client(json!({
         "type": "functionregistered", "id": id, "namespace": "default",
-        "revision": 1, "local_dispatch": true, "observers": observers
+        "revision": 1, "local_dispatch": true, "observers": observers,
+        "publication_id": publication_id
     }));
     let deadline = tokio::time::Instant::now() + WAIT;
     while !(function.local_dispatch_active() && function.is_observed() == observed) {
@@ -135,11 +152,17 @@ pub async fn call_routed_in(
         "type": "invokefunction", "invocation_id": invocation_id,
         "function_id": id, "data": data, "traceparent": traceparent
     }));
+    answer_to(mock, invocation_id).await
+}
+
+/// The answer (the `invocationresult`) to `invocation_id`; panics when none
+/// comes.
+pub async fn answer_to(mock: &MockEngine, invocation_id: &str) -> Value {
     let answered =
         |f: &Value| f["type"] == "invocationresult" && f["invocation_id"] == invocation_id;
     mock.wait_for(|m| m.iter().any(answered), WAIT)
         .await
         .into_iter()
         .find(answered)
-        .unwrap_or_else(|| panic!("{id} never answered {invocation_id}"))
+        .unwrap_or_else(|| panic!("no answer to {invocation_id}"))
 }

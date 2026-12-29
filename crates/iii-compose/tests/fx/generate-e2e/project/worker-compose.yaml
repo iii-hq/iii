@@ -1,0 +1,20 @@
+# The two callers of `state` on the host.
+# STATE_DIR: the `state` folder of iii-hq/workers `feat/effects`, with its build
+# at `$STATE_DIR/state`. The test sets it.
+stop_timeout: 10s
+startup_timeout: 120s
+containers:
+  state:
+    worker: path://${STATE_DIR}
+    scripts:
+      run: ./state
+  orders-a:
+    worker: path://./workers/orders-a
+    start_after: [state]
+    scripts:
+      build: ""
+  orders-b:
+    worker: path://./workers/orders-b
+    start_after: [state]
+    scripts:
+      build: ""

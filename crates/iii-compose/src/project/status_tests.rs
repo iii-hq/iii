@@ -49,6 +49,7 @@ impl ProjectFixture {
                     children: BTreeMap::new(),
                     state,
                     restarts: RestartBookkeeping::default(),
+                    unapplied: Default::default(),
                 }),
                 shutdown: crate::shutdown::ShutdownController::default(),
             },
@@ -63,9 +64,10 @@ fn record(status: ChildStatus) -> ChildRecord {
 
 fn registered_child(inner: &mut Inner) -> watch::Sender<Option<ExitStatus>> {
     let (exit, receiver) = watch::channel(None);
-    inner
-        .children
-        .insert("app".into(), Supervised::with_test_exit(PID, receiver));
+    inner.children.insert(
+        "app".into(),
+        Supervised::with_test_exit(PID, receiver).into(),
+    );
     inner
         .state
         .containers

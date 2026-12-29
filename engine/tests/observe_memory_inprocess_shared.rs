@@ -277,7 +277,10 @@ async fn round(engine: &Arc<Engine>, gate: &Gate, n: usize, input: &Value) -> Sa
     gate.left.store(0, Ordering::SeqCst);
     settle().await;
     let (bytes, blocks, allocs) = counters();
-    engine.call(SOURCE, input).await.expect("source call");
+    engine
+        .call(iii::engine::Cause::unknown(), SOURCE, input)
+        .await
+        .expect("source call");
     wait_for("the targets to hold", || {
         gate.entered.load(Ordering::SeqCst) == n
     })

@@ -1,0 +1,9 @@
+{
+  "name": "tunnel",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "iii-sdk": "0.28.0-alpha.3",
+    "ssh2": "1.17.0"
+  }
+}
