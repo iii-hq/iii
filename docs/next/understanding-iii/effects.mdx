@@ -78,7 +78,8 @@ can refuse to start the worker.
 A call to another worker needs nothing extra when its function id is fixed in the code: the check
 reads it there. What a function does without such a call, such as a request to a payment provider or
 a query to a database, gets a type in the code that names it. The check compares the name with what
-it saw. It sees the connection to a database, not the SQL that goes through it.
+it saw. With a test Postgres in `cases.json`, it sees the tables that a query uses. For another
+database it sees only the connection or the file, and not the SQL.
 
 ## Grades: how much of it is proven
 
