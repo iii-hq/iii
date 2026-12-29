@@ -568,7 +568,7 @@ async fn run(
             }
             cli::telemetry::install_compose_reporter();
             iii_compose::set_host_version(iii_engine_base::version::current());
-            iii_compose::engine_update::set_release_source(cli::engine_release::GithubReleases);
+            iii_compose::engine_update::set_release_source(cli::releases::RegistryReleases);
             #[cfg(unix)]
             if let Ok(exe) = std::env::current_exe() {
                 iii_compose::process::reaper::set_program(exe, Vec::new());
@@ -593,6 +593,7 @@ async fn run(
                 cli::update::print_targets();
                 std::process::exit(0);
             }
+            iii_registry::set_host_version(iii_engine_base::version::current());
             let exit_code = cli::handle_update(target.as_deref()).await;
             std::process::exit(exit_code);
         }

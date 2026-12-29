@@ -39,7 +39,7 @@ pub use record::{GuardLaunch, Supervision};
 pub use check::{EngineCheck, WorkerCheck, WorkerStatus};
 pub(crate) use check::{LatestReleases, check as engine_check};
 pub use guard::{ENV as GUARD_ENV, requested as guard_requested, run as run_guard};
-pub use release::{EngineRelease, ReleaseAsset, ReleaseError, ReleaseSource, set_release_source};
+pub use release::{EngineRelease, ReleaseArchive, ReleaseError, ReleaseSource, set_release_source};
 pub(crate) use restart::after_serve;
 pub use restart::{note_forced_exit, note_user_stop, release_stop_signals};
 pub(crate) use trial::{

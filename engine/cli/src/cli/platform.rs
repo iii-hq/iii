@@ -6,9 +6,6 @@
 
 use std::path::PathBuf;
 
-use super::error::RegistryError;
-use super::registry::BinarySpec;
-
 /// Returns the current platform's target triple for asset lookup.
 ///
 /// Linux x86_64 prefers musl for maximum portability.
@@ -60,7 +57,7 @@ pub fn archive_extension() -> &'static str {
     }
 }
 
-/// Constructs the expected asset filename for a binary on the current platform.
+/// The filename of a binary's release archive for the current platform.
 /// e.g., "iii-cloud-aarch64-apple-darwin.tar.gz"
 pub fn asset_name(binary_name: &str) -> String {
     format!(
@@ -133,29 +130,8 @@ pub fn state_file_path() -> PathBuf {
     data_dir().join("state.json")
 }
 
-/// Checks whether the current platform is supported by the given binary.
-/// Returns Ok(()) if supported, or an error with a helpful message if not.
-pub fn check_platform_support(spec: &BinarySpec) -> Result<(), RegistryError> {
-    let target = current_target();
-    if spec.supported_targets.contains(&target) {
-        Ok(())
-    } else {
-        let supported = spec
-            .supported_targets
-            .iter()
-            .map(|t| format_target_human(t))
-            .collect::<Vec<_>>()
-            .join(", ");
-        Err(RegistryError::UnsupportedPlatform {
-            binary: spec.name.to_string(),
-            platform: format_target_human(target),
-            supported,
-        })
-    }
-}
-
 /// Formats a target triple into a human-readable string.
-fn format_target_human(target: &str) -> String {
+pub fn format_target_human(target: &str) -> String {
     match target {
         "aarch64-apple-darwin" => "macOS (Apple Silicon)".to_string(),
         "x86_64-apple-darwin" => "macOS (Intel)".to_string(),
@@ -186,13 +162,6 @@ fn format_target_human(target: &str) -> String {
 /// it manages that specific file regardless of what's on PATH.
 pub fn find_existing_binary(binary_name: &str) -> Option<PathBuf> {
     iii_engine_base::bin_resolve::find_existing_binary(binary_name)
-}
-
-/// Constructs the expected checksum asset filename for a binary.
-/// e.g., "iii-cloud-aarch64-apple-darwin.sha256"
-/// Note: taiki-e produces checksums as separate assets WITHOUT the archive extension.
-pub fn checksum_asset_name(binary_name: &str) -> String {
-    format!("{}-{}.sha256", binary_name, current_target())
 }
 
 /// Ensures the storage directories exist.
@@ -310,11 +279,6 @@ mod tests {
     fn test_binary_path_format() {
         let path = binary_path("iii-cloud").unwrap();
         assert!(path.to_str().unwrap().contains("iii-cloud"));
-    }
-
-    #[test]
-    fn test_platform_support_check() {
-        assert!(check_platform_support(&crate::cli::registry::SELF_SPEC).is_ok());
     }
 
     #[cfg(not(target_os = "windows"))]

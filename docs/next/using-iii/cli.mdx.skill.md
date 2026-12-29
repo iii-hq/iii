@@ -132,8 +132,10 @@ An organization publishes its private workers with a separate CLI, `registry`. S
 
 ## Updating iii
 
-`iii update` updates iii. Worker package versions are pinned
-inside `worker-compose.yaml`; update one with `compose::update`:
+`iii update` installs the latest stable iii from the iii registry, the release its installer
+installs, after checking the download against the SHA-256 the registry recorded. It needs no token.
+
+Worker package versions are pinned inside `worker-compose.yaml`; update one with `compose::update`:
 
 ```bash
 iii call -n dev compose::update worker=state@latest

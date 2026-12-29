@@ -13,7 +13,7 @@ use std::{
 };
 
 use super::{
-    ENGINE_CONTAINER, Management, ReleaseAsset, WorkerCheck, WorkerStatus,
+    ENGINE_CONTAINER, Management, ReleaseArchive, WorkerCheck, WorkerStatus,
     check::{lookup, owner_for, unavailable, workers_on},
     current_version, parse_version, phase,
     record::{self, Locked, Paths, Phase, Record, WorkerMove},
@@ -34,8 +34,7 @@ pub(crate) struct Accepted {
     owner: PathBuf,
     from: String,
     to: String,
-    archive: ReleaseAsset,
-    checksum: ReleaseAsset,
+    archive: ReleaseArchive,
     exe_path: PathBuf,
     argv: Vec<String>,
     /// Where the daemon runs, and where the restart starts it again: a relative `-f` in `argv`
@@ -109,12 +108,9 @@ pub(crate) async fn accept(
     if let Some(refused) = refusal(&from, &release.version, true) {
         return Err(refused);
     }
-    let (Some(archive), Some(checksum)) = (release.archive, release.checksum) else {
+    let Some(archive) = release.archive else {
         return Err(ComposeError::EngineReleaseUnavailable {
-            reason: format!(
-                "iii {} has no build with a checksum for this machine",
-                release.version
-            ),
+            reason: format!("iii {} has no build for this machine", release.version),
         });
     };
 
@@ -135,7 +131,6 @@ pub(crate) async fn accept(
         from,
         to: release.version,
         archive,
-        checksum,
         exe_path,
         argv,
         cwd,
@@ -358,12 +353,10 @@ async fn prepare(operation: &Arc<Operation>, accepted: &Accepted, paths: &Paths)
             format!("Checking the SHA-256 of {}", accepted.archive.name),
         )
         .await;
-    source
-        .verify(&accepted.archive.name, &accepted.checksum, &archive)
-        .await
-        .map_err(failed)?;
+    let published = accepted.archive.clone();
     let new_binary = paths.new_binary();
     blocking(move || {
+        published.verify(&archive).map_err(failed)?;
         let binary = source.extract(&archive).map_err(failed)?;
         install_staged(&new_binary, &binary)
     })
@@ -611,11 +604,13 @@ async fn states(daemon: &Daemon, file: &Path) -> Result<BTreeMap<String, String>
         .collect())
 }
 
-/// Downloads the release archive, its bytes reported as `downloading` events for `iii`.
+/// Downloads the release archive, its bytes reported as `downloading` events for `iii`. A
+/// cancelled operation drops the download at once: it may otherwise hold every project's
+/// mutation lock for minutes.
 async fn download(
     operation: &Arc<Operation>,
     source: &dyn release::ReleaseSource,
-    archive: &ReleaseAsset,
+    archive: &ReleaseArchive,
 ) -> Result<Vec<u8>> {
     let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
     let fetch = async move {
@@ -638,7 +633,16 @@ async fn download(
                 .await;
         }
     };
-    let ((fetched, mut report), ()) = tokio::join!(fetch, forward);
+    let mut cancellation = operation.cancellation();
+    let (fetched, mut report) = tokio::select! {
+        biased;
+        _ = cancellation.wait_for(|cancelled| *cancelled) => {
+            return Err(ComposeError::OperationCancelled {
+                operation_id: operation.id().to_string(),
+            });
+        }
+        (fetched, ()) = async { tokio::join!(fetch, forward) } => fetched,
+    };
     let bytes = fetched.map_err(failed)?;
     let length = bytes.len() as u64;
     if report.finish(length) {
@@ -754,6 +758,62 @@ fn output_file(fd: u32) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A source whose download reports a first byte and then never ends.
+    struct Stalled(tokio::sync::Notify);
+
+    impl release::ReleaseSource for Stalled {
+        fn release<'a>(
+            &'a self,
+            _: Option<&'a str>,
+        ) -> release::ReleaseFuture<'a, release::EngineRelease> {
+            unreachable!("only downloads")
+        }
+
+        fn download<'a>(
+            &'a self,
+            _: &'a ReleaseArchive,
+            progress: &'a mut (dyn FnMut(u64, Option<u64>) + Send),
+        ) -> release::ReleaseFuture<'a, Vec<u8>> {
+            Box::pin(async move {
+                progress(1, Some(2));
+                self.0.notify_one();
+                std::future::pending().await
+            })
+        }
+
+        fn extract(&self, _: &[u8]) -> std::result::Result<Vec<u8>, release::ReleaseError> {
+            unreachable!("only downloads")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_update_drops_its_download_at_once() {
+        let client = iii_sdk::IIIClient::new("ws://127.0.0.1:1/ws");
+        let operation = crate::operation::OperationManager::new(&client)
+            .create(1)
+            .await;
+        let source = Stalled(tokio::sync::Notify::new());
+        let archive = ReleaseArchive {
+            name: "iii.tar.gz".to_string(),
+            url: String::new(),
+            sha256: String::new(),
+        };
+        let cancel = async {
+            source.0.notified().await;
+            operation.cancel();
+        };
+        let (downloaded, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(download(&operation, &source, &archive), cancel)
+        })
+        .await
+        .expect("the download went on after the cancellation");
+        assert!(matches!(
+            downloaded,
+            Err(ComposeError::OperationCancelled { .. })
+        ));
+        client.shutdown_async().await;
+    }
 
     #[test]
     fn saving_again_copies_before_it_removes_the_earlier_backup() {

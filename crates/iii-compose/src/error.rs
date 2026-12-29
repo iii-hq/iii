@@ -875,7 +875,7 @@ pub enum ComposeError {
     #[error("iii has no release {version}")]
     EngineVersionNotFound { version: String },
 
-    /// The release could not be looked up, or has no build or checksum for this machine.
+    /// The release could not be looked up, or has no build for this machine.
     #[error("{reason}")]
     EngineReleaseUnavailable { reason: String },
 

@@ -7,11 +7,12 @@
 use std::time::Duration;
 
 use colored::Colorize;
+use iii_compose::engine_update::{ReleaseArchive, ReleaseError};
+use indicatif::{ProgressBar, ProgressStyle};
 use semver::Version;
 
-use super::error::RegistryError;
-use super::github::{self, IiiGithubError};
-use super::registry;
+use super::error::ExtractError;
+use super::releases::{self, III};
 use super::state::AppState;
 use super::{download, platform, telemetry};
 
@@ -85,28 +86,21 @@ fn parse_version_output(stdout: &str) -> Option<Version> {
     Version::parse(version_str).ok()
 }
 
-/// Update iii itself to the latest version.
+/// Update iii itself to the latest version on the iii registry.
 ///
 /// Only skip the download if the state
 /// file explicitly records a version >= the latest release AND the binary exists
 /// on disk.  When there is no state entry (e.g. first run after install.sh, or
 /// migrating from the old iii-cli), the update always proceeds so the on-disk
 /// binary is replaced with the latest release.
-pub async fn self_update(
-    client: &reqwest::Client,
-    state: &mut AppState,
-) -> Result<UpdateResult, UpdateError> {
-    let spec = &registry::SELF_SPEC;
+pub async fn self_update(state: &mut AppState) -> Result<UpdateResult, UpdateError> {
+    let binary_installed = is_binary_installed(III);
 
-    platform::check_platform_support(spec)?;
+    eprintln!("  Checking for updates to {III}...");
 
-    let binary_installed = is_binary_installed(spec.name);
-
-    eprintln!("  Checking for updates to {}...", spec.name);
-
-    let release = github::fetch_latest_release(client, spec).await?;
-    let latest_version = github::parse_release_version(&release.tag_name)
-        .map_err(|e| UpdateError::VersionParse(e.to_string()))?;
+    let release = releases::release(None).await?;
+    let latest_version =
+        Version::parse(&release.version).map_err(|e| UpdateError::VersionParse(e.to_string()))?;
 
     // Detect the actual on-disk binary version rather than trusting the state
     // file, which can be stale (e.g. binary was reinstalled via install.sh
@@ -114,7 +108,7 @@ pub async fn self_update(
     // detected version is used for both the up-to-date check AND as the "from"
     // version in telemetry/reporting.
     let detected_version = if binary_installed {
-        detect_binary_version(spec.name).await
+        detect_binary_version(III).await
     } else {
         None
     };
@@ -122,44 +116,32 @@ pub async fn self_update(
     if let Some(ref actual) = detected_version
         && *actual >= latest_version
     {
-        state.record_install(spec.name, actual.clone(), platform::asset_name(spec.name));
+        state.record_install(III, actual.clone(), platform::asset_name(III));
         return Ok(UpdateResult::AlreadyUpToDate {
-            binary: spec.name.to_string(),
+            binary: III.to_string(),
             version: actual.clone(),
         });
     }
 
-    let asset_name = platform::asset_name(spec.name);
-    let asset = github::find_asset(&release, &asset_name).ok_or_else(|| {
-        UpdateError::Github(IiiGithubError::Network(
-            super::error::NetworkError::AssetNotFound {
-                binary: spec.name.to_string(),
-                platform: platform::current_target().to_string(),
-            },
-        ))
+    let archive = release.archive.ok_or_else(|| UpdateError::NoBuild {
+        version: latest_version.clone(),
+        platform: platform::format_target_human(platform::current_target()),
     })?;
-
-    let checksum_url = if spec.has_checksum {
-        let checksum_name = platform::checksum_asset_name(spec.name);
-        github::find_asset(&release, &checksum_name).map(|a| a.browser_download_url.clone())
-    } else {
-        None
-    };
 
     // Use detected on-disk version as "from". Fall back to state only when
     // detection wasn't possible.
     let previous_version = detected_version.or_else(|| {
         if binary_installed {
-            state.installed_version(spec.name).cloned()
+            state.installed_version(III).cloned()
         } else {
             None
         }
     });
 
     if binary_installed {
-        eprintln!("  Updating {} to v{}...", spec.name, latest_version);
+        eprintln!("  Updating {III} to v{latest_version}...");
     } else {
-        eprintln!("  Installing {} v{}...", spec.name, latest_version);
+        eprintln!("  Installing {III} v{latest_version}...");
     }
 
     let from_version_str = previous_version
@@ -167,34 +149,58 @@ pub async fn self_update(
         .map(|v| v.to_string())
         .unwrap_or_else(|| "unknown".to_string());
 
-    telemetry::send_cli_update_started(spec.name, &from_version_str);
+    telemetry::send_cli_update_started(III, &from_version_str);
 
     // Install to the standard managed location (~/.local/bin/iii),
     // consistent with install.sh and other managed binaries.
-    let target_path = platform::binary_path(spec.name).ok_or(UpdateError::NoBinDir)?;
+    let target_path = platform::binary_path(III).ok_or(UpdateError::NoBinDir)?;
 
-    match download::download_and_install(client, spec, asset, checksum_url.as_deref(), &target_path)
-        .await
-    {
+    match download_and_install(&archive, &target_path).await {
         Ok(()) => {
-            state.record_install(spec.name, latest_version.clone(), asset_name);
+            state.record_install(III, latest_version.clone(), archive.name);
             telemetry::send_cli_update_succeeded(
-                spec.name,
+                III,
                 &from_version_str,
                 &latest_version.to_string(),
             )
             .await;
             Ok(UpdateResult::Updated {
-                binary: spec.name.to_string(),
+                binary: III.to_string(),
                 from: previous_version,
                 to: latest_version,
             })
         }
         Err(e) => {
-            telemetry::send_cli_update_failed(spec.name, &from_version_str, &e.to_string()).await;
-            Err(UpdateError::Download(e))
+            telemetry::send_cli_update_failed(III, &from_version_str, &e.to_string()).await;
+            Err(e)
         }
     }
+}
+
+/// Downloads `archive` behind a progress bar, checks it against the SHA-256 the registry has for
+/// it, and puts its binary at `target_path`.
+async fn download_and_install(
+    archive: &ReleaseArchive,
+    target_path: &std::path::Path,
+) -> Result<(), UpdateError> {
+    let bar = ProgressBar::new(0);
+    bar.set_style(
+        ProgressStyle::with_template(
+            "  [{elapsed_precise}] [{bar:40.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec})",
+        )
+        .unwrap()
+        .progress_chars("=> "),
+    );
+    let downloaded = releases::download(archive, &mut |received, total| {
+        bar.set_length(total.unwrap_or(received));
+        bar.set_position(received);
+    })
+    .await;
+    bar.finish_and_clear();
+    let bytes = downloaded?;
+    archive.verify(&bytes)?;
+    download::install(III, &bytes, target_path)?;
+    Ok(())
 }
 
 /// VM binaries `iii update` no longer manages: sandboxes and VM workers now run
@@ -245,16 +251,16 @@ pub enum UpdateResult {
 #[derive(Debug, thiserror::Error)]
 pub enum UpdateError {
     #[error(transparent)]
-    Registry(#[from] RegistryError),
-
-    #[error(transparent)]
-    Github(#[from] IiiGithubError),
+    Release(#[from] ReleaseError),
 
     #[error("Failed to parse version: {0}")]
     VersionParse(String),
 
+    #[error("iii {version} has no build for {platform}")]
+    NoBuild { version: Version, platform: String },
+
     #[error(transparent)]
-    Download(#[from] download::DownloadAndInstallError),
+    Extract(#[from] ExtractError),
 
     #[error("Could not resolve home directory to locate the iii bin directory")]
     NoBinDir,

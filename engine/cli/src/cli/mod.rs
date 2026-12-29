@@ -7,14 +7,12 @@
 pub mod build;
 pub mod cloud;
 pub mod download;
-pub mod engine_release;
 pub mod error;
 pub mod gen_docs;
-pub mod github;
 pub mod platform;
 pub mod project;
 pub mod ps;
-pub mod registry;
+pub mod releases;
 pub mod state;
 pub mod telemetry;
 pub mod update;
@@ -23,14 +21,6 @@ use colored::Colorize;
 
 /// Handle the update command.
 pub async fn handle_update(target: Option<&str>) -> i32 {
-    let client = match github::build_client() {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("{} Failed to create HTTP client: {}", "error:".red(), e);
-            return 1;
-        }
-    };
-
     let mut app_state = match state::AppState::load(&platform::state_file_path()) {
         Ok(s) => s,
         Err(e) => {
@@ -53,7 +43,7 @@ pub async fn handle_update(target: Option<&str>) -> i32 {
                 eprintln!("  iii cloud is part of iii now: updating iii itself.");
             }
             // Self-update only ("iii-cli" accepted for backward compat)
-            vec![update::self_update(&client, &mut app_state).await]
+            vec![update::self_update(&mut app_state).await]
         }
         Some(other) => {
             eprintln!("{} unknown update target `{other}`", "error:".red());
@@ -63,7 +53,7 @@ pub async fn handle_update(target: Option<&str>) -> i32 {
             );
             return 1;
         }
-        None => vec![update::self_update(&client, &mut app_state).await],
+        None => vec![update::self_update(&mut app_state).await],
     };
 
     // Print results

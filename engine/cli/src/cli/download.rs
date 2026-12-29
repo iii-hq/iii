@@ -6,158 +6,16 @@
 
 use std::path::Path;
 
-use futures_util::StreamExt;
-use indicatif::{ProgressBar, ProgressStyle};
-use sha2::{Digest, Sha256};
+use super::error::ExtractError;
 
-use super::error::{DownloadError, ExtractError};
-use super::github::ReleaseAsset;
-use super::registry::BinarySpec;
-
-/// Download an asset with a progress bar, verify checksum if available,
-/// and extract the binary to the target path using atomic write.
-pub async fn download_and_install(
-    client: &reqwest::Client,
-    spec: &BinarySpec,
-    asset: &ReleaseAsset,
-    checksum_url: Option<&str>,
+/// Installs the binary inside a release archive at `target_path`, replacing it atomically.
+pub fn install(
+    binary_name: &str,
+    archive_bytes: &[u8],
     target_path: &Path,
-) -> Result<(), DownloadAndInstallError> {
-    // Download the asset with progress
-    let archive_bytes =
-        download_with_progress(client, &asset.browser_download_url, asset.size).await?;
-
-    // Verify checksum if available
-    if let Some(checksum_url) = checksum_url {
-        verify_checksum(client, checksum_url, &archive_bytes, &asset.name).await?;
-    } else {
-        eprintln!(
-            "  {} Checksum not available for {}, skipping verification",
-            colored::Colorize::yellow("warning:"),
-            spec.name
-        );
-    }
-
-    // Extract binary from archive
-    let binary_bytes = extract_binary(spec.name, &archive_bytes)?;
-
-    // Atomic write: write to temp file, then rename
-    atomic_write_binary(&binary_bytes, target_path)?;
-
-    Ok(())
-}
-
-/// Download a file with a progress bar showing download progress.
-async fn download_with_progress(
-    client: &reqwest::Client,
-    url: &str,
-    total_size: u64,
-) -> Result<Vec<u8>, DownloadError> {
-    let response = client.get(url).send().await?;
-
-    let total = if total_size > 0 {
-        total_size
-    } else {
-        response.content_length().unwrap_or(0)
-    };
-
-    let pb = ProgressBar::new(total);
-    pb.set_style(
-        ProgressStyle::with_template(
-            "  [{elapsed_precise}] [{bar:40.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec})",
-        )
-        .unwrap()
-        .progress_chars("=> "),
-    );
-
-    let mut bytes = Vec::with_capacity(total as usize);
-    let mut stream = response.bytes_stream();
-
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk?;
-        bytes.extend_from_slice(&chunk);
-        pb.set_position(bytes.len() as u64);
-    }
-
-    pb.finish_and_clear();
-    Ok(bytes)
-}
-
-/// Downloads `url` into memory without drawing anything, telling `progress` the bytes received so
-/// far and the length the server announced, if any. The engine update of `iii compose` reports
-/// them as operation events.
-pub async fn download_reporting(
-    client: &reqwest::Client,
-    url: &str,
-    progress: &mut (dyn FnMut(u64, Option<u64>) + Send),
-) -> Result<Vec<u8>, DownloadError> {
-    download_capped(client, url, MAX_REPORTED_DOWNLOAD, progress).await
-}
-
-/// The largest archive [`download_reporting`] keeps in memory. An iii release is a few tens of
-/// MiB; a server that sends more is refused rather than allowed to fill the memory.
-const MAX_REPORTED_DOWNLOAD: u64 = 512 * 1024 * 1024;
-
-async fn download_capped(
-    client: &reqwest::Client,
-    url: &str,
-    limit: u64,
-    progress: &mut (dyn FnMut(u64, Option<u64>) + Send),
-) -> Result<Vec<u8>, DownloadError> {
-    let too_large = || DownloadError::Failed(format!("the download is larger than {limit} bytes"));
-    let response = client.get(url).send().await?.error_for_status()?;
-    let total = response.content_length();
-    if total.is_some_and(|total| total > limit) {
-        return Err(too_large());
-    }
-    progress(0, total);
-    let mut bytes = Vec::with_capacity(total.unwrap_or_default() as usize);
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk?;
-        if (bytes.len() + chunk.len()) as u64 > limit {
-            return Err(too_large());
-        }
-        bytes.extend_from_slice(&chunk);
-        progress(bytes.len() as u64, total);
-    }
-    Ok(bytes)
-}
-
-/// Verify SHA256 checksum against a sidecar file.
-pub async fn verify_checksum(
-    client: &reqwest::Client,
-    checksum_url: &str,
-    data: &[u8],
-    asset_name: &str,
-) -> Result<(), DownloadError> {
-    // An error page is no checksum: a 404 or a 500 fails here rather than as a mismatch.
-    let checksum_response = client.get(checksum_url).send().await?.error_for_status()?;
-    let checksum_text = checksum_response
-        .text()
-        .await
-        .map_err(|e| DownloadError::Failed(format!("Failed to read checksum: {}", e)))?;
-
-    // Checksum file format: "hash  filename" or just "hash"
-    let expected = checksum_text
-        .split_whitespace()
-        .next()
-        .ok_or_else(|| DownloadError::Failed("Empty checksum file".to_string()))?
-        .to_lowercase();
-
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    let actual = format!("{:x}", hasher.finalize());
-
-    if actual != expected {
-        return Err(DownloadError::ChecksumMismatch {
-            asset: asset_name.to_string(),
-            expected,
-            actual,
-        });
-    }
-
-    Ok(())
+) -> Result<(), ExtractError> {
+    let binary = extract_binary(binary_name, archive_bytes)?;
+    atomic_write_binary(&binary, target_path)
 }
 
 /// Extract a binary from a tar.gz archive.
@@ -279,23 +137,46 @@ fn atomic_write_binary(data: &[u8], target_path: &Path) -> Result<(), ExtractErr
         std::fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(0o755))?;
     }
 
-    // Atomic rename
-    std::fs::rename(&temp_path, target_path).map_err(|e| {
+    #[cfg(not(target_os = "windows"))]
+    let replaced = std::fs::rename(&temp_path, target_path);
+    #[cfg(target_os = "windows")]
+    let replaced = replace_running(&temp_path, target_path);
+    replaced.map_err(|e| {
         let _ = std::fs::remove_file(&temp_path);
         ExtractError::Io(e)
-    })?;
-
-    Ok(())
+    })
 }
 
-/// Error type combining download and extraction errors.
-#[derive(Debug, thiserror::Error)]
-pub enum DownloadAndInstallError {
-    #[error(transparent)]
-    Download(#[from] DownloadError),
-
-    #[error(transparent)]
-    Extract(#[from] ExtractError),
+/// Puts `staged` at `target`, the program that may be running this. Windows refuses to overwrite
+/// a running program but lets it be renamed, so it steps aside first, and back if `staged` cannot
+/// take its place. What cannot be deleted while it runs, the next update or the installer
+/// (`engine/registry/install.ps1`, which uses the same names) removes.
+#[cfg(any(target_os = "windows", test))]
+fn replace_running(staged: &Path, target: &Path) -> std::io::Result<()> {
+    let dir = target.parent().unwrap_or(Path::new("."));
+    let name = target.file_stem().unwrap_or_default().to_string_lossy();
+    let prefix = format!(".{name}.");
+    for entry in std::fs::read_dir(dir)?.flatten() {
+        let file = entry.file_name();
+        let file = file.to_string_lossy();
+        if file.starts_with(&prefix) && file.ends_with(".old.exe") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    let old = dir.join(format!("{prefix}{}.old.exe", std::process::id()));
+    match std::fs::rename(target, &old) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return std::fs::rename(staged, target);
+        }
+        Err(error) => return Err(error),
+    }
+    if let Err(error) = std::fs::rename(staged, target) {
+        let _ = std::fs::rename(&old, target);
+        return Err(error);
+    }
+    let _ = std::fs::remove_file(&old);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -316,48 +197,6 @@ mod tests {
             archive.write_all(body).unwrap();
         }
         archive.finish().unwrap().into_inner()
-    }
-
-    #[tokio::test]
-    async fn a_checksum_that_is_an_error_page_fails_as_an_error_not_a_mismatch() {
-        use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
-        let server = MockServer::start().await;
-        Mock::given(matchers::path("/iii.sha256"))
-            .respond_with(ResponseTemplate::new(404).set_body_string("Not Found"))
-            .mount(&server)
-            .await;
-        let error = verify_checksum(
-            &reqwest::Client::new(),
-            &format!("{}/iii.sha256", server.uri()),
-            b"archive",
-            "iii.tar.gz",
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(error, DownloadError::Http(_)), "{error}");
-    }
-
-    #[tokio::test]
-    async fn a_download_larger_than_the_cap_is_refused() {
-        use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
-        let server = MockServer::start().await;
-        Mock::given(matchers::path("/big"))
-            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![0u8; 4096]))
-            .mount(&server)
-            .await;
-        let url = format!("{}/big", server.uri());
-        let client = reqwest::Client::new();
-        let error = download_capped(&client, &url, 1024, &mut |_, _| {})
-            .await
-            .unwrap_err();
-        assert!(
-            error.to_string().contains("larger than 1024 bytes"),
-            "{error}"
-        );
-        let fits = download_capped(&client, &url, 4096, &mut |_, _| {})
-            .await
-            .unwrap();
-        assert_eq!(fits.len(), 4096);
     }
 
     #[test]
@@ -395,16 +234,40 @@ mod tests {
         bytes[index] ^= 1;
         assert!(extract_from_zip("iii", &bytes).is_err());
     }
+    fn files(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
 
     #[test]
-    fn test_checksum_computation() {
-        let data = b"hello world";
-        let mut hasher = Sha256::new();
-        hasher.update(data);
-        let hash = format!("{:x}", hasher.finalize());
-        assert_eq!(
-            hash,
-            "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"
-        );
+    fn a_running_program_steps_aside_for_the_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (staged, target) = (dir.path().join("iii.tmp"), dir.path().join("iii.exe"));
+        // Nothing installed yet.
+        std::fs::write(&staged, "one").unwrap();
+        replace_running(&staged, &target).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"one");
+
+        // Over an installed one, with what an earlier update could not delete.
+        std::fs::write(dir.path().join(".iii.1.old.exe"), "zero").unwrap();
+        std::fs::write(dir.path().join(".other.1.old.exe"), "not iii's").unwrap();
+        std::fs::write(&staged, "two").unwrap();
+        replace_running(&staged, &target).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"two");
+        assert_eq!(files(dir.path()), [".other.1.old.exe", "iii.exe"]);
+    }
+
+    #[test]
+    fn the_installed_program_comes_back_when_the_new_one_cannot_take_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("iii.exe");
+        std::fs::write(&target, "one").unwrap();
+        assert!(replace_running(&dir.path().join("missing.tmp"), &target).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"one");
+        assert_eq!(files(dir.path()), ["iii.exe"]);
     }
 }

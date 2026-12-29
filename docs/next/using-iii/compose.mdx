@@ -731,13 +731,14 @@ iii call compose::operation operation_id=engine-1
 `version` is a version, such as `0.28.1` or `v0.28.1`; anything else is `ENGINE_VERSION_NOT_FOUND`.
 Without it, `compose::engine-check` offers the latest stable release, and only when it is newer than
 the running one. An older release is installed only when you name it, and only from 0.28.0 on.
+Releases come from the iii registry, as with `iii update`: the version tagged `latest`, or the one you
+name.
 
 The daemon looks the latest stable release up at most once every 10 minutes, and answers every
-caller with that release meanwhile: apps on several devices that check one engine cost GitHub one
-lookup, and GitHub allows an address 60 unauthenticated lookups an hour. `fresh=true` looks it up
-again now, for an explicit check, and the callers after it get that answer. A failed lookup is never
-kept. A named `version` is always looked up, and so is the release `compose::engine-update`
-installs. The registry questions about each worker are asked on every check.
+caller with that release meanwhile: apps on several devices that check one engine cost one lookup.
+`fresh=true` looks it up again now, for an explicit check, and the callers after it get that answer.
+A failed lookup is never kept. A named `version` is always looked up, and so is the release
+`compose::engine-update` installs. The registry questions about each worker are asked on every check.
 
 `compose::engine-check` answers:
 
@@ -748,7 +749,7 @@ installs. The registry questions about each worker are asked on every check.
 | `up_to_date`       | Nothing newer to install.                                                                                                                             |
 | `can_update`       | Whether `compose::engine-update` would accept `target` here.                                                                                          |
 | `reason`           | Why not, in one sentence; `null` when it can.                                                                                                         |
-| `release_url`      | The release's page.                                                                                                                                   |
+| `release_url`      | The page with its release notes.                                                                                                                      |
 | `managed`          | Whether this daemon can replace and restart its engine.                                                                                               |
 | `unmanaged_reason` | Why not, in one sentence; `null` when it can.                                                                                                         |
 | `manual_command`   | How to update by hand: `iii update` for `~/.local/bin/iii`, `brew upgrade iii` for Homebrew, `null` for any other path.                               |
@@ -785,7 +786,7 @@ phases:
    `incompatible` worker, and each other project the daemon holds: only the `--up` project comes
    back after the restart.
 2. `downloading`, with `container` set to `iii`: the release archive's bytes.
-3. `verifying-download`: the archive's SHA-256 against the release's `.sha256`. Then the new binary
+3. `verifying-download`: the archive's SHA-256 against the registry's. Then the new binary
    runs twice, before anything stops: `iii --version` must name the release, and a self-test with
    the daemon's own command line must read the project as a start does, without binding a port or
    starting anything. A binary that fails either ends the update `failed`, with nothing changed.
@@ -941,7 +942,7 @@ file, and lock back, and ends the update `failed` with
 | `ENGINE_UP_TO_DATE`          | The daemon already runs that release.                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `ENGINE_VERSION_NOT_FOUND`   | No release has that version, or it is not a version.                                                                                                                                                                                                                                                                                                                                                                                       |
 | `ENGINE_VERSION_UNSUPPORTED` | The release is older than the first that can update itself (0.28.0), so it could not finish the update after the restart.                                                                                                                                                                                                                                                                                                                  |
-| `ENGINE_RELEASE_UNAVAILABLE` | The releases could not be reached, the release has no build with a checksum for this machine, or more releases were published than are read to find the latest: name the version.                                                                                                                                                                                                                                                          |
+| `ENGINE_RELEASE_UNAVAILABLE` | The iii registry could not be reached, or the release has no build for this machine.                                                                                                                                                                                                                                                                                                                                                       |
 | `ENGINE_UPDATE_FAILED`       | The update ended before it restarted anything: the new binary failed its checks, the guard did not start, or a file could not be written. The daemon runs on as it was.                                                                                                                                                                                                                                                                    |
 | `MUTATION_IN_PROGRESS`       | Another change to a project is running: the message names its function and, when a client can follow it, its operation, as `(operation <id>)`.                                                                                                                                                                                                                                                                                             |
 | `ENGINE_UPDATE_RUNNING`      | An engine update is already running, or another daemon is updating this project's engine: the message names its operation, as `(operation <id>)`.                                                                                                                                                                                                                                                                                          |
