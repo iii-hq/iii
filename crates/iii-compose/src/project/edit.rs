@@ -93,7 +93,12 @@ impl Edit {
 /// the file's `startup_timeout`, `fx.stale` and tiers are in each worker's own fields), and so does
 /// the grade ceiling that `fx.trust.authors` gives it. The lock's result for the same selector does not:
 /// a new one applies at the worker's next start, as before.
-fn same(held: &ComposeFile, before: &Container, declared: &ComposeFile, after: &Container) -> bool {
+pub(crate) fn same(
+    held: &ComposeFile,
+    before: &Container,
+    declared: &ComposeFile,
+    after: &Container,
+) -> bool {
     // Destructured, so a new field of the declaration cannot be left out of the compare.
     let Container {
         worker,

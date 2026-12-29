@@ -253,13 +253,23 @@ impl ManagedEngine {
         isolated: Option<&Isolated>,
         mut mint: impl FnMut(&[u16]) -> Result<SealControl>,
     ) -> Result<Self> {
-        // A start cancelled while it waits for the sealed listener drops the engine, which
-        // stops it: its configuration goes with it, as a stop's does.
+        // The configuration of a start that is cancelled before its engine runs.
         struct Pending<'a>(Option<&'a Path>);
         impl Drop for Pending<'_> {
             fn drop(&mut self) {
                 if let Some(path) = self.0 {
                     let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+        // A start cancelled while it waits for the sealed listener stops the engine first, and
+        // its configuration goes after it: an engine that still starts writes a default one
+        // where it finds none.
+        struct Starting(Option<ManagedEngine>);
+        impl Drop for Starting {
+            fn drop(&mut self) {
+                if let Some(engine) = self.0.take() {
+                    engine.stop_blocking(DEFAULT_STOP_GRACE);
                 }
             }
         }
@@ -277,7 +287,15 @@ impl ManagedEngine {
                 Some(seal_control),
             )
             .await?;
-            if !engine.sealed_port_taken().await {
+            let mut starting = Starting(Some(engine));
+            let port_taken = match &starting.0 {
+                Some(engine) => engine.sealed_port_taken().await,
+                None => false,
+            };
+            let Some(engine) = starting.0.take() else {
+                unreachable!("only a drop takes the engine before this");
+            };
+            if !port_taken {
                 pending.0 = None;
                 return Ok(engine);
             }
@@ -2345,6 +2363,42 @@ port: 60123
         );
         assert!(matches!(engine.poll(), crate::process::Outcome::Running));
         engine.stop(Duration::from_secs(5)).await;
+    }
+
+    /// A start cancelled while the engine boots leaves no configuration: the engine, which writes
+    /// a default one when it finds none, ends before the configuration goes.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_start_cancelled_while_the_engine_boots_leaves_no_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake-iii");
+        let config = dir.path().join("config.yaml");
+        let booting = dir.path().join("booting");
+        // Ends on the end of its input, as the engine does, and only after its slow boot.
+        write_executable(
+            &script,
+            &format!(
+                "#!/bin/sh\ntrap '' TERM\ntouch '{booting}'\ncat > /dev/null\nsleep 0.3\n\
+                 [ -e '{config}' ] || echo default > '{config}'\n",
+                booting = booting.display(),
+                config = config.display(),
+            ),
+        );
+        let held = std::sync::Mutex::new(Vec::new());
+        tokio::select! {
+            started = spawn_racing(dir.path(), &script, &held) => {
+                panic!("it started: {:?}", started.is_ok())
+            }
+            () = async {
+                while !booting.exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            } => {}
+        }
+
+        assert!(!config.exists(), "the configuration stayed");
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert!(!config.exists(), "the engine wrote a new configuration");
     }
 
     #[cfg(unix)]
