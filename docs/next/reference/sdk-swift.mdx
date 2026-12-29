@@ -49,6 +49,7 @@ This version supports app handlers and subscriptions with the [Rust SDK](./sdk-r
 | `private` | Fixed at `false`. Registration cannot restrict calls to the host worker. |
 | `observable` | Fixed at `true`. Registration cannot disable observation. Keep credentials out of inputs and results. |
 | `local_dispatch` | Fixed at `true`. Calls from the same worker can run in process when the engine allows it. |
+| `trace_payloads`, `trace_payloads_when` | No per-function setting. To turn off the recording of inputs and outputs on `execute` spans for the whole process, call `setenv("III_DISABLE_TRACE_PAYLOADS", "1", 1)` before you create the worker. Callers and observers in other processes follow their own settings, and a failed call's error message is still recorded. |
 | `args_format` | No observer argument schema on a hosted function. An observer can supply `args` to a source that declares a schema. |
 | `on_observer_added`, `on_observer_removed` | No host hooks to accept or reject observers or manage resources as observers join and leave. |
 | `on_observation_match`, `on_observation_deliver` | No host hooks to override matching or delivery. Subscribers can still use filters and capture fields. |
