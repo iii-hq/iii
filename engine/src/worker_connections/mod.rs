@@ -924,6 +924,18 @@ impl WorkerConnection {
         }
     }
 
+    /// The engine stops waiting for this delivery, and its id stays in use until its handler
+    /// answers or the connection ends.
+    pub(crate) fn release_depth(&self, id: &Uuid, generation: u64) {
+        let executions = self.executions.lock();
+        if executions
+            .get(id)
+            .is_some_and(|execution| execution.generation == Some(generation))
+        {
+            self.forget_inflight_depth(id);
+        }
+    }
+
     /// Whether the delivery that `caller` names went out with FX limits. `None`: this connection
     /// runs no such delivery. The SDK writes `caller`, so only this record gives the answer.
     ///
