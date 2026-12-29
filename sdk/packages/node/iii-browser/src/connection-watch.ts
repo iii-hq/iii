@@ -30,7 +30,7 @@ export const QUIET_MS = 30_000
  * answer can take longer than 5 s, and that connection is worth keeping.
  */
 export const ANSWER_MS = 10_000
-/** After sleep and on a new network, where the old connection is hardly alive. */
+/** After sleep and when the network comes back: the old connection is rarely alive then. */
 export const ANSWER_CUT_OFF_MS = 5_000
 /** The same while calls wait for their result. */
 export const ANSWER_WITH_CALLS_MS = 20_000
@@ -70,6 +70,8 @@ export class ConnectionWatch {
   private callOut = false
   /** A question is out. */
   private asking = false
+  /** It was asked after sleep or on a new network. */
+  private askedCutOff = false
   private lastHeard = 0
   /** Something came on this socket. */
   private heardHere = false
@@ -186,7 +188,7 @@ export class ConnectionWatch {
   sentCall(): void {
     if (this.callOut || this.asking || !this.connection.isOpen()) return
     this.callOut = true
-    this.after(UNANSWERED_CALL_MS, () => this.ask(false))
+    this.after(UNANSWERED_CALL_MS, (lateBy) => this.ask(lateBy > ASLEEP_MS))
   }
 
   private wake(newNetwork: boolean): void {
@@ -194,7 +196,7 @@ export class ConnectionWatch {
     if (!this.connection.isOpen()) return this.connection.retryNow()
     // A question is out already, unless its time ran out while nobody ran.
     if (this.asking && overdue <= 0 && !newNetwork) return
-    this.ask(newNetwork || overdue > ASLEEP_MS)
+    this.ask(newNetwork || overdue > ASLEEP_MS || (this.asking && this.askedCutOff))
   }
 
   private waitForQuiet(): void {
@@ -212,6 +214,7 @@ export class ConnectionWatch {
   private ask(cutOff: boolean, lateBefore = false): void {
     if (!this.connection.isOpen()) return
     this.asking = true
+    this.askedCutOff = cutOff
     // Before the question, which leaves any socket, a dead one too.
     const pending = this.connection.pendingBytes()
     this.ping()

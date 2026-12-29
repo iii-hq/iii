@@ -19,6 +19,10 @@ const ANSWERED_CUT_OFF = ANSWER_CUT_OFF_MS + 1
 const ANSWERED_WITH_CALLS = ANSWER_WITH_CALLS_MS + 1
 const HOUR = 3_600_000
 
+it('gives a weak signal 10 s, and 5 s where the connection is rarely alive', () => {
+  expect([ANSWER_MS, ANSWER_CUT_OFF_MS]).toEqual([10_000, 5_000])
+})
+
 describe('a connection that is dead although its socket is open', () => {
   let engine: MockEngine
   let sdk: ISdk
@@ -121,6 +125,25 @@ describe('a connection that is dead although its socket is open', () => {
       expect(engine.sockets).toHaveLength(2)
     })
 
+    it('just as soon when the page froze right after a change of network', () => {
+      call()
+      online()
+      sleep(ANSWERED_CUT_OFF + 1_000)
+      show()
+      pass(ANSWERED_CUT_OFF)
+      expect(engine.sockets).toHaveLength(2)
+    })
+
+    it('just as soon after a sleep that began right after a call', () => {
+      call()
+      sleep(HOUR)
+      // The timer comes before the page says that it is back.
+      pass(UNANSWERED_CALL_MS)
+      show()
+      pass(ANSWERED_CUT_OFF)
+      expect(engine.sockets).toHaveLength(2)
+    })
+
     it('in a page out of sight, whose timers are all late', () => {
       show('hidden')
       pass(QUIET_MS)
@@ -157,6 +180,16 @@ describe('a connection that is dead although its socket is open', () => {
   })
 
   describe('is told apart from one that works', () => {
+    it('when the page comes back after a moment, on a weak signal', () => {
+      show('hidden')
+      pass(QUIET_MS)
+      sleep(ANSWERED + 1_000)
+      show()
+      pass(ANSWER_MS - 1)
+      expect(engine.sockets).toHaveLength(1)
+      say('pong')
+    })
+
     it('when a weak signal takes its time', () => {
       pass(QUIET_MS)
       pass(ANSWER_MS - 1)
