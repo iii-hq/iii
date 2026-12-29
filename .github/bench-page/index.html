@@ -17,7 +17,7 @@
     --accent: light-dark(#b8480e, #6aa5ff); --bad: light-dark(#b3261e, #ff8a80);
   }
   * { box-sizing: border-box; }
-  body { margin: 0 auto; max-width: 1040px; padding: 32px 20px 64px; background: var(--bg); color: var(--fg); font: 14px/1.5 system-ui, sans-serif; }
+  body { margin: 0 auto; max-width: 1280px; padding: 32px 20px 64px; background: var(--bg); color: var(--fg); font: 14px/1.5 system-ui, sans-serif; }
   h1 { font-size: 22px; margin: 0 0 4px; } h2 { font-size: 17px; margin: 40px 0 4px; }
   a { color: var(--accent); }
   p { margin: 0; color: var(--dim); max-width: 72ch; text-wrap: pretty; }
@@ -28,18 +28,16 @@
   .tools { display: flex; flex-wrap: wrap; gap: 12px 20px; align-items: center; margin-top: 16px; }
   input[type=search] { flex: 1 1 220px; padding: 8px 10px; font: inherit; color: inherit; background: var(--card); border: 1px solid var(--line); border-radius: 6px; }
   .card > h3 { font-size: 14px; margin: 0; padding: 12px 16px; }
-  details { border-top: 1px solid var(--line); }
-  summary { display: grid; grid-template-columns: minmax(0, 1fr) 140px 90px 84px; gap: 16px; align-items: center; padding: 9px 16px; cursor: pointer; list-style: none; }
-  summary::-webkit-details-marker { display: none; }
-  summary:hover { background: color-mix(in srgb, var(--fg) 4%, transparent); }
-  summary code { overflow-wrap: anywhere; } summary .num { text-align: right; }
-  svg { display: block; width: 100%; overflow: visible; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr)); gap: 1px; border-top: 1px solid var(--line); }
+  .bench { box-shadow: 0 0 0 1px var(--line); padding: 12px 16px 16px; min-width: 0; }
+  .bench > code { display: block; overflow-wrap: anywhere; }
+  .reading { display: flex; justify-content: space-between; gap: 12px; margin: 2px 0 8px; }
+  svg { display: block; width: 100%; height: 96px; border-bottom: 1px solid var(--line); overflow: visible; touch-action: pan-y; }
+  svg:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
   polyline { fill: none; stroke: var(--accent); stroke-width: 1.5; vector-effect: non-scaling-stroke; stroke-linejoin: round; }
-  .chart { padding: 8px 16px 16px; } .chart output { display: block; min-height: 20px; } .chart svg { height: 180px; border-bottom: 1px solid var(--line); }
-  .chart input { width: 100%; margin: 8px 0 0; accent-color: var(--accent); }
-  .chart line { stroke: var(--dim); vector-effect: non-scaling-stroke; }
-  .archived > summary { display: block; padding: 12px 16px; } .archived { border-top: 0; }
-  @media (max-width: 640px) { summary { grid-template-columns: minmax(0, 1fr) auto auto; } summary svg { display: none; } }
+  svg line { stroke: var(--dim); vector-effect: non-scaling-stroke; visibility: hidden; }
+  svg:hover line, svg:focus-visible line { visibility: visible; }
+  details > summary { padding: 12px 16px; cursor: pointer; }
 </style>
 </head>
 <body>
@@ -97,62 +95,73 @@ function read(suite) {
 }
 
 const SVG = 'http://www.w3.org/2000/svg'
-function line(points, height) {
-  const svg = document.createElementNS(SVG, 'svg')
-  svg.setAttribute('viewBox', `0 0 100 ${height}`)
-  svg.setAttribute('preserveAspectRatio', 'none')
-  svg.setAttribute('aria-hidden', 'true')
-  const max = Math.max(...points.map((p) => p.value)) || 1
-  const x = (i) => (points.length > 1 ? (i / (points.length - 1)) * 100 : 50)
-  const at = points.map((p, i) => `${x(i)},${height - (p.value / max) * (height - 2) - 1}`)
-  const path = document.createElementNS(SVG, 'polyline')
-  path.setAttribute('points', (at.length > 1 ? at : [`0,${at[0].split(',')[1]}`, `100,${at[0].split(',')[1]}`]).join(' '))
-  svg.append(path)
-  return { svg, x }
+const svgEl = (tag, attributes) => {
+  const node = document.createElementNS(SVG, tag)
+  for (const [name, value] of Object.entries(attributes)) node.setAttribute(name, value)
+  return node
 }
 
-/** The large chart of a row: zero-based, one point per run, the run under the pointer in words. */
-function chart({ points, unit }) {
-  const { svg, x } = line(points, 100)
-  const cursor = document.createElementNS(SVG, 'line')
-  cursor.setAttribute('y1', 0)
-  cursor.setAttribute('y2', 100)
-  svg.append(cursor)
-  const out = el('output', { className: 'num' })
-  // The same choice as the pointer over the chart, from the keyboard.
-  const slider = el('input', { type: 'range', min: 0, max: points.length - 1, ariaLabel: 'Run' })
-  const show = (i) => {
-    const { run, value } = points[i]
-    slider.value = i
-    slider.ariaValueText = `${run.label}, ${format(value, unit)}`
-    cursor.setAttribute('x1', x(i))
-    cursor.setAttribute('x2', x(i))
-    out.replaceChildren(el('a', { href: run.commit.url, textContent: run.label }), `  ${new Date(run.date).toISOString().slice(0, 10)}  ${format(value, unit)}`)
-  }
-  show(points.length - 1)
-  slider.addEventListener('input', () => show(slider.valueAsNumber))
-  svg.addEventListener('pointermove', (e) => {
-    const box = svg.getBoundingClientRect()
-    const i = Math.round(((e.clientX - box.left) / box.width) * (points.length - 1))
-    show(Math.min(points.length - 1, Math.max(0, i)))
-  })
-  return el('div', { className: 'chart' }, out, svg, ...(points.length > 1 ? [slider] : []))
-}
-
-function row(series, change, prereleases) {
+/** A benchmark: its chart from zero, one point per run, and the run under the pointer (or the arrow keys) in words. */
+function bench(series, change, prereleases) {
+  const { name, unit } = series
   // The latest run always shows, a prerelease or not.
-  const kept = series.points.filter((p, i) => prereleases || p.run.stable || i === series.points.length - 1)
-  const shown = { ...series, points: kept }
-  const cell = el('span', { className: change?.regression ? 'num bad' : 'num dim', textContent: change ? percent(change.ratio) : '' })
-  const details = el('details', {}, el('summary', {}, el('code', { textContent: series.name }), line(kept, 24).svg,
-    el('span', { className: 'num', textContent: format(kept.at(-1).value, series.unit) }), cell))
-  details.addEventListener('toggle', () => details.open && details.children.length === 1 && details.append(chart(shown)))
-  return details
+  const points = series.points.filter((p, i) => prereleases || p.run.stable || i === series.points.length - 1)
+  const last = points.length - 1
+  const max = Math.max(...points.map((p) => p.value)) || 1
+  const x = (i) => (last ? (i / last) * 100 : 100)
+  const y = (i) => 99 - (points[i].value / max) * 98
+  const path = last ? points.map((_, i) => `${x(i)},${y(i)}`) : [`0,${y(0)}`, `100,${y(0)}`]
+  const cursor = svgEl('line', { y1: 0, y2: 100 })
+  const svg = svgEl('svg', { viewBox: '0 0 100 100', preserveAspectRatio: 'none', tabindex: 0, role: 'slider', 'aria-label': `${name}, run`, 'aria-valuemin': 0, 'aria-valuemax': last })
+  svg.append(svgEl('polyline', { points: path.join(' ') }), cursor)
+
+  // Updated in place: replacing the link would drop the keyboard focus from it.
+  const [amount, link, day] = [el('strong'), el('a'), el('span')]
+  const reading = el('span', { className: 'num' }, amount, '  ', link, ' ', day)
+  let selected
+  const show = (i) => {
+    selected = Math.min(last, Math.max(0, i))
+    const { run, value } = points[selected]
+    const date = new Date(run.date).toISOString().slice(0, 10)
+    cursor.setAttribute('x1', x(selected))
+    cursor.setAttribute('x2', x(selected))
+    svg.setAttribute('aria-valuenow', selected)
+    svg.setAttribute('aria-valuetext', `${run.label}, ${date}, ${format(value, unit)}`)
+    amount.textContent = format(value, unit)
+    link.href = run.commit.url
+    link.textContent = run.label
+    day.textContent = date
+  }
+  show(last)
+  const point = (e) => {
+    const box = svg.getBoundingClientRect()
+    show(Math.round(((e.clientX - box.left) / box.width) * last))
+  }
+  svg.addEventListener('pointerdown', point)
+  // A pointer passing by must not change the link that has the keyboard focus.
+  svg.addEventListener('pointermove', (e) => document.activeElement === link || point(e))
+  svg.addEventListener('keydown', (e) => {
+    const to = { ArrowLeft: selected - 1, ArrowDown: selected - 1, ArrowRight: selected + 1, ArrowUp: selected + 1, Home: 0, End: last }[e.key]
+    if (to === undefined) return
+    e.preventDefault()
+    show(to)
+  })
+
+  const delta = el('span', { className: change?.regression ? 'num bad' : 'num dim', textContent: change ? percent(change.ratio) : '' })
+  const cell = el('div', { className: 'bench' }, el('code', { textContent: name }), el('div', { className: 'reading' }, reading, delta), svg)
+  // Back to the latest run, but not on the way to the link of an older one. A finger always leaves
+  // when it lifts, so a touch keeps its run.
+  cell.addEventListener('pointerleave', (e) => e.pointerType === 'touch' || cell.contains(document.activeElement) || show(last))
+  // Safari does not focus a clicked link: losing the focus to that click must not change its target.
+  cell.addEventListener('focusout', (e) => cell.contains(e.relatedTarget) || link.matches(':hover') || show(last))
+  return cell
 }
 
-function groups(list, keyOf, makeRow) {
-  return [...Map.groupBy(list, keyOf)].sort(([a], [b]) => a.localeCompare(b)).map(([key, items]) =>
-    el('section', { className: 'card' }, el('h3', { textContent: key.replaceAll('_', ' ') }), ...items.map(makeRow)))
+const grid = (cells) => el('div', { className: 'grid' }, ...cells)
+
+function groups(items, keyOf, makeCell) {
+  return [...Map.groupBy(items, keyOf)].sort(([a], [b]) => a.localeCompare(b)).map(([key, group]) =>
+    el('section', { className: 'card' }, el('h3', { textContent: key.replaceAll('_', ' ') }), grid(group.map(makeCell))))
 }
 
 const list = (items) => el('ul', {}, ...items.map((text) => el('li', {}, el('code', { textContent: text }))))
@@ -207,17 +216,17 @@ function render() {
   $('main').replaceChildren(
     el('h2', { textContent: 'Timings' }),
     el('p', { textContent: changes.size
-      ? `Lower is better. The last column compares with ${comparison.baseline} on one machine. The charts put runs of different machines together, so they show a trend, not a comparison.`
+      ? `Lower is better. The percentage compares with ${comparison.baseline} on one machine. The charts put runs of different machines together, so they show a trend, not a comparison.`
       : 'Lower is better. The charts put runs of different machines together, so they show a trend, not a comparison.' }),
-    ...groups(timings.live.filter(match), group, (s) => row(s, changes.get(s.name), prereleases)),
+    ...groups(timings.live.filter(match), group, (s) => bench(s, changes.get(s.name), prereleases)),
     el('h2', { textContent: 'CPU and memory' }),
     el('p', { textContent: 'Peak memory and the cores each bench binary kept busy. Both depend on the machine.' }),
-    ...groups(resources.live.filter(match), (s) => s.name.split(' / ')[1], (s) => row(s, null, prereleases)),
+    ...groups(resources.live.filter(match), (s) => s.name.split(' / ')[1], (s) => bench(s, null, prereleases)),
   )
   const archived = [...timings.archived, ...resources.archived].filter(match)
   if (archived.length) {
-    const box = el('details', { className: 'archived' }, el('summary', { textContent: `Archived: ${archived.length} benchmarks that no longer run` }))
-    box.addEventListener('toggle', () => box.open && box.children.length === 1 && box.append(...archived.map((s) => row(s, null, true))))
+    const box = el('details', {}, el('summary', { textContent: `Archived: ${archived.length} benchmarks that no longer run` }))
+    box.addEventListener('toggle', () => box.open && box.children.length === 1 && box.append(grid(archived.map((s) => bench(s, null, true)))))
     $('main').append(el('div', { className: 'card', style: 'margin-top: 40px' }, box))
   }
 }
