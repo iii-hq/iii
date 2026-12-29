@@ -83,10 +83,9 @@ type: "reference"
   - On a new connection, calls wait for the engine's first message, and the registrations go out before
     them. When that message does not come in 10 seconds, the calls go out without it.
   - A refusal of `observe` is an error for the code that asked for it.
-  - The new option `tracePayloads` (`trace_payloads` in Python and Rust, `TracePayloads` in Go) keeps the
-    input and output of a function out of its own `execute` span. A caller or an observer can still
-    record them, and an error message can hold a part of the input.
+</Update>
 
+<Update label="0.28.2" description="December 28, 2026">
   ## `compose::update-check` shows what an update would move
 
   `compose::update-check` takes the `file`, `worker`, and `workers` of `compose::update` and answers
@@ -95,7 +94,7 @@ type: "reference"
   `path`, `not_requested`, `unreached`), and whether the update would write the file or the lock
   and restart the project. It resolves through the same steps as the update, then writes,
   downloads, and restarts nothing. See
-  [Checking an update](/next/using-iii/compose#checking-an-update).
+  [Checking an update](../using-iii/compose#checking-an-update).
 
   ## A listener can limit the size of the messages it accepts
 
@@ -104,6 +103,14 @@ type: "reference"
   before). The engine drops a larger one without buffering it and answers its call with
   `payload_too_large`. Set it on a listener open to the internet. An older engine refuses a config
   that sets it.
+
+  ## A function can keep its payloads out of its trace span
+
+  The new option `tracePayloads` (`trace_payloads` in Python and Rust, `TracePayloads` in Go) keeps the
+  input and output of a function out of its own `execute` span. A caller or an observer can still
+  record them, and an error message can hold a part of the input.
+
+  [Compare 0.28.1 to 0.28.2](https://github.com/iii-hq/iii/compare/iii%2Fv0.28.1...iii%2Fv0.28.2).
 </Update>
 
 <Update label="0.28.1" description="December 22, 2026">
