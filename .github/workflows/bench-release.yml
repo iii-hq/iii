@@ -11,6 +11,10 @@ on:
       SLACK_CHANNEL_ID:
         required: false
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to measure, such as iii/v0.29.0-rc.1. Empty measures the branch this runs on'
+        required: false
 
 permissions:
   contents: write
@@ -22,6 +26,8 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   III_TELEMETRY_ENABLED: "false"
+  # What is measured: the tag asked for, or the tag or branch that started the run.
+  MEASURED_REF: ${{ inputs.tag || github.ref_name }}
   # The committed UI assets are enough here; engine/build.rs rebuilds them on a runner that has pnpm.
   SKIP_UI_BUILD: "1"
 
@@ -38,8 +44,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || '' }}
           fetch-depth: 0
           fetch-tags: true
+
+      # The release is only what is measured. The scripts and the page come from where this workflow
+      # does, so a tag cut from an older branch neither misses their fixes nor publishes its old page.
+      - name: Check out the benchmark tooling
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then REV="$GITHUB_SHA"; else REV=origin/main; fi
+          git worktree add --detach "$RUNNER_TEMP/tooling" "$REV"
+          echo "TOOLING=$RUNNER_TEMP/tooling/.github/scripts" >> "$GITHUB_ENV"
+          echo "MEASURED_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
 
       # ubuntu-latest has them all; another runner may not.
       - name: Install missing tools
@@ -83,8 +99,8 @@ jobs:
       - name: Extract version from tag
         id: meta
         run: |
-          if [[ "$GITHUB_REF_NAME" == iii/v* ]]; then
-            VERSION="${GITHUB_REF_NAME#iii/v}"
+          if [[ "$MEASURED_REF" == iii/v* ]]; then
+            VERSION="${MEASURED_REF#iii/v}"
           else
             VERSION="manual-$(date +%Y%m%d-%H%M%S)"
           fi
@@ -93,7 +109,7 @@ jobs:
       - name: Check out the previous stable release
         id: baseline
         run: |
-          TAG="$(python3 .github/scripts/bench_release.py baseline "$GITHUB_REF_NAME")"
+          TAG="$(python3 "$TOOLING/bench_release.py" baseline "$MEASURED_REF")"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           if [[ -n "$TAG" ]]; then
             git worktree add --detach "$RUNNER_TEMP/baseline" "refs/tags/$TAG"
@@ -114,7 +130,7 @@ jobs:
           if [[ -n "$BASELINE" ]]; then
             ARGS+=(--baseline "$BASELINE" --baseline-dir "$RUNNER_TEMP/baseline")
           fi
-          env "$RUNNER_VAR=$RUNNER_TEMP/bench-runner.sh" python3 .github/scripts/bench_release.py run "${ARGS[@]}"
+          env "$RUNNER_VAR=$RUNNER_TEMP/bench-runner.sh" python3 "$TOOLING/bench_release.py" run "${ARGS[@]}"
 
       # The history compares runs of different machines, so neither of the two stores alerts.
       - name: Store benchmark result
@@ -127,6 +143,7 @@ jobs:
           benchmark-data-dir-path: dev/bench
           github-token: ${{ secrets.GITHUB_TOKEN }}
           auto-push: true
+          ref: ${{ env.MEASURED_SHA }}
           comment-on-alert: false
 
       # iii.dev/benchmarks reads the history above when it builds.
@@ -171,6 +188,7 @@ jobs:
           benchmark-data-dir-path: dev/bench
           github-token: ${{ secrets.GITHUB_TOKEN }}
           auto-push: true
+          ref: ${{ env.MEASURED_SHA }}
           comment-on-alert: false
 
       # The two stores above own data.js; the page and comparisons.json next to it come from here.
@@ -182,11 +200,11 @@ jobs:
             git fetch origin gh-pages
             git worktree remove --force "$PAGES" 2>/dev/null || true
             git worktree add --detach "$PAGES" FETCH_HEAD
-            python3 .github/scripts/publish_bench_page.py --report bench-compare.json --commit "$GITHUB_SHA" --site "$PAGES/dev/bench"
+            python3 "$TOOLING/publish_bench_page.py" --report bench-compare.json --commit "$MEASURED_SHA" --site "$PAGES/dev/bench"
             git -C "$PAGES" add dev/bench
             if git -C "$PAGES" diff --cached --quiet; then echo "nothing changed"; exit 0; fi
             git -C "$PAGES" -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-              commit -m "publish the benchmark page and comparison for $GITHUB_REF_NAME"
+              commit -m "publish the benchmark page and comparison for $MEASURED_REF"
             # Another workflow may have pushed to gh-pages in between: start again from its tip.
             if git -C "$PAGES" push origin HEAD:gh-pages; then exit 0; fi
             echo "::warning::push to gh-pages failed (attempt $ATTEMPT)"
@@ -197,7 +215,7 @@ jobs:
         if: ${{ !cancelled() && steps.bench.outputs.regressions != '' && steps.bench.outputs.regressions != '0' }}
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/comments" -F body=@bench-comment.md --silent
+        run: gh api "repos/$GITHUB_REPOSITORY/commits/$MEASURED_SHA/comments" -F body=@bench-comment.md --silent
 
       - name: Upload raw criterion data
         if: ${{ !cancelled() }}

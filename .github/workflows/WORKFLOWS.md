@@ -321,7 +321,9 @@ The timings, CPU and memory of the release go to the history in gh-pages (`dev/b
 
 The page at [`dev/bench`](https://iii-hq.github.io/iii/dev/bench/) is `.github/bench-page/index.html`, published with each run next to `comparisons.json`, the result of the last 60 comparisons. Benchmarks missing from the latest run are listed as archived. To see a change to the page, serve a gh-pages checkout with the new file in `dev/bench`.
 
-`BENCH_RUNNER` (repository variable) names the runner, `ubuntu-latest` when unset. The job has a write token, so name a pool that gives each job a machine of its own. The runner group must allow `iii-hq/iii/.github/workflows/bench-release.yml@refs/heads/main`: `bench-release-tag.yml` calls that ref, because a runner group cannot allow a workflow that a tag starts. To measure a release again, rerun its `bench-release-tag.yml` run.
+`BENCH_RUNNER` (repository variable) names the runner, `ubuntu-latest` when unset. The job has a write token, so name a pool that gives each job a machine of its own. The runner group must allow `iii-hq/iii/.github/workflows/bench-release.yml@refs/heads/main`: `bench-release-tag.yml` calls that ref, because a runner group cannot allow a workflow that a tag starts. To measure a release again, or one whose tag was cut before these workflows, run `bench-release.yml` on `main` with its `tag`. It becomes the latest run of the page.
+
+Only the engine comes from the tag. The scripts and the page come from `main`, like the workflow.
 
 ---
 
