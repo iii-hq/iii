@@ -133,8 +133,21 @@ impl MockEngine {
 
     /// Push a frame to every currently connected client (the SDK under
     /// test). Lets tests drive engine→worker flows like `invokefunction`.
-    pub fn send_to_client(&self, frame: Value) {
-        let _ = self.to_client.send(frame.to_string());
+    /// The type comes first, as the engine writes it: the SDK reads such a
+    /// frame's payload without a tree.
+    pub fn send_to_client(&self, mut frame: Value) {
+        let kind = frame.as_object_mut().and_then(|it| it.remove("type"));
+        let rest = frame.to_string();
+        self.send_text_to_client(match kind {
+            Some(kind) if rest == "{}" => format!(r#"{{"type":{kind}}}"#),
+            Some(kind) => format!(r#"{{"type":{kind},{}"#, &rest[1..]),
+            None => rest,
+        });
+    }
+
+    /// Push a frame as it is.
+    pub fn send_text_to_client(&self, frame: String) {
+        let _ = self.to_client.send(frame);
     }
 
     /// Wait until `predicate` returns true on the current message list,

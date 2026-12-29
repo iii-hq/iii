@@ -7,6 +7,8 @@ const JSON_FRAGMENT_BYTES: usize = 1024 * 1024;
 
 #[cfg(test)]
 mod json_size_tests {
+    use futures_util::SinkExt;
+
     use super::*;
 
     #[tokio::test]
@@ -20,8 +22,10 @@ mod json_size_tests {
             let second = ws.next().await.unwrap().unwrap();
             (first, second)
         });
-        let (stream, _) = connect_async(format!("ws://{address}")).await.unwrap();
-        let (mut tx, _) = stream.split();
+        let (stream, _) = transport::connect(format!("ws://{address}"), None)
+            .await
+            .unwrap();
+        let (mut tx, _rx) = transport::split(stream);
         let sdk = IIIClient::new("ws://127.0.0.1:0");
         let rejected = IIIClient::prepare_envelope(&invocation("x".repeat(MAX_JSON_MESSAGE_BYTES)))
             .unwrap_err();
@@ -71,8 +75,8 @@ mod json_size_tests {
     fn rejected_function_handle_cannot_unregister_an_accepted_owner() {
         let sdk = IIIClient::new("ws://127.0.0.1:0");
         sdk.inner.running.store(true, Ordering::SeqCst);
-        let handler: RemoteFunctionHandlerWithMetadata =
-            Arc::new(|_, _| Box::pin(async { Ok(Value::Null) }));
+        let handler: PayloadHandler =
+            Arc::new(|_, _| Box::pin(async { Ok(Payload::Tree(Value::Null)) }));
         sdk.register_function_inner(
             RegisterFunctionMessage::with_id("size::handler".into()),
             Some(handler.clone()),
@@ -319,8 +323,10 @@ mod json_size_tests {
             ));
         });
 
-        let (stream, _) = connect_async(format!("ws://{address}")).await.unwrap();
-        let (mut tx, mut rx) = stream.split();
+        let (stream, _) = transport::connect(format!("ws://{address}"), None)
+            .await
+            .unwrap();
+        let (mut tx, mut rx) = transport::split(stream);
         let sdk = IIIClient::new("ws://127.0.0.1:0");
         for size in [
             MAX_JSON_FRAME_BYTES,
@@ -550,15 +556,13 @@ impl<T> MutexExt<T> for Mutex<T> {
     }
 }
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::{
     sync::{Notify, mpsc, oneshot},
     time::{Instant, interval, sleep, sleep_until},
 };
-#[cfg(test)]
-use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::{
     Bytes, Message as WsMessage, Utf8Bytes,
     protocol::{
@@ -587,6 +591,7 @@ use crate::{
     },
     observable::{FunctionEntry, HookOp, Observer},
     observe::{NOT_SENT, ObserverEntry, ObserverReason},
+    payload::{self, AnswerTail, Carrier, Payload, PayloadHandler},
     protocol::{
         Activation, CallAction, CallRequestWithMetadata, Caller, Dispatch, ErrorBody,
         FEATURE_OBSERVE_V1, FEATURE_OBSERVE_V2, FUNCTION_NAMESPACE_CONFLICT, Message,
@@ -594,8 +599,8 @@ use crate::{
         WORKER_NAMESPACE_CONFLICT, observe_codes,
     },
     reporter::Reporter,
-    transport::{self, WsConnectResult, WsStream},
-    types::{RemoteFunctionData, RemoteFunctionHandlerWithMetadata, TracePayloads},
+    transport::{self, SendError, WsConnectResult, WsTx},
+    types::{RemoteFunctionData, TracePayloads},
 };
 
 use iii_helpers::observability as telemetry;
@@ -1306,10 +1311,13 @@ pub(crate) enum Outbound {
     Shutdown,
 }
 
-type PendingInvocation = oneshot::Sender<Result<Value, Error>>;
+/// Gets the result as it came: the caller's task reads it.
+type PendingInvocation = oneshot::Sender<Result<Payload, Error>>;
 
-// WebSocket transmitter type alias
-type WsTx = futures_util::stream::SplitSink<WsStream, WsMessage>;
+/// Messages that wait for the socket are written together, up to this many
+/// bytes of JSON; a larger one goes alone. It bounds what is held in memory
+/// and what one write timeout covers.
+const MAX_WRITE_BYTES: usize = 64 * 1024;
 
 /// How long a stopping worker waits to send its close frame.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
@@ -1318,7 +1326,7 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 struct InboundInvocation {
     invocation_id: Option<Uuid>,
     function_id: String,
-    data: Value,
+    data: Payload,
     traceparent: Option<String>,
     baggage: Option<String>,
     metadata: Option<Value>,
@@ -1492,7 +1500,9 @@ fn same_type<A: 'static, B: 'static>(value: A) -> Result<B, A> {
 /// A handler's input as its `T`: a `Value` handler gets the value itself,
 /// any other type deserializes it. An array never becomes a struct with named
 /// fields, see [`ArrayInput`].
-fn handler_input<T: serde::de::DeserializeOwned + 'static>(input: Value) -> Result<T, Error> {
+pub(crate) fn handler_input<T: serde::de::DeserializeOwned + 'static>(
+    input: Value,
+) -> Result<T, Error> {
     same_type::<Value, T>(input)
         .or_else(|input| {
             if input.is_array() {
@@ -1570,16 +1580,16 @@ impl<'de> serde::Deserializer<'de> for ArrayInput {
 
 /// A handler's return value as JSON: a `Value` is the value itself, any
 /// other type serializes.
-fn handler_output<R: serde::Serialize + 'static>(output: R) -> Result<Value, Error> {
+pub(crate) fn handler_output<R: serde::Serialize + 'static>(output: R) -> Result<Value, Error> {
     same_type::<R, Value>(output)
         .or_else(|output| serde_json::to_value(&output).map_err(|e| Error::Serde(e.to_string())))
 }
 
 /// Helper trait used internally to convert a sync function into a
-/// [`RemoteFunctionHandlerWithMetadata`].
+/// [`PayloadHandler`].
 #[doc(hidden)]
 pub trait IntoSyncHandler<Marker>: Send + Sync + 'static {
-    fn into_handler(self) -> RemoteFunctionHandlerWithMetadata;
+    fn into_handler(self) -> PayloadHandler;
     fn request_format() -> Option<Value> {
         None
     }
@@ -1602,11 +1612,13 @@ where
     T: serde::de::DeserializeOwned + schemars::JsonSchema + Send + 'static,
     R: serde::Serialize + schemars::JsonSchema + Send + 'static,
 {
-    fn into_handler(self) -> RemoteFunctionHandlerWithMetadata {
-        Arc::new(move |input: Value, _metadata: Option<Value>| {
-            let output = handler_input::<T>(input)
+    fn into_handler(self) -> PayloadHandler {
+        Arc::new(move |payload: Payload, _metadata: Option<Value>| {
+            let form = payload.form();
+            let output = payload
+                .read::<T>()
                 .and_then(&self)
-                .and_then(handler_output);
+                .and_then(|output| form.write(output));
             Box::pin(async move { output })
         })
     }
@@ -1629,11 +1641,13 @@ where
     T: serde::de::DeserializeOwned + schemars::JsonSchema + Send + 'static,
     R: serde::Serialize + schemars::JsonSchema + Send + 'static,
 {
-    fn into_handler(self) -> RemoteFunctionHandlerWithMetadata {
-        Arc::new(move |input: Value, metadata: Option<Value>| {
-            let output = handler_input::<T>(input)
+    fn into_handler(self) -> PayloadHandler {
+        Arc::new(move |payload: Payload, metadata: Option<Value>| {
+            let form = payload.form();
+            let output = payload
+                .read::<T>()
                 .and_then(|arg| self(arg, metadata))
-                .and_then(handler_output);
+                .and_then(|output| form.write(output));
             Box::pin(async move { output })
         })
     }
@@ -1652,10 +1666,10 @@ where
 // =============================================================================
 
 /// Helper trait used internally to convert an async function into a
-/// [`RemoteFunctionHandlerWithMetadata`].
+/// [`PayloadHandler`].
 #[doc(hidden)]
 pub trait IntoAsyncHandler<Marker>: Send + Sync + 'static {
-    fn into_handler(self) -> RemoteFunctionHandlerWithMetadata;
+    fn into_handler(self) -> PayloadHandler;
     fn request_format() -> Option<Value> {
         None
     }
@@ -1665,9 +1679,10 @@ pub trait IntoAsyncHandler<Marker>: Send + Sync + 'static {
 }
 
 /// Build the dispatchable handler for a typed async function: the JSON input
-/// as `T`, `f`, and its result as JSON, a `Value` passed as is both ways.
+/// as `T`, `f`, and its result as JSON, a `Value` passed as is both ways. The
+/// result is of the input's form.
 /// Deserialization failures surface as [`Error::Serde`].
-fn async_handler<F, T, Fut, R>(f: F) -> RemoteFunctionHandlerWithMetadata
+fn async_handler<F, T, Fut, R>(f: F) -> PayloadHandler
 where
     F: Fn(T) -> Fut + Send + Sync + 'static,
     T: serde::de::DeserializeOwned + Send + 'static,
@@ -1675,15 +1690,16 @@ where
     R: serde::Serialize + Send + 'static,
 {
     Arc::new(
-        move |input: Value,
+        move |payload: Payload,
               _metadata: Option<Value>|
               -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<Value, Error>> + Send>,
+            Box<dyn std::future::Future<Output = Result<Payload, Error>> + Send>,
         > {
-            match handler_input::<T>(input) {
+            let form = payload.form();
+            match payload.read::<T>() {
                 Ok(arg) => {
                     let fut = f(arg);
-                    Box::pin(async move { fut.await.and_then(handler_output) })
+                    Box::pin(async move { fut.await.and_then(|output| form.write(output)) })
                 }
                 Err(err) => Box::pin(async move { Err(err) }),
             }
@@ -1693,7 +1709,7 @@ where
 
 /// Build the dispatchable handler for a typed async function that also accepts
 /// per-invocation metadata as its second argument.
-fn async_handler_with_metadata<F, T, Fut, R>(f: F) -> RemoteFunctionHandlerWithMetadata
+fn async_handler_with_metadata<F, T, Fut, R>(f: F) -> PayloadHandler
 where
     F: Fn(T, Option<Value>) -> Fut + Send + Sync + 'static,
     T: serde::de::DeserializeOwned + Send + 'static,
@@ -1701,15 +1717,16 @@ where
     R: serde::Serialize + Send + 'static,
 {
     Arc::new(
-        move |input: Value,
+        move |payload: Payload,
               metadata: Option<Value>|
               -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<Value, Error>> + Send>,
+            Box<dyn std::future::Future<Output = Result<Payload, Error>> + Send>,
         > {
-            match handler_input::<T>(input) {
+            let form = payload.form();
+            match payload.read::<T>() {
                 Ok(arg) => {
                     let fut = f(arg, metadata);
-                    Box::pin(async move { fut.await.and_then(handler_output) })
+                    Box::pin(async move { fut.await.and_then(|output| form.write(output)) })
                 }
                 Err(err) => Box::pin(async move { Err(err) }),
             }
@@ -1730,7 +1747,7 @@ where
     Fut: std::future::Future<Output = Result<R, Error>> + Send + 'static,
     R: serde::Serialize + schemars::JsonSchema + Send + 'static,
 {
-    fn into_handler(self) -> RemoteFunctionHandlerWithMetadata {
+    fn into_handler(self) -> PayloadHandler {
         async_handler(self)
     }
 
@@ -1753,7 +1770,7 @@ where
     Fut: std::future::Future<Output = Result<R, Error>> + Send + 'static,
     R: serde::Serialize + schemars::JsonSchema + Send + 'static,
 {
-    fn into_handler(self) -> RemoteFunctionHandlerWithMetadata {
+    fn into_handler(self) -> PayloadHandler {
         async_handler_with_metadata(self)
     }
 
@@ -1809,7 +1826,7 @@ fn empty_message() -> RegisterFunctionMessage {
 /// the function is observed is set with hooks: see [`hooks`](crate::hooks).
 pub struct RegisterFunction {
     message: RegisterFunctionMessage,
-    handler: Option<RemoteFunctionHandlerWithMetadata>,
+    handler: Option<PayloadHandler>,
     local_dispatch: bool,
     trace_payloads: Option<TracePayloads>,
 }
@@ -1817,7 +1834,7 @@ pub struct RegisterFunction {
 /// The parts of a [`RegisterFunction`].
 pub(crate) struct RegistrationParts {
     pub message: RegisterFunctionMessage,
-    pub handler: Option<RemoteFunctionHandlerWithMetadata>,
+    pub handler: Option<PayloadHandler>,
     pub local_dispatch: bool,
     pub trace_payloads: Option<TracePayloads>,
 }
@@ -1971,7 +1988,7 @@ impl RegisterFunction {
     /// so this has no effect on it. The last of `trace_payloads` and
     /// [`trace_payloads_when`](Self::trace_payloads_when) called wins.
     pub fn trace_payloads(mut self, enabled: bool) -> Self {
-        self.trace_payloads = (!enabled).then(|| Arc::new(|_: &Value| false) as TracePayloads);
+        self.trace_payloads = (!enabled).then_some(TracePayloads::Never);
         self
     }
 
@@ -1995,7 +2012,7 @@ impl RegisterFunction {
     where
         F: Fn(&Value) -> bool + Send + Sync + 'static,
     {
-        self.trace_payloads = Some(Arc::new(record));
+        self.trace_payloads = Some(TracePayloads::When(Arc::new(record)));
         self
     }
 
@@ -2573,7 +2590,7 @@ impl IIIClient {
     fn register_function_inner(
         &self,
         message: RegisterFunctionMessage,
-        handler: Option<RemoteFunctionHandlerWithMetadata>,
+        handler: Option<PayloadHandler>,
     ) -> FunctionRef {
         self.register_function_parts(RegistrationParts {
             message,
@@ -3109,7 +3126,7 @@ impl IIIClient {
         }
 
         match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(result)) => result,
+            Ok(Ok(result)) => result.and_then(Payload::into_value),
             Ok(Err(_)) => Err(Error::NotConnected),
             Err(_) => {
                 self.inner.pending.lock_or_recover().remove(&invocation_id);
@@ -3266,13 +3283,19 @@ impl IIIClient {
         let budget = if matches!(
             message,
             Message::InvokeFunction { .. } | Message::InvocationResult { .. }
-        ) && self.get_connection_state() == IIIConnectionState::Connected
-        {
-            Some(&self.inner.spare_capacity_budget)
+        ) {
+            self.spare_capacity_budget()
         } else {
             None
         };
         Self::prepare_envelope_with_budget(message, budget, self.engine_observes_v2())
+    }
+
+    /// The budget for a call or an answer to keep its buffer's spare bytes,
+    /// while connected.
+    fn spare_capacity_budget(&self) -> Option<&Arc<AtomicUsize>> {
+        (self.get_connection_state() == IIIConnectionState::Connected)
+            .then_some(&self.inner.spare_capacity_budget)
     }
 
     fn prepare_envelope(message: &Message) -> Result<PreparedEnvelope, Error> {
@@ -3299,9 +3322,6 @@ impl IIIClient {
                 envelope
             });
         }
-        let error_message = format!(
-            "Serialized JSON envelope is {size} bytes; limit is {MAX_JSON_MESSAGE_BYTES} bytes. Use streams for larger payloads: https://iii.dev/docs/creating-workers/streaming#payload-size"
-        );
         if let Message::InvocationResult {
             invocation_id,
             function_id,
@@ -3309,38 +3329,82 @@ impl IIIClient {
             ..
         } = message
         {
-            // An error answer in place of one too large to send: not the
-            // handler's outcome, so it activates no observer. A call the
-            // deliver hook delivered says so; any other matched none.
-            let (matched, delivered) = match (observes_v2, *delivered) {
-                (false, _) => (None, false),
-                (true, true) => (None, true),
-                (true, false) => (Some(Vec::new()), false),
-            };
-            let fallback = Message::InvocationResult {
-                invocation_id: *invocation_id,
-                function_id: function_id.clone(),
-                result: None,
-                error: Some(ErrorBody {
-                    code: "payload_too_large".to_string(),
-                    message: error_message.clone(),
-                    stacktrace: None,
-                }),
-                traceparent: None,
-                baggage: None,
-                matched,
-                delivered,
-            };
-            let payload = serde_json::to_string(&fallback)?;
-            if payload.len() <= MAX_JSON_MESSAGE_BYTES {
-                return Ok(PreparedEnvelope::from_json(payload, None, None));
-            }
+            return Self::too_large_answer(
+                *invocation_id,
+                function_id,
+                *delivered,
+                size,
+                observes_v2,
+            );
         }
-        Err(Error::Remote {
+        Err(Self::too_large(size))
+    }
+
+    fn too_large(size: usize) -> Error {
+        Error::Remote {
             code: "payload_too_large".to_string(),
-            message: error_message,
+            message: format!(
+                "Serialized JSON envelope is {size} bytes; limit is {MAX_JSON_MESSAGE_BYTES} bytes. Use streams for larger payloads: https://iii.dev/docs/creating-workers/streaming#payload-size"
+            ),
             stacktrace: None,
-        })
+        }
+    }
+
+    /// The error answer in place of one of `size` bytes, too large to send:
+    /// not the handler's outcome, so it activates no observer. A call the
+    /// deliver hook delivered says so; any other matched none.
+    fn too_large_answer(
+        invocation_id: Uuid,
+        function_id: &str,
+        delivered: bool,
+        size: usize,
+        observes_v2: bool,
+    ) -> Result<PreparedEnvelope, Error> {
+        let (matched, delivered) = match (observes_v2, delivered) {
+            (false, _) => (None, false),
+            (true, true) => (None, true),
+            (true, false) => (Some(Vec::new()), false),
+        };
+        let error = Self::too_large(size);
+        let payload = serde_json::to_string(&Message::InvocationResult {
+            invocation_id,
+            function_id: function_id.to_string(),
+            result: None,
+            error: Some(crate::dispatch::error_body(error.clone(), None)),
+            traceparent: None,
+            baggage: None,
+            matched,
+            delivered,
+        })?;
+        if payload.len() > MAX_JSON_MESSAGE_BYTES {
+            return Err(error);
+        }
+        Ok(PreparedEnvelope::from_json(payload, None, None))
+    }
+
+    /// Sends the answer of a call whose result is text already: it goes into
+    /// the message as it is.
+    fn send_text_answer(
+        &self,
+        invocation_id: Uuid,
+        function_id: &str,
+        result: &str,
+        tail: &AnswerTail<'_>,
+    ) -> Result<(), Error> {
+        let answer = payload::answer(invocation_id, function_id, result, tail)?;
+        let size = answer.len();
+        let envelope = if size <= MAX_JSON_MESSAGE_BYTES {
+            PreparedEnvelope::from_json(answer, None, self.spare_capacity_budget())
+        } else {
+            Self::too_large_answer(
+                invocation_id,
+                function_id,
+                tail.delivered,
+                size,
+                self.engine_observes_v2(),
+            )?
+        };
+        self.send_prepared(envelope)
     }
 
     pub(crate) fn send_message(&self, message: Message) -> Result<(), Error> {
@@ -3445,7 +3509,7 @@ impl IIIClient {
                         .store(ENGINE_FEATURES_UNKNOWN, Ordering::SeqCst);
                     self.next_connection_epoch();
                     self.set_connection_state(IIIConnectionState::Connected);
-                    let (mut ws_tx, mut ws_rx) = stream.split();
+                    let (mut ws_tx, mut ws_rx) = transport::split(stream);
 
                     // Reconnect: present the previous engine-assigned identity
                     // BEFORE the registration replay so the engine retires the
@@ -3547,27 +3611,23 @@ impl IIIClient {
                     while self.inner.running.load(Ordering::SeqCst) && !should_reconnect {
                         tokio::select! {
                             outgoing = rx.recv() => {
-                                match outgoing {
-                                    Some(Outbound::Message(mut message)) => {
-                                        if let Err(err) = self.send_ws(&mut ws_tx, &message).await {
+                                let shutdown = match outgoing {
+                                    Some(Outbound::Message(message)) => {
+                                        queue.push(message);
+                                        let shutdown = Self::take_waiting(&mut rx, &mut queue);
+                                        if let Err(err) = self.flush_queue(&mut ws_tx, &mut queue).await {
                                             tracing::warn!(error = %err, "send failed; reconnecting");
-                                            message.write_failed = true;
-                                            queue.push(message);
                                             should_reconnect = true;
                                         }
+                                        shutdown
                                     }
-                                    Some(Outbound::Shutdown) => {
-                                        self.inner.running.store(false, Ordering::SeqCst);
-                                        self.abandon_reports(&mut queue, &mut reports, &mut rx);
-                                        Self::close_ws(&mut ws_tx).await;
-                                        return;
-                                    }
-                                    None => {
-                                        self.inner.running.store(false, Ordering::SeqCst);
-                                        self.abandon_reports(&mut queue, &mut reports, &mut rx);
-                                        Self::close_ws(&mut ws_tx).await;
-                                        return;
-                                    }
+                                    Some(Outbound::Shutdown) | None => true,
+                                };
+                                if shutdown {
+                                    self.inner.running.store(false, Ordering::SeqCst);
+                                    self.abandon_reports(&mut queue, &mut reports, &mut rx);
+                                    Self::close_ws(&mut ws_tx).await;
+                                    return;
                                 }
                             }
                             incoming = ws_rx.next() => {
@@ -3847,25 +3907,87 @@ impl IIIClient {
         *queue = deduped_rev;
     }
 
+    /// Moves what already waits in `rx` to `queue`, about as much as one write
+    /// takes; `true` when the worker is to stop after it.
+    fn take_waiting(
+        rx: &mut mpsc::UnboundedReceiver<Outbound>,
+        queue: &mut Vec<PreparedEnvelope>,
+    ) -> bool {
+        let mut bytes: usize = queue.iter().map(|message| message.payload.len()).sum();
+        while bytes < MAX_WRITE_BYTES {
+            match rx.try_recv() {
+                Ok(Outbound::Message(message)) => {
+                    bytes += message.payload.len();
+                    queue.push(message);
+                }
+                Ok(Outbound::Shutdown) => return true,
+                Err(_) => break,
+            }
+        }
+        false
+    }
+
+    /// Sends `queue` in order. On failure it keeps what was not sent: first
+    /// the message whose write failed, then the ones behind it, untouched.
     async fn flush_queue(
         &self,
         ws_tx: &mut WsTx,
         queue: &mut Vec<PreparedEnvelope>,
     ) -> Result<(), Error> {
-        let mut drained = Vec::new();
-        std::mem::swap(queue, &mut drained);
-
-        let mut iter = drained.into_iter();
-        while let Some(mut message) = iter.next() {
-            if let Err(err) = self.send_ws(ws_tx, &message).await {
-                message.write_failed = true;
-                queue.push(message);
-                queue.extend(iter);
-                return Err(err);
+        let mut sent = 0;
+        let mut result = Ok(());
+        while sent < queue.len() && result.is_ok() {
+            let waiting = &queue[sent..];
+            let together = if ws_tx.can_hold() {
+                Self::fit_one_write(waiting)
+            } else {
+                1
+            };
+            let done;
+            (done, result) = self.send_together(ws_tx, &waiting[..together]).await;
+            sent += done;
+            if done < together {
+                queue[sent].write_failed = true;
             }
         }
+        queue.drain(..sent);
+        result
+    }
 
-        Ok(())
+    /// How many messages at the front of `queue`, not empty, go in one write.
+    fn fit_one_write(queue: &[PreparedEnvelope]) -> usize {
+        let mut bytes = 0;
+        let fitting = queue.iter().take_while(|message| {
+            bytes += message.payload.len();
+            bytes <= MAX_WRITE_BYTES
+        });
+        fitting.count().max(1)
+    }
+
+    /// Sends messages in one write; returns how many were sent.
+    async fn send_together(
+        &self,
+        ws_tx: &mut WsTx,
+        messages: &[PreparedEnvelope],
+    ) -> (usize, Result<(), Error>) {
+        if let [message] = messages {
+            let result = self.send_ws(ws_tx, message).await;
+            return (usize::from(result.is_ok()), result);
+        }
+        let timeout = self.inner.timings.lock_or_recover().idle_timeout;
+        let frames = messages
+            .iter()
+            .map(|message| WsMessage::Text(message.payload.clone()));
+        match ws_tx.send_as_one(frames, timeout).await {
+            Ok(()) => (messages.len(), Ok(())),
+            Err((sent, SendError::Socket(error))) => (sent, Err(error.into())),
+            Err((sent, SendError::Timeout)) => (sent, Err(Self::write_timed_out())),
+        }
+    }
+
+    fn write_timed_out() -> Error {
+        tracing::warn!("websocket send timed out; treating link as dead");
+        Error::Timeout
     }
 
     async fn send_ws(&self, ws_tx: &mut WsTx, message: &PreparedEnvelope) -> Result<(), Error> {
@@ -3892,10 +4014,7 @@ impl IIIClient {
         match tokio::time::timeout(timeout, ws_tx.send(frame)).await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(err)) => Err(err.into()),
-            Err(_) => {
-                tracing::warn!("websocket send timed out; treating link as dead");
-                Err(Error::Timeout)
-            }
+            Err(_) => Err(Self::write_timed_out()),
         }
     }
 
@@ -3911,6 +4030,30 @@ impl IIIClient {
     }
 
     pub(crate) fn handle_message(&self, payload: &str) -> Result<(), Error> {
+        match Carrier::read(payload) {
+            Some(Carrier::Invocation(call)) => {
+                self.handle_invoke_function(InboundInvocation {
+                    invocation_id: call.invocation_id,
+                    function_id: call.function_id,
+                    data: Payload::Text(call.data.get().to_string()),
+                    traceparent: call.traceparent,
+                    baggage: call.baggage,
+                    metadata: call.metadata,
+                    caller: call.caller,
+                    observe_depth: call.observe_depth,
+                    activation: call.activation,
+                });
+                return Ok(());
+            }
+            Some(Carrier::Outcome(outcome)) => {
+                let result = outcome
+                    .result
+                    .map(|text| Payload::Text(text.get().to_string()));
+                self.handle_invocation_result(outcome.invocation_id, result, outcome.error);
+                return Ok(());
+            }
+            None => {}
+        }
         let message: Message = serde_json::from_str(payload)?;
 
         match message {
@@ -3920,7 +4063,7 @@ impl IIIClient {
                 error,
                 ..
             } => {
-                self.handle_invocation_result(invocation_id, result, error);
+                self.handle_invocation_result(invocation_id, result.map(Payload::Tree), error);
             }
             Message::InvokeFunction {
                 invocation_id,
@@ -3938,7 +4081,7 @@ impl IIIClient {
                 self.handle_invoke_function(InboundInvocation {
                     invocation_id,
                     function_id,
-                    data,
+                    data: Payload::Tree(data),
                     traceparent,
                     baggage,
                     metadata,
@@ -4212,7 +4355,7 @@ impl IIIClient {
     fn handle_invocation_result(
         &self,
         invocation_id: Uuid,
-        result: Option<Value>,
+        result: Option<Payload>,
         error: Option<ErrorBody>,
     ) {
         let sender = self.inner.pending.lock_or_recover().remove(&invocation_id);
@@ -4223,7 +4366,7 @@ impl IIIClient {
                     message: error.message,
                     stacktrace: error.stacktrace,
                 }),
-                None => Ok(result.unwrap_or(Value::Null)),
+                None => Ok(result.unwrap_or(Payload::Tree(Value::Null))),
             };
             let _ = sender.send(result);
         }
@@ -4350,20 +4493,35 @@ impl IIIClient {
                 };
                 // Streams in the result: pipes replace them, and their pumps
                 // start now, while the caller reads.
+                // Text holds none: `execute` made a tree of any that might.
                 let mut result = answer.result;
-                if let Ok(value) = &mut result {
+                if let Ok(Payload::Tree(value)) = &mut result {
                     match crate::streams::prepare(&iii, value).await {
                         Ok(pumps) => drop(pumps),
                         Err(error) => result = Err(crate::dispatch::error_body(error, None)),
                     }
                 }
-                let (result, error) = match result {
-                    Ok(value) => (Some(value), None),
-                    Err(body) => (None, Some(body)),
-                };
                 // How the call is delivered: to an engine without
                 // `observe.v2` (`Route::Engine`), always `Delivery::Every`.
                 let (matched, delivered) = answer.delivery.into_wire();
+                let (result, error) = match result {
+                    Ok(Payload::Text(result)) => {
+                        let tail = AnswerTail {
+                            traceparent: resp_tp.as_deref(),
+                            baggage: resp_bg.as_deref(),
+                            matched: matched.as_deref(),
+                            delivered,
+                        };
+                        let sent =
+                            iii.send_text_answer(invocation_id, &function_id, &result, &tail);
+                        if let Err(error) = sent {
+                            tracing::warn!(error = %error, "JSON envelope rejected locally");
+                        }
+                        return;
+                    }
+                    Ok(Payload::Tree(value)) => (Some(value), None),
+                    Err(body) => (None, Some(body)),
+                };
                 let _ = iii.send_message(Message::InvocationResult {
                     invocation_id,
                     function_id,
@@ -4377,7 +4535,8 @@ impl IIIClient {
             } else {
                 match answer.result {
                     // Nobody reads a void call's result.
-                    Ok(value) => crate::streams::release(&value),
+                    Ok(Payload::Tree(value)) => crate::streams::release(&value),
+                    Ok(Payload::Text(_)) => {}
                     Err(body) => {
                         tracing::warn!(code = %body.code, error = %body.message, "error handling async invocation");
                     }
@@ -5459,8 +5618,35 @@ mod tests {
             let stored = funcs.get("test::untyped").expect("stored");
             stored.handler.as_ref().expect("has handler").clone()
         };
-        let out = handler(json!({"name": "world"}), None).await.unwrap();
+        let out = call_handler(&handler, json!({"name": "world"}), None).await;
         assert_eq!(out, json!({"echo": {"name": "world"}}));
+    }
+
+    /// What `handler` answers, which is the same for a tree and for text.
+    async fn call_handler(
+        handler: &PayloadHandler,
+        input: Value,
+        metadata: Option<Value>,
+    ) -> Value {
+        let text = Payload::Text(input.to_string());
+        let from_text = handler(text, metadata.clone()).await.unwrap();
+        assert!(matches!(from_text, Payload::Text(_)), "{from_text:?}");
+        let from_tree = handler(Payload::Tree(input), metadata).await.unwrap();
+        assert!(matches!(from_tree, Payload::Tree(_)), "{from_tree:?}");
+        let output = from_tree.into_value().unwrap();
+        assert_eq!(from_text.into_value().unwrap(), output);
+        output
+    }
+
+    /// `input` read by [`handler_input`], and the same from text.
+    fn handler_input<T>(input: Value) -> Result<T, Error>
+    where
+        T: serde::de::DeserializeOwned + std::fmt::Debug + 'static,
+    {
+        let from_text = Payload::Text(input.to_string()).read::<T>();
+        let from_tree = super::handler_input::<T>(input);
+        assert_eq!(format!("{from_text:?}"), format!("{from_tree:?}"));
+        from_text
     }
 
     #[test]
@@ -5523,6 +5709,61 @@ mod tests {
         );
     }
 
+    /// The members of a result come as its type has them, and a result with a
+    /// stream in it is still found: its text goes through a tree. The clock is
+    /// paused: the pipe's own wait for an engine passes at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_result_is_sent_as_its_type_writes_it() {
+        #[derive(serde::Deserialize, schemars::JsonSchema)]
+        struct Input {
+            with_stream: bool,
+        }
+        #[derive(serde::Serialize, schemars::JsonSchema)]
+        struct Output {
+            z: i64,
+            a: f32,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            file: Option<crate::OutputStream>,
+        }
+        let iii = IIIClient::new("ws://127.0.0.1:0");
+        iii.inner.running.store(true, Ordering::SeqCst);
+        let mut sent = iii.inner.receiver.lock_or_recover().take().unwrap();
+        iii.register_function(
+            "test::output",
+            RegisterFunction::new(|input: Input| {
+                let file = input
+                    .with_stream
+                    .then(|| crate::OutputStream::to_writer(tokio::io::sink()));
+                Ok(Output { z: 1, a: 0.5, file })
+            })
+            // Another test of this process may have set a tracer.
+            .trace_payloads(false),
+        );
+        let id = "00000000-0000-4000-8000-000000000001";
+        let mut answer = async |with_stream: bool| {
+            iii.handle_message(&format!(
+                r#"{{"type":"invokefunction","invocation_id":"{id}","function_id":"test::output","data":{{"with_stream":{with_stream}}}}}"#
+            ))
+            .unwrap();
+            loop {
+                let next = tokio::time::timeout(Duration::from_secs(600), sent.recv());
+                let Some(Outbound::Message(message)) = next.await.unwrap() else {
+                    panic!("the worker stopped");
+                };
+                if message.payload.starts_with(r#"{"type":"invocationresult""#) {
+                    return message.payload.to_string();
+                }
+            }
+        };
+        let plain = answer(false).await;
+        assert!(plain.contains(r#""result":{"z":1,"a":0.5}"#), "{plain}");
+        // No engine to open a pipe to: the call fails, and no placeholder of
+        // this process reaches the wire.
+        let with_stream = answer(true).await;
+        assert!(with_stream.contains(r#""error":{"#), "{with_stream}");
+        assert!(!with_stream.contains("access_key"), "{with_stream}");
+    }
+
     #[tokio::test]
     async fn new_async_delivers_metadata_as_second_arg() {
         let iii = register_worker("ws://localhost:1234", InitOptions::default());
@@ -5546,14 +5787,13 @@ mod tests {
         };
 
         // Metadata present: delivered as the second argument, payload untouched.
-        let out = handler(json!({ "x": 1 }), Some(json!({ "session_id": "s" })))
-            .await
-            .unwrap();
+        let sidecar = Some(json!({ "session_id": "s" }));
+        let out = call_handler(&handler, json!({ "x": 1 }), sidecar).await;
         assert_eq!(out["input"], json!({ "x": 1 }));
         assert_eq!(out["metadata"], json!({ "session_id": "s" }));
 
         // Metadata absent: handler still runs, sees null.
-        let out_none = handler(json!({ "x": 2 }), None).await.unwrap();
+        let out_none = call_handler(&handler, json!({ "x": 2 }), None).await;
         assert_eq!(out_none["metadata"], Value::Null);
     }
 
@@ -6526,6 +6766,134 @@ mod nodelay_tests {
 }
 
 #[cfg(test)]
+mod write_together_tests {
+    use tokio_tungstenite::tungstenite::Error as WsError;
+
+    use super::*;
+
+    fn message(number: usize, bytes: usize) -> PreparedEnvelope {
+        let payload = format!("{number}:{}", "x".repeat(bytes));
+        PreparedEnvelope::from_json(payload, None, None)
+    }
+
+    fn number(message: &str) -> usize {
+        message.split(':').next().unwrap().parse().unwrap()
+    }
+
+    #[test]
+    fn what_waits_is_taken_a_write_at_a_time_and_up_to_a_shutdown() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut queue = vec![message(0, 1000)];
+        assert!(!IIIClient::take_waiting(&mut rx, &mut queue));
+        assert_eq!(queue.len(), 1, "nothing waits");
+
+        for number in 1..=100 {
+            let _ = tx.send(Outbound::Message(message(number, 1000)));
+        }
+        let _ = tx.send(Outbound::Shutdown);
+        let _ = tx.send(Outbound::Message(message(101, 1000)));
+        assert!(!IIIClient::take_waiting(&mut rx, &mut queue));
+        assert_eq!(queue.len(), MAX_WRITE_BYTES / 1000 + 1);
+
+        queue.clear();
+        assert!(IIIClient::take_waiting(&mut rx, &mut queue));
+        assert_eq!(
+            number(queue.last().unwrap().payload.as_str()),
+            100,
+            "what was sent before the shutdown still goes out"
+        );
+    }
+
+    #[test]
+    fn one_write_is_bounded_and_a_large_message_goes_alone() {
+        let large = MAX_WRITE_BYTES + 1;
+        let half = MAX_WRITE_BYTES / 2 - 10;
+        for (sizes, together) in [
+            (vec![1], 1),
+            (vec![1, 1, 1], 3),
+            (vec![half, half, half], 2),
+            (vec![large, 1], 1),
+            (vec![1, large, 1], 1),
+            (vec![1, 1, large], 2),
+        ] {
+            let queue: Vec<_> = sizes.iter().map(|size| message(0, *size)).collect();
+            assert_eq!(IIIClient::fit_one_write(&queue), together, "{sizes:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn messages_of_every_size_arrive_in_order() {
+        let (address, server) = transport::test_engine::spawn(false).await;
+        let (stream, _) = transport::connect(format!("ws://{address}"), None)
+            .await
+            .unwrap();
+        let (mut tx, _rx) = transport::split(stream);
+        let mut engine = server.await.unwrap();
+
+        // The fourth is sent in fragments.
+        let sizes = [10, 100, 70_000, MAX_JSON_FRAME_BYTES + 1, 40_000, 40_000];
+        let sizes: Vec<usize> = sizes.into_iter().chain([200; 1000]).collect();
+        let mut queue: Vec<_> = sizes
+            .iter()
+            .enumerate()
+            .map(|(number, size)| message(number, *size))
+            .collect();
+        let sdk = IIIClient::new("ws://127.0.0.1:0");
+        let read = tokio::spawn(async move {
+            for (at, size) in sizes.into_iter().enumerate() {
+                let text = engine.next().await.unwrap().unwrap().into_text().unwrap();
+                assert_eq!(number(&text), at);
+                assert_eq!(text.split(':').nth(1).unwrap().len(), size);
+            }
+        });
+        sdk.flush_queue(&mut tx, &mut queue).await.unwrap();
+        assert!(queue.is_empty());
+        // Nothing is left behind: the last arrives with no write after it.
+        read.await.unwrap();
+    }
+
+    /// A connection that stops halfway through a write: what the engine can
+    /// still read of it was sent, and only the rest is sent again.
+    #[tokio::test]
+    async fn a_failed_write_keeps_exactly_what_was_not_sent() {
+        for bytes in [300, 5_000, 30_000] {
+            let (address, server) = transport::test_engine::spawn(false).await;
+            let (stream, _) = transport::connect(format!("ws://{address}"), None)
+                .await
+                .unwrap();
+            let (mut tx, rx) = transport::split(stream);
+            // It accepts the connection and reads nothing.
+            let mut engine = server.await.unwrap();
+
+            let total = 32 * 1024 * 1024 / bytes;
+            let mut queue: Vec<_> = (0..total).map(|number| message(number, bytes)).collect();
+            let sdk = IIIClient::new("ws://127.0.0.1:0");
+            sdk.inner.timings.lock_or_recover().idle_timeout = Duration::from_millis(200);
+            let error = sdk.flush_queue(&mut tx, &mut queue).await.unwrap_err();
+            assert!(matches!(error, Error::Timeout), "{error:?}");
+            drop((tx, rx));
+
+            let mut received = 0;
+            loop {
+                match engine.next().await {
+                    Some(Ok(frame)) => {
+                        assert_eq!(number(frame.to_text().unwrap()), received);
+                        received += 1;
+                    }
+                    Some(Err(WsError::Protocol(_) | WsError::Io(_))) | None => break,
+                    Some(Err(error)) => panic!("{error}"),
+                }
+            }
+            assert!(received > 0 && received < total, "{received} of {total}");
+            assert_eq!(number(queue[0].payload.as_str()), received);
+            assert_eq!(queue.len(), total - received);
+            assert!(queue[0].write_failed, "it may have been read in part");
+            assert!(!queue[1..].iter().any(|message| message.write_failed));
+        }
+    }
+}
+
+#[cfg(test)]
 mod held_frames_tests {
     use super::*;
     use crate::reporter::{Gate, PendingItem, ReportFrame};
@@ -7193,17 +7561,15 @@ mod observe_capture_tests {
     fn the_last_trace_payloads_setting_wins() {
         let echo = || RegisterFunction::new(|input: Value| Ok::<_, Error>(input));
         let rule = |registration: RegisterFunction| registration.into_parts().trace_payloads;
-        let input = json!({});
+        let never = |rule| matches!(rule, Some(TracePayloads::Never));
 
         assert!(rule(echo()).is_none());
         assert!(rule(echo().trace_payloads(true)).is_none());
-        let off = rule(echo().trace_payloads(false)).expect("a rule");
-        assert!(!off(&input));
+        assert!(never(rule(echo().trace_payloads(false))));
         assert!(rule(echo().trace_payloads_when(|_| false).trace_payloads(true)).is_none());
-        let when =
-            rule(echo().trace_payloads(false).trace_payloads_when(|_| true)).expect("a rule");
-        assert!(when(&input));
-        let off = rule(echo().trace_payloads_when(|_| true).trace_payloads(false)).expect("a rule");
-        assert!(!off(&input));
+        let when = rule(echo().trace_payloads(false).trace_payloads_when(|_| true));
+        assert!(matches!(when, Some(TracePayloads::When(record)) if record(&json!({}))));
+        let off = rule(echo().trace_payloads_when(|_| true).trace_payloads(false));
+        assert!(never(off));
     }
 }

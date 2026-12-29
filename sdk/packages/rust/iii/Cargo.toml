@@ -50,3 +50,7 @@ tracing-test = "0.2"
 [[bench]]
 name = "observe_bench"
 harness = false
+
+[[bench]]
+name = "payload_bench"
+harness = false

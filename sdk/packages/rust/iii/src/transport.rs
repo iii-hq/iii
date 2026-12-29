@@ -1,17 +1,36 @@
 //! WebSocket transport shared by the worker connection and the channel ends.
 
-use tokio::net::TcpStream;
+use std::{
+    io,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    task::{Context, Poll, ready},
+    time::Duration,
+};
+
+use futures_util::{
+    SinkExt, StreamExt,
+    stream::{SplitSink, SplitStream},
+};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    net::TcpStream,
+};
 use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, connect_async_with_config,
+    MaybeTlsStream, WebSocketStream, client_async_tls_with_config,
     tungstenite::{
-        Error, client::IntoClientRequest, handshake::client::Response, protocol::WebSocketConfig,
+        Error, Message as WsMessage, client::IntoClientRequest, error::UrlError,
+        handshake::client::Response, http::Uri, protocol::WebSocketConfig,
     },
 };
 
 use crate::protocol::{ENGINE_CAPABILITIES_HEADER, ENGINE_CAPABILITY_TCP_NODELAY};
 
 /// A client WebSocket to the engine, over plain TCP or TLS.
-pub(crate) type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
+pub(crate) type WsStream = WebSocketStream<MaybeTlsStream<HoldableTcp>>;
 
 /// What opening a [`WsStream`] returns.
 pub(crate) type WsConnectResult = Result<(WsStream, Response), Error>;
@@ -33,10 +52,282 @@ where
     let config = config
         .unwrap_or_default()
         .read_buffer_size(READ_BUFFER_BYTES);
-    let (stream, response) = connect_async_with_config(request, Some(config), false).await?;
+    let request = request.into_client_request()?;
+    let (host, port) = address(request.uri())?;
+    let tcp = TcpStream::connect((host.as_str(), port)).await?;
+    let (stream, response) =
+        client_async_tls_with_config(request, HoldableTcp::new(tcp), Some(config), None).await?;
     let tcp_nodelay = negotiate_nodelay(&stream, &response);
     tracing::debug!(tcp_nodelay, "connected to the engine");
     Ok((stream, response))
+}
+
+/// The sending half of a connection.
+pub(crate) struct WsTx {
+    sink: SplitSink<WsStream, WsMessage>,
+    hold: Option<Hold>,
+}
+
+/// Splits a connection for one task to send and receive on.
+pub(crate) fn split(stream: WsStream) -> (WsTx, SplitStream<WsStream>) {
+    let hold = Hold::of(&stream);
+    let (sink, stream) = stream.split();
+    (WsTx { sink, hold }, stream)
+}
+
+impl WsTx {
+    /// Sends one message; the system has it all on return.
+    pub(crate) async fn send(&mut self, message: WsMessage) -> Result<(), Error> {
+        self.sink.send(message).await
+    }
+
+    pub(crate) async fn close(&mut self) -> Result<(), Error> {
+        self.sink.close().await
+    }
+
+    /// Whether [`send_as_one`](Self::send_as_one) works on this connection.
+    pub(crate) fn can_hold(&self) -> bool {
+        self.hold.is_some()
+    }
+
+    /// Sends messages in order, in one write if the system takes it whole.
+    ///
+    /// With an error comes the number of messages the system had taken whole:
+    /// what [`send`](Self::send) in a loop would have sent before failing.
+    pub(crate) async fn send_as_one(
+        &mut self,
+        messages: impl ExactSizeIterator<Item = WsMessage>,
+        timeout: Duration,
+    ) -> Result<(), (usize, SendError)> {
+        let hold = self.hold.clone().unwrap_or_default();
+        let mut ends = Vec::with_capacity(messages.len());
+        hold.hold();
+        let sent = tokio::time::timeout(timeout, async {
+            for message in messages {
+                self.sink.send(message).await?;
+                ends.push(hold.accepted());
+            }
+            hold.release();
+            self.sink.flush().await
+        })
+        .await;
+        hold.release();
+        let error = match sent {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(error)) => SendError::Socket(error),
+            Err(_) => SendError::Timeout,
+        };
+        let written = hold.written();
+        Err((ends.iter().filter(|end| **end <= written).count(), error))
+    }
+}
+
+/// Why messages were not sent.
+#[derive(Debug)]
+pub(crate) enum SendError {
+    Socket(Error),
+    Timeout,
+}
+
+/// The host and port of a `ws://` or `wss://` address.
+fn address(uri: &Uri) -> Result<(String, u16), Error> {
+    let host = uri.host().ok_or(Error::Url(UrlError::NoHostName))?;
+    // An IPv6 address is resolved without its brackets.
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let port = match (uri.port_u16(), uri.scheme_str()) {
+        (Some(port), _) => port,
+        (None, Some("ws")) => 80,
+        (None, Some("wss")) => 443,
+        (None, _) => return Err(Error::Url(UrlError::UnsupportedUrlScheme)),
+    };
+    Ok((host.to_string(), port))
+}
+
+/// A TCP stream whose writes can be held back and sent as one (see [`Hold`]).
+///
+/// It lies under the WebSocket and under TLS, so what it holds and counts are
+/// the bytes of the wire.
+#[derive(Debug)]
+pub(crate) struct HoldableTcp {
+    tcp: TcpStream,
+    /// Held bytes, from `sent` on.
+    held: Vec<u8>,
+    sent: usize,
+    hold: Hold,
+}
+
+/// Holds back the writes of one connection.
+///
+/// While they are held every write succeeds at once, into memory, and a flush
+/// does nothing. The first flush after [`release`](Self::release) writes all
+/// of it. The counts say which messages a connection that failed meanwhile
+/// had taken: those that end at or before [`written`](Self::written).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Hold(Arc<HoldState>);
+
+#[derive(Debug, Default)]
+struct HoldState {
+    held: AtomicBool,
+    accepted: AtomicU64,
+    written: AtomicU64,
+}
+
+impl Hold {
+    /// The hold of `stream`; `None` for a TLS backend this SDK does not use.
+    pub(crate) fn of(stream: &WsStream) -> Option<Self> {
+        holdable(stream).map(|tcp| tcp.hold.clone())
+    }
+
+    pub(crate) fn hold(&self) {
+        self.0.held.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn release(&self) {
+        self.0.held.store(false, Ordering::Relaxed);
+    }
+
+    /// The bytes given to the stream since it opened, held ones included.
+    pub(crate) fn accepted(&self) -> u64 {
+        self.0.accepted.load(Ordering::Relaxed)
+    }
+
+    /// The bytes the system took since the stream opened.
+    pub(crate) fn written(&self) -> u64 {
+        self.0.written.load(Ordering::Relaxed)
+    }
+
+    // The stream and its connection's loop are on one task: nothing is
+    // ordered by these counts.
+    fn is_held(&self) -> bool {
+        self.0.held.load(Ordering::Relaxed)
+    }
+
+    fn accept(&self, bytes: usize) {
+        self.0.accepted.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    fn wrote(&self, bytes: usize) {
+        self.0.written.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    /// Bytes that went straight to the system.
+    fn passed(&self, bytes: usize) {
+        self.accept(bytes);
+        self.wrote(bytes);
+    }
+}
+
+/// A buffer that held more than this is not kept for the next hold.
+const KEPT_HELD_BYTES: usize = 64 * 1024;
+
+impl HoldableTcp {
+    fn new(tcp: TcpStream) -> Self {
+        Self {
+            tcp,
+            held: Vec::new(),
+            sent: 0,
+            hold: Hold::default(),
+        }
+    }
+
+    fn keep(&mut self, bufs: &[io::IoSlice<'_>]) -> usize {
+        let before = self.held.len();
+        for buf in bufs {
+            self.held.extend_from_slice(buf);
+        }
+        let kept = self.held.len() - before;
+        self.hold.accept(kept);
+        kept
+    }
+
+    /// Writes what was held, before anything that comes after it.
+    fn poll_held(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while self.sent < self.held.len() {
+            let wrote = ready!(Pin::new(&mut self.tcp).poll_write(cx, &self.held[self.sent..]))?;
+            if wrote == 0 {
+                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            }
+            self.sent += wrote;
+            self.hold.wrote(wrote);
+        }
+        self.sent = 0;
+        if self.held.capacity() > KEPT_HELD_BYTES {
+            self.held = Vec::new();
+        } else {
+            self.held.clear();
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncRead for HoldableTcp {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().tcp).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for HoldableTcp {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if this.hold.is_held() {
+            return Poll::Ready(Ok(this.keep(&[io::IoSlice::new(buf)])));
+        }
+        ready!(this.poll_held(cx))?;
+        let wrote = ready!(Pin::new(&mut this.tcp).poll_write(cx, buf))?;
+        this.hold.passed(wrote);
+        Poll::Ready(Ok(wrote))
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if this.hold.is_held() {
+            return Poll::Ready(Ok(this.keep(bufs)));
+        }
+        ready!(this.poll_held(cx))?;
+        let wrote = ready!(Pin::new(&mut this.tcp).poll_write_vectored(cx, bufs))?;
+        this.hold.passed(wrote);
+        Poll::Ready(Ok(wrote))
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.tcp.is_write_vectored()
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.hold.is_held() {
+            return Poll::Ready(Ok(()));
+        }
+        ready!(this.poll_held(cx))?;
+        Pin::new(&mut this.tcp).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        ready!(this.poll_held(cx))?;
+        Pin::new(&mut this.tcp).poll_shutdown(cx)
+    }
+}
+
+/// The TCP stream of a connection, under its TLS if it has any.
+fn holdable(stream: &WsStream) -> Option<&HoldableTcp> {
+    match stream.get_ref() {
+        MaybeTlsStream::Plain(tcp) => Some(tcp),
+        MaybeTlsStream::Rustls(tls) => Some(tls.get_ref().0),
+        _ => None,
+    }
 }
 
 /// Disables Nagle on this end only when the engine advertised
@@ -51,15 +342,11 @@ fn negotiate_nodelay(stream: &WsStream, response: &Response) -> bool {
     if !engine_has_capability(response, ENGINE_CAPABILITY_TCP_NODELAY) {
         return false;
     }
-    let tcp = match stream.get_ref() {
-        MaybeTlsStream::Plain(tcp) => tcp,
-        MaybeTlsStream::Rustls(tls) => tls.get_ref().0,
-        _ => {
-            tracing::debug!("unsupported TLS backend; keeping Nagle on");
-            return false;
-        }
+    let Some(stream) = holdable(stream) else {
+        tracing::debug!("unsupported TLS backend; keeping Nagle on");
+        return false;
     };
-    match tcp.set_nodelay(true) {
+    match stream.tcp.set_nodelay(true) {
         Ok(()) => true,
         Err(err) => {
             tracing::debug!(error = %err, "set_nodelay failed; small writes may stall");
@@ -127,10 +414,10 @@ pub(crate) mod test_engine {
 
     /// Whether the client end of `stream` has `TCP_NODELAY`.
     pub(crate) fn nodelay(stream: &WsStream) -> bool {
-        let MaybeTlsStream::Plain(tcp) = stream.get_ref() else {
+        let MaybeTlsStream::Plain(stream) = stream.get_ref() else {
             panic!("expected a plain TCP connection");
         };
-        tcp.nodelay().unwrap()
+        stream.tcp.nodelay().unwrap()
     }
 }
 
@@ -156,6 +443,50 @@ mod tests {
             "the caller's limits stay"
         );
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn held_messages_are_written_by_the_flush_after_the_release() {
+        let (address, server) = test_engine::spawn(false).await;
+        let (stream, _) = connect(format!("ws://{address}"), None).await.unwrap();
+        let (mut tx, _rx) = split(stream);
+        let mut engine = server.await.unwrap();
+        let hold = tx.hold.clone().unwrap();
+        let (accepted, written) = (hold.accepted(), hold.written());
+        assert_eq!(accepted, written, "the handshake went straight through");
+
+        hold.hold();
+        for number in 0..3 {
+            tx.send(WsMessage::Text(number.to_string().into()))
+                .await
+                .unwrap();
+        }
+        assert_eq!(hold.written(), written);
+        // A frame of one byte: its header (2), its mask (4) and the byte.
+        assert_eq!(hold.accepted(), accepted + 3 * 7);
+
+        hold.release();
+        tx.sink.flush().await.unwrap();
+        assert_eq!(hold.written(), hold.accepted());
+        for number in 0..3 {
+            let message = engine.next().await.unwrap().unwrap();
+            assert_eq!(message.to_text().unwrap(), number.to_string());
+        }
+    }
+
+    #[test]
+    fn the_address_has_the_schemes_port_and_no_brackets() {
+        for (url, expected) in [
+            ("ws://engine", ("engine", 80)),
+            ("wss://engine/path", ("engine", 443)),
+            ("ws://127.0.0.1:49134", ("127.0.0.1", 49134)),
+            ("ws://[::1]:49134", ("::1", 49134)),
+        ] {
+            let (host, port) = address(&url.parse().unwrap()).unwrap();
+            assert_eq!((host.as_str(), port), expected, "{url}");
+        }
+        assert!(address(&"http://engine".parse().unwrap()).is_err());
+        assert!(address(&"/no-host".parse().unwrap()).is_err());
     }
 
     fn response_with(values: &[&str]) -> Response {
