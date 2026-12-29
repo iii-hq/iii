@@ -806,13 +806,21 @@ class III:
         self._initial_connect_task.add_done_callback(self._background_done)
         self._thread.start()
 
-    def _run_on_loop(self, coro: Coroutine[Any, Any, TResult]) -> TResult:
+    def _run_on_loop(self, coro: Coroutine[Any, Any, TResult], or_cancel: bool = False) -> TResult:
+        """Runs ``coro`` on the SDK loop and blocks until it ends. ``or_cancel``:
+        it ends too when this thread stops waiting for it (Ctrl-C, a signal
+        handler that raises); otherwise it goes on by itself."""
         if threading.current_thread() is self._thread:
             raise RuntimeError(
                 "Cannot call sync SDK methods from the event loop thread. Use async handler methods instead."
             )
         future = asyncio.run_coroutine_threadsafe(coro, self._loop)
-        return future.result()
+        try:
+            return future.result()
+        except BaseException:
+            if or_cancel:
+                future.cancel()
+            raise
 
     def _schedule_on_loop(self, coro: Coroutine[Any, Any, object]) -> None:
         asyncio.run_coroutine_threadsafe(coro, self._loop)
@@ -3148,10 +3156,11 @@ class III:
             if isinstance(req.action, CallActionVoid):
                 self._schedule_on_loop(self._call_once_decided(req))
                 return None
-            made, result = self._run_on_loop(self._wait_or_call(req))
-            if made:
-                return result
-            self._still_due(req)
+            while req.waits:
+                made, result = self._run_on_loop(self._wait_or_call(req), or_cancel=True)
+                if made:
+                    return result
+                self._look_again(req)
         if req.local is not None:
             return self._invoke_local_sync(req)
         return self._run_on_loop(self._invoke_remote_call(req))
@@ -3216,11 +3225,11 @@ class III:
                 # On the SDK loop: the caller's may end before the call is made.
                 self._schedule_on_loop(self._call_once_decided(req))
                 return None
-            made, result = await self._on_sdk_loop(self._wait_or_call(req))
-            if made:
-                return result
-            # The caller's loop may have been busy since.
-            self._still_due(req)
+            while req.waits:
+                made, result = await self._on_sdk_loop(self._wait_or_call(req))
+                if made:
+                    return result
+                self._look_again(req)
         if req.local is not None:
             return await self._invoke_local_async(req)
         return await self._on_sdk_loop(self._invoke_remote_call(req))
@@ -3421,6 +3430,15 @@ class III:
         if call.local is not None:
             return False, None
         return True, await self._invoke_remote_call(call)
+
+    def _look_again(self, call: _Request) -> None:
+        """On the caller's thread, for a call that is to run in-process: other
+        code may have run since that was decided. The function may be gone or
+        another one, and the connection a new one, which it waits for."""
+        self._still_due(call)
+        call.local = None
+        call.state = None
+        self._choose_path(call)
 
     def _raise_if_stopped(self, call: _Request) -> None:
         if self._fatal_error is not None:

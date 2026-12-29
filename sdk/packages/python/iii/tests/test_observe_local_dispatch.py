@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import contextlib
+import signal
 import threading
 import time
 from collections.abc import Callable
@@ -435,6 +436,35 @@ def test_a_call_is_not_made_when_the_worker_stopped_before_the_callers_loop_went
         _busy_after_the_answer(again, function_registered("again::fn"), again.client.shutdown)
     assert failed.value.code == "SHUTDOWN"
     assert again.ran == [1]
+
+
+def test_a_call_goes_to_the_engine_when_its_function_went_before_the_callers_loop_went_on(
+    engine: FakeEngine, connect: Any
+) -> None:
+    again = _Reconnected(engine, connect)
+    assert _busy_after_the_answer(again, function_registered("again::fn"), again.ref.unregister) == "remote"
+    assert again.ran == [1]
+
+
+@pytest.mark.skipif(not hasattr(signal, "setitimer"), reason="needs a timer signal")
+def test_an_interrupted_call_is_not_made_later(engine: FakeEngine, connect: Any) -> None:
+    again = _Reconnected(engine, connect)
+
+    def interrupt(*_: Any) -> None:
+        raise KeyboardInterrupt
+
+    before = signal.signal(signal.SIGALRM, interrupt)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, 0.2)
+        with pytest.raises(KeyboardInterrupt):
+            again.client.call({"function_id": "again::fn", "payload": "interrupted"})
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, before)
+    wait_until(lambda: len(again.client._local_waiters) == 1, what="the interrupted call to be gone")
+    engine.deliver(function_registered("again::fn", local_dispatch=False))
+    assert again.outcome.result(5) == "remote"
+    assert [f["data"] for f in _invocations(engine)] == [1]
 
 
 def test_a_waiting_call_reaches_the_engine_without_the_callers_loop(engine: FakeEngine, connect: Any) -> None:
