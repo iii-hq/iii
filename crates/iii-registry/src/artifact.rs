@@ -227,7 +227,7 @@ pub async fn fetch(
         )
     })?
     .map_err(|err| {
-        let retry = matches!(err, SendError::Http(_)) && !err.is_timeout();
+        let retry = matches!(err, SendError::Http(_)) && (err.is_connect() || !err.is_timeout());
         FetchFailure::new(retry, err.to_string())
     })?;
     let status = response.status();
@@ -394,6 +394,27 @@ mod tests {
         let started = std::time::Instant::now();
         assert_eq!(refusal_body(response).await, "");
         assert!(started.elapsed() < REFUSAL_BODY_TIMEOUT * 2);
+    }
+
+    /// A connection that is never made (here the TLS handshake gets no answer) is worth another
+    /// attempt, though it is a timeout: the whole download's budget did not run out.
+    #[tokio::test]
+    async fn a_connection_that_times_out_may_be_tried_again() {
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("https://{}/artifact", silent.local_addr().unwrap());
+        let Err(failure) = fetch(
+            &http::client_builder().build().unwrap(),
+            &url,
+            &RegistryAuth::default(),
+            http::CONNECT_TIMEOUT * 4,
+            |_| {},
+        )
+        .await
+        else {
+            panic!("nobody answers there");
+        };
+        assert!(failure.retry, "{}", failure.message);
+        assert!(!failure.message.contains("no response for"));
     }
 
     #[tokio::test]
