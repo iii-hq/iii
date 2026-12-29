@@ -4,7 +4,7 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
-use std::path::PathBuf;
+use std::path::{Component, PathBuf};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -640,17 +640,26 @@ impl ObservabilityWorkerConfig {
     }
 }
 
-/// The place `directory` names, however it is written, also when it or the last
-/// folders of it don't exist yet.
+/// The place `directory` names, however it is written, also when it or folders
+/// on the way there don't exist yet.
 fn resolved(directory: &str) -> PathBuf {
     let path = std::path::absolute(directory).unwrap_or_else(|_| PathBuf::from(directory));
-    path.ancestors()
-        .find_map(|there| {
-            let rest = path.strip_prefix(there).ok()?;
-            Some(there.canonicalize().ok()?.join(rest))
-        })
-        .map(|found| found.components().collect())
-        .unwrap_or(path)
+    let mut found = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => {
+                found.pop();
+            }
+            Component::Normal(_) => {
+                found.push(part);
+                if let Ok(real) = found.canonicalize() {
+                    found = real;
+                }
+            }
+            _ => found.push(part),
+        }
+    }
+    found
 }
 
 fn default_logs_sampling_ratio() -> f64 {
@@ -687,10 +696,16 @@ mod tests {
         let at = |name: &str| directory.path().join(name).to_str().unwrap().to_string();
         std::fs::create_dir(at("real")).unwrap();
         assert!(share(&at("real"), &at("real/../real")));
+        assert!(share(&at("real"), &at("missing/../real")));
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(at("real"), at("link")).unwrap();
             assert!(share(&at("real/new"), &at("link/new")));
+            // Up from where the link leads, not from where it is.
+            std::fs::create_dir(at("real/deep")).unwrap();
+            std::os::unix::fs::symlink(at("real/deep"), at("short")).unwrap();
+            assert!(share(&at("real/logs"), &at("short/../logs")));
+            assert!(!share(&at("logs"), &at("short/../logs")));
         }
     }
 
