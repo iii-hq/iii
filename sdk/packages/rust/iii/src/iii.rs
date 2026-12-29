@@ -5185,11 +5185,13 @@ impl IIIClient {
         frame: WsMessage,
         timeout: Duration,
     ) -> Result<(), Error> {
-        match tokio::time::timeout(timeout, ws_tx.send(frame)).await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(error)) => Err(Self::write_error(SendError::Socket(error))),
-            Err(_) => Err(Self::write_error(SendError::Timeout)),
-        }
+        let error = match tokio::time::timeout(timeout, ws_tx.send(frame)).await {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(error)) => SendError::Socket(error),
+            Err(_) => SendError::Timeout,
+        };
+        ws_tx.fail();
+        Err(Self::write_error(error))
     }
 
     fn handle_frame(&self, frame: WsMessage) -> Result<(), Error> {
@@ -9137,10 +9139,11 @@ mod write_together_tests {
     }
 
     /// A connection that stops halfway through a write: what the engine can
-    /// still read of it was sent, and only the rest is sent again.
+    /// still read of it was sent, and only the rest is sent again. The close
+    /// sends nothing of it. The largest messages go out one by one.
     #[tokio::test]
     async fn a_failed_write_keeps_exactly_what_was_not_sent() {
-        for bytes in [300, 5_000, 30_000] {
+        for bytes in [300, 5_000, 30_000, 100_000] {
             let (address, server) = transport::test_engine::spawn(false).await;
             let (stream, _) = transport::connect(format!("ws://{address}"), None)
                 .await
@@ -9155,19 +9158,25 @@ mod write_together_tests {
             sdk.inner.timings.lock_or_recover().idle_timeout = Duration::from_millis(200);
             let error = sdk.flush_queue(&mut tx, &mut queue).await.unwrap_err();
             assert!(matches!(error, Error::Timeout), "{error:?}");
-            drop((tx, rx));
 
-            let mut received = 0;
-            loop {
-                match engine.next().await {
-                    Some(Ok(frame)) => {
-                        assert_eq!(number(frame.to_text().unwrap()), received);
-                        received += 1;
+            let reader = tokio::spawn(async move {
+                let mut received = 0;
+                loop {
+                    match engine.next().await {
+                        Some(Ok(WsMessage::Text(text))) => {
+                            assert_eq!(number(&text), received);
+                            received += 1;
+                        }
+                        Some(Err(WsError::Protocol(_) | WsError::Io(_))) | None => {
+                            return received;
+                        }
+                        other => panic!("{other:?}"),
                     }
-                    Some(Err(WsError::Protocol(_) | WsError::Io(_))) | None => break,
-                    Some(Err(error)) => panic!("{error}"),
                 }
-            }
+            });
+            IIIClient::close_ws(&mut tx).await;
+            drop((tx, rx));
+            let received = reader.await.unwrap();
             assert!(received > 0 && received < total, "{received} of {total}");
             assert_eq!(number(queue[0].payload.as_str()), received);
             assert_eq!(queue.len(), total - received);

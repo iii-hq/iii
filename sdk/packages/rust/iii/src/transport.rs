@@ -93,6 +93,14 @@ impl WsTx {
         self.sink.close().await
     }
 
+    /// Ends the writes after a [`send`](Self::send) that failed or was given
+    /// up: a later one, and the close, would send the rest of its message.
+    pub(crate) fn fail(&self) {
+        if let Some(hold) = &self.hold {
+            hold.fail();
+        }
+    }
+
     /// Whether [`send_as_one`](Self::send_as_one) works on this connection.
     pub(crate) fn can_hold(&self) -> bool {
         self.hold.is_some()
