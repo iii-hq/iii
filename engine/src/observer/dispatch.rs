@@ -2560,7 +2560,7 @@ impl ObserverRegistry {
                 };
                 let checked = self
                     .prepare_fx_observer_call(
-                        &observer, worker.id, parent, &call, observing, middleware,
+                        &observer, worker.id, parent, &mut call, observing, middleware,
                     )
                     .inspect_err(|error| match error.code.as_str() {
                         "FX_DENIED" => count_failure(&observer, failure_reasons::FX_DENIED),
@@ -6076,7 +6076,7 @@ mod tests {
         let req = test_support::request("pin", "test::src", "test::dst", None);
         test_support::observe_request(&engine, &worker, req).await;
         let observer = engine.observers.get("pin").unwrap();
-        let call = super::ObserverCall {
+        let mut call = super::ObserverCall {
             invocation_id: Some(Uuid::new_v4()),
             data: json!("pinned"),
             caller: None,
@@ -6096,7 +6096,7 @@ mod tests {
                 &observer,
                 worker.id,
                 None,
-                &call,
+                &mut call,
                 observer.observing(),
                 None,
             )

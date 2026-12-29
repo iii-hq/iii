@@ -609,11 +609,10 @@ impl ObserverRegistry {
         observer: &Observer,
         producer: Uuid,
         parent: Option<FxPath>,
-        call: &ObserverCall,
+        call: &mut ObserverCall,
         observing: Observing,
         middleware: Option<Middleware>,
     ) -> Result<CheckedObserverRoute, ErrorBody> {
-        let payload = &call.data;
         let target = &*observer.target;
         let deps = self.deps.get().ok_or_else(|| {
             if parent.is_some() {
@@ -628,7 +627,7 @@ impl ObserverRegistry {
             .functions
             .get_handler(&target.0, &target.1)
             .ok_or_else(|| target_not_found(target))?;
-        Self::check_queued_job(observer, || payload.clone())?;
+        Self::check_queued_job(observer, || call.data.clone())?;
         let scope = self.fx_observer_scope(deps, observer)?;
         if let Some(scope) = &scope {
             self.current_source(&observer.function)
@@ -639,7 +638,8 @@ impl ObserverRegistry {
         if let Some(middleware) = middleware {
             Self::check_middleware_route(deps, target, path.is_some())?;
             let action = call.fire_and_forget.then_some(CallAction::Void);
-            let input = middleware.input(target, payload.clone(), &action);
+            // Moved: only the middleware gets it.
+            let input = middleware.input(target, call.data.take(), &action);
             let path = self.check_fx_middleware(deps, &middleware, &input)?;
             return Ok(CheckedObserverRoute {
                 handler: middleware.handler.clone(),
@@ -663,7 +663,7 @@ impl ObserverRegistry {
             &target.1,
             &handler,
             path.as_ref(),
-            RouteInput::Payload(payload),
+            RouteInput::Payload(&call.data),
         )?;
         Ok(CheckedObserverRoute {
             handler,
