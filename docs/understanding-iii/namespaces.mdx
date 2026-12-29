@@ -109,7 +109,8 @@ selects `default`. The engine then processes the held messages in arrival order.
 
 If the timer expires first, the engine sets the connection namespace to `default` and processes the
 held messages. A later announcement of a different namespace closes the connection and removes its
-registrations.
+registrations. A session whose auth function allows other namespaces and not `default` has no
+fallback: the engine holds its messages until the session declares one of its namespaces.
 
 To change the legacy timeout, use `registration_namespace_grace_ms` or `III_NAMESPACE_GRACE_MS`. See
 [Registration namespace timeout](../using-iii/configuration#registration-namespace-timeout).
