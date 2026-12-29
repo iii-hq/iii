@@ -4361,7 +4361,7 @@ fn otlp_kv_to_key_value(kv: &OtlpKeyValue) -> Option<KeyValue> {
 /// Production forwarding goes through [`convert_resource_span_to_span_data`]
 /// one resource at a time (see `ingest_otlp_json`); this whole-request wrapper
 /// is retained for unit tests that assert over a full OTLP request.
-#[cfg(any(test, feature = "test-adapters"))]
+#[cfg(test)]
 fn convert_otlp_to_span_data(request: &OtlpExportTraceServiceRequest) -> Vec<SpanData> {
     request
         .resource_spans
