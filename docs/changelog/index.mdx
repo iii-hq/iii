@@ -86,7 +86,7 @@ type: "reference"
   ```typescript
   iii.registerFunction('notes::read', readNote, { tracePayloads: false })
   iii.registerFunction('store::query', query, {
-    tracePayloads: (input) => input?.db === 'public',
+    tracePayloads: (input) => (input as { db?: string } | null)?.db === 'public',
   })
   ```
 
