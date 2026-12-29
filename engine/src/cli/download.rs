@@ -137,12 +137,45 @@ fn atomic_write_binary(data: &[u8], target_path: &Path) -> Result<(), ExtractErr
         std::fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(0o755))?;
     }
 
-    // Atomic rename
-    std::fs::rename(&temp_path, target_path).map_err(|e| {
+    #[cfg(not(target_os = "windows"))]
+    let replaced = std::fs::rename(&temp_path, target_path);
+    #[cfg(target_os = "windows")]
+    let replaced = replace_running(&temp_path, target_path);
+    replaced.map_err(|e| {
         let _ = std::fs::remove_file(&temp_path);
         ExtractError::Io(e)
-    })?;
+    })
+}
 
+/// Puts `staged` at `target`, the program that may be running this. Windows refuses to overwrite
+/// a running program but lets it be renamed, so it steps aside first, and back if `staged` cannot
+/// take its place. What cannot be deleted while it runs, the next update or the installer
+/// (`engine/registry/install.ps1`, which uses the same names) removes.
+#[cfg(any(target_os = "windows", test))]
+fn replace_running(staged: &Path, target: &Path) -> std::io::Result<()> {
+    let dir = target.parent().unwrap_or(Path::new("."));
+    let name = target.file_stem().unwrap_or_default().to_string_lossy();
+    let prefix = format!(".{name}.");
+    for entry in std::fs::read_dir(dir)?.flatten() {
+        let file = entry.file_name();
+        let file = file.to_string_lossy();
+        if file.starts_with(&prefix) && file.ends_with(".old.exe") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    let old = dir.join(format!("{prefix}{}.old.exe", std::process::id()));
+    match std::fs::rename(target, &old) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return std::fs::rename(staged, target);
+        }
+        Err(error) => return Err(error),
+    }
+    if let Err(error) = std::fs::rename(staged, target) {
+        let _ = std::fs::rename(&old, target);
+        return Err(error);
+    }
+    let _ = std::fs::remove_file(&old);
     Ok(())
 }
 
@@ -200,5 +233,41 @@ mod tests {
         let index = bytes.windows(6).position(|b| b == b"binary").unwrap();
         bytes[index] ^= 1;
         assert!(extract_from_zip("iii", &bytes).is_err());
+    }
+    fn files(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_running_program_steps_aside_for_the_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (staged, target) = (dir.path().join("iii.tmp"), dir.path().join("iii.exe"));
+        // Nothing installed yet.
+        std::fs::write(&staged, "one").unwrap();
+        replace_running(&staged, &target).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"one");
+
+        // Over an installed one, with what an earlier update could not delete.
+        std::fs::write(dir.path().join(".iii.1.old.exe"), "zero").unwrap();
+        std::fs::write(dir.path().join(".other.1.old.exe"), "not iii's").unwrap();
+        std::fs::write(&staged, "two").unwrap();
+        replace_running(&staged, &target).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"two");
+        assert_eq!(files(dir.path()), [".other.1.old.exe", "iii.exe"]);
+    }
+
+    #[test]
+    fn the_installed_program_comes_back_when_the_new_one_cannot_take_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("iii.exe");
+        std::fs::write(&target, "one").unwrap();
+        assert!(replace_running(&dir.path().join("missing.tmp"), &target).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"one");
+        assert_eq!(files(dir.path()), ["iii.exe"]);
     }
 }

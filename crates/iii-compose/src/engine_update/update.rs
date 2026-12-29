@@ -604,7 +604,9 @@ async fn states(daemon: &Daemon, file: &Path) -> Result<BTreeMap<String, String>
         .collect())
 }
 
-/// Downloads the release archive, its bytes reported as `downloading` events for `iii`.
+/// Downloads the release archive, its bytes reported as `downloading` events for `iii`. A
+/// cancelled operation drops the download at once: it may otherwise hold every project's
+/// mutation lock for minutes.
 async fn download(
     operation: &Arc<Operation>,
     source: &dyn release::ReleaseSource,
@@ -631,7 +633,16 @@ async fn download(
                 .await;
         }
     };
-    let ((fetched, mut report), ()) = tokio::join!(fetch, forward);
+    let mut cancellation = operation.cancellation();
+    let (fetched, mut report) = tokio::select! {
+        biased;
+        _ = cancellation.wait_for(|cancelled| *cancelled) => {
+            return Err(ComposeError::OperationCancelled {
+                operation_id: operation.id().to_string(),
+            });
+        }
+        (fetched, ()) = async { tokio::join!(fetch, forward) } => fetched,
+    };
     let bytes = fetched.map_err(failed)?;
     let length = bytes.len() as u64;
     if report.finish(length) {
@@ -747,6 +758,62 @@ fn output_file(fd: u32) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A source whose download reports a first byte and then never ends.
+    struct Stalled(tokio::sync::Notify);
+
+    impl release::ReleaseSource for Stalled {
+        fn release<'a>(
+            &'a self,
+            _: Option<&'a str>,
+        ) -> release::ReleaseFuture<'a, release::EngineRelease> {
+            unreachable!("only downloads")
+        }
+
+        fn download<'a>(
+            &'a self,
+            _: &'a ReleaseArchive,
+            progress: &'a mut (dyn FnMut(u64, Option<u64>) + Send),
+        ) -> release::ReleaseFuture<'a, Vec<u8>> {
+            Box::pin(async move {
+                progress(1, Some(2));
+                self.0.notify_one();
+                std::future::pending().await
+            })
+        }
+
+        fn extract(&self, _: &[u8]) -> std::result::Result<Vec<u8>, release::ReleaseError> {
+            unreachable!("only downloads")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_update_drops_its_download_at_once() {
+        let client = iii_sdk::IIIClient::new("ws://127.0.0.1:1/ws");
+        let operation = crate::operation::OperationManager::new(&client)
+            .create(1)
+            .await;
+        let source = Stalled(tokio::sync::Notify::new());
+        let archive = ReleaseArchive {
+            name: "iii.tar.gz".to_string(),
+            url: String::new(),
+            sha256: String::new(),
+        };
+        let cancel = async {
+            source.0.notified().await;
+            operation.cancel();
+        };
+        let (downloaded, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(download(&operation, &source, &archive), cancel)
+        })
+        .await
+        .expect("the download went on after the cancellation");
+        assert!(matches!(
+            downloaded,
+            Err(ComposeError::OperationCancelled { .. })
+        ));
+        client.shutdown_async().await;
+    }
 
     #[test]
     fn saving_again_copies_before_it_removes_the_earlier_backup() {
