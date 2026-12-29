@@ -14,13 +14,15 @@ iii fx answers the question before the call runs. It has three parts:
 - **Grades**: each list says how much of it is proven.
 - **Tiers**: a worker gets a limit, and the engine refuses a call that goes over it.
 
-A project uses as much of it as it wants. With no tier, every call works as it does without iii fx.
+A project uses as much of it as it wants. A tier limits only a worker that gets one. A seal, which
+is described below, limits a worker even without a tier.
 
 ## An example
 
 A small shop has two workers. `orders` writes orders into the `state` worker, and `reports` reads
-them. The team wants `reports` to stay a reader, whatever its code becomes later. One group in the
-compose file says so:
+them. The team wants the calls of `reports` to stay reads, whatever its code becomes later. A few
+lines in the compose file say so. `read-only` is a tier that iii ships: it allows reads and
+connections, and no writes.
 
 ```yaml worker-compose.yaml
 containers:
@@ -30,37 +32,49 @@ containers:
       tiers: [read-only]
 ```
 
-From then on the engine looks at each call that `reports` makes:
+From then on the engine checks the calls that `reports` makes to the functions of other workers. The
+example assumes that each of these functions has a list with the grade `declared` or better (grades
+are explained below). `read-only` refuses a function without one.
 
 ```text
 reports [read-only] ── state::list ─────▶ state                       allowed: it reads
 reports [read-only] ── state::set ───✕                                FX_DENIED: it writes
-reports [read-only] ── orders::create ───✕ (orders ── state::set)     FX_DENIED: it writes, one worker further
+reports [read-only] ── orders::create ───✕ (orders ── state::set)     FX_DENIED: orders writes
 ```
 
 The third call is the interesting one. `reports` does not touch `state` itself: it asks `orders`,
-which may write. The limit goes along the chain of calls, so the engine refuses the call before
-`orders` runs, and the error names the reason:
+which may write. The limit goes along the chain of calls (the call, and each call that follows from
+it), so the engine refuses the call before `orders` runs, and the error names the reason:
 
 ```text
 worker reports refuses orders::create: no tier allows write of state:Entry.
 ```
 
+Here `state:Entry` is the resource: the type `Entry` of the `state` worker.
+
+The tier does not cover everything. The functions that the engine itself serves, such as
+`configuration::set`, are not limited by tiers: access control (RBAC) limits them. A file or a
+database that `reports` uses by its own code is not a call, so the engine does not see it there.
+
 ## Effects: what a function does
 
-An effect is one thing that a function does outside its own memory: it reads, writes, or deletes a
-resource, connects to an address, or calls another function. The effects of `orders::create` are a
-call of `state::set` and, through it, a write of `state:Entry`.
+An effect is one thing that a function does to something other than its own local values: it reads,
+writes, or deletes a resource (also one that the worker keeps in memory), connects to an address,
+sends an HTTP request, or calls another function. The effects of `orders::create` are a call of
+`state::set` and, through it, a write of `state:Entry`.
 
-Nobody has to keep this list by hand. `fx::check` runs the worker in a sandbox, calls its functions
-with the cases of the worker's `cases.json`, watches each connection, file, and call, and compares
-what it saw with the code. The result is `interface.json`, a file in the worker's folder that a
-reviewer can read and a pull request can show as a diff. When a change makes a reader write, the
-file changes too.
+Nobody has to write this list by hand. `fx::check` runs the worker in a sandbox and calls its
+functions with test inputs from the file `cases.json`, which the author of the worker writes. It
+watches connections, files, and calls, and compares what it saw with the code. The result is
+`interface.json`, a file in the worker's folder that a reviewer can read and a pull request can show
+as a diff. When a change makes a reader write, the next run of the check changes the file. Until
+then the engine works with the old list. Compose warns about a file that is older than the code, and
+can refuse to start the worker.
 
 A call to another worker needs nothing extra when its function id is fixed in the code: the check
-sees it. What leaves iii, such as a request to a payment provider or a query to a database, gets a
-type in the code that names it, and the check compares the name with the real connection.
+reads it there. What a function does without such a call, such as a request to a payment provider or
+a query to a database, gets a type in the code that names it. The check compares the name with what
+it saw. It sees the connection to a database, not the SQL that goes through it.
 
 ## Grades: how much of it is proven
 
@@ -71,12 +85,14 @@ apart, and a tier can require one:
 | --------------- | ------------------------------------------------------------------------------- |
 | `unknown`       | Nothing: there is no list, or the check could not read the function.            |
 | `self-declared` | The author says so.                                                             |
-| `declared`      | The check found each effect in the code, but did not see all of the code run.   |
-| `confirmed`     | The check also ran each line of the function.                                   |
+| `declared`      | The check read the effects in the code, but its test run did not show all.      |
+| `confirmed`     | A test case called the function, and no line of it was left without a run.      |
 | `enforced`      | `confirmed`, from a trusted package, and its worker runs under a live seal now. |
 
 A chain is as good as its weakest link: a `confirmed` function that calls a `declared` one counts as
-`declared` for a tier.
+`declared` for a tier. A package from the registry whose author the project does not trust counts as
+`self-declared` at most, also when its file says more. `iii` is trusted, and the compose file can
+name other authors.
 
 ## Tiers: what a worker can cause
 
@@ -85,15 +101,24 @@ ships two, `read-only` and `enforced`, and a project can define its own, down to
 worker.
 
 A tier belongs to a worker and limits the calls that this worker makes. It does not limit who calls
-the worker, and it stops at a queue, because a queued job is a call of the queue and starts a new
-chain. It also trusts the lists that it reads. That is the reason for grades, and for the next part.
+the worker. A caller under a tier can queue a function only when its tier allows that function and
+the write of the queue. The call that the queue makes later starts a new chain, without that limit.
+
+A tier also trusts the lists that it reads. That is the reason for grades, and for the next part.
+Even a list that is honest can miss a case: `read-only` protects from mistakes of the author, not
+from an input that changes the SQL of a query into a write.
 
 ## Seals: when the list has to be true
 
 A tier works on calls, and the engine only sees calls. A worker that opens a socket of its own goes
 past it, and an author who hides an effect on purpose can get a good grade. For a worker that the
-project does not trust, `fx.sealed: true` moves the limit to the operating system: the worker runs
-in a VM or a jail that opens only the engine and what its `interface.json` lists.
+project does not trust, `fx.sealed: true` in the compose file adds a limit that the worker cannot go
+around: it runs in a VM or a jail that opens only the connections and files that its
+`interface.json` lists, and the way to the engine. A worker with no `interface.json` gets the engine
+and the addresses in its environment variables.
+
+The seal does not limit by that list which functions of other workers the worker calls. Only tiers
+do that. The seal also does not hold the build of the worker.
 
 ```text
            what it limits                           what holds it
