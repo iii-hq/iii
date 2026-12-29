@@ -1619,7 +1619,8 @@ The seal opens only these functions to the worker:
 For a job in a queue, the seal checks the function that the job names, in the namespace that it
 names, for the action `Enqueue` and for a direct call of `engine::queue::enqueue`. A job for a
 function that no worker registered yet is refused. A job runs on the connection of the queue worker,
-so `engine::workers::register` and `engine::channels::create` are refused in a job.
+so `engine::workers::register`, `engine::channels::create`, and each private function are refused in a
+job.
 
 Every other function is refused with `FORBIDDEN`, and the refusal names the fx seal. The engine logs
 each refusal at warn with the worker, the function id, and its namespace, once per connection,
@@ -1680,8 +1681,10 @@ escapes it.
   name, or while the entry is claimed for another namespace and worker. Once claimed, each `get`
   (a raw read too), `ensure`, `set`, `register`, and `migrate` of the entry by a worker whose
   default name it is, and that is not the claim's namespace and worker, gets `FORBIDDEN`, also
-  after the sealed run ends: that worker never reads what the guest wrote. A `migrate` from a
-  claimed entry is refused for every caller. Other callers, such as the operator, keep the entry.
+  after the sealed run ends: that worker never reads what the guest wrote. When the
+  engine starts and cannot read the file of `iii-fx-sealed-entries`, each worker that uses the entry
+  of its own default name gets `ADAPTER_ERROR` until you repair the file. Do not remove it: it holds
+  the claims. A `migrate` from a claimed entry is refused for every caller. Other callers, such as the operator, keep the entry.
   The claim stays when the write that made it fails. Give one of the containers a
   `config_name`. To give the entry back, remove its claim with a `configuration::set` of
   `iii-fx-sealed-entries` without it. A worker that has the name by an explicit `config_name` is

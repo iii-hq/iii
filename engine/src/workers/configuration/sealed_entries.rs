@@ -17,6 +17,7 @@
 //!   a connected worker other than (N, W) has default name C  FORBIDDEN
 //!   the claim is not stored .............................. FORBIDDEN
 //! any call of C by (N', W'), default name C, not (N, W) ... FORBIDDEN
+//!   the claims are stored and cannot be read ............. ADAPTER_ERROR
 //! ```
 //!
 //! A worker that names its entry with an explicit `config_name` is not seen: the operator
@@ -30,7 +31,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::configuration::ConfigurationWorker;
+use super::adapters::EnsureSupport;
+use super::configuration::{ConfigurationWorker, store_error_to_failure};
 use super::store::{StoreError, expand_value, validate_against_schema};
 use super::structs::ConfigurationEntry;
 use crate::fx::seal::SealBond;
@@ -73,12 +75,20 @@ pub(crate) fn override_mismatch() -> ErrorBody {
 }
 
 impl ConfigurationWorker {
-    async fn claims(&self) -> Claims {
-        self.store
-            .get_active(SEALED_ENTRIES)
-            .await
+    /// The claims, or the error of a stored entry that cannot be read: it may hold any claim.
+    /// A remote store answers for its own files.
+    async fn claims(&self) -> Result<Claims, ErrorBody> {
+        let entry = match self.store.adapter().ensure_support() {
+            EnsureSupport::Local => self
+                .store
+                .read_active(SEALED_ENTRIES)
+                .await
+                .map_err(store_error_to_failure)?,
+            EnsureSupport::Delegated => self.store.get_active(SEALED_ENTRIES).await,
+        };
+        Ok(entry
             .map(|entry| claims_of(&entry.value))
-            .unwrap_or_default()
+            .unwrap_or_default())
     }
 
     /// The refusal of a configuration call of `ids` by `caller_worker_id` (the engine-injected
@@ -103,7 +113,10 @@ impl ConfigurationWorker {
         }
         if function_id == MIGRATE
             && let Some(from) = ids.first()
-            && let Some(owner) = self.claims().await.remove(*from)
+            && let Some(owner) = match self.claims().await {
+                Ok(mut claims) => claims.remove(*from),
+                Err(error) => return Some(error),
+            }
         {
             return Some(ErrorBody::new(
                 FORBIDDEN,
@@ -153,8 +166,10 @@ impl ConfigurationWorker {
             };
             return self.claim(function_id, id, owner).await;
         }
-        let mut claims = self.claims().await;
-        if !ids.iter().any(|id| claims.contains_key(*id)) {
+        let claims = self.claims().await;
+        if let Ok(claims) = &claims
+            && !ids.iter().any(|id| claims.contains_key(*id))
+        {
             return None;
         }
         // The worker name comes with `engine::workers::register`, which the engine may apply
@@ -166,7 +181,10 @@ impl ConfigurationWorker {
         };
         let default_name = iii_sandbox_contract::default_config_name(&namespace, &worker);
         let id = ids.iter().find(|id| **id == default_name)?;
-        let owner = claims.remove(*id)?;
+        let owner = match claims {
+            Ok(mut claims) => claims.remove(*id)?,
+            Err(error) => return Some(error),
+        };
         if owner.namespace == namespace && owner.worker == worker {
             return None;
         }
@@ -261,7 +279,8 @@ impl ConfigurationWorker {
         caller: Option<&str>,
         id: &str,
     ) -> Result<Option<ConfigurationEntry>, ErrorBody> {
-        let Some(mut entry) = self.store.get_active(id).await else {
+        let entry = self.store.read_active(id).await;
+        let Some(mut entry) = entry.map_err(store_error_to_failure)? else {
             return Ok(None);
         };
         entry.value = self.checked_override(caller, id, &entry.value, &entry.schema)?;
@@ -305,7 +324,10 @@ impl ConfigurationWorker {
     /// Claims `id` for `owner`, or refuses the write.
     async fn claim(&self, function_id: &str, id: &str, owner: EntryOwner) -> Option<ErrorBody> {
         let _claiming = self.claiming.lock().await;
-        let mut claims = self.claims().await;
+        let mut claims = match self.claims().await {
+            Ok(claims) => claims,
+            Err(error) => return Some(error),
+        };
         let refused = |reason: String| {
             Some(ErrorBody::new(
                 FORBIDDEN,
@@ -509,6 +531,120 @@ mod tests {
         );
         let written = set(&worker, json!({"token": "new"}), true, caller).await;
         assert_eq!(written.old_value, Some(json!({"token": "good"})));
+    }
+
+    /// The code of a refusal.
+    fn refused<T>(result: FunctionResult<T, ErrorBody>) -> String {
+        match result {
+            FunctionResult::Failure(error) => error.code,
+            _ => panic!("no refusal"),
+        }
+    }
+
+    async fn on_files(engine: &Engine, dir: &std::path::Path) -> ConfigurationWorker {
+        let config = json!({ "directory": dir.to_str().unwrap() });
+        let adapter = FsAdapter::new(Some(config)).await.expect("fs adapter");
+        ConfigurationWorker::for_test(Arc::new(engine.clone()), Arc::new(adapter))
+    }
+
+    /// A file that cannot be read is no missing entry: the run would start on its defaults.
+    #[tokio::test]
+    async fn a_sealed_run_gets_an_error_for_an_unreadable_entry() {
+        const BROKEN: &str = "id: shop-api\nvalue: {token: [\n";
+        let (engine, _, dir) = setup().await;
+        let path = dir.path().join(format!("{OWN}.yaml"));
+        std::fs::write(&path, BROKEN).unwrap();
+        let worker = on_files(&engine, dir.path()).await;
+        let seal = testing::arm(&engine, "shop", "api", None);
+        let (guest, _rx) = testing::connect(&engine, &seal).await;
+        let caller = Some(guest.id.to_string());
+
+        for raw in [false, true] {
+            let get = ConfigurationGetInput {
+                id: OWN.into(),
+                raw,
+                caller_worker_id: caller.clone(),
+            };
+            assert_eq!(refused(worker.get_fn(get).await), "ADAPTER_ERROR");
+        }
+        let ensure = ConfigurationEnsureInput {
+            id: OWN.into(),
+            name: "api".into(),
+            description: String::new(),
+            schema: schema(),
+            initial_value: Some(json!({"token": "seed"})),
+            metadata: None,
+            caller_worker_id: caller.clone(),
+        };
+        assert_eq!(refused(worker.ensure_fn(ensure).await), "ADAPTER_ERROR");
+        let set = ConfigurationSetInput {
+            id: OWN.into(),
+            value: json!({"token": "new"}),
+            flush: true,
+            caller_worker_id: caller,
+        };
+        assert_eq!(refused(worker.set_fn(set).await), "ADAPTER_ERROR");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), BROKEN);
+    }
+
+    /// Claims that cannot be read may name the entry: a worker whose default name it is does not
+    /// get it. A caller that no claim refuses keeps its access.
+    #[tokio::test]
+    async fn unreadable_claims_refuse_what_a_claim_could_refuse() {
+        let (engine, worker, dir) = setup().await;
+        let seal = testing::new_seal("a-b", "c", None);
+        testing::rearm(&engine, &seal).expect("arm");
+        let (guest, _rx) = testing::connect(&engine, &seal).await;
+        let entry = |value: Value, caller: Option<String>| ConfigurationEnsureInput {
+            id: "a-b-c".into(),
+            name: "c".into(),
+            description: String::new(),
+            schema: schema(),
+            initial_value: Some(value),
+            metadata: None,
+            caller_worker_id: caller,
+        };
+        let of_run = entry(json!({"token": "of-the-run"}), Some(guest.id.to_string()));
+        answered(worker.ensure_fn(of_run).await);
+
+        let plain = |namespace: &str, name: &str| {
+            let (tx, _) = tokio::sync::mpsc::channel(8);
+            let mut connection = crate::worker_connections::WorkerConnection::new(tx);
+            connection.name = Some(name.into());
+            connection.namespace = Some(namespace.into());
+            engine.worker_registry.register_worker(connection.clone());
+            Some(connection.id.to_string())
+        };
+        let get = |caller: &Option<String>| ConfigurationGetInput {
+            id: "a-b-c".into(),
+            raw: true,
+            caller_worker_id: caller.clone(),
+        };
+        let (other, third) = (plain("a", "b-c"), plain("x", "y"));
+        assert_eq!(refused(worker.get_fn(get(&other)).await), FORBIDDEN);
+
+        // A slip in the file of the claims, then a new start of the engine.
+        let claims = dir.path().join(format!("{SEALED_ENTRIES}.yaml"));
+        std::fs::write(&claims, "value: {a-b-c: [\n").unwrap();
+        let worker = on_files(&engine, dir.path()).await;
+        assert_eq!(refused(worker.get_fn(get(&other)).await), "ADAPTER_ERROR");
+        let write = entry(json!({"token": "x"}), other);
+        assert_eq!(refused(worker.ensure_fn(write).await), "ADAPTER_ERROR");
+        let migrate = worker
+            .sealed_entry_refusal(None, MIGRATE, &["a-b-c", "copy"], true)
+            .await;
+        let migrate = migrate.expect("a refusal");
+        assert_eq!(migrate.code, "ADAPTER_ERROR");
+        // Without the file there is no claim, and each of them opens.
+        assert!(migrate.message.contains("do not remove it"), "{migrate:?}");
+        // The sealed run cannot claim its entry either: that writes the file of the claims.
+        let of_run = entry(json!({"token": "y"}), Some(guest.id.to_string()));
+        assert_eq!(refused(worker.ensure_fn(of_run).await), "ADAPTER_ERROR");
+        assert_eq!(std::fs::read(&claims).unwrap(), b"value: {a-b-c: [\n");
+        for caller in [None, third] {
+            let read = answered(worker.get_fn(get(&caller)).await).value;
+            assert_eq!(read, json!({"token": "of-the-run"}));
+        }
     }
 
     #[test]

@@ -21,7 +21,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use iii::engine::{Engine, EngineTrait, Handler, RegisterFunctionRequest};
+use iii::engine::{Cause, Engine, EngineTrait, Handler, RegisterFunctionRequest};
 use iii::function::FunctionResult;
 use iii::observer::{EngineObserver, events::CONFIGURATION_ON_UPDATED};
 use iii::workers::configuration::ConfigurationWorker;
@@ -544,4 +544,113 @@ async fn migration_events_and_restart_preserve_the_entry() {
     };
     assert_eq!(raw.value, original);
     restarted.destroy().await.unwrap();
+}
+
+/// A file that is there and cannot be read is not an absent entry: a worker
+/// that seeds its settings would write its defaults over it.
+#[tokio::test]
+async fn an_unreadable_file_answers_an_error_until_it_is_repaired_or_removed() {
+    const BROKEN: &str = "id: my-worker\nvalue:\n  token: hunter2-secret\n  port: [45112\n";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("my-worker.yaml");
+    std::fs::write(&path, BROKEN).unwrap();
+    let (engine, worker) = build_worker(dir.path()).await;
+    worker.initialize().await.expect("initialize");
+    Worker::register_functions(&worker, engine.clone());
+
+    let entry = |seed: Value| {
+        json!({
+            "id": "my-worker", "name": "My worker", "description": "d",
+            "schema": { "type": "object" }, "initial_value": seed,
+        })
+    };
+    let calls = [
+        ("configuration::get", json!({ "id": "my-worker" })),
+        (
+            "configuration::get",
+            json!({ "id": "my-worker", "raw": true }),
+        ),
+        ("configuration::schema", json!({ "id": "my-worker" })),
+        ("configuration::ensure", entry(json!({ "port": 1 }))),
+        ("configuration::register", entry(json!({ "port": 1 }))),
+        ("configuration::register", entry(Value::Null)),
+        (
+            "configuration::set",
+            json!({ "id": "my-worker", "value": { "port": 1 } }),
+        ),
+        (
+            "configuration::set",
+            json!({ "id": "my-worker", "value": { "port": 1 }, "flush": false }),
+        ),
+        (
+            "configuration::migrate",
+            json!({ "from_id": "my-worker", "to_id": "elsewhere" }),
+        ),
+        (
+            "configuration::migrate",
+            json!({ "from_id": "elsewhere", "to_id": "my-worker" }),
+        ),
+    ];
+    for (function, input) in calls {
+        let error = engine
+            .call(Cause::unknown(), function, input.clone())
+            .await
+            .expect_err(&format!("{function} {input}"));
+        assert_eq!(error.code, "ADAPTER_ERROR", "{function}: {}", error.message);
+        assert!(
+            error.message.contains("my-worker.yaml") && error.message.contains("repair"),
+            "{function}: {}",
+            error.message
+        );
+        assert!(!error.message.contains("hunter2"), "{}", error.message);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            BROKEN,
+            "{function}"
+        );
+    }
+
+    // Repaired: the stored value is there at once, and a seed does not replace it.
+    std::fs::write(
+        &path,
+        "id: my-worker\nname: n\ndescription: d\nvalue:\n  port: 45112\n",
+    )
+    .unwrap();
+    let ensured = engine
+        .call(
+            Cause::unknown(),
+            "configuration::ensure",
+            entry(json!({ "port": 1 })),
+        )
+        .await
+        .expect("ensure")
+        .expect("a result");
+    assert_eq!(ensured["action"], "preserved");
+    assert_eq!(ensured["entry"]["value"], json!({ "port": 45112 }));
+
+    // Removed: nothing is stored, so the seed applies.
+    std::fs::write(&path, BROKEN).unwrap();
+    let (engine, worker) = build_worker(dir.path()).await;
+    worker.initialize().await.expect("initialize");
+    Worker::register_functions(&worker, engine.clone());
+    std::fs::remove_file(&path).unwrap();
+    let missing = engine
+        .call(
+            Cause::unknown(),
+            "configuration::get",
+            json!({ "id": "my-worker" }),
+        )
+        .await
+        .expect_err("absent");
+    assert_eq!(missing.code, "NOT_FOUND");
+    let seeded = engine
+        .call(
+            Cause::unknown(),
+            "configuration::ensure",
+            entry(json!({ "port": 1 })),
+        )
+        .await
+        .expect("ensure")
+        .expect("a result");
+    assert_eq!(seeded["action"], "seeded");
 }

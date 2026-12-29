@@ -309,7 +309,7 @@ fn entry_to_event(
     }
 }
 
-fn store_error_to_failure(err: StoreError) -> ErrorBody {
+pub(super) fn store_error_to_failure(err: StoreError) -> ErrorBody {
     let code = match &err {
         StoreError::NotRegistered(_) => "NOT_REGISTERED",
         StoreError::InvalidId(_) => "INVALID_ID",
@@ -609,7 +609,10 @@ impl ConfigurationWorker {
                 Err(refused) => return FunctionResult::Failure(refused),
             }
         } else {
-            self.store.get_active(&input.id).await
+            match self.store.read_active(&input.id).await {
+                Ok(active) => active,
+                Err(err) => return FunctionResult::Failure(store_error_to_failure(err)),
+            }
         };
         match active {
             Some(entry) => {
@@ -709,13 +712,14 @@ impl ConfigurationWorker {
         input: ConfigurationSchemaInput,
     ) -> FunctionResult<ConfigurationSchemaView, ErrorBody> {
         match self.store.schema_view(&input.id).await {
-            Some(view) => FunctionResult::Success(view),
-            None => FunctionResult::Failure(ErrorBody {
+            Ok(Some(view)) => FunctionResult::Success(view),
+            Ok(None) => FunctionResult::Failure(ErrorBody {
                 message: format!("configuration '{}' not found", input.id),
                 code: "NOT_FOUND".to_string(),
                 stacktrace: None,
                 details: None,
             }),
+            Err(err) => FunctionResult::Failure(store_error_to_failure(err)),
         }
     }
 }

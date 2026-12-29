@@ -60,6 +60,12 @@ pub struct Session {
 }
 
 impl Session {
+    /// Whether the engine checks the jobs of this session: the queue worker runs them on its own
+    /// connection, which has none of the limits of the session.
+    pub(crate) fn limits_jobs(&self) -> bool {
+        self.fx_seal.is_some() || self.config.rbac.is_some() || !self.forbidden_functions.is_empty()
+    }
+
     /// Whether this session's worker may declare `namespace` as its own.
     pub(crate) fn may_declare(&self, namespace: &str) -> bool {
         self.namespaces.is_empty() || self.namespaces.contains_key(namespace)

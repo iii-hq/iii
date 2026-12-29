@@ -2918,6 +2918,30 @@ async fn a_sealed_worker_queues_only_what_its_seal_opens() {
     }
 }
 
+/// A worker calls its own private functions: the queue worker would do so for a job.
+#[tokio::test]
+async fn a_sealed_worker_queues_no_private_function() {
+    let mut on = queued().await;
+    let private = json!({"type": "registerfunction", "id": "x::on-message", "private": true});
+    let private: Message = serde_json::from_value(private).unwrap();
+    on.engine.router_msg(&on.host, &private).await.unwrap();
+    let enqueue = json!({"type": "enqueue", "queue": "default"});
+    for (function_id, data, action) in [
+        (
+            PROVIDER,
+            job(json!("orders"), "x::on-message", json!({})),
+            json!(null),
+        ),
+        ("x::on-message", json!({}), enqueue),
+    ] {
+        let call = json!({"type": "invokefunction", "invocation_id": Uuid::new_v4(),
+            "function_id": function_id, "namespace": "orders", "data": data, "action": action});
+        let call: Message = serde_json::from_value(call).unwrap();
+        on.engine.router_msg(&on.guest, &call).await.unwrap();
+        assert_eq!(job_of(&mut on.jobs).await, None, "{function_id}");
+    }
+}
+
 /// An observer of a sealed worker calls the provider with the input of its source.
 #[tokio::test]
 async fn an_observer_of_a_sealed_worker_queues_only_what_its_seal_opens() {

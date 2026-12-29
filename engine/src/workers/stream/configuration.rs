@@ -9,10 +9,10 @@
 //! The `iii-stream` worker registers its config schema under the id
 //! `iii-stream`, seeds it from the config.yaml block only when no value is
 //! stored yet, reads the live value (with `${VAR:default}` expansion) before
-//! binding, and hot-applies `configuration:updated` events (through the
-//! engine's in-process configuration listeners). After first boot
-//! the configuration worker entry is the runtime source of truth; the
-//! config.yaml block is seed-only.
+//! binding, and hot-applies `configuration:updated` and
+//! `configuration:registered` events (through the engine's in-process
+//! configuration listeners). After first boot the configuration worker entry
+//! is the runtime source of truth; the config.yaml block is seed-only.
 
 use std::sync::Arc;
 
@@ -35,7 +35,8 @@ pub const CONFIG_LISTENER: &str = "iii-stream::config-watch";
 /// loops in the boot and reload pipelines.
 pub(super) const CONFIG_BUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Delay before the single retry of a timed-out apply (see `on_config_change`).
+/// Delay before the single retry of a timed-out apply (see `on_config_change`),
+/// and between those of a value that could not be read (see `retry_unread`).
 const APPLY_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Register the `iii-stream` configuration entry: schema and metadata refresh
@@ -50,24 +51,32 @@ pub async fn register_config(
     engine: &Engine,
     seed: Option<&StreamModuleConfig>,
 ) -> anyhow::Result<()> {
+    let initial_value = match try_get_value(engine).await {
+        Ok(None) => Some(serde_json::to_value(seed.cloned().unwrap_or_default())?),
+        Ok(Some(_)) => None,
+        // Something is stored: keep it. `configuration::set` needs the schema
+        // to replace it, so register that all the same.
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "iii-stream: the stored configuration cannot be read; registering its schema only"
+            );
+            None
+        }
+    };
+    register(engine, initial_value).await
+}
+
+/// Registers the schema and metadata, with `initial_value` if there is one.
+async fn register(engine: &Engine, initial_value: Option<Value>) -> anyhow::Result<()> {
     let mut payload = json!({
         "id": CONFIG_ID,
         "name": "Stream",
         "description": "WebSocket stream server settings — host/port binding, connection auth function, and the pub/sub adapter backend.",
         "schema": serde_json::to_value(schemars::schema_for!(StreamModuleConfig))?,
     });
-
-    match try_get_value(engine).await {
-        Ok(None) => {
-            payload["initial_value"] = serde_json::to_value(seed.cloned().unwrap_or_default())?;
-        }
-        Ok(Some(_)) => {}
-        // Something is stored: keep it. `configuration::set` needs the schema
-        // to replace it, so register that all the same.
-        Err(err) => tracing::warn!(
-            error = %err,
-            "iii-stream: the stored configuration cannot be read; registering its schema only"
-        ),
+    if let Some(initial_value) = initial_value {
+        payload["initial_value"] = initial_value;
     }
 
     engine
@@ -95,17 +104,26 @@ pub async fn fetch_config(
     engine: &Engine,
     fallback: &StreamModuleConfig,
 ) -> anyhow::Result<StreamModuleConfig> {
-    let Some(value) = try_get_value(engine).await? else {
-        tracing::info!(
-            "no `{}` configuration value stored; using static configuration",
-            CONFIG_ID
-        );
-        return Ok(fallback.clone());
-    };
+    Ok(match fetch_stored(engine).await? {
+        Some(config) => config,
+        None => {
+            tracing::info!(
+                "no `{}` configuration value stored; using static configuration",
+                CONFIG_ID
+            );
+            fallback.clone()
+        }
+    })
+}
 
-    let config: StreamModuleConfig = serde_json::from_value(value)
+/// As [`fetch_config`], with `None` for a missing or null value.
+pub(super) async fn fetch_stored(engine: &Engine) -> anyhow::Result<Option<StreamModuleConfig>> {
+    let Some(value) = try_get_value(engine).await? else {
+        return Ok(None);
+    };
+    let config = serde_json::from_value(value)
         .map_err(|err| anyhow!("stored `{CONFIG_ID}` configuration is invalid: {err}"))?;
-    Ok(config)
+    Ok(Some(config))
 }
 
 async fn try_get_value(engine: &Engine) -> anyhow::Result<Option<Value>> {
@@ -168,18 +186,64 @@ pub async fn on_config_change(worker: &StreamWorker) {
     }
 }
 
-/// Hot-applies `configuration:updated` events of the `iii-stream` entry,
-/// through the engine's in-process configuration listeners. Listening again
-/// replaces the listener rather than adding one.
+/// Reads the stored value again until it applies, while the listener refuses
+/// every client. No event reports each cause that ends: a remote engine that
+/// was not up yet, or a link whose target was not there.
+pub(super) fn retry_unread(worker: &StreamWorker) {
+    let worker = worker.clone();
+    iii_compose_base::task::spawn(async move {
+        while worker.config_unread() && !worker.is_destroyed() {
+            match worker.apply_config().await {
+                Ok(()) => {
+                    restore_schema(&worker.engine).await;
+                    tracing::info!("iii-stream configuration can be read again and is applied");
+                }
+                Err(err) => {
+                    tracing::debug!(error = %err, "iii-stream: still refusing every client");
+                    tokio::time::sleep(APPLY_RETRY_DELAY).await;
+                }
+            }
+        }
+    });
+}
+
+/// Registers the schema of an entry that has none, such as one from a file
+/// repaired after `register_config` was refused: a file holds no schema, and
+/// `configuration::set` needs it.
+async fn restore_schema(engine: &Engine) {
+    let registered = tokio::time::timeout(CONFIG_BUS_TIMEOUT, register(engine, None))
+        .await
+        .map_err(|_| anyhow!("configuration::register timed out"))
+        .and_then(|result| result);
+    if let Err(err) = registered {
+        tracing::warn!(error = %err, "iii-stream: failed to register the configuration schema");
+    }
+}
+
+/// Hot-applies the `configuration:updated` events of the `iii-stream` entry,
+/// and the `configuration:registered` ones: a file that could not be read is
+/// reported so once it is repaired. Through the engine's in-process
+/// configuration listeners. Listening again replaces the listener rather than
+/// adding one.
 pub fn listen_for_changes(worker: &StreamWorker) {
     let listener = worker.clone();
     worker.engine.configuration_listeners.listen(
         CONFIG_LISTENER,
         CONFIG_ID,
-        &[ConfigurationEventType::Updated],
-        Arc::new(move |_event| {
+        &[
+            ConfigurationEventType::Registered,
+            ConfigurationEventType::Updated,
+        ],
+        Arc::new(move |event| {
             let worker = listener.clone();
-            iii_compose_base::task::spawn(async move { on_config_change(&worker).await });
+            // The registration is an event too, one that carries the schema.
+            let schema_missing = event.schema.is_null();
+            iii_compose_base::task::spawn(async move {
+                if schema_missing {
+                    restore_schema(&worker.engine).await;
+                }
+                on_config_change(&worker).await
+            });
         }),
     );
 }

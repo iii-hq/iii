@@ -69,9 +69,13 @@ impl BridgeAdapter {
         })
     }
 
-    async fn call<I: Serialize>(&self, function_id: &str, input: I) -> anyhow::Result<Value> {
+    async fn invoke<I: Serialize>(
+        &self,
+        function_id: &str,
+        input: I,
+    ) -> Result<Value, iii_sdk::Error> {
         let payload =
-            serde_json::to_value(input).map_err(|e| anyhow::anyhow!("encode payload: {}", e))?;
+            serde_json::to_value(input).map_err(|e| iii_sdk::Error::Serde(e.to_string()))?;
         self.bridge
             .call(CallRequest {
                 function_id: function_id.to_string(),
@@ -80,7 +84,26 @@ impl BridgeAdapter {
                 timeout_ms: Some(DEFAULT_TIMEOUT_MS),
             })
             .await
+    }
+
+    async fn call<I: Serialize>(&self, function_id: &str, input: I) -> anyhow::Result<Value> {
+        self.invoke(function_id, input)
+            .await
             .map_err(|e| anyhow::anyhow!("remote {} failed: {}", function_id, e))
+    }
+
+    /// As [`Self::call`], with `None` when the remote engine answers that it
+    /// has no such entry. Any other failure says nothing about the entry.
+    async fn find<I: Serialize>(
+        &self,
+        function_id: &str,
+        input: I,
+    ) -> anyhow::Result<Option<Value>> {
+        match self.invoke(function_id, input).await {
+            Ok(value) => Ok(Some(value)),
+            Err(iii_sdk::Error::Remote { code, .. }) if code == "NOT_FOUND" => Ok(None),
+            Err(e) => Err(anyhow::anyhow!("remote {} failed: {}", function_id, e)),
+        }
     }
 }
 
@@ -197,13 +220,10 @@ impl ConfigurationAdapter for BridgeAdapter {
     }
 
     async fn get(&self, id: &str) -> anyhow::Result<Option<ConfigurationEntry>> {
-        // We treat any remote error as "absent" here because the SDK's
-        // `Error` is already string-wrapped by `call` above, so we can't
-        // cleanly distinguish a NOT_FOUND from a network/timeout failure
-        // without a wider refactor. Log the underlying error so transient
-        // remote failures aren't completely silent.
-        let value_resp = match self
-            .call(
+        // Only NOT_FOUND means absent: a caller seeds its defaults for an
+        // absent entry, over whatever the remote engine failed to read.
+        let Some(value_resp) = self
+            .find(
                 "configuration::get",
                 ConfigurationGetInput {
                     id: id.to_string(),
@@ -211,33 +231,17 @@ impl ConfigurationAdapter for BridgeAdapter {
                     caller_worker_id: None,
                 },
             )
-            .await
-        {
-            Ok(v) => v,
-            Err(err) => {
-                tracing::warn!(
-                    configuration_id = %id,
-                    error = %err,
-                    "Bridge configuration::get failed; treating as absent"
-                );
-                return Ok(None);
-            }
+            .await?
+        else {
+            return Ok(None);
         };
         let value = value_resp.get("value").cloned().unwrap_or(Value::Null);
 
-        let schema_resp = match self
-            .call("configuration::schema", serde_json::json!({ "id": id }))
-            .await
-        {
-            Ok(v) => v,
-            Err(err) => {
-                tracing::warn!(
-                    configuration_id = %id,
-                    error = %err,
-                    "Bridge configuration::schema failed; treating as absent"
-                );
-                return Ok(None);
-            }
+        let Some(schema_resp) = self
+            .find("configuration::schema", serde_json::json!({ "id": id }))
+            .await?
+        else {
+            return Ok(None);
         };
         Ok(Some(ConfigurationEntry {
             id: id.to_string(),
@@ -275,8 +279,8 @@ impl ConfigurationAdapter for BridgeAdapter {
             serde_json::from_value(raw).map_err(|e| anyhow::anyhow!("decode list: {}", e))?;
         let mut out = Vec::with_capacity(listed.configurations.len());
         for view in listed.configurations {
-            let value = self
-                .call(
+            let read = self
+                .find(
                     "configuration::get",
                     ConfigurationGetInput {
                         id: view.id.clone(),
@@ -284,10 +288,21 @@ impl ConfigurationAdapter for BridgeAdapter {
                         caller_worker_id: None,
                     },
                 )
-                .await
-                .ok()
-                .and_then(|raw| raw.get("value").cloned())
-                .unwrap_or(Value::Null);
+                .await;
+            // Left out, not listed with a null value: a null reads as
+            // "nothing stored", and `get` asks again for an id left out.
+            let value = match read {
+                Ok(Some(raw)) => raw.get("value").cloned().unwrap_or(Value::Null),
+                Ok(None) => continue,
+                Err(err) => {
+                    tracing::warn!(
+                        configuration_id = %view.id,
+                        error = %err,
+                        "Bridge configuration::get failed; leaving the entry out of the cache"
+                    );
+                    continue;
+                }
+            };
             out.push(ConfigurationEntry {
                 id: view.id,
                 name: view.name,

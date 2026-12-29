@@ -55,7 +55,8 @@ uuid = { version = "1", features = ["v4", "serde"] }
 dashmap = { version = "6", features = ["raw-api"] }
 # observe: lock-free snapshots of the observed-function set on the invocation
 # hot path, and the filter language shared with every SDK.
-arc-swap = "1"
+# 1.9.5: before it, a load could return a value of another ArcSwap.
+arc-swap = "1.9.5"
 iii-filter = { workspace = true }
 memchr = "2"
 redis = { version = "1.0.1", features = ["tokio-comp", "connection-manager"] }

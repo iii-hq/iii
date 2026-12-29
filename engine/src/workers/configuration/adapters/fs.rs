@@ -16,7 +16,7 @@
 //! worker can broadcast `configuration::on-updated` events without depending
 //! on the source of the change.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,6 +27,7 @@ use serde_json::Value;
 use tokio::sync::{Mutex as TokioMutex, RwLock};
 
 use crate::engine::Engine;
+use crate::workers::configuration::SEALED_ENTRIES;
 use crate::workers::configuration::adapters::{
     ConfigurationAdapter, EnsureSupport, ExternalChange, ExternalChangeSender, RegisterKind,
     RegisterOutcome, SetOutcome,
@@ -62,8 +63,106 @@ pub struct FsAdapter {
     /// so the watcher can detect "what changed" without locking the worker.
     cache: Arc<RwLock<HashMap<String, ConfigurationEntry>>>,
     watcher: TokioMutex<Option<RecommendedWatcher>>,
+    left_behind: LeftBehind,
     #[cfg(test)]
     migration_failure: std::sync::Mutex<Option<&'static str>>,
+}
+
+/// What the legacy default folder still holds after the migration.
+#[derive(Debug, Default)]
+struct LeftBehind {
+    /// The files that could not be moved, by id.
+    files: HashMap<String, PathBuf>,
+    /// The folder, when it is there and could not be listed: it can hold any id.
+    folder: Option<PathBuf>,
+}
+
+impl LeftBehind {
+    fn path(&self, id: &str) -> Option<PathBuf> {
+        let in_folder = |folder: &PathBuf| folder.join(format!("{id}.{FILE_EXTENSION}"));
+        self.files
+            .get(id)
+            .cloned()
+            .or_else(|| self.folder.as_ref().map(in_folder))
+    }
+}
+
+/// The keys a configuration file can have.
+const ENTRY_KEYS: [&str; 6] = ["id", "name", "description", "schema", "value", "metadata"];
+
+/// What a configuration directory holds.
+#[derive(Default)]
+struct DirectorySnapshot {
+    entries: HashMap<String, ConfigurationEntry>,
+    /// Ids, from the file names, whose file is there and cannot be used.
+    unreadable: HashSet<String>,
+}
+
+/// The error for a file that is there and cannot be used. `reason` must not
+/// quote the file: its values can be secrets.
+fn unreadable(path: &Path, reason: impl std::fmt::Display) -> anyhow::Error {
+    let claims = FsAdapter::id_from_path(path).as_deref() == Some(SEALED_ENTRIES);
+    let repair = if claims {
+        "repair the file, and do not remove it: it holds the claims of sealed runs"
+    } else {
+        "repair the file, or remove it and restart to start from the defaults"
+    };
+    anyhow::anyhow!(
+        "configuration file '{}' cannot be used: {reason}; {repair} (it was left as it is)",
+        path.display()
+    )
+}
+
+/// Reads one configuration file. `None` means there is none: a file that is
+/// there and cannot be used is an error, never an absent one, or a caller's
+/// defaults would replace what it holds.
+fn read_config_file(path: &Path) -> anyhow::Result<Option<(Vec<u8>, ConfigurationEntry)>> {
+    use std::io::ErrorKind;
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => return Err(unreadable(path, "it is not a file")),
+        // A link to a missing file is there, though.
+        Err(err) if err.kind() == ErrorKind::NotFound && !path.is_symlink() => return Ok(None),
+        // No file can have this name (a NUL byte, too long).
+        Err(err)
+            if matches!(
+                err.kind(),
+                ErrorKind::InvalidInput | ErrorKind::InvalidFilename
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(err) => return Err(unreadable(path, err)),
+    }
+    let bytes = std::fs::read(path).map_err(|err| unreadable(path, err))?;
+    // Where the parser stopped, not its message, which can quote a value.
+    let at = |err: serde_yaml::Error| match err.location() {
+        Some(at) => format!(" (line {}, column {})", at.line(), at.column()),
+        None => String::new(),
+    };
+    let document: serde_yaml::Value = serde_yaml::from_slice(&bytes)
+        .map_err(|err| unreadable(path, format!("it is not valid YAML{}", at(err))))?;
+    let entry: ConfigurationEntry = serde_yaml::from_slice(&bytes)
+        .map_err(|err| unreadable(path, format!("it is not a configuration entry{}", at(err))))?;
+    // An entry without a value has `value: null`. No key at all is a typo or
+    // a file cut short.
+    if document.get("value").is_none() {
+        return Err(unreadable(path, "it has no `value` key"));
+    }
+    // A line under `value` that lost its indentation is no longer in the value,
+    // which can be all there is to an `auth_function`.
+    let known = |key: &serde_yaml::Value| key.as_str().is_some_and(|k| ENTRY_KEYS.contains(&k));
+    if !document
+        .as_mapping()
+        .is_some_and(|map| map.keys().all(known))
+    {
+        return Err(unreadable(
+            path,
+            "it has a top-level key that is not one of an entry; settings go under `value`, \
+             indented",
+        ));
+    }
+    Ok(Some((bytes, entry)))
 }
 
 impl FsAdapter {
@@ -86,11 +185,13 @@ impl FsAdapter {
         // Soft transition: when running on the current default location, move any
         // entries left in the legacy default folder across once. Guarded on the
         // default dir, so an explicit `directory:` override is never disturbed.
-        if directory.as_path() == Path::new(DEFAULT_DIRECTORY) {
-            Self::migrate_legacy_default(&directory).await;
-        }
+        let left_behind = if directory.as_path() == Path::new(DEFAULT_DIRECTORY) {
+            Self::migrate_legacy_default(&directory).await
+        } else {
+            LeftBehind::default()
+        };
 
-        let cache = Self::load_directory(&directory).await?;
+        let cache = Self::load_directory(&directory).await?.entries;
         tracing::info!(
             directory = %directory.display(),
             entries = cache.len(),
@@ -101,6 +202,7 @@ impl FsAdapter {
             directory,
             cache: Arc::new(RwLock::new(cache)),
             watcher: TokioMutex::new(None),
+            left_behind,
             #[cfg(test)]
             migration_failure: std::sync::Mutex::new(None),
         })
@@ -121,35 +223,68 @@ impl FsAdapter {
 
     /// One-time soft migration of `*.yaml` entries from the legacy default
     /// store location ([`LEGACY_DEFAULT_DIRECTORY`]) into `target`.
-    async fn migrate_legacy_default(target: &Path) {
-        Self::migrate_dir(Path::new(LEGACY_DEFAULT_DIRECTORY), target).await;
+    async fn migrate_legacy_default(target: &Path) -> LeftBehind {
+        Self::migrate_dir(Path::new(LEGACY_DEFAULT_DIRECTORY), target).await
     }
 
     /// Move every `*.yaml` entry from `legacy` into `target`. Best-effort: a
     /// file already present in `target` is left in place (WARNING, the legacy
     /// copy is kept so the operator can reconcile); any I/O error is logged and
-    /// the file is skipped. Never fails the adapter.
-    async fn migrate_dir(legacy: &Path, target: &Path) {
+    /// the file is skipped. Never fails the adapter. Returns the files that
+    /// should have moved and did not: they still hold those entries.
+    async fn migrate_dir(legacy: &Path, target: &Path) -> LeftBehind {
+        let mut left_behind = LeftBehind::default();
         if legacy == target {
-            return;
+            return left_behind;
         }
         let mut read_dir = match tokio::fs::read_dir(legacy).await {
             Ok(rd) => rd,
             // Legacy folder absent (a fresh install) — nothing to migrate.
-            Err(_) => return,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return left_behind;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "Cannot read the legacy '{}' folder; its configuration files are not migrated",
+                    LEGACY_DEFAULT_DIRECTORY,
+                );
+                // Only a folder that is there holds ids: `./data` can be the
+                // closed volume of another program, and tells nothing.
+                if tokio::fs::symlink_metadata(legacy).await.is_ok() {
+                    left_behind.folder = Some(legacy.to_path_buf());
+                }
+                return left_behind;
+            }
         };
 
         let mut moved = 0usize;
-        while let Ok(Some(entry)) = read_dir.next_entry().await {
+        loop {
+            let entry = match read_dir.next_entry().await {
+                Ok(Some(entry)) => entry,
+                Ok(None) => break,
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "Cannot list all of the legacy '{}' folder; some of its configuration files may not be migrated",
+                        LEGACY_DEFAULT_DIRECTORY,
+                    );
+                    left_behind.folder = Some(legacy.to_path_buf());
+                    break;
+                }
+            };
             let path = entry.path();
-            if !path.is_file() || !Self::is_config_path(&path) {
-                continue;
-            }
-            let Some(name) = path.file_name() else {
+            let (Some(id), Some(name)) = (Self::id_from_path(&path), path.file_name()) else {
                 continue;
             };
             let dest = target.join(name);
-            if tokio::fs::try_exists(&dest).await.unwrap_or(false) {
+            // Not `try_exists`: a link to a missing file is there too.
+            if tokio::fs::symlink_metadata(&dest).await.is_ok() {
                 tracing::warn!(
                     file = %name.to_string_lossy(),
                     location = %target.display(),
@@ -160,12 +295,15 @@ impl FsAdapter {
             }
             match tokio::fs::rename(&path, &dest).await {
                 Ok(()) => moved += 1,
-                Err(err) => tracing::warn!(
-                    file = %name.to_string_lossy(),
-                    error = %err,
-                    "Failed to migrate configuration file from the legacy '{}' folder; leaving it in place",
-                    LEGACY_DEFAULT_DIRECTORY,
-                ),
+                Err(err) => {
+                    tracing::warn!(
+                        file = %name.to_string_lossy(),
+                        error = %err,
+                        "Failed to migrate configuration file from the legacy '{}' folder; leaving it in place",
+                        LEGACY_DEFAULT_DIRECTORY,
+                    );
+                    left_behind.files.insert(id, path);
+                }
             }
         }
 
@@ -179,6 +317,7 @@ impl FsAdapter {
                 LEGACY_DEFAULT_DIRECTORY,
             );
         }
+        left_behind
     }
 
     fn is_config_path(path: &Path) -> bool {
@@ -188,41 +327,92 @@ impl FsAdapter {
         name.ends_with(".yaml") && !name.ends_with(".bak.yaml") && !name.ends_with(".bkup.yaml")
     }
 
-    async fn load_directory(dir: &Path) -> anyhow::Result<HashMap<String, ConfigurationEntry>> {
-        let mut entries = HashMap::new();
+    async fn load_directory(dir: &Path) -> anyhow::Result<DirectorySnapshot> {
+        let mut snapshot = DirectorySnapshot::default();
+        let mut misnamed = Vec::new();
         let mut read_dir = tokio::fs::read_dir(dir).await?;
         while let Some(dir_entry) = read_dir.next_entry().await? {
             let path = dir_entry.path();
-            if !path.is_file() {
+            let Some(id) = Self::id_from_path(&path) else {
                 continue;
-            }
-            if !Self::is_config_path(&path) {
-                continue;
-            }
+            };
             match Self::read_entry(&path).await {
-                Ok(entry) => {
-                    entries.insert(entry.id.clone(), entry);
+                Ok(Some(entry)) if entry.id == id => {
+                    snapshot.entries.insert(id, entry);
                 }
-                Err(err) => {
+                Ok(Some(entry)) => {
                     tracing::warn!(
                         path = %path.display(),
-                        error = %err,
-                        "Skipping configuration file with invalid YAML"
+                        "Configuration file named after another id than the one in it"
                     );
+                    snapshot.unreadable.insert(id);
+                    misnamed.push(entry);
+                }
+                // Removed since the directory was listed.
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "Skipping a configuration file that cannot be used; its id answers an error until it is repaired"
+                    );
+                    snapshot.unreadable.insert(id);
                 }
             }
         }
-        Ok(entries)
+        // The id inside counts only when no file is named after it: a copy must
+        // not stand in for the original.
+        for entry in misnamed {
+            if !snapshot.unreadable.contains(&entry.id) {
+                snapshot.entries.entry(entry.id.clone()).or_insert(entry);
+            }
+        }
+        Ok(snapshot)
     }
 
-    async fn read_entry(path: &Path) -> anyhow::Result<ConfigurationEntry> {
-        let bytes = tokio::fs::read(path).await?;
-        let entry: ConfigurationEntry = serde_yaml::from_slice(&bytes)
-            .map_err(|e| anyhow::anyhow!("failed to parse {}: {}", path.display(), e))?;
-        Ok(entry)
+    async fn read_entry(path: &Path) -> anyhow::Result<Option<ConfigurationEntry>> {
+        let path = path.to_path_buf();
+        let read = tokio::task::spawn_blocking(move || read_config_file(&path)).await??;
+        Ok(read.map(|(_, entry)| entry))
+    }
+
+    /// The entry of `id` as it is on disk now, whatever the cache holds. As
+    /// [`read_config_file`], a file that cannot be used is an error.
+    async fn read_stored(&self, id: &str) -> anyhow::Result<Option<ConfigurationEntry>> {
+        let path = self.entry_path(id);
+        // `get` takes any id: one that is not a file name must not lead out of
+        // the directory.
+        if Self::id_from_path(&path).as_deref() != Some(id) {
+            return Ok(None);
+        }
+        match Self::read_entry(&path).await? {
+            Some(entry) if entry.id != id => {
+                Err(unreadable(&path, "the `id` in it is not its file name"))
+            }
+            None => {
+                self.check_left_behind(id)?;
+                Ok(None)
+            }
+            entry => Ok(entry),
+        }
+    }
+
+    /// Refuses an id that has no file because it is still in the legacy folder.
+    fn check_left_behind(&self, id: &str) -> anyhow::Result<()> {
+        let Some(legacy) = self.left_behind.path(id) else {
+            return Ok(());
+        };
+        match legacy.symlink_metadata() {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            _ => Err(unreadable(
+                &legacy,
+                format!("it could not be moved to '{}'", self.directory.display()),
+            )),
+        }
     }
 
     async fn write_entry(&self, entry: &ConfigurationEntry) -> anyhow::Result<()> {
+        // Never over a file that cannot be used: its content would be lost.
+        self.read_stored(&entry.id).await?;
         // schema omitted — see module doc; rebuilt from re-registration.
         let path = self.entry_path(&entry.id);
         let mut doc = serde_yaml::to_value(entry)
@@ -238,10 +428,9 @@ impl FsAdapter {
         Ok(())
     }
 
-    /// Test helper — extract the configuration id from a file path with the
-    /// adapter's `.yaml` extension. Returns `None` for paths that don't match
-    /// the expected layout.
-    #[cfg(test)]
+    /// The configuration id a file path with the adapter's `.yaml` extension
+    /// stands for. Returns `None` for paths that don't match the expected
+    /// layout.
     fn id_from_path(path: &Path) -> Option<String> {
         if !Self::is_config_path(path) {
             return None;
@@ -268,16 +457,12 @@ impl FsAdapter {
         // No await after taking the lock: cancellation cannot interrupt the
         // short disk/cache commit sequence. The watcher takes the same lock.
         let read = |path: &Path, id: &str| -> anyhow::Result<Option<ConfigurationEntry>> {
-            let bytes = match std::fs::read(path) {
-                Ok(bytes) => bytes,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                Err(e) => return Err(e.into()),
+            let Some((_, mut entry)) = read_config_file(path)? else {
+                return Ok(None);
             };
-            let mut entry: ConfigurationEntry = serde_yaml::from_slice(&bytes)?;
-            anyhow::ensure!(
-                entry.id == id,
-                "configuration filename/internal id mismatch for '{id}'"
-            );
+            if entry.id != id {
+                return Err(unreadable(path, "the `id` in it is not its file name"));
+            }
             if entry.schema.is_null()
                 && let Some(cached) = cache.get(id)
             {
@@ -286,6 +471,9 @@ impl FsAdapter {
             Ok(Some(entry))
         };
         let prior = read(&target, to_id)?;
+        if prior.is_none() {
+            self.check_left_behind(to_id)?;
+        }
         if let Some(entry) = &prior
             && from_id == to_id
         {
@@ -299,9 +487,10 @@ impl FsAdapter {
             prior.is_some() || !cache.contains_key(to_id),
             "configuration destination disappeared from disk; retry after reconciliation"
         );
-        let original = match std::fs::read(&source) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        let (original, mut entry) = match read_config_file(&source)? {
+            Some(read) => read,
+            None => {
+                self.check_left_behind(from_id)?;
                 anyhow::ensure!(
                     !cache.contains_key(from_id),
                     "configuration source disappeared from disk; refusing to discard cached state"
@@ -318,13 +507,10 @@ impl FsAdapter {
                     entry: prior,
                 });
             }
-            Err(e) => return Err(e.into()),
         };
-        let mut entry: ConfigurationEntry = serde_yaml::from_slice(&original)?;
-        anyhow::ensure!(
-            entry.id == from_id || entry.id == to_id,
-            "configuration filename/internal id mismatch for '{from_id}'"
-        );
+        if entry.id != from_id && entry.id != to_id {
+            return Err(unreadable(&source, "the `id` in it is not its file name"));
+        }
         if entry.schema.is_null()
             && let Some(cached) = cache.get(&entry.id)
         {
@@ -340,7 +526,7 @@ impl FsAdapter {
             .as_mapping_mut()
             .ok_or_else(|| anyhow::anyhow!("configuration must be a mapping"))?;
         map.insert("id".into(), to_id.into());
-        // Keep unknown document fields and persist the live schema for restart.
+        // Persist the live schema for restart.
         if !entry.schema.is_null() {
             map.insert("schema".into(), serde_yaml::to_value(&entry.schema)?);
         }
@@ -428,7 +614,38 @@ impl ConfigurationAdapter for FsAdapter {
         } else {
             RegisterKind::Created
         };
-        self.write_entry(&entry).await?;
+        let stored = self.read_stored(&entry.id).await?;
+        let mut on_disk = entry.clone();
+        // What this registration does not change stays as it is in the file: an
+        // edit that the watcher has not seen yet, and will report.
+        if let Some(stored) = &stored
+            && let Some(cached) = cache.get(&entry.id)
+        {
+            if cached.name == entry.name {
+                on_disk.name = stored.name.clone();
+            }
+            if cached.description == entry.description {
+                on_disk.description = stored.description.clone();
+            }
+            if cached.value == entry.value {
+                on_disk.value = stored.value.clone();
+            }
+            if cached.metadata == entry.metadata {
+                on_disk.metadata = stored.metadata.clone();
+            }
+        }
+        // Most registrations bring back what is stored. The file stays as it is
+        // then, comments included.
+        let up_to_date = stored.is_some_and(|stored| {
+            stored.schema.is_null()
+                && stored.name == on_disk.name
+                && stored.description == on_disk.description
+                && stored.value == on_disk.value
+                && stored.metadata == on_disk.metadata
+        });
+        if !up_to_date {
+            self.write_entry(&on_disk).await?;
+        }
         cache.insert(entry.id.clone(), entry.clone());
         Ok(RegisterOutcome { kind, entry })
     }
@@ -446,10 +663,10 @@ impl ConfigurationAdapter for FsAdapter {
         // the same write lock. Read traffic blocks on this lock while the
         // I/O is in flight, which is acceptable for a configuration store.
         let mut cache = self.cache.write().await;
-        let mut entry = cache
-            .get(id)
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("configuration '{}' not registered", id))?;
+        let Some(mut entry) = cache.get(id).cloned() else {
+            self.read_stored(id).await?;
+            anyhow::bail!("configuration '{}' not registered", id);
+        };
         let old_value = Some(entry.value.clone());
         entry.value = value;
         self.write_entry(&entry).await?;
@@ -458,12 +675,18 @@ impl ConfigurationAdapter for FsAdapter {
     }
 
     async fn get(&self, id: &str) -> anyhow::Result<Option<ConfigurationEntry>> {
-        Ok(self.cache.read().await.get(id).cloned())
+        if let Some(entry) = self.cache.read().await.get(id).cloned() {
+            return Ok(Some(entry));
+        }
+        // Absent only if the disk says so: the file may be one that could not
+        // be loaded, or repaired since.
+        self.read_stored(id).await
     }
 
     async fn delete(&self, id: &str) -> anyhow::Result<Option<ConfigurationEntry>> {
         let mut cache = self.cache.write().await;
-        let removed = cache.get(id).cloned();
+        let stored = self.read_stored(id).await?;
+        let removed = cache.get(id).cloned().or(stored);
         if removed.is_some() {
             let path = self.entry_path(id);
             match tokio::fs::remove_file(&path).await {
@@ -551,7 +774,7 @@ impl ConfigurationAdapter for FsAdapter {
 
                 let mut events: Vec<ExternalChange> = Vec::new();
 
-                for (id, fresh) in snapshot.iter() {
+                for (id, fresh) in snapshot.entries.iter() {
                     match cache_guard.get(id) {
                         None => {
                             // New file with no cached entry; its schema stays
@@ -578,9 +801,13 @@ impl ConfigurationAdapter for FsAdapter {
                         _ => {}
                     }
                 }
+                // A file that broke, or that somebody is still writing, is not
+                // a removed one: its last value stays.
                 let removed_ids: Vec<String> = cache_guard
                     .keys()
-                    .filter(|id| !snapshot.contains_key(*id))
+                    .filter(|id| {
+                        !snapshot.entries.contains_key(*id) && !snapshot.unreadable.contains(*id)
+                    })
                     .cloned()
                     .collect();
                 for id in removed_ids {
@@ -661,7 +888,6 @@ mod tests {
         let mut doc: serde_yaml::Value =
             serde_yaml::from_slice(&std::fs::read(&source).unwrap()).unwrap();
         doc["value"]["manual"] = "retained".into();
-        doc["future_field"] = "retained".into();
         std::fs::write(&source, serde_yaml::to_string(&doc).unwrap()).unwrap();
         entry.value["manual"] = json!("retained");
         entry.id = to.into();
@@ -679,7 +905,7 @@ mod tests {
         let bytes = std::fs::read(&target).unwrap();
         let modified = std::fs::metadata(&target).unwrap().modified().unwrap();
         let doc: serde_yaml::Value = serde_yaml::from_slice(&bytes).unwrap();
-        assert_eq!(doc["future_field"], "retained");
+        assert_eq!(doc["value"]["manual"], "retained");
         assert_eq!(
             adapter.migrate(from, to).await.unwrap().action,
             MigrateAction::Preserved
@@ -1357,5 +1583,526 @@ mod tests {
         );
         assert_eq!(FsAdapter::id_from_path(Path::new("/tmp/no_ext")), None);
         assert_eq!(FsAdapter::id_from_path(Path::new("/tmp/.yaml")), None);
+    }
+
+    /// Contents that keep `<id>.yaml` from being a configuration entry. Each
+    /// holds the secret an error must not repeat.
+    const SECRET: &str = "hunter2-secret";
+    fn unreadable_contents() -> Vec<(&'static str, Vec<u8>)> {
+        let head = "id: broken\nname: n\ndescription: d\n";
+        vec![
+            (
+                "invalid YAML",
+                format!("{head}value:\n  token: {SECRET}\n  port: [45112\n").into_bytes(),
+            ),
+            ("empty", Vec::new()),
+            ("a comment only", format!("# {SECRET}\n").into_bytes()),
+            ("a scalar", SECRET.as_bytes().to_vec()),
+            ("a list", format!("- {SECRET}\n").into_bytes()),
+            (
+                "a required field missing",
+                format!("id: broken\nvalue: {SECRET}\n").into_bytes(),
+            ),
+            (
+                "a field of the wrong type",
+                format!("id: broken\nname: [{SECRET}]\ndescription: d\nvalue: 1\n").into_bytes(),
+            ),
+            (
+                "no value key",
+                format!("{head}Value:\n  token: {SECRET}\n").into_bytes(),
+            ),
+            ("cut short before the value", head.as_bytes().to_vec()),
+            (
+                "a value that lost its indentation",
+                format!("{head}value:\ntoken: {SECRET}\n").into_bytes(),
+            ),
+            (
+                "a line of the value that lost its indentation",
+                format!("{head}value:\n  port: 1\ntoken: {SECRET}\n").into_bytes(),
+            ),
+            (
+                "another id inside",
+                format!("id: other\nname: n\ndescription: d\nvalue: {SECRET}\n").into_bytes(),
+            ),
+            (
+                "not UTF-8",
+                [head.as_bytes(), b"value: \xff\xfe\n"].concat(),
+            ),
+        ]
+    }
+
+    async fn adapter_in(dir: &Path) -> FsAdapter {
+        FsAdapter::new(Some(json!({ "directory": dir })))
+            .await
+            .unwrap()
+    }
+
+    /// Every operation on `broken` answers an error that names its file, and
+    /// not what is in it.
+    async fn assert_refused(adapter: &FsAdapter, what: &str) {
+        let errors = [
+            ("get", adapter.get("broken").await.err()),
+            (
+                "register",
+                adapter.register(sample_entry("broken")).await.err(),
+            ),
+            ("set", adapter.set("broken", json!(1)).await.err()),
+            ("delete", adapter.delete("broken").await.err()),
+            (
+                "migrate from",
+                adapter.migrate("broken", "elsewhere").await.err(),
+            ),
+            (
+                "migrate to",
+                adapter.migrate("source", "broken").await.err(),
+            ),
+            (
+                "migrate onto itself",
+                adapter.migrate("broken", "broken").await.err(),
+            ),
+        ];
+        for (operation, error) in errors {
+            let error = error
+                .unwrap_or_else(|| panic!("{operation} must refuse a file with {what}"))
+                .to_string();
+            assert!(
+                error.contains("broken.yaml") && error.contains("repair"),
+                "{operation}, {what}: {error}"
+            );
+            assert!(!error.contains(SECRET), "{operation}, {what}: {error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_file_is_an_error_and_is_never_replaced() {
+        for (what, content) in unreadable_contents() {
+            let dir = temp_dir();
+            let path = dir.path().join("broken.yaml");
+            std::fs::write(&path, &content).unwrap();
+            let adapter = adapter_in(dir.path()).await;
+            adapter.register(sample_entry("source")).await.unwrap();
+
+            assert_refused(&adapter, what).await;
+
+            assert_eq!(std::fs::read(&path).unwrap(), content, "{what}");
+            assert!(dir.path().join("source.yaml").exists(), "{what}");
+            assert!(!dir.path().join("elsewhere.yaml").exists(), "{what}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_that_cannot_be_opened_is_an_error_and_is_never_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // No permission to read it. Root reads it all the same.
+        let dir = temp_dir();
+        let path = dir.path().join("broken.yaml");
+        let content = serde_yaml::to_string(&sample_entry("broken")).unwrap();
+        std::fs::write(&path, &content).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&path).is_err() {
+            let adapter = adapter_in(dir.path()).await;
+            adapter.register(sample_entry("source")).await.unwrap();
+            assert_refused(&adapter, "no read permission").await;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+            assert_eq!(
+                adapter.get("broken").await.unwrap().unwrap().value,
+                json!({ "port": 3112 })
+            );
+        }
+
+        // A link whose target is not there, such as a volume not mounted yet.
+        let dir = temp_dir();
+        let path = dir.path().join("broken.yaml");
+        std::os::unix::fs::symlink(dir.path().join("missing"), &path).unwrap();
+        let adapter = adapter_in(dir.path()).await;
+        adapter.register(sample_entry("source")).await.unwrap();
+        assert_refused(&adapter, "a dangling link").await;
+        assert!(path.is_symlink());
+
+        // A directory: what a container runtime makes of a missing bind mount.
+        let dir = temp_dir();
+        let path = dir.path().join("broken.yaml");
+        std::fs::create_dir(&path).unwrap();
+        let adapter = adapter_in(dir.path()).await;
+        adapter.register(sample_entry("source")).await.unwrap();
+        assert_refused(&adapter, "a directory").await;
+        assert!(path.is_dir());
+    }
+
+    /// No watcher here: each call looks at the disk itself.
+    #[tokio::test]
+    async fn a_repaired_or_removed_file_works_without_a_restart() {
+        let dir = temp_dir();
+        let path = dir.path().join("broken.yaml");
+        std::fs::write(&path, "port: [45112").unwrap();
+        let adapter = adapter_in(dir.path()).await;
+        assert!(adapter.get("broken").await.is_err());
+
+        std::fs::write(
+            &path,
+            serde_yaml::to_string(&sample_entry("broken")).unwrap(),
+        )
+        .unwrap();
+        let repaired = adapter.get("broken").await.unwrap().expect("repaired");
+        assert_eq!(repaired.value, json!({ "port": 3112 }));
+
+        std::fs::write(&path, "port: [45112").unwrap();
+        assert!(adapter.get("broken").await.is_err());
+        std::fs::remove_file(&path).unwrap();
+        assert!(adapter.get("broken").await.unwrap().is_none());
+        assert!(adapter.delete("broken").await.unwrap().is_none());
+        adapter.register(sample_entry("broken")).await.unwrap();
+        assert!(path.exists());
+    }
+
+    #[tokio::test]
+    async fn the_watcher_reports_a_repaired_file_as_registered() {
+        let dir = temp_dir();
+        let path = dir.path().join("broken.yaml");
+        std::fs::write(&path, "port: [45112").unwrap();
+        let adapter = adapter_in(dir.path()).await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        adapter.watch(tx).await.unwrap();
+
+        std::fs::write(
+            &path,
+            serde_yaml::to_string(&sample_entry("broken")).unwrap(),
+        )
+        .unwrap();
+        let change = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("an event")
+            .expect("an open channel");
+        assert!(
+            matches!(&change, ExternalChange::Registered(entry) if entry.id == "broken"),
+            "{change:?}"
+        );
+    }
+
+    /// Also what the watcher sees of a file somebody is still writing.
+    #[tokio::test]
+    async fn a_file_that_breaks_while_running_keeps_its_value() {
+        let dir = temp_dir();
+        let adapter = adapter_in(dir.path()).await;
+        adapter.register(sample_entry("broken")).await.unwrap();
+        let path = dir.path().join("broken.yaml");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        adapter.watch(tx).await.unwrap();
+
+        for (what, content) in unreadable_contents() {
+            std::fs::write(&path, &content).unwrap();
+            // The file "another id inside" also adds the entry `other`.
+            while let Ok(change) = tokio::time::timeout(Duration::from_millis(900), rx.recv()).await
+            {
+                assert_eq!(change.expect("an open channel").id(), "other", "{what}");
+            }
+            assert_eq!(
+                adapter.get("broken").await.unwrap().expect(what).value,
+                json!({ "port": 3112 })
+            );
+            // Nothing writes over it meanwhile.
+            assert!(
+                adapter.register(sample_entry("broken")).await.is_err(),
+                "{what}"
+            );
+            assert!(adapter.set("broken", json!(1)).await.is_err(), "{what}");
+            assert!(adapter.delete("broken").await.is_err(), "{what}");
+            assert!(adapter.migrate("broken", "elsewhere").await.is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), content, "{what}");
+        }
+
+        let mut repaired = sample_entry("broken");
+        repaired.schema = Value::Null;
+        repaired.value = json!({ "port": 4242 });
+        std::fs::write(&path, serde_yaml::to_string(&repaired).unwrap()).unwrap();
+        let updated = loop {
+            let change = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("an event")
+                .expect("an open channel");
+            if change.id() == "broken" {
+                break change;
+            }
+        };
+        match updated {
+            ExternalChange::Updated { entry } => {
+                assert_eq!(entry.value, json!({ "port": 4242 }));
+                assert_eq!(entry.schema, json!({ "type": "object" }));
+            }
+            other => panic!("expected Updated, got {other:?}"),
+        }
+    }
+
+    /// A copy of a file keeps the id it was made with. The file named after the
+    /// id decides, whether it can be read or not.
+    #[tokio::test]
+    async fn a_copy_never_stands_in_for_the_file_of_the_id() {
+        let mut copy = sample_entry("broken");
+        copy.value = json!({ "port": 1 });
+        let copy = serde_yaml::to_string(&copy).unwrap();
+        let real = serde_yaml::to_string(&sample_entry("broken")).unwrap();
+
+        // Several copies, so that the order of the directory cannot hide it.
+        let dir = temp_dir();
+        for n in 0..8 {
+            std::fs::write(dir.path().join(format!("copy-{n}.yaml")), &copy).unwrap();
+        }
+        std::fs::write(dir.path().join("broken.yaml"), &real).unwrap();
+        let adapter = adapter_in(dir.path()).await;
+        assert_eq!(
+            adapter.get("broken").await.unwrap().unwrap().value,
+            json!({ "port": 3112 })
+        );
+
+        std::fs::write(dir.path().join("broken.yaml"), "port: [45112").unwrap();
+        let adapter = adapter_in(dir.path()).await;
+        assert!(adapter.get("broken").await.is_err());
+
+        // Without a file of its own, the id is still found in the copy.
+        std::fs::remove_file(dir.path().join("broken.yaml")).unwrap();
+        let adapter = adapter_in(dir.path()).await;
+        assert_eq!(
+            adapter.get("broken").await.unwrap().unwrap().value,
+            json!({ "port": 1 })
+        );
+    }
+
+    /// `get` takes any id: one that is not a file name reads nothing.
+    #[tokio::test]
+    async fn an_id_that_is_not_a_file_name_reads_no_file() {
+        let parent = temp_dir();
+        let dir = parent.path().join("config");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        for path in [parent.path().join("outside.yaml"), dir.join("sub/in.yaml")] {
+            std::fs::write(path, "port: [45112").unwrap();
+        }
+        let adapter = adapter_in(&dir).await;
+        let absolute = parent.path().join("outside").display().to_string();
+        let long = "x".repeat(5000);
+        for id in [
+            "../outside",
+            "sub/in",
+            &absolute,
+            "",
+            ".",
+            "..",
+            "a\0b",
+            &long,
+            "my::worker",
+        ] {
+            assert!(adapter.get(id).await.unwrap().is_none(), "{id:?}");
+        }
+
+        // An id only a file made by hand can have is held to the same rule.
+        std::fs::write(dir.join("my::worker.yaml"), "port: [45112").unwrap();
+        assert!(adapter.get("my::worker").await.is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_file_whose_name_is_not_utf8_is_ignored() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = temp_dir();
+        let name = std::ffi::OsStr::from_bytes(b"bro\xffken.yaml");
+        std::fs::write(dir.path().join(name), "port: [45112").unwrap();
+        let adapter = adapter_in(dir.path()).await;
+        assert!(adapter.list().await.unwrap().is_empty());
+        adapter.register(sample_entry("broken")).await.unwrap();
+        assert_eq!(
+            std::fs::read(dir.path().join(name)).unwrap(),
+            b"port: [45112"
+        );
+    }
+
+    /// The legacy folder's files move as they are. One that cannot move still
+    /// holds its entry, so its id is not free.
+    #[tokio::test]
+    async fn a_legacy_file_is_never_taken_for_an_absent_one() {
+        let (legacy, target) = (temp_dir(), temp_dir());
+        std::fs::write(legacy.path().join("broken.yaml"), "port: [45112").unwrap();
+        let left = FsAdapter::migrate_dir(legacy.path(), &target.path().join("missing")).await;
+        let mut adapter = adapter_in(target.path()).await;
+        adapter.left_behind = left;
+        for error in [
+            adapter.get("broken").await.err(),
+            adapter.register(sample_entry("broken")).await.err(),
+        ] {
+            let error = error.expect("refused").to_string();
+            assert!(error.contains("broken.yaml"), "{error}");
+        }
+        assert!(!target.path().join("broken.yaml").exists());
+
+        FsAdapter::migrate_dir(legacy.path(), target.path()).await;
+        assert!(!legacy.path().join("broken.yaml").exists());
+        assert_eq!(
+            std::fs::read(target.path().join("broken.yaml")).unwrap(),
+            b"port: [45112"
+        );
+        assert!(adapter.get("broken").await.is_err());
+        std::fs::remove_file(target.path().join("broken.yaml")).unwrap();
+        adapter.register(sample_entry("broken")).await.unwrap();
+    }
+
+    /// `migrate` neither finds the source absent nor writes a second target.
+    #[tokio::test]
+    async fn migrate_refuses_an_id_whose_legacy_file_was_left_behind() {
+        let (legacy, target) = (temp_dir(), temp_dir());
+        let yaml = serde_yaml::to_string(&sample_entry("broken")).unwrap();
+        std::fs::write(legacy.path().join("broken.yaml"), yaml).unwrap();
+        let left = FsAdapter::migrate_dir(legacy.path(), &target.path().join("missing")).await;
+        let mut adapter = adapter_in(target.path()).await;
+        adapter.left_behind = left;
+        adapter.register(sample_entry("source")).await.unwrap();
+        for (from, to) in [
+            ("broken", "elsewhere"),
+            ("source", "broken"),
+            ("broken", "broken"),
+        ] {
+            let error = adapter.migrate(from, to).await.expect_err("refused");
+            assert!(error.to_string().contains("broken.yaml"), "{error}");
+        }
+        assert!(target.path().join("source.yaml").exists());
+        assert!(!target.path().join("broken.yaml").exists());
+    }
+
+    /// A legacy folder that cannot be listed can hold any entry.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_legacy_folder_that_cannot_be_read_hides_no_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for mode in [0o000, 0o300, 0o400] {
+            let (legacy, target) = (temp_dir(), temp_dir());
+            let yaml = serde_yaml::to_string(&sample_entry("broken")).unwrap();
+            std::fs::write(legacy.path().join("broken.yaml"), yaml).unwrap();
+            let set_mode = |mode| {
+                std::fs::set_permissions(legacy.path(), std::fs::Permissions::from_mode(mode))
+                    .unwrap()
+            };
+            set_mode(mode);
+            // Root reads and moves it all the same.
+            let left = FsAdapter::migrate_dir(legacy.path(), target.path()).await;
+            let mut adapter = adapter_in(target.path()).await;
+            adapter.left_behind = left;
+            let read = adapter.get("broken").await;
+            set_mode(0o700);
+            if legacy.path().join("broken.yaml").exists() {
+                let error = read.expect_err("refused").to_string();
+                assert!(error.contains("broken.yaml"), "{mode:o}: {error}");
+            }
+        }
+    }
+
+    /// `./data` can be the closed volume of another program. Whether a legacy
+    /// folder is in it is not known then, and no id is refused for it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_closed_parent_of_the_legacy_folder_refuses_no_id() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (project, target) = (temp_dir(), temp_dir());
+        let data = project.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let set_mode =
+            |mode| std::fs::set_permissions(&data, std::fs::Permissions::from_mode(mode)).unwrap();
+        set_mode(0o000);
+        let left = FsAdapter::migrate_dir(&data.join("configuration"), target.path()).await;
+        let mut adapter = adapter_in(target.path()).await;
+        adapter.left_behind = left;
+        let read = adapter.get("new").await;
+        let registered = adapter.register(sample_entry("new")).await;
+        set_mode(0o700);
+        assert!(read.expect("no entry, and no error").is_none());
+        registered.expect("registered");
+    }
+
+    /// The registration at each start, and the one that gives a repaired file
+    /// its schema again, change nothing in the file.
+    #[tokio::test]
+    async fn a_registration_that_changes_nothing_leaves_the_file_as_it_is() {
+        let dir = temp_dir();
+        let path = dir.path().join("kept.yaml");
+        let mut entry = sample_entry("kept");
+        // As the adapter writes it: the schema is not in the file.
+        entry.schema = Value::Null;
+        let yaml = format!("# by hand\n{}", serde_yaml::to_string(&entry).unwrap());
+        std::fs::write(&path, &yaml).unwrap();
+        let adapter = adapter_in(dir.path()).await;
+        entry.schema = json!({ "type": "object", "title": "new" });
+        adapter.register(entry.clone()).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), yaml);
+        assert_eq!(
+            adapter.get("kept").await.unwrap().unwrap().schema,
+            entry.schema
+        );
+
+        entry.description = "new".into();
+        adapter.register(entry).await.unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("description: new"), "{written}");
+    }
+
+    /// A registration that keeps the stored value does not undo an edit that
+    /// the watcher has not seen yet.
+    #[tokio::test]
+    async fn a_registration_keeps_an_edit_the_watcher_has_not_seen() {
+        let dir = temp_dir();
+        let path = dir.path().join("edited.yaml");
+        let adapter = adapter_in(dir.path()).await;
+        adapter.register(sample_entry("edited")).await.unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        adapter.watch(tx).await.unwrap();
+
+        let mut edited = sample_entry("edited");
+        edited.value = json!({ "port": 4242 });
+        edited.metadata = Some(json!({ "owner": "by hand" }));
+        std::fs::write(&path, serde_yaml::to_string(&edited).unwrap()).unwrap();
+        let mut refreshed = sample_entry("edited");
+        refreshed.description = "new".into();
+        adapter.register(refreshed).await.unwrap();
+
+        let change = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("an event")
+            .expect("an open channel");
+        assert!(
+            matches!(&change, ExternalChange::Updated { entry } if entry.value == edited.value),
+            "{change:?}"
+        );
+        let stored: ConfigurationEntry =
+            serde_yaml::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(stored.value, edited.value);
+        assert_eq!(stored.metadata, edited.metadata);
+        assert_eq!(stored.description, "new");
+
+        // A new value replaces it, as before.
+        std::fs::write(
+            &path,
+            serde_yaml::to_string(&sample_entry("edited")).unwrap(),
+        )
+        .unwrap();
+        let mut replaced = sample_entry("edited");
+        replaced.value = json!({ "port": 1 });
+        adapter.register(replaced.clone()).await.unwrap();
+        let stored: ConfigurationEntry =
+            serde_yaml::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(stored.value, replaced.value);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_legacy_migration_does_not_replace_a_dangling_link() {
+        let (legacy, target) = (temp_dir(), temp_dir());
+        let yaml = serde_yaml::to_string(&sample_entry("linked")).unwrap();
+        std::fs::write(legacy.path().join("linked.yaml"), yaml).unwrap();
+        let link = target.path().join("linked.yaml");
+        std::os::unix::fs::symlink(target.path().join("missing"), &link).unwrap();
+        FsAdapter::migrate_dir(legacy.path(), target.path()).await;
+        assert!(link.is_symlink());
+        assert!(legacy.path().join("linked.yaml").exists());
     }
 }

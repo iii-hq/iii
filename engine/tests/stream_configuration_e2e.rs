@@ -16,6 +16,8 @@
 //! boot, no subprocess; one test connects a client WebSocket to check who
 //! `auth_function` admits.
 
+mod observe_support;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -43,12 +45,14 @@ struct Harness {
 }
 
 async fn build_harness(dir: &std::path::Path) -> Harness {
+    let adapter = FsAdapter::new(Some(json!({ "directory": dir.to_str().unwrap() })))
+        .await
+        .expect("fs adapter");
+    build_harness_on(Arc::new(adapter)).await
+}
+
+async fn build_harness_on(adapter: Arc<dyn ConfigurationAdapter>) -> Harness {
     iii::workers::observability::metrics::ensure_default_meter();
-    let adapter = Arc::new(
-        FsAdapter::new(Some(json!({ "directory": dir.to_str().unwrap() })))
-            .await
-            .expect("fs adapter"),
-    ) as Arc<dyn ConfigurationAdapter>;
     let engine = Arc::new(Engine::new());
 
     let configuration = ConfigurationWorker::for_test(engine.clone(), adapter);
@@ -867,4 +871,327 @@ async fn an_unreadable_stored_configuration_admits_nobody() {
     set_value(&harness, seed).await;
     drive_apply(&restarted).await;
     assert!(join_with_token(port, "none").await.is_ok());
+}
+
+/// Registers `auth::stream`, which admits the token `context` only.
+fn register_auth_function(engine: &Arc<Engine>) {
+    engine.register_function_handler(
+        RegisterFunctionRequest {
+            function_id: "auth::stream".to_string(),
+            description: None,
+            request_format: None,
+            response_format: None,
+            metadata: None,
+        },
+        Handler::new(|input: Value| async move {
+            FunctionResult::Success(match input["query_params"]["token"][0].as_str() {
+                Some("context") => Some(json!({ "context": {} })),
+                _ => None,
+            })
+        }),
+    );
+}
+
+/// A slip in the stored file, found at the next start: the file stays as it is
+/// and nobody connects. Its `auth_function` decides again once it is repaired,
+/// without a restart, on the address of the seed or on another one.
+#[tokio::test]
+async fn a_broken_configuration_file_admits_nobody_until_it_is_repaired() {
+    let _serial = PORT_SERIAL.lock().await;
+    let (port_a, port_b) = (free_port(), free_port());
+    assert_ne!(port_a, port_b);
+    for (seed_host, seed_port, stored_port) in [
+        ("127.0.0.1", port_a, port_a),
+        ("127.0.0.1", port_a, port_b),
+        // The listener that refuses clients holds the stored port.
+        ("0.0.0.0", port_a, port_a),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("iii-stream.yaml");
+        let stored =
+            json!({ "host": "127.0.0.1", "port": stored_port, "auth_function": "auth::stream" });
+        let harness = build_harness(dir.path()).await;
+        let worker = start_stream_worker(&harness, stored.clone()).await;
+        let good = std::fs::read(&path).unwrap();
+
+        let broken = [&good[..], b"port: [45112\n"].concat();
+        std::fs::write(&path, &broken).unwrap();
+        // Another engine on the same store, as after a restart of the process.
+        let harness = build_harness(dir.path()).await;
+        register_auth_function(&harness.engine);
+        let seed = json!({ "host": seed_host, "port": seed_port });
+        let restarted = restart_stream_worker(&harness, worker, stored_port, seed).await;
+
+        for token in ["none", "context"] {
+            assert_eq!(join_with_token(seed_port, token).await, Err(503), "{token}");
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), broken);
+
+        std::fs::write(&path, &good).unwrap();
+        wait_for(
+            || restarted.config_snapshot().auth_function.as_deref() == Some("auth::stream"),
+            "the repaired configuration to apply",
+        )
+        .await;
+        assert_eq!(restarted.config_snapshot().host, "127.0.0.1");
+        assert_eq!(join_with_token(stored_port, "none").await, Err(401));
+        assert!(join_with_token(stored_port, "context").await.is_ok());
+
+        // The schema is known again too, so it can be set.
+        set_value(&harness, stored).await;
+        set_value_expect_rejection(&harness, json!({ "port": "wrong" })).await;
+        restarted.destroy().await.expect("destroy");
+    }
+}
+
+/// The repaired file names an address that cannot be bound: the worker goes on
+/// refusing clients where it did, until an address can.
+#[tokio::test]
+async fn a_repaired_address_that_cannot_be_bound_admits_nobody() {
+    let _serial = PORT_SERIAL.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("iii-stream.yaml");
+    std::fs::write(&path, "port: [45112\n").unwrap();
+    let harness = build_harness(dir.path()).await;
+    register_auth_function(&harness.engine);
+    let (seed_port, stored_port) = (free_port(), free_port());
+    assert_ne!(seed_port, stored_port);
+    let seed = json!({ "host": "127.0.0.1", "port": seed_port });
+    let worker = start_stream_worker(&harness, seed).await;
+    assert_eq!(join_with_token(seed_port, "context").await, Err(503));
+
+    let blocker = std::net::TcpListener::bind(("127.0.0.1", stored_port)).expect("occupy");
+    std::fs::write(
+        &path,
+        format!(
+            "id: iii-stream\nname: n\ndescription: d\nvalue:\n  host: 127.0.0.1\n  \
+             port: {stored_port}\n  auth_function: auth::stream\n"
+        ),
+    )
+    .unwrap();
+    drive_apply(&worker).await;
+    assert_eq!(join_with_token(seed_port, "context").await, Err(503));
+
+    drop(blocker);
+    drive_apply(&worker).await;
+    assert_eq!(join_with_token(stored_port, "none").await, Err(401));
+    assert!(join_with_token(stored_port, "context").await.is_ok());
+}
+
+/// The same over the `bridge` adapter: the broken file is the remote engine's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_broken_remote_configuration_file_admits_nobody_until_it_is_repaired() {
+    use iii::workers::configuration::adapters::bridge::BridgeAdapter;
+    let _serial = PORT_SERIAL.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("iii-stream.yaml");
+    std::fs::write(&path, "port: [45112\n").unwrap();
+    let remote = observe_support::spawn_engine(Default::default()).await;
+    let fs = FsAdapter::new(Some(json!({ "directory": dir.path() })))
+        .await
+        .expect("fs adapter");
+    let authority = ConfigurationWorker::for_test(remote.engine.clone(), Arc::new(fs));
+    authority.initialize().await.expect("initialize");
+    Worker::register_functions(&authority, remote.engine.clone());
+
+    let bridge = BridgeAdapter::new(format!("ws://127.0.0.1:{}", remote.port))
+        .await
+        .expect("bridge adapter");
+    let harness = build_harness_on(Arc::new(bridge)).await;
+    register_auth_function(&harness.engine);
+    let port = free_port();
+    let seed = json!({ "host": "127.0.0.1", "port": port });
+    let worker = start_stream_worker(&harness, seed).await;
+    assert_eq!(join_with_token(port, "none").await, Err(503));
+    assert_eq!(std::fs::read(&path).unwrap(), b"port: [45112\n");
+
+    std::fs::write(
+        &path,
+        format!(
+            "id: iii-stream\nname: n\ndescription: d\nvalue:\n  host: 127.0.0.1\n  \
+             port: {port}\n  auth_function: auth::stream\n"
+        ),
+    )
+    .unwrap();
+    wait_for(
+        || worker.config_snapshot().auth_function.as_deref() == Some("auth::stream"),
+        "the repaired configuration to reach the local worker",
+    )
+    .await;
+    assert_eq!(join_with_token(port, "none").await, Err(401));
+    assert!(join_with_token(port, "context").await.is_ok());
+    harness.configuration.destroy().await.expect("destroy");
+}
+
+/// A file that breaks while the engine runs changes nothing, a restart of the
+/// worker included.
+#[tokio::test]
+async fn a_file_that_breaks_while_running_keeps_the_auth_function() {
+    let _serial = PORT_SERIAL.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("iii-stream.yaml");
+    let harness = build_harness(dir.path()).await;
+    register_auth_function(&harness.engine);
+    let port = free_port();
+    let seed = json!({ "host": "127.0.0.1", "port": port });
+    let worker = start_stream_worker(&harness, seed.clone()).await;
+    set_value(
+        &harness,
+        json!({ "host": "127.0.0.1", "port": port, "auth_function": "auth::stream" }),
+    )
+    .await;
+    drive_apply(&worker).await;
+
+    std::fs::write(&path, "port: [45112\n").unwrap();
+    // Past the watcher's debounce.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(join_with_token(port, "none").await, Err(401));
+
+    let _restarted = restart_stream_worker(&harness, worker, port, seed).await;
+    assert_eq!(join_with_token(port, "none").await, Err(401));
+    assert!(join_with_token(port, "context").await.is_ok());
+    assert_eq!(std::fs::read(&path).unwrap(), b"port: [45112\n");
+}
+
+/// A line that loses its indentation leaves the value. The listener does not
+/// open for it, neither at start nor while it runs.
+#[tokio::test]
+async fn a_configuration_that_lost_its_indentation_admits_nobody() {
+    let _serial = PORT_SERIAL.lock().await;
+    for value in [
+        "value:\nauth_function: auth::stream\nhost: 127.0.0.1\nport: PORT\n",
+        "value:\n  host: 127.0.0.1\n  port: PORT\nauth_function: auth::stream\n",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("iii-stream.yaml");
+        let port = free_port();
+        let head = "id: iii-stream\nname: n\ndescription: d\n";
+        let slip = format!("{head}{}", value.replace("PORT", &port.to_string()));
+        std::fs::write(&path, &slip).unwrap();
+        let harness = build_harness(dir.path()).await;
+        register_auth_function(&harness.engine);
+        let seed = json!({ "host": "127.0.0.1", "port": port });
+        let worker = start_stream_worker(&harness, seed).await;
+        assert_eq!(join_with_token(port, "none").await, Err(503));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), slip);
+
+        let good = format!(
+            "{head}value:\n  host: 127.0.0.1\n  port: {port}\n  auth_function: auth::stream\n"
+        );
+        std::fs::write(&path, good).unwrap();
+        wait_for(
+            || worker.config_snapshot().auth_function.as_deref() == Some("auth::stream"),
+            "the repaired configuration to apply",
+        )
+        .await;
+        assert_eq!(join_with_token(port, "none").await, Err(401));
+
+        std::fs::write(&path, &slip).unwrap();
+        // Past the watcher's debounce.
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert_eq!(join_with_token(port, "none").await, Err(401));
+        assert!(join_with_token(port, "context").await.is_ok());
+        worker.destroy().await.expect("destroy");
+    }
+}
+
+/// The remote engine of the bridge comes up after this one: no event tells
+/// that its configuration can be read now.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remote_configuration_applies_once_the_remote_engine_is_up() {
+    use iii::workers::configuration::adapters::bridge::BridgeAdapter;
+    let _serial = PORT_SERIAL.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("iii-stream.yaml");
+    let (port, front) = (free_port(), free_port());
+    let stored = format!(
+        "id: iii-stream\nname: n\ndescription: d\nvalue:\n  host: 127.0.0.1\n  \
+         port: {port}\n  auth_function: auth::stream\n"
+    );
+    std::fs::write(&path, &stored).unwrap();
+    let bridge = BridgeAdapter::new(format!("ws://127.0.0.1:{front}"))
+        .await
+        .expect("bridge adapter");
+    let harness = build_harness_on(Arc::new(bridge)).await;
+    register_auth_function(&harness.engine);
+    let seed = json!({ "host": "127.0.0.1", "port": port });
+    let worker = start_stream_worker(&harness, seed).await;
+    assert_eq!(join_with_token(port, "none").await, Err(503));
+
+    let remote = observe_support::spawn_engine(Default::default()).await;
+    let fs = FsAdapter::new(Some(json!({ "directory": dir.path() })))
+        .await
+        .expect("fs adapter");
+    let authority = ConfigurationWorker::for_test(remote.engine.clone(), Arc::new(fs));
+    authority.initialize().await.expect("initialize");
+    Worker::register_functions(&authority, remote.engine.clone());
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", front))
+        .await
+        .expect("bind the remote address");
+    tokio::spawn(async move {
+        while let Ok((mut local, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut engine = tokio::net::TcpStream::connect(("127.0.0.1", remote.port))
+                    .await
+                    .expect("connect to the remote engine");
+                let _ = tokio::io::copy_bidirectional(&mut local, &mut engine).await;
+            });
+        }
+    });
+
+    // The calls sent before the remote engine came up time out first, which takes a minute.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(240);
+    while worker.config_snapshot().auth_function.is_none() {
+        assert!(tokio::time::Instant::now() < deadline, "never applied");
+        assert_eq!(join_with_token(port, "none").await, Err(503));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(join_with_token(port, "none").await, Err(401));
+    assert!(join_with_token(port, "context").await.is_ok());
+    let kept: Value = serde_yaml::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(kept["value"]["auth_function"], "auth::stream");
+}
+
+/// Two cases that no event reports: a link whose target appears later, and a
+/// broken file that is removed. The first applies. The second opens nothing:
+/// an editor can remove a file to write it again.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_configuration_that_appears_later_applies_and_a_removed_one_does_not() {
+    let _serial = PORT_SERIAL.lock().await;
+    let (dir, volume) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let path = dir.path().join("iii-stream.yaml");
+    let target = volume.path().join("stream.yaml");
+    std::os::unix::fs::symlink(&target, &path).unwrap();
+    let harness = build_harness(dir.path()).await;
+    register_auth_function(&harness.engine);
+    let port = free_port();
+    let seed = json!({ "host": "127.0.0.1", "port": port });
+    let worker = start_stream_worker(&harness, seed).await;
+    assert_eq!(join_with_token(port, "none").await, Err(503));
+
+    std::fs::remove_file(&path).unwrap();
+    drive_apply(&worker).await;
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    assert_eq!(join_with_token(port, "none").await, Err(503));
+
+    std::fs::write(
+        &target,
+        format!(
+            "id: iii-stream\nname: n\ndescription: d\nvalue:\n  host: 127.0.0.1\n  \
+             port: {port}\n  auth_function: auth::stream\n"
+        ),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(volume.path().join("missing"), &path).unwrap();
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(join_with_token(port, "none").await, Err(503));
+    std::fs::rename(&target, volume.path().join("missing")).unwrap();
+    wait_for(
+        || worker.config_snapshot().auth_function.as_deref() == Some("auth::stream"),
+        "the configuration behind the link to apply",
+    )
+    .await;
+    assert_eq!(join_with_token(port, "none").await, Err(401));
+    set_value(&harness, json!({ "host": "127.0.0.1", "port": port })).await;
 }

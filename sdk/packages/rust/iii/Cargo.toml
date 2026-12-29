@@ -16,7 +16,8 @@ name = "iii_sdk"
 path = "src/lib.rs"
 
 [dependencies]
-arc-swap = "1"
+# 1.9.5: before it, a load could return a value of another ArcSwap.
+arc-swap = "1.9.5"
 bytes = "1"
 base64 = "0.22.1"
 async-trait = "0.1.92"

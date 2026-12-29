@@ -1140,3 +1140,28 @@ async fn legacy_config_without_trace_storage_stays_memory_only() {
     drive_apply(&worker).await;
     assert_eq!(trace_store::status()["archive"], "disabled");
 }
+
+/// The configuration file is broken at start and repaired later: its value
+/// applies, and the entry has its schema again.
+#[tokio::test]
+#[serial]
+async fn a_repaired_configuration_file_applies_without_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("iii-observability.yaml");
+    std::fs::write(&path, "port: [1\n").unwrap();
+    let harness = build_harness(dir.path()).await;
+    let _worker = start_observability_worker(&harness, json!({ "logs_max_count": 55 })).await;
+    let live =
+        || iii::workers::observability::otel::get_otel_config().and_then(|c| c.logs_max_count);
+    assert_eq!(live(), Some(55));
+    assert_eq!(std::fs::read(&path).unwrap(), b"port: [1\n");
+
+    std::fs::write(
+        &path,
+        "id: iii-observability\nname: n\ndescription: d\nvalue:\n  logs_max_count: 77\n",
+    )
+    .unwrap();
+    wait_for(|| live() == Some(77), "the repaired value to apply").await;
+    set_value(&harness, json!({ "logs_max_count": 88 })).await;
+    set_value_expect_rejection(&harness, json!({ "logs_max_count": "many" })).await;
+}

@@ -449,6 +449,7 @@ impl Worker for StreamWorker {
         // the boot fetch above and the subscription. Routed through
         // `on_config_change` so a timed-out catch-up gets the one-shot retry.
         super::configuration::on_config_change(self).await;
+        super::configuration::retry_unread(self);
 
         Ok(())
     }
@@ -503,6 +504,24 @@ impl StreamWorker {
             .expect("stream live state poisoned")
             .config
             .clone()
+    }
+
+    pub(super) fn is_destroyed(&self) -> bool {
+        self.destroyed.load(Ordering::SeqCst)
+    }
+
+    /// The worker started, and [`Self::resume_server`] found no address to bind.
+    fn server_stopped(&self) -> bool {
+        let started = self
+            .shutdown_rx
+            .lock()
+            .expect("stream shutdown_rx mutex poisoned")
+            .is_some();
+        let server = self
+            .server_abort
+            .lock()
+            .expect("stream server_abort mutex poisoned");
+        started && server.is_none()
     }
 
     /// Whether the stored configuration could not be read at boot, and none was
@@ -621,6 +640,44 @@ impl StreamWorker {
         handle.abort_handle()
     }
 
+    /// Stop the server and wait until its address is free.
+    async fn stop_server(&self) {
+        let server = self
+            .server_abort
+            .lock()
+            .expect("stream server_abort mutex poisoned")
+            .take();
+        if let Some(server) = server {
+            server.abort();
+            while !server.is_finished() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+    }
+
+    /// Serve on the address of `config` again, after [`Self::stop_server`].
+    async fn resume_server(
+        &self,
+        config: &StreamModuleConfig,
+        shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    ) {
+        let addr = format!("{}:{}", config.host, config.port);
+        match TcpListener::bind(&addr).await {
+            Ok(listener) => {
+                let server = self.spawn_server(listener, addr, shutdown_rx);
+                *self
+                    .server_abort
+                    .lock()
+                    .expect("stream server_abort mutex poisoned") = Some(server);
+            }
+            Err(err) => tracing::error!(
+                address = %addr,
+                error = %err,
+                "iii-stream: no address to serve on until the configuration changes"
+            ),
+        }
+    }
+
     /// Spawn the adapter `watch_events` pump for the given adapter and return
     /// its abort handle. Restarted on an adapter hot-swap; the captured `Arc`
     /// keeps the backend alive for as long as the pump runs.
@@ -694,7 +751,8 @@ impl StreamWorker {
     /// backend, swap it in, and restart the `watch_events` pump (existing
     /// connections stay bound to the previous backend until they close).
     /// `host`/`port` change → bind the new address, respawn the server on it,
-    /// then abort the old listener.
+    /// then abort the old listener (before the bind while it only refuses
+    /// clients, see `config_unread`).
     pub(super) async fn apply_config(&self) -> anyhow::Result<()> {
         let _guard = self.apply_lock.lock().await;
 
@@ -706,11 +764,20 @@ impl StreamWorker {
 
         let new_config = match tokio::time::timeout(
             super::configuration::CONFIG_BUS_TIMEOUT,
-            super::configuration::fetch_config(self.engine.as_ref(), &self.config_snapshot()),
+            super::configuration::fetch_stored(self.engine.as_ref()),
         )
         .await
         {
-            Ok(result) => result?,
+            Ok(result) => match result? {
+                Some(stored) => stored,
+                // Somebody may be about to write the file again, with the
+                // `auth_function` that it had.
+                None if self.config_unread() => anyhow::bail!(
+                    "the stored configuration that could not be read is gone; restart the engine \
+                     to start from the static configuration"
+                ),
+                None => (*self.config_snapshot()).clone(),
+            },
             // Keep the `Elapsed` error downcastable: `on_config_change`
             // schedules a one-shot retry for timeouts specifically.
             Err(elapsed) => {
@@ -720,8 +787,9 @@ impl StreamWorker {
         };
 
         let old = self.config_snapshot();
-        let addr_changed =
-            (old.host.as_str(), old.port) != (new_config.host.as_str(), new_config.port);
+        let addr_changed = (old.host.as_str(), old.port)
+            != (new_config.host.as_str(), new_config.port)
+            || self.server_stopped();
         let adapter_changed = Self::effective_adapter(&old) != Self::effective_adapter(&new_config);
 
         if !addr_changed && !adapter_changed {
@@ -731,6 +799,16 @@ impl StreamWorker {
             self.config_unread.store(false, Ordering::SeqCst);
             return Ok(());
         }
+
+        // The `shutdown_rx` check doubles as the started/destroyed guard
+        // (`destroy` clears it). Checking it before binding means a post-destroy
+        // retry can never transiently bind the stored address.
+        let shutdown_rx = self
+            .shutdown_rx
+            .lock()
+            .expect("stream shutdown_rx mutex poisoned")
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("stream server was never started; cannot apply"))?;
 
         // Resolve every fallible prerequisite BEFORE mutating live state, so a
         // failure leaves the previous config/adapter/server untouched. The
@@ -757,23 +835,26 @@ impl StreamWorker {
             None
         };
 
-        // The `shutdown_rx` check doubles as the started/destroyed guard
-        // (`destroy` clears it). Checking it before binding means a post-destroy
-        // retry can never transiently bind the stored address.
-        let shutdown_rx = self
-            .shutdown_rx
-            .lock()
-            .expect("stream shutdown_rx mutex poisoned")
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("stream server was never started; cannot apply"))?;
-
         let new_addr = format!("{}:{}", new_config.host, new_config.port);
         let listener = if addr_changed {
-            Some(
-                TcpListener::bind(&new_addr)
-                    .await
-                    .map_err(|err| crate::workers::traits::bind_address_error(&new_addr, err))?,
-            )
+            // A server that refuses every client may hold the very port, on
+            // another interface: it has nothing to lose by stopping first.
+            let refusing = self.config_unread();
+            if refusing {
+                self.stop_server().await;
+            }
+            match TcpListener::bind(&new_addr).await {
+                Ok(listener) => Some(listener),
+                Err(err) => {
+                    if refusing {
+                        self.resume_server(&old, shutdown_rx).await;
+                    }
+                    if let Some(unused) = new_adapter {
+                        Self::schedule_adapter_teardown(unused);
+                    }
+                    return Err(crate::workers::traits::bind_address_error(&new_addr, err));
+                }
+            }
         } else {
             None
         };
@@ -1634,7 +1715,7 @@ mod tests {
         emit_event_result: Mutex<Result<(), String>>,
         update_result: Mutex<Result<StreamUpdateResult, String>>,
         emitted_messages: Mutex<Vec<StreamWrapperMessage>>,
-        destroy_called: AtomicBool,
+        destroy_called: Arc<AtomicBool>,
         watch_events_called: AtomicBool,
     }
 
@@ -1657,7 +1738,7 @@ mod tests {
                     errors: Vec::new(),
                 })),
                 emitted_messages: Mutex::new(Vec::new()),
-                destroy_called: AtomicBool::new(false),
+                destroy_called: Arc::default(),
                 watch_events_called: AtomicBool::new(false),
             }
         }
@@ -1796,6 +1877,56 @@ mod tests {
         };
 
         StreamWorker::build(engine, config, adapter)
+    }
+
+    /// `retry_unread` applies again and again: an adapter of a try that failed must not stay.
+    #[tokio::test]
+    async fn an_adapter_of_a_failed_apply_is_destroyed() {
+        use crate::{
+            engine::{Handler, RegisterFunctionRequest},
+            workers::traits::ConfigurableWorker,
+        };
+        let module = create_test_module();
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stored = serde_json::json!({ "value": {
+            "host": "127.0.0.1",
+            "port": taken.local_addr().unwrap().port(),
+            "adapter": { "name": "of-a-failed-apply" },
+        }});
+        module.engine.register_function_handler(
+            RegisterFunctionRequest {
+                function_id: "configuration::get".to_string(),
+                description: None,
+                request_format: None,
+                response_format: None,
+                metadata: None,
+            },
+            Handler::new(move |_: Value| {
+                let stored = stored.clone();
+                async move { FunctionResult::Success(Some(stored)) }
+            }),
+        );
+        let destroyed = Arc::new(AtomicBool::new(false));
+        let flag = destroyed.clone();
+        StreamWorker::add_adapter("of-a-failed-apply", move |_, _| {
+            let adapter: Arc<dyn StreamAdapter> = Arc::new(FakeStreamAdapter {
+                destroy_called: flag.clone(),
+                ..Default::default()
+            });
+            async move { Ok(adapter) }
+        })
+        .await
+        .unwrap();
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        *module.shutdown_rx.lock().unwrap() = Some(shutdown_rx);
+        module.apply_config().await.expect_err("the bind fails");
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !destroyed.load(Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("destroyed");
     }
 
     #[tokio::test]

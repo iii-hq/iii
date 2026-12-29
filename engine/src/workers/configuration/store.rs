@@ -155,6 +155,16 @@ impl ConfigurationStore {
         Ok(())
     }
 
+    /// The persistent entry of `id`. The cache holds what the adapter could
+    /// load, so an id it lacks is absent only if the adapter says so.
+    async fn base_entry(&self, id: &str) -> Result<Option<ConfigurationEntry>, StoreError> {
+        let cached = self.entries.read().await.get(id).cloned();
+        match cached {
+            Some(entry) => Ok(Some(entry)),
+            None => Ok(self.adapter.get(id).await?),
+        }
+    }
+
     /// Refresh schema and metadata, preserving the current value unless an explicit
     /// initial value requests replacement. Serialize storage and cache mutations.
     pub async fn register(
@@ -178,7 +188,7 @@ impl ConfigurationStore {
         // Determine the value being installed and whether to validate it.
         // Existing entries keep their value unless `initial_value` is supplied.
         // New entries default to `Value::Null`.
-        let prior = self.entries.read().await.get(&id).cloned();
+        let prior = self.base_entry(&id).await?;
         let (value, validate) = match (initial_value, prior.as_ref()) {
             // A caller-supplied value is always validated against the schema.
             (Some(v), _) => (v, true),
@@ -284,7 +294,7 @@ impl ConfigurationStore {
     ) -> Result<EnsureOutcome, StoreError> {
         let _write = self.write_lock.lock().await;
 
-        let prior = self.entries.read().await.get(&id).cloned();
+        let prior = self.base_entry(&id).await?;
         let has_stored_value = prior.as_ref().is_some_and(|p| !p.value.is_null());
 
         // Decide the value to install and whether it needs validation.
@@ -387,7 +397,9 @@ impl ConfigurationStore {
     pub async fn set_memory(&self, id: &str, value: Value) -> Result<SetOutcome, StoreError> {
         Self::validate_id(id)?;
         let _write = self.write_lock.lock().await;
-        if let Some(entry) = self.entries.read().await.get(id)
+        // An error here too: over an entry that cannot be read, the value
+        // would hide that, and whatever the entry restricts.
+        if let Some(entry) = self.base_entry(id).await?
             && !entry.schema.is_null()
         {
             let (applied, missing) = expand_value(&value);
@@ -412,6 +424,16 @@ impl ConfigurationStore {
     /// Whether a boot-time schema refresh must avoid notifying base defaults.
     pub async fn is_injected(&self, id: &str) -> bool {
         self.runtime_values.read().await.contains_key(id)
+    }
+
+    /// As [`Self::get_active`], asking the adapter for an id that is not
+    /// cached. An entry it cannot read is an error, not an absent one.
+    pub async fn read_active(&self, id: &str) -> Result<Option<ConfigurationEntry>, StoreError> {
+        match self.get_active(id).await {
+            Some(entry) => Ok(Some(entry)),
+            // Without the write lock: a remote adapter may take long to answer.
+            None => self.base_entry(id).await,
+        }
     }
 
     /// Read the effective value without ever using it as a persistence seed.
@@ -445,8 +467,7 @@ impl ConfigurationStore {
         Self::validate_id(id)?;
         let _write = self.write_lock.lock().await;
 
-        let entry = self.entries.read().await.get(id).cloned();
-        let entry = match entry {
+        let entry = match self.base_entry(id).await? {
             Some(e) => e,
             None => return Err(StoreError::NotRegistered(id.to_string())),
         };
@@ -589,12 +610,12 @@ impl ConfigurationStore {
     }
 
     /// Expose schema metadata without returning the entry's potentially sensitive configuration value.
-    pub async fn schema_view(&self, id: &str) -> Option<ConfigurationSchemaView> {
-        self.entries
-            .read()
-            .await
-            .get(id)
-            .map(ConfigurationSchemaView::from)
+    pub async fn schema_view(
+        &self,
+        id: &str,
+    ) -> Result<Option<ConfigurationSchemaView>, StoreError> {
+        let entry = self.base_entry(id).await?;
+        Ok(entry.as_ref().map(ConfigurationSchemaView::from))
     }
 
     /// Reconcile an external change (file edit, remote bridge event) into the
@@ -1016,7 +1037,11 @@ mod tests {
             .await
             .expect("a now-invalid existing value must not block the schema refresh");
 
-        let view = store.schema_view("demo").await.expect("entry exists");
+        let view = store
+            .schema_view("demo")
+            .await
+            .unwrap()
+            .expect("entry exists");
         assert_eq!(
             view.schema, strict,
             "the stored schema must be refreshed to the tightened version"
@@ -2176,5 +2201,47 @@ mod tests {
             store.get("demo").await.unwrap().value,
             json!({ "port": 5000 })
         );
+    }
+
+    /// Repaired, and not seen by the watcher yet: the value on disk is the prior
+    /// one, not a missing one.
+    #[tokio::test]
+    async fn a_repaired_file_keeps_its_value_before_the_watcher_sees_it() {
+        const REPAIRED: &str = "id: demo\nname: n\ndescription: d\nvalue:\n  port: 7\n";
+        for ensure in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("demo.yaml");
+            std::fs::write(&path, "port: [7").unwrap();
+            let store = ConfigurationStore::new(fs_adapter(dir.path()).await);
+            store.prime_from_adapter().await.unwrap();
+            let refused = store.set("demo", json!({ "port": 1 })).await;
+            assert!(matches!(refused, Err(StoreError::Adapter(_))));
+
+            std::fs::write(&path, REPAIRED).unwrap();
+            let refused = store.set("demo", json!({ "port": 1 })).await;
+            assert!(matches!(refused, Err(StoreError::SchemaUnavailable(_))));
+            let (id, name, description) = ("demo".into(), "Demo".into(), "d".into());
+            let entry = if ensure {
+                store
+                    .ensure(
+                        id,
+                        name,
+                        description,
+                        any_object_schema(),
+                        Some(json!({ "port": 1 })),
+                        None,
+                    )
+                    .await
+                    .unwrap()
+                    .entry
+            } else {
+                store
+                    .register(id, name, description, any_object_schema(), None, None)
+                    .await
+                    .unwrap()
+                    .entry
+            };
+            assert_eq!(entry.value, json!({ "port": 7 }), "ensure: {ensure}");
+        }
     }
 }

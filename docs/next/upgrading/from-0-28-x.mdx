@@ -34,6 +34,15 @@ update would do, run `iii call compose::update-check worker=state` first.
 When the lock file gets the author of a worker that runs already, the next `compose::up` restarts that
 worker once. See [`fx` fields](../using-iii/compose#fx-fields).
 
+On a listener with `rbac`, a session now queues only the functions that it may call. When a client gets
+`FORBIDDEN` for a function that it queues, add a grant for that function. See
+[What a session may queue](../creating-workers/worker-manager#what-a-session-may-queue).
+
+The engine no longer replaces a configuration file that it cannot use with the defaults. The entry
+answers `ADAPTER_ERROR` until you repair the file. A top-level key that is not `id`, `name`,
+`description`, `schema`, `value`, or `metadata` is such an error too: indent your settings under
+`value`. See [Configuration](../using-iii/configuration).
+
 ## Step 2: Upgrade the SDK of your own workers
 
 Do this step when you want the new SDK, or before you give a tier to a worker or to its callers: a tier

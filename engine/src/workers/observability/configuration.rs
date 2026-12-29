@@ -53,6 +53,15 @@ pub async fn register_config(
     engine: &Engine,
     seed: Option<&ObservabilityWorkerConfig>,
 ) -> anyhow::Result<()> {
+    let initial_value = match try_get_value(engine).await? {
+        Some(_) => None,
+        None => Some(serde_json::to_value(seed.cloned().unwrap_or_default())?),
+    };
+    register(engine, initial_value).await
+}
+
+/// Registers the schema and metadata, with `initial_value` if there is one.
+async fn register(engine: &Engine, initial_value: Option<Value>) -> anyhow::Result<()> {
     let mut payload = json!({
         "id": CONFIG_ID,
         "name": "Observability",
@@ -63,8 +72,8 @@ pub async fn register_config(
         "schema": serde_json::to_value(schemars::schema_for!(ObservabilityWorkerConfig))?,
     });
 
-    if try_get_value(engine).await?.is_none() {
-        payload["initial_value"] = serde_json::to_value(seed.cloned().unwrap_or_default())?;
+    if let Some(initial_value) = initial_value {
+        payload["initial_value"] = initial_value;
     }
 
     engine
@@ -176,18 +185,46 @@ pub async fn on_config_change(worker: &ObservabilityWorker) {
     }
 }
 
-/// Hot-applies `configuration:updated` events of the `iii-observability`
-/// entry, through the engine's in-process configuration listeners. Listening
-/// again replaces the listener rather than adding one.
+/// Registers the schema of an entry that has none, such as one from a file
+/// repaired after `register_config` was refused: a file holds no schema, and
+/// `configuration::set` needs it.
+async fn restore_schema(engine: &Engine) {
+    let registered = tokio::time::timeout(CONFIG_BUS_TIMEOUT, register(engine, None))
+        .await
+        .map_err(|_| anyhow!("configuration::register timed out"))
+        .and_then(|result| result);
+    if let Err(err) = registered {
+        tracing::warn!(
+            error = %err,
+            "iii-observability: failed to register the configuration schema"
+        );
+    }
+}
+
+/// Hot-applies the `configuration:updated` events of the `iii-observability`
+/// entry, and the `configuration:registered` ones: a file that could not be
+/// read is reported so once it is repaired. Through the engine's in-process
+/// configuration listeners. Listening again replaces the listener rather than
+/// adding one.
 pub fn listen_for_changes(worker: &ObservabilityWorker) {
     let listener = worker.clone();
     worker.engine.configuration_listeners.listen(
         CONFIG_LISTENER,
         CONFIG_ID,
-        &[ConfigurationEventType::Updated],
-        Arc::new(move |_event| {
+        &[
+            ConfigurationEventType::Registered,
+            ConfigurationEventType::Updated,
+        ],
+        Arc::new(move |event| {
             let worker = listener.clone();
-            iii_compose_base::task::spawn(async move { on_config_change(&worker).await });
+            // The registration is an event too, one that carries the schema.
+            let schema_missing = event.schema.is_null();
+            iii_compose_base::task::spawn(async move {
+                if schema_missing {
+                    restore_schema(&worker.engine).await;
+                }
+                on_config_change(&worker).await
+            });
         }),
     );
 }

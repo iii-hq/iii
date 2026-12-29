@@ -526,9 +526,10 @@ impl ObserverRegistry {
         deps.workers.has_fx_scope()
             || deps.fx.has_policy()
             || queues(observer)
-                && observer.observing().session.is_some_and(|session| {
-                    session.fx_seal.is_some() || !session.forbidden_functions.is_empty()
-                })
+                && observer
+                    .observing()
+                    .session
+                    .is_some_and(|session| session.limits_jobs())
     }
 
     /// The session of the creator, for an observer that calls the queue provider. An event gives
@@ -545,7 +546,7 @@ impl ObserverRegistry {
         let Some(session) = observing.session else {
             return Ok(());
         };
-        if session.fx_seal.is_none() && session.forbidden_functions.is_empty() {
+        if !session.limits_jobs() {
             return Ok(());
         }
         session
@@ -628,6 +629,16 @@ impl ObserverRegistry {
             .get_handler(&target.0, &target.1)
             .ok_or_else(|| target_not_found(target))?;
         Self::check_queued_job(observer, || call.data.clone())?;
+        // The host chooses the data of this call: the limits of its own session hold too.
+        if queues(observer)
+            && let Some(host) = deps.workers.get_worker(&producer)
+            && let Some(session) = &host.session
+        {
+            session
+                .engine
+                .check_queued_job(session, Some(&target.0), &call.data)
+                .map_err(|refused| refused.error)?;
+        }
         let scope = self.fx_observer_scope(deps, observer)?;
         if let Some(scope) = &scope {
             self.current_source(&observer.function)

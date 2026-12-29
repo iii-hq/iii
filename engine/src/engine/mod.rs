@@ -1980,6 +1980,11 @@ impl Engine {
             if function_id == ENQUEUE_PROVIDER_FUNCTION_ID {
                 return self.check_queued_job(session, namespace, data);
             }
+            if queued && session.limits_jobs() {
+                return self
+                    .check_queued_function(session, namespace, function_id)
+                    .map_err(refused);
+            }
             return Ok(());
         }
         // A sealed session reaches only what its seal opens: no RBAC grant changes that.
@@ -2016,24 +2021,47 @@ impl Engine {
         )))
     }
 
+    /// Refuses a function that the queue worker may call on its own connection and the session that
+    /// queues it may not: an `engine::*` function acts for the connection that calls it, or for the
+    /// whole engine, and only its host calls a private function. A seal has its own rule for the
+    /// `engine::*` functions (see [`crate::fx::seal::queues_own_connection`]).
+    fn check_queued_function(
+        &self,
+        session: &Session,
+        namespace: Option<&str>,
+        function_id: &str,
+    ) -> Result<(), ErrorBody> {
+        if session.fx_seal.is_none() && function_id.starts_with("engine::") {
+            return Err(ErrorBody::new(
+                crate::protocol::FORBIDDEN,
+                format!(
+                    "function '{function_id}' not allowed (a session with limits calls it \
+                     directly, not through a queue)"
+                ),
+            ));
+        }
+        let namespace = namespace.unwrap_or(DEFAULT_NAMESPACE);
+        self.observers
+            .check_target_invocable(&(namespace.into(), function_id.into()))
+    }
+
     /// The queue calls the function of `job` later, from its own connection, which has no limits
-    /// of `session`. So a sealed `session` queues only what it may `enqueue`, also by a call of the
-    /// provider, which `namespace` has, and no session queues a function that it forbids.
+    /// of `session`. So a `session` with limits queues only what it may `enqueue`, also by a call
+    /// of the provider, which `namespace` has.
     pub(crate) fn check_queued_job<'a>(
         &self,
         session: &Session,
         namespace: Option<&'a str>,
         job: &'a Value,
     ) -> Result<(), RefusedCall<'a>> {
-        let sealed = session.fx_seal.is_some();
-        if !sealed && session.forbidden_functions.is_empty() {
+        if !session.limits_jobs() {
             return Ok(());
         }
         let Some((target_namespace, function_id)) = crate::fx::route::target(job) else {
-            let reason = if sealed {
+            let reason = if session.fx_seal.is_some() {
                 "the fx seal of this sealed run opens it only for a job that names a function"
             } else {
-                "rbac.forbidden_functions opens it only for a job that names a function"
+                "a session with limits calls it only with a job that names a function"
             };
             return Err(RefusedCall {
                 namespace,
@@ -2046,19 +2074,7 @@ impl Engine {
             });
         };
         let data = job.get("data").unwrap_or(&Value::Null);
-        if sealed || session.forbidden_functions.iter().any(|f| f == function_id) {
-            return self.check_invoke_permission(
-                session,
-                Some(target_namespace),
-                function_id,
-                data,
-                true,
-            );
-        }
-        if function_id == ENQUEUE_PROVIDER_FUNCTION_ID {
-            return self.check_queued_job(session, Some(target_namespace), data);
-        }
-        Ok(())
+        self.check_invoke_permission(session, Some(target_namespace), function_id, data, true)
     }
 
     fn invoke_middleware<'a>(
