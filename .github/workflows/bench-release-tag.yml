@@ -1,0 +1,19 @@
+name: Benchmark Release (tag)
+
+# Starts bench-release.yml for a release tag. It is called at main, not with a local path, because the
+# runner group of BENCH_RUNNER only accepts that ref.
+on:
+  push:
+    tags:
+      - 'iii/v*'
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  benchmark:
+    uses: iii-hq/iii/.github/workflows/bench-release.yml@main
+    secrets:
+      SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+      SLACK_CHANNEL_ID: ${{ secrets.SLACK_CHANNEL_ID }}

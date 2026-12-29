@@ -1,9 +1,15 @@
 name: Benchmark Release
 
+# Release tags get here through bench-release-tag.yml, which calls this file at main: the runner group
+# of BENCH_RUNNER only accepts bench-release.yml@refs/heads/main, and a workflow that a tag starts
+# runs at the tag. The github context is the caller's, so the release that is measured is the tag.
 on:
-  push:
-    tags:
-      - 'iii/v*'
+  workflow_call:
+    secrets:
+      SLACK_BOT_TOKEN:
+        required: false
+      SLACK_CHANNEL_ID:
+        required: false
   workflow_dispatch:
 
 permissions:
@@ -25,7 +31,8 @@ jobs:
     # The BENCH_RUNNER repository variable names another machine, without a commit. Give it one of
     # its own per job: this job has a write token. The published history steps when it changes; the
     # comparison with the previous release does not, both versions run here.
-    runs-on: ${{ vars.BENCH_RUNNER || 'ubuntu-latest' }}
+    # A manual run of another branch stays on GitHub's: the runner group would never start it.
+    runs-on: ${{ (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main') && vars.BENCH_RUNNER || 'ubuntu-latest' }}
     # Two builds and two runs take about 1h30; confirming many slower benchmarks can add as much.
     timeout-minutes: 300
     steps:
@@ -33,6 +40,19 @@ jobs:
         with:
           fetch-depth: 0
           fetch-tags: true
+
+      # ubuntu-latest has them all; another runner may not.
+      - name: Install missing tools
+        run: |
+          MISSING=()
+          command -v cc >/dev/null || MISSING+=(build-essential)
+          command -v python3 >/dev/null || MISSING+=(python3)
+          command -v gh >/dev/null || MISSING+=(gh)
+          [[ -x /usr/bin/time ]] || MISSING+=(time)
+          if [[ ${#MISSING[@]} -gt 0 ]]; then
+            sudo apt-get update
+            sudo apt-get install -y "${MISSING[@]}"
+          fi
 
       - uses: dtolnay/rust-toolchain@stable
 
