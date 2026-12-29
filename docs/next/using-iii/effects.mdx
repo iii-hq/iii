@@ -174,7 +174,8 @@ Node removes it. Put one on each line that touches something outside the code:
 same for a key of the worker's configuration. With no value anywhere, the grade is `declared` at
 most.
 
-The same effects in each language:
+The same effects in each language. These are fragments: for the rest of a worker, see
+[Define functions with fn](../how-to/define-functions-with-fn).
 
 <Tabs>
   <Tab title="Node / TypeScript">
@@ -242,9 +243,6 @@ The same effects in each language:
 
   </Tab>
 </Tabs>
-
-For the rest of a worker in each language, see
-[Define functions with fn](../how-to/define-functions-with-fn).
 
 ## 3. Write the cases
 
@@ -350,8 +348,9 @@ await fetch(process.env.MAIL_URL!, { method: "POST", body: id });
    ERROR    orders::create: tcp mail.example:443: seen, no type on a line that ran
 ```
 
-The command still ends with exit code 0, so read the report. To fix it, import `Host` and `Post`,
-name the place, and put the type on the line:
+The request got no answer, so the report also names the line after it as not run. The command still
+ends with exit code 0, so read the report. To fix it, import `Host` and `Post`, name the place, and
+put the type on the line:
 
 ```typescript
 type Mail = Host<Env<"MAIL_URL">>;
@@ -359,10 +358,28 @@ type Mail = Host<Env<"MAIL_URL">>;
 (await fetch(process.env.MAIL_URL!, { method: "POST", body: id })) satisfies Fx<Post<Mail>>;
 ```
 
-Then add the `http` mock of step 3 to the case. A mock cannot answer over `https`, so also add
-`"env": { "MAIL_URL": "http://mail.example/receipts" }` beside `cases`. The function is `confirmed`
-again. Before you go on, undo these changes in `worker.ts`, `cases.json`, and `worker-compose.yaml`,
-and check `orders` again.
+Then give the case `new` an answer for the request. A mock cannot answer over `https`, so `env`
+gives the check another address:
+
+```json workers/orders/cases.json
+{
+  "env": { "MAIL_URL": "http://mail.example/receipts" },
+  "cases": [
+    {
+      "function": "orders::create",
+      "name": "new",
+      "payload": { "id": "o-1", "total": 40 },
+      "mocks": [
+        { "type": "http", "host": "mail.example", "port": 80, "response": { "status": 202 } }
+      ]
+    },
+    { "function": "orders::list", "name": "one order" }
+  ]
+}
+```
+
+The function is `confirmed` again. Before you go on, undo these changes in `worker.ts`,
+`cases.json`, and `worker-compose.yaml`, and check `orders` again.
 
 **A line that no case ran.** Add these lines at the start of `create`, and check again:
 
@@ -376,13 +393,15 @@ if (total < 0) {
    declared   orders::create           no case ran src/worker.ts:16
 ```
 
-Add a case with a negative `total`, and the function is `confirmed` again. For a line that runs only
+Add a case with a negative `total`, and the function is `confirmed` again. The check warns that this
+case ended with an error, which is what you want here. For a line that runs only
 when an operation fails, such as a full disk, see [Faults](../reference/fx-check#faults).
 
 ## 6. Set the limit
 
 `reports` only has to read. Give it the tier `read-only`, which iii ships: it allows reads and
-connections, of functions with the grade `declared` or better. Add `fx` in `worker-compose.yaml`:
+connections, of functions with the grade `declared` or better. In `worker-compose.yaml`, add the key
+`fx` under `reports`, and keep its other keys:
 
 ```yaml
 containers:
@@ -464,8 +483,9 @@ containers:
       run: iii call sandbox::start worker=orders
 ```
 
-Stop the project with Ctrl-C in the first terminal, and run `iii compose --up` again. Compose adds
-the container `sandbox-libkrun` to the file, builds the image, and prints a line for the seal:
+Apply the edit with `iii call compose::up`. Compose adds the container `sandbox-libkrun` to the
+file, and builds the image, which takes longer the first time. Then the first terminal shows a line
+for the seal:
 
 ```text
 [compose] orders: sealed run ready: boundary vm, seal sha256:cf76c947b7a0...
@@ -478,8 +498,8 @@ The worker is sealed only when you see this line. The project works as before, a
 EROFS: read-only file system, open '/home/you/shop/data/orders/../../outside.json'
 ```
 
-- The functions of `orders` now have the grade `enforced`. The tier `enforced`, which iii ships,
-  accepts only such functions.
+- The functions of `orders` now have the grade `enforced`. It is above `confirmed`, and only a live
+  seal gives it. The tier `enforced`, which iii ships, accepts only such functions.
 - A connection to an address that is not in the list fails, and it is a **breach**: a tier then
   refuses each function of the worker. `iii call engine::fx::breaches` shows the address. After you
   correct the worker, run `iii call engine::fx::clear-breach namespace=default worker=orders`.
@@ -492,7 +512,8 @@ The engine uses the list of the last check. When the code is newer, Compose prin
 start: `workers/orders/interface.json is older than its source: src/worker.ts changed.` Check again,
 and restart. With `stale: refuse` in the top-level `fx:`, Compose does not start such a worker.
 
-In CI, compare each file with a new run of the cases. Nothing is written:
+In CI, compare each file with a new run of the cases. Nothing is written. Compose stays on until the
+job ends, so on your computer run this only when the project is stopped:
 
 ```bash
 iii compose --up > compose.log 2>&1 &
@@ -515,7 +536,7 @@ message has the diff.
 | `no tier allows the io flag`                                     | The function sends an HTTP request, or has only a `Connect`. | Add a tier with `io: true` and `connects: all`.                    |
 | `unknown function orders::list is admitted by no tier`           | The engine has no list for the function.                     | Check its worker, then `iii call compose::restart`.                |
 | `the chain earns grade declared but tier ... requires confirmed` | A grade on the path is lower than the tier asks.             | Check the worker, and read what keeps its grade low.               |
-| `is older than its source`, `FX_STALE`                           | The code or the cases changed after the check.               | Check again, read the diff, and commit the file.                   |
+| `is older than its source`, `FX_STALE`, `INTERFACE_STALE`        | The code or the cases changed after the check.               | Check again, read the diff, and commit the file.                   |
 | `counts as unknown because its worker has a recorded breach`     | A sealed worker tried an address not in its list.            | See the breaches ([step 8](#8-seal-a-worker)).                     |
 | `FX_SEAL_ADAPTER_UNSUPPORTED`                                    | This host or this adapter cannot seal a worker.              | Read its reasons with `iii call sandbox::adapter::info`.           |
 | `FX_NO_SANDBOX`                                                  | The check can use no VM and no jail here.                    | See [Host requirements](../reference/fx-check#host-requirements).  |
