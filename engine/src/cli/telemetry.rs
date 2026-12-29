@@ -94,7 +94,7 @@ async fn send_posthog_batch(events: Vec<ProductEvent>) {
 }
 
 fn send_fire_and_forget(event: ProductEvent) {
-    tokio::spawn(async move {
+    iii_compose_base::task::spawn(async move {
         send_direct(event).await;
     });
 }
@@ -263,7 +263,7 @@ pub(crate) fn spawn_project_init_succeeded(
     project_id: &str,
 ) -> Option<tokio::task::JoinHandle<()>> {
     let event = project_init_succeeded(with_docker, project_id)?;
-    Some(tokio::spawn(send_direct(event)))
+    Some(iii_compose_base::task::spawn(send_direct(event)))
 }
 
 fn project_init_succeeded(with_docker: bool, project_id: &str) -> Option<ProductEvent> {

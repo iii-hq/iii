@@ -1908,7 +1908,7 @@ impl AlertManager {
                 let url = url.clone();
                 let alert_name = event.name.clone();
 
-                tokio::spawn(async move {
+                iii_compose_base::task::spawn(async move {
                     let delays = [1, 2, 4]; // Exponential backoff: 1s, 2s, 4s
                     let mut last_error = None;
 
@@ -1977,7 +1977,7 @@ impl AlertManager {
                         "firing": event.firing,
                     });
 
-                    tokio::spawn(async move {
+                    iii_compose_base::task::spawn(async move {
                         match engine.call(Cause::unknown(), &function_id, payload).await {
                             Ok(_) => {
                                 tracing::debug!(

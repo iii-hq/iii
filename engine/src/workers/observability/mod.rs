@@ -1852,7 +1852,7 @@ impl ObservabilityWorker {
 
         let engine = self.engine.clone();
 
-        tokio::spawn(async move {
+        iii_compose_base::task::spawn(async move {
             tracing::debug!("[ObservabilityWorker] Log subscriber started");
             let mut lag = lag::LagReport::default();
             loop {
@@ -1936,7 +1936,7 @@ impl ObservabilityWorker {
             return;
         };
 
-        tokio::spawn(async move {
+        iii_compose_base::task::spawn(async move {
             let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(60));
             loop {
                 tokio::select! {
@@ -2056,7 +2056,7 @@ impl ObservabilityWorker {
         {
             let mut stop_rx = stop_rx;
             let mut worker_rx = worker_shutdown_rx;
-            tokio::spawn(async move {
+            iii_compose_base::task::spawn(async move {
                 loop {
                     tokio::select! {
                         result = stop_rx.changed() => {
@@ -4134,7 +4134,7 @@ impl Worker for ObservabilityWorker {
         // appear rather than checking once — OTEL pipeline init has no
         // ordering guarantee with worker startup, and a one-shot check that
         // lost that race would disable the source for the life of the process.
-        tokio::spawn(ObservabilityWorker::run_span_subscriber(
+        iii_compose_base::task::spawn(ObservabilityWorker::run_span_subscriber(
             self.engine.clone(),
             shutdown_rx.clone(),
             otel::get_span_storage,
@@ -4146,7 +4146,7 @@ impl Worker for ObservabilityWorker {
         // when durable storage is disabled. The archive is looked up per tick,
         // not captured: the SWAP tier of apply_config can replace it live.
         let mut archive_shutdown_rx = shutdown_rx.clone();
-        tokio::spawn(async move {
+        iii_compose_base::task::spawn(async move {
             let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(60));
             loop {
                 tokio::select! {
@@ -4187,7 +4187,7 @@ impl Worker for ObservabilityWorker {
         if let Some(storage) = metrics::get_metric_storage() {
             let mut shutdown_rx = shutdown_rx.clone();
 
-            tokio::spawn(async move {
+            iii_compose_base::task::spawn(async move {
                 let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(60));
                 loop {
                     tokio::select! {
@@ -4218,7 +4218,7 @@ impl Worker for ObservabilityWorker {
         {
             let mut shutdown_rx = shutdown_rx.clone();
 
-            tokio::spawn(async move {
+            iii_compose_base::task::spawn(async move {
                 let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(10));
                 loop {
                     tokio::select! {

@@ -294,7 +294,7 @@ impl BuiltinKvStore {
         let store = Arc::clone(&self.store);
         let dirty = Arc::clone(&self.dirty);
         let flush_lock = Arc::clone(&self.flush_lock);
-        tokio::spawn(async move {
+        iii_compose_base::task::spawn(async move {
             Self::save_loop(store, dirty, flush_lock, interval_ms, dir, stop_rx).await;
         });
     }

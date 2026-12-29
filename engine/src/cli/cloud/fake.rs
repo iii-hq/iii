@@ -308,10 +308,10 @@ async fn proxy(engine_port: u16, uploads: Uploads, busy: u8) -> u16 {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let busy = Arc::new(Mutex::new(busy));
-    tokio::spawn(async move {
+    iii_compose_base::task::spawn(async move {
         while let Ok((mut client, _)) = listener.accept().await {
             let (uploads, busy) = (uploads.clone(), busy.clone());
-            tokio::spawn(async move {
+            iii_compose_base::task::spawn(async move {
                 let mut first = vec![0; 8192];
                 let n = client.read(&mut first).await.unwrap();
                 if first[..n].starts_with(b"POST /api/v1/") {

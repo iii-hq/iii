@@ -258,7 +258,7 @@ fn print_lines(
     mut stop: tokio::sync::oneshot::Receiver<()>,
     once: bool,
 ) -> tokio::task::JoinHandle<std::io::Result<bool>> {
-    tokio::spawn(async move {
+    iii_compose_base::task::spawn(async move {
         let mut stopping = false;
         let mut printed = false;
         loop {
@@ -325,7 +325,7 @@ where
     F: std::future::Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    tokio::spawn(async move { (future.await, tokio::time::Instant::now()) })
+    iii_compose_base::task::spawn(async move { (future.await, tokio::time::Instant::now()) })
 }
 
 /// How `--timeout-ms` ends the command: by when the engine was reached, not

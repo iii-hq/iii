@@ -142,7 +142,7 @@ fn exit_on_interrupt() {
                 signal(SignalKind::interrupt()),
                 signal(SignalKind::terminate()),
             ) {
-                tokio::spawn(async move {
+                iii_compose_base::task::spawn(async move {
                     let code = tokio::select! {
                         _ = interrupt.recv() => 130,
                         _ = terminate.recv() => 143,
@@ -161,7 +161,7 @@ fn exit_on_interrupt() {
         // ponytail: on Windows the worker outlives an interrupted build. Upgrade: a job object,
         // as iii-compose's process module does.
         #[cfg(windows)]
-        tokio::spawn(async {
+        iii_compose_base::task::spawn(async {
             let _ = tokio::signal::ctrl_c().await;
             std::process::exit(130);
         });
@@ -404,7 +404,7 @@ impl Worker {
         let stderr = Arc::new(Mutex::new(Vec::new()));
         let mut pipe = child.stderr.take();
         let kept = stderr.clone();
-        let reading = tokio::spawn(async move {
+        let reading = iii_compose_base::task::spawn(async move {
             let Some(pipe) = pipe.as_mut() else { return };
             let mut chunk = [0u8; 8192];
             while let Ok(n @ 1..) = pipe.read(&mut chunk).await {

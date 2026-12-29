@@ -1056,7 +1056,7 @@ fn capture_output(
     .filter_map(|(stream_id, stream)| stream.map(|stream| (stream_id, stream)))
     {
         let chunks_tx = chunks_tx.clone();
-        tokio::spawn(async move {
+        iii_compose_base::task::spawn(async move {
             let mut stream = stream;
             let mut buffer = vec![0_u8; 8 * 1024];
             while let Ok(read) = stream.read(&mut buffer).await {

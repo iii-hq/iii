@@ -417,7 +417,7 @@ async fn run_tour(dir: &Path) -> i32 {
     // Stopped when compose exits, so the poll inside needs no deadline of its
     // own: the tour's life is the deadline.
     let (stop_announcer, announcer_stopped) = tokio::sync::oneshot::channel();
-    let announcer = tokio::spawn(announce_console_when_ready(
+    let announcer = iii_compose_base::task::spawn(announce_console_when_ready(
         dir.join("worker-compose.yaml"),
         announcer_stopped,
     ));

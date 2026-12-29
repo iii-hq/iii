@@ -165,7 +165,7 @@ impl Relay {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let port = listener.local_addr()?.port();
         let shared = Arc::new(shared);
-        let task = tokio::spawn(accept(listener, shared.clone()));
+        let task = iii_compose_base::task::spawn(accept(listener, shared.clone()));
         Ok(Relay { port, shared, task })
     }
 

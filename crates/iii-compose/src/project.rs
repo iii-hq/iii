@@ -3793,7 +3793,7 @@ mod sealed_tests {
     ) -> Seen {
         use std::sync::atomic::{AtomicBool, Ordering};
         let done = Arc::new(AtomicBool::new(false));
-        let reader = tokio::spawn({
+        let reader = iii_compose_base::task::spawn({
             let (project, done) = (project.clone(), done.clone());
             let keys: Vec<String> = keys.iter().map(|key| key.to_string()).collect();
             async move {

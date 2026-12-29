@@ -437,7 +437,7 @@ impl Capture {
             return None;
         };
         let sinks = sinks.clone();
-        let task = tokio::spawn(async move {
+        let task = iii_compose_base::task::spawn(async move {
             let mut last = None;
             while let Some(item) = records.recv().await {
                 match item {

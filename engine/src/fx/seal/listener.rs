@@ -178,7 +178,7 @@ async fn bind_sealed_listener(
     });
     engine.fx_seal.set_listener(local);
     tracing::info!(address = %local, "Sealed worker listener accepting");
-    tokio::spawn(async move {
+    iii_compose_base::task::spawn(async move {
         let shutdown = async move {
             while shutdown_rx.changed().await.is_ok() {
                 if *shutdown_rx.borrow() {

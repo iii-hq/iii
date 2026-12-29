@@ -356,7 +356,7 @@ impl Worker for WorkerManager {
         let app = worker_router(state);
 
         let handshake_timeout = Duration::from_millis(config.handshake_timeout_ms);
-        let handle = tokio::spawn(async move {
+        let handle = iii_compose_base::task::spawn(async move {
             let _marker = marker;
             let shutdown = async move {
                 tokio::select! {
@@ -446,7 +446,7 @@ pub(crate) async fn serve_worker_listener(
             Err(infallible) => match infallible {},
         };
         let mut conn_shutdown_rx = conn_shutdown_tx.subscribe();
-        tokio::spawn(async move {
+        iii_compose_base::task::spawn(async move {
             let conn = http1::Builder::new()
                 .timer(TokioTimer::new())
                 .header_read_timeout(handshake_timeout)

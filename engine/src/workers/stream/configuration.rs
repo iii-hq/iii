@@ -139,7 +139,7 @@ pub async fn on_config_change(worker: &StreamWorker) {
                 "iii-stream: configuration apply timed out; retrying once in {APPLY_RETRY_DELAY:?}"
             );
             let worker = worker.clone();
-            tokio::spawn(async move {
+            iii_compose_base::task::spawn(async move {
                 tokio::time::sleep(APPLY_RETRY_DELAY).await;
                 match worker.apply_config().await {
                     Ok(()) => {
@@ -170,7 +170,7 @@ pub fn listen_for_changes(worker: &StreamWorker) {
         &[ConfigurationEventType::Updated],
         Arc::new(move |_event| {
             let worker = listener.clone();
-            tokio::spawn(async move { on_config_change(&worker).await });
+            iii_compose_base::task::spawn(async move { on_config_change(&worker).await });
         }),
     );
 }

@@ -73,7 +73,7 @@ impl Relay {
         let (asks, asked) = mpsc::unbounded_channel();
         let (is_up, up) = watch::channel(false);
         let waiting = Waiting::default();
-        let task = tokio::spawn(accept(
+        let task = iii_compose_base::task::spawn(accept(
             listener,
             token.clone(),
             asked,

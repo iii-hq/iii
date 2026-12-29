@@ -892,7 +892,7 @@ impl Mocks {
         for (destination, kind) in destinations {
             let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
             let to_port = listener.local_addr()?.port();
-            mocks.tasks.push(tokio::spawn(accept(
+            mocks.tasks.push(iii_compose_base::task::spawn(accept(
                 listener,
                 kind,
                 destination.clone(),

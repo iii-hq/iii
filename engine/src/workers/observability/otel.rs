@@ -6132,7 +6132,7 @@ impl OtlpLogsExporter {
 
     /// Start background task that listens to broadcast channel and exports logs
     pub fn start(self, mut rx: broadcast::Receiver<StoredLog>) -> JoinHandle<()> {
-        tokio::spawn(async move {
+        iii_compose_base::task::spawn(async move {
             let mut batch: Vec<StoredLog> = Vec::with_capacity(self.batch_size);
             let mut interval = tokio::time::interval(self.flush_interval);
             let mut lag = super::lag::LagReport::default();
@@ -6199,7 +6199,7 @@ impl OtlpLogsExporter {
         mut rx: broadcast::Receiver<StoredLog>,
         mut shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> JoinHandle<()> {
-        tokio::spawn(async move {
+        iii_compose_base::task::spawn(async move {
             let mut batch: Vec<StoredLog> = Vec::with_capacity(self.batch_size);
             let mut interval = tokio::time::interval(self.flush_interval);
             let mut lag = super::lag::LagReport::default();

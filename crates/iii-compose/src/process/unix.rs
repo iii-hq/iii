@@ -114,7 +114,7 @@ fn spawn_supervised_inner(
         .ok_or_else(|| std::io::Error::other("child exited before its pid could be read"))?;
 
     let (tx, exit) = watch::channel(None);
-    tokio::spawn(async move {
+    iii_compose_base::task::spawn(async move {
         let status = child.wait().await;
         // A failed wait is reported as "gone": the process is no longer ours to
         // signal either way.

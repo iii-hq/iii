@@ -568,7 +568,9 @@ impl Stack {
         timeout: Duration,
     ) -> JoinHandle<Result<Value, iii_sdk::Error>> {
         let (client, function_id) = (self.client.clone(), function_id.to_string());
-        tokio::spawn(async move { call(&client, &function_id, payload, timeout).await })
+        iii_compose_base::task::spawn(
+            async move { call(&client, &function_id, payload, timeout).await },
+        )
     }
 
     /// The call of a case: `payload` ([`super::take::Answers::payload`]), with its metadata and

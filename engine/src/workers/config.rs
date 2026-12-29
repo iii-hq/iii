@@ -849,7 +849,7 @@ impl EngineBuilder {
         let initial_worker_shutdowns: Vec<_> =
             running.iter().map(|rw| rw.shutdown_tx.clone()).collect();
         let mut global_rx_for_relay = global_shutdown_rx.clone();
-        tokio::spawn(async move {
+        iii_compose_base::task::spawn(async move {
             if global_rx_for_relay.changed().await.is_ok() && *global_rx_for_relay.borrow() {
                 for tx in initial_worker_shutdowns {
                     let _ = tx.send(true);

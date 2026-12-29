@@ -318,7 +318,10 @@ impl Carried {
                 Stdio::Stdin => {
                     object.insert(field.to_string(), serde_json::to_value(&pipe.input)?);
                     self.writers.push(pipe.output.clone());
-                    self.stdin = Some(tokio::spawn(copy_in(pipe.output, self.unread.clone())));
+                    self.stdin = Some(iii_compose_base::task::spawn(copy_in(
+                        pipe.output,
+                        self.unread.clone(),
+                    )));
                 }
             }
         }
@@ -347,8 +350,10 @@ impl Carried {
         self.readers.push(input.clone());
         let label = stdio.default_field();
         let task = match stdio {
-            Stdio::Stderr => tokio::spawn(copy_out(input, tokio::io::stderr())),
-            Stdio::Stdout | Stdio::Stdin => tokio::spawn(copy_out(input, tokio::io::stdout())),
+            Stdio::Stderr => iii_compose_base::task::spawn(copy_out(input, tokio::io::stderr())),
+            Stdio::Stdout | Stdio::Stdin => {
+                iii_compose_base::task::spawn(copy_out(input, tokio::io::stdout()))
+            }
         };
         self.copies.push((label, task));
     }
@@ -553,7 +558,7 @@ impl Interrupt {
             tokio::signal::windows::ctrl_c()?,
         );
         let stops = Arc::clone(&armed);
-        tokio::spawn(async move {
+        iii_compose_base::task::spawn(async move {
             let mut first: Option<std::time::Instant> = None;
             loop {
                 let number = tokio::select! {

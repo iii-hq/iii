@@ -128,6 +128,7 @@ iii-clap-docs = { path = "../crates/iii-clap-docs" }
 # `iii compose`: declarative multi-worker lifecycle. Owns its own CLI surface;
 # the engine only mounts the subcommand and delegates.
 iii-compose = { path = "../crates/iii-compose" }
+iii-compose-base = { path = "../crates/iii-compose-base" }
 iii-registry = { path = "../crates/iii-registry" }
 # Operation table and adapter-name rules shared with the sandbox adapters.
 iii-sandbox-contract = { path = "../crates/iii-sandbox-contract" }
@@ -152,10 +153,7 @@ tokio-tungstenite = "0.28"
 
 # The allocator of the `iii` binary: a message is often allocated on one thread
 # and freed on another, which contends on the locks of glibc's arenas.
-# jemalloc does not build with MSVC, where the system's allocator stays. Its
-# own threads give the memory of a burst back while the engine is idle.
-[target.'cfg(not(target_env = "msvc"))'.dependencies]
-tikv-jemallocator = { version = "0.6", features = ["background_threads"] }
+mimalloc = "3.7"
 
 [dev-dependencies]
 iii-engine = { path = "lib", features = ["test-adapters"] }

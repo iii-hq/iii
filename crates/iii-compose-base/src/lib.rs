@@ -14,6 +14,7 @@ pub mod engine_workers;
 pub mod file;
 pub mod namespace;
 pub mod running;
+pub mod task;
 
 /// What an engine prints before the address of its sealed listener.
 pub const ENGINE_SEALED_LISTENER_LINE: &str = "iii-fx-sealed-listener:";

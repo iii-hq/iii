@@ -582,7 +582,7 @@ fn report_op(op: &'static str, result: &Result<Value, Error>, elapsed: std::time
         ),
         Err(_) => ("failed", None),
     };
-    tokio::spawn(crate::telemetry::report(
+    iii_compose_base::task::spawn(crate::telemetry::report(
         crate::telemetry::OP_FINISHED,
         crate::telemetry::op_properties(op, outcome, elapsed, error_kind),
     ));
@@ -979,7 +979,7 @@ async fn dispatch(
             let task_daemon = Arc::clone(&daemon);
             let task_file = file.clone();
             let task_operation = Arc::clone(&operation);
-            let finished = tokio::spawn(async move {
+            let finished = iii_compose_base::task::spawn(async move {
                 #[cfg(test)]
                 tests::hold_build(&task_operation_id).await;
                 let began = std::time::Instant::now();
@@ -1244,7 +1244,7 @@ async fn dispatch(
                 accepted.detail(),
             )
             .await?;
-            tokio::spawn(crate::engine_update::run(operation, accepted));
+            iii_compose_base::task::spawn(crate::engine_update::run(operation, accepted));
             Ok(to_value(&outcome))
         }
     }
@@ -1411,7 +1411,7 @@ fn spawn_operation<F>(
 where
     F: Future<Output = Result<MutationOutcome, ComposeError>> + Send + 'static,
 {
-    tokio::spawn(async move {
+    iii_compose_base::task::spawn(async move {
         let began = std::time::Instant::now();
         if operation.is_cancelled() {
             operation

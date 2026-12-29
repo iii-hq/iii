@@ -962,8 +962,8 @@ impl SealedRun {
             left_out,
             left_out_more,
         });
-        let supervisor = tokio::spawn(supervise(inner.clone()));
-        let logs = tokio::spawn({
+        let supervisor = iii_compose_base::task::spawn(supervise(inner.clone()));
+        let logs = iii_compose_base::task::spawn({
             let inner = inner.clone();
             async move { follow_logs(inner).await }
         });
@@ -971,7 +971,7 @@ impl SealedRun {
         let host_runs_vms = start.host_runs_vms;
         let reason = (inner.ready.receipt.boundary == SealBoundary::Jail).then(|| {
             let inner = inner.clone();
-            tokio::spawn(async move {
+            iii_compose_base::task::spawn(async move {
                 let why = why_not_vm(inner.transport.as_ref(), &inner.worker, host_runs_vms).await;
                 let _ = inner.vm_unavailable.set(why);
             })

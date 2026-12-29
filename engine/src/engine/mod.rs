@@ -2274,7 +2274,7 @@ impl Engine {
         let downstream_traceparent = traceparent;
         let downstream_baggage = baggage;
 
-        tokio::spawn(
+        iii_compose_base::task::spawn(
             async move {
                 let result = engine
                     .remember_invocation(
@@ -2390,7 +2390,7 @@ impl Engine {
         let worker_id = worker.id;
         let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let still_armed = armed.clone();
-        let handle = tokio::spawn(async move {
+        let handle = iii_compose_base::task::spawn(async move {
             tokio::time::sleep(grace).await;
             // The transition happens here, with no await before it, and only
             // while armed: a cancel either lands first (nothing drains) or
@@ -2401,7 +2401,7 @@ impl Engine {
             if !engine.begin_draining(&worker, DEFAULT_NAMESPACE, Some(&still_armed)) {
                 return;
             }
-            tokio::spawn(async move {
+            iii_compose_base::task::spawn(async move {
                 engine.drain_connection(&worker).await;
                 tracing::warn!(
                         worker_id = %worker.id,
@@ -2927,7 +2927,7 @@ impl Engine {
                         attempt,
                     };
                     let function_id = function_id.clone();
-                    tokio::spawn(async move {
+                    iii_compose_base::task::spawn(async move {
                         let outcome = engine
                             .observers
                             .observer_call_with_fx(&worker, call, fx_path)
@@ -3220,7 +3220,7 @@ impl Engine {
                         let cause =
                             self.cause_of_message(Why::Middleware, worker, caller.as_deref());
 
-                        tokio::spawn(async move {
+                        iii_compose_base::task::spawn(async move {
                             let response = match engine
                                 .call_value_with_metadata_ns(
                                     cause,
@@ -3388,7 +3388,7 @@ impl Engine {
                             )
                         };
 
-                        tokio::spawn(
+                        iii_compose_base::task::spawn(
                             async move {
                                 let has_target_provider = engine
                                     .functions
@@ -4934,7 +4934,7 @@ impl Engine {
 
         let ping = Arc::new(tokio::sync::Notify::new());
         let writer_ping = ping.clone();
-        let writer = tokio::spawn(async move {
+        let writer = iii_compose_base::task::spawn(async move {
             // The messages queued meanwhile go out with the first, up to
             // `WRITER_BATCH`, and one flush writes them all: a burst (an
             // event's activations, the answers to concurrent calls) costs one
@@ -5198,7 +5198,7 @@ impl Engine {
         // The clock starts now, not at the upgrade: the session's auth may
         // have taken longer than `idle`.
         worker.activity.touch();
-        tokio::spawn(async move {
+        iii_compose_base::task::spawn(async move {
             let activity = worker.activity.clone();
             let third = idle / 3;
             let mut next_ping = tokio::time::Instant::now() + third;

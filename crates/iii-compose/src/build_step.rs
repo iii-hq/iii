@@ -546,7 +546,7 @@ pub(crate) async fn run(
     let tail = Arc::new(Mutex::new(Tail::default()));
     let mut readers = Vec::new();
     if let Some(stdout) = output.stdout {
-        readers.push(tokio::spawn(capture(
+        readers.push(iii_compose_base::task::spawn(capture(
             stdout,
             LogStream::Stdout,
             logs.clone(),
@@ -554,7 +554,7 @@ pub(crate) async fn run(
         )));
     }
     if let Some(stderr) = output.stderr {
-        readers.push(tokio::spawn(capture(
+        readers.push(iii_compose_base::task::spawn(capture(
             stderr,
             LogStream::Stderr,
             logs.clone(),

@@ -144,7 +144,7 @@ pub async fn on_config_change(worker: &ObservabilityWorker) {
                 "iii-observability: configuration apply timed out; retrying once in {APPLY_RETRY_DELAY:?}"
             );
             let worker = worker.clone();
-            tokio::spawn(async move {
+            iii_compose_base::task::spawn(async move {
                 tokio::time::sleep(APPLY_RETRY_DELAY).await;
                 // Best-effort: skip the retry if the worker was already
                 // destroyed during the delay. This is a point-in-time check,
@@ -187,7 +187,7 @@ pub fn listen_for_changes(worker: &ObservabilityWorker) {
         &[ConfigurationEventType::Updated],
         Arc::new(move |_event| {
             let worker = listener.clone();
-            tokio::spawn(async move { on_config_change(&worker).await });
+            iii_compose_base::task::spawn(async move { on_config_change(&worker).await });
         }),
     );
 }

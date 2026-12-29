@@ -122,7 +122,7 @@ impl Proxy {
             down: watch::Sender::new(false),
             crowded: AtomicBool::new(false),
         });
-        let task = tokio::spawn(accept(listener, shared.clone()));
+        let task = iii_compose_base::task::spawn(accept(listener, shared.clone()));
         Ok(Proxy { port, shared, task })
     }
 
