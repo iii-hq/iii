@@ -8145,13 +8145,16 @@ containers:
                     std::fs::write(&path, format!("startup_timeout: 5s\nstop_timeout: 100ms\ncontainers:\n{}{}{adapter}", vm("x"), vm("a"))).unwrap();
                     let (sender, receiver) = tokio::sync::watch::channel(false);
                     let up = daemon.up_until_shutdown(Some(&path), None, "seal".into(), crate::shutdown::ShutdownSignal::from_receiver(receiver), false);
-                    let cancel = async {
-                        while !root.join("building").exists() {
-                            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                        }
-                        sender.send(true).unwrap();
+                    let mut up = std::pin::pin!(up);
+                    let building = root.join("building");
+                    let early = tokio::select! {
+                        early = &mut up => Some(early),
+                        () = until_exists(&building) => None,
                     };
-                    let (_, ()) = tokio::join!(up, cancel);
+                    assert!(early.is_none(), "the up ended before the build: {early:?}");
+                    sender.send(true).unwrap();
+                    let _ = up.await;
+                    assert!(building.exists(), "the build never started");
                     assert!(crate::process::is_running(a), "the cancel came too late");
                     // The next `up` of the same file. The build of x fails at once now.
                     std::fs::write(bin.join("iii"), "#!/bin/sh\nexit 1\n").unwrap();
@@ -8159,6 +8162,73 @@ containers:
                     assert!(!crate::process::is_running(a), "a still runs unsealed: {up:?}");
                 }),
             )
+            .await;
+        daemon.shutdown().await;
+    }
+
+    /// Waits for `path`, not longer than a minute.
+    #[cfg(unix)]
+    async fn until_exists(path: &Path) {
+        for _ in 0..12_000 {
+            if path.exists() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    /// One `up` makes `a` and `b` depend on a new worker, and is cancelled while the first of them
+    /// stops. The other keeps running, and the next `up` applies the edit to both.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cancel_during_a_stop_keeps_the_next_worker_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("worker-compose.yaml");
+        let slow_stop = |text: String| {
+            text.replace("stop_timeout: 100ms", "stop_timeout: 10s")
+                .replace(
+                    "exec sleep 60",
+                    &format!(
+                        "trap 'touch {}/stopping; sleep 1; exit' TERM; while :; do sleep 0.1; done",
+                        root.display()
+                    ),
+                )
+        };
+        let open = label_project(&root, "", &[("a", "", "v1"), ("b", "", "v1")]);
+        std::fs::write(&path, slow_stop(open)).unwrap();
+        let daemon = connected_daemon("cancel-during-stop", pid_engine(&root).await).await;
+        let cache = tempfile::tempdir().unwrap();
+        crate::state::TEST_PACKAGE_CACHE
+            .scope(cache.path().to_path_buf(), async {
+                let up = daemon.up(Some(&path), None, "first".into()).await.unwrap();
+                assert_eq!(up.status, OpStatus::Ok, "{up:?}");
+                let old = [pid_of(&root, "a"), pid_of(&root, "b")];
+                let edited = label_project(
+                    &root,
+                    "",
+                    &[("c", "", "v1"), ("a", "c", "v2"), ("b", "c", "v2")],
+                );
+                std::fs::write(&path, slow_stop(edited)).unwrap();
+                let (sender, receiver) = tokio::sync::watch::channel(false);
+                let signal = crate::shutdown::ShutdownSignal::from_receiver(receiver);
+                let up = daemon.up_until_shutdown(Some(&path), None, "edit".into(), signal, false);
+                let cancel = async {
+                    until_exists(&root.join("stopping")).await;
+                    sender.send(true).unwrap();
+                };
+                let (_, ()) = tokio::join!(up, cancel);
+                let running = old.map(crate::process::is_running);
+                assert_eq!(
+                    running.iter().filter(|runs| **runs).count(),
+                    1,
+                    "{running:?}"
+                );
+                let up = daemon.up(Some(&path), None, "next".into()).await.unwrap();
+                assert_eq!(up.status, OpStatus::Ok, "{up:?}");
+                assert_eq!(old.map(crate::process::is_running), [false, false]);
+                assert_eq!([label_of(&root, "a"), label_of(&root, "b")], ["v2", "v2"]);
+            })
             .await;
         daemon.shutdown().await;
     }

@@ -271,7 +271,11 @@ fn merge_results(operation_id: String, parts: Vec<OpResult>) -> OpResult {
                 !result.changed && result.error.is_none() && result.state == ChildStatus::Ready;
             match containers.get_mut(&result.container) {
                 Some(_) if found_running => {}
-                Some(entry) => *entry = result,
+                Some(entry) => {
+                    // A stop that is done stays a change, also when the start after it fails.
+                    let changed = entry.changed || result.changed;
+                    *entry = lifecycle::ContainerResult { changed, ..result };
+                }
                 None => {
                     containers.insert(result.container.clone(), result);
                 }
@@ -1922,8 +1926,17 @@ impl Project {
             .collect();
         // A VM ends with its adapter, so one being restarted stops them first, and the `up` below
         // boots them on its replacement. This one lock keeps the reaper from seeing them gone.
+        let mut unreached = Vec::new();
+        let mut stopped_late = Vec::with_capacity(late.len());
         for vm in vms.iter().chain(late.iter().copied()).rev() {
             let stop = if late.contains(&vm) {
+                // Cancelled during the stop of another one: this one keeps running its previous
+                // declaration, and the edit stays unapplied for it.
+                if shutdown.requested() {
+                    unreached.push(vm.clone());
+                    continue;
+                }
+                stopped_late.push(vm);
                 lifecycle::stop_edited_for_up(&ctx, children, &mut state.containers, vm).await
             } else {
                 lifecycle::stop_for_up(&ctx, children, &mut state.containers, vm).await
@@ -1934,12 +1947,12 @@ impl Project {
         }
         let mut restarted = Vec::with_capacity(restart.len() + 2);
         // Said even when the `up` below never reaches them, as after the failure of what they need.
-        if !late.is_empty() {
+        if !stopped_late.is_empty() {
             restarted.push(OpResult {
                 operation_id: format!("{operation_id}-stop-edited"),
                 status: OpStatus::Ok,
                 changed: true,
-                containers: late
+                containers: stopped_late
                     .iter()
                     .map(|key| lifecycle::ContainerResult {
                         container: (*key).clone(),
@@ -1985,8 +1998,7 @@ impl Project {
             .filter(|key| !vms.contains(key) && !late.contains(key))
             .collect();
         keys.sort_by_key(|key| rank.get(*key).copied().unwrap_or(usize::MAX));
-        let mut interrupted = false;
-        let mut unreached = Vec::new();
+        let mut interrupted = !unreached.is_empty();
         for key in keys {
             if interrupted {
                 unreached.push(key.clone());
@@ -4768,6 +4780,34 @@ mod sandbox_token_tests {
         let saved = first.store.load().unwrap().unwrap();
         assert_eq!(saved.sandbox_token.as_deref(), Some(&*first.sandbox_token));
         assert_eq!(open().await.sandbox_token, first.sandbox_token);
+    }
+}
+
+#[cfg(test)]
+mod merge_results_tests {
+    use super::*;
+
+    /// A worker that stopped and then did not start is a change, with the later state and error.
+    #[test]
+    fn a_failed_start_after_a_stop_is_still_a_change() {
+        let part = |state, changed, status| OpResult {
+            operation_id: "part".into(),
+            status,
+            changed,
+            containers: vec![lifecycle::ContainerResult {
+                container: "a".into(),
+                state,
+                changed,
+                error: None,
+            }],
+            primary_error: None,
+        };
+        let stopped = part(ChildStatus::Stopped, true, OpStatus::Ok);
+        let failed = part(ChildStatus::Failed, false, OpStatus::Failed);
+        let merged = merge_results("up".into(), vec![stopped, failed]);
+        assert_eq!(merged.containers.len(), 1);
+        assert_eq!(merged.containers[0].state, ChildStatus::Failed);
+        assert!(merged.containers[0].changed && merged.changed);
     }
 }
 
