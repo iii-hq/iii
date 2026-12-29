@@ -275,6 +275,14 @@ to reject the connection.**
 The auth worker itself connects to the **trusted** `49134` port; it is one of your own workers. Only
 the untrusted client connects through `3110`.
 
+The engine enforces this for every function a listener names in `auth_function_id`,
+`middleware_function_id`, `on_function_registration_function_id`, and
+`on_observer_registration_function_id`. A session of any listener with `rbac` cannot register one of
+these ids, even when the worker that hosts it is away: the engine refuses the registration with
+`FUNCTION_NAMESPACE_CONFLICT`, and the session keeps its other functions. The middleware id is
+reserved in every namespace, the others in `default`. Host these functions on workers that connect
+through a listener without `rbac`.
+
 The returned object is an `AuthResult`:
 
 | Field                          | Meaning                                                                                                                                                                  |
@@ -308,6 +316,10 @@ a call into a namespace outside the list is refused with `FORBIDDEN`. An entry w
 like `linkly` above, grants the namespace and no functions inside it: the session registers there
 and reaches only what `expose_functions` exposes.
 
+A session that may not use `default` registers nothing until it declares one of its namespaces: the
+engine holds up to 64 MiB of its registrations and observers until then, instead of filing them in
+`default` after the grace period.
+
 Return an empty `namespaces` (or omit it) to leave the session unscoped: it declares any namespace,
 and only `allowed_functions` and `expose_functions` apply.
 
@@ -340,9 +352,9 @@ error. An empty list refuses every origin. The check covers the worker socket, `
 channel sockets. A development server that proxies a page's socket to the engine forwards the
 page's `Origin` too: list that origin, or have the proxy drop the header.
 
-## Drop silent sessions and hand names over
+## Drop silent sessions, hand names over, and limit messages
 
-Every listener, trusted or RBAC, accepts two more keys:
+Every listener, trusted or RBAC, accepts three more keys:
 
 ```yaml config.yaml
 - name: iii-worker-manager
@@ -350,6 +362,7 @@ Every listener, trusted or RBAC, accepts two more keys:
     port: 49134
     idle_timeout_ms: 60000 # default; 0 turns it off, otherwise at least 1000
     worker_name_conflict: reject # default; or wait
+    max_message_bytes: 67108864 # default, 64 MiB, and the maximum; at least 65536
 ```
 
 - `idle_timeout_ms`: a session that sends nothing for this long is closed and cleaned up like a
@@ -359,12 +372,29 @@ Every listener, trusted or RBAC, accepts two more keys:
   connected and takes the name when that connection closes, instead of being rejected with
   `WORKER_NAMESPACE_CONFLICT`. See
   [Let a replacement wait for the name](../using-iii/namespaces#let-a-replacement-wait-for-the-name).
+- `max_message_bytes`: the largest JSON message a worker may send on this listener. The engine drops a
+  larger one as it arrives, without buffering it, and answers its call with `payload_too_large`. On a
+  listener open to the internet, set it to what your callers need: it bounds the memory that one
+  message can take before any function of yours runs, not how many messages a caller sends. See
+  [Messages over the limit](streaming#messages-over-the-limit).
 
 ## Intercept calls with middleware
 
 Set `middleware_function_id` on the listener to run a function on **every** invocation that comes
 through the RBAC port. It receives the call plus the session `context` from the auth result, and
 acts as a proxy: forward the (optionally rewritten) call and return its result, or throw to reject.
+
+The middleware also receives what the [observers](../using-iii/observers) of these workers run: each
+activation of an observer, and each
+[call through an observer](../reference/engine-protocol#calls-through-an-observer). `function_id` is
+the observer's target, and `payload` is what the target would receive. When the middleware rejects
+an activation, or is not registered, the target does not run and the observer counts a failed
+activation. The observed call keeps its result. The observer's `metadata` is the middleware's second
+argument: forward it when the target needs it.
+
+Two kinds of target run without the middleware: a function that the observing worker hosts itself,
+and the engine's own `engine::*` functions. A direct call to one of those `engine::*` functions skips
+it too.
 
 ```yaml config.yaml
 - name: iii-worker-manager
@@ -555,4 +585,5 @@ Calls a worker makes to its own functions normally run in-process
 `middleware_function_id`, the engine turns local dispatch off, so every call still passes through
 the middleware, except calls of a function the session hosts privately: those skip the middleware
 and still run in-process, because the middleware's forward would come from another connection, which
-a [private function](./observable-functions#private-functions) refuses.
+a [private function](./observable-functions#private-functions) refuses. When a worker observes a
+function and the target is one of its own functions, the activation skips the middleware too.
