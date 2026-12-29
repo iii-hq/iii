@@ -490,6 +490,30 @@ def test_a_call_cancelled_as_it_is_woken_is_not_made(engine: FakeEngine, connect
     assert [f["data"] for f in _invocations(engine)] == [1]
 
 
+def test_a_connection_that_opens_while_a_call_looks_at_it_is_a_new_one(
+    engine: FakeEngine, connect: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = connect(engine)
+    client.register_function("again::fn", lambda _: "local")
+    _confirm(client, engine, "again::fn")
+    call = client._prepare_call({"function_id": "again::fn", "payload": 1})
+    assert call.local is not None
+    call.local = None
+
+    # The SDK's thread finishes a reconnect just before the caller's asks.
+    before = client._connection_epoch
+
+    def opened() -> bool:
+        client._connection_epoch = before + 1
+        return True
+
+    with monkeypatch.context() as patch:
+        patch.setattr(client, "_is_open", opened)
+        client._choose_path(call)
+    client._connection_epoch = before
+    assert call.local is None
+
+
 def test_a_waiting_call_reaches_the_engine_without_the_callers_loop(engine: FakeEngine, connect: Any) -> None:
     again = _Reconnected(engine, connect)
 
