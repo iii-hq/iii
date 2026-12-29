@@ -57,7 +57,7 @@ Run from the repository root:
 ```bash
 cargo build --profile release-dev -p iii   # build the engine (--release adds slow link-time optimization)
 cargo run --profile release-dev -p iii     # start the engine with engine/config.yaml
-cargo test -p iii -p iii-engine            # run the engine tests
+cargo test -p iii -p iii-engine -p iii-engine-base -p iii-engine-observability -p iii-cli   # run the engine tests
 cargo bench -p iii                         # run the benchmarks in benches/
 ```
 

@@ -4,18 +4,21 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
+pub mod alerts;
 pub mod configuration;
-pub(crate) mod lag;
-pub mod logs_layer;
-pub mod metrics;
-pub mod otel;
-pub(crate) mod otlp_exporter;
-pub(crate) mod redaction;
-mod sampler;
-pub(crate) mod trace_store;
 pub(crate) mod ui;
 
-pub mod config;
+pub(crate) use iii_engine_observability::{InvocationsView, lag, trace_store};
+pub use iii_engine_observability::{config, logs_layer, otel};
+
+/// The metrics of the engine, and the alerts over them.
+pub mod metrics {
+    pub use super::alerts::{
+        AlertEvent, AlertManager, AlertState, get_alert_manager, init_alert_manager,
+        init_alert_manager_with_engine,
+    };
+    pub use iii_engine_observability::metrics::*;
+}
 
 use std::{
     collections::{HashMap, HashSet},
@@ -322,16 +325,6 @@ pub struct EngineMetricsView {
     pub invocations: InvocationsView,
     pub workers: WorkersView,
     pub performance: PerformanceView,
-}
-
-#[derive(Debug, Clone, Serialize, JsonSchema)]
-pub struct InvocationsView {
-    pub total: u64,
-    pub success: u64,
-    pub error: u64,
-    pub deferred: u64,
-    /// Per-function invocation counts.
-    pub by_function: HashMap<String, u64>,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]

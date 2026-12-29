@@ -401,7 +401,11 @@ pub(crate) mod test_support {
             .with_max_level(level)
             .with_writer(move || writer.clone())
             .finish();
-        (tracing::subscriber::set_default(subscriber), buffer)
+        let guard = tracing::subscriber::set_default(subscriber);
+        // Another test's subscriber, starting or ending at the same moment, can
+        // leave a call site marked as wanted by nobody.
+        tracing::callsite::rebuild_interest_cache();
+        (guard, buffer)
     }
 }
 

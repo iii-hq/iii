@@ -66,7 +66,7 @@ pub(crate) const MAX_JSON_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 /// grows the buffer to fit; it is read in pieces of this size.
 pub(crate) const WS_READ_BUFFER_BYTES: usize = 8 * 1024;
 
-pub const DEFAULT_PORT: u16 = 49134;
+pub use iii_engine_base::DEFAULT_PORT;
 
 /// First SDK release that receives [`MAX_JSON_MESSAGE_BYTES`].
 const LARGE_MESSAGE_SDK_RELEASE: [u64; 3] = [0, 24, 5];

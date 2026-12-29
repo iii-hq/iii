@@ -34,7 +34,7 @@ pub mod http_function;
 pub mod http_invoker;
 pub mod method;
 pub mod signature;
-pub mod url_validator;
+pub use iii_engine_base::url_validator;
 
 // Keep the handler snapshot until its callback returns, and transfer the payload
 // to it even when dispatch subsequently waits for a deferred worker response.

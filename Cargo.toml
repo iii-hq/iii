@@ -3,6 +3,9 @@ resolver = "2"
 members = [
   "engine",
   "engine/lib",
+  "engine/base",
+  "engine/observability",
+  "engine/cli",
   "engine/function-macros",
   "sdk/packages/rust/iii",
   "sdk/packages/rust/macros",

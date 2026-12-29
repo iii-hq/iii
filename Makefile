@@ -50,11 +50,11 @@ engine-build:
 
 # Mirrors the CI test set (Engine Coverage job). cargo test includes doctests.
 engine-test:
-	cargo test -p iii -p iii-engine -p iii-compose-base -p iii-sandbox-contract --all-features
+	cargo test -p iii -p iii-engine -p iii-engine-base -p iii-engine-observability -p iii-cli -p iii-compose-base -p iii-sandbox-contract --all-features
 
 coverage: ## Run the engine test suite under llvm-cov (same as CI), prints a report
 	@eval "$$(cargo llvm-cov show-env --export-prefix)" && \
-		cargo test -p iii -p iii-engine -p iii-compose-base -p iii-sandbox-contract --all-features && \
+		cargo test -p iii -p iii-engine -p iii-engine-base -p iii-engine-observability -p iii-cli -p iii-compose-base -p iii-sandbox-contract --all-features && \
 		cargo llvm-cov report
 
 engine-fmt-check:

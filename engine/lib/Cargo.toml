@@ -17,23 +17,22 @@ path = "../src/lib.rs"
 [features]
 # Test-only controls (the durable trace archive's) for the engine's own tests.
 # Enabled only through a dev-dependency; never in a normal build.
-test-adapters = []
+test-adapters = ["iii-engine-observability/test-adapters"]
 
 [dependencies]
 # What `iii compose` uses too.
 iii-compose-base = { path = "../../crates/iii-compose-base" }
+iii-engine-base = { path = "../base" }
+iii-engine-observability = { path = "../observability" }
 function-macros = { path = "../function-macros" }
 iii-sdk = { workspace = true }
 iii-helpers = { workspace = true }
-console = { workspace = true }
 tokio = { version = "1", features = ["process", "macros", "rt-multi-thread", "fs", "signal", "time", "io-std", "io-util"] }
 tower = { version = "0.5", features = ["util", "timeout", "limit"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter", "json", "registry"] }
 tracing-opentelemetry = "0.33"
 opentelemetry = "0.32"
-opentelemetry_sdk = { version = "0.32.1", features = ["rt-tokio"] }
-opentelemetry-otlp = { version = "0.32", features = ["tonic", "grpc-tonic", "logs", "tls-roots", "tls-ring"] }
 futures = "0.3"
 futures-util = "0.3"
 jiff = { version = "0.2.43", features = ["serde"] }
@@ -46,7 +45,6 @@ hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "service"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["raw_value"] }
-rusqlite = { version = "0.41.1", features = ["bundled", "hooks"] }
 schemars = "0.8"
 serde_yaml = "0.9"
 url = { workspace = true }
@@ -59,7 +57,6 @@ dashmap = { version = "6", features = ["raw-api"] }
 # hot path, and the filter language shared with every SDK.
 arc-swap = "1"
 iii-filter = { workspace = true }
-indexmap = { version = "2", features = ["serde"] }
 memchr = "2"
 redis = { version = "1.0.1", features = ["tokio-comp", "connection-manager"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "rustls-tls-native-roots", "stream"] }
@@ -78,35 +75,32 @@ inventory = "0.3"
 rand = "0.8"
 rkyv = "0.8.12"
 libc = "0.2"
-dirs = "6"
-machineid-rs = "1.2"
 sha2 = "0.10"
-iana-time-zone = "0.1"
 ring = "0.17.14"
-glob = "0.3.3"
 base64 = "0.22.1"
 semver = { version = "1", features = ["serde"] }
-bytes = "1"
 thiserror = "2"
 tokio-tungstenite = "0.28"
-# Used by bin_resolve::find_existing_binary to locate helper binaries on $PATH.
-which = "7"
 
 [target.'cfg(all(target_arch = "aarch64", not(target_env = "msvc")))'.dependencies]
 sha2 = { version = "0.10", features = ["asm"] }
 
 [dev-dependencies]
+iii-engine-observability = { path = "../observability", features = ["test-adapters"] }
 # Self-dependency trick: turns on `test-adapters` for the tests of this
 # library without enabling it for a normal build.
 iii-engine = { path = ".", features = ["test-adapters"] }
 # One test sends the function mocks of `fx::check` to `engine::calls::set`.
 iii-compose = { path = "../../crates/iii-compose" }
-# Modules of the command line whose tests run with the library's.
+# The parser of `iii call`, for tests of the commands the engine prints.
+iii-cli = { path = "../cli" }
 flate2 = "1"
 tar = "0.4"
 zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2"] }
 indicatif = "0.18"
 tokio = { version = "1", features = ["test-util"] }
+console = { workspace = true }
+opentelemetry_sdk = { version = "0.32.1", features = ["rt-tokio"] }
 mockall = "0.13"
 serial_test = "3"
 temp-env = "0.3"

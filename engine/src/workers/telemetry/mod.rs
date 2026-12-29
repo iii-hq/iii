@@ -4,13 +4,12 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
-pub mod collector;
-pub mod environment;
 pub mod harness;
 pub mod identify;
 pub mod onboarding;
-pub mod posthog;
 pub mod settings;
+
+pub use iii_engine_base::telemetry::{collector, environment, posthog};
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;

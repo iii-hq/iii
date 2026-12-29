@@ -11,7 +11,7 @@
     "test:security": "node --test scripts/security-dependencies.test.mjs",
     "test:node": "turbo run test --filter=iii-sdk",
     "test:rust": "cargo test --workspace --all-features",
-    "test:engine": "cargo test -p iii -p iii-engine -p iii-compose-base --all-features",
+    "test:engine": "cargo test -p iii -p iii-engine -p iii-engine-base -p iii-engine-observability -p iii-cli -p iii-compose-base --all-features",
     "test:sdk-node": "turbo run test --filter=iii-sdk",
     "test:sdk-rust": "cargo test -p iii-sdk --all-features",
     "lint": "turbo run lint",

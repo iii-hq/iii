@@ -16,7 +16,7 @@ cargo build --profile release-dev # engine + Rust SDK (--release adds slow link-
 # Test
 pnpm test                        # all JS/TS tests
 cargo test                       # all Rust tests
-cargo test -p iii -p iii-engine   # engine only
+cargo test -p iii -p iii-engine -p iii-engine-base -p iii-engine-observability -p iii-cli   # engine only
 cargo test -p iii-sdk             # Rust SDK only
 cd sdk/packages/python/iii && uv sync --extra dev && uv run pytest  # Python SDK
 
