@@ -261,6 +261,35 @@ func attr(kvs []otlpKV, key string) any {
 // findSpan decodes the span frames and returns the span named name with its resource
 // attributes and scope.
 func findSpan(oc *otelCollector, name string) (otlpSpan, []otlpKV, string, bool) {
+	var found otlpSpan
+	var res []otlpKV
+	var scope string
+	ok := false
+	eachSpan(oc, func(s otlpSpan, r []otlpKV, sc string) bool {
+		if s.Name != name {
+			return true
+		}
+		found, res, scope, ok = s, r, sc, true
+		return false
+	})
+	return found, res, scope, ok
+}
+
+// spansNamed returns every exported span named name, in the order they were exported.
+func spansNamed(oc *otelCollector, name string) []otlpSpan {
+	var out []otlpSpan
+	eachSpan(oc, func(s otlpSpan, _ []otlpKV, _ string) bool {
+		if s.Name == name {
+			out = append(out, s)
+		}
+		return true
+	})
+	return out
+}
+
+// eachSpan decodes the span frames and calls f with each span, its resource attributes
+// and scope, until f returns false.
+func eachSpan(oc *otelCollector, f func(s otlpSpan, res []otlpKV, scope string) bool) {
 	for _, p := range oc.payloads(telemetry.PrefixTraces) {
 		var req otlpTraces
 		if json.Unmarshal(p, &req) != nil {
@@ -269,14 +298,13 @@ func findSpan(oc *otelCollector, name string) (otlpSpan, []otlpKV, string, bool)
 		for _, rs := range req.ResourceSpans {
 			for _, ss := range rs.ScopeSpans {
 				for _, s := range ss.Spans {
-					if s.Name == name {
-						return s, rs.Resource.Attributes, ss.Scope.Name, true
+					if !f(s, rs.Resource.Attributes, ss.Scope.Name) {
+						return
 					}
 				}
 			}
 		}
 	}
-	return otlpSpan{}, nil, "", false
 }
 
 func waitSpan(t *testing.T, oc *otelCollector, name string) (otlpSpan, []otlpKV, string) {

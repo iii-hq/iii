@@ -39,6 +39,10 @@ impl StreamSocketManager {
         self.stream_module.config_snapshot().auth_function.clone()
     }
 
+    pub(super) fn config_unread(&self) -> bool {
+        self.stream_module.config_unread()
+    }
+
     pub async fn socket_handler(
         &self,
         socket: WebSocket,

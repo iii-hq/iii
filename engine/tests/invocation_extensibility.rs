@@ -215,6 +215,29 @@ mod schema_tests {
     }
 
     #[tokio::test]
+    async fn a_typed_function_refuses_an_array_and_a_raw_one_receives_it() {
+        iii::workers::observability::metrics::ensure_default_meter();
+        let engine = Arc::new(Engine::new());
+        let svc = SchemaTestService {
+            engine: engine.clone(),
+        };
+        svc.register_functions(engine.clone());
+
+        let array = serde_json::json!(["a", 1]);
+        let refused = engine
+            .call("test.typed_schema", array.clone())
+            .await
+            .expect_err("an array is not the declared object");
+        assert_eq!(refused.code, "deserialization_error");
+        let object = serde_json::json!({ "name": "a", "count": 1 });
+        let result = engine.call("test.typed_schema", object).await.unwrap();
+        assert_eq!(result.unwrap()["result"], "a:1");
+
+        let received = engine.call("test.raw_json", array.clone()).await.unwrap();
+        assert_eq!(received, Some(array));
+    }
+
+    #[tokio::test]
     async fn typed_function_has_request_and_response_schema() {
         let engine = Arc::new(Engine::new());
         let svc = SchemaTestService {

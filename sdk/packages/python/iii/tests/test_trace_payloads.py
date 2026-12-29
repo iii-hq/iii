@@ -1,0 +1,445 @@
+"""A function's ``trace_payloads`` keeps its calls' input and output off their
+``execute`` spans: all of them (``False``), or those its predicate turns down
+(a callable), for calls routed by the engine and local calls alike. Against a
+fake engine, with the spans in memory."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import Callable, Iterator
+from typing import Any
+
+import pytest
+from observe_fake_engine import (
+    FakeEngine,
+    answers,
+    function_registered,
+    invoke,
+    observer_info,
+    reported_items,
+    settle,
+    wait_until,
+)
+from opentelemetry import trace
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+from iii import InvocationError
+from iii.iii import III, _records_payloads
+
+#: A caller's trace that is not sampled (flags ``00``).
+UNSAMPLED = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00"
+
+Events = list[tuple[str | None, bool]]
+
+
+@pytest.fixture
+def spans(monkeypatch: pytest.MonkeyPatch) -> Iterator[InMemorySpanExporter]:
+    monkeypatch.delenv("III_DISABLE_TRACE_PAYLOADS", raising=False)
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(trace, "get_tracer", lambda name, *args, **kwargs: provider.get_tracer(name))
+    yield exporter
+    provider.shutdown()
+
+
+def payload_events(spans: InMemorySpanExporter, function_id: str) -> Events:
+    """The payload events of each ``execute <function_id>`` span, in the order
+    the spans ended: the recorded input's JSON, and whether an output was
+    recorded."""
+    events: Events = []
+    for span in spans.get_finished_spans():
+        if span.name != f"execute {function_id}":
+            continue
+        recorded = None
+        for event in span.events:
+            if event.name == "iii.invocation.input":
+                recorded = str((event.attributes or {}).get("iii.payload.json", ""))
+        output = any(event.name == "iii.invocation.output" for event in span.events)
+        events.append((recorded, output))
+    return events
+
+
+def host(
+    client: III,
+    engine: FakeEngine,
+    function_id: str,
+    handler: Callable[..., Any],
+    observers: list[dict[str, Any]] | None = None,
+    **options: Any,
+) -> None:
+    """Registers ``function_id`` and has the engine confirm it, local dispatch on."""
+    client.register_function(function_id, handler, **options)
+    engine.deliver(function_registered(function_id, observers))
+    state = client._functions[function_id].observe
+    wait_until(lambda: state.local_dispatch, what=f"local dispatch of {function_id}")
+    if observers:
+        wait_until(lambda: len(state.active.observers) == len(observers), what="the observers")
+
+
+def call_routed(engine: FakeEngine, function_id: str, data: Any, invocation_id: str, **fields: Any) -> dict[str, Any]:
+    """Calls ``function_id`` through the engine and returns its answer."""
+    engine.deliver(invoke(function_id, data, invocation_id, **fields))
+    [answer] = engine.wait_for(lambda: answers(engine, invocation_id), what=f"the answer to {invocation_id}")
+    return answer
+
+
+def call_local(client: III, function_id: str, data: Any) -> Any:
+    return client.call({"function_id": function_id, "payload": data})
+
+
+def echo(data: Any) -> Any:
+    return data
+
+
+async def async_echo(data: Any) -> Any:
+    return data
+
+
+def counting(record: bool = True) -> tuple[Callable[[Any], bool], list[Any]]:
+    """A predicate that answers ``record`` and keeps the inputs it was asked about."""
+    asked: list[Any] = []
+
+    def predicate(data: Any) -> bool:
+        asked.append(data)
+        return record
+
+    return predicate, asked
+
+
+def by_db(data: Any) -> bool:
+    return isinstance(data, dict) and data.get("db") == "public"
+
+
+def raises(data: Any) -> bool:
+    raise RuntimeError("a predicate that raises")
+
+
+# ── the decision ─────────────────────────────────────────────────────────
+
+
+def test_a_function_records_the_payloads_its_predicate_admits() -> None:
+    def records(rule: Callable[[Any], bool] | None, data: Any) -> bool:
+        return _records_payloads(True, True, rule, data)
+
+    private = {"db": "private"}
+    assert records(None, private)
+    assert not records(lambda _: False, private)
+    assert not records(by_db, private)
+    assert records(by_db, {"db": "public"})
+    assert not records(raises, private)
+
+
+def test_the_process_and_the_span_decide_before_the_function() -> None:
+    data = {"db": "public"}
+    assert not _records_payloads(True, False, None, data)
+    assert not _records_payloads(False, True, None, data)
+    predicate, asked = counting()
+    assert not _records_payloads(True, False, predicate, data)
+    assert not _records_payloads(False, True, predicate, data)
+    assert asked == []
+    assert _records_payloads(True, True, predicate, data)
+    assert asked == [data]
+
+
+# ── registration ─────────────────────────────────────────────────────────
+
+
+def test_the_option_stays_on_the_worker(engine: FakeEngine, connect: Any) -> None:
+    client = connect(engine)
+    client.register_function("tp::off", echo, trace_payloads=False)
+    client.register_function("tp::when", echo, trace_payloads=by_db)
+    client.register_function("tp::default", echo)
+    settle(client, engine)
+    frames = [f for f in engine.frames_of("registerfunction") if str(f.get("id", "")).startswith("tp::")]
+    assert {f["id"] for f in frames} == {"tp::off", "tp::when", "tp::default"}
+    assert all("trace_payloads" not in frame for frame in frames), frames
+
+
+def test_refuses_a_trace_payloads_that_is_neither_a_bool_nor_callable(engine: FakeEngine, connect: Any) -> None:
+    client = connect(engine)
+    with pytest.raises(TypeError, match="trace_payloads"):
+        client.register_function("tp::bad", echo, trace_payloads="no")
+    assert "tp::bad" not in client._functions
+
+
+def test_refuses_an_async_predicate(engine: FakeEngine, connect: Any) -> None:
+    async def admits(data: Any) -> bool:
+        return True
+
+    client = connect(engine)
+    with pytest.raises(TypeError, match="synchronous"):
+        client.register_function("tp::async", echo, trace_payloads=admits)
+    assert "tp::async" not in client._functions
+
+
+def test_only_true_admits_a_call() -> None:
+    class Unanswerable:
+        def __bool__(self) -> bool:
+            raise ValueError("no truth value")
+
+    for answer in (1, "yes", [True], None, Unanswerable()):
+        assert _records_payloads(True, True, lambda data, a=answer: a, {"db": "public"}) is False, answer
+    assert _records_payloads(True, True, lambda data: True, {"db": "public"}) is True
+
+
+def test_a_predicate_that_returns_an_awaitable_records_nothing() -> None:
+    async def later() -> bool:
+        return True
+
+    asked: list[Any] = []
+
+    def returns_a_coroutine(data: Any) -> Any:
+        coroutine = later()
+        asked.append(coroutine)
+        return coroutine
+
+    assert _records_payloads(True, True, returns_a_coroutine, {"db": "public"}) is False
+    [coroutine] = asked
+    assert coroutine.cr_frame is None, "the coroutine is closed, not left never awaited"
+
+
+# ── on a recording span ──────────────────────────────────────────────────
+
+
+def test_default_and_true_record_input_and_output_routed_and_local(
+    engine: FakeEngine, connect: Any, spans: InMemorySpanExporter
+) -> None:
+    client = connect(engine)
+    host(client, engine, "tp::default", echo)
+    host(client, engine, "tp::on", echo, trace_payloads=True)
+    for function_id in ("tp::default", "tp::on"):
+        assert call_routed(engine, function_id, {"db": "a"}, f"{function_id}-routed")["result"] == {"db": "a"}
+        assert call_local(client, function_id, {"db": "a"}) == {"db": "a"}
+        # a routed call that wants no answer
+        engine.deliver(invoke(function_id, {"db": "a"}, None))
+        wait_until(lambda: len(payload_events(spans, function_id)) == 3, what=f"the unanswered call of {function_id}")
+        events = payload_events(spans, function_id)
+        assert len(events) == 3, (function_id, events)
+        assert all(recorded is not None and '"a"' in recorded and output for recorded, output in events), events
+
+
+def test_false_records_neither_routed_nor_local(engine: FakeEngine, connect: Any, spans: InMemorySpanExporter) -> None:
+    client = connect(engine)
+    host(client, engine, "tp::off", echo, trace_payloads=False)
+    host(client, engine, "tp::off-async", async_echo, trace_payloads=False)
+    for function_id in ("tp::off", "tp::off-async"):
+        assert call_routed(engine, function_id, {"db": "a"}, f"{function_id}-routed")["result"] == {"db": "a"}
+        assert call_local(client, function_id, {"db": "b"}) == {"db": "b"}
+        # a routed call that wants no answer
+        engine.deliver(invoke(function_id, {"db": "c"}, None))
+        wait_until(lambda: len(payload_events(spans, function_id)) == 3, what=f"the unanswered call of {function_id}")
+        assert payload_events(spans, function_id) == [(None, False)] * 3
+
+
+def test_false_on_an_observed_function_keeps_its_span_bare_and_the_observers_report_whole(
+    engine: FakeEngine, connect: Any, spans: InMemorySpanExporter
+) -> None:
+    client = connect(engine)
+    observers = [observer_info("o", "t::o", capture=["input", "output"])]
+    host(client, engine, "tp::observed", echo, observers)
+    host(client, engine, "tp::observed-off", echo, observers, trace_payloads=False)
+    host(client, engine, "tp::observed-when", echo, observers, trace_payloads=by_db)
+    engine.clear()
+    for function_id, db in [
+        ("tp::observed", "d"),
+        ("tp::observed-off", "d"),
+        ("tp::observed-when", "public"),
+        ("tp::observed-when", "private"),
+    ]:
+        assert call_local(client, function_id, {"db": db}) == {"db": db}
+    # routed by the engine, through the delivery path of an observed function
+    assert call_routed(engine, "tp::observed-off", {"db": "e"}, "observed-off-routed")["result"] == {"db": "e"}
+    assert call_routed(engine, "tp::observed-when", {"db": "public"}, "observed-when-routed-1")["result"] == {
+        "db": "public"
+    }
+    assert call_routed(engine, "tp::observed-when", {"db": "private"}, "observed-when-routed-2")["result"] == {
+        "db": "private"
+    }
+    settle(client, engine)
+
+    [default] = payload_events(spans, "tp::observed")
+    assert default[0] is not None and default[1]
+    assert payload_events(spans, "tp::observed-off") == [(None, False), (None, False)]
+    when = payload_events(spans, "tp::observed-when")
+    assert len(when) == 4
+    assert [recorded is not None and "public" in recorded and output for recorded, output in when].count(True) == 2
+    assert all((recorded is None) == (not output) for recorded, output in when), when
+    # What an observer captures is not the function's to keep: its report
+    # carries the input, `trace_payloads=False` or not.
+    reported = [item for item in reported_items(engine) if item["function_id"] == "tp::observed-off"]
+    assert reported and reported[0]["input"] == {"db": "d"}, reported
+    # the predicate's local calls too, the one it turned down included
+    when_reported = [item["input"] for item in reported_items(engine) if item["function_id"] == "tp::observed-when"]
+    assert {"db": "private"} in when_reported and {"db": "public"} in when_reported, when_reported
+
+
+def test_a_predicate_records_only_the_inputs_it_admits_routed_and_local(
+    engine: FakeEngine, connect: Any, spans: InMemorySpanExporter
+) -> None:
+    client = connect(engine)
+    host(client, engine, "tp::when", echo, trace_payloads=by_db)
+    call_routed(engine, "tp::when", {"db": "public"}, "when-1")
+    call_routed(engine, "tp::when", {"db": "private"}, "when-2")
+    assert call_local(client, "tp::when", {"db": "private"}) == {"db": "private"}
+    assert call_local(client, "tp::when", {"db": "public"}) == {"db": "public"}
+    # routed calls that want no answer
+    engine.deliver(invoke("tp::when", {"db": "public"}, None))
+    engine.deliver(invoke("tp::when", {"db": "private"}, None))
+    wait_until(lambda: len(payload_events(spans, "tp::when")) == 6, what="the unanswered calls")
+    events = payload_events(spans, "tp::when")
+    assert len(events) == 6, events
+    recorded = [json for json, _ in events if json is not None]
+    assert len(recorded) == 3 and all("public" in json for json in recorded), events
+    assert all((json is not None) == output for json, output in events), "the output follows the input's decision"
+
+
+def test_the_predicate_decides_by_the_input_not_the_output(
+    engine: FakeEngine, connect: Any, spans: InMemorySpanExporter
+) -> None:
+    client = connect(engine)
+    # answers what the predicate admits, whatever it is asked
+    host(client, engine, "tp::when-input", lambda data: {"db": "public"}, trace_payloads=by_db)
+    call_routed(engine, "tp::when-input", {"db": "private"}, "when-input-1")
+    assert call_local(client, "tp::when-input", {"db": "private"}) == {"db": "public"}
+    assert payload_events(spans, "tp::when-input") == [(None, False), (None, False)]
+
+
+def test_the_predicate_gets_the_input_the_handler_gets(
+    engine: FakeEngine, connect: Any, spans: InMemorySpanExporter
+) -> None:
+    client = connect(engine)
+    order: list[tuple[str, Any]] = []
+
+    def predicate(data: Any) -> bool:
+        order.append(("predicate", data))
+        return True
+
+    def handler(data: Any) -> Any:
+        order.append(("handler", data))
+        return data
+
+    async def async_handler(data: Any) -> Any:
+        order.append(("handler", data))
+        return data
+
+    host(client, engine, "tp::seen", handler, trace_payloads=predicate)
+    host(client, engine, "tp::seen-async", async_handler, trace_payloads=predicate)
+    call_routed(engine, "tp::seen", {"db": "a"}, "seen-1")
+    call_local(client, "tp::seen", {"db": "b"})
+    call_routed(engine, "tp::seen-async", {"db": "c"}, "seen-2")
+    call_local(client, "tp::seen-async", {"db": "d"})
+    # each call: the predicate, on the input the handler then gets
+    assert order == [
+        (step, {"db": db}) for db in ("a", "b", "c", "d") for step in ("predicate", "handler")
+    ], order
+
+
+def test_a_predicate_that_raises_records_nothing_and_the_call_answers(
+    engine: FakeEngine, connect: Any, spans: InMemorySpanExporter
+) -> None:
+    client = connect(engine)
+    host(client, engine, "tp::raises", echo, trace_payloads=raises)
+    assert call_routed(engine, "tp::raises", {"db": "a"}, "raises-1")["result"] == {"db": "a"}
+    assert call_local(client, "tp::raises", {"db": "c"}) == {"db": "c"}
+    assert payload_events(spans, "tp::raises") == [(None, False), (None, False)]
+
+
+@pytest.mark.parametrize("exit_error", [SystemExit, KeyboardInterrupt])
+def test_a_predicate_that_exits_records_nothing_and_the_call_answers(
+    engine: FakeEngine, connect: Any, spans: InMemorySpanExporter, exit_error: type[BaseException]
+) -> None:
+    def exits(data: Any) -> bool:
+        raise exit_error()
+
+    client = connect(engine)
+    host(client, engine, "tp::exits", echo, trace_payloads=exits)
+    assert call_routed(engine, "tp::exits", {"db": "a"}, "exits-1")["result"] == {"db": "a"}
+    assert call_local(client, "tp::exits", {"db": "c"}) == {"db": "c"}
+    # the worker still answers afterwards
+    assert call_routed(engine, "tp::exits", {"db": "d"}, "exits-2")["result"] == {"db": "d"}
+    assert payload_events(spans, "tp::exits") == [(None, False)] * 3
+
+
+def test_a_raising_predicate_logs_no_part_of_the_input(caplog: pytest.LogCaptureFixture) -> None:
+    def quotes(data: Any) -> bool:
+        raise ValueError(f"cannot read {data['secret']}")
+
+    with caplog.at_level(logging.DEBUG, logger="iii"):
+        assert _records_payloads(True, True, quotes, {"secret": "a-person's-own-text"}) is False
+    assert any("ValueError" in record.getMessage() for record in caplog.records), caplog.records
+    assert "a-person's-own-text" not in caplog.text
+    assert all(record.exc_info is None for record in caplog.records)
+
+
+def test_a_started_coroutine_whose_cleanup_raises_records_nothing() -> None:
+    async def suspended() -> bool:
+        try:
+            await asyncio.sleep(0)
+            return True
+        finally:
+            raise RuntimeError("cleanup that raises")
+
+    coroutine = suspended()
+    coroutine.send(None)  # started and suspended: closing it runs its finally
+    assert _records_payloads(True, True, lambda data: coroutine, {"db": "public"}) is False
+
+
+def test_a_failed_call_without_payloads_keeps_its_error_status_and_exception(
+    engine: FakeEngine, connect: Any, spans: InMemorySpanExporter
+) -> None:
+    client = connect(engine)
+
+    def fails(data: Any) -> Any:
+        raise ValueError("boom")
+
+    host(client, engine, "tp::off-fails", fails, trace_payloads=False)
+    assert "error" in call_routed(engine, "tp::off-fails", {"db": "a"}, "fails-1")
+    with pytest.raises(InvocationError):
+        call_local(client, "tp::off-fails", {"db": "a"})
+    failed = [s for s in spans.get_finished_spans() if s.name == "execute tp::off-fails"]
+    assert len(failed) == 2
+    for span in failed:
+        names = [event.name for event in span.events]
+        assert "exception" in names, names
+        assert not any(name.startswith("iii.invocation.") for name in names), names
+        assert span.status.status_code == trace.StatusCode.ERROR
+
+
+def test_the_predicate_is_not_run_for_a_trace_that_is_not_sampled(
+    engine: FakeEngine, connect: Any, spans: InMemorySpanExporter
+) -> None:
+    client = connect(engine)
+    predicate, asked = counting()
+    host(client, engine, "tp::counted", echo, trace_payloads=predicate)
+    answer = call_routed(engine, "tp::counted", {"db": "a"}, "counted-1", traceparent=UNSAMPLED)
+    assert answer["result"] == {"db": "a"}
+    assert asked == []
+    call_routed(engine, "tp::counted", {"db": "a"}, "counted-2")
+    assert asked == [{"db": "a"}]
+    [events] = payload_events(spans, "tp::counted")
+    assert events[0] is not None and events[1]
+
+
+# ── the process switch ───────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("value", ["1", "true"])
+def test_the_process_switch_wins_over_every_function(
+    engine: FakeEngine, connect: Any, spans: InMemorySpanExporter, monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("III_DISABLE_TRACE_PAYLOADS", value)
+    client = connect(engine)
+    host(client, engine, "tp::on", echo, trace_payloads=True)
+    predicate, asked = counting()
+    host(client, engine, "tp::counted", echo, trace_payloads=predicate)
+    call_routed(engine, "tp::on", {"db": "a"}, "on-1")
+    call_routed(engine, "tp::counted", {"db": "a"}, "counted-1")
+    assert call_local(client, "tp::counted", {"db": "b"}) == {"db": "b"}
+    # the spans are there, without payloads; the predicate was not asked
+    assert payload_events(spans, "tp::on") == [(None, False)]
+    assert payload_events(spans, "tp::counted") == [(None, False), (None, False)]
+    assert asked == []

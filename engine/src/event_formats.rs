@@ -116,6 +116,11 @@ pub struct LogEvent {
     /// Instrumentation scope version, or null when the sender gave none
     #[schemars(schema_with = "required_nullable_string")]
     pub instrumentation_scope_version: Option<String>,
+    /// The log store's number for the record, in arrival order (1 for the
+    /// store's first, then one more for each). Events can be missed, so a
+    /// reader catches up with `engine::logs::list`'s `after` from the last
+    /// answer it processed, not from an event
+    pub sequence: u64,
 }
 
 /// The schema of a string field the engine always sends but may send as

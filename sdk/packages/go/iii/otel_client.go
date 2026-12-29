@@ -157,11 +157,12 @@ func (c *Client) stopMetricsReporting() {
 // SDK's handler wrapper does: named "execute <function id>" (the engine already emits
 // the spans of the call's routing), kind INTERNAL, a child of the trace context in ctx, with the
 // redacted input and output recorded as iii.invocation.input / iii.invocation.output
-// events unless III_DISABLE_TRACE_PAYLOADS is set (capped by
+// events unless III_DISABLE_TRACE_PAYLOADS is set or the function's rule (its
+// RegisterFunctionOptions.TracePayloads, nil for none) turns the input down (capped by
 // III_TRACE_PAYLOAD_MAX_BYTES). The returned function ends the span with the call's
 // outcome: OK, or ERROR with an exception event. Without running telemetry both are
 // no-ops and ctx is returned unchanged.
-func (c *Client) startInvocationSpan(ctx context.Context, input json.RawMessage) (context.Context, func(result any, err error)) {
+func (c *Client) startInvocationSpan(ctx context.Context, rule func(json.RawMessage) bool, input json.RawMessage) (context.Context, func(result any, err error)) {
 	sys := c.telemetrySystem()
 	if sys == nil {
 		return ctx, func(any, error) {}
@@ -172,7 +173,8 @@ func (c *Client) startInvocationSpan(ctx context.Context, input json.RawMessage)
 	}
 	ctx, span := sys.Tracer().Start(ctx, "execute "+functionID, trace.WithSpanKind(trace.SpanKindInternal))
 
-	tracePayloads := span.IsRecording() && telemetry.TracePayloadsEnabled()
+	// The rule runs only for a call whose payloads would otherwise be recorded.
+	tracePayloads := span.IsRecording() && telemetry.TracePayloadsEnabled() && admits(rule, input)
 	maxBytes := 0
 	if tracePayloads {
 		maxBytes = telemetry.ResolveMaxBytesFromEnv()
@@ -204,6 +206,20 @@ func (c *Client) startInvocationSpan(ctx context.Context, input json.RawMessage)
 		}
 		span.End()
 	}
+}
+
+// admits reports whether a function's rule admits a call's input to its span: true
+// without a rule; a rule that panics counts as false.
+func admits(rule func(json.RawMessage) bool, input json.RawMessage) (ok bool) {
+	if rule == nil {
+		return true
+	}
+	defer func() {
+		if recover() != nil {
+			ok = false
+		}
+	}()
+	return rule(input)
 }
 
 // invocationErrorMessage is the message of a handler error (Node error.message): an

@@ -438,6 +438,18 @@ pub(crate) fn concrete_versions(compose: &ComposeFile) -> Result<BTreeMap<String
         .collect())
 }
 
+/// The version each lock entry holds, whether or not it still matches its declaration.
+pub(crate) fn locked_versions(compose_path: &Path) -> Result<BTreeMap<String, String>> {
+    Ok(load(&lock_path(compose_path))?
+        .map(|lock| {
+            lock.containers
+                .into_iter()
+                .map(|(key, entry)| (key, entry.resolved.version))
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
 /// Returns package graph ownership recorded beside one compose file.
 pub(crate) fn graphs(compose_path: &Path) -> Result<BTreeMap<String, BTreeSet<String>>> {
     Ok(load(&lock_path(compose_path))?
