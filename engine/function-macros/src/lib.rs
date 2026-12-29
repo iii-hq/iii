@@ -361,6 +361,27 @@ pub fn service(attr: TokenStream, item: TokenStream) -> TokenStream {
                         }
                     };
 
+                    // The engine writes the calling connection's id into an
+                    // object payload only. A struct also decodes from an array,
+                    // field by field, so an array would let the sender fill the
+                    // field that holds that id. A raw `Value` sees what it got.
+                    let refuse_array = if matches!(
+                        input_type_str.as_str(),
+                        "Value" | "serde_json :: Value"
+                    ) {
+                        quote! {}
+                    } else {
+                        quote! {
+                            if input.is_array() {
+                                return FunctionResult::Failure(ErrorBody {
+                                    code: "deserialization_error".into(),
+                                    message: format!("Failed to deserialize input for {}: expected an object, got an array", #id),
+                                    stacktrace: None,
+                                });
+                            }
+                        }
+                    };
+
                     // Generate response_format schema
                     let response_format_expr = match extract_success_type(return_type) {
                         Some(success_ty) => {
@@ -382,6 +403,7 @@ pub fn service(attr: TokenStream, item: TokenStream) -> TokenStream {
                                 let this = this.clone();
 
                                 async move {
+                                    #refuse_array
                                     let parsed: Result<#input_type, _> = serde_json::from_value(input);
                                     let input = match parsed {
                                         Ok(v) => v,
@@ -421,6 +443,7 @@ pub fn service(attr: TokenStream, item: TokenStream) -> TokenStream {
                                 let this = this.clone();
 
                                 async move {
+                                    #refuse_array
                                     let parsed: Result<#input_type, _> = serde_json::from_value(input);
                                     let input = match parsed {
                                         Ok(v) => v,
