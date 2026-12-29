@@ -54,7 +54,8 @@ const PENDING_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const RETENTION_INTERVAL: Duration = Duration::from_secs(60);
 const DELETE_CHUNK: usize = 1000;
 const CAP_HIGH_PERCENT: u64 = 90;
-const CAP_LOW_PERCENT: u64 = 80;
+/// Little below, so that each time only a few make room and nobody waits long.
+const CAP_LOW_PERCENT: u64 = 88;
 /// A larger record is not kept on disk, nor one over this share of the cap.
 const RECORD_MAX_BYTES: u64 = 8 * 1024 * 1024;
 const LARGE_RECORD_DIVISOR: u64 = 16;
@@ -1152,11 +1153,11 @@ impl Writer {
         }
         let cutoff = now_ns().saturating_sub(retention.saturating_mul(1_000_000_000));
         let which = "effective_ns < ?1 ORDER BY effective_ns";
-        let mut deleted = self.delete(store, which, sql(cutoff))?;
-        if deleted > 0 {
-            while deleted == DELETE_CHUNK {
-                deleted = self.delete(store, which, sql(cutoff))?;
-            }
+        while self.delete(store, which, sql(cutoff))? == DELETE_CHUNK {}
+        // A few free pages are for the next records. More than that were
+        // freed by a shorter limit.
+        let (file, used) = self.file_and_used_bytes()?;
+        if file - used > file / 4 {
             reclaim_free_pages(&self.connection)?;
         }
         self.aged = Some((Instant::now(), retention));
@@ -1169,18 +1170,27 @@ impl Writer {
         if physical <= max / 100 * CAP_HIGH_PERCENT {
             return Ok(());
         }
-        // The journal may be most of it.
-        checkpoint_truncate(&self.connection);
-        loop {
-            let excess = self
-                .used_bytes()?
-                .saturating_sub(max / 100 * CAP_LOW_PERCENT);
-            let Some(last) = self.oldest_worth(excess)? else {
-                break;
-            };
-            self.delete(store, "sequence <= ?1 ORDER BY sequence", last)?;
+        let (file, used) = self.file_and_used_bytes()?;
+        if physical.saturating_sub(file) > max / 20 {
+            // The journal, after a burst or while a reader held it.
+            checkpoint_truncate(&self.connection);
         }
-        reclaim_free_pages(&self.connection)
+        if used > max / 100 * CAP_HIGH_PERCENT {
+            loop {
+                let (_, used) = self.file_and_used_bytes()?;
+                let excess = used.saturating_sub(max / 100 * CAP_LOW_PERCENT);
+                let Some(last) = self.oldest_worth(excess)? else {
+                    break;
+                };
+                self.delete(store, "sequence <= ?1 ORDER BY sequence", last)?;
+            }
+        }
+        // Free pages stay in the file for the next records, unless the limit
+        // became lower: giving them back moves the newest ones into the holes.
+        if directory_size(&store.directory).unwrap_or(0) > max {
+            reclaim_free_pages(&self.connection)?;
+        }
+        Ok(())
     }
 
     /// The last of the oldest records that take `bytes` together, or of one
@@ -1200,13 +1210,15 @@ impl Writer {
         Ok(last)
     }
 
-    fn used_bytes(&self) -> rusqlite::Result<u64> {
+    fn file_and_used_bytes(&self) -> rusqlite::Result<(u64, u64)> {
         let number = |pragma: &str| -> rusqlite::Result<u64> {
             self.connection
                 .query_row(&format!("PRAGMA {pragma}"), [], |row| row.get::<_, i64>(0))
                 .map(|value| value as u64)
         };
-        Ok((number("page_count")? - number("freelist_count")?) * number("page_size")?)
+        let page = number("page_size")?;
+        let pages = number("page_count")?;
+        Ok((pages * page, (pages - number("freelist_count")?) * page))
     }
 }
 
@@ -1762,6 +1774,7 @@ mod tests {
         let (memory, archive) = start(directory.path(), 1000);
         let text = "a line of about the length one has, with some detail. ".repeat(6);
         let written = Instant::now();
+        let mut longest = Duration::ZERO;
         const RECORDS: u64 = 1_500_000;
         for index in 0..RECORDS {
             let mut log = log(&text, now_ns());
@@ -1770,11 +1783,16 @@ mod tests {
             log.attributes.insert("order".to_string(), json!(index));
             memory.store(log);
             if index % 2000 == 0 {
+                let started = Instant::now();
                 archive.flush().unwrap();
+                longest = longest.max(started.elapsed());
             }
         }
         archive.flush().unwrap();
-        println!("{RECORDS} records written in {:?}", written.elapsed());
+        println!(
+            "{RECORDS} records written in {:?}, 2000 of them in {longest:?} at most",
+            written.elapsed()
+        );
 
         let trace = format!("{:032x}", (RECORDS - 5000) / 10);
         let order = [vec!["order".to_string(), (RECORDS - 5000).to_string()]];

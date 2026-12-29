@@ -122,7 +122,7 @@ engine restart. Memory-backed stores are unaffected.
 | `trace_storage.max_attribute_bytes` | number | Cap on one attribute value (span, event or link) at ingest. Longer values are cut on a char boundary and end in `…[truncated N bytes]`; a cut `iii.payload.json` also sets `iii.payload.truncated`. `0` disables. Defaults to `65536`. |
 | `log_storage.enabled`       | boolean     | Persist stored logs to SQLite (`logs.sqlite3`). Defaults to `true` for new installations; a configuration without a `log_storage` block keeps logs in memory only. |
 | `log_storage.directory`     | string      | Directory for the archive and its WAL sidecars, used by one engine at a time. Defaults to `./data/observability/logs`. |
-| `log_storage.max_disk_bytes` | number     | Limit for that directory; at 90% the oldest logs are deleted down to 80%. Defaults to `1073741824` (1 GiB), minimum 64 MiB. |
+| `log_storage.max_disk_bytes` | number     | Limit for that directory. From 90% on, the oldest logs make room for new ones. Defaults to `1073741824` (1 GiB), minimum 64 MiB. |
 | `log_storage.retention_seconds` | number  | Age limit for archived logs; `0` disables it. Defaults to `2592000` (30 days). |
 
 ### OTLP Transport
