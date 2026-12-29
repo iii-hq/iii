@@ -138,7 +138,7 @@ pub async fn spawn_sealed_listener(
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<SocketAddr> {
     let bound = bind_sealed_listener(engine, address, shutdown_rx).await;
-    let line = iii_compose::fx::seal::ENGINE_SEALED_LISTENER_LINE;
+    let line = iii_compose_base::ENGINE_SEALED_LISTENER_LINE;
     match &bound {
         Ok(_) => eprintln!("{line} accepting"),
         Err(err) if err.is::<SealedListenerInUse>() => {}
@@ -178,7 +178,7 @@ async fn bind_sealed_listener(
     });
     engine.fx_seal.set_listener(local);
     tracing::info!(address = %local, "Sealed worker listener accepting");
-    tokio::spawn(async move {
+    iii_compose_base::task::spawn(async move {
         let shutdown = async move {
             while shutdown_rx.changed().await.is_ok() {
                 if *shutdown_rx.borrow() {

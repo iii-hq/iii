@@ -264,6 +264,7 @@ impl InvocationCtx {
 
     /// Runs `fut` (an invocation's handler) with `ctx` as the current context.
     pub async fn scope<F: std::future::Future>(ctx: Arc<InvocationCtx>, fut: F) -> F::Output {
+        iii_engine_observability::set_observe_depth(Self::current_depth);
         CURRENT.scope(ctx, fut).await
     }
 }
@@ -349,5 +350,34 @@ mod tests {
         .await;
         assert_eq!(depth, Some(0));
         assert!(InvocationCtx::current().is_none());
+    }
+
+    /// An engine log event emitted inside an invocation at depth 2 is stored
+    /// at depth 2.
+    #[test]
+    fn events_inside_an_invocation_carry_its_depth() {
+        use iii_engine_observability::{logs_layer::OtelLogsLayer, otel::InMemoryLogStorage};
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let storage = Arc::new(InMemoryLogStorage::new(100));
+        let layer = OtelLogsLayer::new(storage.clone(), "test-service".to_string());
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(InvocationCtx::scope(
+                    Arc::new(InvocationCtx::engine_internal_at(2)),
+                    async { tracing::info!("deep event") },
+                ));
+            tracing::info!("shallow event");
+        });
+        let (_, logs) = storage.get_logs_filtered(None, None, None, None, None, None, None, None);
+        let depth_of = |body: &str| {
+            logs.iter()
+                .find(|log| log.body == body)
+                .map(|log| log.observe_depth)
+        };
+        assert_eq!(depth_of("deep event"), Some(2));
+        assert_eq!(depth_of("shallow event"), Some(0));
     }
 }

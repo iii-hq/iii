@@ -280,7 +280,7 @@ impl BreachBook {
             return Err("the test refuses the write".into());
         }
         let bytes = serde_json::to_vec_pretty(table).map_err(|error| error.to_string())?;
-        iii_compose::engine_update::record::write_atomically_with_mode(path, &bytes, Some(0o600))
+        iii_compose_base::file::write_atomically(path, &bytes, Some(0o600))
             .map_err(|error| error.to_string())?;
         #[cfg(test)]
         if self

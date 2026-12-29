@@ -1230,7 +1230,7 @@ impl Engine {
     /// while the run may still be live. Ends with the run.
     fn watch_seal(&self, bond: Arc<SealBond>, first: Instant) {
         let engine = self.clone();
-        tokio::spawn(async move {
+        iii_compose_base::task::spawn(async move {
             let mut at = first;
             loop {
                 tokio::time::sleep_until(at).await;

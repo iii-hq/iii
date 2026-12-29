@@ -528,7 +528,7 @@ impl ConfigurationAdapter for FsAdapter {
         // Debounce loop: drains every queued raw event in a 500ms window
         // and then diffs the directory snapshot against the cache, emitting
         // one ExternalChange per id that actually changed.
-        tokio::spawn(async move {
+        iii_compose_base::task::spawn(async move {
             while let Some(()) = raw_rx.recv().await {
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 while raw_rx.try_recv().is_ok() {}

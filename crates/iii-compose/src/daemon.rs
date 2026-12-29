@@ -3781,7 +3781,7 @@ impl Daemon {
     fn supervise(daemon: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let weak = Arc::downgrade(daemon);
         let shutdown = daemon.shutdown.signal();
-        tokio::spawn(async move {
+        iii_compose_base::task::spawn(async move {
             let mut was_connected = true;
             loop {
                 if shutdown

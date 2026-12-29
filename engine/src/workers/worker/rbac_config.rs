@@ -100,42 +100,25 @@ impl WildcardPattern {
     }
 }
 
+/// `*` stands for any text. The parts between the stars are found in order,
+/// each at its first place after the one before; a part before the first star
+/// starts `value`, and one after the last ends it.
 fn wildcard_match(pattern: &str, value: &str) -> bool {
-    if pattern == "*" {
-        return true;
-    }
-
-    let parts: Vec<&str> = pattern.split('*').collect();
-
-    if parts.len() == 1 {
+    let Some((first, rest)) = pattern.split_once('*') else {
         return pattern == value;
-    }
-
-    let mut pos = 0;
-
-    for (i, part) in parts.iter().enumerate() {
-        if part.is_empty() {
-            continue;
-        }
-
-        if let Some(found) = value[pos..].find(part) {
-            if i == 0 && found != 0 {
-                return false;
-            }
-            pos += found + part.len();
-        } else {
-            return false;
-        }
-    }
-
-    if let Some(last) = parts.last()
-        && !last.is_empty()
-        && !value.ends_with(last)
-    {
+    };
+    let Some(mut left) = value.strip_prefix(first) else {
         return false;
+    };
+    let mut last = rest;
+    for part in rest.split('*') {
+        last = part;
+        match left.find(part) {
+            Some(at) => left = &left[at + part.len()..],
+            None => return false,
+        }
     }
-
-    true
+    value.ends_with(last)
 }
 
 #[derive(Debug, Clone)]
@@ -277,22 +260,18 @@ impl Serialize for FunctionFilter {
     }
 }
 
-fn parse_match_pattern(s: &str) -> Option<String> {
-    let trimmed = s.trim();
-    if trimmed.starts_with("match(\"") && trimmed.ends_with("\")")
-        || trimmed.starts_with("match('") && trimmed.ends_with("')")
-    {
-        Some(trimmed[7..trimmed.len() - 2].to_string())
-    } else {
-        None
-    }
+fn parse_match_pattern(s: &str) -> Option<&str> {
+    let inner = s.trim().strip_prefix("match(")?.strip_suffix(')')?;
+    ['"', '\'']
+        .into_iter()
+        .find_map(|quote| inner.strip_prefix(quote)?.strip_suffix(quote))
 }
 
 fn parse_metadata_value(value: Value) -> MetadataValue {
     if let Some(s) = value.as_str()
         && let Some(pattern) = parse_match_pattern(s)
     {
-        return MetadataValue::Wildcard(WildcardPattern::new(&pattern));
+        return MetadataValue::Wildcard(WildcardPattern::new(pattern));
     }
     MetadataValue::Exact(value)
 }
@@ -317,7 +296,7 @@ impl<'de> Deserialize<'de> for FunctionFilter {
             {
                 if let Some(pattern) = parse_match_pattern(v) {
                     Ok(FunctionFilter {
-                        matcher: FilterMatcher::Match(WildcardPattern::new(&pattern)),
+                        matcher: FilterMatcher::Match(WildcardPattern::new(pattern)),
                         namespace: None,
                     })
                 } else {
@@ -449,8 +428,8 @@ fn grant_matches(grant: &str, function_id: &str) -> bool {
     // Unwrap first, so `match("svc::get")` — wrapped and with no wildcard in it
     // — is compared as the id it names rather than as the literal it is written
     // as. A grant that never matches anything is worse than a rejected one.
-    let raw = parse_match_pattern(grant).unwrap_or_else(|| grant.to_string());
-    raw == function_id || (raw.contains('*') && WildcardPattern::new(&raw).matches(function_id))
+    // Without a star, a pattern matches the id it is.
+    wildcard_match(parse_match_pattern(grant).unwrap_or(grant), function_id)
 }
 
 /// Every input here is namespace-aware except the denials, and that is
@@ -642,12 +621,9 @@ mod tests {
     fn parse_match_pattern_valid() {
         assert_eq!(
             parse_match_pattern("match(\"engine::*\")"),
-            Some("engine::*".to_string())
+            Some("engine::*")
         );
-        assert_eq!(
-            parse_match_pattern("match('engine::*')"),
-            Some("engine::*".to_string())
-        );
+        assert_eq!(parse_match_pattern("match('engine::*')"), Some("engine::*"));
     }
 
     #[test]
@@ -1312,5 +1288,35 @@ mod tests {
                 id
             );
         }
+    }
+
+    #[test]
+    fn wildcards_match_parts_in_order_and_hold_both_ends() {
+        for (pattern, value, matches) in [
+            ("*", "", true),
+            ("svc", "svc", true),
+            ("svc", "svc::a", false),
+            ("svc::*", "svc::", true),
+            ("svc::*", "a::svc::b", false),
+            ("*::list", "a::list::b", false),
+            ("*::list", "a::list::b::list", true),
+            ("a*b*c", "aXbYc", true),
+            ("a*b*c", "aXcYb", false),
+            ("ab*ba", "aba", false),
+            ("**é*", "né", true),
+        ] {
+            assert_eq!(wildcard_match(pattern, value), matches, "{pattern} {value}");
+        }
+    }
+
+    /// A lone quote is not a wrapped pattern, and reading it must not panic:
+    /// an auth function's grants reach this code as it wrote them.
+    #[test]
+    fn a_match_with_one_quote_is_not_a_pattern() {
+        for broken in ["match(\")", "match(')", "match(\"')", "match()"] {
+            assert_eq!(parse_match_pattern(broken), None, "{broken}");
+            assert!(!grant_matches(broken, "svc::a"));
+        }
+        assert_eq!(parse_match_pattern(" match(\"\") "), Some(""));
     }
 }

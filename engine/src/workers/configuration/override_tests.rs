@@ -241,7 +241,7 @@ async fn an_override_hides_the_stored_value_after_each_change_of_the_entry() {
     setup.assert_reads(run, of_run(9), "a lost control").await;
 }
 
-/// The same rules as at the start: `iii_compose::configuration::merge`.
+/// The same rules as at the start: `iii_compose_base::configuration::merge`.
 #[tokio::test]
 async fn the_override_wins_whatever_the_shape_of_the_stored_value() {
     let key = |key: &str| json!({"adapter": {"name": "redis", "config": {"key": key}}});

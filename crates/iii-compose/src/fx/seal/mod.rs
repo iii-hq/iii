@@ -70,7 +70,7 @@ pub use left_out::LeftOut;
 pub const ENGINE_EXIT_SEALED_PORT_IN_USE: i32 = 75;
 /// The start of the stderr line a managed engine writes when its sealed listener step ends
 /// without a port race: `accepting`, or `unavailable` when the engine seals no worker.
-pub const ENGINE_SEALED_LISTENER_LINE: &str = "iii-fx-sealed-listener:";
+pub use iii_compose_base::ENGINE_SEALED_LISTENER_LINE;
 
 use self::address::{Origin, Values};
 use self::interface::{Claim, Want};

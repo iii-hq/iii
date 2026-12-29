@@ -57,7 +57,7 @@ impl StreamSocketManager {
             self.engine.clone(),
         );
 
-        let writer = tokio::spawn(async move {
+        let writer = iii_compose_base::task::spawn(async move {
             while let Some(outbound) = rx.recv().await {
                 let send_result = match outbound {
                     StreamOutbound::Stream(msg) => match serde_json::to_string(&msg) {

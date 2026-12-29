@@ -162,7 +162,7 @@ fn spawn_supervised_inner(
     }
 
     let (tx, exit) = watch::channel(None);
-    tokio::spawn(async move {
+    iii_compose_base::task::spawn(async move {
         let status = child.wait().await;
         let _ = tx.send(Some(status.unwrap_or_else(|_| exited_unknown())));
     });
@@ -203,7 +203,7 @@ fn kill_and_reap(mut child: tokio::process::Child, setup_error: std::io::Error) 
         Ok(())
     });
 
-    tokio::spawn(async move {
+    iii_compose_base::task::spawn(async move {
         if let Err(error) = child.wait().await {
             crate::report::line(&format!(
                 "[compose] could not reap process {} after supervision setup failed: {error}",

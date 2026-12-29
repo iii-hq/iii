@@ -451,7 +451,7 @@ mod tests {
                     kv.push(arg.clone());
                 }
             }
-            let payload = crate::cli_call_payload::parse(&kv, json.as_deref()).unwrap();
+            let payload = iii_cli::cli_call::payload::parse(&kv, json.as_deref()).unwrap();
             let input: FxClearBreachInput = serde_json::from_value(payload.clone())
                 .unwrap_or_else(|error| panic!("{change}: {payload} ({error})"));
             assert_eq!(

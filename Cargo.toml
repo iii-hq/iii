@@ -2,6 +2,10 @@
 resolver = "2"
 members = [
   "engine",
+  "engine/lib",
+  "engine/base",
+  "engine/observability",
+  "engine/cli",
   "engine/function-macros",
   "sdk/packages/rust/iii",
   "sdk/packages/rust/macros",
@@ -10,6 +14,7 @@ members = [
   "sdk/packages/rust/helpers",
   "crates/iii-clap-docs",
   "crates/iii-compose",
+  "crates/iii-compose-base",
   "crates/iii-registry",
   "crates/iii-filter",
   "crates/iii-fx-coverage",
@@ -65,8 +70,35 @@ serial_test = "3"
 [workspace.metadata.cargo-shear]
 ignored = ["iii-observability"]
 
+# Line tables only: panics and backtraces still name the file and line, and a
+# rebuild writes and links far less. Dependencies carry no debug info. For a
+# debugger that shows variables, build with `--profile debugging`.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.debugging]
+inherits = "dev"
+debug = true
+
+[profile.debugging.package."*"]
+debug = true
+
 [profile.release]
 strip = true
 lto = true
 codegen-units = 1
 opt-level = 2
+
+# Release code for local work: optimized like `release`, without the link-time
+# optimization that makes a full rebuild of the engine the price of each edit.
+# `cargo run --profile release-dev`. Never shipped: it answers up to a tenth
+# fewer calls per second.
+[profile.release-dev]
+inherits = "release"
+strip = false
+lto = false
+codegen-units = 16
+incremental = true

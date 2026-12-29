@@ -67,7 +67,7 @@ impl HeapMaintenance {
     pub(crate) fn start() -> Self {
         let (shutdown, rx) = tokio::sync::watch::channel(false);
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
-        let task = Some(tokio::spawn(run_maintenance(
+        let task = Some(iii_compose_base::task::spawn(run_maintenance(
             rx,
             std::time::Duration::from_secs(60),
             std::sync::Arc::new(|| {

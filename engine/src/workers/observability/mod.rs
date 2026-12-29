@@ -4,18 +4,21 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
+pub mod alerts;
 pub mod configuration;
-pub(crate) mod lag;
-pub mod logs_layer;
-pub mod metrics;
-pub mod otel;
-pub(crate) mod otlp_exporter;
-pub(crate) mod redaction;
-mod sampler;
-pub(crate) mod trace_store;
 pub(crate) mod ui;
 
-pub mod config;
+pub(crate) use iii_engine_observability::{InvocationsView, lag, trace_store};
+pub use iii_engine_observability::{config, logs_layer, otel};
+
+/// The metrics of the engine, and the alerts over them.
+pub mod metrics {
+    pub use super::alerts::{
+        AlertEvent, AlertManager, AlertState, get_alert_manager, init_alert_manager,
+        init_alert_manager_with_engine,
+    };
+    pub use iii_engine_observability::metrics::*;
+}
 
 use std::{
     collections::{HashMap, HashSet},
@@ -322,16 +325,6 @@ pub struct EngineMetricsView {
     pub invocations: InvocationsView,
     pub workers: WorkersView,
     pub performance: PerformanceView,
-}
-
-#[derive(Debug, Clone, Serialize, JsonSchema)]
-pub struct InvocationsView {
-    pub total: u64,
-    pub success: u64,
-    pub error: u64,
-    pub deferred: u64,
-    /// Per-function invocation counts.
-    pub by_function: HashMap<String, u64>,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -1852,7 +1845,7 @@ impl ObservabilityWorker {
 
         let engine = self.engine.clone();
 
-        tokio::spawn(async move {
+        iii_compose_base::task::spawn(async move {
             tracing::debug!("[ObservabilityWorker] Log subscriber started");
             let mut lag = lag::LagReport::default();
             loop {
@@ -1936,7 +1929,7 @@ impl ObservabilityWorker {
             return;
         };
 
-        tokio::spawn(async move {
+        iii_compose_base::task::spawn(async move {
             let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(60));
             loop {
                 tokio::select! {
@@ -2056,7 +2049,7 @@ impl ObservabilityWorker {
         {
             let mut stop_rx = stop_rx;
             let mut worker_rx = worker_shutdown_rx;
-            tokio::spawn(async move {
+            iii_compose_base::task::spawn(async move {
                 loop {
                     tokio::select! {
                         result = stop_rx.changed() => {
@@ -4134,7 +4127,7 @@ impl Worker for ObservabilityWorker {
         // appear rather than checking once — OTEL pipeline init has no
         // ordering guarantee with worker startup, and a one-shot check that
         // lost that race would disable the source for the life of the process.
-        tokio::spawn(ObservabilityWorker::run_span_subscriber(
+        iii_compose_base::task::spawn(ObservabilityWorker::run_span_subscriber(
             self.engine.clone(),
             shutdown_rx.clone(),
             otel::get_span_storage,
@@ -4146,7 +4139,7 @@ impl Worker for ObservabilityWorker {
         // when durable storage is disabled. The archive is looked up per tick,
         // not captured: the SWAP tier of apply_config can replace it live.
         let mut archive_shutdown_rx = shutdown_rx.clone();
-        tokio::spawn(async move {
+        iii_compose_base::task::spawn(async move {
             let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(60));
             loop {
                 tokio::select! {
@@ -4187,7 +4180,7 @@ impl Worker for ObservabilityWorker {
         if let Some(storage) = metrics::get_metric_storage() {
             let mut shutdown_rx = shutdown_rx.clone();
 
-            tokio::spawn(async move {
+            iii_compose_base::task::spawn(async move {
                 let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(60));
                 loop {
                     tokio::select! {
@@ -4218,7 +4211,7 @@ impl Worker for ObservabilityWorker {
         {
             let mut shutdown_rx = shutdown_rx.clone();
 
-            tokio::spawn(async move {
+            iii_compose_base::task::spawn(async move {
                 let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(10));
                 loop {
                     tokio::select! {

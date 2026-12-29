@@ -127,7 +127,7 @@ impl Fixture {
 
     async fn trigger(&mut self, payload: Value) {
         let engine = self.engine.clone();
-        let source = tokio::spawn(async move {
+        let source = iii_compose_base::task::spawn(async move {
             engine
                 .call(crate::engine::Cause::unknown(), SOURCE, payload)
                 .await
@@ -147,7 +147,7 @@ impl Fixture {
     ) -> tokio::task::JoinHandle<Result<Option<Value>, ErrorBody>> {
         let engine = self.engine.clone();
         let host = self.host.clone();
-        tokio::spawn(async move {
+        iii_compose_base::task::spawn(async move {
             engine
                 .observers
                 .observer_call(
@@ -215,7 +215,7 @@ impl Fixture {
             .take_generation(&delivery, execution.generation)
             .unwrap();
         self.engine.observers.refused_send(delivery, size, limit);
-        pending.sender.send(Completion::from(Err(error))).unwrap();
+        pending.complete(Completion::from(Err(error)));
         delivery
     }
 }

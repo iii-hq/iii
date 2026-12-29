@@ -150,7 +150,7 @@ pnpm install
 pnpm build
 
 # Build Rust workspace (engine + SDK)
-cargo build --release
+cargo build --profile release-dev
 
 # Install the pre-commit hook (runs `cargo fmt --check` before each commit
 # so that CI's format gate never bites mid-PR). Optional but recommended.

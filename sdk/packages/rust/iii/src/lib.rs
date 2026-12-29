@@ -25,6 +25,7 @@ mod reporter;
 pub mod stream_provider;
 mod streams;
 pub mod structs;
+mod thread_safe;
 mod transport;
 pub mod types;
 

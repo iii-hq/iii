@@ -225,7 +225,7 @@ impl ConfigurationWorker {
         let yaml = |value: Value| serde_yaml::to_value(value).ok();
         yaml(value)
             .zip(yaml(config_override.0))
-            .map(|(base, over)| iii_compose::configuration::merge(base, over))
+            .map(|(base, over)| iii_compose_base::configuration::merge(base, over))
             .and_then(|merged| serde_json::to_value(merged).ok())
             .ok_or_else(override_mismatch)
     }

@@ -22,6 +22,7 @@ use uuid::Uuid;
 
 use crate::invocation::encoded::EncodedJson;
 use crate::protocol::*;
+use crate::worker_connections::WorkerConnection;
 use crate::workers::worker::rbac_session::Session;
 
 pub enum FunctionResult<T, E> {
@@ -44,6 +45,15 @@ pub type EncodedHandlerFn = dyn Fn(Option<Uuid>, EncodedJson, Option<Arc<Session
     + Send
     + Sync;
 
+/// A function's handler that takes its input encoded.
+pub struct EncodedHandler {
+    pub(crate) run: Box<EncodedHandlerFn>,
+    /// The connection the handler sends each call to, when it does nothing
+    /// else with one that has no fx limits: such a call can skip the handler
+    /// (see [`crate::invocation::InvocationHandler::forward`]).
+    pub(crate) forward_to: Option<WorkerConnection>,
+}
+
 #[derive(Clone)]
 pub struct Function {
     pub handler: Arc<HandlerFn>,
@@ -51,7 +61,7 @@ pub struct Function {
     /// input on as JSON text (a worker connection): the activations of one
     /// observed event share its encoded payloads instead of each copying
     /// and encoding them.
-    pub encoded_handler: Option<Arc<EncodedHandlerFn>>,
+    pub encoded_handler: Option<Arc<EncodedHandler>>,
     pub _function_id: String,
     pub _description: Option<String>,
     pub request_format: Option<Value>,
@@ -104,6 +114,11 @@ pub trait FunctionHandler {
     /// rather than decoding it.
     fn takes_encoded(&self) -> bool {
         false
+    }
+
+    /// See [`EncodedHandler::forward_to`].
+    fn forward_to(&self) -> Option<WorkerConnection> {
+        None
     }
 
     /// [`Self::handle_function`] with the input already encoded as JSON. By
@@ -488,7 +503,7 @@ impl FunctionsRegistry {
         &self,
         namespace: &str,
         function_id: &str,
-    ) -> Option<(Arc<HandlerFn>, Option<Arc<EncodedHandlerFn>>)> {
+    ) -> Option<(Arc<HandlerFn>, Option<Arc<EncodedHandler>>)> {
         self.with_function(namespace, function_id, |function| {
             function.map(|function| {
                 (

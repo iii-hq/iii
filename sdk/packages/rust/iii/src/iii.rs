@@ -2591,6 +2591,50 @@ pub(crate) struct IIIInner {
     marker: Mutex<Option<crate::process_marker::Marker>>,
 }
 
+crate::thread_safe::thread_safe!(IIIInner {
+    address,
+    outbound,
+    spare_capacity_budget,
+    receiver,
+    running,
+    started,
+    pending,
+    functions,
+    hooks,
+    worker_metadata,
+    interface,
+    fx,
+    connection_state,
+    fatal_error,
+    connection_thread,
+    headers,
+    otel_config,
+    timings,
+    worker_id,
+    reattach_token,
+    identity_mode,
+    registration_changed,
+    registration_replies,
+    observers,
+    engine_features,
+    hello_epoch,
+    hello_frames,
+    engine_observe_last,
+    legacy_on_warned,
+    engine_observe_capture,
+    observe_support,
+    warned_unsupported,
+    connection_epoch,
+    engine_fx_context,
+    engine_function_policy,
+    engine_publication,
+    identity,
+    reporter,
+    hook_timeout_ms,
+    held_frames,
+    marker,
+});
+
 /// WebSocket client for communication with the III Engine.
 ///
 /// Create with [`register_worker`](crate::register_worker).
@@ -3506,7 +3550,12 @@ impl IIIClient {
         let request = request.into();
         let deadline = tokio::time::Instant::now()
             + Duration::from_millis(request.request.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS));
-        self.call_until(request, deadline).await
+        // Boxed, and so of a type without the steps of a call in it: they are
+        // some 30 futures one in another, and the compiler proved each `Send`
+        // again in every function that calls.
+        let call: std::pin::Pin<Box<dyn Future<Output = Result<Value, Error>> + Send + '_>> =
+            Box::pin(self.call_until(request, deadline));
+        call.await
     }
 
     pub(crate) async fn call_until(

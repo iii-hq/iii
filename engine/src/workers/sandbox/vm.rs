@@ -85,7 +85,7 @@ pub const TIMED_OUT: &str = "TIMED_OUT";
 /// The build's caller left before it ended.
 pub const OPERATION_CANCELLED: &str = "OPERATION_CANCELLED";
 /// The VM exited with another code than 0, or on a signal.
-pub const WORKER_EXITED: &str = "WORKER_EXITED";
+pub use iii_engine_base::WORKER_EXITED;
 
 fn failure(code: &str, message: impl Into<String>) -> ErrorBody {
     ErrorBody {
@@ -437,7 +437,7 @@ impl Capture {
             return None;
         };
         let sinks = sinks.clone();
-        let task = tokio::spawn(async move {
+        let task = iii_compose_base::task::spawn(async move {
             let mut last = None;
             while let Some(item) = records.recv().await {
                 match item {

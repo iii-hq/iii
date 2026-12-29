@@ -17,7 +17,7 @@ use uuid::Uuid;
 use crate::telemetry::SpanExt;
 
 use crate::{
-    function::{EncodedHandlerFn, Function, FunctionResult, HandlerFn},
+    function::{EncodedHandler, Function, FunctionResult, HandlerFn},
     observer::{HostDelivery, InvocationCtx, ObserverRegistry},
     protocol::ErrorBody,
     worker_connections::WorkerConnection,
@@ -27,11 +27,14 @@ use crate::{
 
 pub mod auth;
 pub mod encoded;
+mod forward;
+pub(crate) use forward::Forward;
+pub use forward::ReplyTo;
 pub mod http_function;
 pub mod http_invoker;
 pub mod method;
 pub mod signature;
-pub mod url_validator;
+pub use iii_engine_base::url_validator;
 
 // Keep the handler snapshot until its callback returns, and transfer the payload
 // to it even when dispatch subsequently waits for a deferred worker response.
@@ -56,7 +59,7 @@ pub(crate) enum Dispatch {
     /// with the input already encoded: an observer activation's argument,
     /// which shares the event's encoded payloads with its other activations.
     Encoded {
-        handler: Arc<EncodedHandlerFn>,
+        handler: Arc<EncodedHandler>,
         /// The publication identity of this encoded handler, resolved alongside it.
         registration: Arc<HandlerFn>,
         body: encoded::EncodedJson,
@@ -93,7 +96,7 @@ pub struct Invocation {
     pub id: Uuid,
     pub function_id: String,
     pub worker_id: Option<Uuid>,
-    pub sender: oneshot::Sender<Completion>,
+    pub reply: ReplyTo,
     /// W3C traceparent for distributed tracing context
     pub traceparent: Option<String>,
     /// W3C baggage for cross-cutting context propagation
@@ -234,6 +237,20 @@ impl InvocationHandler {
         crate::workers::observability::metrics::get_metrics_accumulator()
     }
 
+    /// A call sent to a worker, which answers it later.
+    fn record_deferred(&self, function_id: &str, duration: f64) {
+        let metrics = get_engine_metrics();
+        let attributes = [
+            KeyValue::new("function_id", function_id.to_string()),
+            KeyValue::new("status", "deferred"),
+        ];
+        metrics.invocations_total.add(1, &attributes);
+        metrics.invocation_duration.record(duration, &attributes);
+        // The accumulator for readable metrics.
+        self.metrics_accumulator()
+            .record_invocation(function_id, InvocationOutcome::Deferred);
+    }
+
     pub(crate) fn set_observers(&self, observers: Arc<ObserverRegistry>) {
         let _ = self.observers.set(observers);
     }
@@ -323,7 +340,7 @@ impl InvocationHandler {
         if let Some(invocation) = self.take_if(invocation_id, |p| {
             generation.is_none_or(|g| g == p.generation)
         }) {
-            let _ = invocation.sender.send(Completion::from(Err(ErrorBody {
+            invocation.complete(Completion::from(Err(ErrorBody {
                 code: "invocation_stopped".into(),
                 message: "Invocation stopped".into(),
                 stacktrace: None,
@@ -669,7 +686,7 @@ impl InvocationHandler {
                 id: invocation_id,
                 function_id: function_id.clone(),
                 worker_id,
-                sender,
+                reply: ReplyTo::Waiting(sender),
                 traceparent,
                 baggage,
             });
@@ -720,7 +737,7 @@ impl InvocationHandler {
                         metadata,
                     ))
                 }
-                Dispatch::Encoded { handler, body, .. } => futures::future::Either::Right(handler(
+                Dispatch::Encoded { handler, body, .. } => futures::future::Either::Right((handler.run)(
                     Some(invocation_id),
                     body,
                     session,
@@ -825,18 +842,7 @@ impl InvocationHandler {
                     tracing::debug!(invocation_id = %invocation_id, function_id = %function_id, "Function deferred");
 
                     // Drop metric attributes before waiting for the worker response.
-                    {
-                        let attributes = [
-                            KeyValue::new("function_id", function_id.clone()),
-                            KeyValue::new("status", "deferred"),
-                        ];
-                        metrics.invocations_total.add(1, &attributes);
-                        metrics.invocation_duration.record(duration, &attributes);
-                    }
-
-                    // Update accumulator for readable metrics
-                    let acc = self.metrics_accumulator();
-                    acc.record_invocation(&function_id, InvocationOutcome::Deferred);
+                    self.record_deferred(&function_id, duration);
 
                     receiver.await.map(|completion| {
                         delivered = completion.delivered;
@@ -943,7 +949,7 @@ mod tests {
                     id: delivery,
                     function_id: "test::source".into(),
                     worker_id: Some(worker),
-                    sender,
+                    reply: ReplyTo::Waiting(sender),
                     traceparent: None,
                     baggage: None,
                 },
@@ -1114,7 +1120,7 @@ mod tests {
             id,
             function_id: "test_fn".to_string(),
             worker_id: None,
-            sender,
+            reply: ReplyTo::Waiting(sender),
             traceparent: None,
             baggage: None,
         };
@@ -1140,7 +1146,7 @@ mod tests {
             id,
             function_id: "test_fn".to_string(),
             worker_id: None,
-            sender,
+            reply: ReplyTo::Waiting(sender),
             traceparent: None,
             baggage: None,
         };
@@ -1176,7 +1182,7 @@ mod tests {
                 id,
                 function_id: "orders::create".to_string(),
                 worker_id: None,
-                sender,
+                reply: ReplyTo::Waiting(sender),
                 traceparent: None,
                 baggage: None,
             },
@@ -1236,7 +1242,7 @@ mod tests {
                 id: id1,
                 function_id: "fn1".to_string(),
                 worker_id: None,
-                sender: sender1,
+                reply: ReplyTo::Waiting(sender1),
                 traceparent: None,
                 baggage: None,
             },
@@ -1251,7 +1257,7 @@ mod tests {
                 id: id2,
                 function_id: "fn2".to_string(),
                 worker_id: Some(Uuid::new_v4()),
-                sender: sender2,
+                reply: ReplyTo::Waiting(sender2),
                 traceparent: Some("00-trace-id".to_string()),
                 baggage: Some("key=value".to_string()),
             },

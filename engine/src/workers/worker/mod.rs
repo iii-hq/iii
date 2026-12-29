@@ -66,7 +66,7 @@ pub(crate) const MAX_JSON_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 /// grows the buffer to fit; it is read in pieces of this size.
 pub(crate) const WS_READ_BUFFER_BYTES: usize = 8 * 1024;
 
-pub const DEFAULT_PORT: u16 = 49134;
+pub use iii_engine_base::DEFAULT_PORT;
 
 /// First SDK release that receives [`MAX_JSON_MESSAGE_BYTES`].
 const LARGE_MESSAGE_SDK_RELEASE: [u64; 3] = [0, 24, 5];
@@ -373,12 +373,12 @@ impl Worker for WorkerManager {
         let marker = listener
             .local_addr()
             .ok()
-            .and_then(|local| iii_compose::ps::announce_engine(&format!("ws://{local}")));
+            .and_then(|local| iii_compose_base::running::announce_engine(&format!("ws://{local}")));
 
         let app = worker_router(state);
 
         let handshake_timeout = Duration::from_millis(config.handshake_timeout_ms);
-        let handle = tokio::spawn(async move {
+        let handle = iii_compose_base::task::spawn(async move {
             let _marker = marker;
             let shutdown = async move {
                 tokio::select! {
@@ -468,7 +468,7 @@ pub(crate) async fn serve_worker_listener(
             Err(infallible) => match infallible {},
         };
         let mut conn_shutdown_rx = conn_shutdown_tx.subscribe();
-        tokio::spawn(async move {
+        iii_compose_base::task::spawn(async move {
             let conn = http1::Builder::new()
                 .timer(TokioTimer::new())
                 .header_read_timeout(handshake_timeout)

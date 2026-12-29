@@ -1946,7 +1946,7 @@ namespace names `namespace: "default"` to observe `observability::*` or `stream:
 
 These metrics are emitted by the engine regardless of which language SDK a worker uses. Names and
 units come from
-[`engine/src/workers/observability/metrics.rs`](https://github.com/iii-hq/iii/blob/main/engine/src/workers/observability/metrics.rs).
+[`engine/observability/src/metrics.rs`](https://github.com/iii-hq/iii/blob/main/engine/observability/src/metrics.rs).
 
 ### Invocations
 

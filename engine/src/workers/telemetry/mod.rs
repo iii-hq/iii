@@ -4,13 +4,12 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
-pub mod collector;
-pub mod environment;
 pub mod harness;
 pub mod identify;
 pub mod onboarding;
-pub mod posthog;
 pub mod settings;
+
+pub use iii_engine_base::telemetry::{collector, environment, posthog};
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -953,7 +952,7 @@ impl Worker for TelemetryWorker {
         let posthog_client_for_started = self.posthog_client.clone();
         let ctx_for_started = self.ctx.clone();
         let mut boot_shutdown_rx = shutdown_rx.clone();
-        tokio::spawn(async move {
+        iii_compose_base::task::spawn(async move {
             // Give up if the worker stops before the delay elapses. A config
             // reload stops this worker while the process keeps running, so
             // without this the task outlives its worker and reports afterwards.
@@ -1024,7 +1023,7 @@ impl Worker for TelemetryWorker {
             send_product_event(posthog_client_for_started.as_deref(), boot_heartbeat).await;
         });
 
-        tokio::spawn(async move {
+        iii_compose_base::task::spawn(async move {
             let mut interval =
                 tokio::time::interval(tokio::time::Duration::from_secs(interval_secs));
 
@@ -1095,7 +1094,7 @@ impl Worker for TelemetryWorker {
             let posthog_client_for_template = self.posthog_client.clone();
             let ctx_for_template = self.ctx.clone();
             let project_for_template = resolve_project_context(None);
-            tokio::spawn(async move {
+            iii_compose_base::task::spawn(async move {
                 let mut success_sent = false;
                 let mut failure_sent = false;
                 let timeout = std::time::Duration::from_secs(TEMPLATE_POLL_TIMEOUT_SECS);

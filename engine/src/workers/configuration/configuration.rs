@@ -112,7 +112,7 @@ impl Worker for ConfigurationWorker {
             );
         } else {
             let worker = self.clone();
-            let handle = tokio::spawn(async move {
+            let handle = iii_compose_base::task::spawn(async move {
                 while let Some(change) = rx.recv().await {
                     worker.handle_external_change(change).await;
                 }

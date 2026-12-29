@@ -601,7 +601,7 @@ impl StreamWorker {
         let app = Router::new()
             .route("/", get(ws_handler))
             .with_state(socket_manager);
-        let handle = tokio::spawn(async move {
+        let handle = iii_compose_base::task::spawn(async move {
             tracing::info!("Stream API listening on address: {}", addr_display.purple());
             let serve = axum::serve(
                 listener,
@@ -629,7 +629,7 @@ impl StreamWorker {
         adapter: Arc<dyn StreamAdapter>,
         mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
     ) -> AbortHandle {
-        let handle = tokio::spawn(async move {
+        let handle = iii_compose_base::task::spawn(async move {
             tokio::select! {
                 result = adapter.watch_events() => {
                     if let Err(e) = result {
@@ -665,7 +665,7 @@ impl StreamWorker {
     fn schedule_adapter_teardown(previous_adapter: Arc<dyn StreamAdapter>) {
         const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
         const MAX_DRAIN: std::time::Duration = std::time::Duration::from_secs(600);
-        tokio::spawn(async move {
+        iii_compose_base::task::spawn(async move {
             let deadline = tokio::time::Instant::now() + MAX_DRAIN;
             // strong_count == 1 means only this task holds the previous backend.
             while Arc::strong_count(&previous_adapter) > 1 {
