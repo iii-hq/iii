@@ -1937,6 +1937,14 @@ impl Engine {
                     if function_id == "engine::workers::register"
                         && let Some((code, message)) = session.register_refusal(data)
                     {
+                        // SDKs do not await this call, so the log is where the
+                        // remedy shows.
+                        tracing::warn!(
+                            worker_id = %worker.id,
+                            code,
+                            reason = %crate::workers::engine_fn::text_for_log(&message),
+                            "Worker registration refused; closing its connection"
+                        );
                         // A caller that awaits the call still gets its error.
                         let answer = invocation_id.map(|invocation_id| Message::InvocationResult {
                             invocation_id,
@@ -5672,6 +5680,54 @@ mod tests {
             worker_names: None,
             worker_name_prefixes: None,
         }
+    }
+
+    /// SDKs register without awaiting an answer, so the engine log says why a
+    /// name was refused and which grant is missing, on one line whatever text
+    /// the caller sent.
+    #[tokio::test]
+    async fn an_unawaited_register_refusal_is_logged_with_its_remedy() {
+        ensure_default_meter();
+        let (_guard, logs) = crate::deprecation::test_support::capture();
+        // Another test's thread may have cached the callsite as disabled.
+        tracing::callsite::rebuild_interest_cache();
+        let engine = Engine::new();
+        let refuse = async |namespace: &str| {
+            let mut session = session_with_prefix("");
+            session.namespaces = [(DEFAULT_NAMESPACE.to_string(), vec![])].into();
+            let (tx, _rx) = mpsc::channel::<Outbound>(8);
+            let worker = WorkerConnection::with_session(tx, session);
+            engine.worker_registry.register_worker(worker.clone());
+            let register: Message = serde_json::from_value(json!({
+                "type": "invokefunction",
+                "function_id": "engine::workers::register",
+                "data": { "name": "page:todos:1", "namespace": namespace },
+            }))
+            .expect("a register frame");
+            engine
+                .dispatch_msg(&worker, &register)
+                .await
+                .expect("dispatch");
+            worker.id.to_string()
+        };
+
+        let id = refuse(DEFAULT_NAMESPACE).await;
+        let text = logs.contents();
+        let line = text.lines().find(|line| line.contains(&id)).expect(&text);
+        assert!(line.contains("WARN") && line.contains("WORKER_NAME_FORBIDDEN"));
+        assert!(line.contains("page:todos:1") && line.contains("worker_name_prefixes"));
+
+        let id = refuse("a\n\u{1b}[31mb").await;
+        let text = logs.contents();
+        let line = text.lines().find(|line| line.contains(&id)).expect(&text);
+        assert!(line.contains("NAMESPACE_FORBIDDEN"), "{line}");
+        assert!(line.contains(r"namespace 'a\n\u{1b}[31mb' not"), "{line}");
+        assert!(line.ends_with("(permitted: default)"), "{line}");
+
+        let id = refuse(&"x".repeat(5000)).await;
+        let text = logs.contents();
+        let line = text.lines().find(|line| line.contains(&id)).expect(&text);
+        assert!(line.len() < 5000, "{}", line.len());
     }
 
     /// `engine::*` is reserved for infrastructure (which lives in `default`). A

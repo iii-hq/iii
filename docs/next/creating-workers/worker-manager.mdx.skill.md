@@ -340,7 +340,8 @@ A session holding this result registers as `link-ui` and under no other name.
 `engine::workers::register` checks the name before it grants it: any other name is refused with
 `RegistrationRejected` code `WORKER_NAME_FORBIDDEN`, and the engine closes the connection. With
 `worker_name_conflict: wait` the check still comes first, so a name the session may not hold is
-refused at once instead of waited for.
+refused at once instead of waited for. The engine log has a warning that says which names and
+prefixes the session may use.
 
 Name grants hold in every namespace the session may declare, and the namespace is checked first.
 `function_registration_prefix` does not apply to worker names.

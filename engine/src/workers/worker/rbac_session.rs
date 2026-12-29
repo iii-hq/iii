@@ -121,8 +121,9 @@ fn warn_removed_fields(result: &Value, warned: &std::sync::atomic::AtomicBool) {
 const PAGE_PREFIX: &str = "page:";
 
 impl Session {
-    /// Both lists constrain the stored name. A page name needs an explicit
-    /// grant: either the exact name or a prefix starting with `page:`.
+    /// The stored name must satisfy every list that is set. A page name also
+    /// needs a grant: a listed prefix that starts with `page:` or, when no
+    /// prefix list is set, the exact name.
     pub(crate) fn may_hold_worker_name(&self, name: &str) -> bool {
         if let Some(names) = &self.worker_names
             && !names.iter().any(|allowed| allowed == name)

@@ -54,6 +54,20 @@ pub(crate) fn sanitize_worker_text(raw: String) -> Option<String> {
     }
 }
 
+/// `text`, which may quote a client, for one line of the engine log: what a
+/// terminal must not get is shown escaped, and it ends after 4096 characters.
+pub(crate) fn text_for_log(text: &str) -> String {
+    let mut line = String::new();
+    for c in text.chars().take(4096) {
+        if is_unsafe_display_char(c) {
+            line.extend(c.escape_default());
+        } else {
+            line.push(c);
+        }
+    }
+    line
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct EmptyInput {}
 
