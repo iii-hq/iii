@@ -1379,6 +1379,57 @@ async fn a_disposed_observer_is_not_resurrected_by_a_replay() {
     );
 }
 
+/// A restarted worker can reuse an id while its earlier connection is still
+/// away. Each of the two, once it reattaches, has its replay answered with why
+/// its own observer is gone; the later disposal does not replace the earlier.
+#[tokio::test]
+async fn each_connection_that_used_an_id_hears_its_own_disposal() {
+    let t = spawn_engine(ObserversConfig::default()).await;
+    let mut orders = host(&t, "orders", true, &["orders::create"]).await;
+    let mut sink = host(&t, "sink", true, &["sink::once"]).await;
+    let mut checkout = connect(&t, "checkout", true).await;
+    let mut frame = observer(
+        "obs-shared",
+        json!({ "function_id": "orders::create" }),
+        "sink::once",
+    );
+    frame["max_fires"] = json!(1);
+
+    let mut first = connect(&t, "watcher", true).await;
+    first.observe_active(frame.clone()).await;
+    let earlier = (first.worker_id, first.reattach_token.clone());
+    first.disconnect().await;
+    assert!(eventually(|| state(&t, "obs-shared") == Some(ObserverState::Suspended)).await);
+
+    let mut restarted = connect(&t, "watcher", true).await;
+    restarted.observe_active(frame.clone()).await;
+    round_trip(
+        &t,
+        &mut checkout,
+        &mut orders,
+        "orders::create",
+        json!({}),
+        json!({}),
+    )
+    .await;
+    let activation = sink.invoked("sink::once").await;
+    sink.reply(&activation, Value::Null).await;
+    restarted.state_becomes("obs-shared", "disposed").await;
+    let later = (restarted.worker_id, restarted.reattach_token.clone());
+    restarted.disconnect().await;
+
+    for (name, previous, code) in [
+        ("watcher-later", later, "MAX_FIRES"),
+        ("watcher-earlier", earlier, "OBSERVER_DISCONNECTED"),
+    ] {
+        let mut back = Client::connect_with(t.port, name, true, Some(previous)).await;
+        let replay = back.observe(frame.clone()).await;
+        assert_eq!(replay["state"], "disposed", "{name}: {replay}");
+        assert_eq!(replay["error"]["code"], code, "{name}: {replay}");
+        assert!(t.engine.observers.get("obs-shared").is_none(), "{name}");
+    }
+}
+
 /// An id the engine disposed (`max_fires`, `expires_in_ms`) is free at once
 /// for its observing worker, which heard the disposal on its connection: a
 /// new `observe` under it creates a new observer, with fresh counters

@@ -40,7 +40,7 @@ fn is_unsafe_display_char(c: char) -> bool {
         || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{2028}' | '\u{2029}')
 }
 
-fn sanitize_worker_text(raw: String) -> Option<String> {
+pub(crate) fn sanitize_worker_text(raw: String) -> Option<String> {
     let cleaned: String = raw
         .chars()
         .filter(|c| !is_unsafe_display_char(*c))
@@ -52,6 +52,20 @@ fn sanitize_worker_text(raw: String) -> Option<String> {
     } else {
         Some(trimmed.to_string())
     }
+}
+
+/// `text`, which may quote a client, for one line of the engine log: what a
+/// terminal must not get is shown escaped, and it ends after 4096 characters.
+pub(crate) fn text_for_log(text: &str) -> String {
+    let mut line = String::new();
+    for c in text.chars().take(4096) {
+        if is_unsafe_display_char(c) {
+            line.extend(c.escape_default());
+        } else {
+            line.push(c);
+        }
+    }
+    line
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -1518,12 +1532,12 @@ impl EngineFunctionsWorker {
         // and before the call has any effect.
         if let Some(worker) = uuid.and_then(|id| self.engine.worker_registry.get_worker(&id))
             && let Some(session) = &worker.session
-            && !session.may_declare(&declared)
+            && let Some((_, refusal)) = session.register_refusal(&serde_json::json!({
+                "namespace": declared,
+                "name": input.name,
+            }))
         {
-            return FunctionResult::Failure(ErrorBody::new(
-                crate::protocol::FORBIDDEN,
-                format!("namespace '{declared}' not allowed for this session"),
-            ));
+            return FunctionResult::Failure(ErrorBody::new(crate::protocol::FORBIDDEN, refusal));
         }
 
         // From here this call fixes the namespace: the grace timer must not
@@ -2267,9 +2281,10 @@ mod tests {
     }
 
     /// A connection scoped to `orders`, with one function waiting for its
-    /// namespace.
+    /// namespace. `worker_names` are the names it may hold; `None` sets no list.
     async fn scoped_connection(
         engine: &Arc<Engine>,
+        worker_names: Option<Vec<String>>,
     ) -> crate::worker_connections::WorkerConnection {
         let (tx, _rx) = tokio::sync::mpsc::channel(8);
         let session = Session {
@@ -2283,6 +2298,8 @@ mod tests {
             allow_function_registration: true,
             context: serde_json::json!({}),
             function_registration_prefix: None,
+            worker_names,
+            worker_name_prefixes: None,
         };
         let worker = crate::worker_connections::WorkerConnection::with_session(tx, session);
         engine.worker_registry.register_worker(worker.clone());
@@ -2313,7 +2330,7 @@ mod tests {
     #[tokio::test]
     async fn register_worker_refuses_a_namespace_outside_the_sessions_scope() {
         let (engine, module) = setup_engine_and_module();
-        let worker = scoped_connection(&engine).await;
+        let worker = scoped_connection(&engine, None).await;
 
         for namespace in [None, Some("billing".to_string())] {
             let result = module
@@ -2338,11 +2355,61 @@ mod tests {
         assert!(engine.functions.get("orders", "orders::create").is_some());
     }
 
+    /// As above, for a worker name the session may not hold.
+    #[tokio::test]
+    async fn register_worker_refuses_a_name_the_session_may_not_hold() {
+        let (engine, module) = setup_engine_and_module();
+        let worker = scoped_connection(&engine, Some(vec!["billing".to_string()])).await;
+        let input = |name: &str| {
+            let mut input = register_worker_input_with_namespace(
+                &worker.id.to_string(),
+                Some("orders".to_string()),
+            );
+            input.name = Some(name.to_string());
+            input
+        };
+
+        let FunctionResult::Failure(error) = module.register_worker(input("ops")).await else {
+            panic!("a name outside the list was accepted");
+        };
+        assert_eq!(error.code, crate::protocol::FORBIDDEN);
+        assert!(engine.worker_registry.get_worker_name(&worker.id).is_none());
+        assert!(engine.already_fixed_namespace(&worker.id).is_none());
+
+        module.register_worker(input("billing")).await;
+        assert_eq!(
+            engine
+                .worker_registry
+                .get_worker_name(&worker.id)
+                .as_deref(),
+            Some("billing")
+        );
+    }
+
+    /// As above, for a reserved `page:` name without a grant.
+    #[tokio::test]
+    async fn register_worker_refuses_a_page_name_without_a_grant() {
+        let (engine, module) = setup_engine_and_module();
+        let worker = scoped_connection(&engine, None).await;
+        let mut input = register_worker_input_with_namespace(
+            &worker.id.to_string(),
+            Some("orders".to_string()),
+        );
+        input.name = Some("page:todos:1".to_string());
+
+        let FunctionResult::Failure(error) = module.register_worker(input).await else {
+            panic!("a page name without a grant was accepted");
+        };
+        assert_eq!(error.code, crate::protocol::FORBIDDEN);
+        assert!(engine.worker_registry.get_worker_name(&worker.id).is_none());
+        assert!(engine.already_fixed_namespace(&worker.id).is_none());
+    }
+
     #[tokio::test]
     async fn an_observer_activation_announces_no_worker() {
         use crate::observer::InvocationCtx;
         let (engine, module) = setup_engine_and_module();
-        let worker = scoped_connection(&engine).await;
+        let worker = scoped_connection(&engine, None).await;
 
         let ctx = InvocationCtx::activation(
             crate::protocol::Caller::default(),

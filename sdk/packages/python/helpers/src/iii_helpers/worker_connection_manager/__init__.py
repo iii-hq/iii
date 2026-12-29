@@ -2,7 +2,7 @@
 
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_serializer
 
 __all__ = [
     "AuthInput",
@@ -50,6 +50,17 @@ class AuthResult(BaseModel):
         allow_function_registration: Whether the worker may register new functions. Defaults to ``True`` if omitted.
         function_registration_prefix: Optional prefix applied to all function IDs registered
             by this worker.
+        worker_names: Worker names the session may register under on
+            ``engine::workers::register``, matched exactly. ``None`` skips this check.
+            Names that start with ``page:`` still need a grant here or in
+            ``worker_name_prefixes``. An empty list allows no name: a registration that
+            names a worker is refused with ``WORKER_NAME_FORBIDDEN``. Engines from before
+            this field, prereleases included, ignore it and allow any name.
+        worker_name_prefixes: Literal, case-sensitive prefixes. The worker name must start
+            with one of them. ``None`` skips this check. An empty list allows no name, and an
+            empty prefix matches nothing. If ``worker_names`` is also set, the name must match
+            both. A name that starts with ``page:`` needs a prefix that also starts with
+            ``page:``. Engines from before this field, prereleases included, ignore it.
         context: Arbitrary context forwarded to the middleware function on every invocation.
     """
 
@@ -82,10 +93,39 @@ class AuthResult(BaseModel):
         default=None,
         description="Optional prefix applied to all function IDs registered by this worker.",
     )
+    worker_names: list[str] | None = Field(
+        default=None,
+        description=(
+            "Worker names the session may register under on ``engine::workers::register``, "
+            "matched exactly. ``None`` skips this check. Names that start with ``page:`` still "
+            "need a grant here or in ``worker_name_prefixes``. An empty list allows no name: a "
+            "registration that names a worker is refused with ``WORKER_NAME_FORBIDDEN``. "
+            "Engines from before this field, prereleases included, ignore it and allow "
+            "any name."
+        ),
+    )
+    worker_name_prefixes: list[str] | None = Field(
+        default=None,
+        description=(
+            "Literal, case-sensitive prefixes. The worker name must start with one of them. "
+            "``None`` skips this check. An empty list allows no name, and an empty prefix "
+            "matches nothing. If ``worker_names`` is also set, the name must match both. A name "
+            "that starts with ``page:`` needs a prefix that also starts with ``page:``. "
+            "Engines from before this field, prereleases included, ignore it."
+        ),
+    )
     context: dict[str, Any] = Field(
         default_factory=dict,
         description="Arbitrary context forwarded to the middleware function on every invocation.",
     )
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_name_grants(self, handler):  # type: ignore[no-untyped-def]
+        data = handler(self)
+        for field in ("worker_names", "worker_name_prefixes"):
+            if getattr(self, field) is None:
+                data.pop(field, None)
+        return data
 
 
 class OnFunctionRegistrationInput(BaseModel):

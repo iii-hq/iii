@@ -51,6 +51,11 @@ pub const FUNCTION_NAMESPACE_CONFLICT: &str = "FUNCTION_NAMESPACE_CONFLICT";
 /// `default`.
 pub const NAMESPACE_FORBIDDEN: &str = "NAMESPACE_FORBIDDEN";
 
+/// [`Message::RegistrationRejected`] code: the worker declared a name its
+/// session may not hold. As with [`NAMESPACE_FORBIDDEN`], the engine
+/// closes the connection.
+pub const WORKER_NAME_FORBIDDEN: &str = "WORKER_NAME_FORBIDDEN";
+
 /// A namespace field was present and held nothing but whitespace.
 pub const INVALID_NAMESPACE: &str = "INVALID_NAMESPACE";
 

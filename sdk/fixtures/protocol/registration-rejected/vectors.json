@@ -1,0 +1,98 @@
+{
+  "cases": [
+    {
+      "name": "a worker name another worker holds",
+      "frame": {
+        "type": "registrationrejected",
+        "code": "WORKER_NAMESPACE_CONFLICT",
+        "namespace": "orders",
+        "worker_name": "state",
+        "owner_worker_id": "w-1"
+      },
+      "fatal": true,
+      "refusal": null
+    },
+    {
+      "name": "a worker name the session may not use",
+      "frame": {
+        "type": "registrationrejected",
+        "code": "WORKER_NAME_FORBIDDEN",
+        "namespace": "orders",
+        "worker_name": "state",
+        "owner_worker_id": ""
+      },
+      "fatal": true,
+      "refusal": "use this worker name"
+    },
+    {
+      "name": "a namespace the session may not use",
+      "frame": {
+        "type": "registrationrejected",
+        "code": "NAMESPACE_FORBIDDEN",
+        "namespace": "orders",
+        "worker_name": "state",
+        "owner_worker_id": ""
+      },
+      "fatal": true,
+      "refusal": "use this namespace"
+    },
+    {
+      "name": "a namespace refused before the worker sent its name",
+      "frame": {
+        "type": "registrationrejected",
+        "code": "NAMESPACE_FORBIDDEN",
+        "namespace": "orders",
+        "owner_worker_id": ""
+      },
+      "fatal": true,
+      "refusal": "use this namespace"
+    },
+    {
+      "name": "a session that may not register",
+      "frame": {
+        "type": "registrationrejected",
+        "code": "FORBIDDEN",
+        "namespace": "orders",
+        "owner_worker_id": ""
+      },
+      "fatal": true,
+      "refusal": "register a worker"
+    },
+    {
+      "name": "a function another worker hosts",
+      "frame": {
+        "type": "registrationrejected",
+        "code": "FUNCTION_NAMESPACE_CONFLICT",
+        "namespace": "orders",
+        "function_id": "state::get",
+        "owner_worker_id": "w-1"
+      },
+      "fatal": false,
+      "refusal": null
+    },
+    {
+      "name": "a function whose args_format is not a schema",
+      "frame": {
+        "type": "registrationrejected",
+        "code": "INVALID_ARGS_FORMAT",
+        "namespace": "orders",
+        "function_id": "state::get",
+        "owner_worker_id": ""
+      },
+      "fatal": false,
+      "refusal": null
+    },
+    {
+      "name": "a function with an option the engine does not support",
+      "frame": {
+        "type": "registrationrejected",
+        "code": "UNSUPPORTED",
+        "namespace": "orders",
+        "function_id": "state::get",
+        "owner_worker_id": ""
+      },
+      "fatal": false,
+      "refusal": null
+    }
+  ]
+}

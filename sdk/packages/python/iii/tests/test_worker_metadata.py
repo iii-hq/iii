@@ -209,6 +209,57 @@ def test_registration_rejected_is_fatal_and_does_not_reconnect() -> None:
     assert err.owner_worker_id == "owner-123"
 
 
+@pytest.mark.parametrize(
+    ("code", "refusal"),
+    [
+        ("WORKER_NAME_FORBIDDEN", "use this worker name"),
+        ("NAMESPACE_FORBIDDEN", "use this namespace"),
+        ("FORBIDDEN", "register a worker"),
+    ],
+)
+def test_a_session_refusal_says_what_it_may_not_do_and_names_no_owner(code: str, refusal: str) -> None:
+    error = RegistrationRejectedError(code=code, namespace="orders", worker_name="state", owner_worker_id="")
+
+    assert str(error) == f"{code}: worker 'state' rejected in namespace 'orders': this session may not {refusal}"
+
+
+REJECTIONS = Path(__file__).resolve().parents[4] / "fixtures" / "protocol" / "registration-rejected" / "vectors.json"
+
+
+@pytest.mark.parametrize("case", json.loads(REJECTIONS.read_text())["cases"], ids=lambda case: case["name"])
+def test_registration_rejected_vectors(case: dict) -> None:
+    stub = III.__new__(III)
+    stub._running = True
+    stub._reconnect_task = None
+    stub._ws = None
+    stub._fatal_error = None
+    stub._pending = {}
+    stub._connection_state = "connected"
+    stub._connected_event = threading.Event()
+    stub._connection_listeners = []
+    stub._functions = {}
+
+    asyncio.run(stub._handle_message(json.dumps(case["frame"])))
+
+    error = stub._fatal_error
+    assert (error is not None) is case["fatal"]
+    assert stub._running is not case["fatal"]
+    if error is None:
+        return
+    owner, refusal = case["frame"]["owner_worker_id"], case["refusal"]
+    assert ("owned by" in str(error)) is bool(owner)
+    assert ("this session may not" in str(error)) is (refusal is not None)
+    assert (owner if refusal is None else f"this session may not {refusal}") in str(error)
+
+
+def test_a_conflict_names_the_owner_and_an_unknown_code_nothing() -> None:
+    def message(code: str, owner: str) -> str:
+        return str(RegistrationRejectedError(code, "orders", "state", owner))
+
+    assert message("WORKER_NAMESPACE_CONFLICT", "w-1").endswith("in namespace 'orders' (owned by 'w-1')")
+    assert message("SOMETHING_NEW", "").endswith("in namespace 'orders'")
+
+
 def test_fatal_state_survives_socket_close() -> None:
     import websockets
 

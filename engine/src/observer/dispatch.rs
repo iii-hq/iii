@@ -1863,6 +1863,16 @@ impl ObserverRegistry {
             return;
         };
         let (target_namespace, target_function) = &*observer.target;
+        if let Err(refusal) = super::owner::connection_only_target(target_function) {
+            tracing::warn!(
+                observer_id = %observer.id,
+                target = %target_function,
+                reason = %refusal.message,
+                "activation refused"
+            );
+            count_failure(observer, failure_reasons::TARGET_ERROR);
+            return;
+        }
         let Some((handler, encoded_handler)) = deps
             .functions
             .get_handlers(target_namespace, target_function)
@@ -2567,6 +2577,9 @@ impl ObserverRegistry {
             ));
         };
         let (target_namespace, target_function) = &*observer.target;
+        // The observer was refused this target when it was created; checked
+        // again here, so no path runs it with a payload the host chose.
+        super::owner::connection_only_target(target_function)?;
         let Some(handler) = deps
             .functions
             .get_handler(target_namespace, target_function)
@@ -4802,6 +4815,8 @@ mod tests {
             allow_function_registration: true,
             context: json!({}),
             function_registration_prefix: None,
+            worker_names: None,
+            worker_name_prefixes: None,
         })
     }
 

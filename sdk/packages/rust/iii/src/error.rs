@@ -2,6 +2,32 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+/// What the session may not do, for a registration refused by its
+/// permissions. No other worker is involved, so the engine names no owner.
+pub(crate) fn session_refusal(code: &str) -> Option<&'static str> {
+    match code {
+        "WORKER_NAME_FORBIDDEN" => Some("use this worker name"),
+        "NAMESPACE_FORBIDDEN" => Some("use this namespace"),
+        "FORBIDDEN" => Some("register a worker"),
+        _ => None,
+    }
+}
+
+/// Ends the message of a refused registration: its owner on a conflict, or
+/// what the session may not do.
+fn rejection_reason(code: &str, worker_name: &Option<String>, owner_worker_id: &str) -> String {
+    if !owner_worker_id.is_empty() {
+        return format!(" by worker '{owner_worker_id}'");
+    }
+    match (session_refusal(code), worker_name) {
+        (Some(refusal), Some(name)) => {
+            format!(" for worker '{name}': this session may not {refusal}")
+        }
+        (Some(refusal), None) => format!(": this session may not {refusal}"),
+        (None, _) => String::new(),
+    }
+}
+
 /// Errors returned by the III SDK.
 #[derive(Debug, Error, Clone, Serialize, JsonSchema)]
 pub enum Error {
@@ -58,14 +84,16 @@ pub enum Error {
     #[error("{0}")]
     StreamInUse(String),
     /// Fatal registration rejection: another live worker already holds this
-    /// worker name in the namespace, or the engine sent a rejection that
-    /// names no function with a code this SDK does not know. The SDK stops
-    /// and does not reconnect. A rejection that names a function
-    /// (`FUNCTION_NAMESPACE_CONFLICT`, `INVALID_ARGS_FORMAT`, `UNSUPPORTED`)
-    /// refuses only that function, is logged, and does not produce this
-    /// error.
+    /// worker name in the namespace, the session may not use the name or
+    /// namespace, or the engine sent a rejection that names no function with
+    /// a code this SDK does not know. The SDK stops and does not reconnect.
+    /// `owner_worker_id` is empty unless another worker holds the name. A
+    /// rejection that names a function (`FUNCTION_NAMESPACE_CONFLICT`,
+    /// `INVALID_ARGS_FORMAT`, `UNSUPPORTED`) refuses only that function, is
+    /// logged, and does not produce this error.
     #[error(
-        "registration rejected ({code}) in namespace '{namespace}' by worker '{owner_worker_id}'"
+        "registration rejected ({code}) in namespace '{namespace}'{}",
+        rejection_reason(.code, .worker_name, .owner_worker_id)
     )]
     RegistrationRejected {
         code: String,
