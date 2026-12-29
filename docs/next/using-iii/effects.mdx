@@ -9,8 +9,10 @@ type: "how-to"
 
 Use iii fx when a worker must not change everything that it can reach. In iii, any worker can call
 any function, and the name of a function does not say what the call changes. With iii fx, each
-function has a list of its effects, and the engine refuses a call that is over the limit of its
-caller.
+function of a worker has a list of its effects, and the engine refuses a call that is over the limit
+of its caller. The functions of the engine itself, such as `configuration::set`, are
+[not covered by this limit](../reference/fx-known-limits#engine-hosted-functions):
+[access control](./workers#engine-managed-exceptions) limits them.
 
 ## The idea
 
