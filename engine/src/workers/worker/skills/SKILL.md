@@ -28,6 +28,7 @@ are mounted on every listener at `/ws/channels/{channel_id}`.
 - The engine port must remain internal. Only `rbac-proxy` or an RBAC-protected `#instance` listener may face an external network.
 - The middleware is **not** a pre-handler — it must invoke the target function itself (typically via `iii.call`) and return its result. Returning early without invoking simply skips the call.
 - `forbidden_functions` from the auth result wins over both `allowed_functions` and `expose_functions`. There is no way for a session to override an operator's deny list.
+- Host the auth function, the middleware and the registration hooks on workers that connect through a listener without `rbac`. The engine refuses their ids to every session of a listener with `rbac`.
 - Registration hooks return mapped fields or **throw** to deny. Omitted result fields keep their original values; returning `{}` is a no-op (allow as-is).
 - Functions and observers registered through an RBAC session are scoped to that session: its functions are removed on disconnect, and its observers are disposed when it does not reconnect within `observers.observer_grace_ms`.
 
@@ -87,7 +88,7 @@ iii.registerFunction(
 
 ## Middleware function
 
-Runs on every invocation through this listener. Receives `MiddlewareFunctionInput { function_id, payload, action, context }`. Must call the target function itself.
+Runs on every invocation through this listener, and on every activation of an observer its workers create whose target another worker hosts. Receives `MiddlewareFunctionInput { function_id, payload, action, context }`. Must call the target function itself.
 
 ```typescript
 import type { MiddlewareFunctionInput } from 'iii-sdk'
