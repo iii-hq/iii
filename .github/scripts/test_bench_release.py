@@ -4,10 +4,13 @@ Run with: python -m pytest .github/scripts/test_bench_release.py -v
 """
 from __future__ import annotations
 
+import json
 import re
+from pathlib import Path
 
 import pytest
 
+import bench_release
 from bench_release import (
     Comparison,
     Timing,
@@ -62,6 +65,30 @@ def test_exact_filter_does_not_match_a_longer_name():
     assert not pattern.search("pubsub_fanout/128")
 
 
+def test_a_failed_bench_is_a_problem_and_the_rest_is_kept(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    def run_bench(repo: Path, target: str, names=None, env=None) -> tuple[str, int]:
+        if target == "crashes" and repo != tmp_path / "baseline":
+            return "", 101
+        return bencher_line(f"{target}/a", Timing(100, 1)) + "\n", 0
+
+    monkeypatch.setattr(bench_release, "run_bench", run_bench)
+    monkeypatch.setattr(bench_release, "build", lambda repo: True)
+    monkeypatch.setattr(bench_release, "bench_targets", lambda repo: ["works", "crashes"])
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "outputs"))
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary"))
+    monkeypatch.chdir(tmp_path)
+
+    code = bench_release.main([
+        "run", "--version", "v2", "--baseline", "iii/v1", "--baseline-dir", "baseline", "--scratch", "scratch",
+    ])
+
+    assert code == 0
+    assert (tmp_path / "outputs").read_text() == "regressions=0\ncompared=1\nproblems=1\n"
+    assert json.loads((tmp_path / "bench-compare.json").read_text())["problems"] == ["crashes of v2 failed (exit code 101)"]
+    assert "Incomplete run" in (tmp_path / "summary").read_text()
+    assert "works/a" in (tmp_path / "bench-output.txt").read_text()
+
+
 def confirm_with(first: tuple[int, int], rounds: list[tuple[int, int] | None]):
     comparisons = {"b": Comparison("b", [first])}
     order: list[str] = []
@@ -71,7 +98,8 @@ def confirm_with(first: tuple[int, int], rounds: list[tuple[int, int] | None]):
         order.append(version)
         return {} if pair is None else {n: Timing(pair[version == "current"], 0) for n in names}
 
-    confirm(comparisons, measure)
+    unknown = confirm(comparisons, measure)
+    assert unknown == (["b"] if None in rounds else [])
     return comparisons["b"], order
 
 

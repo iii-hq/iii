@@ -96,12 +96,6 @@ jobs:
           fi
           env "$RUNNER_VAR=$RUNNER_TEMP/bench-runner.sh" python3 .github/scripts/bench_release.py run "${ARGS[@]}"
 
-      - name: Comment on the commit when a regression is confirmed
-        if: steps.bench.outputs.regressions != '' && steps.bench.outputs.regressions != '0'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/comments" -F body=@bench-comment.md --silent
-
       # The history compares runs of different machines, so neither of the two stores alerts.
       - name: Store benchmark result
         uses: benchmark-action/github-action-benchmark@v1
@@ -159,6 +153,12 @@ jobs:
           auto-push: true
           comment-on-alert: false
 
+      - name: Comment on the commit when a regression is confirmed
+        if: ${{ !cancelled() && steps.bench.outputs.regressions != '' && steps.bench.outputs.regressions != '0' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/comments" -F body=@bench-comment.md --silent
+
       - name: Upload raw criterion data
         uses: actions/upload-artifact@v4
         with:
@@ -168,6 +168,13 @@ jobs:
             bench-compare.json
           retention-days: 90
 
+      # After everything is published: what was measured is kept, and the run is not a success.
+      - name: Fail an incomplete run
+        if: ${{ !cancelled() && steps.bench.outputs.problems != '' && steps.bench.outputs.problems != '0' }}
+        run: |
+          echo "::error::${{ steps.bench.outputs.problems }} problem(s) while measuring, listed in the run summary"
+          exit 1
+
       - name: Generate benchmark summary
         if: always()
         id: summary
@@ -176,10 +183,14 @@ jobs:
           BASELINE="${{ steps.baseline.outputs.tag }}"
           REGRESSIONS="${{ steps.bench.outputs.regressions }}"
           COMPARED="${{ steps.bench.outputs.compared }}"
+          PROBLEMS="${{ steps.bench.outputs.problems }}"
           BENCH_COUNT=$(grep -c "^test " bench-output.txt 2>/dev/null || echo "0")
           COMPARISON="not compared with an earlier release"
           if [[ -n "$BASELINE" && "${COMPARED:-0}" != "0" ]]; then
             COMPARISON="${REGRESSIONS} confirmed regressions against ${BASELINE#iii/}"
+          fi
+          if [[ "${PROBLEMS:-0}" != "0" ]]; then
+            COMPARISON="${COMPARISON}, incomplete run (${PROBLEMS} problems)"
           fi
           if [[ "${{ job.status }}" == "success" ]]; then
             STATUS_ICON=":large_green_circle:"
