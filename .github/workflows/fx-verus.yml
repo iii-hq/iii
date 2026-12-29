@@ -1,0 +1,62 @@
+name: fx-verus
+
+# crates/iii-fx-core: a Verus-verified model of crates/iii-fx-policy.
+# - test: the model and iii-fx-policy decide the same (fixtures, random cases).
+# - verify: the Verus proofs, with the toolchain the Verus release pins.
+
+on:
+  push:
+    branches: [main, feat/effects]
+    paths:
+      - "crates/iii-fx-core/**"
+      - "crates/iii-fx-policy/**"
+      - "sdk/fixtures/fx/**"
+      - ".github/workflows/fx-verus.yml"
+  pull_request:
+    branches: [main, feat/effects]
+    paths:
+      - "crates/iii-fx-core/**"
+      - "crates/iii-fx-policy/**"
+      - "sdk/fixtures/fx/**"
+      - ".github/workflows/fx-verus.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Model matches iii-fx-policy
+        run: cargo test --locked -p iii-fx-core
+
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Verus
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="$(cat crates/iii-fx-core/verus-version.txt)"
+          # vstd in Cargo.toml must come from the same release day as Verus
+          day="$(echo "$version" | cut -d. -f2-4 | tr . -)"
+          grep -q "vstd = \"=0.0.0-$day-" crates/iii-fx-core/Cargo.toml \
+            || { echo "vstd pin does not match Verus $version"; exit 1; }
+          gh release download "release/$version" -R verus-lang/verus -p '*x86-linux.zip' -D "$RUNNER_TEMP"
+          unzip -q "$RUNNER_TEMP"/verus-*-x86-linux.zip -d "$RUNNER_TEMP/verus"
+          dir="$RUNNER_TEMP/verus/verus-x86-linux"
+          rustup install --profile minimal "$(jq -r .verus.toolchain "$dir/version.json" | cut -d' ' -f1)"
+          echo "$dir" >> "$GITHUB_PATH"
+
+      - name: Verify
+        run: cargo verus verify --locked -p iii-fx-core
