@@ -448,6 +448,19 @@ mod tests {
         }
     }
 
+    /// As on a file system without hard links: here the name is too long.
+    #[test]
+    fn a_file_that_cant_be_linked_leaves_nothing_behind() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("x".repeat(300));
+        let error = publish(&path, "a key").unwrap_err();
+        assert!(
+            matches!(&error, IdentityError::Io { action: "link", .. }),
+            "{error}"
+        );
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
+    }
+
     #[test]
     fn first_starts_at_the_same_time_agree() {
         let directory = tempfile::tempdir().unwrap();

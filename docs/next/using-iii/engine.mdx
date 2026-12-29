@@ -99,8 +99,8 @@ engine never replaces that file:
 - **In a container:** keep `data/` on a volume, or every new container is a new engine.
 
 An engine that can't write or read the file, or can't take other users' access from it, starts all
-the same, says so in its log, and answers without `engine`. So does one on a disk without hard links
-(exFAT).
+the same, says so in its log, and answers without `engine`. On a disk without hard links (exFAT) it
+can't make a key.
 
 The id says which engine answers, not that the engine is genuine: anybody can repeat an id.
 
