@@ -1378,6 +1378,11 @@ impl<'de> Deserialize<'de> for RawItems {
 /// `deserialize_with` that changes it would have to be applied here too.
 struct PayloadOnce(Message);
 
+/// Frames shorter than this (a ping, most registrations, an answer with no
+/// result) are left to `Message`: [`PayloadOnce`] has a small cost of its own,
+/// and saves nothing on them.
+const PAYLOAD_ONCE_FROM_BYTES: usize = 256;
+
 impl<'de> Deserialize<'de> for PayloadOnce {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct Frame;
@@ -1526,10 +1531,12 @@ impl Message {
         {
             return Ok(Message::InvocationsObserved { items });
         }
-        match serde_json::from_str(text) {
-            Ok(PayloadOnce(message)) => Ok(message),
-            Err(_) => serde_json::from_str(text),
+        if text.len() >= PAYLOAD_ONCE_FROM_BYTES
+            && let Ok(PayloadOnce(message)) = serde_json::from_str(text)
+        {
+            return Ok(message);
         }
+        serde_json::from_str(text)
     }
 
     /// [`Message::from_frame`] for a binary frame.
@@ -1539,10 +1546,12 @@ impl Message {
         {
             return Self::from_frame(text);
         }
-        match serde_json::from_slice(bytes) {
-            Ok(PayloadOnce(message)) => Ok(message),
-            Err(_) => serde_json::from_slice(bytes),
+        if bytes.len() >= PAYLOAD_ONCE_FROM_BYTES
+            && let Ok(PayloadOnce(message)) = serde_json::from_slice(bytes)
+        {
+            return Ok(message);
         }
+        serde_json::from_slice(bytes)
     }
 }
 
@@ -2682,8 +2691,9 @@ mod tests {
 
     /// Checks that `from_frame` and `from_frame_bytes` make of `frame` what
     /// `Message`'s own decoder does, the same message or the same error, and
-    /// returns that, in its `Debug` form: it tells `null` from absent and `1`
-    /// from `1.0`.
+    /// so does `PayloadOnce` of a frame it takes, however short. Returns what
+    /// that is, in its `Debug` form: it tells `null` from absent and `1` from
+    /// `1.0`.
     fn reads_alike(frame: &[u8]) -> Result<String, String> {
         let shown = |read: serde_json::Result<Message>| match read {
             Ok(message) => Ok(format!("{message:?}")),
@@ -2696,15 +2706,21 @@ mod tests {
             "bytes: {}",
             String::from_utf8_lossy(frame)
         );
+        if let Ok(super::PayloadOnce(message)) = serde_json::from_slice(frame) {
+            assert_eq!(shown(Ok(message)), own);
+        }
         if let Ok(text) = std::str::from_utf8(frame) {
             let own = shown(serde_json::from_str(text));
             assert_eq!(shown(Message::from_frame(text)), own, "text: {text}");
+            if let Ok(super::PayloadOnce(message)) = serde_json::from_str(text) {
+                assert_eq!(shown(Ok(message)), own, "text: {text}");
+            }
         }
         own
     }
 
-    /// Whether `frame` is read with its payload decoded once, and not left to
-    /// `Message`.
+    /// Whether `frame` can be read with its payload decoded once, and isn't
+    /// left to `Message`.
     fn is_read_once(frame: &str) -> bool {
         serde_json::from_str::<super::PayloadOnce>(frame).is_ok()
             && serde_json::from_slice::<super::PayloadOnce>(frame.as_bytes()).is_ok()
