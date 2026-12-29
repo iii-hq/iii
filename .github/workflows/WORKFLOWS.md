@@ -319,6 +319,8 @@ Runs the engine's benches for the release and for the stable release before it, 
 
 The timings, CPU and memory of the release go to the history in gh-pages (`dev/bench`), which never alerts: its runs come from different machines, and the machine alone moves the timings by up to 60%.
 
+The page at [`dev/bench`](https://iii-hq.github.io/iii/dev/bench/) is `.github/bench-page/index.html`, published with each run next to `comparisons.json`, the result of the last 60 comparisons. Benchmarks missing from the latest run are listed as archived. To see a change to the page, serve a gh-pages checkout with the new file in `dev/bench`.
+
 `BENCH_RUNNER` (repository variable) names the runner, `ubuntu-latest` when unset. The job has a write token, so name a pool that gives each job a machine of its own.
 
 ---

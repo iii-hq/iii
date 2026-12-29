@@ -159,6 +159,25 @@ jobs:
           auto-push: true
           comment-on-alert: false
 
+      # The two stores above own data.js; the page and comparisons.json next to it come from here.
+      - name: Publish the page and the comparison
+        if: ${{ !cancelled() && steps.bench.outcome == 'success' }}
+        run: |
+          PAGES="$RUNNER_TEMP/gh-pages"
+          for ATTEMPT in 1 2 3; do
+            git fetch origin gh-pages
+            git worktree remove --force "$PAGES" 2>/dev/null || true
+            git worktree add --detach "$PAGES" FETCH_HEAD
+            python3 .github/scripts/publish_bench_page.py --report bench-compare.json --commit "$GITHUB_SHA" --site "$PAGES/dev/bench"
+            git -C "$PAGES" add dev/bench
+            git -C "$PAGES" -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit -m "publish the benchmark page and comparison for $GITHUB_REF_NAME"
+            # Another workflow may have pushed to gh-pages in between: start again from its tip.
+            if git -C "$PAGES" push origin HEAD:gh-pages; then exit 0; fi
+            echo "::warning::push to gh-pages failed (attempt $ATTEMPT)"
+          done
+          exit 1
+
       - name: Upload raw criterion data
         uses: actions/upload-artifact@v4
         with:
