@@ -1609,19 +1609,23 @@ impl ObservabilityWorker {
         .await
         .map_err(|elapsed| anyhow::Error::new(elapsed).context("configuration::get timed out"))??;
 
+        // Not applied, and so not what the next change is compared with either.
+        let mut new = new;
+        if new.storages_share_a_directory() {
+            tracing::error!(
+                "iii-observability: trace_storage and log_storage name the same directory; \
+                 both stay as they are until each has its own"
+            );
+            new.trace_storage = old.trace_storage.clone();
+            new.log_storage = old.log_storage.clone();
+        }
+
         // Apply the engine log level BEFORE publishing the global snapshot, so
         // current_config() never advertises a level we failed to install. On a
         // failed reload we keep the previous level in the published config,
         // leaving old.level != new.level so the next apply retries instead of
         // silently masking the drift.
         let mut effective = new.clone();
-        // A change that isn't applied isn't what holds either: the next one is
-        // compared with what is open.
-        let shared_directory = new.storages_share_a_directory();
-        if shared_directory {
-            effective.trace_storage = old.trace_storage.clone();
-            effective.log_storage = old.log_storage.clone();
-        }
         if old.level != new.level {
             match &new.level {
                 Some(level) => {
@@ -1656,14 +1660,7 @@ impl ObservabilityWorker {
                 .as_ref()
                 .map(|storage| (storage.enabled, storage.directory.clone()))
         };
-        if shared_directory {
-            tracing::error!(
-                "iii-observability: trace_storage and log_storage name the same directory; \
-                 both stay as they are until each has its own"
-            );
-        }
         if new.trace_storage.is_some()
-            && !shared_directory
             && swap_key(&old.trace_storage) != swap_key(&new.trace_storage)
         {
             if otel::get_span_storage().is_some() {
@@ -1736,7 +1733,6 @@ impl ObservabilityWorker {
         // SWAP tier (log archive), by the same rule as the trace archive: a
         // `None` block never swaps, and limits change in place.
         if let Some(log_storage) = &new.log_storage
-            && !shared_directory
             && new.enabled.unwrap_or(true)
             && (otel::is_log_storage_configured() || old.log_storage != new.log_storage)
         {

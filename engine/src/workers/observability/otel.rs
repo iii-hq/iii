@@ -5749,7 +5749,12 @@ impl InMemoryLogStorage {
         }
     }
 
-    pub fn store(&self, mut log: StoredLog) {
+    pub fn store(&self, log: StoredLog) {
+        self.store_and(log, || ());
+    }
+
+    /// Runs `then` before anything else is numbered.
+    pub(super) fn store_and<T>(&self, mut log: StoredLog, then: impl FnOnce() -> T) -> T {
         strip_ansi_from_log(&mut log);
         let mut logs = self.logs.write().unwrap();
         while logs.len()
@@ -5763,6 +5768,7 @@ impl InMemoryLogStorage {
             }
         }
         self.push(&mut logs, log);
+        then()
     }
 
     pub fn add_logs(&self, new_logs: Vec<StoredLog>) {

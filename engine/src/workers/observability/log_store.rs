@@ -175,6 +175,9 @@ struct Pending {
     through: u64,
     commands: VecDeque<Command>,
     limits_changed: bool,
+    /// Records had to go before they were written, since the queue was last
+    /// worked off.
+    overflowed: bool,
     stopped: bool,
 }
 
@@ -456,7 +459,13 @@ impl LogDiskStore {
     }
 
     pub fn status(&self) -> LogStorageStatus {
-        let last_error = lock(&self.last_error).clone();
+        let overflowed = lock(&self.pending).overflowed;
+        let last_error = lock(&self.last_error).clone().or_else(|| {
+            overflowed.then(|| {
+                "logs come faster than the disk takes them, and the oldest that wait are lost"
+                    .to_string()
+            })
+        });
         LogStorageStatus {
             archive: if last_error.is_some() {
                 "degraded"
@@ -639,6 +648,7 @@ impl Pending {
     /// Drops the oldest records until the rest fits.
     fn keep_bound(&mut self) {
         while self.bytes > PENDING_MAX_BYTES && self.records.len() > 1 {
+            self.overflowed = true;
             self.drop_oldest();
         }
     }
@@ -663,9 +673,12 @@ impl Pending {
             records.push(log);
         }
         self.bytes = self.bytes.saturating_sub(bytes);
-        let lost = std::mem::take(&mut self.lost);
         let mut through = records.last().map_or(0, |log| log.sequence);
-        if self.records.is_empty() {
+        // A loss from after the batch goes with the last of what waits, or the
+        // file would know of it before the records in between.
+        let mut lost = Evicted::default();
+        if self.records.is_empty() || self.lost.newest_sequence <= through {
+            lost = std::mem::take(&mut self.lost);
             through = through.max(lost.newest_sequence);
         }
         self.batches += 1;
@@ -1065,6 +1078,7 @@ impl Writer {
                     Ok(evicted) => {
                         pending.writing = None;
                         pending.through = pending.through.max(batch.through);
+                        pending.overflowed &= !pending.is_written();
                         *lock(&store.evicted) = evicted;
                     }
                     Err(error) => {
@@ -1966,6 +1980,50 @@ mod tests {
         let _ = archive.close(true);
     }
 
+    /// The loss comes after more records than one batch takes.
+    #[test]
+    fn the_file_knows_of_no_loss_before_the_records_in_front_of_it() {
+        let mut pending = Pending::default();
+        for sequence in 1..=BATCH_MAX_RECORDS as u64 + 1 {
+            let mut log = log("small", 1);
+            log.sequence = sequence;
+            pending.records.push_back(Arc::new(log));
+        }
+        let lost = BATCH_MAX_RECORDS as u64 + 2;
+        pending.lost.note(1, lost);
+        let first = pending.next_batch().unwrap();
+        assert_eq!(first.lost, Evicted::default());
+        assert_eq!(first.through, BATCH_MAX_RECORDS as u64);
+        let second = pending.next_batch().unwrap();
+        assert_eq!((second.records.len(), second.lost.count), (1, 1));
+        assert_eq!(second.through, lost);
+        assert!(pending.next_batch().is_none());
+    }
+
+    #[test]
+    fn logs_that_come_too_fast_show_until_the_queue_is_worked_off() {
+        let mut pending = Pending::default();
+        for _ in 0..2 {
+            pending.records.push_back(Arc::new(log("large", 1)));
+        }
+        pending.keep_bound();
+        assert!(!pending.overflowed);
+        pending.bytes = PENDING_MAX_BYTES + 1;
+        pending.keep_bound();
+        assert!(pending.overflowed && pending.lost.count == 1);
+
+        let directory = tempfile::tempdir().unwrap();
+        let (memory, archive) = start(directory.path(), 1);
+        lock(&archive.pending).overflowed = true;
+        let status = archive.status();
+        assert_eq!(status.archive, "degraded");
+        assert!(status.last_error.unwrap().contains("faster than the disk"));
+        memory.store(log("the last that waits", now_ns()));
+        archive.flush().unwrap();
+        assert_eq!(archive.status().archive, "healthy");
+        let _ = archive.close(true);
+    }
+
     /// The same beside a list that copied the loss before the clear.
     #[test]
     fn a_list_beside_a_clear_counts_the_loss_that_stays() {
@@ -2003,9 +2061,10 @@ mod tests {
                     // The last number that was this store's.
                     let mut last = 0;
                     for _ in 0..3_000 {
-                        memory.store(log("another", now_ns()));
-                        let sequence = memory.last_sequence();
-                        if memory.store_id() == id {
+                        let numbered = || (memory.store_id(), memory.last_sequence());
+                        let (store, sequence) =
+                            memory.store_and(log("another", now_ns()), numbered);
+                        if store == id {
                             last = sequence;
                         }
                     }

@@ -1238,7 +1238,12 @@ async fn log_storage_hot_apply_and_legacy_config() {
     };
     let logs = archive_dir.path().to_str().unwrap().to_string();
     configure(both(place("traces"), logs.clone())).await;
-    configure(both(place("shared"), place("shared"))).await;
+    let limit = || otel::trace_storage_test_support::status()["max_disk_bytes"].clone();
+    let before = limit();
+    let mut shared = both(place("shared"), place("shared"));
+    shared["trace_storage"]["max_disk_bytes"] = json!(134_217_728);
+    configure(shared).await;
+    assert_eq!(limit(), before, "nothing of it is applied");
     assert_eq!(stored_logs(&worker).await.1, ["two", "one", "held"]);
     assert!(!elsewhere.path().join("shared").exists());
     configure(both(place("shared"), logs)).await;
