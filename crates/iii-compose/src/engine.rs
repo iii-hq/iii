@@ -411,14 +411,19 @@ impl EngineClient {
 
     /// The copy of `file`'s project, in `namespace`, that the daemon answering `compose::list`
     /// runs. Empty when it runs none.
-    pub(crate) async fn peer_copy(&self, namespace: &str, file: &ComposeFile) -> Result<PeerCopy> {
+    pub(crate) async fn peer_copy(
+        &self,
+        namespace: &str,
+        file: &ComposeFile,
+    ) -> std::result::Result<PeerCopy, Unanswered> {
+        let within = Duration::from_millis(CALL_TIMEOUT_MS);
         let listed = self
-            .call_daemon(
-                "compose::list",
-                json!({}),
-                Duration::from_millis(CALL_TIMEOUT_MS),
-            )
-            .await?;
+            .ask_daemon("compose::list", json!({}), within)
+            .await
+            .map_err(|source| Unanswered {
+                silent: source.code() == Some("TIMEOUT"),
+                error: Box::new(daemon_call_failed("compose::list", &source)),
+            })?;
         let copy = running_copy(&listed, namespace, file).map(|project| PeerCopy {
             file: project["file"].as_str().map(str::to_string),
             containers: containers_of(project),
@@ -954,6 +959,17 @@ impl EngineClient {
         payload: Value,
         timeout: Duration,
     ) -> Result<Value> {
+        self.ask_daemon(function_id, payload, timeout)
+            .await
+            .map_err(|source| daemon_call_failed(function_id, &source))
+    }
+
+    async fn ask_daemon(
+        &self,
+        function_id: &str,
+        payload: Value,
+        timeout: Duration,
+    ) -> std::result::Result<Value, iii_sdk::Error> {
         self.client
             .call(
                 CallRequest {
@@ -965,10 +981,6 @@ impl EngineClient {
                 .namespace(&self.namespace),
             )
             .await
-            .map_err(|source| ComposeError::EngineCallFailed {
-                function: function_id.to_string(),
-                message: source.to_string(),
-            })
     }
 
     async fn handover(
@@ -1511,6 +1523,21 @@ pub(crate) struct PeerCopy {
     pub(crate) file: Option<String>,
     /// The containers it declares.
     pub(crate) containers: Vec<String>,
+}
+
+/// Why the daemon being taken over did not say what it runs.
+pub(crate) struct Unanswered {
+    pub(crate) error: Box<ComposeError>,
+    /// It holds its name and gave no answer in time, as one whose machine was lost. One that left
+    /// the engine is refused at once.
+    pub(crate) silent: bool,
+}
+
+fn daemon_call_failed(function_id: &str, source: &iii_sdk::Error) -> ComposeError {
+    ComposeError::EngineCallFailed {
+        function: function_id.to_string(),
+        message: source.to_string(),
+    }
 }
 
 /// What completing a handover left behind.

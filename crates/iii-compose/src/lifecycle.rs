@@ -284,6 +284,8 @@ struct TakeOver {
     configured: BTreeMap<String, Option<(String, serde_yaml::Value)>>,
     /// The running copy when this one began, if it said.
     peers: Option<PeerCopy>,
+    /// It was asked then, and gave no answer.
+    silent: bool,
 }
 
 impl TakeOver {
@@ -296,6 +298,7 @@ impl TakeOver {
             held: BTreeMap::new(),
             configured,
             peers: None,
+            silent: false,
         })
     }
 
@@ -462,11 +465,10 @@ async fn up_scoped(
         }
     };
     if ctx.take_over.is_some() && ctx.engine.holds_handover() {
-        take_over.peers = ctx
-            .engine
-            .peer_copy(ctx.project_namespace, ctx.file)
-            .await
-            .ok();
+        match ctx.engine.peer_copy(ctx.project_namespace, ctx.file).await {
+            Ok(peers) => take_over.peers = Some(peers),
+            Err(unanswered) => take_over.silent = unanswered.silent,
+        }
     }
     // No handover of the daemon's name, and no other has been opened yet: there is no daemon
     // here to take over, so nothing of the project should be running.
@@ -1054,7 +1056,12 @@ async fn peers(
     loop {
         let error = match ctx.engine.peer_copy(ctx.project_namespace, ctx.file).await {
             Ok(peers) => return Ok(peers),
-            Err(error) => error,
+            // Silent all along: a lost machine keeps its names for a minute and answers nothing in
+            // it, and whoever started this copy can wait for the names instead.
+            Err(unanswered) if unanswered.silent && take_over.silent => {
+                return Err(*unanswered.error);
+            }
+            Err(unanswered) => *unanswered.error,
         };
         if running_copy_left(ctx, started, take_over).await {
             let since = *away_since.get_or_insert_with(Instant::now);

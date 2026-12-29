@@ -4567,6 +4567,32 @@ async fn take_over_refuses_to_go_on_without_the_running_copy_list() {
     seen.client.shutdown_async().await;
 }
 
+/// A running copy that answers nothing from the start, as one whose machine was lost: it is not
+/// asked for a minute, since its names leave the engine by then.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn take_over_soon_gives_up_on_a_running_copy_that_never_answers() {
+    isolate_state();
+    let namespace = "take-over-silent";
+    let port = spawn_engine().await;
+    let seen = Observed::new(port, namespace);
+    let mut a = ProjectCopy::start(port, namespace, "a", &[]);
+    seen.wait_for(&a).await;
+    signal(&a, "-STOP");
+    let began = std::time::Instant::now();
+    let mut b = ProjectCopy::start(port, namespace, "b", &["--take-over"]);
+    let gave_up = !b.exit().await.success();
+    let took = began.elapsed();
+    signal(&a, "-CONT");
+    assert!(gave_up, "{}", b.log());
+    assert!(b.log().contains("TAKE_OVER_UNCHECKED"), "{}", b.log());
+    // Three questions of 10 s each, and the start of the workers.
+    assert!(took < Duration::from_secs(45), "{took:?}: {}", b.log());
+    seen.answered_by(&a).await.expect("the running copy");
+    a.stop().await;
+    seen.client.shutdown_async().await;
+}
+
 /// A function the running copy's own worker was refused changes nothing.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
@@ -5352,9 +5378,14 @@ async fn says(copy: &ProjectCopy, said: &str) {
 }
 
 fn terminate(copy: &ProjectCopy) {
+    signal(copy, "-TERM");
+}
+
+/// To the daemon alone: its workers are other processes.
+fn signal(copy: &ProjectCopy, signal: &str) {
     let pid = copy.daemon.id().expect("running").to_string();
     std::process::Command::new("kill")
-        .args(["-TERM", &pid])
+        .args([signal, &pid])
         .status()
         .unwrap();
 }
