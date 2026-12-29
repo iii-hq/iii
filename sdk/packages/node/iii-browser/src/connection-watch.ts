@@ -25,8 +25,13 @@ export const FIRST_ASK_MS = 1_000
 export const UNANSWERED_CALL_MS = 3_000
 /** So is a connection on which nothing came in for this long. */
 export const QUIET_MS = 30_000
-/** How long the engine has to say anything at all. */
-export const ANSWER_MS = 5_000
+/**
+ * How long the engine has to say anything at all. On a weak mobile signal an
+ * answer can take longer than 5 s, and that connection is worth keeping.
+ */
+export const ANSWER_MS = 10_000
+/** After sleep and on a new network, where the old connection is hardly alive. */
+export const ANSWER_CUT_OFF_MS = 5_000
 /** The same while calls wait for their result. */
 export const ANSWER_WITH_CALLS_MS = 20_000
 /** The most it gets, once sockets were replaced and no answer came. */
@@ -217,7 +222,8 @@ export class ConnectionWatch {
   private waitForAnswer(cutOff: boolean, pending: number, lateBefore: boolean): void {
     const question: Question = this.connection.callsWaiting() && !cutOff ? 'calls' : 'idle'
     this.question = question
-    const patience = question === 'calls' ? ANSWER_WITH_CALLS_MS : ANSWER_MS
+    const quiet = cutOff ? ANSWER_CUT_OFF_MS : ANSWER_MS
+    const patience = question === 'calls' ? ANSWER_WITH_CALLS_MS : quiet
     const sent = this.connection.sentBytes()
     this.after(Math.min(patience * 2 ** this.replaced[question], MAX_ANSWER_MS), (lateBy) => {
       // The page was busy or asleep: what came meanwhile is read first.

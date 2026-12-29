@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
+  ANSWER_CUT_OFF_MS,
   ANSWER_MS,
   ANSWER_WITH_CALLS_MS,
   FIRST_ASK_MS,
@@ -14,6 +15,7 @@ import { MockEngine, type MockWebSocket } from './mock-websocket'
 const RETRY_MS = 1_000
 /** Its time is up, and the second look a moment later is over. */
 const ANSWERED = ANSWER_MS + 1
+const ANSWERED_CUT_OFF = ANSWER_CUT_OFF_MS + 1
 const ANSWERED_WITH_CALLS = ANSWER_WITH_CALLS_MS + 1
 const HOUR = 3_600_000
 
@@ -64,14 +66,14 @@ describe('a connection that is dead although its socket is open', () => {
 
   describe('is replaced', () => {
     it.each([
-      ['the page comes back', () => show()],
-      ['the network comes back', online],
-      ['the page comes out of the back/forward cache', () => window.dispatchEvent(new Event('pageshow'))],
-    ])('soon after %s', (_, wake) => {
+      ['the page comes back', () => show(), ANSWERED],
+      ['the network comes back', online, ANSWERED_CUT_OFF],
+      ['the page comes out of the back/forward cache', () => window.dispatchEvent(new Event('pageshow')), ANSWERED],
+    ])('soon after %s', (_, wake, answered) => {
       const dead = engine.socket
       wake()
       expect(pings()).toBe(1)
-      pass(ANSWERED - 1)
+      pass(answered - 1)
       expect(engine.sockets).toHaveLength(1)
       pass(1)
       expect(engine.sockets).toHaveLength(2)
@@ -115,7 +117,7 @@ describe('a connection that is dead although its socket is open', () => {
     ])('just as soon with a call waiting, after %s', (_, wake) => {
       call()
       wake()
-      pass(ANSWERED)
+      pass(ANSWERED_CUT_OFF)
       expect(engine.sockets).toHaveLength(2)
     })
 
@@ -155,6 +157,14 @@ describe('a connection that is dead although its socket is open', () => {
   })
 
   describe('is told apart from one that works', () => {
+    it('when a weak signal takes its time', () => {
+      pass(QUIET_MS)
+      pass(ANSWER_MS - 1)
+      say('pong')
+      pass(QUIET_MS - 1)
+      expect(engine.sockets).toHaveLength(1)
+    })
+
     it('by any message', () => {
       for (const answer of ['pong', 'functionregistered']) {
         show()
