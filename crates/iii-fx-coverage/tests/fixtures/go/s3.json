@@ -1,0 +1,1 @@
+{"last":{"main.go":[21,22,23,24,34,35,36,37,39,40,41,42]},"total":{"main.go":{"lines":25,"ran":20,"partly":[[23,"if len(text) > 3 { kind = \"long\" }"]],"not_run":[[27,"func never() string {"],[28,"return \"not run\""],[44,"if len(os.Args) > 99 {"],[45,"fmt.Println(never())"]]}}}

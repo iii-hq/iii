@@ -77,6 +77,7 @@ fn session_with(
         allow_function_registration: true,
         context: json!({}),
         function_registration_prefix: None,
+        fx_seal: None,
     }
 }
 
@@ -99,6 +100,8 @@ async fn expect_result(
 ) -> (String, Option<serde_json::Value>, Option<ErrorBody>) {
     let invocation_id = Uuid::new_v4();
     let msg = Message::InvokeFunction {
+        publication_id: None,
+        fx_context: None,
         invocation_id: Some(invocation_id),
         function_id: function_id.to_string(),
         data: json!({ "hello": "world" }),
@@ -317,6 +320,8 @@ async fn listener_middleware_runs_in_caller_namespace() {
 
     let invocation_id = Uuid::new_v4();
     let msg = Message::InvokeFunction {
+        publication_id: None,
+        fx_context: None,
         invocation_id: Some(invocation_id),
         function_id: "api::thing".to_string(),
         data: json!({ "hello": "world" }),
@@ -435,6 +440,7 @@ async fn middleware_runs_for_non_infrastructure_engine_prefix() {
         .router_msg(
             &owner,
             &Message::RegisterFunction {
+                publication_id: None,
                 id: "engine::custom::probe".to_string(),
                 description: None,
                 request_format: None,
@@ -445,6 +451,8 @@ async fn middleware_runs_for_non_infrastructure_engine_prefix() {
                 private: false,
                 observable: true,
                 observe: None,
+                bound: None,
+                effects: None,
             },
         )
         .await

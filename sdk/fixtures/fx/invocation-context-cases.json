@@ -1,0 +1,10 @@
+{
+  "feature": "fx.context.v1",
+  "field": "fx_context",
+  "description": "Opaque engine-issued reference on an invokefunction envelope. Applications do not set it. For restricted deliveries only; do not copy it into caller, handler data, metadata, tracing, or invocationresult. IDs below are test values.",
+  "deliveries": [
+    {"name":"unrestricted","frame":{"type":"invokefunction","invocation_id":"00000000-0000-4000-8000-000000000001","function_id":"orders::get","data":{}}},
+    {"name":"restricted-a","frame":{"type":"invokefunction","invocation_id":"00000000-0000-4000-8000-000000000002","function_id":"orders::get","data":{},"fx_context":"10000000-0000-4000-8000-000000000001"}},
+    {"name":"restricted-b","frame":{"type":"invokefunction","invocation_id":"00000000-0000-4000-8000-000000000003","function_id":"orders::get","data":{},"fx_context":"10000000-0000-4000-8000-000000000002"}}
+  ]
+}

@@ -1,0 +1,31 @@
+{
+  "about": "A config key that is not set and has no default: left out.",
+  "interface_file": "../stock/interface.json",
+  "expected": {
+    "seal": {
+      "network": [
+        {
+          "host": "100.96.0.1",
+          "port": 49134
+        }
+      ],
+      "left_out": [
+        {
+          "effect": "stock:supplier.url",
+          "functions": [
+            "stock::refill"
+          ],
+          "key": {
+            "config": "supplier.url"
+          },
+          "reason": "configuration key `supplier.url` is not set, and the type has no default",
+          "to_open": "set it in config_override to one address (a URL or host:port) off this host, whose port is not a listener port of the engine"
+        }
+      ],
+      "mounts": [],
+      "digest": "sha256:473b56e8dbb0331f758d3ad543d43727c770965e323b7dde31f4ddfa45ddddc9",
+      "source": "interface",
+      "notes": []
+    }
+  }
+}

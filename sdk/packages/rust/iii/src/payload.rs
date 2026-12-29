@@ -23,7 +23,7 @@ use uuid::Uuid;
 use crate::{
     error::Error,
     iii::{handler_input, handler_output},
-    protocol::{Activation, Caller, ErrorBody},
+    protocol::{Activation, Caller, ErrorBody, FxReference, read_publication_id},
 };
 
 /// A call's input or a result: a tree, or JSON text.
@@ -155,6 +155,9 @@ impl Formatter for NumbersOfTree {
 /// `invokefunction`, with its payload as text.
 #[derive(Deserialize)]
 pub(crate) struct Invocation<'a> {
+    #[serde(default, deserialize_with = "read_publication_id")]
+    pub publication_id: Option<Uuid>,
+    pub fx_context: Option<FxReference>,
     pub invocation_id: Option<Uuid>,
     pub function_id: String,
     #[serde(borrow)]
@@ -162,6 +165,7 @@ pub(crate) struct Invocation<'a> {
     pub traceparent: Option<String>,
     pub baggage: Option<String>,
     pub metadata: Option<Value>,
+    pub namespace: Option<String>,
     pub caller: Option<Box<Caller>>,
     pub observe_depth: Option<u32>,
     pub activation: Option<Activation>,
@@ -382,7 +386,10 @@ mod tests {
             worker_id: Some("w".into()),
             ..Caller::default()
         };
+        let publication = Uuid::new_v4();
         let call = Message::InvokeFunction {
+            publication_id: Some(publication),
+            fx_context: Some(serde_json::from_value(json!(publication)).unwrap()),
             invocation_id: Some(Uuid::nil()),
             function_id: "f".into(),
             data: json!({ "n": [1, { "a": "\u{1}é" }] }),
@@ -390,7 +397,7 @@ mod tests {
             baggage: Some("b".into()),
             action: None,
             metadata: Some(json!({ "m": 1 })),
-            namespace: None,
+            namespace: Some("tenant".into()),
             caller: Some(Box::new(caller.clone())),
             observe_depth: Some(2),
             activation: None,
@@ -399,6 +406,10 @@ mod tests {
         let Some(Carrier::Invocation(read)) = Carrier::read(&text) else {
             panic!("a call");
         };
+        assert_eq!(read.publication_id, Some(publication));
+        let context = serde_json::to_value(read.fx_context.unwrap()).unwrap();
+        assert_eq!(context, json!(publication));
+        assert_eq!(read.namespace.as_deref(), Some("tenant"));
         assert_eq!(read.invocation_id, Some(Uuid::nil()));
         assert_eq!(read.function_id, "f");
         assert_eq!(read.data.get(), r#"{"n":[1,{"a":"\u0001é"}]}"#);
@@ -426,6 +437,35 @@ mod tests {
             r#"{"type":"invokefunction","function_id":1,"data":1}"#,
         ] {
             assert!(Carrier::read(other).is_none(), "{other}");
+        }
+    }
+
+    /// A call with a publication id that is not one must be refused, not taken
+    /// for a call of an engine that sends none.
+    #[test]
+    fn a_publication_id_is_read_as_the_message_reads_it() {
+        let id = Uuid::new_v4();
+        for (written, expected) in [
+            (None, None),
+            (Some(json!(id)), Some(id)),
+            (Some(Value::Null), Some(Uuid::nil())),
+            (Some(json!("not an id")), Some(Uuid::nil())),
+            (Some(json!(id.simple())), Some(Uuid::nil())),
+            (Some(json!(1)), Some(Uuid::nil())),
+        ] {
+            let member = written.map_or(String::new(), |id| format!(r#""publication_id":{id},"#));
+            let text =
+                format!(r#"{{"type":"invokefunction",{member}"function_id":"f","data":null}}"#);
+            let Some(Carrier::Invocation(read)) = Carrier::read(&text) else {
+                panic!("a call: {text}");
+            };
+            assert_eq!(read.publication_id, expected, "{text}");
+            let Message::InvokeFunction { publication_id, .. } =
+                serde_json::from_str(&text).unwrap()
+            else {
+                panic!("a call: {text}");
+            };
+            assert_eq!(publication_id, expected, "{text}");
         }
     }
 

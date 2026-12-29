@@ -2,6 +2,14 @@
 
 export const SITE_ORIGIN = 'https://iii.dev'
 
+const DOCS_ON_SITE = /^https:\/\/iii\.dev(?=\/docs(?:[/?#]|$))/
+
+/**
+ * `https://iii.dev/docs/install` → `/docs/install`; any other URL is unchanged. A rendered docs link stays on the
+ * host that serves the page, so a Vercel preview opens the docs of its own branch.
+ */
+export const localDocsUrl = (url: string) => url.replace(DOCS_ON_SITE, '')
+
 /** The Markdown twin of a docs page: `/docs/next/install` → `/docs/next/install.md`, `/docs` → `/docs/index.md` */
 export const mdPath = (url: string) => `${url === '/docs' ? '/docs/index' : url}.md`
 

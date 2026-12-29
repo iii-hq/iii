@@ -10,6 +10,7 @@
 
 use std::{
     collections::BTreeMap,
+    fs::{File, TryLockError},
     io::Read,
     path::{Path, PathBuf},
     time::Duration,
@@ -296,6 +297,23 @@ pub(crate) struct ResolvedWorker {
     /// The worker's own default configuration, if it ships one.
     #[serde(default)]
     config: Option<serde_json::Value>,
+    /// iii fx: the handle of the organization that owns the worker, from `author: {handle,
+    /// verified}`. `null`, no key, or any other shape is no author.
+    #[serde(default, deserialize_with = "author_handle")]
+    author: Option<String>,
+}
+
+/// The `handle` of a graph node's `author`. A shape this reader does not know is no author, which
+/// trusts nothing, rather than a failed resolve.
+fn author_handle<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    let author = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(author
+        .as_ref()
+        .and_then(|author| author.get("handle"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -317,6 +335,11 @@ pub struct ResolvedPackage {
         skip_serializing_if = "is_default_registry"
     )]
     pub registry: String,
+    /// iii fx: the handle of the organization that owns the package, as `/resolve` named it.
+    /// Written for [`DEFAULT_REGISTRY`] only, and absent when it named none; a lock written
+    /// before iii fx has none either ([`crate::fx::trust`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
     pub version: String,
     #[serde(rename = "type")]
     pub kind: String,
@@ -799,6 +822,7 @@ fn into_resolved_package(
         name: worker.name,
         alias_of: worker.alias_of,
         registry: registry.to_string(),
+        author: crate::fx::trust::lock_author(registry, worker.author.as_deref()),
         version: worker.version,
         kind: worker.kind,
         artifacts,
@@ -920,6 +944,26 @@ impl ProjectPackage {
     }
 }
 
+/// The lowercase sha256 of the artifact `resolved` locks for `platform`, when the installed
+/// receipt of `container` names the same package, version and digest. The one rule by which
+/// an installed package is the locked one.
+pub(crate) fn installed_artifact(
+    packages: Option<&ProjectPackages>,
+    container: &str,
+    resolved: &ResolvedPackage,
+    platform: Platform,
+) -> Option<String> {
+    let entry = packages?.containers.get(container)?;
+    let artifact = resolved
+        .artifacts
+        .get(artifact_target(resolved, platform))?;
+    let digest = entry.sha256.strip_prefix("sha256:")?;
+    (entry.name == package_name(resolved)
+        && entry.version == resolved.version
+        && digest.eq_ignore_ascii_case(&artifact.sha256))
+    .then(|| artifact.sha256.to_ascii_lowercase())
+}
+
 /// Reads `.iii/workers/.packages.json` of the project in `compose_dir`; `None` when there is none.
 pub(crate) fn read_project_packages(compose_dir: &Path) -> Result<Option<ProjectPackages>> {
     let path = crate::build_record::workers_root(compose_dir).join(PROJECT_PACKAGES_FILE);
@@ -939,6 +983,64 @@ pub(crate) fn read_project_packages(compose_dir: &Path) -> Result<Option<Project
 
 /// The lock file in `.iii/workers/` that one materialization holds at a time.
 const WORKERS_LOCK_FILE: &str = ".lock";
+
+/// A lock held on `.iii/workers/.lock`, released when dropped.
+///
+/// Closing the file is not enough: a child that another thread forks holds a
+/// copy of the descriptor until its exec, and the lock lasts while any copy is
+/// open. Unlocking ends it for every copy, as `fslock::LockFile` does on drop.
+#[derive(Debug)]
+pub(crate) struct WorkersLock(File);
+
+impl Drop for WorkersLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+/// Takes a nonblocking shared lock on the existing project lock file. Only the
+/// materializer may create it. `fslock::LockFile::open` opens writable and creates
+/// missing files, so both project paths use `File`'s locks on the same file.
+pub(crate) fn try_read_project_workers_lock(compose_dir: &Path) -> Result<WorkersLock> {
+    let path = crate::build_record::workers_root(compose_dir).join(WORKERS_LOCK_FILE);
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Do not wait for a peer if a non-regular file occupies the lock path.
+        options.custom_flags(nix::libc::O_NONBLOCK);
+    }
+    let file = options.open(&path).map_err(io_error(&path))?;
+    if !file.metadata().map_err(io_error(&path))?.is_file() {
+        return Err(io_error(&path)(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "project workers lock is not a regular file",
+        )));
+    }
+    file.try_lock_shared()
+        .map_err(|error| io_error(&path)(error.into()))?;
+    Ok(WorkersLock(file))
+}
+
+/// The materializer creates this lock if necessary, then waits for exclusive access.
+async fn lock_project_workers(workers: &Path) -> Result<WorkersLock> {
+    let path = workers.join(WORKERS_LOCK_FILE);
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(io_error(&path))?;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(WorkersLock(file)),
+            Err(TryLockError::WouldBlock) => tokio::time::sleep(Duration::from_millis(50)).await,
+            Err(TryLockError::Error(source)) => return Err(io_error(&path)(source)),
+        }
+    }
+}
 
 /// Makes `.iii/workers/` match the lock: copies missing or changed packages from the cache, removes
 /// the directories of containers no longer locked, rewrites `.iii/workers/.packages.json`.
@@ -1009,7 +1111,7 @@ pub(crate) async fn materialize_project_checked(
     std::fs::create_dir_all(&workers).map_err(io_error(&workers))?;
     // Shared with every disk job below: a job outlives a dropped future until it next checks
     // its cancellation, and must not meet another run in `.iii/workers/` meanwhile.
-    let guard = std::sync::Arc::new(lock_exclusive(&workers.join(WORKERS_LOCK_FILE)).await?);
+    let guard = std::sync::Arc::new(lock_project_workers(&workers).await?);
     // Before the check: `.iii/workers/.lock` exists now, and must stay ignored even when the check
     // fails.
     crate::build_record::ignore_all(&workers)?;
@@ -1177,7 +1279,7 @@ async fn copy_package(
     platform: Platform,
     cache_root: &Path,
     workers: &Path,
-    guard: &std::sync::Arc<fslock::LockFile>,
+    guard: &std::sync::Arc<WorkersLock>,
 ) -> Result<()> {
     // Verifies the entry, and downloads it again when it is missing or damaged.
     install_resolved_on(container, resolved, platform, cache_root).await?;
@@ -2779,6 +2881,12 @@ pub(crate) enum BinarySymlinks {
     Skip,
 }
 
+/// The install directory of the package that has `program`.
+pub(crate) fn package_root(program: &Path) -> Option<&Path> {
+    let mut folders = program.ancestors().skip(1);
+    folders.find(|folder| folder.join(INTEGRITY_FILE).is_file())
+}
+
 /// Finds the native executable inside an install directory.
 fn installed_binary(install_dir: &Path) -> Option<PathBuf> {
     package_binary(install_dir, BinarySymlinks::Follow)
@@ -3197,6 +3305,7 @@ mod tests {
             name: "kanban".to_string(),
             alias_of: None,
             registry: DEFAULT_REGISTRY.to_string(),
+            author: None,
             version: "1.0.0".to_string(),
             kind: "binary".to_string(),
             artifacts: BTreeMap::from([(
@@ -4617,6 +4726,7 @@ mod tests {
                 name: container.to_string(),
                 alias_of: None,
                 registry: DEFAULT_REGISTRY.to_string(),
+                author: None,
                 version: version.to_string(),
                 kind: "binary".to_string(),
                 artifacts: BTreeMap::from([(
@@ -4840,6 +4950,7 @@ mod tests {
             name: "tool".to_string(),
             alias_of: None,
             registry: DEFAULT_REGISTRY.to_string(),
+            author: None,
             version: "1.0.0".to_string(),
             kind: "binary".to_string(),
             artifacts: [(host, 'a'), (linux, linux_digest)]
@@ -4876,6 +4987,7 @@ mod tests {
             name: "tool".to_string(),
             alias_of: None,
             registry: DEFAULT_REGISTRY.to_string(),
+            author: None,
             version: "1.0.0".to_string(),
             kind: kind.to_string(),
             artifacts: [host_target(), vm_targets()[0]]
@@ -4938,6 +5050,7 @@ mod tests {
                 name: "tool".to_string(),
                 alias_of: None,
                 registry: DEFAULT_REGISTRY.to_string(),
+                author: None,
                 version: "1.0.0".to_string(),
                 kind: "binary".to_string(),
                 artifacts: artifacts.clone(),
@@ -5456,6 +5569,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_workers_lock_ends_with_its_guard_while_a_copy_of_its_descriptor_is_open() {
+        let project = tempfile::tempdir().unwrap();
+        let workers = crate::build_record::workers_root(project.path());
+        std::fs::create_dir_all(&workers).unwrap();
+        let path = workers.join(WORKERS_LOCK_FILE);
+
+        // `try_clone` stands for the copy that a child forked by another thread
+        // holds until its exec.
+        let materializer = lock_project_workers(&workers).await.unwrap();
+        let copy = materializer.0.try_clone().unwrap();
+        drop(materializer);
+        let reader = try_read_project_workers_lock(project.path())
+            .expect("the materializer's lock ends with its guard");
+        let shared_copy = reader.0.try_clone().unwrap();
+        drop(reader);
+        File::open(&path)
+            .unwrap()
+            .try_lock()
+            .expect("a reader's lock ends with its guard");
+        drop((copy, shared_copy));
+    }
+
+    #[tokio::test]
     async fn a_failed_check_in_a_new_project_leaves_workers_ignored() {
         let project = tempfile::tempdir().unwrap();
         let cache = tempfile::tempdir().unwrap();
@@ -5801,6 +5937,52 @@ mod tests {
         );
         assert!(!project.path().join(".iii/workers").exists());
         assert!(!project.path().join("x").exists());
+    }
+
+    /// iii fx: a graph node's `author` (`{handle, verified}` or `null`) becomes the lock's
+    /// `author`, for the default registry only. Any other shape, or no key, records no author and
+    /// does not fail the resolve: an author trusts, its absence never blocks an install.
+    #[test]
+    fn the_author_of_a_graph_node_reaches_the_lock_of_the_default_registry_only() {
+        let node = |author: Option<serde_json::Value>| -> ResolvedWorker {
+            let mut node = serde_json::json!({
+                "name": "orders", "version": "1.0.0", "type": "bundle",
+                "archive_url": "https://example.test/orders.tar.gz", "sha256": "a".repeat(64),
+            });
+            if let Some(author) = author {
+                node["author"] = author;
+            }
+            serde_json::from_value(node).unwrap()
+        };
+        let author = |registry: &str, author: Option<serde_json::Value>| {
+            selected_package("orders", registry, node(author))
+                .unwrap()
+                .package
+                .author
+        };
+        let acme = serde_json::json!({"handle": "acme", "verified": false});
+        assert_eq!(
+            author(DEFAULT_REGISTRY, Some(acme.clone())),
+            Some("acme".to_string())
+        );
+        assert_eq!(
+            author(
+                DEFAULT_REGISTRY,
+                Some(serde_json::json!({"handle": "iii", "verified": true}))
+            ),
+            Some("iii".to_string())
+        );
+        assert_eq!(author("https://registry.example.test", Some(acme)), None);
+        for odd in [
+            None,
+            Some(serde_json::Value::Null),
+            Some(serde_json::json!("iii")),
+            Some(serde_json::json!({"verified": true})),
+            Some(serde_json::json!({"handle": 7})),
+            Some(serde_json::json!({"handle": "Acme"})),
+        ] {
+            assert_eq!(author(DEFAULT_REGISTRY, odd.clone()), None, "{odd:?}");
+        }
     }
 }
 

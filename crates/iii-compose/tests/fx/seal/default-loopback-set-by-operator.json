@@ -1,0 +1,84 @@
+{
+  "about": "The operator writes the same address as the default: it stays in the network, where the operator plane check of a start refuses it. The other default is left out.",
+  "interface": {
+    "worker": "queue",
+    "functions": [
+      {
+        "id": "queue::define",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "connect",
+            "name": "queue:adapter.config.amqp_url",
+            "place": {
+              "config": "adapter.config.amqp_url",
+              "default": "amqp://localhost:5672",
+              "host": "localhost",
+              "port": 5672
+            },
+            "evidence": "in code"
+          },
+          {
+            "kind": "connect",
+            "name": "queue:adapter.config.redis_url",
+            "place": {
+              "config": "adapter.config.redis_url",
+              "default": "redis://localhost:6379",
+              "host": "localhost",
+              "port": 6379
+            },
+            "evidence": "in code"
+          }
+        ]
+      }
+    ]
+  },
+  "config": {
+    "adapter": {
+      "config": {
+        "redis_url": "redis://localhost:6379"
+      }
+    }
+  },
+  "operator_config": {
+    "adapter": {
+      "config": {
+        "redis_url": "redis://localhost:6379"
+      }
+    }
+  },
+  "expected": {
+    "seal": {
+      "network": [
+        {
+          "host": "100.96.0.1",
+          "port": 49134
+        },
+        {
+          "host": "localhost",
+          "port": 6379
+        }
+      ],
+      "left_out": [
+        {
+          "effect": "queue:adapter.config.amqp_url",
+          "functions": [
+            "queue::define"
+          ],
+          "key": {
+            "config": "adapter.config.amqp_url"
+          },
+          "host": "localhost",
+          "port": 5672,
+          "reason": "the compose file does not set configuration key `adapter.config.amqp_url`, and its default localhost:5672 is closed to a sealed worker (the host's loopback); a connection there is refused, and is a breach",
+          "to_open": "set it in config_override to one address (a URL or host:port) off this host, whose port is not a listener port of the engine"
+        }
+      ],
+      "mounts": [],
+      "digest": "sha256:7aa9229565fdc4249a208400ab270c770ab350557934ca17c07b0584df7fa38a",
+      "source": "interface",
+      "notes": []
+    }
+  }
+}

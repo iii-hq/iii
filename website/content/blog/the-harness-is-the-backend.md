@@ -373,4 +373,4 @@ backend. And the backend is whatever connects to iii.
 When you get the primitive right, the categories collapse and complexity is
 radically simplified.
 
-iii is open source. Get started with our [quickstart](https://docs.iii.dev).
+iii is open source. Get started with our [quickstart](https://iii.dev/docs/quickstart).

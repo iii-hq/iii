@@ -55,6 +55,10 @@ export const FEATURE_OBSERVE_V2 = 'observe.v2'
  * (0.25, rc) is sent and announces the legacy `source.on`, deprecated.
  */
 export const FEATURE_OBSERVE_CAPTURE = 'observe.capture'
+export const FEATURE_FX_CONTEXT = 'fx.context.v1'
+export const FEATURE_FX_PUBLICATION = 'fx.publication.v1'
+/** Engine-only: it enforces marked payload function references. */
+export const FEATURE_FX_FUNCTION_POLICY = 'fx.function-policy.v1'
 export const FEATURE_LOCAL_DISPATCH_V1 = 'local-dispatch.v1'
 /**
  * Declared by the SDK only: it receives JSON messages up to 64 MiB, so the
@@ -63,6 +67,8 @@ export const FEATURE_LOCAL_DISPATCH_V1 = 'local-dispatch.v1'
 export const FEATURE_LARGE_MESSAGES_V1 = 'large-messages.v1'
 /** What this SDK declares in `engine::workers::register`. */
 export const SDK_FEATURES: readonly string[] = [
+  FEATURE_FX_CONTEXT,
+  FEATURE_FX_PUBLICATION,
   FEATURE_OBSERVE_V1,
   FEATURE_OBSERVE_V2,
   FEATURE_OBSERVE_CAPTURE,
@@ -170,6 +176,7 @@ export type ObserverInfoWire = {
 }
 
 export type FunctionRegisteredMessage = {
+  publication_id?: string
   message_type: MessageType.FunctionRegistered
   id: string
   namespace: string
@@ -258,6 +265,7 @@ export type ErrorBody = {
   code: string
   message: string
   stacktrace?: string
+  details?: Record<string, unknown>
 }
 
 export type RegisterFunctionFormat = {
@@ -289,6 +297,7 @@ export type RegisterFunctionFormat = {
 }
 
 export type RegisterFunctionMessage = {
+  publication_id?: string
   message_type: MessageType.RegisterFunction
   /**
    * The path of the function (use :: for namespacing, e.g. external::my_lambda).
@@ -341,6 +350,26 @@ export type RegisterFunctionMessage = {
    * whose payloads carry credentials. Default `true`; sent only when `false`.
    */
   observable?: boolean
+  /**
+   * What the function does outside its process (iii fx): its entry of the
+   * worker's `interface.json`. The SDK fills it; it is not an option of
+   * `registerFunction`. A malformed value registers the function as
+   * `unknown`.
+   */
+  effects?: RegisterFunctionEffects
+}
+
+/**
+ * The `effects` of a registration (iii fx), as the check wrote them in
+ * `interface.json`. The engine shows them in `engine::functions::info`.
+ */
+export type RegisterFunctionEffects = {
+  /** One item per effect, as `{ kind: 'write', name: 'notes:Notes', ... }`. An item with `from` is inherited. */
+  list: Record<string, unknown>[]
+  /** The grade of the function in the file. From the lowest: `unknown`, `self-declared`, `declared`, `confirmed`. */
+  grade: 'unknown' | 'self-declared' | 'declared' | 'confirmed'
+  /** The laws that the author states. No test proves a law. */
+  laws?: ('idempotent' | 'commutative' | 'deterministic')[] | null
 }
 
 /**
@@ -442,6 +471,8 @@ export type CallRequest<TInput = unknown> =
 export type TriggerRequest<TInput = unknown> = CallRequest<TInput>
 
 export type InvokeFunctionMessage = {
+  publication_id?: string
+  fx_context?: string
   message_type: MessageType.InvokeFunction
   /**
    * This is optional for async invocations
@@ -555,6 +586,7 @@ export type WorkerRegisteredMessage = {
  *   stays open.
  */
 export type RegistrationRejectedMessage = {
+  publication_id?: string
   message_type: MessageType.RegistrationRejected
   /** Machine-readable rejection code. */
   code: string

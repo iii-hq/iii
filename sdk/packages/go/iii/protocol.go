@@ -27,6 +27,7 @@ package iii
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/google/uuid"
@@ -62,13 +63,13 @@ const (
 	MsgLocalInvocationStats MessageType = "localinvocationstats"
 )
 
-// ErrorBody is the wire representation of a remote error: a code, a message and an
-// optional stack trace. It is intentionally minimal; a [Client.Call] caller
-// receives it as an [InvocationError] (read it with errors.As).
+// ErrorBody carries a remote error and its optional stack trace and details.
+// A [Client.Call] caller receives it as an [InvocationError] (read it with errors.As).
 type ErrorBody struct {
-	Code       string  `json:"code"`
-	Message    string  `json:"message"`
-	Stacktrace *string `json:"stacktrace,omitempty"`
+	Code       string                      `json:"code"`
+	Message    string                      `json:"message"`
+	Stacktrace *string                     `json:"stacktrace,omitempty"`
+	Details    *map[string]json.RawMessage `json:"details,omitempty"`
 }
 
 func (e *ErrorBody) Error() string {
@@ -174,6 +175,31 @@ type RegisterFunctionMessage struct {
 	Private bool `json:"private,omitempty"`
 	// Observable false refuses every observer (NOT_OBSERVABLE); absent means true.
 	Observable *bool `json:"observable,omitempty"`
+	// Effects is what the function does outside its process (iii fx): its entry of
+	// the worker's interface.json, {"list", "grade", "laws"}. The SDK fills it; it is
+	// not an option of RegisterFunction. A malformed value registers the function as
+	// unknown.
+	Effects json.RawMessage `json:"effects,omitempty"`
+}
+
+// UnmarshalJSON decodes a RegisterFunction. It refuses a "bound" (a limit of one
+// function), which this message has no field for, rather than dropping it.
+// A struct that embeds this message gets this method: give it its own to decode
+// more fields.
+func (m *RegisterFunctionMessage) UnmarshalJSON(data []byte) error {
+	type plain RegisterFunctionMessage
+	var aux struct {
+		*plain
+		Bound json.RawMessage `json:"bound"`
+	}
+	aux.plain = (*plain)(m)
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	if aux.Bound != nil {
+		return errors.New(`a function registration does not take a "bound"`)
+	}
+	return nil
 }
 
 // UnregisterFunction removes a previously registered function.
@@ -194,6 +220,7 @@ type UnregisterFunctionMessage struct {
 // backward compatible. Distinct from RegisterFunction's registration-level Metadata:
 // this one is scoped to a single call.
 type InvokeFunctionMessage struct {
+	FXContext    *string         `json:"fx_context,omitempty"`
 	InvocationID *uuid.UUID      `json:"invocation_id,omitempty"`
 	FunctionID   string          `json:"function_id"`
 	Data         json.RawMessage `json:"data"`
@@ -719,15 +746,31 @@ type DecodedMessage struct {
 // UnmarshalMessage decodes a wire frame by peeking at "type" and then decoding into
 // the matching variant struct. It is the Go counterpart of serde's tag dispatch.
 func UnmarshalMessage(data []byte) (*DecodedMessage, error) {
+	out, _, err := decodeWireMessage(data)
+	return out, err
+}
+
+// Keep publication identity inside the transport codec, not in the public
+// invocation model. A present malformed field must not become ordinary traffic.
+func decodeWireMessage(data []byte) (*DecodedMessage, string, error) {
 	var envelope struct {
-		Type MessageType `json:"type"`
+		Type        MessageType     `json:"type"`
+		Publication json.RawMessage `json:"publication_id"`
 	}
 	if err := json.Unmarshal(data, &envelope); err != nil {
-		return nil, fmt.Errorf("iii: decoding message envelope: %w", err)
+		return nil, "", fmt.Errorf("iii: decoding message envelope: %w", err)
 	}
+	var token string
+	if envelope.Publication != nil && (json.Unmarshal(envelope.Publication, &token) != nil || token == "") {
+		token = "invalid"
+	}
+	out, err := decodeVariant(data, envelope.Type)
+	return out, token, err
+}
 
-	out := &DecodedMessage{Type: envelope.Type}
-	switch envelope.Type {
+func decodeVariant(data []byte, typ MessageType) (*DecodedMessage, error) {
+	out := &DecodedMessage{Type: typ}
+	switch typ {
 	case MsgRegisterFunction:
 		out.RegisterFunction = &RegisterFunctionMessage{}
 		return out, decodeInto(data, out.RegisterFunction)
@@ -786,7 +829,7 @@ func UnmarshalMessage(data []byte) (*DecodedMessage, error) {
 		out.ObserverStateChanged = &ObserverStateChangedMessage{}
 		return out, decodeInto(data, out.ObserverStateChanged)
 	default:
-		return nil, fmt.Errorf("iii: unknown message type %q", envelope.Type)
+		return nil, fmt.Errorf("iii: unknown message type %q", typ)
 	}
 }
 

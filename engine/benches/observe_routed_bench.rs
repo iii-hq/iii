@@ -180,10 +180,19 @@ async fn run(b: &Bench, iters: u64, per_call: u64, keys: u64) -> Duration {
         let out = match &b.metadata {
             Some(metadata) => {
                 b.t.engine
-                    .call_with_metadata(OBSERVED, json!({ "k": k }), Some(metadata.clone()))
+                    .call_with_metadata(
+                        iii::engine::Cause::unknown(),
+                        OBSERVED,
+                        json!({ "k": k }),
+                        Some(metadata.clone()),
+                    )
                     .await
             }
-            None => b.t.engine.call(OBSERVED, json!({ "k": k })).await,
+            None => {
+                b.t.engine
+                    .call(iii::engine::Cause::unknown(), OBSERVED, json!({ "k": k }))
+                    .await
+            }
         };
         assert!(out.is_ok(), "call failed: {out:?}");
     }

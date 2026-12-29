@@ -66,13 +66,21 @@ where
 pub(crate) struct WsTx {
     sink: SplitSink<WsStream, WsMessage>,
     hold: Option<Hold>,
+    can_take_back: bool,
 }
 
 /// Splits a connection for one task to send and receive on.
 pub(crate) fn split(stream: WsStream) -> (WsTx, SplitStream<WsStream>) {
     let hold = Hold::of(&stream);
+    // TLS counts its records: one left out breaks every one after it.
+    let can_take_back = matches!(stream.get_ref(), MaybeTlsStream::Plain(_));
     let (sink, stream) = stream.split();
-    (WsTx { sink, hold }, stream)
+    let sender = WsTx {
+        sink,
+        hold,
+        can_take_back,
+    };
+    (sender, stream)
 }
 
 impl WsTx {
@@ -90,17 +98,29 @@ impl WsTx {
         self.hold.is_some()
     }
 
-    /// Sends messages in order, in one write if the system takes it whole.
+    /// Whether [`send_as_one`](Self::send_as_one) can take back messages that
+    /// the system did not begin to take: not over TLS, once they are encrypted.
+    pub(crate) fn can_take_back(&self) -> bool {
+        self.can_take_back
+    }
+
+    /// Sends messages in order, in one write if the system takes it whole;
+    /// returns how many were sent.
+    ///
+    /// When the system has no room for all of them, the ones after the message
+    /// it is in the middle of are taken back, if they
+    /// [can be](Self::can_take_back): whether they still go out may have
+    /// changed once there is room.
     ///
     /// With an error comes the number of messages the system had taken whole:
     /// what [`send`](Self::send) in a loop would have sent before failing.
     pub(crate) async fn send_as_one(
         &mut self,
-        messages: impl ExactSizeIterator<Item = WsMessage>,
+        messages: impl Iterator<Item = WsMessage>,
         timeout: Duration,
-    ) -> Result<(), (usize, SendError)> {
+    ) -> Result<usize, (usize, SendError)> {
         let hold = self.hold.clone().unwrap_or_default();
-        let mut ends = Vec::with_capacity(messages.len());
+        let mut ends = Vec::with_capacity(messages.size_hint().1.unwrap_or(0));
         hold.hold();
         let sent = tokio::time::timeout(timeout, async {
             for message in messages {
@@ -108,12 +128,23 @@ impl WsTx {
                 ends.push(hold.accepted());
             }
             hold.release();
-            self.sink.flush().await
+            let mut flush = self.sink.flush();
+            if let Poll::Ready(flushed) = futures_util::poll!(&mut flush) {
+                return flushed;
+            }
+            if self.can_take_back {
+                let whole = ends.iter().filter(|end| **end <= hold.written()).count();
+                ends.truncate(whole + 1);
+                if let Some(end) = ends.last() {
+                    hold.take_back(*end);
+                }
+            }
+            flush.await
         })
         .await;
         hold.release();
         let error = match sent {
-            Ok(Ok(())) => return Ok(()),
+            Ok(Ok(())) => return Ok(ends.len()),
             Ok(Err(error)) => SendError::Socket(error),
             Err(_) => SendError::Timeout,
         };
@@ -170,6 +201,8 @@ struct HoldState {
     held: AtomicBool,
     accepted: AtomicU64,
     written: AtomicU64,
+    /// Held bytes to forget, at the end of what is held.
+    taken_back: AtomicU64,
 }
 
 impl Hold {
@@ -194,6 +227,14 @@ impl Hold {
     /// The bytes the system took since the stream opened.
     pub(crate) fn written(&self) -> u64 {
         self.0.written.load(Ordering::Relaxed)
+    }
+
+    /// Forgets what was accepted after `end`, still held: the next flush
+    /// doesn't write it.
+    fn take_back(&self, end: u64) {
+        let extra = self.accepted() - end;
+        self.0.accepted.store(end, Ordering::Relaxed);
+        self.0.taken_back.store(extra, Ordering::Relaxed);
     }
 
     // The stream and its connection's loop are on one task: nothing is
@@ -242,6 +283,8 @@ impl HoldableTcp {
 
     /// Writes what was held, before anything that comes after it.
     fn poll_held(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let taken_back = self.hold.0.taken_back.swap(0, Ordering::Relaxed);
+        self.held.truncate(self.held.len() - taken_back as usize);
         while self.sent < self.held.len() {
             let wrote = ready!(Pin::new(&mut self.tcp).poll_write(cx, &self.held[self.sent..]))?;
             if wrote == 0 {

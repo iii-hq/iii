@@ -57,6 +57,7 @@ fn call_metadata() -> Value {
 
 fn completed(metadata: Option<Arc<Value>>) -> super::Completed {
     super::Completed {
+        source: Default::default(),
         delivery: super::Delivery::Engine,
         function: Arc::new((DEFAULT_NAMESPACE.to_string(), "test::src".to_string())),
         invocation_id: super::InvocationId::Uuid(Uuid::new_v4()),
@@ -70,8 +71,7 @@ fn completed(metadata: Option<Arc<Value>>) -> super::Completed {
         started_at_ms: 1,
         duration_ms: 2.0,
         depth: 0,
-        traceparent: None,
-        baggage: None,
+        trace: None,
         queues: AtomicUsize::new(0),
         charged: AtomicUsize::new(0),
         encoded: once_cell::race::OnceBox::new(),
@@ -110,7 +110,12 @@ async fn the_envelope_carries_the_call_metadata_unchanged() {
     .await;
 
     let out = engine
-        .call_with_metadata("test::src", json!({ "n": 1 }), Some(call_metadata()))
+        .call_with_metadata(
+            crate::engine::Cause::unknown(),
+            "test::src",
+            json!({ "n": 1 }),
+            Some(call_metadata()),
+        )
         .await;
     assert_eq!(out.unwrap(), Some(json!({ "n": 1 })));
     let payload = test_support::next(&mut sink).await;
@@ -122,7 +127,12 @@ async fn the_envelope_carries_the_call_metadata_unchanged() {
 
     // A call without metadata: the field is left out, not `null`.
     engine
-        .call_with_metadata("test::src", json!({ "n": 2 }), None)
+        .call_with_metadata(
+            crate::engine::Cause::unknown(),
+            "test::src",
+            json!({ "n": 2 }),
+            None,
+        )
         .await
         .unwrap();
     let payload = test_support::next(&mut sink).await;
@@ -149,7 +159,12 @@ async fn every_observer_capturing_metadata_receives_identical_metadata() {
     observe(&engine, "obs-plain", "test::dst", vec![Capture::Input]).await;
 
     engine
-        .call_with_metadata("test::src", json!({ "n": 1 }), Some(call_metadata()))
+        .call_with_metadata(
+            crate::engine::Cause::unknown(),
+            "test::src",
+            json!({ "n": 1 }),
+            Some(call_metadata()),
+        )
         .await
         .unwrap();
     let mut got = std::collections::BTreeMap::new();

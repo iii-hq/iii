@@ -363,7 +363,7 @@ impl WorkerSocketUpgrade {
     {
         let on_upgrade = self.on_upgrade;
         let max_message_size = self.max_message_size;
-        tokio::spawn(async move {
+        iii_compose_base::task::spawn(async move {
             let upgraded = match on_upgrade.await {
                 Ok(upgraded) => upgraded,
                 Err(err) => {

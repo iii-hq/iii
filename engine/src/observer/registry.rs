@@ -6,6 +6,28 @@
 
 //! `observe` / `unobserve`, and the observing connection's lifecycle
 //! (disconnect, grace, `Reattach`).
+//!
+//! Lock order, for the observers and what they wait for. A thread that holds
+//! a lock waits only for one that is later in this list:
+//!
+//! 1. The gate of a function's registrations, then its shard of
+//!    `function_owners`: a release holds that shard while the observers hear
+//!    that the function is gone. With a later lock held, `function_owners`
+//!    is only tried.
+//! 2. The `sync` of a `FunctionEntry`, then `rebuild`, the members of the
+//!    entry, the `flow` of an observer.
+//! 3. The status of an observer.
+//! 4. A shard of a map: the indexes of the observers; and, in this order,
+//!    the publication of a function, `functions`, the graph of its
+//!    namespace, the connections.
+//! 5. The locks whose holder waits for no other: the options and the
+//!    `args_plan` of an entry, `naming`, the ones of the seals and of the
+//!    functions that the engine hosts.
+//!
+//! With a shard of 4 held, no lock of 1 to 3 is waited for: an iteration
+//! collects first, and asks the observers after it. The one place that takes
+//! members under a shard, `drop_entry_if_unused`, tries `sync` first: who
+//! holds the members without it waits only for the options.
 
 use std::{
     sync::{Arc, atomic::Ordering},
@@ -26,11 +48,13 @@ use super::{
 };
 use crate::{
     engine::Engine,
+    function::HandlerFn,
     protocol::{
         DEFAULT_NAMESPACE, ErrorBody, INVALID_NAMESPACE, Message, ObserveSource, ObserveTarget,
         ObserverState, is_blank_namespace, observe_codes,
     },
     worker_connections::WorkerConnection,
+    workers::calls_record::Why,
 };
 
 /// Longest observer id accepted. Ids are client-generated UUIDs; the
@@ -251,24 +275,30 @@ fn requested_registration_hook_input(observer: &Observer, context: &Value) -> Va
     )
 }
 
-/// Calls the registration hook `hook` for observer `id` of connection
-/// `worker`: its object answer, which may rewrite the registration, or
+/// Calls the registration hook `hook` for observer `id` of `worker`: its
+/// object answer, which may rewrite the registration, or
 /// `None` when it denies it (any other answer, or a failed call).
 async fn registration_hook(
     engine: &Engine,
     hook: &str,
-    worker: Uuid,
+    worker: &WorkerConnection,
     id: &str,
     input: Value,
 ) -> Option<Map<String, Value>> {
     match engine
-        .call_value_with_metadata_ns(DEFAULT_NAMESPACE, hook, input, None)
+        .call_value_with_metadata_ns(
+            engine.cause_of_message(Why::ObserveHook, worker, None),
+            DEFAULT_NAMESPACE,
+            hook,
+            input,
+            None,
+        )
         .await
     {
         Ok(Some(Value::Object(answer))) => Some(answer),
         other => {
             tracing::warn!(
-                worker_id = %worker,
+                worker_id = %worker.id,
                 observer_id = %id,
                 result = ?other,
                 "observer registration denied by hook"
@@ -289,6 +319,15 @@ fn owned_by_another_connection(id: &str) -> ErrorBody {
 /// disposed, not in `error`, its connection closed within the grace period.
 fn left_behind(flags: &Flags) -> bool {
     flags.disposed.is_none() && flags.failed.is_none() && !flags.observing_connected
+}
+
+/// Whether two reads of a function found the same registration, or both none.
+fn same_registration(a: &Option<Arc<HandlerFn>>, b: &Option<Arc<HandlerFn>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 impl ObserverRegistry {
@@ -494,7 +533,7 @@ impl ObserverRegistry {
                     activation_metadata.as_ref(),
                     &session.context,
                 );
-                match registration_hook(engine, hook, worker.id, &id, hook_input).await {
+                match registration_hook(engine, hook, worker, &id, hook_input).await {
                     Some(answer) => {
                         if let Some(s) = answer.get("function_id").and_then(Value::as_str) {
                             function_id = s.to_string();
@@ -528,16 +567,71 @@ impl ObserverRegistry {
             if let Some(prefix) = &session.function_registration_prefix {
                 target_id = format!("{prefix}::{target_id}");
             }
-            for (namespace, function) in [
-                (&function_namespace, &function_id),
-                (&target_namespace, &target_id),
-            ] {
-                if !engine.is_function_allowed(session, Some(namespace), function) {
-                    return Err(reject(
+            let source = (function_namespace.clone(), function_id.clone());
+            let named = match &session.fx_seal {
+                Some(_) => {
+                    self.sealed_args
+                        .fetch_or(!super::owner::is_empty_args(&args), Ordering::SeqCst);
+                    self.named_functions(&source, &args)
+                }
+                None => Vec::new(),
+            };
+            let endpoints = [
+                (&function_namespace, &function_id, true, None),
+                (&target_namespace, &target_id, false, None),
+            ];
+            let named = named
+                .iter()
+                .map(|named| (&named.function.0, &named.function.1, false, Some(named)));
+            for (namespace, function, observed, named) in endpoints.into_iter().chain(named) {
+                let allowed = if observed {
+                    engine.may_observe(session, namespace, function)
+                } else {
+                    engine.is_function_allowed(session, Some(namespace), function)
+                };
+                let on_host =
+                    named.and_then(|n| n.check_host(&source, observe_codes::FORBIDDEN).err());
+                if !allowed || on_host.is_some() {
+                    if let Some(bond) = &session.fx_seal {
+                        engine.log_sealed_refusal(
+                            bond,
+                            worker.id,
+                            Some(namespace),
+                            function,
+                            "observer",
+                        );
+                        engine.record_refusal(
+                            bond,
+                            crate::fx::seal::check::Refusal {
+                                action: crate::workers::calls_record::RefusedAction::Observe,
+                                namespace: Some(namespace),
+                                function_id: function,
+                                by: None,
+                                id: None,
+                            },
+                        );
+                    }
+                    let error = ErrorBody::new(
                         observe_codes::FORBIDDEN,
                         format!("function '{function}' not allowed in namespace '{namespace}'"),
-                    ));
+                    );
+                    return Err(on_host.unwrap_or_else(|| match named {
+                        Some(named) => named.explain(&source, error),
+                        None => error,
+                    }));
                 }
+            }
+            // A sealed observer of its own configuration events gets those of its own
+            // entry only, whatever filters it asked for.
+            if let Some(bond) = &session.fx_seal
+                && engine.sealed_observes_own_configuration(bond, &function_namespace, &function_id)
+            {
+                filters = Some(bond.own_configuration_filters(filters).ok_or_else(|| {
+                    reject(
+                        observe_codes::FORBIDDEN,
+                        "this sealed run has no configuration entry of its own",
+                    )
+                })?);
             }
         }
 
@@ -550,6 +644,7 @@ impl ObserverRegistry {
             ));
         }
         self.check_target_invocable(&target_key)?;
+        self.check_fx_creation(worker, &function, &target_key, &args)?;
 
         // `null` is absent, and absent matches every event.
         let filter = match &filters {
@@ -621,7 +716,7 @@ impl ObserverRegistry {
                 max_in_flight: max_in_flight.unwrap_or(config.default_max_in_flight).max(1),
                 max_queue: config.max_queue_per_observer,
             },
-            warnings: warnings.clone(),
+            warnings,
             observing: {
                 let (worker_name, namespace) = self.worker_identity(worker.id);
                 Observing {
@@ -640,6 +735,8 @@ impl ObserverRegistry {
                 target_available,
                 owner_acked: self.acked_by_default(&function),
                 returning: false,
+                withheld: false,
+                was_withheld: false,
                 announced: None,
                 rejected_by_owner: false,
                 activated_once: false,
@@ -650,7 +747,13 @@ impl ObserverRegistry {
             function: self.function_key(function),
         }));
 
-        let inserted = self.publish(&observer, worker.id, warnings, replacing.as_ref());
+        #[cfg(test)]
+        let hook = self.before_publish.lock().unwrap().take();
+        #[cfg(test)]
+        if let Some(hook) = hook {
+            hook.await;
+        }
+        let inserted = self.publish(&observer, worker.id, replacing.as_ref());
         if !inserted {
             // The suspended observer's connection came back meanwhile, or
             // another `observe` created the id first.
@@ -663,14 +766,22 @@ impl ObserverRegistry {
             });
         }
 
-        // The registry may have changed between the checks above and the
-        // insert; the listener only sees observers it can find.
-        let function_available = self.is_registered(&observer.function);
-        let target_available = self.is_registered(&observer.target);
-        self.update(&observer, |flags| {
-            flags.function_available = function_available;
-            flags.target_available = target_available;
-        });
+        engine.record_observer(worker, &observer);
+        self.catch_up(&observer);
+        // A sealed observer: an adapter that registered between the checks above and the
+        // publish was scanned before this observer could be found. Check it again.
+        if worker
+            .session
+            .as_ref()
+            .is_some_and(|session| session.fx_seal.is_some())
+            && let Some(error) = [&*observer.function, &*observer.target]
+                .into_iter()
+                .find_map(|key| self.check_session_allows(&observer, key).err())
+                .or_else(|| self.check_sealed_names(&observer).err())
+        {
+            self.fail(&observer, error);
+            return Ok(());
+        }
         self.arm_expiry(&observer);
         // The connection went away while this `observe` was being handled:
         // its teardown may already have suspended its other observers, so
@@ -685,9 +796,60 @@ impl ObserverRegistry {
         Ok(())
     }
 
+    /// Reads again whether the function and the target of `observer`, just
+    /// published, are registered, and makes the checks of a registration: an
+    /// event between the checks of its `observe` and its publication did not
+    /// reach it. Read under its status lock, that is newer than every event
+    /// before it, and a change after it has an event that finds the observer.
+    pub(super) fn catch_up(&self, observer: &Arc<Observer>) {
+        let handler = |key: &FnKey| self.deps.get()?.functions.get_handler(&key.0, &key.1);
+        #[cfg(test)]
+        super::interleave::point();
+        let function = handler(&observer.function);
+        let target = handler(&observer.target);
+        #[cfg(test)]
+        super::interleave::point();
+        let function_refused = function.as_ref().and_then(|_| {
+            let entry = self.function_entry(&observer.function);
+            let options = entry.and_then(|entry| entry.options());
+            self.check_on_registration(observer, options.as_ref()).err()
+        });
+        let target_refused = target.as_ref().and_then(|_| {
+            self.check_session_allows(observer, &observer.target)
+                .and_then(|()| self.check_target_invocable(&observer.target))
+                .err()
+        });
+        // After the read: a worker claims a function before it registers it.
+        let acked = self.acked_by_default(&observer.function);
+        #[cfg(test)]
+        super::interleave::point();
+        self.update_with_fx(observer, |flags| {
+            // The checks and `acked` are about the functions that were read.
+            // Another one there now has an event, and checks, of its own.
+            let mut refused = None;
+            if same_registration(&handler(&observer.function), &function) {
+                // It joined the function before the claim. Once announced to
+                // the worker that claimed it, only the ack counts.
+                if function.is_some() && flags.announced.is_none() {
+                    flags.owner_acked = acked;
+                }
+                flags.function_available = function.is_some();
+                refused = function_refused;
+            }
+            if same_registration(&handler(&observer.target), &target) {
+                flags.target_available = target.is_some();
+                refused = refused.or(target_refused);
+            }
+            if flags.failed.is_none() {
+                flags.failed = refused.map(Arc::new);
+            }
+        });
+    }
+
     /// Makes `observer` visible to every index, queues its `observeresult`
     /// and calls `engine::on-observers-changed` with the state it was created
-    /// in, before any transition can be reported.
+    /// in, before any transition can be reported: at once, or, when it is
+    /// `active`, once it is in its function's active set.
     ///
     /// With `replacing`, a suspended observer of the same worker under the
     /// same id (decision 51), the id passes from that observer to this one
@@ -699,7 +861,6 @@ impl ObserverRegistry {
         self: &Arc<Self>,
         observer: &Arc<Observer>,
         connection: Uuid,
-        warnings: Vec<String>,
         replacing: Option<&Arc<Observer>>,
     ) -> bool {
         let replaced = replacing.and_then(|previous| {
@@ -709,7 +870,7 @@ impl ObserverRegistry {
         // Under the status lock, which a transition takes: it is reported
         // after these, and a disposal, which finds the observer by its id,
         // finds its index entries too.
-        let published = observer.with_state(|state, reason| {
+        let published = observer.with_initial_state(self, connection, || {
             let took_id = match self.by_id.entry(ById(observer.clone())) {
                 dashmap::mapref::entry::Entry::Occupied(held) => {
                     // The observer just disposed stays in `by_id` until it
@@ -727,24 +888,10 @@ impl ObserverRegistry {
                     true
                 }
             };
-            if !took_id {
-                return None;
+            if took_id {
+                self.index(observer, connection);
             }
-            self.index(observer, connection);
-            self.state_counts.enter(state);
-            // The engine hears nothing about the observers it owns.
-            if !observer.is_engine_owned() {
-                self.notify(
-                    connection,
-                    Message::ObserveResult {
-                        id: observer.id.clone(),
-                        state: state.clone(),
-                        error: None,
-                        warnings,
-                    },
-                );
-            }
-            Some(self.observer_changed(observer, state, reason))
+            took_id
         });
         if let Some((previous, transition)) = replaced {
             self.settle(previous, transition);
@@ -760,7 +907,9 @@ impl ObserverRegistry {
         self.attach_to_function(observer);
         // Whatever state it reached since its creation: a transition made
         // before it joined its function found it in no active set.
+        let untold = observer.untold();
         self.refresh_observer(observer);
+        self.tell_joined(observer, untold);
         true
     }
 
@@ -1137,6 +1286,24 @@ impl ObserverRegistry {
         let Some(token) = token else {
             return false;
         };
+        // A connection never moves into or out of a sealed run: the observers stay with
+        // the run of the connection that made them.
+        let seal = new_connection.fx_seal.as_ref();
+        let crosses = self.observing_for(previous).iter().any(|observer| {
+            let made = observer
+                .observing()
+                .session
+                .and_then(|session| session.fx_seal.clone());
+            match (made.as_ref(), seal) {
+                (None, None) => false,
+                (Some(made), Some(seal)) => !Arc::ptr_eq(made, seal),
+                _ => true,
+            }
+        });
+        if crosses {
+            tracing::warn!(%previous, %connection, "Reattach across a sealed run boundary; ignoring");
+            return false;
+        }
         let Some((_, departed)) = self
             .departed
             .remove_if(&previous, |_, d| d.token.to_string() == token)
@@ -1189,11 +1356,14 @@ impl ObserverRegistry {
                 continue;
             }
             if let Some(session) = &observer.observing().session {
-                let denied = [&*observer.function, &*observer.target].into_iter().find(
-                    |(namespace, function)| {
-                        !engine.is_function_allowed(session, Some(namespace), function)
-                    },
-                );
+                let (namespace, function) = &*observer.function;
+                let denied = (!engine.may_observe(session, namespace, function))
+                    .then_some(&*observer.function)
+                    .or_else(|| {
+                        let (namespace, function) = &*observer.target;
+                        (!engine.is_function_allowed(session, Some(namespace), function))
+                            .then_some(&*observer.target)
+                    });
                 if let Some((namespace, function)) = denied {
                     self.dispose(
                         &observer,
@@ -1250,7 +1420,7 @@ impl ObserverRegistry {
         for observer in admitted {
             if let Some((hook, context)) = hook {
                 let input = requested_registration_hook_input(&observer, context);
-                if registration_hook(engine, hook, connection, &observer.id, input)
+                if registration_hook(engine, hook, new_connection, &observer.id, input)
                     .await
                     .is_none()
                 {
@@ -1264,7 +1434,7 @@ impl ObserverRegistry {
                     continue;
                 }
             }
-            self.update(&observer, |flags| {
+            self.update_with_fx(&observer, |flags| {
                 flags.observing_connected = true;
                 flags.returning = true;
             });

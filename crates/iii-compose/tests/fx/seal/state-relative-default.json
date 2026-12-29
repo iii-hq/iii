@@ -1,0 +1,25 @@
+{
+  "about": "A relative default path joins the compose folder; write and delete make it writable.",
+  "interface_file": "../state/interface.json",
+  "expected": {
+    "seal": {
+      "network": [
+        {
+          "host": "100.96.0.1",
+          "port": 49134
+        }
+      ],
+      "mounts": [
+        {
+          "host_path": "/home/op/shop/data/state",
+          "guest_path": "/home/op/shop/data/state",
+          "kind": "directory",
+          "read_only": false
+        }
+      ],
+      "digest": "sha256:822fe99ed14e558b1f8a938a3aeba6cadf911080275a94937d92258e01928bd1",
+      "source": "interface",
+      "notes": []
+    }
+  }
+}

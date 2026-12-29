@@ -219,6 +219,12 @@ ends, releases the pipe at once, a silent guest included.
 - A `build_id` that does not match `image.id` fails with S508, as today; the message asks for
   `iii call compose::build worker=<container>`.
 
+> **As built: exit code.** `WORKER_EXITED` also carries the VM's `exit_code` or `signal` in
+> `details`, and `iii call` exits with that code, or with 128 plus the signal's number (1 when the
+> VM gave neither). Compose's `last_error` then shows the VM's own end
+> (`exited unexpectedly (exit status: 3)`), not `exit status: 1`. This replaces decision 7.3;
+> there is still no `--exit-code` flag.
+
 ### 4.5 Errors
 
 `SANDBOX_BUILD_UNSUPPORTED`, `SANDBOX_BINARY_UNSUPPORTED`, `SANDBOX_CONTRACT_UNSUPPORTED`,
@@ -290,7 +296,7 @@ The adapter in `iii-hq/workers` does not change.
 2. **Context:** per-function defaults in `III_CALL_DEFAULTS`, with `worker=` on the line and
    checked by Compose. No flag on the line, and no secret in the arguments.
 3. **Exit code:** a VM that fails makes `iii call` exit 1 (`WORKER_EXITED`), with no
-   `--exit-code` flag.
+   `--exit-code` flag. As built, it exits with the VM's own code (section 4.4).
 4. **Base image digest:** `null` in `build.json`.
 5. **`iii call`:** the streaming SDK work is in `0.27.0` (#2561); what section 3 adds to the CLI is
    a separate pull request into `0.27.0`.

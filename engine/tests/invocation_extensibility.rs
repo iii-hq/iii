@@ -116,6 +116,7 @@ async fn worker_pid_is_stored_and_listed() {
     // engine::workers::info (which is keyed by name, not by id).
     engine
         .call(
+            iii::engine::Cause::unknown(),
             "engine::workers::register",
             serde_json::json!({
                 "_caller_worker_id": worker_id,
@@ -131,7 +132,11 @@ async fn worker_pid_is_stored_and_listed() {
     // List workers and verify our worker is present (pid is no longer in
     // list responses — it lives on the info envelope).
     let list_result = engine
-        .call("engine::workers::list", serde_json::json!({}))
+        .call(
+            iii::engine::Cause::unknown(),
+            "engine::workers::list",
+            serde_json::json!({}),
+        )
         .await
         .expect("list call succeeds")
         .expect("result is Some");
@@ -149,6 +154,7 @@ async fn worker_pid_is_stored_and_listed() {
     // engine::workers::info preserves the pid as an engine-local extra.
     let info_result = engine
         .call(
+            iii::engine::Cause::unknown(),
             "engine::workers::info",
             serde_json::json!({ "name": "pid-test-worker" }),
         )
@@ -225,15 +231,29 @@ mod schema_tests {
 
         let array = serde_json::json!(["a", 1]);
         let refused = engine
-            .call("test.typed_schema", array.clone())
+            .call(
+                iii::engine::Cause::unknown(),
+                "test.typed_schema",
+                array.clone(),
+            )
             .await
             .expect_err("an array is not the declared object");
         assert_eq!(refused.code, "deserialization_error");
         let object = serde_json::json!({ "name": "a", "count": 1 });
-        let result = engine.call("test.typed_schema", object).await.unwrap();
+        let result = engine
+            .call(iii::engine::Cause::unknown(), "test.typed_schema", object)
+            .await
+            .unwrap();
         assert_eq!(result.unwrap()["result"], "a:1");
 
-        let received = engine.call("test.raw_json", array.clone()).await.unwrap();
+        let received = engine
+            .call(
+                iii::engine::Cause::unknown(),
+                "test.raw_json",
+                array.clone(),
+            )
+            .await
+            .unwrap();
         assert_eq!(received, Some(array));
     }
 

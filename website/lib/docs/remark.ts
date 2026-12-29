@@ -1,5 +1,6 @@
 import path from 'node:path'
 import { visit } from 'unist-util-visit'
+import { localDocsUrl } from './constants'
 import { DOCS_BASE, getPageByPath } from './source'
 
 /**
@@ -67,7 +68,7 @@ export function remarkResolveLinks(options: { pagePath: string }) {
   const dir = path.posix.dirname(options.pagePath)
 
   const resolve = (href: string) => {
-    if (!href || EXTERNAL.test(href)) return href
+    if (!href || EXTERNAL.test(href)) return localDocsUrl(href)
     const [rawPath, hash = ''] = href.split('#')
     const [pathname, query = ''] = rawPath.split('?')
     if (!pathname) return href

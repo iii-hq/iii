@@ -209,6 +209,7 @@ async fn on_error_delivers_the_error_with_its_capture() {
                 code: "CARD_DECLINED".into(),
                 message: "declined".into(),
                 stacktrace: None,
+                details: None,
             })
         }),
     );
@@ -666,6 +667,7 @@ async fn local_and_remote_calls_deliver_the_same_envelope() {
                     code: "NOPE".into(),
                     message: "refused".into(),
                     stacktrace: None,
+                    details: None,
                 });
             }
             Ok(json!({ "doubled": v["n"].as_i64().unwrap_or(0) * 2 }))
@@ -970,6 +972,7 @@ async fn topics_host(name: &str, source: &str, topics: &Topics, answer: bool) ->
                             code: "ROUTE_FILTERED".into(),
                             message: "the route's filters say no".into(),
                             stacktrace: None,
+                            details: None,
                         });
                     }
                     host.call(CallRequest::observer(obs, call.input.clone()))
@@ -1687,6 +1690,7 @@ async fn each_capture_fires_on_its_outcomes_with_its_fields() {
                         code: "invocation_failed".into(),
                         message: format!("cannot charge {amount}"),
                         stacktrace: None,
+                        details: None,
                     });
                 }
                 Ok(json!({ "charged": amount }))

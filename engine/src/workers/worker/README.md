@@ -48,7 +48,7 @@ engine:
 | `rbac` | RbacConfig | RBAC block. When present, the listener applies role-based access control to every connection. |
 | `handshake_timeout_ms` | integer | Deadline for an accepted connection to complete the WebSocket upgrade. Defaults to `10000`. |
 | `idle_timeout_ms` | integer | A worker session that sends nothing for this long is closed and cleaned up like a disconnect, freeing its worker name, functions and observers. The engine pings a session quiet for a third of it, so a client that answers pings stays. Defaults to `60000`; `0` turns it off; otherwise at least `1000`. |
-| `worker_name_conflict` | `reject` \| `wait` | What `engine::workers::register` does when another live connection holds the same `(namespace, worker_name)`. `reject` (default) refuses it with `WORKER_NAMESPACE_CONFLICT`. `wait` keeps it connected, with its registrations queued, until the holder's connection closes, then grants it the name. For legacy connections, `wait` applies to a register that arrives within `registration_namespace_grace_ms`. A waiting connection queues at most 64 MiB of registrations; past that, the engine closes it. |
+| `worker_name_conflict` | `reject` \| `wait` | What `engine::workers::register` does when another live connection holds the same `(namespace, worker_name)`. `reject` (default) refuses it with `WORKER_NAMESPACE_CONFLICT`. `wait` keeps it connected, with its registrations queued, until the holder's connection closes, then grants it the name. For legacy connections, `wait` applies to a register that arrives within `registration_namespace_grace_ms`. A waiting connection queues at most 4,096 registrations, and at most 64 MiB of them; past that, the engine closes it. |
 | `allowed_origins` | string[] | Browser origins admitted on this listener (`https://app.example.com`, `"null"`, or `"*"`, quoted in YAML). An upgrade without `Origin` (every native SDK) is always admitted. Unset, a listener with `rbac` admits any origin and one without refuses every origin with `403`. An empty list refuses every origin. |
 | `max_message_bytes` | integer | Largest JSON message, in bytes, a worker may send on this listener. Defaults to `67108864` (64 MiB), the most it can be; at least `65536`. A larger message is dropped as it arrives, without being buffered, and its call gets `payload_too_large`; the connection stays open. Set it on a listener open to callers you do not trust, to what they need: it bounds the memory one message takes, not how many messages or connections there are. |
 
@@ -66,8 +66,9 @@ SDKs alone does not guarantee strict admission in a mixed-version deployment.
 Before retiring the old connection, the engine checks the new session's namespace
 scope (when declared) and permission to call `engine::workers::register`. The declaration is not a grant: functions
 wait until `engine::workers::register` confirms the same namespace and admits
-the worker name. Up to 64 MiB of registrations may wait; they never fall back
-to `default` on this path.
+the worker name. Up to 4,096 registrations, and 64 MiB of them, may wait; they never fall back
+to `default` on this path. While the engine applies them, up to 65,536 more, and
+64 MiB of them, may wait. Past a limit, the engine closes the connection.
 
 A reconnect may declare a different authorized namespace. Its reattach token
 identifies the socket to retire, not the namespace for the replacement. Clients
@@ -81,13 +82,25 @@ registrations instead of continuing in the wrong namespace.
 
 `iii-worker-manager` is a `mandatory` worker. Multiple entries are supported and each opens a separate listener with its own port, host, middleware, and RBAC config. The typical production shape is one internal listener on `49134` for trusted workers and one external RBAC listener on a different port for untrusted clients.
 
-The functions a listener calls itself (`auth_function_id`, `middleware_function_id`, `on_function_registration_function_id` and `on_observer_registration_function_id`) must be hosted by workers that connect through a listener without `rbac`. The engine refuses their ids to every session of a listener with `rbac`, for the ids of all listeners and also while no worker holds them: the session gets `RegistrationRejected` with code `FUNCTION_NAMESPACE_CONFLICT` and `owner_worker_id` `engine (called by a worker listener)`, and keeps its other functions. The middleware id is reserved in every namespace, the others in `default`.
+The functions a listener calls itself (`auth_function_id`, `middleware_function_id`, `on_function_registration_function_id` and `on_observer_registration_function_id`) must be hosted by workers that connect through a listener without `rbac`. The engine refuses their ids to every session of a listener with `rbac`, for the ids of all listeners and also while no worker holds them: the session gets `RegistrationRejected` with code `FUNCTION_NAMESPACE_CONFLICT` and `owner_worker_id` `engine (called by a worker listener)`, and keeps its other functions. The middleware id is reserved in every namespace, the others in `default`. The [sealed listener](#sealed-listener) is one with `rbac`: a sealed worker cannot host these functions.
+
+### Sealed listener
+
+An engine that Compose manages can open one more listener, the sealed listener, from the private
+bootstrap line on its stdin. It has no `config.yaml` key. Only sealed workers connect to it, each
+with the run token of a sealed run as `Authorization: Bearer`. A request without such a token gets
+HTTP 401 `FX_SEAL_UNBOUND`, and one with a token and an `Origin` gets 403. The session of a bound connection allows only its own namespace, the
+SDK functions in `default`, `engine::workers::list`, `engine::observers::list` for a function that
+its run registered, and its own configuration entry (read, seed, and observe). See "Engine evidence
+path" in `engine/src/workers/sandbox/README.md`.
 
 ## Middleware
 
 When `middleware_function_id` is set, every invocation routed through this listener is delivered to the middleware instead of the target function. The middleware decides whether to invoke the target (via `iii.call`) and what to return.
 
 The observers of this listener's workers go through it too: each activation, and each call through an observer, is delivered to the middleware instead of the observer's target. Two kinds of target are invoked directly: a function that the observing worker hosts itself, and the engine's own `engine::*` functions (a direct call to those skips the middleware too).
+
+A call with the limits of an `iii fx` tier does not go through a middleware: the engine refuses it with `FX_DENIED`, and an observer in the same way.
 
 ### MiddlewareFunctionInput
 

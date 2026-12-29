@@ -177,7 +177,7 @@ impl ChannelManager {
     /// Spawns a background task that periodically sweeps stale channels.
     pub fn start_sweep_task(self: &Arc<Self>, mut shutdown_rx: tokio::sync::watch::Receiver<bool>) {
         let mgr = Arc::clone(self);
-        tokio::spawn(async move {
+        iii_compose_base::task::spawn(async move {
             let interval = Duration::from_secs(60);
             loop {
                 tokio::select! {

@@ -142,8 +142,8 @@ impl HttpInvoker {
 
     fn parse_error_response(status: reqwest::StatusCode, bytes: &[u8]) -> ErrorBody {
         let error_json: Option<Value> = serde_json::from_slice(bytes).ok();
-        if let Some(error_json) = error_json
-            && let Some(error_obj) = error_json.get("error")
+        if let Some(mut error_json) = error_json
+            && let Some(error_obj) = error_json.get_mut("error")
         {
             let code = error_obj
                 .get("code")
@@ -159,6 +159,10 @@ impl HttpInvoker {
                 code,
                 message,
                 stacktrace: None,
+                details: error_obj.get_mut("details").and_then(|v| match v.take() {
+                    Value::Object(map) => Some(Box::new(map)),
+                    _ => None,
+                }),
             };
         }
 
@@ -166,6 +170,7 @@ impl HttpInvoker {
             code: "http_error".into(),
             message: format!("HTTP {}", status),
             stacktrace: None,
+            details: None,
         }
     }
 
@@ -177,6 +182,7 @@ impl HttpInvoker {
                 code: "timestamp_error".into(),
                 message: err.to_string(),
                 stacktrace: None,
+                details: None,
             })?
             .as_secs();
 
@@ -184,6 +190,7 @@ impl HttpInvoker {
             code: "serialization_error".into(),
             message: err.to_string(),
             stacktrace: None,
+            details: None,
         })?;
 
         Ok((timestamp, body))
@@ -197,6 +204,7 @@ impl HttpInvoker {
                 code: "url_validation_failed".into(),
                 message: e.to_string(),
                 stacktrace: None,
+                details: None,
             })
     }
 
@@ -238,6 +246,7 @@ impl HttpInvoker {
             code: "http_request_failed".into(),
             message: format_reqwest_error(&err),
             stacktrace: None,
+            details: None,
         })?;
 
         let status = response.status();
@@ -245,6 +254,7 @@ impl HttpInvoker {
             code: "http_response_failed".into(),
             message: format_reqwest_error(&err),
             stacktrace: None,
+            details: None,
         })?;
 
         if status.is_success() {
@@ -258,6 +268,7 @@ impl HttpInvoker {
                 code: "invalid_response".into(),
                 message: err.to_string(),
                 stacktrace: None,
+                details: None,
             })?;
             return Ok(Some(result));
         }
@@ -569,6 +580,32 @@ mod tests {
                 .expect("api key header"),
             "key-123"
         );
+    }
+
+    #[test]
+    fn http_error_details_preserve_only_supplied_objects() {
+        for details in [
+            None,
+            Some(json!({})),
+            Some(json!({"fields": ["one", "two"]})),
+            Some(json!(null)),
+            Some(json!([1])),
+        ] {
+            let mut body = json!({"error": {"code": "LEAF_ERROR", "message": "failed"}});
+            if let Some(value) = &details {
+                body["error"]["details"] = value.clone();
+            }
+            let result = HttpInvoker::parse_error_response(
+                reqwest::StatusCode::BAD_GATEWAY,
+                &serde_json::to_vec(&body).unwrap(),
+            );
+            assert_eq!(result.code, "LEAF_ERROR");
+            assert_eq!(result.message, "failed");
+            assert_eq!(
+                result.details.as_deref(),
+                details.as_ref().and_then(Value::as_object)
+            );
+        }
     }
 
     #[test]

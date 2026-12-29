@@ -136,6 +136,9 @@ async fn run_engine(
     // Reading never waits for a write, as in the engine.
     let (mut sink, mut worker) = worker.split();
     let (to_worker, mut frames) = async_mpsc::unbounded_channel();
+    // The worker registers its functions after it.
+    let hello = r#"{"type":"workerregistered","worker_id":"bench-worker"}"#;
+    to_worker.send(hello.into()).unwrap();
     tokio::spawn(async move {
         while let Some(frame) = frames.recv().await {
             if sink.send(Message::Text(frame)).await.is_err() {

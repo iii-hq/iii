@@ -23,6 +23,7 @@ The default `fs` adapter persists one YAML file per id under `./config` and watc
 - No partial-update surface; `set` always replaces the whole value. Build the new value client-side and ship it in one call.
 - Entries persist until their file is removed from the `fs` adapter's directory; no function deletes an entry. The `bridge` adapter cannot delete entries on the remote engine; remove them on the source engine.
 - Over the `bridge` adapter, `configuration::ensure` is decided by the remote engine (the original candidate is forwarded there), so it requires a remote engine that exposes `configuration::ensure`; against an older remote it fails closed with `ADAPTER_ERROR` rather than falling back to an unsafe `register`.
+- A file that is there and cannot be used (invalid YAML, a missing key, a setting that is not indented under `value`, no read permission) is not an absent entry: its id answers `ADAPTER_ERROR`, and the file is never written over. Do not treat that error as "nothing stored". Repair the file; no engine restart is needed. To start from the defaults instead, remove the file and restart the engine.
 - Schemas are not version-checked across re-registrations — re-registering with an incompatible schema simply replaces it. Coordinate schema migrations out-of-band.
 
 ## Migration and runtime overrides

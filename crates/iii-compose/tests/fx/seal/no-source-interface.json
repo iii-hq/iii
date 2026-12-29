@@ -1,0 +1,31 @@
+{
+  "about": "A file whose functions have no source: the engine only, not the env rule.",
+  "interface": {
+    "worker": "w",
+    "functions": [
+      {
+        "id": "w::f",
+        "grade": "unknown",
+        "laws": null,
+        "effects": null
+      }
+    ]
+  },
+  "env": {
+    "API": "https://api.example"
+  },
+  "expected": {
+    "seal": {
+      "network": [
+        {
+          "host": "100.96.0.1",
+          "port": 49134
+        }
+      ],
+      "mounts": [],
+      "digest": "sha256:473b56e8dbb0331f758d3ad543d43727c770965e323b7dde31f4ddfa45ddddc9",
+      "source": "interface",
+      "notes": []
+    }
+  }
+}

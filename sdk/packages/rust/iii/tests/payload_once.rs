@@ -5,11 +5,16 @@ mod common;
 
 use std::time::Duration;
 
-use common::mock_engine::{MockEngine, count_type};
+use common::mock_engine::{MockEngine, count_type, legacy_hello};
+use futures_util::{SinkExt, StreamExt};
 use iii_helpers::observability::OtelConfig;
-use iii_sdk::{Error, IIIClient, InitOptions, RegisterFunction, register_worker};
+use iii_sdk::{
+    CallRequest, Error, IIIClient, InitOptions, InputStream, RegisterFunction, register_worker,
+};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Value, json};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 
 /// The first error of a process captures a backtrace, whose symbols are read
 /// from the disk: seconds, in an unoptimized build on a busy machine.
@@ -42,7 +47,7 @@ fn or_panic<S: Serializer>(value: &str, serializer: S) -> Result<S::Ok, S::Error
     serializer.serialize_str(value)
 }
 
-fn worker(mock: &MockEngine) -> IIIClient {
+fn worker(url: &str) -> IIIClient {
     let otel = OtelConfig {
         enabled: Some(false),
         ..OtelConfig::default()
@@ -51,7 +56,7 @@ fn worker(mock: &MockEngine) -> IIIClient {
         otel: Some(otel),
         ..InitOptions::default()
     };
-    register_worker(mock.url(), options)
+    register_worker(url, options)
 }
 
 fn call(number: usize, function: &str, data: &str) -> String {
@@ -73,8 +78,8 @@ async fn answer(mock: &MockEngine, number: usize) -> Value {
 
 #[tokio::test]
 async fn typed_functions_answer_as_from_a_tree() {
-    let mock = MockEngine::start().await;
-    let iii = worker(&mock);
+    let mock = MockEngine::start_with_hello(legacy_hello()).await;
+    let iii = worker(mock.url());
     let work = |input: Input| {
         if input.name == "panic" {
             panic!("a handler that panics");
@@ -165,8 +170,8 @@ async fn typed_functions_answer_as_from_a_tree() {
 /// still its own frame.
 #[tokio::test]
 async fn answers_that_wait_together_all_arrive() {
-    let mock = MockEngine::start().await;
-    let iii = worker(&mock);
+    let mock = MockEngine::start_with_hello(legacy_hello()).await;
+    let iii = worker(mock.url());
     let _echo = iii.register_function(
         "once::echo",
         RegisterFunction::new_async(|input: Value| async move { Ok(input) }),
@@ -188,5 +193,201 @@ async fn answers_that_wait_together_all_arrive() {
     for number in 0..500 {
         assert_eq!(answer(&mock, number).await["result"], number);
     }
+    iii.shutdown_async().await;
+}
+
+/// The `details` of an error pass both ways, and no backtrace of the worker.
+#[tokio::test]
+async fn an_error_keeps_its_details() {
+    let mock = MockEngine::start_with_hello(legacy_hello()).await;
+    let iii = worker(mock.url());
+    let details = json!({ "row": 7, "columns": ["a", { "b": null }] });
+    let failing = {
+        let details = details.as_object().cloned();
+        move |input: Input| {
+            Err::<Output, _>(Error::Remote {
+                code: "ROW".into(),
+                message: input.name,
+                stacktrace: None,
+                details: details.clone().map(Box::new),
+            })
+        }
+    };
+    let _function = iii.register_function("once::fails", RegisterFunction::new(failing));
+    mock.wait_for(|msgs| count_type(msgs, "registerfunction") >= 1, WAIT)
+        .await;
+    mock.send_text_to_client(call(1, "once::fails", r#"{"name":"no such row"}"#));
+    let answered = answer(&mock, 1).await;
+    assert_eq!(
+        answered["error"],
+        json!({ "code": "ROW", "message": "no such row", "details": details })
+    );
+    assert!(answered.get("result").is_none(), "{answered}");
+
+    let caller = iii.clone();
+    let waiting = tokio::spawn(async move {
+        caller
+            .call(CallRequest::new("other::fails", json!({})))
+            .await
+    });
+    let is_call = |msg: &Value| msg["function_id"] == "other::fails";
+    let msgs = mock.wait_for(|msgs| msgs.iter().any(is_call), WAIT).await;
+    let id = &msgs.iter().find(|msg| is_call(msg)).unwrap()["invocation_id"];
+    mock.send_text_to_client(format!(
+        r#"{{"type":"invocationresult","invocation_id":{id},"function_id":"other::fails","error":{}}}"#,
+        answered["error"]
+    ));
+    let error = waiting.await.unwrap().unwrap_err();
+    let error = error.invocation_error().expect("the function's own error");
+    assert_eq!(error.code, "ROW");
+    assert_eq!(error.stacktrace, None);
+    assert_eq!(error.details.map(Value::Object), Some(details));
+    iii.shutdown_async().await;
+}
+
+type Socket = WebSocketStream<TcpStream>;
+
+/// The worker's next connection, and what it asked for.
+async fn accept(listener: &TcpListener) -> (Socket, String) {
+    let (stream, _) = tokio::time::timeout(WAIT, listener.accept())
+        .await
+        .expect("no connection")
+        .unwrap();
+    let mut asked = [0; 1024];
+    let read = stream.peek(&mut asked).await.unwrap();
+    let asked = String::from_utf8_lossy(&asked[..read]);
+    let asked = asked.lines().next().unwrap_or_default().to_string();
+    (
+        tokio_tungstenite::accept_async(stream).await.unwrap(),
+        asked,
+    )
+}
+
+async fn next_json(engine: &mut Socket, is_it: impl Fn(&Value) -> bool) -> Value {
+    let next = async {
+        loop {
+            if let Message::Text(text) = engine.next().await.unwrap().unwrap() {
+                let frame = serde_json::from_str(&text).unwrap();
+                if is_it(&frame) {
+                    return frame;
+                }
+            }
+        }
+    };
+    // Pings don't make it wait longer.
+    tokio::time::timeout(WAIT, next)
+        .await
+        .expect("the worker didn't send it")
+}
+
+/// All that a function wrote to a stream.
+async fn read_pipe(mut pipe: Socket) -> Vec<u8> {
+    let mut read = Vec::new();
+    let whole = async {
+        loop {
+            match pipe.next().await {
+                Some(Ok(Message::Binary(bytes))) => read.extend_from_slice(&bytes),
+                Some(Ok(Message::Close(_))) => return,
+                Some(Ok(_)) => {}
+                other => panic!("the pipe was cut: {other:?}"),
+            }
+        }
+    };
+    tokio::time::timeout(WAIT, whole).await.expect("no end");
+    read
+}
+
+/// What names an end of a pipe on the wire.
+fn end(id: &str, direction: &str) -> Value {
+    json!({ "channel_id": id, "access_key": "k", "direction": direction })
+}
+
+/// Gives the worker the pipe that it asks for, and returns its next answer.
+async fn answer_with_pipe(engine: &mut Socket, id: &str) -> Value {
+    let is_create = |it: &Value| it["function_id"] == "engine::channels::create";
+    let create = next_json(engine, is_create).await;
+    let pipe = json!({ "writer": end(id, "write"), "reader": end(id, "read") });
+    let created = format!(
+        r#"{{"type":"invocationresult","invocation_id":{},"function_id":"engine::channels::create","result":{pipe}}}"#,
+        create["invocation_id"]
+    );
+    engine.send(Message::Text(created.into())).await.unwrap();
+    next_json(engine, |it| it["type"] == "invocationresult").await
+}
+
+/// Streams of typed functions, whose payloads come and go as text: an input is
+/// read, an output that the function's type leaves out is closed for it, and
+/// the source of a result is still pumped after the answer.
+#[tokio::test]
+async fn streams_pass_through_typed_functions() {
+    #[derive(Deserialize, schemars::JsonSchema)]
+    struct Files {
+        file: InputStream,
+    }
+    #[derive(Serialize, schemars::JsonSchema)]
+    struct Copy {
+        bytes: usize,
+        file: InputStream,
+    }
+    fn copy(bytes: Vec<u8>) -> Result<Copy, Error> {
+        Ok(Copy {
+            bytes: bytes.len(),
+            file: InputStream::from_bytes(bytes),
+        })
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let iii = worker(&format!("ws://{}", listener.local_addr().unwrap()));
+    let _copies = iii.register_function(
+        "once::copy",
+        RegisterFunction::new_async(|input: Files| async move {
+            copy(input.file.read_all().await?.to_ascii_uppercase())
+        }),
+    );
+    let _opens = iii.register_function(
+        "once::open",
+        RegisterFunction::new(|input: Input| copy(input.name.into_bytes())),
+    );
+    let (mut engine, _) = accept(&listener).await;
+    let send = |text: String| Message::Text(text.into());
+    engine.send(send(legacy_hello().to_string())).await.unwrap();
+    for _ in 0..2 {
+        next_json(&mut engine, |it| it["type"] == "registerfunction").await;
+    }
+
+    let input = json!({ "file": end("c-in", "read"), "log": end("c-log", "write") });
+    let copied = call(1, "once::copy", &input.to_string());
+    engine.send(send(copied)).await.unwrap();
+    let (mut source, asked) = accept(&listener).await;
+    assert!(asked.contains("c-in"), "{asked}");
+    source.send(Message::Binary("hello".into())).await.unwrap();
+    source.close(None).await.unwrap();
+    let copied = answer_with_pipe(&mut engine, "c-copy").await;
+    assert_eq!(
+        copied["result"],
+        json!({ "bytes": 5, "file": end("c-copy", "read") })
+    );
+    // Only now does the engine let the pipes in.
+    let mut written = Vec::new();
+    for _ in 0..2 {
+        let (pipe, asked) = accept(&listener).await;
+        let of_result = asked.contains("c-copy");
+        assert!(of_result || asked.contains("c-log"), "{asked}");
+        written.push((of_result, read_pipe(pipe).await));
+    }
+    written.sort();
+    assert_eq!(written, [(false, vec![]), (true, b"HELLO".to_vec())]);
+
+    // No stream in the input: the result alone is looked into.
+    let opened = call(2, "once::open", r#"{"name":"a file"}"#);
+    engine.send(send(opened)).await.unwrap();
+    let opened = answer_with_pipe(&mut engine, "c-open").await;
+    assert_eq!(
+        opened["result"],
+        json!({ "bytes": 6, "file": end("c-open", "read") })
+    );
+    let (pipe, asked) = accept(&listener).await;
+    assert!(asked.contains("c-open"), "{asked}");
+    assert_eq!(read_pipe(pipe).await, b"a file");
     iii.shutdown_async().await;
 }

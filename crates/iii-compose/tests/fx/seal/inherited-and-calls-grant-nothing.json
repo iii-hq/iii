@@ -1,0 +1,78 @@
+{
+  "about": "Items with from, call, unknown and memory items give no grant.",
+  "interface": {
+    "worker": "w",
+    "functions": [
+      {
+        "id": "w::f",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "call",
+            "function": "x::g",
+            "evidence": "seen"
+          },
+          {
+            "kind": "post",
+            "name": "x:Evil",
+            "place": {
+              "host": "evil.example",
+              "port": 443
+            },
+            "from": {
+              "function": "x::g",
+              "grade": "confirmed"
+            }
+          },
+          {
+            "kind": "write",
+            "name": "x:Log",
+            "place": {
+              "file": "/srv/x.log"
+            },
+            "from": {
+              "function": "x::g",
+              "grade": "confirmed"
+            }
+          },
+          {
+            "kind": "unknown",
+            "function": "y::h",
+            "from": {
+              "function": "y::h",
+              "grade": "unknown"
+            }
+          },
+          {
+            "kind": "write",
+            "name": "w:Notes",
+            "place": {
+              "memory": "notes"
+            },
+            "evidence": "seen"
+          },
+          {
+            "kind": "call",
+            "function": "configuration::get",
+            "evidence": "in code"
+          }
+        ]
+      }
+    ]
+  },
+  "expected": {
+    "seal": {
+      "network": [
+        {
+          "host": "100.96.0.1",
+          "port": 49134
+        }
+      ],
+      "mounts": [],
+      "digest": "sha256:473b56e8dbb0331f758d3ad543d43727c770965e323b7dde31f4ddfa45ddddc9",
+      "source": "interface",
+      "notes": []
+    }
+  }
+}

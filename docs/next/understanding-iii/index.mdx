@@ -155,10 +155,12 @@ collisions between unrelated Functions registered by different Workers.
 
 ### Calling a Function
 
-Registering a Function with `registerFunction()` makes it callable through `worker.call()` from any
-connected Worker and through the `iii call` CLI command. The Engine looks up the `function_id` in
-its live registry, finds a Worker that currently provides the Function, and sends the invocation to
-it. The handler sees the payload alone. It does not see where the call came from.
+A Worker defines a Function with `fn`, or registers it with `registerFunction()`
+([Register a function](../creating-workers/functions#register-a-function)). The Function is then
+callable through `worker.call()` from any connected Worker and through the `iii call` CLI command.
+The Engine looks up the `function_id` in its live registry, finds a Worker that currently provides
+the Function, and sends the invocation to it. The handler sees the payload alone. It does not see
+where the call came from.
 
 ### Call actions
 
@@ -174,7 +176,7 @@ for.
 
 ### In the Quickstart
 
-The Quickstart calls Functions in three ways:
+The Quickstart calls Functions in four ways:
 
 1. The CLI command `iii call math::add a=2 b=3` calls `math::add`. The Engine routes the invocation
    to `math-worker`, the Worker that provides `math::add`.
@@ -185,6 +187,8 @@ The Quickstart calls Functions in three ways:
    so a request to that route runs `http::add_two_numbers`, which calls `math::add_two_numbers`. The
    value `http::add_two_numbers` returns is the HTTP response. `math::add_two_numbers` and
    `math::add` see a payload, like every other call.
+1. `math::add` calls `state::get` and `state::set` through the generated library `worker-clients`.
+   The library sends the same call as `worker.call()`.
 
 Function IDs are stable across worker restarts. When `math-worker` stops and restarts, callers do
 not need to know: they keep invoking `math::add`, and the Engine routes the calls to whichever

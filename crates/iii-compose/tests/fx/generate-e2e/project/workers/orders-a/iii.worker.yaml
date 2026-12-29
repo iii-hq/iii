@@ -1,0 +1,13 @@
+iii: v1
+name: orders-a
+language: typescript
+manifest: package.json
+description: Writes an order total with the typed call state.set of the library worker-clients.
+
+runtime:
+  base_image: docker.io/iiidev/node:latest
+
+scripts:
+  # In a VM only: the image has corepack, and no pnpm.
+  install: COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack pnpm install --prod
+  start: node worker.ts
