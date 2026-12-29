@@ -245,18 +245,19 @@ fn weight(log: &StoredLog) -> u64 {
     (log.body.len() + attributes + resource + names + 256) as u64
 }
 
+/// With what a value takes that holds nothing: a million empty strings are no
+/// small list.
 fn json_weight(value: &serde_json::Value) -> usize {
-    match value {
+    const SLOT: usize = std::mem::size_of::<serde_json::Value>();
+    const KEY: usize = std::mem::size_of::<String>();
+    SLOT + match value {
         serde_json::Value::String(text) => text.len(),
-        serde_json::Value::Array(items) => items.iter().map(json_weight).sum::<usize>() + 16,
-        serde_json::Value::Object(fields) => {
-            fields
-                .iter()
-                .map(|(k, v)| k.len() + json_weight(v))
-                .sum::<usize>()
-                + 16
-        }
-        _ => 16,
+        serde_json::Value::Array(items) => items.iter().map(json_weight).sum(),
+        serde_json::Value::Object(fields) => fields
+            .iter()
+            .map(|(key, value)| KEY + key.len() + json_weight(value))
+            .sum(),
+        _ => 0,
     }
 }
 
@@ -1157,9 +1158,13 @@ impl Writer {
             let later = (pending.lost.newest_sequence > sequence)
                 .then(|| std::mem::take(&mut pending.lost));
             pending.clear(sequence);
+            // A list that copied that loss still has to count it itself.
+            let number = later.is_none().then(|| {
+                pending.batches += 1;
+                pending.batches
+            });
             let lost = std::mem::replace(&mut pending.lost, later.unwrap_or_default());
-            pending.batches += 1;
-            (lost, pending.batches)
+            (lost, number)
         };
         let cleared = self.evicting(|transaction, evicted| {
             evicted.add(lost);
@@ -1176,7 +1181,9 @@ impl Writer {
             });
             let settled = read_number(transaction, "last_sequence")?.max(sequence);
             write_meta(transaction, "last_sequence", &settled.to_string())?;
-            write_meta(transaction, "batches", &number.to_string())?;
+            if let Some(number) = number {
+                write_meta(transaction, "batches", &number.to_string())?;
+            }
             // What arrived since, at most a batch or two, is set aside.
             transaction.execute(
                 "CREATE TEMP TABLE later AS SELECT * FROM logs WHERE sequence > ?1",
@@ -1959,6 +1966,64 @@ mod tests {
         let _ = archive.close(true);
     }
 
+    /// The same beside a list that copied the loss before the clear.
+    #[test]
+    fn a_list_beside_a_clear_counts_the_loss_that_stays() {
+        let directory = tempfile::tempdir().unwrap();
+        let (memory, archive) = start(directory.path(), 10);
+        memory.store(log("written", now_ns()));
+        archive.flush().unwrap();
+        let (last, _) = memory.clear_until_now();
+        memory.store(log(&"x".repeat(9_000_000), now_ns()));
+        let copied = lock(&archive.pending).waiting();
+        archive.clear(last).unwrap();
+
+        let mut connection = Connection::open(&archive.database_path).unwrap();
+        let snapshot = connection.transaction().unwrap();
+        let filter = after(0);
+        let matcher = LogMatcher::new(&filter).unwrap();
+        let page = archive
+            .read_page(&snapshot, &matcher, copied, 0, 10)
+            .unwrap();
+        assert_eq!((page.evicted, page.newest_evicted_sequence), (2, 2));
+        assert_eq!((page.total, page.last_sequence), (0, 2));
+        let _ = archive.close(true);
+    }
+
+    /// An engine that ends while everything still logs.
+    #[test]
+    fn ending_in_the_middle_of_it_gives_no_number_out_twice() {
+        let directory = tempfile::tempdir().unwrap();
+        for round in 0..10 {
+            let (memory, archive) = start(directory.path(), 10);
+            let id = archive.store_id().to_string();
+            let mut last_of_this = 0;
+            std::thread::scope(|scope| {
+                let writer = scope.spawn(|| {
+                    // The last number that was this store's.
+                    let mut last = 0;
+                    for _ in 0..3_000 {
+                        memory.store(log("another", now_ns()));
+                        let sequence = memory.last_sequence();
+                        if memory.store_id() == id {
+                            last = sequence;
+                        }
+                    }
+                    last
+                });
+                std::thread::sleep(Duration::from_millis(round));
+                memory.leave_archive();
+                archive.close(true).unwrap();
+                last_of_this = writer.join().unwrap();
+            });
+            let (memory, archive) = start(directory.path(), 10);
+            assert_eq!(memory.store_id(), id);
+            assert!(memory.last_sequence() >= last_of_this);
+            assert_eq!(read(&archive, &after(0)).evicted, 0);
+            let _ = archive.close(true);
+        }
+    }
+
     /// An engine that ends: what is numbered after that is another store's.
     #[test]
     fn numbers_given_out_after_the_end_are_nobodys() {
@@ -2011,6 +2076,12 @@ mod tests {
         let without = weight(&named);
         named.service_name = "x".repeat(10_000);
         assert!(weight(&named) >= without + 10_000);
+
+        let mut listed = log("short", 1);
+        listed
+            .attributes
+            .insert("list".to_string(), json!(vec![""; 10_000]));
+        assert!(weight(&listed) >= without + 10_000 * 24);
     }
 
     /// Commands come through while records arrive without end.

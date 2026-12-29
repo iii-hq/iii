@@ -1224,14 +1224,26 @@ async fn log_storage_hot_apply_and_legacy_config() {
     assert_eq!(archive["max_disk_bytes"], 268_435_456);
     assert_eq!(bodies.len(), 3);
 
-    // Into the traces' directory, in vain: what is open stays open.
-    configure(json!({
-        "log_storage": { "enabled": true, "directory": "./shared" },
-        "trace_storage": { "enabled": true, "directory": "./shared" },
-    }))
-    .await;
+    // Into the traces' directory, in vain: what is open stays open, and the
+    // corrected change is applied.
+    let _reset_traces = ResetTraceStorage;
+    let _spans = ensure_span_storage();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let place = |name: &str| elsewhere.path().join(name).to_str().unwrap().to_string();
+    let both = |traces: String, logs: String| {
+        json!({
+            "trace_storage": { "enabled": true, "directory": traces },
+            "log_storage": { "enabled": true, "directory": logs },
+        })
+    };
+    let logs = archive_dir.path().to_str().unwrap().to_string();
+    configure(both(place("traces"), logs.clone())).await;
+    configure(both(place("shared"), place("shared"))).await;
     assert_eq!(stored_logs(&worker).await.1, ["two", "one", "held"]);
-    assert!(!std::path::Path::new("./shared").exists());
+    assert!(!elsewhere.path().join("shared").exists());
+    configure(both(place("shared"), logs)).await;
+    assert!(elsewhere.path().join("shared/traces.sqlite3").exists());
+    assert_eq!(stored_logs(&worker).await.1, ["two", "one", "held"]);
 
     // Off, and on again: the same store.
     configure(log_storage(false, 268_435_456)).await;

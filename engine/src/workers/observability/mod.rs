@@ -1615,6 +1615,13 @@ impl ObservabilityWorker {
         // leaving old.level != new.level so the next apply retries instead of
         // silently masking the drift.
         let mut effective = new.clone();
+        // A change that isn't applied isn't what holds either: the next one is
+        // compared with what is open.
+        let shared_directory = new.storages_share_a_directory();
+        if shared_directory {
+            effective.trace_storage = old.trace_storage.clone();
+            effective.log_storage = old.log_storage.clone();
+        }
         if old.level != new.level {
             match &new.level {
                 Some(level) => {
@@ -1649,7 +1656,6 @@ impl ObservabilityWorker {
                 .as_ref()
                 .map(|storage| (storage.enabled, storage.directory.clone()))
         };
-        let shared_directory = new.storages_share_a_directory();
         if shared_directory {
             tracing::error!(
                 "iii-observability: trace_storage and log_storage name the same directory; \
