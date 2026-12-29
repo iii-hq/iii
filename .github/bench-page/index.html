@@ -149,24 +149,43 @@ function groups(list, keyOf, makeRow) {
     el('section', { className: 'card' }, el('h3', { textContent: key.replaceAll('_', ' ') }), ...items.map(makeRow)))
 }
 
-function status(comparison, latest) {
+const list = (items) => el('ul', {}, ...items.map((text) => el('li', {}, el('code', { textContent: text }))))
+
+function status(comparison, latest, error) {
   const card = el('div', { className: 'card status' })
-  if (!comparison) {
+  if (error) {
+    card.append(el('strong', { className: 'bad', textContent: 'The comparison with the previous release could not be loaded' }),
+      el('p', { textContent: `comparisons.json: ${error}. ${latest.label} may have regressions that are not shown here.` }))
+    return card
+  }
+  if (!comparison?.benches.length) {
     card.append(el('strong', { textContent: `${latest.label} was not compared with an earlier release` }),
       el('p', { textContent: 'The charts below come from different machines: a step in them is not a regression by itself.' }))
+    if (comparison?.problems.length) card.append(list(comparison.problems))
     return card
   }
   const bad = comparison.benches.filter((b) => b.regression)
-  const title = bad.length ? `${bad.length} confirmed regression${bad.length > 1 ? 's' : ''}` : 'No regression'
+  const title = bad.length ? `${bad.length} confirmed regression${bad.length > 1 ? 's' : ''}` : 'No confirmed regression'
   const { baseline, version, machine, benches, threshold } = comparison
   card.append(el('strong', { className: bad.length ? 'bad' : '', textContent: `${title} in ${version}` }),
     el('p', { textContent: `${benches.length} benchmarks compared with ${baseline} on the same machine (${machine.cpu}, ${machine.cores} cores). ` +
       `A regression is more than ${Math.round((threshold - 1) * 100)}% slower every time it ran.` }))
-  if (bad.length) card.append(el('ul', {}, ...bad.map((b) => el('li', {}, el('code', { textContent: b.name })))))
+  if (bad.length) card.append(list(bad.map((b) => b.name)))
+  if (comparison.problems.length)
+    card.append(el('p', { className: 'bad', style: 'margin-top: 8px', textContent: 'Incomplete run: some benchmarks were not compared.' }), list(comparison.problems))
   return card
 }
 
-const comparisons = await fetch('comparisons.json', { cache: 'no-cache' }).then((r) => (r.ok ? r.json() : [])).catch(() => [])
+let comparisons = []
+let comparisonsError = null
+try {
+  const response = await fetch('comparisons.json', { cache: 'no-cache' })
+  if (response.ok) comparisons = await response.json()
+  // 404: no release was compared yet.
+  else if (response.status !== 404) comparisonsError = `HTTP ${response.status}`
+} catch (e) {
+  comparisonsError = e.message
+}
 const timings = read(TIMINGS)
 const resources = read(RESOURCES)
 
@@ -174,14 +193,14 @@ function render() {
   const prereleases = $('pre').checked
   const wanted = $('filter').value.trim().toLowerCase()
   const match = (s) => s.name.toLowerCase().includes(wanted)
-  const comparison = comparisons.findLast((c) => c.commit === timings.latest.commit.id && c.benches.length)
+  const comparison = comparisons.findLast((c) => c.commit === timings.latest.commit.id)
   const changes = new Map(comparison?.benches.map((b) => [b.name, { regression: b.regression, ratio: median(b.runs.map(([, c]) => c)) / median(b.runs.map(([p]) => p)) }]))
   const group = (s) => s.name.split('/')[0]
 
-  $('status').replaceChildren(status(comparison, timings.latest))
+  $('status').replaceChildren(status(comparison, timings.latest, comparisonsError))
   $('main').replaceChildren(
     el('h2', { textContent: 'Timings' }),
-    el('p', { textContent: comparison
+    el('p', { textContent: changes.size
       ? `Lower is better. The last column compares with ${comparison.baseline} on one machine. The charts put runs of different machines together, so they show a trend, not a comparison.`
       : 'Lower is better. The charts put runs of different machines together, so they show a trend, not a comparison.' }),
     ...groups(timings.live.filter(match), group, (s) => row(s, changes.get(s.name), prereleases)),
