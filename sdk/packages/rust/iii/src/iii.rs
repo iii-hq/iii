@@ -1490,10 +1490,82 @@ fn same_type<A: 'static, B: 'static>(value: A) -> Result<B, A> {
 }
 
 /// A handler's input as its `T`: a `Value` handler gets the value itself,
-/// any other type deserializes it.
+/// any other type deserializes it. An array never becomes a struct with named
+/// fields, see [`ArrayInput`].
 fn handler_input<T: serde::de::DeserializeOwned + 'static>(input: Value) -> Result<T, Error> {
     same_type::<Value, T>(input)
-        .or_else(|input| serde_json::from_value(input).map_err(|e| Error::Serde(e.to_string())))
+        .or_else(|input| {
+            if input.is_array() {
+                <T as serde::Deserialize>::deserialize(ArrayInput(input))
+            } else {
+                serde_json::from_value(input)
+            }
+        })
+        .map_err(|e: serde_json::Error| Error::Serde(e.to_string()))
+}
+
+/// An array input, for any type but a struct with named fields.
+///
+/// serde also reads such a struct from an array, field by field. The engine
+/// writes `_caller_worker_id` into an object only, so in an array the field
+/// that should hold it would hold what the sender chose. An untagged or
+/// internally tagged enum asks for any value first, so one with struct
+/// variants still takes an array.
+struct ArrayInput(Value);
+
+impl<'de> serde::Deserializer<'de> for ArrayInput {
+    type Error = serde_json::Error;
+
+    fn deserialize_struct<V: serde::de::Visitor<'de>>(
+        self,
+        name: &'static str,
+        _fields: &'static [&'static str],
+        _visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        Err(serde::de::Error::custom(format_args!(
+            "expected an object for `{name}`, got an array"
+        )))
+    }
+
+    // What is inside is still the input itself, so it stays an `ArrayInput`.
+    fn deserialize_newtype_struct<V: serde::de::Visitor<'de>>(
+        self,
+        name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        // `RawValue` is a newtype only `Value` knows how to read.
+        if name.starts_with("$serde_json::private") {
+            return self.0.deserialize_newtype_struct(name, visitor);
+        }
+        visitor.visit_newtype_struct(self)
+    }
+
+    fn deserialize_option<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        visitor.visit_some(self)
+    }
+
+    fn deserialize_map<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.0.deserialize_map(visitor)
+    }
+
+    fn deserialize_any<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.0.deserialize_any(visitor)
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf unit unit_struct seq tuple tuple_struct enum identifier
+        ignored_any
+    }
 }
 
 /// A handler's return value as JSON: a `Value` is the value itself, any
@@ -5389,6 +5461,66 @@ mod tests {
         };
         let out = handler(json!({"name": "world"}), None).await.unwrap();
         assert_eq!(out, json!({"echo": {"name": "world"}}));
+    }
+
+    #[test]
+    fn handler_input_takes_an_array_only_for_a_type_that_reads_one() {
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        struct Request {
+            name: String,
+            #[serde(rename = "_caller_worker_id", default)]
+            caller: Option<String>,
+        }
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        #[serde(transparent)]
+        struct Wrapped(Request);
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        struct Newtype(Request);
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        struct Point(i64, i64);
+
+        // The second item would land in the field the engine stamps.
+        let forged = || json!(["secret", "someone-else"]);
+        for refused in [
+            handler_input::<Request>(forged()).unwrap_err(),
+            handler_input::<Option<Request>>(forged()).unwrap_err(),
+            handler_input::<Box<Request>>(forged()).unwrap_err(),
+            handler_input::<Wrapped>(forged()).unwrap_err(),
+            handler_input::<Newtype>(forged()).unwrap_err(),
+        ] {
+            assert!(
+                refused.to_string().contains("expected an object"),
+                "{refused}"
+            );
+        }
+
+        let request = Request {
+            name: "secret".into(),
+            caller: Some("w".into()),
+        };
+        let object = json!({ "name": "secret", "_caller_worker_id": "w" });
+        assert_eq!(handler_input::<Request>(object).unwrap(), request);
+
+        assert_eq!(handler_input::<Value>(forged()).unwrap(), forged());
+        assert_eq!(
+            handler_input::<Vec<Request>>(json!([{ "name": "a" }])).unwrap(),
+            [Request {
+                name: "a".into(),
+                caller: None
+            }]
+        );
+        assert_eq!(handler_input::<(i64, i64)>(json!([1, 2])).unwrap(), (1, 2));
+        assert_eq!(handler_input::<Point>(json!([1, 2])).unwrap(), Point(1, 2));
+        assert_eq!(
+            handler_input::<Option<Vec<i64>>>(json!([1])).unwrap(),
+            Some(vec![1])
+        );
+        assert_eq!(
+            handler_input::<Box<serde_json::value::RawValue>>(json!([1]))
+                .unwrap()
+                .get(),
+            "[1]"
+        );
     }
 
     #[tokio::test]

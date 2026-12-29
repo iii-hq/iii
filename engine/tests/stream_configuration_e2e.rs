@@ -13,15 +13,17 @@
 //!
 //! Modeled on `engine/tests/http_configuration_e2e.rs` — composes the two
 //! workers against a real `FsAdapter` on a `tempfile::tempdir()`. No engine
-//! boot, no client WebSocket, no subprocess.
+//! boot, no subprocess; one test connects a client WebSocket to check who
+//! `auth_function` admits.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use iii::engine::{Engine, EngineTrait};
+use iii::engine::{Engine, EngineTrait, Handler, RegisterFunctionRequest};
 use iii::function::FunctionResult;
+use iii::protocol::ErrorBody;
 use iii::workers::configuration::ConfigurationWorker;
 use iii::workers::configuration::adapters::ConfigurationAdapter;
 use iii::workers::configuration::adapters::fs::FsAdapter;
@@ -641,4 +643,194 @@ async fn env_placeholders_expand_on_read() {
         raw["value"]["host"], "${STREAM_CFG_E2E_HOST:127.0.0.1}",
         "the persisted value must retain the placeholder for re-expansion"
     );
+}
+
+/// Connect to the stream listener with `token` and join the group that holds
+/// the secret. `Ok` is the first frame received, `Err` the HTTP status of a
+/// refused handshake.
+async fn join_with_token(port: u16, token: &str) -> Result<String, u16> {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::{Error, Message};
+
+    let url = format!("ws://127.0.0.1:{port}/?token={token}");
+    let mut client = match tokio_tungstenite::connect_async(url).await {
+        Ok((client, _)) => client,
+        Err(Error::Http(response)) => return Err(response.status().as_u16()),
+        Err(other) => panic!("unexpected connection error: {other}"),
+    };
+    let join = json!({
+        "type": "join",
+        "data": { "subscriptionId": "s", "streamName": "payroll", "groupId": "2026" }
+    });
+    client
+        .send(Message::Text(join.to_string().into()))
+        .await
+        .expect("send join");
+    let frame = tokio::time::timeout(Duration::from_secs(5), client.next())
+        .await
+        .expect("a frame in time")
+        .expect("an open socket")
+        .expect("a valid frame");
+    Ok(frame.into_text().expect("a text frame").to_string())
+}
+
+#[tokio::test]
+async fn only_a_client_the_auth_function_gives_a_context_connects() {
+    let _serial = PORT_SERIAL.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let harness = build_harness(dir.path()).await;
+    let port = free_port();
+    let worker = start_stream_worker(&harness, json!({ "host": "127.0.0.1", "port": port })).await;
+    harness
+        .engine
+        .call(
+            "stream::set",
+            json!({
+                "stream_name": "payroll", "group_id": "2026", "item_id": "ceo",
+                "data": { "salary": "top-secret" }
+            }),
+        )
+        .await
+        .expect("stream::set");
+
+    // Without an auth function every client connects, as before.
+    let frame = join_with_token(port, "none").await.expect("admitted");
+    assert!(frame.contains("top-secret"), "{frame}");
+
+    // A function nobody registered admits nobody.
+    set_value(
+        &harness,
+        json!({ "host": "127.0.0.1", "port": port, "auth_function": "auth::stream" }),
+    )
+    .await;
+    drive_apply(&worker).await;
+    assert_eq!(join_with_token(port, "context").await, Err(401));
+
+    harness.engine.register_function_handler(
+        RegisterFunctionRequest {
+            function_id: "auth::stream".to_string(),
+            description: None,
+            request_format: None,
+            response_format: None,
+            metadata: None,
+        },
+        Handler::new(|input: Value| async move {
+            FunctionResult::Success(match input["query_params"]["token"][0].as_str() {
+                Some("context") => Some(json!({ "context": { "user": "alice" } })),
+                Some("empty-context") => Some(json!({ "context": {} })),
+                Some("nothing") => None,
+                Some("null") => Some(Value::Null),
+                Some("false") => Some(json!(false)),
+                Some("text") => Some(json!("no")),
+                Some("list") => Some(json!([{ "user": "mallory" }])),
+                Some("empty") => Some(json!({})),
+                Some("null-context") => Some(json!({ "context": null })),
+                Some("unauthorized") => Some(json!({ "unauthorized": true })),
+                Some("both") => Some(json!({ "unauthorized": true, "context": {} })),
+                _ => {
+                    return FunctionResult::Failure(ErrorBody::new("unauthorized", "bad token"));
+                }
+            })
+        }),
+    );
+
+    for token in ["context", "empty-context"] {
+        let frame = join_with_token(port, token).await.expect(token);
+        assert!(frame.contains("top-secret"), "{token}: {frame}");
+    }
+    for token in [
+        "throws",
+        "nothing",
+        "null",
+        "false",
+        "text",
+        "list",
+        "empty",
+        "null-context",
+        "unauthorized",
+        "both",
+    ] {
+        assert_eq!(join_with_token(port, token).await, Err(401), "{token}");
+    }
+}
+
+/// Destroy `worker` and start another one on `seed`, on the engine of `harness`.
+async fn restart_stream_worker(
+    harness: &Harness,
+    worker: StreamWorker,
+    port: u16,
+    seed: Value,
+) -> StreamWorker {
+    worker.destroy().await.expect("destroy");
+    wait_for_async(
+        || async {
+            tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_err()
+        },
+        "old listener to release its port",
+    )
+    .await;
+    start_stream_worker(harness, seed).await
+}
+
+/// The seed address replaces a stored one that cannot be bound. The stored
+/// `auth_function` still decides who connects there.
+#[tokio::test]
+async fn the_seed_address_keeps_the_stored_auth_function() {
+    let _serial = PORT_SERIAL.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let harness = build_harness(dir.path()).await;
+    let (port_a, port_b) = (free_port(), free_port());
+    assert_ne!(port_a, port_b);
+    let seed = json!({ "host": "127.0.0.1", "port": port_a });
+    let worker = start_stream_worker(&harness, seed.clone()).await;
+
+    let _blocker = std::net::TcpListener::bind(("127.0.0.1", port_b)).expect("occupy port_b");
+    set_value(
+        &harness,
+        json!({ "host": "127.0.0.1", "port": port_b, "auth_function": "auth::stream" }),
+    )
+    .await;
+
+    let restarted = restart_stream_worker(&harness, worker, port_a, seed).await;
+    assert_eq!(restarted.config_snapshot().port, port_a);
+    assert_eq!(join_with_token(port_a, "none").await, Err(401));
+}
+
+/// A stored configuration that cannot be read may name an `auth_function`, so
+/// nobody connects until it is read.
+#[tokio::test]
+async fn an_unreadable_stored_configuration_admits_nobody() {
+    let _serial = PORT_SERIAL.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let harness = build_harness(dir.path()).await;
+    let port = free_port();
+    let seed = json!({ "host": "127.0.0.1", "port": port });
+    let worker = start_stream_worker(&harness, seed.clone()).await;
+
+    // Nothing sets this variable, and it has no default: reading it fails.
+    set_value(
+        &harness,
+        json!({ "host": "127.0.0.1", "port": port, "auth_function": "${STREAM_CFG_E2E_UNSET}" }),
+    )
+    .await;
+
+    // Another engine on the same store: it has no schema until the worker
+    // registers it, as after a restart of the process.
+    let harness = build_harness(dir.path()).await;
+    let restarted = restart_stream_worker(&harness, worker, port, seed.clone()).await;
+    assert_eq!(join_with_token(port, "none").await, Err(503));
+
+    // Readable again: its `auth_function` decides, and without one all connect.
+    set_value(
+        &harness,
+        json!({ "host": "127.0.0.1", "port": port, "auth_function": "auth::stream" }),
+    )
+    .await;
+    drive_apply(&restarted).await;
+    assert_eq!(join_with_token(port, "none").await, Err(401));
+    set_value(&harness, seed).await;
+    drive_apply(&restarted).await;
+    assert!(join_with_token(port, "none").await.is_ok());
 }
