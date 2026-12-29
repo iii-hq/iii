@@ -5666,6 +5666,16 @@ impl InMemoryLogStorage {
             .fetch_min(sequence, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// The engine ends, and its archive is closed next. What is still logged
+    /// belongs to another store, so that the next engine can go on from the
+    /// numbers in the file.
+    pub(super) fn leave_archive(&self) {
+        let _logs = self.logs.write().unwrap();
+        if self.archive.write().unwrap().take().is_some() {
+            *self.store_id.write().unwrap() = uuid::Uuid::new_v4().simple().to_string();
+        }
+    }
+
     /// Goes on in memory alone, under the same id and numbers.
     pub(super) fn detach_archive(&self) {
         let _logs = self.logs.write().unwrap();
@@ -6037,13 +6047,14 @@ pub fn configure_log_storage(config: Option<LogStorageConfig>) {
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .take();
+    let mut still_open = None;
     // The next one may be the same file, which has to be closed first.
     if let Some(previous) = previous {
         if let Some(storage) = get_log_storage() {
             storage.detach_archive();
         }
         // Memory keeps the id and gives out more numbers.
-        previous.close(false);
+        still_open = previous.close(false).err();
         if let Some(storage) = get_log_storage() {
             storage.set_archived_through(previous.through());
         }
@@ -6054,6 +6065,8 @@ pub fn configure_log_storage(config: Option<LogStorageConfig>) {
         .map(|config| super::log_store::LogDiskStore::open(&config))
         .transpose();
     let (next, error) = match opened {
+        // Switched off, but its writer still holds the file.
+        Ok(None) => (None, still_open),
         Ok(next) => (next, None),
         Err(error) => {
             tracing::error!(%error, "logs are kept in memory only");
@@ -6075,7 +6088,10 @@ pub fn configure_log_storage(config: Option<LogStorageConfig>) {
 /// the worker: that one is also replaced while the engine runs.
 pub(crate) fn close_log_storage() {
     if let Some(archive) = get_log_disk_storage() {
-        archive.close(true);
+        if let Some(storage) = get_log_storage() {
+            storage.leave_archive();
+        }
+        let _ = archive.close(true);
     }
 }
 

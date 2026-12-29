@@ -81,7 +81,7 @@ const SCHEMA_SQL: &str = "
         time_ns INTEGER NOT NULL,
         effective_ns INTEGER NOT NULL,
         severity INTEGER NOT NULL,
-        severity_text TEXT NOT NULL COLLATE NOCASE,
+        severity_text TEXT NOT NULL,
         service TEXT NOT NULL,
         trace_id TEXT,
         span_id TEXT,
@@ -176,8 +176,6 @@ struct Pending {
     commands: VecDeque<Command>,
     limits_changed: bool,
     stopped: bool,
-    /// A record came after that.
-    missed: bool,
 }
 
 /// How the file was found.
@@ -388,7 +386,6 @@ impl LogDiskStore {
         let weight = weight(&log);
         let mut pending = lock(&self.pending);
         if pending.stopped {
-            pending.missed = true;
             return;
         }
         let share = self.max_disk_bytes.load(Ordering::Relaxed) / LARGE_RECORD_DIVISOR;
@@ -442,15 +439,15 @@ impl LogDiskStore {
     /// Writes what waits and closes the file. Takes nothing more afterwards.
     /// `for_good` when the store that numbers the records ends as well;
     /// otherwise it may give out more numbers, and the file says so.
-    pub fn close(&self, for_good: bool) {
+    /// An error when it isn't closed after a while; the writer goes on.
+    pub fn close(&self, for_good: bool) -> Result<(), String> {
         if self.is_closed() {
-            return;
+            return Ok(());
         }
         let wait = if for_good { ANSWER_WAIT } else { CLOSE_WAIT };
-        if let Err(error) = self.ask(wait, |answer| Command::Stop(for_good, answer)) {
-            tracing::warn!(%error, "log storage did not close cleanly");
-        }
+        let closed = self.ask(wait, |answer| Command::Stop(for_good, answer));
         lock(&self.pending).stopped = true;
+        closed.inspect_err(|error| tracing::warn!(%error, "log storage did not close cleanly"))
     }
 
     pub fn is_closed(&self) -> bool {
@@ -774,7 +771,7 @@ fn condition(matcher: &LogMatcher<'_>) -> (String, Vec<Box<dyn ToSql>>) {
         add("severity >= ?", Box::new(severity));
     }
     if let Some(text) = matcher.severity_text {
-        add("severity_text = ?", Box::new(text.to_string()));
+        add("severity_text = ?", Box::new(text.to_ascii_lowercase()));
     }
     if let Some(start) = matcher.start_time_ns {
         add("time_ns >= ?", Box::new(sql(start)));
@@ -1134,7 +1131,7 @@ impl Writer {
                     sql(log.timestamp_unix_nano),
                     sql(log.effective_time()),
                     log.severity_number,
-                    log.severity_text,
+                    log.severity_text.to_ascii_lowercase(),
                     log.service_name.to_lowercase(),
                     log.trace_id,
                     log.span_id,
@@ -1156,9 +1153,13 @@ impl Writer {
         // finds all of it settled in the file.
         let (lost, number) = {
             let mut pending = lock(&store.pending);
+            // One numbered since goes with the records of its time.
+            let later = (pending.lost.newest_sequence > sequence)
+                .then(|| std::mem::take(&mut pending.lost));
             pending.clear(sequence);
+            let lost = std::mem::replace(&mut pending.lost, later.unwrap_or_default());
             pending.batches += 1;
-            (std::mem::take(&mut pending.lost), pending.batches)
+            (lost, pending.batches)
         };
         let cleared = self.evicting(|transaction, evicted| {
             evicted.add(lost);
@@ -1223,9 +1224,7 @@ impl Writer {
         while !lock(&store.pending).is_written() {
             self.work_off(store)?;
         }
-        // A number given out that isn't here must not be given out again.
-        let missed = lock(&store.pending).missed;
-        if for_good && !missed && store.numbered.load(Ordering::Relaxed) {
+        if for_good && store.numbered.load(Ordering::Relaxed) {
             write_meta(&self.connection, "clean", "1")?;
         }
         checkpoint_truncate(&self.connection);
@@ -1439,7 +1438,7 @@ mod tests {
         }
         let id = memory.store_id();
         assert_eq!(found(&read(&archive, &after(0))).len(), 3);
-        archive.close(true);
+        let _ = archive.close(true);
 
         let (memory, archive) = start(directory.path(), 2);
         assert_eq!(memory.store_id(), id);
@@ -1452,7 +1451,7 @@ mod tests {
         assert!(memory.archive_for(&after(3)).is_none());
         let held = memory.get_logs_page(&after(3), None, None);
         assert_eq!((found(&held), held.evicted), (vec![(4, "four")], 0));
-        archive.close(true);
+        let _ = archive.close(true);
     }
 
     #[test]
@@ -1460,7 +1459,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let (memory, archive) = start(directory.path(), 10);
         memory.store(log("one", now_ns()));
-        archive.close(true);
+        let _ = archive.close(true);
         Connection::open(directory.path().join(DATABASE_FILE))
             .unwrap()
             .execute(
@@ -1483,13 +1482,13 @@ mod tests {
         assert_eq!(page.evicted, 1);
 
         // Once more, before anything was written: further still.
-        archive.close(false);
+        let _ = archive.close(false);
         let again = open(directory.path());
         assert!(again.opened().continue_after.unwrap() > second);
-        again.close(false);
+        let _ = again.close(false);
         let again = open(directory.path());
         assert!(again.opened().continue_after.unwrap() > second + NUMBERS_PER_SECOND);
-        again.close(false);
+        let _ = again.close(false);
     }
 
     #[test]
@@ -1500,7 +1499,7 @@ mod tests {
         for index in 0..40u64 {
             let mut log = log(&format!("record {index}"), base + index / 3 * 1_000_000);
             log.severity_number = (index % 24) as i32;
-            log.severity_text = ["info", "WARN", "Error"][index as usize % 3].to_string();
+            log.severity_text = ["info", "WARN", "Warn\0two"][index as usize % 3].to_string();
             log.service_name =
                 ["Billing-API", "mail", "bill\u{e9}"][index as usize % 3].to_string();
             log.trace_id = (index % 2 == 0).then(|| format!("trace-{}", index % 5));
@@ -1548,6 +1547,10 @@ mod tests {
             },
             LogsFilter {
                 severity_text: Some("wArN"),
+                ..none
+            },
+            LogsFilter {
+                severity_text: Some("warn\0TWO"),
                 ..none
             },
             LogsFilter {
@@ -1626,7 +1629,7 @@ mod tests {
         }
         // Only the malformed pair selects nothing.
         assert_eq!(matched, (filters.len() - 1) * 4);
-        archive.close(true);
+        let _ = archive.close(true);
     }
 
     #[test]
@@ -1634,7 +1637,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let (memory, archive) = start(directory.path(), 10);
         memory.store(log("earlier", now_ns()));
-        archive.close(true);
+        let _ = archive.close(true);
 
         let memory = InMemoryLogStorage::new(2);
         let alone = memory.store_id();
@@ -1654,7 +1657,7 @@ mod tests {
 
         // Switched off for two records, of which memory keeps the second.
         memory.detach_archive();
-        archive.close(false);
+        let _ = archive.close(false);
         memory.set_max_logs(1);
         memory.store(log("missed", now_ns()));
         memory.store(log("caught up", now_ns()));
@@ -1668,13 +1671,13 @@ mod tests {
         // in the first one nothing stands twice.
         let elsewhere = tempfile::tempdir().unwrap();
         memory.detach_archive();
-        archive.close(false);
+        let _ = archive.close(false);
         let other = open(elsewhere.path());
         memory.attach_archive(&other);
         memory.store(log("elsewhere", now_ns()));
         assert_eq!(found(&read(&other, &after(0))), [(1, "elsewhere")]);
         memory.detach_archive();
-        other.close(false);
+        let _ = other.close(false);
         let archive = open(directory.path());
         memory.attach_archive(&archive);
         memory.store(log("back", now_ns()));
@@ -1683,7 +1686,7 @@ mod tests {
         assert_eq!(page.logs[0].body, "caught up");
         assert_eq!(page.logs[1].body, "back");
         assert!(page.logs[1].sequence > NUMBERS_PER_SECOND);
-        archive.close(true);
+        let _ = archive.close(true);
     }
 
     #[test]
@@ -1692,7 +1695,7 @@ mod tests {
         let (memory, archive) = start(directory.path(), 10);
         memory.store(log("one", now_ns()));
         memory.detach_archive();
-        archive.close(false);
+        let _ = archive.close(false);
         memory.store(log("only in memory", now_ns()));
         assert_eq!(memory.last_sequence(), 2);
 
@@ -1700,12 +1703,12 @@ mod tests {
         let (memory, archive) = start(directory.path(), 10);
         memory.store(log("two", now_ns()));
         assert!(memory.last_sequence() > NUMBERS_PER_SECOND);
-        archive.close(true);
+        let _ = archive.close(true);
         let (memory, archive) = start(directory.path(), 10);
         let last = memory.last_sequence();
         memory.store(log("three", now_ns()));
         assert_eq!(memory.last_sequence(), last + 1);
-        archive.close(true);
+        let _ = archive.close(true);
     }
 
     /// Readers that come while records arrive, are written and cleared see
@@ -1732,7 +1735,7 @@ mod tests {
                 assert_eq!(page.last_sequence, cursor);
             }
         });
-        archive.close(true);
+        let _ = archive.close(true);
     }
 
     #[test]
@@ -1743,7 +1746,7 @@ mod tests {
         memory.add_logs(burst.collect());
         let page = read(&archive, &after(0));
         assert_eq!((page.total, page.evicted), (500, 0));
-        archive.close(true);
+        let _ = archive.close(true);
     }
 
     #[test]
@@ -1769,7 +1772,7 @@ mod tests {
         assert!(first > 200 && page.logs.last().unwrap().sequence == 300);
         assert_eq!(page.evicted, first - 1 + 1);
         assert_eq!(page.newest_evicted_sequence, 301);
-        archive.close(true);
+        let _ = archive.close(true);
     }
 
     #[test]
@@ -1798,7 +1801,7 @@ mod tests {
         let page = read(&archive, &after(0));
         assert_eq!(found(&page), [(4, "after")]);
         assert_eq!((page.evicted, page.newest_evicted_sequence), (3, 3));
-        archive.close(true);
+        let _ = archive.close(true);
     }
 
     #[test]
@@ -1830,14 +1833,14 @@ mod tests {
         // memory still has it, and the rest counts.
         let elsewhere = tempfile::tempdir().unwrap();
         memory.detach_archive();
-        archive.close(false);
+        let _ = archive.close(false);
         memory.set_archived_through(archive.through());
         let other = open(elsewhere.path());
         memory.attach_archive(&other);
         let page = read(&other, &after(0));
         assert_eq!(found(&page), [(2, "three")]);
         assert_eq!((page.evicted, page.newest_evicted_sequence), (1, 1));
-        other.close(true);
+        let _ = other.close(true);
     }
 
     /// The same pages, whether nothing, some or all of it is in the file.
@@ -1863,7 +1866,7 @@ mod tests {
                 assert_eq!(there.total, here.total);
             }
         }
-        archive.close(true);
+        let _ = archive.close(true);
     }
 
     #[test]
@@ -1872,7 +1875,7 @@ mod tests {
         let (memory, archive) = start(directory.path(), 10);
         memory.store(log("one", now_ns()));
         let id = memory.store_id();
-        archive.close(false);
+        let _ = archive.close(false);
         // Written tomorrow, by the clock of then.
         Connection::open(directory.path().join(DATABASE_FILE))
             .unwrap()
@@ -1884,10 +1887,10 @@ mod tests {
         let (memory, archive) = start(directory.path(), 10);
         assert_ne!(memory.store_id(), id);
         assert_eq!(read(&archive, &after(0)).total, 1);
-        archive.close(true);
+        let _ = archive.close(true);
         let (memory, archive) = start(directory.path(), 10);
         assert_ne!(memory.store_id(), id);
-        archive.close(true);
+        let _ = archive.close(true);
     }
 
     #[test]
@@ -1912,7 +1915,7 @@ mod tests {
             let here = memory.get_logs_page(&filter, None, None);
             assert_eq!(read(&archive, &filter).total, here.total);
         }
-        archive.close(true);
+        let _ = archive.close(true);
     }
 
     /// A list that copied what waited just before a clear, and reads the file
@@ -1937,7 +1940,40 @@ mod tests {
             .unwrap();
         assert_eq!((page.total, page.last_sequence), (0, 2));
         assert_eq!((page.evicted, page.newest_evicted_sequence), (2, 2));
-        archive.close(true);
+        let _ = archive.close(true);
+    }
+
+    #[test]
+    fn a_loss_after_a_clear_is_not_part_of_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let (memory, archive) = start(directory.path(), 10);
+        memory.store(log("cleared", now_ns()));
+        let (last, _) = memory.clear_until_now();
+        memory.store(log("kept", now_ns()));
+        memory.store(log(&"x".repeat(9_000_000), now_ns()));
+        archive.clear(last).unwrap();
+        let page = read(&archive, &after(0));
+        assert_eq!(found(&page), [(2, "kept")]);
+        assert_eq!((page.evicted, page.newest_evicted_sequence), (2, 3));
+        assert_eq!(page.last_sequence, 3);
+        let _ = archive.close(true);
+    }
+
+    /// An engine that ends: what is numbered after that is another store's.
+    #[test]
+    fn numbers_given_out_after_the_end_are_nobodys() {
+        let directory = tempfile::tempdir().unwrap();
+        let (memory, archive) = start(directory.path(), 10);
+        memory.store(log("one", now_ns()));
+        let id = memory.store_id();
+        memory.leave_archive();
+        archive.close(true).unwrap();
+        memory.store(log("late", now_ns()));
+        assert_ne!(memory.store_id(), id);
+
+        let (memory, archive) = start(directory.path(), 10);
+        assert_eq!((memory.store_id(), memory.last_sequence()), (id, 1));
+        let _ = archive.close(true);
     }
 
     #[test]
@@ -1966,7 +2002,7 @@ mod tests {
             assert!(Instant::now() < deadline, "still too large");
             std::thread::sleep(Duration::from_millis(50));
         }
-        archive.close(true);
+        let _ = archive.close(true);
     }
 
     #[test]
@@ -1982,8 +2018,16 @@ mod tests {
     fn clearing_and_closing_do_not_wait_for_the_last_record() {
         let directory = tempfile::tempdir().unwrap();
         let (memory, archive) = start(directory.path(), 10);
+        struct Done<'a>(&'a AtomicBool);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
         let done = AtomicBool::new(false);
         std::thread::scope(|scope| {
+            // Also when something below fails, or the test would never end.
+            let _done = Done(&done);
             scope.spawn(|| {
                 while !done.load(Ordering::Relaxed) {
                     memory.store(log("another", now_ns()));
@@ -1997,9 +2041,8 @@ mod tests {
                 assert!(left.logs.iter().all(|log| log.sequence > last));
             }
             let started = Instant::now();
-            archive.close(true);
+            let _ = archive.close(true);
             assert!(started.elapsed() < ANSWER_WAIT);
-            done.store(true, Ordering::Relaxed);
         });
     }
 
@@ -2009,8 +2052,8 @@ mod tests {
         let archive = open(directory.path());
         let refused = LogDiskStore::open(&config(directory.path())).unwrap_err();
         assert!(refused.contains("in use"), "{refused}");
-        archive.close(true);
-        open(directory.path()).close(true);
+        let _ = archive.close(true);
+        let _ = open(directory.path()).close(true);
 
         std::fs::write(directory.path().join("traces.sqlite3"), "").unwrap();
         assert!(LogDiskStore::open(&config(directory.path())).is_err());
@@ -2039,7 +2082,7 @@ mod tests {
         assert_eq!(found(&read(&archive, &after(0))), [(1, "one"), (2, "two")]);
         archive.flush().unwrap();
         assert_eq!(archive.status().archive, "healthy");
-        archive.close(true);
+        let _ = archive.close(true);
     }
 
     /// How long answers take from an archive that is full by default limits.
@@ -2066,6 +2109,9 @@ mod tests {
             }
         }
         archive.flush().unwrap();
+        // Far above what it takes today, and far below what anybody would bear.
+        assert!(longest < Duration::from_secs(2), "a write took {longest:?}");
+        assert!(written.elapsed() < Duration::from_secs(150));
         println!(
             "{RECORDS} records written in {:?}, 2000 of them in {longest:?} at most",
             written.elapsed()
@@ -2111,6 +2157,8 @@ mod tests {
                 started.elapsed()
             );
             assert!(page.total > 0, "{name}");
+            let budget = if name == "one attribute" { 15_000 } else { 750 };
+            assert!(started.elapsed() < Duration::from_millis(budget), "{name}");
         }
         let status = archive.status();
         println!("{} bytes on disk", status.physical_bytes);
@@ -2121,6 +2169,6 @@ mod tests {
         println!("cleared in {:?}", started.elapsed());
         assert_eq!(read(&archive, &after(0)).total, 0);
         println!("read again after {:?}", started.elapsed());
-        archive.close(true);
+        let _ = archive.close(true);
     }
 }

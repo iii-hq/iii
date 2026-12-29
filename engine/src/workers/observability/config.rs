@@ -4,6 +4,8 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
+use std::path::Path;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -622,6 +624,18 @@ impl ObservabilityWorkerConfig {
         self.logs_batch_size = nonzero_usize(self.logs_batch_size);
         self.logs_flush_interval_ms = nonzero_u64(self.logs_flush_interval_ms);
         self
+    }
+
+    /// Traces and logs in one directory: each store deletes by the size of
+    /// all of it, so neither can work there.
+    pub(crate) fn storages_share_a_directory(&self) -> bool {
+        match (&self.trace_storage, &self.log_storage) {
+            (Some(traces), Some(logs)) => {
+                let same = Path::new(&traces.directory) == Path::new(&logs.directory);
+                traces.enabled && logs.enabled && same
+            }
+            _ => false,
+        }
     }
 }
 

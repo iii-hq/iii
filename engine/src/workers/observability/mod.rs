@@ -1649,7 +1649,15 @@ impl ObservabilityWorker {
                 .as_ref()
                 .map(|storage| (storage.enabled, storage.directory.clone()))
         };
+        let shared_directory = new.storages_share_a_directory();
+        if shared_directory {
+            tracing::error!(
+                "iii-observability: trace_storage and log_storage name the same directory; \
+                 both stay as they are until each has its own"
+            );
+        }
         if new.trace_storage.is_some()
+            && !shared_directory
             && swap_key(&old.trace_storage) != swap_key(&new.trace_storage)
         {
             if otel::get_span_storage().is_some() {
@@ -1722,6 +1730,7 @@ impl ObservabilityWorker {
         // SWAP tier (log archive), by the same rule as the trace archive: a
         // `None` block never swaps, and limits change in place.
         if let Some(log_storage) = &new.log_storage
+            && !shared_directory
             && new.enabled.unwrap_or(true)
             && (otel::is_log_storage_configured() || old.log_storage != new.log_storage)
         {
@@ -3590,7 +3599,16 @@ impl ObservabilityWorker {
             Some(storage) => {
                 let page = match self.archived_logs(&storage, &input).await {
                     Ok(Some(page)) => page,
-                    Ok(None) => storage.get_logs_page(&input.filter(), input.offset, input.limit),
+                    Ok(None) => {
+                        let page =
+                            storage.get_logs_page(&input.filter(), input.offset, input.limit);
+                        // Memory may have let go of a record just before it was
+                        // read. If it covers the query still, it did then.
+                        match self.archived_logs(&storage, &input).await {
+                            Ok(archived) => archived.unwrap_or(page),
+                            Err(error) => return FunctionResult::Failure(error),
+                        }
+                    }
                     Err(error) => return FunctionResult::Failure(error),
                 };
                 FunctionResult::Success(LogsListResult {

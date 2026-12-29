@@ -1224,6 +1224,15 @@ async fn log_storage_hot_apply_and_legacy_config() {
     assert_eq!(archive["max_disk_bytes"], 268_435_456);
     assert_eq!(bodies.len(), 3);
 
+    // Into the traces' directory, in vain: what is open stays open.
+    configure(json!({
+        "log_storage": { "enabled": true, "directory": "./shared" },
+        "trace_storage": { "enabled": true, "directory": "./shared" },
+    }))
+    .await;
+    assert_eq!(stored_logs(&worker).await.1, ["two", "one", "held"]);
+    assert!(!std::path::Path::new("./shared").exists());
+
     // Off, and on again: the same store.
     configure(log_storage(false, 268_435_456)).await;
     let (archive, bodies) = stored_logs(&worker).await;
