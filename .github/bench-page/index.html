@@ -1,0 +1,235 @@
+<!doctype html>
+<!--
+  https://iii-hq.github.io/iii/dev/bench/, published to gh-pages by .github/workflows/bench-release.yml.
+  data.js           the history of every run (github-action-benchmark)
+  comparisons.json  each release against the stable one before it, on one machine (publish_bench_page.py)
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>iii engine benchmarks</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: light-dark(#faf9f5, #0c0c0c); --card: light-dark(#fff, #161616); --line: light-dark(#e6e4dc, #2a2a2a);
+    --fg: light-dark(#1b1b1a, #ededed); --dim: light-dark(#6b6963, #9a9a9a);
+    --accent: light-dark(#b8480e, #6aa5ff); --bad: light-dark(#b3261e, #ff8a80);
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0 auto; max-width: 1040px; padding: 32px 20px 64px; background: var(--bg); color: var(--fg); font: 14px/1.5 system-ui, sans-serif; }
+  h1 { font-size: 22px; margin: 0 0 4px; } h2 { font-size: 17px; margin: 40px 0 4px; }
+  a { color: var(--accent); }
+  p { margin: 0; color: var(--dim); max-width: 72ch; text-wrap: pretty; }
+  code, .num { font-family: ui-monospace, monospace; font-size: 12.5px; font-variant-numeric: tabular-nums; }
+  .bad { color: var(--bad); font-weight: 600; } .dim { color: var(--dim); }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 6px; margin-top: 16px; overflow: hidden; }
+  .status { padding: 16px; } .status strong { font-size: 16px; } .status ul { margin: 8px 0 0; padding-left: 20px; }
+  .tools { display: flex; flex-wrap: wrap; gap: 12px 20px; align-items: center; margin-top: 16px; }
+  input[type=search] { flex: 1 1 220px; padding: 8px 10px; font: inherit; color: inherit; background: var(--card); border: 1px solid var(--line); border-radius: 6px; }
+  .card > h3 { font-size: 14px; margin: 0; padding: 12px 16px; }
+  details { border-top: 1px solid var(--line); }
+  summary { display: grid; grid-template-columns: minmax(0, 1fr) 140px 90px 84px; gap: 16px; align-items: center; padding: 9px 16px; cursor: pointer; list-style: none; }
+  summary::-webkit-details-marker { display: none; }
+  summary:hover { background: color-mix(in srgb, var(--fg) 4%, transparent); }
+  summary code { overflow-wrap: anywhere; } summary .num { text-align: right; }
+  svg { display: block; width: 100%; overflow: visible; }
+  polyline { fill: none; stroke: var(--accent); stroke-width: 1.5; vector-effect: non-scaling-stroke; stroke-linejoin: round; }
+  .chart { padding: 8px 16px 16px; } .chart output { display: block; min-height: 20px; } .chart svg { height: 180px; border-bottom: 1px solid var(--line); }
+  .chart input { width: 100%; margin: 8px 0 0; accent-color: var(--accent); }
+  .chart line { stroke: var(--dim); vector-effect: non-scaling-stroke; }
+  .archived > summary { display: block; padding: 12px 16px; } .archived { border-top: 0; }
+  @media (max-width: 640px) { summary { grid-template-columns: minmax(0, 1fr) auto auto; } summary svg { display: none; } }
+</style>
+</head>
+<body>
+<h1>iii engine benchmarks</h1>
+<p id="intro">Loading the results.</p>
+<div id="status"></div>
+<div class="tools">
+  <input type="search" id="filter" placeholder="Filter benchmarks" aria-label="Filter benchmarks">
+  <label><input type="checkbox" id="pre"> Include prereleases</label>
+  <a href="https://iii.dev/benchmarks">iii.dev/benchmarks</a>
+</div>
+<main id="main"></main>
+
+<script src="data.js"></script>
+<script type="module">
+const TIMINGS = 'iii Engine Benchmarks'
+const RESOURCES = 'iii Engine Benchmarks (CPU and memory)'
+const $ = (id) => document.getElementById(id)
+
+const el = (tag, props = {}, ...children) => {
+  const node = Object.assign(document.createElement(tag), props)
+  node.append(...children)
+  return node
+}
+const median = (values) => {
+  const s = [...values].sort((a, b) => a - b)
+  const mid = s.length >> 1
+  return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2
+}
+const format = (value, unit) => {
+  if (unit !== 'ns/iter') return `${value} ${unit}`
+  for (const [name, size] of [['s', 1e9], ['ms', 1e6], ['µs', 1e3]]) if (value >= size) return `${(value / size).toFixed(2)} ${name}`
+  return `${value} ns`
+}
+const percent = (ratio) => {
+  const p = Math.round((ratio - 1) * 100)
+  return p > 0 ? `+${p}%` : `${p}%`
+}
+
+/** One suite of the history: a series per benchmark, and which of them the latest run still has. */
+function read(suite) {
+  const runs = [...(window.BENCHMARK_DATA?.entries[suite] ?? [])].sort((a, b) => a.date - b.date).map((run) => {
+    const version = /iii\(iii\/v([^)\s]+)\)/.exec(run.commit.message)?.[1]
+    return { ...run, label: version ? `v${version}` : run.commit.id.slice(0, 7), stable: /^\d+\.\d+\.\d+$/.test(version ?? '') }
+  })
+  const series = new Map()
+  for (const run of runs)
+    for (const { name, value, unit } of run.benches) {
+      if (!series.has(name)) series.set(name, { name, unit, points: [] })
+      series.get(name).points.push({ run, value })
+    }
+  const latest = runs.at(-1)
+  const live = new Set(latest?.benches.map((b) => b.name))
+  return { latest, live: [...series.values()].filter((s) => live.has(s.name)), archived: [...series.values()].filter((s) => !live.has(s.name)) }
+}
+
+const SVG = 'http://www.w3.org/2000/svg'
+function line(points, height) {
+  const svg = document.createElementNS(SVG, 'svg')
+  svg.setAttribute('viewBox', `0 0 100 ${height}`)
+  svg.setAttribute('preserveAspectRatio', 'none')
+  svg.setAttribute('aria-hidden', 'true')
+  const max = Math.max(...points.map((p) => p.value)) || 1
+  const x = (i) => (points.length > 1 ? (i / (points.length - 1)) * 100 : 50)
+  const at = points.map((p, i) => `${x(i)},${height - (p.value / max) * (height - 2) - 1}`)
+  const path = document.createElementNS(SVG, 'polyline')
+  path.setAttribute('points', (at.length > 1 ? at : [`0,${at[0].split(',')[1]}`, `100,${at[0].split(',')[1]}`]).join(' '))
+  svg.append(path)
+  return { svg, x }
+}
+
+/** The large chart of a row: zero-based, one point per run, the run under the pointer in words. */
+function chart({ points, unit }) {
+  const { svg, x } = line(points, 100)
+  const cursor = document.createElementNS(SVG, 'line')
+  cursor.setAttribute('y1', 0)
+  cursor.setAttribute('y2', 100)
+  svg.append(cursor)
+  const out = el('output', { className: 'num' })
+  // The same choice as the pointer over the chart, from the keyboard.
+  const slider = el('input', { type: 'range', min: 0, max: points.length - 1, ariaLabel: 'Run' })
+  const show = (i) => {
+    const { run, value } = points[i]
+    slider.value = i
+    slider.ariaValueText = `${run.label}, ${format(value, unit)}`
+    cursor.setAttribute('x1', x(i))
+    cursor.setAttribute('x2', x(i))
+    out.replaceChildren(el('a', { href: run.commit.url, textContent: run.label }), `  ${new Date(run.date).toISOString().slice(0, 10)}  ${format(value, unit)}`)
+  }
+  show(points.length - 1)
+  slider.addEventListener('input', () => show(slider.valueAsNumber))
+  svg.addEventListener('pointermove', (e) => {
+    const box = svg.getBoundingClientRect()
+    const i = Math.round(((e.clientX - box.left) / box.width) * (points.length - 1))
+    show(Math.min(points.length - 1, Math.max(0, i)))
+  })
+  return el('div', { className: 'chart' }, out, svg, ...(points.length > 1 ? [slider] : []))
+}
+
+function row(series, change, prereleases) {
+  // The latest run always shows, a prerelease or not.
+  const kept = series.points.filter((p, i) => prereleases || p.run.stable || i === series.points.length - 1)
+  const shown = { ...series, points: kept }
+  const cell = el('span', { className: change?.regression ? 'num bad' : 'num dim', textContent: change ? percent(change.ratio) : '' })
+  const details = el('details', {}, el('summary', {}, el('code', { textContent: series.name }), line(kept, 24).svg,
+    el('span', { className: 'num', textContent: format(kept.at(-1).value, series.unit) }), cell))
+  details.addEventListener('toggle', () => details.open && details.children.length === 1 && details.append(chart(shown)))
+  return details
+}
+
+function groups(list, keyOf, makeRow) {
+  return [...Map.groupBy(list, keyOf)].sort(([a], [b]) => a.localeCompare(b)).map(([key, items]) =>
+    el('section', { className: 'card' }, el('h3', { textContent: key.replaceAll('_', ' ') }), ...items.map(makeRow)))
+}
+
+const list = (items) => el('ul', {}, ...items.map((text) => el('li', {}, el('code', { textContent: text }))))
+
+function status(comparison, latest, error) {
+  const card = el('div', { className: 'card status' })
+  if (error) {
+    card.append(el('strong', { className: 'bad', textContent: 'The comparison with the previous release could not be loaded' }),
+      el('p', { textContent: `comparisons.json: ${error}. ${latest.label} may have regressions that are not shown here.` }))
+    return card
+  }
+  if (!comparison?.benches.length) {
+    card.append(el('strong', { textContent: `${latest.label} was not compared with an earlier release` }),
+      el('p', { textContent: 'The charts below come from different machines: a step in them is not a regression by itself.' }))
+    if (comparison?.problems.length) card.append(list(comparison.problems))
+    return card
+  }
+  const bad = comparison.benches.filter((b) => b.regression)
+  const title = bad.length ? `${bad.length} confirmed regression${bad.length > 1 ? 's' : ''}` : 'No confirmed regression'
+  const { baseline, version, machine, benches, threshold } = comparison
+  card.append(el('strong', { className: bad.length ? 'bad' : '', textContent: `${title} in ${version}` }),
+    el('p', { textContent: `${benches.length} benchmarks compared with ${baseline} on the same machine (${machine.cpu}, ${machine.cores} cores). ` +
+      `A regression is more than ${Math.round((threshold - 1) * 100)}% slower every time it ran.` }))
+  if (bad.length) card.append(list(bad.map((b) => b.name)))
+  if (comparison.problems.length)
+    card.append(el('p', { className: 'bad', style: 'margin-top: 8px', textContent: 'Incomplete run: some benchmarks were not compared.' }), list(comparison.problems))
+  return card
+}
+
+let comparisons = []
+let comparisonsError = null
+try {
+  const response = await fetch('comparisons.json', { cache: 'no-cache' })
+  if (response.ok) comparisons = await response.json()
+  // 404: no release was compared yet.
+  else if (response.status !== 404) comparisonsError = `HTTP ${response.status}`
+} catch (e) {
+  comparisonsError = e.message
+}
+const timings = read(TIMINGS)
+const resources = read(RESOURCES)
+
+function render() {
+  const prereleases = $('pre').checked
+  const wanted = $('filter').value.trim().toLowerCase()
+  const match = (s) => s.name.toLowerCase().includes(wanted)
+  const comparison = comparisons.findLast((c) => c.commit === timings.latest.commit.id)
+  const changes = new Map(comparison?.benches.map((b) => [b.name, { regression: b.regression, ratio: median(b.runs.map(([, c]) => c)) / median(b.runs.map(([p]) => p)) }]))
+  const group = (s) => s.name.split('/')[0]
+
+  $('status').replaceChildren(status(comparison, timings.latest, comparisonsError))
+  $('main').replaceChildren(
+    el('h2', { textContent: 'Timings' }),
+    el('p', { textContent: changes.size
+      ? `Lower is better. The last column compares with ${comparison.baseline} on one machine. The charts put runs of different machines together, so they show a trend, not a comparison.`
+      : 'Lower is better. The charts put runs of different machines together, so they show a trend, not a comparison.' }),
+    ...groups(timings.live.filter(match), group, (s) => row(s, changes.get(s.name), prereleases)),
+    el('h2', { textContent: 'CPU and memory' }),
+    el('p', { textContent: 'Peak memory and the cores each bench binary kept busy. Both depend on the machine.' }),
+    ...groups(resources.live.filter(match), (s) => s.name.split(' / ')[1], (s) => row(s, null, prereleases)),
+  )
+  const archived = [...timings.archived, ...resources.archived].filter(match)
+  if (archived.length) {
+    const box = el('details', { className: 'archived' }, el('summary', { textContent: `Archived: ${archived.length} benchmarks that no longer run` }))
+    box.addEventListener('toggle', () => box.open && box.children.length === 1 && box.append(...archived.map((s) => row(s, null, true))))
+    $('main').append(el('div', { className: 'card', style: 'margin-top: 40px' }, box))
+  }
+}
+
+if (timings.latest) {
+  $('intro').textContent = `${timings.live.length} benchmarks, last run ${new Date(timings.latest.date).toISOString().slice(0, 10)} on ${timings.latest.label}.`
+  $('pre').addEventListener('change', render)
+  $('filter').addEventListener('input', render)
+  render()
+} else {
+  $('intro').textContent = 'The results could not be loaded (data.js).'
+}
+</script>
+</body>
+</html>
