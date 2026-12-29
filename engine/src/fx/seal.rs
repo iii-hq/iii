@@ -733,10 +733,15 @@ pub(crate) fn queues_own_write(function_id: &str, queued: bool) -> bool {
             || function_id == CONFIGURATION_REGISTER)
 }
 
-/// Whether a job would run a function that [`uses_own_connection`]: that connection is the one of
-/// the queue worker, not of the sealed run. The seal opens it by a call only.
-pub(crate) fn queues_own_connection(function_id: &str, queued: bool) -> bool {
-    queued && uses_own_connection(function_id)
+/// The engine functions that go by who calls them: the ones that [`uses_own_connection`] has, and
+/// the ones that refuse some callers by who they are. A job is a call of the queue worker, not of
+/// the session that queues it, so each of them opens by a call only.
+pub(crate) fn goes_by_caller(function_id: &str) -> bool {
+    uses_own_connection(function_id)
+        || matches!(
+            function_id,
+            "engine::observers::dispose" | "engine::fx::clear-breach"
+        )
 }
 
 /// The engine functions that act on the connection that calls them. No other worker must call one

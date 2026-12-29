@@ -12,7 +12,7 @@ mod common;
 use std::time::Duration;
 
 use common::fx_seal::{SealedEngine, Start, call, guest, plain, trusted};
-use iii_sdk::{Capture, RegisterFunction, Source};
+use iii_sdk::{CallAction, CallRequest, Capture, RegisterFunction, Source};
 use serde_json::{Value, json};
 
 fn code(error: iii_sdk::Error) -> String {
@@ -975,6 +975,81 @@ async fn a_breach_is_listed_survives_a_restart_and_the_operator_clears_it() {
         "{listed}"
     );
     operator.shutdown_async().await;
+    control.shutdown_async().await;
+}
+
+/// Who the engine does not take as the operator gets the same answer through a queue, where the
+/// call is one of the queue worker.
+#[tokio::test]
+async fn a_queued_job_does_not_clear_a_breach() {
+    const CLEAR: &str = "engine::fx::clear-breach";
+    const PROVIDER: &str = "engine::queue::enqueue";
+    let engine = SealedEngine::start().await;
+    let control = trusted(&engine.main, "compose");
+    let mut start = Start::new("orders", "orders");
+    start.arm(&control, None).await.unwrap();
+
+    // It runs each job at once.
+    let queue = trusted(&engine.main, "queue");
+    let runner = queue.clone();
+    queue.register_function(
+        PROVIDER,
+        RegisterFunction::new_async(move |job: Value| {
+            let runner = runner.clone();
+            async move {
+                let function_id = job["function_id"].as_str().unwrap();
+                let _ = call(&runner, function_id, job["data"].clone()).await;
+                Ok(json!({"messageReceiptId": job["messageReceiptId"]}))
+            }
+        }),
+    );
+    engine.owner_of("default", PROVIDER).await;
+
+    let guest = guest(&engine.sealed_url(), "orders", "orders", &start.token);
+    let up = RegisterFunction::new_async(|_: Value| async move { Ok(json!(null)) });
+    guest.register_function("orders::up", up);
+    engine.owner_of("orders", "orders::up").await;
+    start.ready(&control).await.unwrap();
+    let refused = [("203.0.113.9", 443)];
+    let page = start.page(&control, &refused, 0, false).await.unwrap();
+    assert_eq!(page["breached"], true);
+
+    let breach = json!({"namespace": "orders", "worker": "orders"});
+    let stays = async |sdk: &iii_sdk::IIIClient, who: &str| {
+        let queued = sdk.call(CallRequest {
+            function_id: CLEAR.into(),
+            payload: breach.clone(),
+            action: Some(CallAction::Enqueue {
+                queue: "default".into(),
+            }),
+            timeout_ms: Some(5_000),
+        });
+        let job = json!({"queue": "default", "function_id": CLEAR, "data": breach,
+            "messageReceiptId": "r-1"});
+        for answer in [
+            call(sdk, CLEAR, breach.clone()).await,
+            queued.await,
+            call(sdk, PROVIDER, job).await,
+        ] {
+            assert_eq!(answer.map_err(code), Err("FORBIDDEN".into()), "{who}");
+        }
+        let listed = call(&control, "engine::fx::breaches", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(listed["breaches"][0]["worker"], "orders", "{listed}");
+    };
+    stays(&guest, "a sealed worker").await;
+    guest.shutdown_async().await;
+    start.revoke(&control, "stop").await.unwrap();
+
+    // The breached worker, started with no seal.
+    let own = plain(&engine.main, "orders", "orders");
+    let up = RegisterFunction::new_async(|_: Value| async move { Ok(json!(null)) });
+    own.register_function("orders::again", up);
+    engine.owner_of("orders", "orders::again").await;
+    stays(&own, "the breached worker").await;
+    own.shutdown_async().await;
+    queue.shutdown_async().await;
     control.shutdown_async().await;
 }
 

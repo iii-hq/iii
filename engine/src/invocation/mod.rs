@@ -26,6 +26,7 @@ use crate::{
 };
 
 pub mod auth;
+pub(crate) mod caller_stamp;
 pub mod encoded;
 mod forward;
 pub(crate) use forward::Forward;

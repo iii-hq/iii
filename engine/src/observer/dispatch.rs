@@ -78,6 +78,7 @@ use crate::{
     fx::{context::FxPath, function_policy::ReferencePlan},
     invocation::{
         DeliveryRefusal, Dispatch, ObserverDelivery, RoutedInvocationId,
+        caller_stamp::{is_caller_stamp, may_hold_caller_stamp, remove_caller_stamps},
         encoded::{EncodedJson, ObjectWriter},
     },
     protocol::{
@@ -539,16 +540,10 @@ impl Delivery {
 /// knows, so no observed function.
 const UNKNOWN_FUNCTION: &str = "<unknown>";
 
-/// The stamp the engine adds to the payload of every call a worker makes:
-/// the calling connection's id.
-const CALLER_STAMP: &str = "_caller_worker_id";
-
 /// `value` as observers receive it: without the engine's top-level
 /// `_caller_worker_id` stamp (decision 40). The caller is in `caller`.
 fn unstamped(mut value: Value) -> Value {
-    if let Value::Object(map) = &mut value {
-        map.remove(CALLER_STAMP);
-    }
+    remove_caller_stamps(&mut value);
     value
 }
 
@@ -571,9 +566,7 @@ fn engine_source_caller() -> Arc<Value> {
 /// members kept as they were written. Text that does not spell the stamp, and
 /// has no `\u` escape that could, is not read.
 fn unstamped_text(text: Arc<str>) -> Arc<str> {
-    let may_be_stamped =
-        text.starts_with('{') && (text.contains(CALLER_STAMP) || text.contains("\\u"));
-    match may_be_stamped
+    match (text.starts_with('{') && may_hold_caller_stamp(&text))
         .then(|| without_caller_stamp(&text))
         .flatten()
     {
@@ -586,24 +579,21 @@ fn unstamped_text(text: Arc<str>) -> Arc<str> {
 /// when it has none.
 fn without_caller_stamp(text: &str) -> Option<String> {
     let Members(members) = serde_json::from_str(text).ok()?;
-    if !members.iter().any(|(key, _)| *key == CALLER_STAMP) {
+    // A key that no `str` can hold (a lone surrogate) is no stamp: it stays.
+    let stamp = |key: &RawValue| {
+        serde_json::from_str::<String>(key.get()).is_ok_and(|key| is_caller_stamp(&key))
+    };
+    let kept: Vec<_> = members.iter().filter(|(key, _)| !stamp(key)).collect();
+    if kept.len() == members.len() {
         return None;
     }
     let mut out = String::with_capacity(text.len());
     out.push('{');
-    for (key, value) in members.iter().filter(|(key, _)| *key != CALLER_STAMP) {
+    for (key, value) in kept {
         if out.len() > 1 {
             out.push(',');
         }
-        match key {
-            // Read without an escape: written back as it was.
-            Cow::Borrowed(key) => {
-                out.push('"');
-                out.push_str(key);
-                out.push('"');
-            }
-            Cow::Owned(key) => out.push_str(&serde_json::to_string(key).ok()?),
-        }
+        out.push_str(key.get());
         out.push(':');
         out.push_str(value.get());
     }
@@ -611,8 +601,8 @@ fn without_caller_stamp(text: &str) -> Option<String> {
     Some(out)
 }
 
-/// A JSON object's members, in order, each value its raw text.
-struct Members<'a>(Vec<(Cow<'a, str>, &'a RawValue)>);
+/// A JSON object's members, in order, each key and value its raw text.
+struct Members<'a>(Vec<(&'a RawValue, &'a RawValue)>);
 
 impl<'de> serde::Deserialize<'de> for Members<'de> {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -630,44 +620,14 @@ impl<'de> serde::Deserialize<'de> for Members<'de> {
                 mut map: A,
             ) -> Result<Self::Value, A::Error> {
                 let mut members = Vec::new();
-                while let Some(key) = map.next_key_seed(Key)? {
-                    members.push((key, map.next_value()?));
+                while let Some(member) = map.next_entry()? {
+                    members.push(member);
                 }
                 Ok(Members(members))
             }
         }
 
         deserializer.deserialize_map(Object)
-    }
-}
-
-/// An object's key: borrowed from the text when it has no escape.
-struct Key;
-
-impl<'de> serde::de::DeserializeSeed<'de> for Key {
-    type Value = Cow<'de, str>;
-
-    fn deserialize<D: serde::Deserializer<'de>>(
-        self,
-        deserializer: D,
-    ) -> Result<Self::Value, D::Error> {
-        deserializer.deserialize_str(self)
-    }
-}
-
-impl<'de> serde::de::Visitor<'de> for Key {
-    type Value = Cow<'de, str>;
-
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a key")
-    }
-
-    fn visit_borrowed_str<E: serde::de::Error>(self, key: &'de str) -> Result<Self::Value, E> {
-        Ok(Cow::Borrowed(key))
-    }
-
-    fn visit_str<E: serde::de::Error>(self, key: &str) -> Result<Self::Value, E> {
-        Ok(Cow::Owned(key.to_owned()))
     }
 }
 
@@ -681,7 +641,7 @@ fn project_input(value: &Value, fields: &std::collections::BTreeMap<Box<str>, us
     Value::Object(
         fields
             .keys()
-            .filter(|field| &***field != CALLER_STAMP)
+            .filter(|field| !is_caller_stamp(field))
             .filter_map(|field| {
                 map.get(&**field)
                     .map(|value| (field.to_string(), value.clone()))
@@ -984,16 +944,9 @@ struct Unstamped<'a>(&'a Value);
 
 impl serde::Serialize for Unstamped<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeMap;
         match self.0 {
-            Value::Object(map) if map.contains_key(CALLER_STAMP) => {
-                let mut out = serializer.serialize_map(Some(map.len() - 1))?;
-                for (key, value) in map {
-                    if key != CALLER_STAMP {
-                        out.serialize_entry(key, value)?;
-                    }
-                }
-                out.end()
+            Value::Object(map) if map.keys().any(|key| is_caller_stamp(key)) => {
+                serializer.collect_map(map.iter().filter(|(key, _)| !is_caller_stamp(key)))
             }
             value => value.serialize(serializer),
         }
@@ -6405,9 +6358,11 @@ mod tests {
             ),
             (
                 r#"{"_caller\u005fworker_id":"w","\u00e9": [1, 2]}"#,
-                "{\"\u{e9}\":[1, 2]}",
+                r#"{"\u00e9":[1, 2]}"#,
             ),
             (r#"{"_caller_worker_id":1,"_caller_worker_id":2}"#, "{}"),
+            (r#"{"_Caller_Worker_Id":1,"a":2}"#, r#"{"a":2}"#),
+            ("{\"_caller_wor\u{212A}er_id\":1}", "{}"),
         ] {
             let unstamped = super::unstamped_text(Arc::from(stamped));
             assert_eq!(&*unstamped, cut);
@@ -6416,6 +6371,11 @@ mod tests {
                 super::unstamped(serde_json::from_str(stamped).unwrap())
             );
         }
+        // A key that no `str` can hold stays, and the stamp beside it goes.
+        assert_eq!(
+            &*super::unstamped_text(Arc::from(r#"{"_caller_worker_id":"w","x\ud800":1}"#)),
+            r#"{"x\ud800":1}"#
+        );
         for kept in [
             r#"{"b":{"_caller_worker_id":"x"}}"#,
             r#""_caller_worker_id""#,

@@ -521,20 +521,14 @@ impl ObserverRegistry {
         }
     }
 
-    /// Whether each activation of `observer` is checked.
+    /// Whether each activation of `observer` is checked before it takes a fire.
     pub(super) fn checks_activations(deps: &Deps, observer: &Observer) -> bool {
         deps.workers.has_fx_scope()
             || deps.fx.has_policy()
-            || queues(observer)
-                && observer
-                    .observing()
-                    .session
-                    .is_some_and(|session| session.limits_jobs())
+            || queues(observer) && observer.observing().session.is_some()
     }
 
-    /// The session of the creator, for an observer that calls the queue provider. An event gives
-    /// the names of the job and not its data: with a seal, a read of its own configuration entry
-    /// stays closed.
+    /// The session of the creator, for an observer that calls the queue provider.
     fn check_queued_job(
         observer: &Observer,
         job: impl FnOnce() -> serde_json::Value,
@@ -546,9 +540,6 @@ impl ObserverRegistry {
         let Some(session) = observing.session else {
             return Ok(());
         };
-        if !session.limits_jobs() {
-            return Ok(());
-        }
         session
             .engine
             .check_queued_job(&session, Some(&observer.target.0), &job())
@@ -580,6 +571,8 @@ impl ObserverRegistry {
         through_middleware: bool,
         project: &mut dyn FnMut(&ReferencePlan) -> serde_json::Value,
     ) -> Result<Option<FxPath>, ErrorBody> {
+        // With a seal, a read of its own configuration entry stays closed: the event gives the names
+        // of the job and not its data. An event that the engine cannot read is `null`: no job.
         Self::check_queued_job(observer, || projected_job(project))?;
         let scope = self.fx_observer_scope(deps, observer)?;
         if let Some(scope) = &scope {

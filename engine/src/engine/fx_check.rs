@@ -22,7 +22,7 @@ use serde::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{Engine, Session, fx_graph::RouteInput, stamp_invocation_input};
+use super::{Engine, Session, fx_graph::RouteInput};
 use crate::{
     fx::context::FxPath,
     observer::InvocationCtx,
@@ -284,7 +284,7 @@ impl Engine {
         self.observers.route(namespace, function_id, caller)?;
         if path.is_some() || self.fx_graphs.has_policy() {
             if let Some(caller) = caller {
-                stamp_invocation_input(&mut payload, caller);
+                crate::invocation::caller_stamp::stamp_caller(&mut payload, caller);
             }
             self.route_check(caller, session.map(|(_, session)| session))
                 .call(

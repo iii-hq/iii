@@ -48,7 +48,7 @@ engine:
 | `rbac` | RbacConfig | RBAC block. When present, the listener applies role-based access control to every connection. |
 | `handshake_timeout_ms` | integer | Deadline for an accepted connection to complete the WebSocket upgrade. Defaults to `10000`. |
 | `idle_timeout_ms` | integer | A worker session that sends nothing for this long is closed and cleaned up like a disconnect, freeing its worker name, functions and observers. The engine pings a session quiet for a third of it, so a client that answers pings stays. Defaults to `60000`; `0` turns it off; otherwise at least `1000`. |
-| `worker_name_conflict` | `reject` \| `wait` | What `engine::workers::register` does when another live connection holds the same `(namespace, worker_name)`. `reject` (default) refuses it with `WORKER_NAMESPACE_CONFLICT`. `wait` keeps it connected, with its registrations queued, until the holder's connection closes, then grants it the name. For legacy connections, `wait` applies to a register that arrives within `registration_namespace_grace_ms`. A waiting connection queues at most 64 MiB of registrations; past that, the engine closes it. |
+| `worker_name_conflict` | `reject` \| `wait` | What `engine::workers::register` does when another live connection holds the same `(namespace, worker_name)`. `reject` (default) refuses it with `WORKER_NAMESPACE_CONFLICT`. `wait` keeps it connected, with its registrations queued, until the holder's connection closes, then grants it the name. For legacy connections, `wait` applies to a register that arrives within `registration_namespace_grace_ms`. A waiting connection queues at most 4,096 registrations, and at most 64 MiB of them; past that, the engine closes it. |
 | `allowed_origins` | string[] | Browser origins admitted on this listener (`https://app.example.com`, `"null"`, or `"*"`, quoted in YAML). An upgrade without `Origin` (every native SDK) is always admitted. Unset, a listener with `rbac` admits any origin and one without refuses every origin with `403`. An empty list refuses every origin. |
 | `max_message_bytes` | integer | Largest JSON message, in bytes, a worker may send on this listener. Defaults to `67108864` (64 MiB), the most it can be; at least `65536`. A larger message is dropped as it arrives, without being buffered, and its call gets `payload_too_large`; the connection stays open. Set it on a listener open to callers you do not trust, to what they need: it bounds the memory one message takes, not how many messages or connections there are. |
 
@@ -66,8 +66,9 @@ SDKs alone does not guarantee strict admission in a mixed-version deployment.
 Before retiring the old connection, the engine checks the new session's namespace
 scope (when declared) and permission to call `engine::workers::register`. The declaration is not a grant: functions
 wait until `engine::workers::register` confirms the same namespace and admits
-the worker name. Up to 64 MiB of registrations may wait; they never fall back
-to `default` on this path.
+the worker name. Up to 4,096 registrations, and 64 MiB of them, may wait; they never fall back
+to `default` on this path. While the engine applies them, up to 65,536 more, and
+64 MiB of them, may wait. Past a limit, the engine closes the connection.
 
 A reconnect may declare a different authorized namespace. Its reattach token
 identifies the socket to retire, not the namespace for the replacement. Clients

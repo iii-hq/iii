@@ -83,6 +83,17 @@ type: "reference"
   - On a new connection, calls wait for the engine's first message, and the registrations go out before
     them. When that message does not come in 10 seconds, the calls go out without it.
   - A refusal of `observe` is an error for the code that asked for it.
+
+  ## Functions that a queue does not run
+
+  The engine answers `FORBIDDEN` to a queued call of `engine::workers::register`,
+  `engine::channels::create`, `engine::observers::dispose`, or `engine::fx::clear-breach`. They go by
+  who calls them, and the caller of a queued call is the queue worker. Call them directly. A call of
+  `engine::queue::enqueue` takes an object, not an array.
+
+  On a listener with `rbac`, a worker queues only what it may call itself, and no other `engine::*`
+  function and no private one. See
+  [What a session may queue](/next/creating-workers/worker-manager#what-a-session-may-queue).
 </Update>
 
 <Update label="0.28.2" description="December 28, 2026">

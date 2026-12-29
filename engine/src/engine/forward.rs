@@ -17,7 +17,7 @@ use uuid::Uuid;
 use super::Engine;
 use crate::{
     function::EncodedHandler,
-    invocation::{Forward, encoded::EncodedJson},
+    invocation::{Forward, caller_stamp::may_hold_caller_stamp, encoded::EncodedJson},
     observer::InvocationCtx,
     protocol::{
         Caller, deserialize_lenient, effective_namespace, invoke_frame, is_blank_namespace,
@@ -134,7 +134,7 @@ fn stamped(data: &str, worker: Uuid) -> Option<EncodedJson> {
     let Some(open) = data.strip_suffix('}') else {
         return Some(EncodedJson::owned(data.to_string()));
     };
-    if memchr::memmem::find(data.as_bytes(), CALLER_KEY.as_bytes()).is_some() {
+    if may_hold_caller_stamp(data) {
         return None;
     }
     let mut id = Uuid::encode_buffer();
@@ -280,18 +280,20 @@ impl Engine {
         {
             return None;
         }
-        if !matches!(
-            self.observers
-                .route(namespace, function_id, Some(worker.id)),
-            Ok(None)
-        ) {
-            return None;
-        }
-        self.functions
+        // The handler first, as the full path reads it: a registration makes
+        // the function private before it publishes the handler.
+        let handler = self
+            .functions
             .with_function(namespace, function_id, |function| {
                 function.and_then(|function| function.encoded_handler.clone())
             })
-            .filter(|handler| handler.forward_to.is_some())
+            .filter(|handler| handler.forward_to.is_some())?;
+        matches!(
+            self.observers
+                .route(namespace, function_id, Some(worker.id)),
+            Ok(None)
+        )
+        .then_some(handler)
     }
 
     fn forward_answer(&self, worker: &WorkerConnection, text: &str) -> Option<()> {
@@ -496,6 +498,11 @@ mod tests {
             // Left to the engine's decoder.
             (
                 r#""data":{"_caller_worker_id":"forged"}"#,
+                ok,
+                (false, false),
+            ),
+            (
+                r#""data":{"_Caller_Worker_ID":"forged"}"#,
                 ok,
                 (false, false),
             ),

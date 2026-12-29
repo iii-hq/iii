@@ -281,11 +281,20 @@ async fn a_session_of_exposed_functions_queues_no_other_one() {
     assert_eq!(queued(&mut queue).await["function_id"], "orders::create");
 }
 
+/// Without `rbac`, only the functions that go by who calls them stay closed: see
+/// `queued_own_connection_e2e`.
 #[tokio::test]
-async fn a_worker_of_a_listener_without_rbac_queues_anything() {
+async fn a_worker_of_a_listener_without_rbac_queues_any_other_function() {
     let (_t, trusted, mut queue) = with_queue().await;
     let mut worker = Client::connect(trusted, "worker", true).await;
-    for function_id in ["secret::read", "engine::workers::register"] {
+    refused(
+        &mut worker,
+        ENQUEUE,
+        job("engine::workers::register"),
+        json!({}),
+    )
+    .await;
+    for function_id in ["secret::read", "engine::functions::list"] {
         worker.call(ENQUEUE, job(function_id)).await;
         assert_eq!(queued(&mut queue).await["function_id"], function_id);
     }

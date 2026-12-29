@@ -60,8 +60,8 @@ pub struct Session {
 }
 
 impl Session {
-    /// Whether the engine checks the jobs of this session: the queue worker runs them on its own
-    /// connection, which has none of the limits of the session.
+    /// Whether the limits of this session apply to the jobs that it queues: the queue worker runs
+    /// them on its own connection, which has none of those limits.
     pub(crate) fn limits_jobs(&self) -> bool {
         self.fx_seal.is_some() || self.config.rbac.is_some() || !self.forbidden_functions.is_empty()
     }

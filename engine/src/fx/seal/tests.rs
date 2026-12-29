@@ -2993,7 +2993,7 @@ async fn a_refusal_gives_no_hint_for_a_function_of_an_adapter() {
 #[test]
 fn a_job_has_only_the_open_engine_functions_that_use_no_connection() {
     let open = SEALED_ENGINE_FUNCTIONS.iter().copied();
-    let jobs: Vec<_> = open.filter(|id| !queues_own_connection(id, true)).collect();
+    let jobs: Vec<_> = open.filter(|id| !goes_by_caller(id)).collect();
     assert_eq!(
         jobs,
         [

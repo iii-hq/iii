@@ -79,6 +79,15 @@ const REGISTRATION_REJECTION_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 /// session that may not use `default`).
 const MAX_WAITING_REGISTRATION_BYTES: usize = crate::workers::worker::MAX_JSON_MESSAGE_BYTES;
 
+/// Maximum number of the registrations [`MAX_WAITING_REGISTRATION_BYTES`]
+/// limits: a queued message takes memory beyond its encoded bytes.
+const MAX_WAITING_REGISTRATIONS: usize = 4096;
+
+/// Maximum number of the registrations that arrive while the queued ones are
+/// replayed. A worker sends its registrations right after its announcement, so
+/// a large one can have more than [`MAX_WAITING_REGISTRATIONS`] here.
+const MAX_DRAINING_REGISTRATIONS: usize = 65_536;
+
 /// Bound the staging overhead even when a peer sends empty or tiny frames.
 const MAX_FX_ADMISSION_FRAMES: usize = 4096;
 
@@ -149,8 +158,8 @@ enum NamespaceState {
     /// Namespace unknown; registration messages queue in arrival order. The
     /// count is their encoded bytes when subject to [`MAX_WAITING_REGISTRATION_BYTES`].
     Pending(VecDeque<Message>, usize),
-    /// Namespace known, queue not yet empty.
-    Draining(String, VecDeque<Message>),
+    /// Namespace known, queue not yet empty. What arrives now waits behind it.
+    Draining(String, VecDeque<Message>, Arrivals),
     /// Namespace known and queue drained; registrations take the direct path.
     Resolved(String),
     /// The connection is being torn down. Carries the namespace so
@@ -158,6 +167,37 @@ enum NamespaceState {
     /// them. A drain observing this stops rather than registering functions
     /// for a worker that is already gone.
     Aborted(String),
+}
+
+/// The registrations that arrived during a drain and wait for it, each with its
+/// encoded bytes. What was queued before the drain is not counted here: it had
+/// its own limit.
+#[derive(Default)]
+struct Arrivals {
+    queue: VecDeque<(Message, usize)>,
+    bytes: usize,
+}
+
+impl Arrivals {
+    /// `false`: past [`MAX_WAITING_REGISTRATION_BYTES`] or
+    /// [`MAX_DRAINING_REGISTRATIONS`], and `msg` is not queued.
+    fn push(&mut self, msg: &Message) -> bool {
+        let bytes = serde_json::to_vec(msg).map_or(0, |encoded| encoded.len());
+        if self.bytes + bytes > MAX_WAITING_REGISTRATION_BYTES
+            || self.queue.len() >= MAX_DRAINING_REGISTRATIONS
+        {
+            return false;
+        }
+        self.bytes += bytes;
+        self.queue.push_back((msg.clone(), bytes));
+        true
+    }
+
+    fn pop(&mut self) -> Option<Message> {
+        let (msg, bytes) = self.queue.pop_front()?;
+        self.bytes -= bytes;
+        Some(msg)
+    }
 }
 
 /// The refusal every blank-namespace guard sends back, naming the field so the
@@ -766,15 +806,6 @@ pub(crate) fn restricted_middleware_refusal() -> ErrorBody {
         "FX_DENIED",
         "This route does not support restricted FX continuations",
     )
-}
-
-fn stamp_invocation_input(data: &mut Value, worker: Uuid) {
-    if let Some(obj) = data.as_object_mut() {
-        obj.insert(
-            "_caller_worker_id".into(),
-            Value::String(worker.to_string()),
-        );
-    }
 }
 
 fn restricted_http_refusal() -> ErrorBody {
@@ -1966,16 +1997,14 @@ impl Engine {
             error,
         };
         let queues_own_write = crate::fx::seal::queues_own_write(function_id, queued);
-        let queues_own_connection = session.fx_seal.is_some()
-            && crate::fx::seal::queues_own_connection(function_id, queued);
+        let queues_by_caller = queued && crate::fx::seal::goes_by_caller(function_id);
         if session.fx_seal.as_ref().is_some_and(|bond| {
             (!queues_own_write
                 && self.sealed_calls_own_configuration(bond, namespace, function_id, data))
                 // The consumer of a queue has no sealed session to hold the answer to.
                 || (!queued
                     && self.sealed_calls_about_own_function(bond, namespace, function_id, data))
-        }) || (!queues_own_connection
-            && self.is_function_allowed(session, namespace, function_id))
+        }) || (!queues_by_caller && self.is_function_allowed(session, namespace, function_id))
         {
             if function_id == ENQUEUE_PROVIDER_FUNCTION_ID {
                 return self.check_queued_job(session, namespace, data);
@@ -1999,7 +2028,7 @@ impl Engine {
             } else if own && queues_own_write {
                 "the fx seal of this sealed run writes its own configuration entry by a call, \
                  not through a queue"
-            } else if queues_own_connection {
+            } else if queues_by_caller {
                 "the fx seal of this sealed run opens it by a call, not through a queue"
             } else {
                 "the fx seal of this sealed run does not open it"
@@ -2010,7 +2039,9 @@ impl Engine {
                 format!("function '{function_id}' not allowed ({reason}{hint})"),
             )));
         }
-        let remediation = if session.forbidden_functions.iter().any(|f| f == function_id) {
+        let remediation = if queues_by_caller {
+            "it goes by who calls it, so it opens by a call, not through a queue"
+        } else if session.forbidden_functions.iter().any(|f| f == function_id) {
             "remove from rbac.forbidden_functions"
         } else {
             "add to rbac.expose_functions"
@@ -2024,7 +2055,7 @@ impl Engine {
     /// Refuses a function that the queue worker may call on its own connection and the session that
     /// queues it may not: an `engine::*` function acts for the connection that calls it, or for the
     /// whole engine, and only its host calls a private function. A seal has its own rule for the
-    /// `engine::*` functions (see [`crate::fx::seal::queues_own_connection`]).
+    /// `engine::*` functions (see [`crate::fx::seal::goes_by_caller`]).
     fn check_queued_function(
         &self,
         session: &Session,
@@ -2047,19 +2078,30 @@ impl Engine {
 
     /// The queue calls the function of `job` later, from its own connection, which has no limits
     /// of `session`. So a `session` with limits queues only what it may `enqueue`, also by a call
-    /// of the provider, which `namespace` has.
+    /// of the provider, which `namespace` has, and no session queues a function that goes by who
+    /// calls it, or that the engine cannot read.
     pub(crate) fn check_queued_job<'a>(
         &self,
         session: &Session,
         namespace: Option<&'a str>,
         job: &'a Value,
     ) -> Result<(), RefusedCall<'a>> {
-        if !session.limits_jobs() {
-            return Ok(());
-        }
+        let limits = session.limits_jobs();
         let Some((target_namespace, function_id)) = crate::fx::route::target(job) else {
+            // The queue worker answers for an object that names no function. It reads a list too,
+            // each field by its position.
+            let named = job.get("function_id").and_then(Value::as_str);
+            let unread = !job.is_object()
+                || named.is_some_and(|id| {
+                    id == ENQUEUE_PROVIDER_FUNCTION_ID || crate::fx::seal::goes_by_caller(id)
+                });
+            if !limits && !unread {
+                return Ok(());
+            }
             let reason = if session.fx_seal.is_some() {
                 "the fx seal of this sealed run opens it only for a job that names a function"
+            } else if !limits {
+                "it opens only for a job that the engine can read: an object, with no blank namespace"
             } else {
                 "a session with limits calls it only with a job that names a function"
             };
@@ -2074,7 +2116,19 @@ impl Engine {
             });
         };
         let data = job.get("data").unwrap_or(&Value::Null);
-        self.check_invoke_permission(session, Some(target_namespace), function_id, data, true)
+        if limits || crate::fx::seal::goes_by_caller(function_id) {
+            return self.check_invoke_permission(
+                session,
+                Some(target_namespace),
+                function_id,
+                data,
+                true,
+            );
+        }
+        if function_id == ENQUEUE_PROVIDER_FUNCTION_ID {
+            return self.check_queued_job(session, Some(target_namespace), data);
+        }
+        Ok(())
     }
 
     fn invoke_middleware<'a>(
@@ -2330,7 +2384,7 @@ impl Engine {
 
         let engine = self.clone();
         let worker = worker.clone();
-        stamp_invocation_input(&mut data, worker.id);
+        crate::invocation::caller_stamp::stamp_caller(&mut data, worker.id);
         let incoming_traceparent = traceparent.clone();
         let incoming_baggage = baggage.clone();
         // Pass the incoming caller context straight through so the downstream
@@ -2535,7 +2589,7 @@ impl Engine {
         match self.namespace_states.get(&worker.id).as_deref() {
             Some(
                 NamespaceState::Resolved(ns)
-                | NamespaceState::Draining(ns, _)
+                | NamespaceState::Draining(ns, ..)
                 | NamespaceState::Aborted(ns),
             ) => ns.clone(),
             // `Pending` is unreachable: `router_msg` buffers those messages
@@ -2574,7 +2628,7 @@ impl Engine {
         match self.namespace_states.get(worker_id).as_deref() {
             Some(
                 NamespaceState::Resolved(ns)
-                | NamespaceState::Draining(ns, _)
+                | NamespaceState::Draining(ns, ..)
                 | NamespaceState::Aborted(ns),
             ) => Some(ns.clone()),
             _ => None,
@@ -2597,10 +2651,13 @@ impl Engine {
                     || waits_for_its_name(worker)
                 {
                     *bytes += serde_json::to_vec(msg).map_or(0, |encoded| encoded.len());
-                    if *bytes > MAX_WAITING_REGISTRATION_BYTES {
+                    if *bytes > MAX_WAITING_REGISTRATION_BYTES
+                        || queue.len() >= MAX_WAITING_REGISTRATIONS
+                    {
                         tracing::warn!(
                             worker_id = %worker.id,
                             limit_bytes = MAX_WAITING_REGISTRATION_BYTES,
+                            limit_messages = MAX_WAITING_REGISTRATIONS,
                             "Registrations queued before worker admission passed the limit; closing the connection"
                         );
                         // Frees the queue and swallows what follows. Ending the
@@ -2613,8 +2670,20 @@ impl Engine {
                 queue.push_back(msg.clone());
                 true
             }
-            NamespaceState::Draining(_, queue) => {
-                queue.push_back(msg.clone());
+            NamespaceState::Draining(ns, _, arrivals) => {
+                if !arrivals.push(msg) {
+                    tracing::warn!(
+                        worker_id = %worker.id,
+                        limit_bytes = MAX_WAITING_REGISTRATION_BYTES,
+                        limit_messages = MAX_DRAINING_REGISTRATIONS,
+                        "Registrations that arrived while the queued ones are applied passed the limit; closing the connection"
+                    );
+                    // The namespace stays: the cleanup releases there what the
+                    // drain registered.
+                    let ns = std::mem::take(ns);
+                    *state = NamespaceState::Aborted(ns);
+                    worker.end_session();
+                }
                 true
             }
             NamespaceState::Resolved(_) => false,
@@ -2638,7 +2707,7 @@ impl Engine {
         // value only has to be consistent for the teardown that follows.
         let namespace = match &*state {
             NamespaceState::Resolved(ns)
-            | NamespaceState::Draining(ns, _)
+            | NamespaceState::Draining(ns, ..)
             | NamespaceState::Aborted(ns) => ns.clone(),
             NamespaceState::Pending(..) => DEFAULT_NAMESPACE.to_string(),
         };
@@ -2729,7 +2798,7 @@ impl Engine {
             return false;
         }
         let queue = std::mem::take(queue);
-        *state = NamespaceState::Draining(namespace.to_string(), queue);
+        *state = NamespaceState::Draining(namespace.to_string(), queue, Arrivals::default());
         true
     }
 
@@ -2778,10 +2847,10 @@ impl Engine {
                 let Some(mut state) = self.namespace_states.get_mut(&worker.id) else {
                     return;
                 };
-                let NamespaceState::Draining(ns, queue) = &mut *state else {
+                let NamespaceState::Draining(ns, queue, arrivals) = &mut *state else {
                     return;
                 };
-                match queue.pop_front() {
+                match queue.pop_front().or_else(|| arrivals.pop()) {
                     Some(msg) => msg,
                     None => {
                         // Publish `Resolved` only with an empty queue, so no
@@ -6708,6 +6777,71 @@ mod tests {
             peer
         }
 
+        fn frame(frame: Value) -> WsMessage {
+            WsMessage::Text(frame.to_string().into())
+        }
+
+        /// A peer that does not read its answers stops its own drain.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_peer_that_reads_nothing_is_closed_at_the_limit_of_its_drain() {
+            let engine = engine().await;
+            let mut peer = Peer::connect_with_conflict(&engine, WorkerNameConflict::Reject).await;
+            // Each one gets a refusal with its id.
+            let long = "x".repeat(6000);
+            for n in 0..4000 {
+                let id = format!("sandbox::{n}{long}");
+                let refused = json!({"type":"registerfunction", "id":id});
+                peer.ws.feed(frame(refused)).await.unwrap();
+            }
+            peer.send(announcement("busy", None)).await;
+            let id = peer.worker.id;
+            until(|| {
+                matches!(
+                    engine.namespace_states.get(&id).as_deref(),
+                    Some(super::super::NamespaceState::Draining(..))
+                )
+            })
+            .await;
+
+            let Peer { ws, finished, .. } = &mut peer;
+            let flood = async {
+                for n in 0..=super::super::MAX_DRAINING_REGISTRATIONS {
+                    let message = json!({"type":"unregisterfunction", "id":format!("s{n}")});
+                    if ws.feed(frame(message)).await.is_err() {
+                        return;
+                    }
+                }
+                let _ = ws.flush().await;
+            };
+            let closed = timeout(Duration::from_secs(30), async {
+                tokio::join!(flood, finished.recv()).1
+            });
+            closed.await.expect("the connection ends").unwrap().unwrap();
+            assert!(engine.worker_registry.get_worker(&id).is_none());
+            assert!(engine.namespace_states.get(&id).is_none());
+        }
+
+        /// A large worker sends its registrations right after its announcement.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn nine_thousand_registrations_after_the_announcement_are_admitted() {
+            let engine = engine().await;
+            let mut peer = Peer::connect(&engine).await;
+            peer.send(announcement("large", None)).await;
+            for n in 0..9_000 {
+                let message = json!({"type":"registerfunction", "id":format!("large::{n}")});
+                peer.ws.feed(frame(message)).await.unwrap();
+            }
+            peer.ws.flush().await.unwrap();
+            timeout(Duration::from_secs(30), async {
+                while engine.functions.get("default", "large::8999").is_none() {
+                    sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("all of them are registered");
+            assert!(engine.worker_registry.get_worker(&peer.worker.id).is_some());
+        }
+
         #[tokio::test]
         async fn tier_name_conflict_flushes_rejection_and_close_before_cleanup() {
             let engine = engine().await;
@@ -7607,12 +7741,13 @@ mod tests {
     }
 
     /// On a `worker_name_conflict: wait` listener a connection queues at most
-    /// `MAX_WAITING_REGISTRATION_BYTES` before its namespace resolves: past
-    /// that its queue goes, what follows is swallowed, and its session ends. On a
+    /// `MAX_WAITING_REGISTRATION_BYTES`, in at most `MAX_WAITING_REGISTRATIONS`
+    /// messages, before its namespace resolves: past that its queue goes, what
+    /// follows is swallowed, and its session ends. On a
     /// `reject` listener the grace period bounds the queue instead.
     #[tokio::test]
     async fn a_waiting_connection_past_the_queue_limit_is_closed() {
-        use super::{MAX_WAITING_REGISTRATION_BYTES, NamespaceState};
+        use super::{MAX_WAITING_REGISTRATION_BYTES, MAX_WAITING_REGISTRATIONS, NamespaceState};
         use crate::workers::worker::{
             WorkerManagerConfig, WorkerNameConflict, rbac_session::Session,
         };
@@ -7669,11 +7804,81 @@ mod tests {
             .await
             .expect("the session is ended");
 
+        let small: Message =
+            serde_json::from_value(json!({ "type": "registerfunction", "id": "svc::run" }))
+                .unwrap();
+        let waiter = connect(WorkerNameConflict::Wait);
+        for _ in 0..MAX_WAITING_REGISTRATIONS {
+            assert!(engine.buffer_until_namespace_known(&waiter, &small));
+        }
+        assert_eq!(state(&waiter), Some(MAX_WAITING_REGISTRATIONS));
+        assert!(engine.buffer_until_namespace_known(&waiter, &small));
+        assert_eq!(state(&waiter), None, "one message more than the limit");
+        tokio::time::timeout(Duration::from_secs(1), waiter.evict.notified())
+            .await
+            .expect("the session is ended");
+
         let rejecting = connect(WorkerNameConflict::Reject);
         for _ in 0..=fill {
             assert!(engine.buffer_until_namespace_known(&rejecting, &mib));
         }
         assert_eq!(state(&rejecting), Some(fill + 1), "no limit on `reject`");
+    }
+
+    /// What arrives during a drain has a limit of its own: the messages queued
+    /// before the drain do not count, and one that is applied counts no more.
+    /// Past it the connection ends as above, in the namespace of the drain.
+    #[tokio::test]
+    async fn a_connection_past_the_limit_of_a_running_drain_is_closed() {
+        use super::{
+            Arrivals, MAX_DRAINING_REGISTRATIONS, MAX_WAITING_REGISTRATION_BYTES, NamespaceState,
+        };
+        ensure_default_meter();
+        let engine = Arc::new(Engine::new());
+        let register = |description: &str| -> Message {
+            serde_json::from_value(json!({
+                "type": "registerfunction",
+                "id": "svc::run",
+                "description": description,
+            }))
+            .unwrap()
+        };
+        let (small, mib) = (register(""), register(&"x".repeat(1 << 20)));
+        let fill = (MAX_WAITING_REGISTRATION_BYTES >> 20) - 1;
+        for (msg, limit) in [(&small, MAX_DRAINING_REGISTRATIONS), (&mib, fill)] {
+            let (tx, _rx) = mpsc::channel::<Outbound>(8);
+            let worker = WorkerConnection::new(tx);
+            engine.begin_namespace_resolution(&worker);
+            for _ in 0..=fill {
+                assert!(engine.buffer_until_namespace_known(&worker, &mib));
+            }
+            assert!(engine.begin_draining(&worker, "orders", None));
+            let arrived = |with: &dyn Fn(&mut Arrivals)| {
+                let mut state = engine.namespace_states.get_mut(&worker.id).unwrap();
+                let NamespaceState::Draining(_, _, arrivals) = &mut *state else {
+                    panic!("not draining");
+                };
+                with(arrivals);
+                arrivals.queue.len()
+            };
+
+            for _ in 0..limit {
+                assert!(engine.buffer_until_namespace_known(&worker, msg));
+            }
+            assert_eq!(arrived(&|_| ()), limit);
+            assert_eq!(arrived(&|arrivals| drop(arrivals.pop())), limit - 1);
+            assert!(engine.buffer_until_namespace_known(&worker, msg));
+            assert_eq!(arrived(&|_| ()), limit, "one was applied: room for one");
+
+            assert!(engine.buffer_until_namespace_known(&worker, msg));
+            assert!(matches!(
+                engine.namespace_states.get(&worker.id).as_deref(),
+                Some(NamespaceState::Aborted(namespace)) if namespace == "orders"
+            ));
+            tokio::time::timeout(Duration::from_secs(1), worker.evict.notified())
+                .await
+                .expect("the session is ended");
+        }
     }
 
     #[tokio::test]
