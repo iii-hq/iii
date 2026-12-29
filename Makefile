@@ -50,11 +50,11 @@ engine-build:
 
 # Mirrors the CI test set (Engine Coverage job). cargo test includes doctests.
 engine-test:
-	cargo test -p iii -p iii-sandbox-contract --all-features
+	cargo test -p iii -p iii-engine -p iii-compose-base -p iii-sandbox-contract --all-features
 
 coverage: ## Run the engine test suite under llvm-cov (same as CI), prints a report
 	@eval "$$(cargo llvm-cov show-env --export-prefix)" && \
-		cargo test -p iii -p iii-sandbox-contract --all-features && \
+		cargo test -p iii -p iii-engine -p iii-compose-base -p iii-sandbox-contract --all-features && \
 		cargo llvm-cov report
 
 engine-fmt-check:
@@ -153,14 +153,14 @@ build-sdk-node:
 build-sdk-browser:
 	pnpm --filter iii-browser-sdk build
 
-build: ## Build everything: engine
-	cargo build --release -p iii
+build: ## Build everything: engine (optimized, without the link-time optimization of a release)
+	cargo build --profile release-dev -p iii
 	@echo ""
 	@echo "Build complete. Binaries:"
-	@echo "  engine:   $(CURDIR)/target/release/iii"
+	@echo "  engine:   $(CURDIR)/target/release-dev/iii"
 	@echo ""
 	@echo "Add them to your PATH:"
-	@echo '  export PATH="$(CURDIR)/target/release:$$PATH"'
+	@echo '  export PATH="$(CURDIR)/target/release-dev:$$PATH"'
 
 # ── CI Jobs (mirror ci.yml; CI additionally passes --locked to cargo) ──────────────────────────────────────────────────
 

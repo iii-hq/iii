@@ -55,10 +55,10 @@ Run `iii --help` or `iii <command> --help` for all flags. The full reference is 
 Run from the repository root:
 
 ```bash
-cargo build --release -p iii     # build the engine
-cargo run --release -p iii       # start the engine with engine/config.yaml
-cargo test -p iii                # run the engine tests
-cargo bench -p iii               # run the benchmarks in benches/
+cargo build --profile release-dev -p iii   # build the engine (--release adds slow link-time optimization)
+cargo run --profile release-dev -p iii     # start the engine with engine/config.yaml
+cargo test -p iii -p iii-engine            # run the engine tests
+cargo bench -p iii                         # run the benchmarks in benches/
 ```
 
 This directory also has a [`Dockerfile`](Dockerfile) and [`docker-compose.yml`](docker-compose.yml).

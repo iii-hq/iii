@@ -91,10 +91,11 @@ opt-level = 2
 
 # Release code for local work: optimized like `release`, without the link-time
 # optimization that makes a full rebuild of the engine the price of each edit.
-# `cargo run --profile release-dev`. Never shipped.
+# `cargo run --profile release-dev`. Never shipped: it answers up to a tenth
+# fewer calls per second.
 [profile.release-dev]
 inherits = "release"
 strip = false
 lto = false
-codegen-units = 256
+codegen-units = 16
 incremental = true

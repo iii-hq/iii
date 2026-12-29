@@ -7,16 +7,16 @@ You are working in the iii monorepo — a backend unification engine built on on
 ```bash
 # Setup
 pnpm install                     # JS/TS dependencies
-cargo build --release            # Rust workspace
+cargo build --profile release-dev  # Rust workspace
 
 # Build
 pnpm build                       # all JS/TS packages (Turborepo)
-cargo build --release             # engine + Rust SDK
+cargo build --profile release-dev # engine + Rust SDK (--release adds slow link-time optimization)
 
 # Test
 pnpm test                        # all JS/TS tests
 cargo test                       # all Rust tests
-cargo test -p iii                 # engine only
+cargo test -p iii -p iii-engine   # engine only
 cargo test -p iii-sdk             # Rust SDK only
 cd sdk/packages/python/iii && uv sync --extra dev && uv run pytest  # Python SDK
 
@@ -28,7 +28,7 @@ cargo fmt --all                   # format Rust
 cargo clippy --workspace          # lint Rust
 
 # Run
-cargo run --release               # start engine (reads engine/config.yaml)
+cargo run --profile release-dev   # start engine (reads engine/config.yaml)
 pnpm dev:docs                     # website dev server, docs at localhost:3100/docs
 pnpm dev:website                  # website dev server
 
