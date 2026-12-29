@@ -36,6 +36,9 @@ from typing import Callable, Iterable
 PACKAGE = "iii"
 THRESHOLD = 1.20
 CONFIRM_ROUNDS = 2
+# The release profile links each bench with full LTO: 2.4 GiB per rustc, 3.4 for the iii binary (0.28.2).
+# Cargo starts one per core, which ran a runner with 16 cores and 9 GiB out of memory.
+GIB_PER_BUILD_JOB = 3
 
 STABLE_TAG_RE = re.compile(r"^iii/v(\d+)\.(\d+)\.(\d+)$")
 RELEASE_TAG_RE = re.compile(r"^iii/v(\d+)\.(\d+)\.(\d+)(?:-.+)?$")
@@ -200,9 +203,17 @@ def bench_targets(repo: Path) -> list[str]:
     return [t["name"] for t in package["targets"] if "bench" in t["kind"]]
 
 
+def build_jobs(cores: int, memory_bytes: int) -> int:
+    """How many rustc processes fit the machine, at most one per core."""
+    return max(1, min(cores, memory_bytes // (GIB_PER_BUILD_JOB * 1024**3)))
+
+
 def build(repo: Path) -> bool:
-    print(f"::group::Build the benchmarks of {repo}", flush=True)
-    code = subprocess.run(["cargo", "bench", "--locked", "-p", PACKAGE, "--bench", "*", "--no-run"], cwd=repo).returncode
+    memory = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    jobs = build_jobs(os.cpu_count() or 1, memory)
+    print(f"::group::Build the benchmarks of {repo} ({jobs} jobs, {memory / 1024**3:.1f} GiB of memory)", flush=True)
+    cmd = ["cargo", "bench", "--locked", "-p", PACKAGE, "--bench", "*", "--no-run", "--jobs", str(jobs)]
+    code = subprocess.run(cmd, cwd=repo).returncode
     print("::endgroup::", flush=True)
     return code == 0
 
