@@ -86,6 +86,15 @@ class AuthResult(BaseModel):
         default_factory=dict,
         description="Arbitrary context forwarded to the middleware function on every invocation.",
     )
+    caller_context: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "What the functions this worker calls see of it, as ``caller.context``, for example "
+            '``{"session_id": "s-1"}``. The engine stamps it on each call; a worker cannot set it '
+            "itself. Every function called and every observer that captures the caller can read it: "
+            "put ids in it, never secrets. At most 4096 bytes as JSON."
+        ),
+    )
 
 
 class OnFunctionRegistrationInput(BaseModel):

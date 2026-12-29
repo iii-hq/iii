@@ -12,8 +12,8 @@ mod observe_support;
 use iii::observer::ObserversConfig;
 use iii::protocol::ObserverState;
 use observe_support::{
-    Client, OBSERVE_CAPTURE, OBSERVE_V1, OBSERVE_V2, Setup, TestEngine, connect, connect_with,
-    eventually, in_process, registered, spawn, spawn_engine, spawn_engine_with,
+    Client, OBSERVE_CAPTURE, OBSERVE_V1, OBSERVE_V2, Setup, TestEngine, connect, connect_in,
+    connect_with, eventually, in_process, registered, spawn, spawn_engine, spawn_engine_with,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -745,6 +745,7 @@ async fn one_report_item_activates_every_observer_it_matched() {
     );
     coalesced["caller"] = json!({
         "worker_name": "forged",
+        "namespace": "forged",
         "function_id": "orders::local-caller",
         "invocation_id": "inv-local",
     });
@@ -779,6 +780,7 @@ async fn one_report_item_activates_every_observer_it_matched() {
         envelope["caller"]["worker_id"],
         orders.worker_id.to_string()
     );
+    assert_eq!(envelope["caller"]["namespace"], "default", "stamped too");
     assert_eq!(envelope["caller"]["function_id"], "orders::local-caller");
     assert_eq!(activation["observe_depth"], 2, "the item's depth + 1");
     assert_eq!(activation["caller"]["function_id"], "orders::create");
@@ -1957,29 +1959,6 @@ fn stable(generation: u64, target: &str) -> Value {
     frame
 }
 
-/// Connects `name` in `namespace`, declaring `observe.v1`, and waits until
-/// the engine knows it by name.
-async fn connect_in(t: &TestEngine, name: &str, namespace: &str) -> Client {
-    let mut client = Client::open(t.port, name).await;
-    client
-        .send(json!({
-            "type": "invokefunction",
-            "function_id": "engine::workers::register",
-            "data": {
-                "runtime": "test", "version": "0.25.0", "name": name,
-                "namespace": namespace, "features": ["observe.v1"]
-            },
-            "action": { "type": "void" },
-        }))
-        .await;
-    let id = client.worker_id;
-    assert!(
-        eventually(|| t.engine.worker_registry.get_worker_name(&id).as_deref() == Some(name)).await,
-        "`{name}` never finished engine::workers::register"
-    );
-    client
-}
-
 /// Closes `client` and waits until the engine has torn its connection down,
 /// so its worker name is free again.
 async fn leave(t: &TestEngine, client: Client) {
@@ -2697,12 +2676,17 @@ async fn observer_call_policy_and_target_failures() {
                 "activation": { "observer_id": "route" },
                 "caller": {
                     "function_id": "http::on-request",
+                    "namespace": "elsewhere",
                     "parent": { "worker_name": "edge", "function_id": "edge::accept" }
                 }
             }),
         )
         .await;
     let delivered = users.invoked("users::get").await;
+    assert_eq!(
+        delivered["caller"]["namespace"], "default",
+        "the namespace the host's connection registered in, not the one sent"
+    );
     assert_eq!(
         delivered["caller"]["parent"],
         json!({ "worker_name": "edge", "function_id": "edge::accept" }),

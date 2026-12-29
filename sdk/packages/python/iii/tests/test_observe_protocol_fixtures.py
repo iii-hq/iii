@@ -46,7 +46,8 @@ from iii.iii_types import (
     UnobserveMessage,
     WorkerRegisteredMessage,
 )
-from iii.observe_wire import decode_activation, decode_caller, decode_observe_depth
+from iii.invocation_context import ActiveInvocation
+from iii.observe_wire import caller_for, decode_activation, decode_caller, decode_observe_depth, report_caller
 from iii.reporter import ReportInit, build_local_invocation_stats, encode_report_item, function_stats
 
 DIR = Path(__file__).resolve().parents[4] / "fixtures" / "protocol" / "observe"
@@ -729,6 +730,20 @@ def test_accepts_null_for_optional_fields_and_keeps_unknown_enum_values() -> Non
     assert caller == {"worker_id": "w", "parent": {"worker_id": "p"}}
     assert decode_observe_depth(None) == 0 and decode_observe_depth("2") == 0 and decode_observe_depth(True) == 0
     assert decode_activation(None) is None and decode_activation({"activation_id": "x"}) is None
+
+
+CALLER_CONTEXT = json.loads((DIR.parent / "caller-context" / "vectors.json").read_text())["cases"]
+
+
+@pytest.mark.parametrize("case", CALLER_CONTEXT, ids=lambda case: case["name"])
+def test_caller_context(case: dict[str, Any]) -> None:
+    """``sdk/fixtures/protocol/caller-context``: read on the caller alone, never sent on."""
+    caller = decode_caller(case["caller"])
+    assert caller == case["decoded"]
+    sent = caller_for(ActiveInvocation(function_id="f", invocation_id="i-1", caller=caller))
+    assert sent == case["sent"]
+    # a local call made in the handler: its report item names no worker either
+    assert report_caller({"worker_id": "me", "worker_name": "me", "context": {}, **sent}) == case["sent"]
 
 
 def test_every_fixture_file_is_exercised() -> None:

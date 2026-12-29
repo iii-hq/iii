@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use iii_sdk::Message;
 use iii_sdk::protocol::{
-    Capture, InvocationStatus, ObserverState, RegisterFunctionMessage, SDK_FEATURES,
+    Caller, Capture, InvocationStatus, ObserverState, RegisterFunctionMessage, SDK_FEATURES,
 };
 
 /// The two files that carry the 0.25 `observe` object, which no v2 SDK sends
@@ -308,10 +308,10 @@ fn engine_to_worker_fixtures_carry_their_meaning() {
     };
     let caller = caller.unwrap();
     assert_eq!(caller.worker_name.as_deref(), Some("billing"));
-    assert_eq!(
-        caller.parent.unwrap().function_id.as_deref(),
-        Some("checkout::confirm")
-    );
+    assert_eq!(caller.namespace.as_deref(), Some("finance"));
+    let parent = caller.parent.unwrap();
+    assert_eq!(parent.function_id.as_deref(), Some("checkout::confirm"));
+    assert_eq!(parent.namespace.as_deref(), Some("default"));
 
     let Message::InvocationsObserved { items } = decode(&fixture("invocationsobserved.json"))
     else {
@@ -325,7 +325,9 @@ fn engine_to_worker_fixtures_carry_their_meaning() {
         items
             .iter()
             .filter_map(|item| item.caller.as_ref())
-            .all(|caller| caller.worker_id.is_none() && caller.worker_name.is_none()),
+            .all(|caller| caller.worker_id.is_none()
+                && caller.worker_name.is_none()
+                && caller.namespace.is_none()),
         "the engine stamps the worker"
     );
 
@@ -426,4 +428,34 @@ fn registerfunction_messages_build_the_fixtures() {
     message.request_format = Some(closed["request_format"].clone());
     message.observable = false;
     assert_eq!(serde_json::to_value(message.to_message()).unwrap(), closed);
+}
+
+/// `sdk/fixtures/protocol/caller-context`: a `context` is read on the caller
+/// alone, where it is an object, and is never sent on.
+#[test]
+fn caller_context_vectors() {
+    let vectors = fixture("../caller-context/vectors.json");
+    let cases = vectors["cases"].as_array().expect("cases");
+    assert!(!cases.is_empty());
+    for case in cases {
+        let name = &case["name"];
+        let frame = json!({
+            "type": "invokefunction",
+            "function_id": "f",
+            "data": null,
+            "caller": case["caller"],
+        });
+        let Message::InvokeFunction { caller, .. } = decode(&frame) else {
+            panic!("{name}")
+        };
+        let caller: Caller = *caller.expect("a caller");
+        assert_eq!(
+            serde_json::to_value(&caller).unwrap(),
+            case["decoded"],
+            "{name}"
+        );
+        // What a call made from the handler names as its caller's caller.
+        let parent = serde_json::to_value(caller.strip()).unwrap();
+        assert_eq!(parent, case["sent"]["parent"], "{name}");
+    }
 }

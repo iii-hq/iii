@@ -64,6 +64,12 @@ type AuthResult struct {
 	// Context is arbitrary JSON forwarded to the middleware function on every invocation
 	// (iii.MiddlewareFunctionInput.Context). nil means an empty object.
 	Context json.RawMessage `json:"context,omitempty"`
+	// CallerContext is what the functions this worker calls see of it, as
+	// iii.Caller.Context, for example {"session_id": "s-1"}. The engine stamps it on
+	// each call; a worker cannot set it itself. Every function called and every observer
+	// that captures the caller can read it: put ids in it, never secrets. A JSON object
+	// of at most 4096 bytes; nil says nothing about the worker.
+	CallerContext json.RawMessage `json:"caller_context,omitempty"`
 	// FunctionRegistrationPrefix is an optional prefix applied to every function ID this
 	// worker registers (the engine registers prefix::id). Empty means no prefix.
 	FunctionRegistrationPrefix string `json:"function_registration_prefix,omitempty"`

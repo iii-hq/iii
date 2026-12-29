@@ -400,8 +400,8 @@ func TestObserveFixturesReportsBuiltBySDK(t *testing.T) {
 	_ = json.Unmarshal(observeFixture(t, "invocationsobserved-event-source.json"), &source)
 	want := source.Items[0]
 	inv := &invocation{functionID: "database::execute", invocationID: "4a6c8e0b-2d4f-4a6c-9e1b-3d5f7a9c1e3b",
-		caller: &Caller{WorkerID: "7c1e0b52-93d4-4f0e-8a3b-6d2f1c9e4a70", WorkerName: "billing", FunctionID: "billing::close-invoice", InvocationID: "77e1c3a5-b7d9-4f1b-9d3f-5b7d9f1b3d5f"}}
-	local := &Caller{WorkerID: "database-worker", WorkerName: "database", FunctionID: inv.functionID, InvocationID: inv.invocationID, Parent: stripCaller(inv.caller)}
+		caller: &Caller{WorkerID: "7c1e0b52-93d4-4f0e-8a3b-6d2f1c9e4a70", WorkerName: "billing", Namespace: "finance", FunctionID: "billing::close-invoice", InvocationID: "77e1c3a5-b7d9-4f1b-9d3f-5b7d9f1b3d5f"}}
+	local := &Caller{WorkerID: "database-worker", WorkerName: "database", Namespace: "default", FunctionID: inv.functionID, InvocationID: inv.invocationID, Parent: stripCaller(inv.caller)}
 	event := want.Input
 	item := r.build(reportInit{
 		functionID: want.FunctionID, namespace: "default", invocationID: want.InvocationID, matched: want.Matched, status: "success",

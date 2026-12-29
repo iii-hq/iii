@@ -573,6 +573,8 @@ class FunctionObservers:
         self.sent_epoch = -1
         #: In-process dispatch: ``functionregistered.local_dispatch`` ∧ the option. Survives a disconnect.
         self.local_dispatch = False
+        #: The connection whose ``functionregistered`` last decided ``local_dispatch``.
+        self.local_dispatch_epoch = -1
         #: The namespace the engine registered the function in.
         self.namespace: str | None = None
         #: The highest revision received on this connection.
@@ -708,6 +710,7 @@ class FunctionObservers:
         self.confirmed = True
         self.released_epoch = None
         self.local_dispatch = local_dispatch and self._local_dispatch_option and self._has_handler
+        self.local_dispatch_epoch = epoch
         self.namespace = namespace
         self.revision = revision
         releases = self._releases

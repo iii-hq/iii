@@ -145,13 +145,14 @@ function filterDoc(call: Partial<Call>): FilterDoc {
 }
 
 /**
- * The caller a report item carries: the engine sets `worker_id` and
- * `worker_name` itself, so they are left out (a `parent` keeps its own).
+ * The caller a report item carries: the engine sets `worker_id`, `worker_name`,
+ * `namespace` and `context` itself, so they are left out (a `parent` keeps its
+ * own ids and namespace).
  * Nothing for a call made outside any handler.
  */
 function reportCaller(caller: CallerWire | undefined): CallerWire | undefined {
   if (!caller) return undefined
-  const { worker_id: _, worker_name: __, ...rest } = caller
+  const { worker_id: _, worker_name: __, namespace: ___, context: ____, ...rest } = caller
   return Object.keys(rest).length > 0 ? rest : undefined
 }
 
@@ -289,6 +290,8 @@ export class FunctionObservers {
   confirmedEpoch = -1
   /** In-process dispatch: `functionregistered.local_dispatch` ∧ the `localDispatch` option. Survives a disconnect. */
   localDispatch = false
+  /** The connection (`epoch`) whose `functionregistered` last decided {@link localDispatch}. */
+  localDispatchEpoch = -1
   /** The namespace the engine registered the function in. */
   namespace?: string
   /** The highest revision received on this connection. */
@@ -431,6 +434,7 @@ export class FunctionObservers {
     this.confirmed = true
     this.releasedEpoch = undefined
     this.localDispatch = msg.local_dispatch && this.localDispatchOption && this.hasHandler
+    this.localDispatchEpoch = epoch
     this.namespace = msg.namespace
     this.revision = msg.revision
     const releases = this.releases

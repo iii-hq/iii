@@ -80,8 +80,9 @@ timeouts are the same. The differences:
   while the connection is down.
 
 Local dispatch is off for a session with an RBAC `middleware_function_id`, or one that may not
-invoke the function, because a local call would bypass those checks. Enqueue calls always go through
-the engine. To keep the old behavior for a function, a call, or the whole engine:
+invoke the function, because a local call would bypass those checks. It is also off for a session
+whose auth function returned a `caller_context`. Enqueue calls always go through the engine. To keep
+the old behavior for a function, a call, or the whole engine:
 
 | Scope        | Node / browser                                                                                 | Python                 | Rust                                                          | Go                                             |
 | ------------ | ---------------------------------------------------------------------------------------------- | ---------------------- | ------------------------------------------------------------- | ---------------------------------------------- |

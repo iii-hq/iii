@@ -6,11 +6,12 @@
 
 use std::sync::{Arc, OnceLock};
 
+use serde_json::Value;
 use uuid::Uuid;
 
 use crate::{
     protocol::{Activation, Caller},
-    worker_connections::WorkerConnectionRegistry,
+    worker_connections::{WorkerConnection, WorkerConnectionRegistry},
 };
 
 /// The worker name the engine uses as `caller.worker_name` on what it starts
@@ -43,16 +44,20 @@ enum CallerOrigin {
     /// Engine orchestration (hooks, middleware, engine-hosted sources): no
     /// caller.
     None,
-    /// A call from a worker connection. `worker_id` / `worker_name` are
-    /// stamped from the connection and cannot be forged; the rest is what the
-    /// calling SDK asserted. Resolved lazily: most invocations never need it.
+    /// A call from a worker connection. `worker_id` / `worker_name` /
+    /// `namespace` / `context` are stamped from the connection and cannot be
+    /// forged; the rest is what the calling SDK asserted. Resolved lazily:
+    /// most invocations never need it.
     Connection {
         worker_id: Uuid,
+        /// Taken when the call arrives, not when it is resolved: by then the
+        /// connection may be gone from the registry.
+        context: Option<Arc<Value>>,
         workers: Arc<WorkerConnectionRegistry>,
         asserted: Option<Box<Caller>>,
     },
     /// Built by the engine itself (activations), used verbatim.
-    Engine(Caller),
+    Engine(Box<Caller>),
 }
 
 impl InvocationCtx {
@@ -73,10 +78,10 @@ impl InvocationCtx {
     /// (`{ worker_name: "iii-engine" }`), at the depth of what caused it.
     pub fn engine_source(observe_depth: u32) -> Self {
         Self::with_origin(
-            CallerOrigin::Engine(Caller {
+            CallerOrigin::Engine(Box::new(Caller {
                 worker_name: Some(ENGINE_CALLER_NAME.to_string()),
                 ..Caller::default()
-            }),
+            })),
             observe_depth,
             None,
         )
@@ -91,14 +96,15 @@ impl InvocationCtx {
 
     /// A call routed from a worker connection.
     pub fn from_connection(
-        worker_id: Uuid,
+        worker: &WorkerConnection,
         workers: Arc<WorkerConnectionRegistry>,
         asserted: Option<Box<Caller>>,
         observe_depth: Option<u32>,
     ) -> Self {
         Self::with_origin(
             CallerOrigin::Connection {
-                worker_id,
+                worker_id: worker.id,
+                context: worker.caller_context(),
                 workers,
                 asserted,
             },
@@ -109,9 +115,11 @@ impl InvocationCtx {
 
     /// A call through an observer (`iii.call({ observer, payload })`): the
     /// host's connection is the caller, as for any call it makes, and the
-    /// call carries the activation.
+    /// call carries the activation. Without the host's `context`: the
+    /// observing worker chose the target, and a target that decides by the
+    /// context would act for the host on that worker's behalf.
     pub fn observer_call(
-        worker_id: Uuid,
+        worker: &WorkerConnection,
         workers: Arc<WorkerConnectionRegistry>,
         asserted: Option<Box<Caller>>,
         observe_depth: u32,
@@ -119,7 +127,8 @@ impl InvocationCtx {
     ) -> Self {
         Self::with_origin(
             CallerOrigin::Connection {
-                worker_id,
+                worker_id: worker.id,
+                context: None,
                 workers,
                 asserted,
             },
@@ -131,7 +140,7 @@ impl InvocationCtx {
     /// An observer activation: the engine is the caller.
     pub fn activation(caller: Caller, observe_depth: u32, activation: Activation) -> Self {
         Self::with_origin(
-            CallerOrigin::Engine(caller),
+            CallerOrigin::Engine(Box::new(caller)),
             observe_depth,
             Some(activation),
         )
@@ -158,8 +167,9 @@ impl InvocationCtx {
             && self.activation.is_none()
     }
 
-    /// The caller as the engine reports it: the connection's `worker_id` and
-    /// `worker_name` over whatever the SDK asserted for them.
+    /// The caller as the engine reports it: the connection's `worker_id`,
+    /// `worker_name`, `namespace` and `context` over whatever the SDK asserted
+    /// for them.
     pub fn caller(&self) -> Option<&Caller> {
         match &self.origin {
             CallerOrigin::None => None,
@@ -167,6 +177,7 @@ impl InvocationCtx {
             CallerOrigin::Engine(caller) => Some(caller),
             CallerOrigin::Connection {
                 worker_id,
+                context,
                 workers,
                 asserted,
             } => self
@@ -174,7 +185,9 @@ impl InvocationCtx {
                 .get_or_init(|| {
                     let mut caller = asserted.as_deref().cloned().unwrap_or_default();
                     caller.worker_id = Some(worker_id.to_string());
-                    caller.worker_name = workers.get_worker_name(worker_id);
+                    // The context was taken when the call arrived.
+                    (caller.worker_name, caller.namespace) = workers.registered_identity(worker_id);
+                    caller.context = context.clone();
                     Some(caller)
                 })
                 .as_ref(),
@@ -202,35 +215,72 @@ mod tests {
         crate::workers::observability::metrics::ensure_default_meter();
         let workers = Arc::new(WorkerConnectionRegistry::new());
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
-        let mut worker = crate::worker_connections::WorkerConnection::new(tx);
+        let mut worker = WorkerConnection::new(tx);
         worker.name = Some("billing".to_string());
+        worker.namespace = Some("finance".to_string());
         let worker_id = worker.id;
-        workers.register_worker(worker);
+        workers.register_worker(worker.clone());
 
         let asserted = Caller {
             worker_id: Some("forged".into()),
             worker_name: Some("forged".into()),
+            namespace: Some("forged".into()),
+            context: Some(Arc::new(serde_json::json!({ "session_id": "forged" }))),
             function_id: Some("billing::close-invoice".into()),
             invocation_id: Some("i-1".into()),
             parent: Some(ParentCaller {
                 worker_name: Some("checkout".into()),
+                namespace: Some("shop".into()),
                 ..ParentCaller::default()
             }),
         };
         let ctx =
-            InvocationCtx::from_connection(worker_id, workers, Some(Box::new(asserted)), Some(2));
+            InvocationCtx::from_connection(&worker, workers, Some(Box::new(asserted)), Some(2));
         let caller = ctx.caller().expect("a caller");
         assert_eq!(caller.worker_id, Some(worker_id.to_string()));
         assert_eq!(caller.worker_name.as_deref(), Some("billing"));
+        assert_eq!(caller.namespace.as_deref(), Some("finance"));
+        // The connection never signed in: nothing is known about it.
+        assert!(caller.context.is_none());
         assert_eq!(
             caller.function_id.as_deref(),
             Some("billing::close-invoice")
         );
-        assert_eq!(
-            caller.parent.as_ref().unwrap().worker_name.as_deref(),
-            Some("checkout")
-        );
+        // The parent is the SDK's own account, passed on as sent.
+        let parent = caller.parent.as_ref().unwrap();
+        assert_eq!(parent.worker_name.as_deref(), Some("checkout"));
+        assert_eq!(parent.namespace.as_deref(), Some("shop"));
         assert_eq!(ctx.observe_depth, 2);
+    }
+
+    /// Not even as `default`: the engine does not know the namespace yet (or
+    /// any more), and what the SDK asserted does not stand in for it.
+    #[test]
+    fn a_connection_that_is_not_registered_has_no_name_and_no_namespace() {
+        crate::workers::observability::metrics::ensure_default_meter();
+        let workers = Arc::new(WorkerConnectionRegistry::new());
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let connected = WorkerConnection::new(tx.clone());
+        workers.register_worker(connected.clone());
+        let gone = WorkerConnection::new(tx);
+
+        for worker in [connected, gone] {
+            let asserted = Caller {
+                worker_name: Some("forged".into()),
+                namespace: Some("forged".into()),
+                ..Caller::default()
+            };
+            let ctx = InvocationCtx::from_connection(
+                &worker,
+                workers.clone(),
+                Some(Box::new(asserted)),
+                None,
+            );
+            let caller = ctx.caller().expect("a caller");
+            assert_eq!(caller.worker_id, Some(worker.id.to_string()));
+            assert!(caller.worker_name.is_none());
+            assert!(caller.namespace.is_none());
+        }
     }
 
     #[test]
@@ -257,7 +307,7 @@ mod tests {
         assert_eq!(caller.worker_name.as_deref(), Some(ENGINE_CALLER_NAME));
         assert_eq!(caller.function_id.as_deref(), Some("orders::create"));
         assert_eq!(caller.invocation_id.as_deref(), Some("i-1"));
-        assert!(caller.worker_id.is_none());
+        assert!(caller.worker_id.is_none() && caller.namespace.is_none());
         // The same caller each time, never a copy.
         assert!(std::ptr::eq(caller, ctx.caller().expect("a caller")));
         assert!(ctx.resolved.get().is_none());

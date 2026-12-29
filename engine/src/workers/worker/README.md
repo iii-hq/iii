@@ -161,6 +161,7 @@ expose_functions:
 | `allow_function_registration` | boolean | `true` | Whether the worker may register new functions. |
 | `function_registration_prefix` | string or omitted | omitted | When set, function IDs registered by this worker are prefixed with `{prefix}::`, and so is the target function of each observer it creates. The prefix is stripped when invoking the worker, so the worker SDK never sees it. |
 | `context` | object | `{}` | Arbitrary context forwarded to `middleware_function_id` and registration hooks on every call from this session. |
+| `caller_context` | object, `null`, or omitted | omitted | Who the connection belongs to, for the functions it calls: they receive it as `caller.context`, and so do observers that capture the caller. The engine stamps it; a worker cannot set it. IDs only, never secrets. Omitted or `null` means none. Any other value must be a JSON object of at most 4096 bytes, or the connection is refused with `AUTH_ERROR`. |
 
 ### Access Resolution Order
 

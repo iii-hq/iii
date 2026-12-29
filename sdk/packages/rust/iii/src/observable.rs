@@ -879,6 +879,9 @@ pub(crate) struct FunctionEntry {
     /// The namespace the engine registered it in (`functionregistered`).
     namespace: ArcSwapOption<String>,
     local_dispatch: AtomicBool,
+    /// The connection whose `functionregistered` last decided
+    /// `local_dispatch`.
+    local_epoch: AtomicU64,
     /// The connection on which `functionregistered` last arrived; 0 = never.
     confirmed_epoch: AtomicU64,
     /// Bumped by each [`release`](Self::release): a `functionregistered`
@@ -937,6 +940,7 @@ impl FunctionEntry {
             wants_local: has_handler && local_option,
             namespace: ArcSwapOption::empty(),
             local_dispatch: AtomicBool::new(false),
+            local_epoch: AtomicU64::new(0),
             confirmed_epoch: AtomicU64::new(0),
             revocation: AtomicU64::new(0),
             revoked: AtomicBool::new(false),
@@ -1110,6 +1114,21 @@ impl FunctionEntry {
         self.local_dispatch.load(Ordering::Acquire)
     }
 
+    /// `functionregistered` arrived on connection `epoch`: whether calls may
+    /// run in-process, and in which namespace. Decided as it arrives, not on
+    /// the hook task: an added hook that calls the function would wait for
+    /// itself.
+    pub(crate) fn decide_local(&self, local_dispatch: bool, namespace: &str, epoch: u64) {
+        self.namespace.store(Some(Arc::new(namespace.to_string())));
+        self.local_dispatch
+            .store(local_dispatch && self.wants_local, Ordering::Release);
+        self.local_epoch.store(epoch, Ordering::Release);
+    }
+
+    pub(crate) fn local_decided_on(&self, epoch: u64) -> bool {
+        self.local_epoch.load(Ordering::Acquire) == epoch
+    }
+
     pub(crate) fn namespace(&self) -> Option<Arc<String>> {
         self.namespace.load_full()
     }
@@ -1218,7 +1237,6 @@ pub(crate) enum HookOp {
         epoch: u64,
         namespace: String,
         revision: u64,
-        local_dispatch: bool,
         observers: Vec<ObserverView>,
     },
     Added {
@@ -1295,7 +1313,6 @@ async fn run_hooks(
                 epoch,
                 namespace,
                 revision: rev,
-                local_dispatch,
                 observers,
             } => {
                 if entry.revocation() != revocation {
@@ -1304,10 +1321,6 @@ async fn run_hooks(
                     continue;
                 }
                 entry.revoked.store(false, Ordering::Release);
-                entry.namespace.store(Some(Arc::new(namespace.clone())));
-                entry
-                    .local_dispatch
-                    .store(local_dispatch && entry.wants_local, Ordering::Release);
 
                 let listed: HashSet<String> = observers.iter().map(|v| v.id.clone()).collect();
                 // The ones this SDK holds first, without hooks: acked again
@@ -1398,7 +1411,9 @@ async fn run_hooks(
                 tear_down(&iii, &entry, &mut members, &id).await;
             }
             HookOp::Reset { last } => {
-                entry.revoke();
+                // `release` turned local dispatch off already; a later
+                // `functionregistered` may have turned it on again.
+                entry.confirmed_epoch.store(0, Ordering::Release);
                 let ids: Vec<String> = members.keys().cloned().collect();
                 for id in ids {
                     remove_member(&iii, &entry, &mut members, &id).await;
@@ -2746,7 +2761,6 @@ mod tests {
                 epoch: 0,
                 namespace: "default".to_string(),
                 revision: 1,
-                local_dispatch: true,
                 observers: vec![view],
             },
         );
@@ -2901,6 +2915,51 @@ mod tests {
         while !function.local_dispatch_active() {
             tokio::task::yield_now().await;
         }
+    }
+
+    /// A refusal's reset still queued behind a running hook does not undo a
+    /// confirmation that arrived after it.
+    #[tokio::test]
+    async fn a_late_reset_leaves_a_newer_confirmation_alone() {
+        let (iii, _rx) = client();
+        v2_hello(&iii);
+        let release = Arc::new(tokio::sync::Notify::new());
+        let running = Arc::new(tokio::sync::Notify::new());
+        let function =
+            iii.register_function("z::f", RegisterFunction::new(|v: Value| Ok::<_, Error>(v)));
+        function.on_observer_added({
+            let (release, running) = (release.clone(), running.clone());
+            move |_: Observer| {
+                let (release, running) = (release.clone(), running.clone());
+                async move {
+                    running.notify_one();
+                    release.notified().await;
+                    Ok::<_, ObserveRejection>(())
+                }
+            }
+        });
+        let confirm = |observers: Value| {
+            feed(
+                &iii,
+                json!({ "type": "functionregistered", "id": "z::f", "revision": 1,
+                        "local_dispatch": true, "observers": observers }),
+            )
+        };
+        confirm(json!([view_with_args("slow", json!({}))]));
+        running.notified().await;
+        feed(
+            &iii,
+            json!({ "type": "registrationrejected", "code": "FUNCTION_NAMESPACE_CONFLICT",
+                    "namespace": "default", "function_id": "z::f", "owner_worker_id": "w2" }),
+        );
+        assert!(!function.local_dispatch_active());
+        confirm(json!([]));
+        assert!(function.local_dispatch_active());
+        release.notify_one();
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        assert!(function.local_dispatch_active(), "the reset came after it");
     }
 
     /// Records the observers a hook runs for, as `"<what> <id>"`.

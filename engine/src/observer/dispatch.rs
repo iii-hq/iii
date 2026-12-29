@@ -2159,10 +2159,11 @@ impl ObserverRegistry {
                 );
             }
         }
-        let worker_name = self
+        let (worker_name, worker_namespace) = self
             .deps
             .get()
-            .and_then(|deps| deps.workers.get_worker_name(&connection));
+            .map(|deps| deps.workers.registered_identity(&connection))
+            .unwrap_or_default();
         let invocations = self.deps.get().and_then(|deps| deps.invocations.upgrade());
 
         for item in items.items {
@@ -2222,10 +2223,14 @@ impl ObserverRegistry {
                     .add(1, &[KeyValue::new("function_id", key.1.clone())]);
             }
             // The reporting connection is where the invocation ran: its
-            // identity is stamped, whatever the item says.
+            // identity is stamped, whatever the item says. Without a `context`:
+            // a connection that has one runs no call in-process, so a call it
+            // reports ran before it had one, on an earlier connection.
             let mut caller = caller.unwrap_or_default();
             caller.worker_id = Some(connection.to_string());
             caller.worker_name = worker_name.clone();
+            caller.namespace = worker_namespace.clone();
+            caller.context = None;
             // The payloads stay the text the host sent: a worker's activation
             // sends it as is, a target that takes a value decodes it, once
             // for all of the event's activations. `output_is_input` holds
@@ -2588,7 +2593,7 @@ impl ObserverRegistry {
             );
         }
         let ctx = InvocationCtx::observer_call(
-            worker.id,
+            worker,
             deps.workers.clone(),
             call.caller,
             depth.saturating_add(1),
@@ -4801,6 +4806,7 @@ mod tests {
             forbidden_functions: forbidden.iter().map(|id| id.to_string()).collect(),
             allow_function_registration: true,
             context: json!({}),
+            caller_context: None,
             function_registration_prefix: None,
         })
     }

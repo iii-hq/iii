@@ -681,6 +681,16 @@ describe('engine → worker: the SDK decodes without loss', () => {
   })
 })
 
+describe('caller.context (sdk/fixtures/protocol/caller-context)', () => {
+  type Case = { name: string; caller: Json; decoded: Json; sent: Json }
+  const { cases } = JSON.parse(readFileSync(join(DIR, '../caller-context/vectors.json'), 'utf8')) as { cases: Case[] }
+  it.each(cases)('$name', ({ caller: received, decoded, sent }) => {
+    const caller = wire.decodeCaller(received)
+    expect(asJson(caller)).toEqual(decoded)
+    expect(asJson(wire.callerFor({ function_id: 'f', invocation_id: 'i-1', caller }))).toEqual(sent)
+  })
+})
+
 describe('fixture coverage', () => {
   it('every fixture file is exercised above', () => {
     const files = readdirSync(DIR).filter((f) => f.endsWith('.json'))

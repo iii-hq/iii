@@ -60,20 +60,20 @@ def decode_error(value: Any) -> dict[str, str] | None:
 
 
 def strip_caller(caller: dict[str, Any] | None) -> dict[str, Any] | None:
-    """Drops ``parent`` (one level only)."""
+    """Drops ``parent`` (one level only) and ``context``, which only the engine may state."""
     if caller is None:
         return None
-    return {k: v for k, v in caller.items() if k != "parent"}
+    return {k: v for k, v in caller.items() if k not in ("parent", "context")}
 
 
 def report_caller(caller: dict[str, Any] | None) -> dict[str, Any] | None:
     """The ``caller`` a report item carries: the call's ``function_id``,
     ``invocation_id`` and ``parent``, never the top-level ``worker_id`` /
-    ``worker_name`` (the engine stamps those); ``None`` when nothing is left
-    (a call made outside any handler)."""
+    ``worker_name`` / ``namespace`` / ``context`` (the engine stamps those);
+    ``None`` when nothing is left (a call made outside any handler)."""
     if caller is None:
         return None
-    reported = {k: v for k, v in caller.items() if k not in ("worker_id", "worker_name")}
+    reported = {k: v for k, v in caller.items() if k not in ("worker_id", "worker_name", "namespace", "context")}
     return reported or None
 
 

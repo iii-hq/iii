@@ -1090,17 +1090,17 @@ impl Engine {
 
                 let session = worker.session.clone();
 
-                // `worker_*` is stamped from this connection (D9); the rest of
-                // the caller is what its SDK asserted. A connection without
-                // `observe.v1` never sends a depth: the loop guard takes the
-                // deepest one it is running (a heuristic, see
-                // `WorkerConnection::legacy_depth`).
+                // `worker_*`, `namespace` and `context` are stamped from this
+                // connection (D9); the rest of the caller is what its SDK
+                // asserted. A connection without `observe.v1` never sends a
+                // depth: the loop guard takes the deepest one it is running
+                // (a heuristic, see `WorkerConnection::legacy_depth`).
                 let observe_depth = match observe_depth {
                     None if !worker.features.observe_v1() => worker.inflight_depth(),
                     depth => depth,
                 };
                 let ctx = crate::observer::InvocationCtx::from_connection(
-                    worker.id,
+                    worker,
                     self.worker_registry.clone(),
                     caller,
                     observe_depth,
@@ -5032,6 +5032,7 @@ mod tests {
                 forbidden_functions: vec![],
                 allow_function_registration: true,
                 context: json!({}),
+                caller_context: None,
                 function_registration_prefix: None,
             }));
             engine.worker_registry.register_worker(worker.clone());
@@ -5111,6 +5112,7 @@ mod tests {
                 forbidden_functions: vec![],
                 allow_function_registration: true,
                 context: json!({}),
+                caller_context: None,
                 function_registration_prefix: None,
             }));
             engine.worker_registry.register_worker(worker.clone());
@@ -5176,6 +5178,7 @@ mod tests {
                 forbidden_functions: vec![],
                 allow_function_registration: true,
                 context: json!({}),
+                caller_context: None,
                 function_registration_prefix: None,
             }));
             engine.begin_namespace_resolution(&worker);
@@ -5567,6 +5570,7 @@ mod tests {
             forbidden_functions: vec![],
             allow_function_registration: true,
             context: serde_json::json!({}),
+            caller_context: None,
             function_registration_prefix: Some(prefix.to_string()),
         }
     }
@@ -9544,6 +9548,7 @@ mod tests {
             forbidden_functions: vec![],
             allow_function_registration: true,
             context: serde_json::json!({ "tenant": "acme" }),
+            caller_context: None,
             function_registration_prefix: None,
         }
     }

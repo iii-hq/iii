@@ -143,16 +143,265 @@ func TestLocalDispatchSurvivesADisconnect(t *testing.T) {
 	fe := newFakeEngine(t)
 	c := fe.client()
 	registerLocal(t, c, "math::inc", echoHandler)
-	gate := make(chan struct{})
-	fe.mu.Lock()
-	fe.gate = gate
-	fe.mu.Unlock()
-	fe.m.closeActiveConnection()
-	waitUntil(t, "offline", func() bool { return !c.registeredNow() })
+	gate := fe.takeOffline(c)
 	if out := call(t, c, CallRequest{FunctionID: "math::inc", Payload: json.RawMessage(`7`)}); string(out) != "7" {
 		t.Errorf("result %s", out)
 	}
 	close(gate)
+}
+
+// A new connection decides local dispatch anew: until its functionregistered arrived, a
+// call waits, then goes where that says.
+func TestCallsWaitForTheNewConnectionToConfirmAFunction(t *testing.T) {
+	const id = "again::fn"
+	type setup struct {
+		fe  *fakeEngine
+		c   *Client
+		ref *FunctionRef
+	}
+	for _, tc := range []struct {
+		name    string
+		timeout time.Duration
+		answer  func(s setup)
+		want    string
+	}{
+		{name: "confirmed", want: `"local"`, answer: func(s setup) {
+			s.fe.send(&FunctionRegisteredMessage{ID: id, Namespace: "default", LocalDispatch: true})
+		}},
+		{name: "no local dispatch", want: `"remote"`, answer: func(s setup) {
+			s.fe.send(&FunctionRegisteredMessage{ID: id, Namespace: "default"})
+		}},
+		{name: "refused", want: `"remote"`, answer: func(s setup) {
+			s.fe.send(&RegistrationRejectedMessage{Code: "FUNCTION_NAMESPACE_CONFLICT", Namespace: "default", FunctionID: id, OwnerWorkerID: "other"})
+		}},
+		{name: "an engine without observe.v1", want: `"remote"`, answer: func(s setup) {
+			s.fe.send(&WorkerRegisteredMessage{WorkerID: "worker-2"})
+		}},
+		{name: "unregistered", want: `"remote"`, answer: func(s setup) {
+			if err := s.ref.Unregister(); err != nil {
+				t.Error(err)
+			}
+		}},
+		{name: "disconnected", want: `"local"`, answer: func(s setup) {
+			// offline until the call has ended: a new connection would make it wait again
+			gate := s.fe.takeOffline(s.c)
+			s.fe.t.Cleanup(func() { close(gate) })
+		}},
+		{name: "silence", timeout: 3 * time.Second, want: `"remote"`, answer: func(setup) {}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fe := newFakeEngine(t)
+			c := fe.client()
+			var ran atomic.Bool
+			ref := registerLocal(t, c, id, func(context.Context, json.RawMessage) (any, error) {
+				ran.Store(true)
+				return "local", nil
+			})
+			fe.mu.Lock()
+			fe.confirm = false
+			fe.mu.Unlock()
+			fe.setOnFrame(func(msg map[string]json.RawMessage) {
+				var frame InvokeFunctionMessage
+				if raw, _ := json.Marshal(msg); messageType(msg) == string(MsgInvokeFunction) && json.Unmarshal(raw, &frame) == nil && frame.FunctionID == id {
+					fe.send(&InvocationResultMessage{InvocationID: *frame.InvocationID, FunctionID: id, Result: json.RawMessage(`"remote"`)})
+				}
+			})
+			epoch := c.currentEpoch()
+			fe.m.closeActiveConnection()
+			waitUntil(t, "the reconnect", func() bool { return c.currentEpoch() > epoch && c.registeredNow() })
+
+			type outcome struct {
+				out json.RawMessage
+				err error
+			}
+			done := make(chan outcome, 1)
+			go func() {
+				out, err := c.Call(context.Background(), CallRequest{FunctionID: id, Timeout: tc.timeout})
+				done <- outcome{out, err}
+			}()
+			time.Sleep(20 * time.Millisecond)
+			if ran.Load() || invokeFrames(fe, id) != 0 {
+				t.Fatal("the call did not wait for the new connection")
+			}
+			tc.answer(setup{fe, c, ref})
+			select {
+			case got := <-done:
+				if string(got.out) != tc.want || got.err != nil {
+					t.Errorf("got %s, %v", got.out, got.err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("the call never ended")
+			}
+			if ran.Load() != (tc.want == `"local"`) {
+				t.Errorf("the handler ran here: %v", ran.Load())
+			}
+			if tc.name == "silence" {
+				// It decided for itself alone: another call still waits, until five
+				// seconds after the connection opened. From then on none does.
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				for _, waits := range []bool{true, false} {
+					started := time.Now()
+					out, err := c.Call(ctx, CallRequest{FunctionID: id})
+					if took := time.Since(started); err != nil || string(out) != `"remote"` || waits != (took > time.Second) {
+						t.Errorf("a later call: %s, %v after %s, want it to wait: %v", out, err, took, waits)
+					}
+				}
+			}
+		})
+	}
+}
+
+// A worker that stopped for good runs nothing: the calls that still wait end as those that
+// wait for a result do.
+func TestWaitingCallsFailWhenTheWorkerStops(t *testing.T) {
+	const id = "again::fn"
+	for _, tc := range []struct {
+		name string
+		stop func(fe *fakeEngine, c *Client)
+		want func(c *Client) error
+	}{
+		{"closed", func(_ *fakeEngine, c *Client) { _ = c.Close() }, func(*Client) error { return ErrNotConnected }},
+		{"rejected", func(fe *fakeEngine, _ *Client) {
+			fe.send(&RegistrationRejectedMessage{Code: "WORKER_NAMESPACE_CONFLICT", Namespace: "default", WorkerName: "observe-test", OwnerWorkerID: "other"})
+		}, (*Client).FatalError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fe := newFakeEngine(t)
+			c := fe.client()
+			var ran atomic.Bool
+			registerLocal(t, c, id, func(context.Context, json.RawMessage) (any, error) {
+				ran.Store(true)
+				return nil, nil
+			})
+			fe.mu.Lock()
+			fe.confirm = false
+			fe.mu.Unlock()
+			epoch := c.currentEpoch()
+			fe.m.closeActiveConnection()
+			waitUntil(t, "the reconnect", func() bool { return c.currentEpoch() > epoch && c.registeredNow() })
+
+			done := make(chan error, 1)
+			go func() {
+				_, err := c.Call(context.Background(), CallRequest{FunctionID: id})
+				done <- err
+			}()
+			time.Sleep(100 * time.Millisecond)
+			tc.stop(fe, c)
+			select {
+			case err := <-done:
+				if want := tc.want(c); err == nil || !errors.Is(err, want) {
+					t.Errorf("got %v, want %v", err, want)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("the call never ended")
+			}
+			if ran.Load() || invokeFrames(fe, id) != 0 {
+				t.Error("the call was made after the worker stopped")
+			}
+		})
+	}
+}
+
+// A void call that has to wait returns at once, and runs with the payload it was given.
+// A call whose ctx ends while it waits returns its error.
+func TestWaitingVoidCallReturnsAtOnce(t *testing.T) {
+	fe := newFakeEngine(t)
+	c := fe.client()
+	got := make(chan string, 1)
+	registerLocal(t, c, "again::void", func(_ context.Context, data json.RawMessage) (any, error) {
+		got <- string(data)
+		return nil, nil
+	})
+	fe.mu.Lock()
+	fe.confirm = false
+	fe.mu.Unlock()
+	epoch := c.currentEpoch()
+	fe.m.closeActiveConnection()
+	waitUntil(t, "the reconnect", func() bool { return c.currentEpoch() > epoch && c.registeredNow() })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	payload := json.RawMessage(`{"n":1}`)
+	action := VoidAction()
+	started := time.Now()
+	if _, err := c.Call(ctx, CallRequest{FunctionID: "again::void", Payload: payload, Action: action}); err != nil || time.Since(started) > time.Second {
+		t.Fatalf("void call: %v after %s", err, time.Since(started))
+	}
+	payload[5] = '2'
+	*action = *EnqueueAction("q")
+	// What is not JSON is refused before the call waits, where the caller sees it.
+	for _, bad := range []CallRequest{{Payload: json.RawMessage(`{`)}, {Metadata: json.RawMessage(`{`)}} {
+		bad.FunctionID, bad.Action = "again::void", VoidAction()
+		if _, err := c.Call(ctx, bad); err == nil {
+			t.Errorf("accepted payload %q, metadata %q", bad.Payload, bad.Metadata)
+		}
+	}
+	cancel() // a void call outlives its caller's ctx
+	if _, err := c.Call(ctx, CallRequest{FunctionID: "again::void"}); !errors.Is(err, context.Canceled) {
+		t.Errorf("a call whose ctx is done: %v", err)
+	}
+	expired, over := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer over()
+	for range 20 {
+		if _, err := c.Call(expired, CallRequest{FunctionID: "again::void"}); !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("a call whose deadline passed: %v", err)
+		}
+	}
+	if n := invokeFrames(fe, "again::void"); n != 0 {
+		t.Errorf("cancelled and expired calls were sent: %d frames", n)
+	}
+	// A void call has no timeout to miss, and is sent as the action it was made with.
+	action = VoidAction()
+	if _, err := c.Call(context.Background(), CallRequest{FunctionID: "again::void", Payload: json.RawMessage(`{"n":3}`), Action: action, Timeout: 100 * time.Millisecond}); err != nil {
+		t.Fatal(err)
+	}
+	*action = *EnqueueAction("q")
+	if _, err := c.Call(context.Background(), CallRequest{FunctionID: "again::void", Payload: json.RawMessage(`{"n":4}`), Action: VoidAction(), Timeout: time.Nanosecond}); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "the void calls", func() bool { return invokeFrames(fe, "again::void") == 2 })
+	for _, d := range fe.frames(MsgInvokeFunction) {
+		if f := d.InvokeFunction; f.FunctionID == "again::void" && (f.Action == nil || f.Action.Type != "void") {
+			t.Errorf("the void call was sent with the action %+v", f.Action)
+		}
+	}
+	sent := invokeFrames(fe, "again::void")
+	// One whose own timeout passed is not sent.
+	if _, err := c.Call(context.Background(), CallRequest{FunctionID: "again::void", Timeout: time.Nanosecond}); !errors.Is(err, ErrTimeout) {
+		t.Errorf("a call whose timeout passed: %v", err)
+	}
+	if n := invokeFrames(fe, "again::void"); n != sent {
+		t.Errorf("a call past its timeout was sent: %d frames", n-sent)
+	}
+	// The deadline of ctx counts as the call's timeout: half of it is left to the engine.
+	bounded, end := context.WithTimeout(context.Background(), time.Second)
+	defer end()
+	if _, err := c.Call(bounded, CallRequest{FunctionID: "again::void"}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("a call nobody answers: %v", err)
+	}
+	if n := invokeFrames(fe, "again::void"); n != sent+1 {
+		t.Errorf("%d frames of a call bounded by its ctx, want 1", n-sent)
+	}
+	// A call with a stream does not wait: its pipe is made on the engine first.
+	short, stop := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer stop()
+	body, err := json.Marshal(InputStreamFromBytes([]byte("abc")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = c.Call(short, CallRequest{FunctionID: "again::void", Payload: body})
+	if n := invokeFrames(fe, "engine::channels::create"); n != 1 {
+		t.Errorf("a call with a stream made %d pipes, want 1", n)
+	}
+	fe.send(&FunctionRegisteredMessage{ID: "again::void", Namespace: "default", LocalDispatch: true})
+	select {
+	case data := <-got:
+		if data != `{"n":1}` {
+			t.Errorf("payload %s", data)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the void call never ran")
+	}
 }
 
 // README §11.8: a handler that mutates its input does not affect the caller's value,
@@ -375,6 +624,7 @@ func TestInvocationContextOfLocalCalls(t *testing.T) {
 		t.Errorf("invocation id %q", outer.InvocationID)
 	}
 	if inner.Caller.FunctionID != "chain::outer" || inner.Caller.InvocationID != outer.InvocationID || inner.Caller.Parent == nil ||
+		inner.Caller.Namespace != "default" || inner.Caller.Parent.Namespace != "default" ||
 		inner.Caller.Parent.WorkerName != "observe-test" || inner.Caller.Parent.Parent != nil {
 		t.Errorf("inner caller %+v parent %+v", inner.Caller, inner.Caller.Parent)
 	}
@@ -493,7 +743,7 @@ func TestMatchedLocalCallsAreReported(t *testing.T) {
 		return map[string]any{"charged": in.Amount}, nil
 	})
 	big := observerInfo("big", "x::y", "", `{"$and":[{"input.amount":{"$gte":500}}]}`, CaptureInput)
-	caller := observerInfo("by-worker", "x::y", "", `{"$and":[{"caller.worker_name":{"$eq":"observe-test"}},{"output.charged":{"$gt":0}}]}`, CaptureOutput, CaptureMetadata)
+	caller := observerInfo("by-worker", "x::y", "", `{"$and":[{"caller.worker_name":{"$eq":"observe-test"}},{"caller.namespace":{"$eq":"default"}},{"output.charged":{"$gt":0}}]}`, CaptureOutput, CaptureMetadata)
 	// error without input or output: fires on failures only
 	failures := observerInfo("failures", "x::y", "", "", CaptureError, CaptureCaller)
 	for _, o := range []ObserverInfo{big, caller, failures} {
@@ -654,17 +904,15 @@ func TestNamespaceConflictOnReplayDiscardsHeldReports(t *testing.T) {
 	registerLocal(t, c, "held::fn", echoHandler)
 	fe.waitAck("held::fn", "o1", 1)
 
-	gate := make(chan struct{})
 	fe.mu.Lock()
-	fe.gate, fe.confirm = gate, false
+	fe.confirm = false
 	fe.mu.Unlock()
 	fe.setOnFrame(func(msg map[string]json.RawMessage) {
 		if messageType(msg) == string(MsgRegisterFunction) && messageID(msg) == "held::fn" {
 			fe.send(&RegistrationRejectedMessage{Code: "FUNCTION_NAMESPACE_CONFLICT", Namespace: "default", FunctionID: "held::fn", OwnerWorkerID: "other"})
 		}
 	})
-	fe.m.closeActiveConnection()
-	waitUntil(t, "offline", func() bool { return !c.registeredNow() })
+	gate := fe.takeOffline(c)
 	call(t, c, CallRequest{FunctionID: "held::fn", Payload: json.RawMessage(`"held"`)}) // still local
 	waitUntil(t, "held", func() bool { return c.reporter.size() == 1 })
 	close(gate)
@@ -725,12 +973,7 @@ func TestReportsHeldUntilTheFunctionIsConfirmedAgain(t *testing.T) {
 	c := fe.client()
 	registerLocal(t, c, "rc::fn", echoHandler)
 	fe.waitAck("rc::fn", "o1", 1)
-	gate := make(chan struct{})
-	fe.mu.Lock()
-	fe.gate = gate
-	fe.mu.Unlock()
-	fe.m.closeActiveConnection()
-	waitUntil(t, "offline", func() bool { return !c.registeredNow() })
+	gate := fe.takeOffline(c)
 	call(t, c, CallRequest{FunctionID: "rc::fn", Payload: json.RawMessage(`"while away"`)})
 	time.Sleep(20 * time.Millisecond)
 	if c.reporter.size() != 1 {
