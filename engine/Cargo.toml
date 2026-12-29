@@ -1,6 +1,6 @@
 [package]
 name = "iii"
-version = "0.28.2"
+version = "0.29.0-rc.1"
 edition = "2024"
 license = "Elastic-2.0"
 # The library is the package `iii-engine` in `lib/`.
