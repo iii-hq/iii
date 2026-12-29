@@ -267,11 +267,11 @@ fn generate_new_device_id() -> String {
     format!("fallback-{}", uuid::Uuid::new_v4())
 }
 
-fn build_fresh_v2_yaml() -> TelemetryYaml {
+fn build_fresh_v2_yaml(device_id: String) -> TelemetryYaml {
     TelemetryYaml {
         version: Some(TELEMETRY_SCHEMA_VERSION),
         identity: IdentitySection {
-            device_id: Some(generate_new_device_id()),
+            device_id: Some(device_id),
         },
         state: StateSection::default(),
         iii_execution_context: Some(EXECUTION_CONTEXT_YAML_DEFAULT.to_string()),
@@ -284,21 +284,70 @@ fn read_telemetry_yaml(path: &std::path::Path) -> Option<TelemetryYaml> {
 }
 
 fn write_telemetry_yaml(state: &TelemetryYaml) {
+    write_telemetry_yaml_at(&telemetry_config_path(), state);
+}
+
+fn write_telemetry_yaml_at(path: &std::path::Path, state: &TelemetryYaml) {
     if let Ok(serialized) = serde_yaml::to_string(state) {
-        write_atomic(&telemetry_config_path(), &serialized);
+        write_atomic(path, &serialized);
     }
 }
 
+/// Serializes reading and creating `~/.iii/telemetry.yaml` within this
+/// process, and holds the last device id generated for a state path.
+///
+/// Events can be built concurrently (a compose start and its finish). On a
+/// first run with no readable machine id each caller would otherwise read the
+/// missing file and generate its own random fallback id, so the two events
+/// would carry different `distinct_id`s. The remembered id covers the case
+/// where the file cannot be written at all: later callers in this process
+/// reuse it instead of generating another.
+static TELEMETRY_STATE_LOCK: std::sync::Mutex<Option<(std::path::PathBuf, String)>> =
+    std::sync::Mutex::new(None);
+
+/// A new device id for `path`: the one this process already generated for it
+/// when there is one (its file could not be written), else a fresh one.
+fn new_device_id_for(
+    generated: &mut Option<(std::path::PathBuf, String)>,
+    path: &std::path::Path,
+) -> String {
+    if let Some((for_path, id)) = generated.as_ref()
+        && for_path == path
+    {
+        return id.clone();
+    }
+    let id = generate_new_device_id();
+    *generated = Some((path.to_path_buf(), id.clone()));
+    id
+}
+
 fn load_or_migrate_v2_state() -> TelemetryYaml {
-    let path = telemetry_config_path();
-    let parsed = read_telemetry_yaml(&path);
+    let mut generated = TELEMETRY_STATE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    load_or_migrate_v2_state_at(&telemetry_config_path(), &mut generated)
+}
+
+/// [`load_or_migrate_v2_state`] for one state file and the ids generated for
+/// it. The caller holds whatever serializes access; tests pass their own path
+/// and cache instead of the process-wide ones.
+fn load_or_migrate_v2_state_at(
+    path: &std::path::Path,
+    generated: &mut Option<(std::path::PathBuf, String)>,
+) -> TelemetryYaml {
+    let parsed = read_telemetry_yaml(path);
 
     if let Some(mut state) = parsed
         && state.version == Some(TELEMETRY_SCHEMA_VERSION)
     {
         let mut changed = false;
-        if state.identity.device_id.is_none() {
-            state.identity.device_id = Some(generate_new_device_id());
+        if state
+            .identity
+            .device_id
+            .as_deref()
+            .is_none_or(|id| id.trim().is_empty())
+        {
+            state.identity.device_id = Some(new_device_id_for(generated, path));
             changed = true;
         }
         if state.iii_execution_context.is_none() {
@@ -306,13 +355,13 @@ fn load_or_migrate_v2_state() -> TelemetryYaml {
             changed = true;
         }
         if changed {
-            write_telemetry_yaml(&state);
+            write_telemetry_yaml_at(path, &state);
         }
         return state;
     }
 
-    let fresh = build_fresh_v2_yaml();
-    write_telemetry_yaml(&fresh);
+    let fresh = build_fresh_v2_yaml(new_device_id_for(generated, path));
+    write_telemetry_yaml_at(path, &fresh);
     fresh
 }
 
@@ -596,6 +645,103 @@ mod tests {
         unsafe {
             env::remove_var("HOME");
         }
+    }
+
+    #[test]
+    fn concurrent_first_runs_share_one_device_id() {
+        // A compose start and its finish can build their events at the same
+        // time on a first run. Both must see the one id the first caller made.
+        // A fresh state file and a local lock-and-cache stand in for
+        // `~/.iii/telemetry.yaml` and `TELEMETRY_STATE_LOCK`, so the test
+        // never touches a real profile.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".iii").join("telemetry.yaml");
+        let lock: std::sync::Mutex<Option<(std::path::PathBuf, String)>> =
+            std::sync::Mutex::new(None);
+        let ids: Vec<String> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut generated = lock.lock().unwrap();
+                        load_or_migrate_v2_state_at(&path, &mut generated)
+                            .identity
+                            .device_id
+                            .expect("an id is created")
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let stored = read_telemetry_yaml(&path).and_then(|s| s.identity.device_id);
+        assert!(ids.iter().all(|id| !id.is_empty() && id == &ids[0]));
+        assert_eq!(stored.as_deref(), Some(ids[0].as_str()));
+    }
+
+    /// A state file path that cannot be created: its parent is a regular
+    /// file, on every platform. Neither `HOME` nor the process-wide cache is
+    /// involved, so these tests are safe to run beside any other.
+    fn unwritable_state_path(dir: &tempfile::TempDir) -> std::path::PathBuf {
+        let parent = dir.path().join("not-a-directory");
+        std::fs::write(&parent, "").unwrap();
+        parent.join("telemetry.yaml")
+    }
+
+    #[test]
+    fn an_unwritable_state_file_keeps_one_device_id_in_this_process() {
+        // Every load finds no stored id. The process must still give every
+        // event the same id rather than a new random one each time.
+        let dir = tempfile::tempdir().unwrap();
+        let path = unwritable_state_path(&dir);
+        let mut generated = None;
+        let first = load_or_migrate_v2_state_at(&path, &mut generated);
+        let second = load_or_migrate_v2_state_at(&path, &mut generated);
+        assert!(!path.exists(), "the state file could not be written");
+        let first = first.identity.device_id.expect("an id is created");
+        assert!(!first.is_empty());
+        assert_eq!(second.identity.device_id, Some(first));
+    }
+
+    #[test]
+    fn an_unwritable_state_file_reuses_the_remembered_id_not_a_new_one() {
+        // Seeds the remembered id with a sentinel no generator produces, so the
+        // test proves reuse even on hosts whose generated id is deterministic
+        // (a readable machine id, or a container).
+        let dir = tempfile::tempdir().unwrap();
+        let path = unwritable_state_path(&dir);
+        let mut generated = Some((path.clone(), "sentinel-device-id".to_string()));
+        let state = load_or_migrate_v2_state_at(&path, &mut generated);
+        assert!(!path.exists(), "the state file could not be written");
+        assert_eq!(
+            state.identity.device_id.as_deref(),
+            Some("sentinel-device-id")
+        );
+    }
+
+    #[test]
+    fn a_remembered_id_for_another_path_is_not_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = unwritable_state_path(&dir);
+        let mut generated = Some((
+            dir.path().join("other.yaml"),
+            "sentinel-device-id".to_string(),
+        ));
+        let state = load_or_migrate_v2_state_at(&path, &mut generated);
+        assert_ne!(
+            state.identity.device_id.as_deref(),
+            Some("sentinel-device-id")
+        );
+    }
+
+    #[test]
+    fn an_empty_device_id_is_replaced_when_the_state_is_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("telemetry.yaml");
+        std::fs::write(&path, "version: 2\nidentity:\n  device_id: \"\"\n").unwrap();
+        let loaded = load_or_migrate_v2_state_at(&path, &mut None);
+        let stored = read_telemetry_yaml(&path);
+        let id = loaded.identity.device_id.expect("an id is created");
+        assert!(!id.is_empty());
+        assert_eq!(stored.and_then(|s| s.identity.device_id), Some(id));
     }
 
     #[test]
