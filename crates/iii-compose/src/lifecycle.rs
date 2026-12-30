@@ -1087,10 +1087,11 @@ async fn last_look(
             continue;
         };
         let (wait, logs) = (ctx.file.stop_timeout, ctx.logs.dir());
+        let tiers = tier_names(ctx.file, key);
         let ready = match take_over.held.get(key) {
             Some(handover) => ctx
                 .engine
-                .handover_ready(&handover.id, key, child, wait, logs)
+                .handover_ready(&handover.id, key, child, wait, logs, &tiers)
                 .await
                 .map(drop),
             None => {
@@ -1223,12 +1224,14 @@ async fn conflicts(
     for key in started {
         let replacement = match (take_over.held.get(key), children.get(key)) {
             (Some(handover), Some(child)) => {
+                let tiers = tier_names(ctx.file, key);
                 let ready = ctx.engine.handover_ready(
                     &handover.id,
                     key,
                     child,
                     ctx.file.stop_timeout,
                     ctx.logs.dir(),
+                    &tiers,
                 );
                 match ready.await {
                     Ok(replacement) => replacement,
@@ -3059,6 +3062,14 @@ async fn take_name_over(
     Ok(())
 }
 
+/// iii fx: the names of the `fx.tiers` of container `key`.
+fn tier_names(file: &ComposeFile, key: &str) -> Vec<String> {
+    let container = file.containers.get(key);
+    let tiers = container.map_or(&[][..], |container| container.fx.tiers());
+    let names = tiers.iter().map(|tier| tier.name().as_str().to_string());
+    names.collect()
+}
+
 /// Waits for `child` to register, with its `fx.tiers` when it has some, and to take over the name
 /// with a handover. One that does not, or that `shutdown` interrupts, stops.
 #[expect(
@@ -3076,23 +3087,21 @@ async fn await_ready(
     operation_id: Option<&str>,
     shutdown: Option<&mut crate::shutdown::ShutdownSignal>,
 ) -> std::result::Result<(), StartFailure> {
-    let tiers: Vec<String> = container
-        .fx
-        .tiers()
-        .iter()
-        .map(|tier| tier.name().as_str().to_string())
-        .collect();
+    let tiers = tier_names(ctx.file, key);
     let ready = async {
+        // iii fx: one that must have tiers gets the name only after the engine says that it has
+        // them. With an SDK that ignores them, the worker it was to replace goes on.
+        if let Beside::Ready(handover) | Beside::Complete(handover) = beside
+            && (matches!(beside, Beside::Ready(_)) || !tiers.is_empty())
+        {
+            let wait = container.startup_timeout;
+            ctx.engine
+                .handover_ready(&handover.id, key, child, wait, ctx.logs.dir(), &tiers)
+                .await?;
+        }
         match beside {
             Beside::None => {}
-            Beside::Ready(handover) => {
-                let wait = container.startup_timeout;
-                return ctx
-                    .engine
-                    .handover_ready(&handover.id, key, child, wait, ctx.logs.dir())
-                    .await
-                    .map(drop);
-            }
+            Beside::Ready(_) => return Ok(()),
             Beside::Complete(handover) => {
                 take_name_over(ctx, key, container, child, handover, operation_id).await?;
             }
@@ -8467,7 +8476,7 @@ mod start_first_tests {
     use crate::sandbox::tests::{answered, fake_engine_url, not_found};
     use std::sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     };
 
     /// What the fake engine does wrong.
@@ -8487,8 +8496,6 @@ mod start_first_tests {
         refuses_first: AtomicBool,
         /// The answer to `cancel`.
         cancel: Mutex<Option<serde_json::Value>>,
-        /// The SDK of `api` does not know `fx.tiers`.
-        ignores_tiers: AtomicBool,
     }
 
     fn failure(code: &str) -> serde_json::Value {
@@ -8519,7 +8526,8 @@ mod start_first_tests {
             std::fs::write(
                 &path,
                 format!(
-                    "startup_timeout: 3s\nstop_timeout: 500ms\ncontainers:\n  api:\n    worker: path://./workers/api\n    restart:\n      condition: on-failure\n      order: start-first\n    scripts:\n      run: 'echo $$$$ >> {}; exec sleep 60'\n{scripts}",
+                    "startup_timeout: 3s\nstop_timeout: 500ms\ncontainers:\n  api:\n    worker: path://./workers/api\n    restart:\n      condition: on-failure\n      order: start-first\n    scripts:\n      run: 'echo \"$$III_FX\" >> {}; echo $$$$ >> {}; exec sleep 60'\n{scripts}",
+                    dir.path().join("fx").display(),
                     starts.display()
                 ),
             )
@@ -8531,6 +8539,18 @@ mod start_first_tests {
             let faults = Arc::new(Faults::default());
             let wrong = faults.clone();
             let replacing = starts.clone();
+            let ran = move || {
+                let starts = std::fs::read_to_string(&replacing).unwrap_or_default();
+                starts.lines().count()
+            };
+            let before = AtomicUsize::new(0);
+            // What the last process says when it registers.
+            let announced = dir.path().join("fx");
+            let fx = move || {
+                let sent = std::fs::read_to_string(&announced).unwrap_or_default();
+                let last = sent.lines().last().unwrap_or_default();
+                serde_json::from_str::<serde_json::Value>(last).unwrap_or_default()
+            };
             let (url, _called) = fake_engine_url(move |function, data| match function {
                 "engine::workers::list" => {
                     let alive = std::fs::read_to_string(&starts).ok().is_some_and(|pids| {
@@ -8546,32 +8566,41 @@ mod start_first_tests {
                     answered(serde_json::json!({ "workers": workers }))
                 }
                 "engine::functions::list" => answered(serde_json::json!({ "functions": [] })),
-                "engine::workers::info" => {
-                    let mut worker = serde_json::json!({ "name": "api", "namespace": "shop" });
-                    if !wrong.ignores_tiers.load(Ordering::SeqCst) {
-                        worker["fx"] = serde_json::json!({ "tiers": [{ "name": "read-only" }] });
-                    }
-                    answered(serde_json::json!({ "worker": worker }))
-                }
+                "engine::workers::info" => answered(serde_json::json!({
+                    "worker": { "name": "api", "namespace": "shop", "fx": fx() }
+                })),
                 "engine::workers::handover" => {
                     let fault = match data["action"].as_str() {
-                        Some("complete") => {
+                        Some("open") => {
+                            before.store(ran(), Ordering::SeqCst);
+                            None
+                        }
+                        Some(action @ ("ready" | "complete")) => {
                             // The wait must not keep the runtime's timers from the test.
                             tokio::task::block_in_place(|| {
                                 let wait =
                                     || std::thread::sleep(std::time::Duration::from_millis(5));
                                 // A replacement that registered has run: its script's line is
                                 // there.
-                                let ran =
-                                    || std::fs::read_to_string(&replacing).unwrap_or_default();
-                                while ran().lines().count() < 2 {
+                                while ran() <= before.load(Ordering::SeqCst) {
                                     wait();
+                                }
+                                if action == "ready" {
+                                    return;
                                 }
                                 wrong.asked.store(true, Ordering::SeqCst);
                                 while wrong.slow.load(Ordering::SeqCst) {
                                     wait();
                                 }
                             });
+                            if action == "ready" {
+                                let fx = fx();
+                                let tiers = fx["tiers"].as_array().into_iter().flatten();
+                                let names: Vec<_> = tiers.map(|tier| &tier["name"]).collect();
+                                return answered(
+                                    serde_json::json!({ "handover_id": "one", "fx_tiers": names }),
+                                );
+                            }
                             if wrong.unreadable_after.load(Ordering::SeqCst) {
                                 wrong.unreadable.store(true, Ordering::SeqCst);
                             }
@@ -8968,20 +8997,32 @@ mod start_first_tests {
         assert!(env.contains("\"read-only\""), "{env}");
     }
 
-    /// An SDK that ignores the tiers took the name already: neither process stays, and the
-    /// answer says why.
+    /// A replacement whose SDK ignores the tiers never gets the name: the worker it was to
+    /// replace goes on, and the answer says why.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_replacement_that_ignores_its_tiers_does_not_keep_the_name() {
+    async fn a_replacement_that_ignores_its_tiers_leaves_the_worker_running() {
         let api = Running::up("").await;
-        api.engine.ignores_tiers.store(true, Ordering::SeqCst);
-        *api.engine.cancel.lock().unwrap() =
-            Some(answered(serde_json::json!({ "status": "completed" })));
-        let up = api.edit(NO_TIERS, TIERS).await;
-        let (_, running) = api.processes();
+        let limited = api.edit(NO_TIERS, TIERS).await;
+        assert_eq!(
+            limited.status,
+            crate::lifecycle::OpStatus::Ok,
+            "{limited:?}"
+        );
+        let up = api.edit("$$III_FX", "an old SDK").await;
+        let starts = std::fs::read_to_string(api.dir.path().join("starts")).unwrap();
+        let running: Vec<bool> = starts
+            .lines()
+            .map(|pid| crate::process::is_running(pid.parse().unwrap()))
+            .collect();
         api.project.shutdown().await;
         let failed = up.containers.iter().find_map(|it| it.error.as_ref());
-        assert_eq!(failed.expect("why").code, "FX_TIERS_NOT_APPLIED", "{up:?}");
-        assert!(!running);
+        let failed = failed.expect("why");
+        assert_eq!(failed.code, "FX_TIERS_NOT_APPLIED", "{up:?}");
+        assert!(
+            failed.message.ends_with("api keeps running as it was"),
+            "{failed:?}"
+        );
+        assert_eq!(running, [false, true, false], "{up:?}");
     }
 
     /// An update cancelled before it got to a worker leaves that one for the next.

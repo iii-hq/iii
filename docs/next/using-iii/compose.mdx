@@ -230,6 +230,9 @@ Before you use it:
   and nothing moves. A worker started by a take-over lists no `isolation` of its own.
 - The first copy stops what was replaced if it loses the engine after it was taken over. It does not
   connect again, so what it still runs is no longer restarted.
+- The [`fx.tiers`](#worker-tiers) and the trust of each worker are those of the second copy's file. A
+  name moves only to a worker that the engine holds the tiers of: one whose SDK ignores `fx.tiers`
+  fails with `FX_TIERS_NOT_APPLIED` in step 1.
 - A configuration that the running copy had no value for keeps the one the second copy wrote, also
   when nothing moves: the engine has no way to remove an entry.
 - A second copy that loses the engine for more than 15 s, or is killed with `SIGKILL`, during step 1
@@ -549,8 +552,8 @@ does not expose that function. A worker that crashed, a restart of the whole pro
 that changes a package start after the stop.
 
 A new process with other `fx.tiers` has them from its first call, while the old one ends its calls
-with its own. An SDK that ignores `fx.tiers` is found once the new process has the name: Compose
-stops it, and the worker fails with `FX_TIERS_NOT_APPLIED`.
+with its own. It gets the name only after the engine says that it has them: with an SDK that ignores
+`fx.tiers`, the restart fails with `FX_TIERS_NOT_APPLIED` and the running worker keeps serving.
 
 ### Stopping a project
 

@@ -585,6 +585,9 @@ pub struct WorkerHandoverResult {
     /// be refused them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub contested_functions: Vec<ContestedFunction>,
+    /// After `ready`: the names of the tiers (`fx.tiers`) the replacement registered with.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fx_tiers: Vec<String>,
 }
 
 /// A function a worker may not take, because another serves it.
@@ -2279,6 +2282,7 @@ impl EngineFunctionsWorker {
                 .map(|(replacement, functions)| WorkerHandoverResult {
                     functions,
                     contested_functions: contested(self.engine.contested_functions(&handover_id)),
+                    fx_tiers: self.engine.worker_tier_names(&replacement),
                     handover_id,
                     status: "ready".into(),
                     worker_id: Some(replacement.to_string()),

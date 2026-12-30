@@ -4264,7 +4264,8 @@ impl ProjectCopy {
     /// `failing` names a container whose process exits instead of registering, or never does
     /// with `hang:` before the name, or registers and, before the others are ready, exits with
     /// `late:` or leaves the engine and goes on running with `away:`. With `background`, the shell that starts each waits beside it. `required` is what
-    /// both containers are.
+    /// both containers are. With `tiers`, both have `fx.tiers`, and with `untiered:` before the
+    /// name, that one's process does not get them.
     fn start_failing(
         port: u16,
         namespace: &str,
@@ -4334,14 +4335,23 @@ impl ProjectCopy {
         } else {
             "on-failure"
         };
+        let untiered = failing.strip_prefix("untiered:");
+        let tiers = match failing == "tiers" || untiered.is_some() {
+            true => "    fx: {tiers: [read-only]}\n",
+            false => "",
+        };
         let container = |key: &str, function: &str, more: &str| {
+            let without = match untiered == Some(key) {
+                true => "env -u III_FX ",
+                false => "",
+            };
             format!(
                 r#"  {key}:
     worker: path://./workers/{key}
     config_name: {namespace}-{key}
     config_override:
       copy: {name}
-{more}    restart:
+{more}{tiers}    restart:
       condition: {condition}
       max_attempts: 1
     environment:
@@ -4349,7 +4359,7 @@ impl ProjectCopy {
       FIXTURE_FAIL: "{failing}"
       FIXTURE_FUNCTION: "{function}"
     scripts:
-      run: "'{exe}' --exact take_over_fixture_worker --nocapture{beside}"
+      run: "{without}'{exe}' --exact take_over_fixture_worker --nocapture{beside}"
 "#,
                 exe = exe.display(),
                 beside = if failing == "background" {
@@ -5472,6 +5482,43 @@ async fn take_over_with_one_failing_worker_moves_nothing() {
     // And nothing is left in the way of the next one.
     let mut c = ProjectCopy::start(port, namespace, "c", &["--take-over"]);
     seen.wait_for(&c).await;
+    a.stop().await;
+    c.stop().await;
+    seen.client.shutdown_async().await;
+}
+
+/// iii fx: a name moves only to a worker that the engine holds the `fx.tiers` of. An SDK that
+/// ignores them leaves the first copy as it was.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn take_over_moves_no_name_to_a_worker_that_ignores_its_tiers() {
+    isolate_state();
+    let port = spawn_engine().await;
+    let namespace = "take-over-tiers";
+    let seen = Observed::new(port, namespace);
+    let mut a = ProjectCopy::start_failing(port, namespace, "a", &[], "tiers", true);
+    seen.wait_for(&a).await;
+
+    let flags = ["--take-over"];
+    let mut b = ProjectCopy::start_failing(port, namespace, "b", &flags, "untiered:web", true);
+    assert!(!b.exit().await.success(), "{}", b.log());
+    assert!(b.log().contains("FX_TIERS_NOT_APPLIED"), "{}", b.log());
+    seen.answered_by(&a).await.expect("the running copy");
+    assert_eq!((a.starts("api").len(), a.starts("web").len()), (1, 1));
+
+    let mut c = ProjectCopy::start_failing(port, namespace, "c", &flags, "tiers", true);
+    seen.wait_for(&c).await;
+    for name in ["api", "web"] {
+        let request = CallRequest {
+            function_id: "engine::workers::info".to_string(),
+            payload: json!({ "name": name, "namespace": namespace }),
+            action: None,
+            timeout_ms: Some(10_000),
+        };
+        let info = seen.client.call(request).await.unwrap();
+        let tier = &info["worker"]["fx"]["tiers"][0]["name"];
+        assert_eq!(tier, "read-only", "{info}");
+    }
     a.stop().await;
     c.stop().await;
     seen.client.shutdown_async().await;

@@ -1094,6 +1094,9 @@ impl EngineClient {
     }
 
     /// Waits, within `wait`, until `child` has registered all it will. Nothing moves.
+    ///
+    /// iii fx: `tiers` are the names of its `fx.tiers`. With some, one that registered without
+    /// tiers is [`ComposeError::FxTiersNotApplied`], as in [`Self::wait_until_ready`].
     pub(crate) async fn handover_ready(
         &self,
         id: &str,
@@ -1101,11 +1104,21 @@ impl EngineClient {
         child: &Child,
         wait: Duration,
         log_dir: &std::path::Path,
+        tiers: &[String],
     ) -> Result<Replacement> {
         let payload = json!({ "action": "ready", "handover_id": id, "timeout_ms": millis(wait) });
         let answer = self
             .wait_for_replacement(payload, container, Some(child), wait, wait, log_dir)
             .await?;
+        let holds_tiers = answer["fx_tiers"]
+            .as_array()
+            .is_some_and(|tiers| !tiers.is_empty());
+        if !tiers.is_empty() && !holds_tiers {
+            return Err(ComposeError::FxTiersNotApplied {
+                container: container.to_string(),
+                tiers: tiers.to_vec(),
+            });
+        }
         Ok(Replacement {
             functions: answer["functions"]
                 .as_array()

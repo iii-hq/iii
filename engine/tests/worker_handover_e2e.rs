@@ -1495,6 +1495,32 @@ async fn a_replacement_brings_its_own_tiers() {
     assert_eq!(denied["error"]["code"], "FX_DENIED", "{denied}");
 }
 
+/// `ready` names the tiers that the replacement has, for a supervisor that gives the name only to
+/// one that took them.
+#[tokio::test]
+async fn ready_names_the_tiers_of_the_replacement() {
+    let t = engine().await;
+    let mut supervisor = connect(&t, "supervisor", true).await;
+    let _old = connect(&t, "svc", true).await;
+    for (more, tiers) in [
+        (json!({ "isolation": "handover:next" }), Value::Null),
+        (
+            json!({ "isolation": "handover:next", "fx": reads(false) }),
+            json!([reads(false)["tiers"][0]["name"]]),
+        ),
+    ] {
+        let id = opened(&mut supervisor, "svc").await;
+        let next = Client::open(t.port, "svc").await;
+        let next = announces(next, "svc", more).await;
+        let ready = json!({ "action": "ready", "handover_id": id, "timeout_ms": 4_000 });
+        let asked = supervisor.call(HANDOVER, ready).await;
+        let answer = supervisor.result(asked).await;
+        assert_eq!(answer["result"]["status"], "ready", "{answer}");
+        assert_eq!(answer["result"]["fx_tiers"], tiers, "{answer}");
+        next.disconnect().await;
+    }
+}
+
 /// What it calls before it has the name has its limits too.
 #[tokio::test]
 async fn a_waiting_replacement_is_held_to_its_tiers() {
