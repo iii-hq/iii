@@ -332,6 +332,7 @@ containers:
 | `max_delay`    | Maximum delay between replacement attempts.                                     | `30s`                  |
 | `max_attempts` | Maximum replacement attempts after the original process fails.                  | `5`                    |
 | `window`       | Time a ready worker must stay active before its run-time attempt budget resets. | `60s`                  |
+| `order`        | Which process goes first in a restart you ask for. See below.                   | `stop-first`           |
 
 `no` is the default. `on-failure` retries a failed start or a non-zero exit. `always` also restarts a
 worker that exits successfully after it was ready. See
@@ -353,6 +354,65 @@ containers:
 ```
 
 An `iii` from before `restart_default` refuses a file that has it.
+
+#### Restarting a worker without a gap
+
+By default a restart stops the worker and then starts it, so its functions and routes do not answer
+until the new process has registered. With `order: start-first`, the new process starts beside the
+running one:
+
+```yaml
+containers:
+  api:
+    worker: path://./workers/api
+    restart:
+      condition: on-failure
+      order: start-first
+```
+
+1. The running worker keeps serving while the new process starts and registers.
+2. The engine moves the worker's name, functions, and observers to the new process. For everything
+   the new process has registered by then, a call or an event reaches one of the two, so requests,
+   queue messages, and schedules are neither lost nor run twice.
+3. The old process answers the calls it already has, for up to `stop_timeout`, and is stopped. A
+   worker's calls to its own functions are not waited for: one of them may be what asked for the
+   restart. A worker with its own timer, such as one that fires schedules for others, runs it in both
+   processes until the old one is stopped.
+
+If the new process fails to start, or registers nothing within `startup_timeout`, the restart fails
+with its error and the running worker keeps serving. After an edit, ask for the same edit again to
+retry it. If it fails after the name moved, Compose stops the worker and starts it again, as
+`stop-first` does.
+
+The new process counts as ready when what it registers stops growing: 100 ms after it has everything
+the running worker serves, or 2 seconds when it has less. A function it registers later than that, or
+no longer registers, is not served in the meantime: calls to it are refused, and observers of a call
+to it that is still running do not get that event. Compose names those functions in its output, and
+`engine::workers::handover` answers them in `functions_left_out`. Register every function when the
+worker starts, before any slow work.
+
+An observer moves when the new process registers it with the same options. One it registers with
+other options (another HTTP path, another schedule) is a new observer: it starts first, and the old
+one is removed after it. Under the same stable `id`, the two cannot exist at once: the old one is
+removed as the new one is created.
+
+The new process says which one it is with the `III_ISOLATION` variable that Compose sets for it and
+every SDK reads. If it does not get there (a `scripts.run` that does not pass its environment on, or
+an SDK too old to read it), it is refused the name, and the restart fails.
+
+Use it only for a worker that can run twice for a moment. A worker that listens on a fixed port,
+holds a lock, or keeps its data in a file cannot: `http` and `state` are examples. The worker's
+`pre_run` and `post_run` run while the other process serves. The two processes share one
+[configuration](#configuration-precedence): a worker that applies changes live gets the new values before
+the new process takes over, and the previous ones again if it fails. If they cannot be put back, the
+running worker keeps the configuration its replacement got, and the restart's error says so. Where
+there was no entry, the one the new process was started with stays.
+
+`order` applies to `compose::restart` with a `worker`, and to a worker restarted because its settings
+changed. Compose stops the worker first, and says so in its output, when the worker runs in a VM or
+when the engine does not let it replace a running worker: an engine without
+`engine::workers::handover`, or a listener whose `rbac` does not expose that function. A worker that
+crashed, a restart of the whole project, and an update that changes a package start after the stop.
 
 ### Stopping a project
 
@@ -490,7 +550,8 @@ key boots with that data. See
 ### Restarting one worker
 
 `compose::restart` stops a worker and starts it again. The other workers, its dependencies
-included, keep running. A restart never runs `scripts.build`.
+included, keep running. A restart never runs `scripts.build`. To start the new process before the
+running one stops, see [Restarting a worker without a gap](#restarting-a-worker-without-a-gap).
 
 ```bash
 # Restart one worker.
@@ -1672,7 +1733,7 @@ argument, answers `invocation_failed` with a message that starts `handler error:
 | Worker declaration  | `MISSING_VERSION_FOR_PACKAGE`, `INVALID_BASE_IMAGE`, `BASE_IMAGE_WITHOUT_VM`, `NOT_A_PACKAGE_CONTAINER`, `PRE_RUN_TIMEOUT_WITHOUT_PRE_RUN`, `RESERVED_ENV_OVERRIDE`, `MISSING_ENV_FILE`                                                                                                                                                                                                                                                                                                                                    |
 | Worker resolution   | `MISSING_WORKER_DIRECTORY`, `MISSING_START_COMMAND`, `INVALID_MANIFEST`, `INVALID_WORKER_SPEC`, `WORKER_SOURCE_CHANGED`, `ENGINE_WORKER_IS_BUILTIN`, `INCOMPATIBLE_ENGINE`                                                                                                                                                                                                                                                                                                                                                 |
 | Packages            | `REGISTRY_UNREACHABLE`, `PACKAGE_NOT_RESOLVED`, `PACKAGE_NOT_INSTALLED`, `PACKAGE_DOWNLOAD_FAILED`, `PACKAGE_DIGEST_MISMATCH`, `PACKAGE_ARTIFACT_EMPTY`, `REGISTRY_NAME_REFUSED`, `REGISTRY_AUTH_FAILED`, `REGISTRY_CREDENTIALS_INVALID`, `UNSUPPORTED_PACKAGE_KIND`, `UNSUPPORTED_PLATFORM`, `BUNDLE_NEEDS_A_VM`                                                                                                                                                                                                          |
-| Start and readiness | `SPAWN_FAILED`, `HOOK_SPAWN_FAILED`, `HOOK_FAILED`, `HOOK_TIMEOUT`, `STARTUP_TIMEOUT`, `CHILD_EXITED_BEFORE_REGISTRATION`, `WORKER_IGNORED_NAMESPACE`, `WORKER_NAME_MISMATCH`, `FUNCTIONS_IN_WRONG_NAMESPACE`, `CONTAINER_NAME_TAKEN`, `CONFIG_FETCH_FAILED`, `CONFIG_PUBLISH_FAILED`, `ENGINE_CALL_FAILED`, `PROJECT_DID_NOT_START`                                                                                                                                                                                       |
+| Start and readiness | `SPAWN_FAILED`, `HOOK_SPAWN_FAILED`, `HOOK_FAILED`, `HOOK_TIMEOUT`, `STARTUP_TIMEOUT`, `HANDOVER_NOT_OPEN`, `CHILD_EXITED_BEFORE_REGISTRATION`, `WORKER_IGNORED_NAMESPACE`, `WORKER_NAME_MISMATCH`, `FUNCTIONS_IN_WRONG_NAMESPACE`, `CONTAINER_NAME_TAKEN`, `CONFIG_FETCH_FAILED`, `CONFIG_PUBLISH_FAILED`, `ENGINE_CALL_FAILED`, `PROJECT_DID_NOT_START`                                                                                                                                                                                       |
 | Managed engine      | `ENGINE_SECTION_REQUIRES_MANAGED_START`, `ENGINE_ALREADY_OWNED`, `ENGINE_RESTART_REQUIRED`, `ENGINE_WORKER_IS_INJECTED`, `UNSUPPORTED_ENGINE_WORKER`, `INVALID_ENGINE_WORKER_CONFIG`, `INVALID_MANAGED_ENGINE_URL`, `MANAGED_ENGINE_ENDPOINT_MISMATCH`, `MANAGED_ENGINE_LISTENER_UNAVAILABLE`, `ENGINE_SPAWN_FAILED`, `ENGINE_STARTUP_TIMEOUT`, `ENGINE_EXITED`                                                                                                                                                            |
 | Daemon and project  | `NO_COMPOSE_FILE`, `COMPOSE_FILE_AMBIGUOUS`, `WRONG_DAEMON`, `INVALID_NAMESPACE`, `UNKNOWN_CONTAINER`, `UNKNOWN_PROJECT`, `INVALID_STATE_FILE`, `STATE_DIR_UNAVAILABLE`, `DAEMON_ALREADY_SERVING`, `DAEMON_NAMESPACE_TAKEN`, `IO_ERROR`                                                                                                                                                                                                                                                                                    |
 | VM workers          | `VM_SCRIPTS_MISSING`, `SANDBOX_ADAPTER_NOT_DECLARED`, `SANDBOX_ADAPTER_TOO_OLD`, `SANDBOX_BUILD_UNSUPPORTED`, `SANDBOX_BINARY_UNSUPPORTED`, `SANDBOX_RUN_NOT_A_VM_WORKER`, `SANDBOX_BINARY_WITHOUT_BASE_IMAGE`, `SANDBOX_BUILD_WITHOUT_RUN`, `SANDBOX_RUN_WITHOUT_BUILD`, `SANDBOX_WORKER_MISMATCH`, `SANDBOX_UNSUPPORTED_PLATFORM`, `SANDBOX_CONTRACT_UNSUPPORTED`, `BUILD_INPUT_CHANGED`, `BUILD_FAILED`, `OPERATION_CANCELLED` |

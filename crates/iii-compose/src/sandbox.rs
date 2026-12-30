@@ -3191,7 +3191,10 @@ pub(crate) mod tests {
                         let function = message["function_id"].as_str().unwrap_or_default();
                         if message["type"] != "invokefunction"
                             || (function.starts_with("engine::workers::")
-                                && function != "engine::workers::list")
+                                && !matches!(
+                                    function,
+                                    "engine::workers::list" | "engine::workers::handover"
+                                ))
                         {
                             continue;
                         }
@@ -3294,6 +3297,7 @@ pub(crate) mod tests {
             status: ChildStatus::Failed,
             started_at: 1,
             last_error: Some("container 'vm' was not ready after 60s".into()),
+            update_pending: false,
         };
         for mut records in [
             BTreeMap::from([("vm".to_string(), failed)]),

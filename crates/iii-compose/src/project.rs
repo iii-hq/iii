@@ -1218,6 +1218,13 @@ impl Project {
         for vm in vms.iter().rev() {
             lifecycle::stop_for_up(&ctx, children, &mut state.containers, vm).await;
         }
+        // Until its restart puts another record in its place: cancelled before that, the next add
+        // or update finishes it.
+        for key in restart {
+            if let Some(record) = state.containers.get_mut(key) {
+                record.update_pending = true;
+            }
+        }
         let mut restarted = Vec::with_capacity(restart.len());
         let mut interrupted = false;
         for key in restart.iter().filter(|key| !vms.contains(key)) {
@@ -1402,6 +1409,18 @@ impl Project {
         for vm in &vms {
             inner.restarts.operator_took_control(Some(vm));
         }
+        let running = inner
+            .state
+            .containers
+            .get(key)
+            .map(|record| (record.pid, record.update_pending));
+        // One under a shutdown signal is part of a start, which applies an edit of the adapter:
+        // cancelled before it begins, that edit is still to do.
+        if shutdown.is_some()
+            && let Some(record) = inner.state.containers.get_mut(key)
+        {
+            record.update_pending = true;
+        }
         let mut result = self
             .restart_one_locked(
                 &mut inner,
@@ -1412,10 +1431,21 @@ impl Project {
             )
             .await;
 
-        let ready = result
+        let up = result
             .containers
             .iter()
-            .any(|result| result.container == key && result.state == ChildStatus::Ready);
+            .find(|it| it.container == key && it.state == ChildStatus::Ready);
+        // One whose replacement failed runs as it was, and its VMs with it.
+        let ready = up.is_some_and(|it| it.changed);
+        // A restart somebody asked for leaves no edit undone when it fails.
+        if !ready
+            && shutdown.is_none()
+            && let Some((pid, pending)) = running
+            && let Some(record) = inner.state.containers.get_mut(key)
+            && record.pid == pid
+        {
+            record.update_pending = pending;
+        }
         if ready {
             for vm in &vms {
                 let bounced = self
@@ -1927,7 +1957,8 @@ impl Project {
     /// The containers of `file` that run here on another build than their current one: one made
     /// from a package other than the one locked now (a rebuild an add or update left undone), or
     /// one an add or update rebuilt and did not restart, cancelled or failed
-    /// ([`crate::build_step::rebuilt_unrestarted`]). A retried add or update finishes them (spec
+    /// ([`crate::build_step::rebuilt_unrestarted`]). So is one that still runs because its
+    /// replacement failed ([`Self::kept_running`]). A retried add or update finishes them (spec
     /// 5.3). A build made by `compose::build` or `iii call sandbox::build` is not one: its restart is the
     /// user's (spec 3.3).
     ///
@@ -1939,13 +1970,25 @@ impl Project {
         for (key, container) in &file.containers {
             let reachable = self.is_running(key).await || self.went_down_failing(key).await;
             if reachable
-                && (crate::build_step::rebuilt_unrestarted(&file.path, key)
+                && (self.kept_running(key).await
+                    || crate::build_step::rebuilt_unrestarted(&file.path, key)
                     || crate::build_step::package_changed(&file.path, key, container).await)
             {
                 pending.push(key.clone());
             }
         }
         pending
+    }
+
+    /// Whether container `key` runs as it was because the replacement started beside it failed.
+    async fn kept_running(&self, key: &str) -> bool {
+        self.inner
+            .lock()
+            .await
+            .state
+            .containers
+            .get(key)
+            .is_some_and(|record| record.status == ChildStatus::Ready && record.update_pending)
     }
 
     /// Whether container `key` is recorded `Failed`: down, and not because the operator stopped
@@ -2413,6 +2456,11 @@ mod adapter_restart_tests {
     /// latter declared first but started after the former, beside the plain worker `api`. All of
     /// them are up.
     async fn fixture(policy: &str) -> Fixture {
+        fixture_with(policy, "").await
+    }
+
+    /// [`fixture`], with `adapter` in the declaration of `sb`. No handover completes.
+    async fn fixture_with(policy: &str, adapter: &str) -> Fixture {
         let dir = tempfile::tempdir().unwrap();
         for (worker, text) in [
             ("sb", "name: sandbox-libkrun\nscripts: {start: sh run.sh}\n"),
@@ -2449,14 +2497,18 @@ mod adapter_restart_tests {
                 "startup_timeout: 5s\nstop_timeout: 100ms\ncontainers:\n  \
                  web: {{worker: path://./web, start_after: [vm, sb], {vm}}}\n  \
                  vm: {{worker: path://./vm, start_after: [sb], {vm}}}\n  \
-                 sb: {{worker: path://./sb}}\n  \
+                 sb: {{worker: path://./sb{adapter}}}\n  \
                  api: {{worker: path://./api}}\n"
             ),
         )
         .unwrap();
 
         let root = dir.path().to_path_buf();
-        let (url, _called) = fake_engine_url(move |function, _| match function {
+        let (url, _called) = fake_engine_url(move |function, data| match function {
+            "engine::workers::handover" if data["action"] == "complete" => {
+                json!({ "error": { "code": "HANDOVER_TIMEOUT", "message": "no" } })
+            }
+            "engine::workers::handover" => answered(json!({ "handover_id": "one" })),
             "engine::workers::list" => {
                 let workers = ["sb", "api", "vm", "web"]
                     .into_iter()
@@ -2574,6 +2626,40 @@ mod adapter_restart_tests {
             std::iter::once(result),
         ))
         .unwrap()
+    }
+
+    /// An edit of the adapter that fails to start is left for the next add or update to finish.
+    #[tokio::test]
+    async fn a_failed_adapter_update_is_still_pending() {
+        let fixture =
+            fixture_with("", ", restart: {condition: on-failure, order: start-first}").await;
+        fixture.fail_adapter_starts();
+        let controller = crate::shutdown::ShutdownController::default();
+        let result = fixture
+            .project
+            .restart_one_until_shutdown("sb", "sb-update".into(), controller.signal())
+            .await;
+        let pending = fixture.project.pending_rebuilds(&fixture.file()).await;
+        fixture.project.shutdown().await;
+        assert_eq!(result.status, OpStatus::Failed, "{result:?}");
+        assert_eq!(pending, ["sb"]);
+    }
+
+    /// The replacement of a `start-first` adapter failed: the running one stays, with its VMs.
+    #[tokio::test]
+    async fn an_adapter_that_was_not_replaced_keeps_its_vms() {
+        let fixture =
+            fixture_with("", ", restart: {condition: on-failure, order: start-first}").await;
+        // Its replacement ends before it writes the pid file, which stays the running one's.
+        fixture.fail_adapter_starts();
+        let running = || ["sb", "vm", "web"].map(|worker| fixture.alive(worker));
+        let before = running();
+        let result = fixture.project.restart_one("sb", "restart".into()).await;
+        let after = running();
+        fixture.project.shutdown().await;
+        assert_eq!(result.status, OpStatus::Failed, "{result:?}");
+        assert!(before.iter().all(Option::is_some));
+        assert_eq!(before, after);
     }
 
     #[tokio::test]
@@ -3375,6 +3461,7 @@ mod adapter_restart_tests {
                 status: recorded,
                 started_at: 0,
                 last_error: None,
+                update_pending: false,
             },
         );
         store.save(&state).unwrap();
@@ -3611,6 +3698,7 @@ mod adapter_restart_tests {
                     status,
                     started_at: 0,
                     last_error: None,
+                    update_pending: false,
                 },
             );
             assert_eq!(
@@ -3634,6 +3722,7 @@ mod adapter_restart_tests {
                 status: ChildStatus::Failed,
                 started_at: 0,
                 last_error: None,
+                update_pending: false,
             },
         );
         let down = project.down(Some("own"), "down".into()).await;
