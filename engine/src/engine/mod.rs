@@ -778,6 +778,8 @@ pub struct Engine {
     handovers: Arc<DashMap<(String, String), handover::Handover>>,
     /// The handovers that moved their name, so that a lost answer can be told apart.
     completed_handovers: Arc<dashmap::DashSet<String>>,
+    /// The connections a handover replaced: one that reconnects is replaced still.
+    replaced_workers: Arc<std::sync::Mutex<std::collections::VecDeque<Uuid>>>,
     /// Namespace resolution state per WS connection, seeded by
     /// `begin_namespace_resolution` when the connection is accepted and dropped
     /// by `cleanup_worker`. A connection with no entry here (in-process
@@ -826,6 +828,7 @@ crate::thread_safe::thread_safe!(Engine {
     worker_names_released,
     handovers,
     completed_handovers,
+    replaced_workers,
     namespace_states,
     namespace_grace_tasks,
     active_scope,
@@ -1077,6 +1080,7 @@ impl Engine {
             worker_names_released: Arc::new(tokio::sync::Notify::new()),
             handovers: Arc::new(DashMap::new()),
             completed_handovers: Default::default(),
+            replaced_workers: Default::default(),
             namespace_states: Arc::new(DashMap::new()),
             namespace_grace_tasks: Arc::new(DashMap::new()),
             active_scope,
@@ -4445,6 +4449,7 @@ impl Engine {
                         (publication_guard, external_ids, regular_ids);
                     let _mutation = request.gate.mutation.lock().unwrap();
                     claim()?;
+                    worker.note_refused(&reg_id, None);
 
                     self.service_registry
                         .register_service_from_function_id(&namespace, &reg_id);
@@ -4631,6 +4636,14 @@ impl Engine {
                 };
                 if prev == worker.id {
                     return Ok(());
+                }
+                // A replaced worker stays one across its connections. Ids are public, so this
+                // is taken on its word: claiming it only costs the claimant its name.
+                if self.was_replaced(&prev) {
+                    worker
+                        .replaced
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    self.remember_replaced(worker.id);
                 }
                 let Some(old) = self.worker_registry.get_worker(&prev) else {
                     // The previous connection is already torn down; its
@@ -5998,6 +6011,11 @@ impl Engine {
             name: worker_name.to_string(),
             owner_worker_id: owner,
         };
+        if let Some(worker) = self.worker_registry.get_worker(&worker_id)
+            && worker.replaced.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(refused(String::new()));
+        }
         let mut replacing = false;
         let mut logged = false;
         loop {
@@ -6199,6 +6217,10 @@ impl Engine {
         conflict: NamespaceConflict,
         publication_id: Option<Uuid>,
     ) {
+        let owner = Uuid::parse_str(&conflict.owner_worker_id)
+            .ok()
+            .and_then(|owner| self.worker_registry.get_worker_name(&owner));
+        worker.note_refused(&conflict.name, Some(owner));
         self.send_msg(
             worker,
             Message::RegistrationRejected {
