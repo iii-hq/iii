@@ -1,7 +1,8 @@
 //! The engine functions that act on the connection that calls them
 //! (`engine::workers::register`, `engine::channels::create`) or that look at who calls them
-//! (`engine::observers::dispose`, `engine::fx::clear-breach`) are for a call: a queued job is a call
-//! of the queue worker. Over real WebSockets, with a worker that provides `engine::queue::enqueue`.
+//! (`engine::observers::dispose`, `engine::fx::clear-breach`, `engine::workers::handover`) are for a
+//! call: a queued job is a call of the queue worker. Over real WebSockets, with a worker that
+//! provides `engine::queue::enqueue`.
 
 mod observe_support;
 
@@ -11,11 +12,12 @@ use observe_support::{Client, Setup, TestEngine, registered, spawn, unrestricted
 use serde_json::{Value, json};
 
 const PROVIDER: &str = "engine::queue::enqueue";
-const BY_CALLER: [&str; 4] = [
+const BY_CALLER: [&str; 5] = [
     "engine::workers::register",
     "engine::channels::create",
     "engine::observers::dispose",
     "engine::fx::clear-breach",
+    "engine::workers::handover",
 ];
 
 /// An engine with a queue worker, and a client on a listener with `rbac` and on one without.
@@ -167,12 +169,12 @@ async fn an_observer_does_not_queue_it_either() {
         for function in BY_CALLER {
             fire(&mut queue, &mut client, &source, job(function, json!({}))).await;
         }
-        refused_activations(&mut queue, &id, 4).await;
+        refused_activations(&mut queue, &id, BY_CALLER.len() as u64).await;
         // The engine does not read the names of an event as deep as this one.
         let deep = (0..70).fold(json!({}), |inner, _| json!({ "in": inner }));
         let data = job(BY_CALLER[0], deep);
         fire(&mut queue, &mut client, &source, data).await;
-        refused_activations(&mut queue, &id, 5).await;
+        refused_activations(&mut queue, &id, BY_CALLER.len() as u64 + 1).await;
 
         // The host of the source gives the job.
         let through = json!({ "activation": { "observer_id": id } });

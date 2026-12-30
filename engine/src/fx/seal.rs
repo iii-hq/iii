@@ -740,7 +740,7 @@ pub(crate) fn goes_by_caller(function_id: &str) -> bool {
     uses_own_connection(function_id)
         || matches!(
             function_id,
-            "engine::observers::dispose" | "engine::fx::clear-breach"
+            "engine::observers::dispose" | "engine::fx::clear-breach" | "engine::workers::handover"
         )
 }
 

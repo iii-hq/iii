@@ -785,12 +785,12 @@ drops the result. For `Enqueue` the engine hands the invocation to the queue wor
 it and invokes the target function according to the queue's retry policy.
 
 A job is a call of the queue worker. `engine::workers::register`, `engine::channels::create`,
-`engine::observers::dispose` and `engine::fx::clear-breach` go by who calls them, so a job cannot
-name them: the engine refuses it with `FORBIDDEN`. This applies to the `enqueue` action, to a direct
-call of `engine::queue::enqueue`, and to an observer with that target. The engine also refuses a job
-that it cannot read: one that is not an object, and one of these functions, or of
-`engine::queue::enqueue`, with a `namespace` that is blank or not a string. An observer does not
-deliver an event that is too large or too deep to read as a job.
+`engine::observers::dispose`, `engine::fx::clear-breach` and `engine::workers::handover` go by who
+calls them, so a job cannot name them: the engine refuses it with `FORBIDDEN`. This applies to the
+`enqueue` action, to a direct call of `engine::queue::enqueue`, and to an observer with that target.
+The engine also refuses a job that it cannot read: one that is not an object, and one of these
+functions, or of `engine::queue::enqueue`, with a `namespace` that is blank or not a string. An
+observer does not deliver an event that is too large or too deep to read as a job.
 
 ## Observe messages
 

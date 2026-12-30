@@ -127,7 +127,7 @@ fn refusals(engine: &Engine) -> Vec<Refused> {
 }
 
 /// The ids by which a worker could change its VM, the check, or another worker.
-const CONTROL: [&str; 14] = [
+const CONTROL: [&str; 15] = [
     "sandbox::create",
     "sandbox::exec",
     "sandbox::list",
@@ -138,6 +138,7 @@ const CONTROL: [&str; 14] = [
     "engine::calls::set",
     "engine::calls::events",
     "engine::fx::clear-breach",
+    "engine::workers::handover",
     "configuration::list",
     "configuration::migrate",
     "engine::traces::list",
