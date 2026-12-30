@@ -2843,6 +2843,9 @@ impl Daemon {
         // Spec 5.3: what changed package is rebuilt while it still runs. A build that fails leaves
         // the project running as it is, on its old builds: the restart below would stop it.
         if let Some(project) = self.loaded_project(path).await {
+            let gone = compose.containers.keys();
+            let gone = gone.filter(|key| !current.containers.contains_key(*key));
+            project.drop_after_rebuilds(gone.cloned()).await;
             let rebuilt = Box::pin(self.rebuild_changed_packages(
                 &project,
                 &current,
@@ -3359,8 +3362,9 @@ impl Daemon {
     /// not run what the file says: after an edit by hand, or after a rebuild that failed or was
     /// cancelled ([`Project::pending_rebuilds`]). They are rebuilt when their package changed, then
     /// restarted: an update restarts them once every rebuild succeeded, an add those whose rebuild
-    /// did. A worker that a failed rebuild left down starts too. `None` when nothing is left to
-    /// finish. The caller holds the mutation lock.
+    /// did. A worker that a failed rebuild left down starts too. Then the dependencies end that the
+    /// failed update took out of the file. `None` when nothing is left to finish. The caller holds
+    /// the mutation lock.
     #[allow(clippy::too_many_arguments)]
     async fn finish_pending_rebuilds(
         &self,
@@ -3432,9 +3436,10 @@ impl Daemon {
             crate::sandbox::validate_scripts(&current)?;
             let keep = project.left_alone(&current, &pending).await;
             crate::lifecycle::materialize_packages(path, &package_cache, &lock, &keep).await?;
-            lock.write_if_changed()
+            lock.write_if_changed()?;
+            Ok(lock)
         });
-        prepared.await??;
+        let lock = prepared.await??;
         if pending.is_empty() {
             return Ok(None);
         }
@@ -3463,6 +3468,7 @@ impl Daemon {
                 unbuilt.iter(),
             )));
         }
+        let declared = current.clone();
         let (restarted, up, interrupted) =
             Box::pin(project.reconcile_file(current, &restart, operation_id.to_string())).await;
         if interrupted {
@@ -3470,15 +3476,25 @@ impl Daemon {
                 operation_id: operation_id.to_string(),
             });
         }
-        let status = if !unbuilt.is_empty()
-            || up.status == OpStatus::Failed
-            || restarted
-                .iter()
-                .any(|result| result.status == OpStatus::Failed)
-        {
-            OpStatus::Failed
-        } else {
-            OpStatus::Ok
+        let mut results = unbuilt;
+        results.extend(restarted);
+        results.push(up);
+        let failed =
+            |results: &[OpResult]| results.iter().any(|one| one.status == OpStatus::Failed);
+        let dropped = project.dropped(&declared).await;
+        // A worker that still runs its old build can need them.
+        let all_rebuilt = project.pending_rebuilds(&declared).await.is_empty();
+        if all_rebuilt && !dropped.is_empty() && !failed(&results) {
+            let id = format!("{operation_id}-dropped");
+            let ended = project.reconcile_removals(declared.clone(), &dropped, id, false);
+            let (stopped, up) = Box::pin(ended).await;
+            self.prune_removed(path, &declared, &lock).await;
+            results.extend(stopped);
+            results.push(up);
+        }
+        let status = match failed(&results) {
+            true => OpStatus::Failed,
+            false => OpStatus::Ok,
         };
         Ok(Some(MutationOutcome::from_operations(
             status,
@@ -3486,10 +3502,7 @@ impl Daemon {
             primary,
             Some(requested),
             version,
-            unbuilt
-                .iter()
-                .chain(restarted.iter())
-                .chain(std::iter::once(&up)),
+            results.iter(),
         )))
     }
 
@@ -8871,6 +8884,89 @@ containers:
         };
         let cache = cache.path().to_path_buf();
         Box::pin(crate::state::TEST_PACKAGE_CACHE.scope(cache, calls)).await;
+    }
+
+    /// An update of `web` takes its dependency `y` out of the file, and its rebuild fails. The
+    /// retry ends `y` too, but not `job`, which a person took out meanwhile. With `back`, a person
+    /// also put `y` back and took it out again: then `y` waits for the next `compose::up` as well.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_retried_update_ends_the_dependency_that_it_took_out() {
+        for back in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().to_path_buf();
+            let cache = tempfile::tempdir().unwrap();
+            let calls = async {
+                let (server, path, daemon, _) =
+                    running_package_project(&root, &["web", "job", "y"]).await;
+                let calls = async {
+                    let lock_path = crate::lockfile::lock_path(&path);
+                    let lock = std::fs::read_to_string(&lock_path).unwrap();
+                    std::fs::write(
+                        &lock_path,
+                        format!("{lock}graphs:\n  web:\n  - web\n  - y\n"),
+                    )
+                    .unwrap();
+                    edit_text(&path, "  y:\n", "  # added by compose::add\n  y:\n");
+                    let runs = |key: &str| crate::process::is_running(pid_of(&root, key));
+                    // The entry of the last worker in the file, taken out by hand.
+                    let take_out = |key: &str| {
+                        let text = std::fs::read_to_string(&path).unwrap();
+                        let entry = text.find(&format!("  {key}:\n")).unwrap();
+                        std::fs::write(&path, &text[..entry]).unwrap();
+                        text[entry..].to_string()
+                    };
+                    let y = std::fs::read_to_string(&path).unwrap();
+                    let y = y[y.find("  y:\n").unwrap()..].to_string();
+
+                    std::fs::write(root.join("fail-web"), "").unwrap();
+                    let failed = operate(&daemon, &path, "update web", "0.2.0")
+                        .await
+                        .unwrap();
+                    assert_eq!(failed["status"], "failed", "{failed}");
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    assert!(!text.contains("  y:\n") && runs("y"), "{text}");
+                    // `web` runs its old build, which needs `y`: a call for `job` ends neither.
+                    let web = pid_of(&root, "web");
+                    for operation in ["update job", "add job"] {
+                        let label = operation.replace(' ', "-");
+                        let edited = format!("{text}    environment: {{LABEL: {label}}}\n");
+                        std::fs::write(&path, edited).unwrap();
+                        let done = operate(&daemon, &path, operation, "0.1.0").await.unwrap();
+                        assert_eq!(done["status"], "ok", "{operation}: {done}");
+                        assert_eq!(label_of(&root, "job"), label);
+                        assert!(runs("y"), "{operation} ended y: {done}");
+                        assert_eq!(pid_of(&root, "web"), web, "{operation}");
+                    }
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    std::fs::remove_file(root.join("fail-web")).unwrap();
+
+                    if back {
+                        std::fs::write(&path, format!("{text}{y}")).unwrap();
+                        let up = operate(&daemon, &path, "up job", "0.2.0").await.unwrap();
+                        assert_eq!(up["status"], "ok", "{up}");
+                        take_out("y");
+                    }
+                    take_out("job");
+                    let retry = operate(&daemon, &path, "update web", "0.2.0")
+                        .await
+                        .unwrap();
+                    assert_eq!(retry["status"], "ok", "{retry}");
+                    assert_eq!(ran(&root).0, "0.2.0");
+                    assert_eq!((runs("y"), runs("job")), (back, true), "{retry}");
+                    assert_eq!(root.join(".iii/workers/y").exists(), back);
+                    let up = operate(&daemon, &path, "up", "0.2.0").await.unwrap();
+                    assert_eq!(up["status"], "ok", "{up}");
+                    assert_eq!((runs("y"), runs("job"), runs("web")), (false, false, true));
+                };
+                crate::registry::TEST_REGISTRY
+                    .scope(server.uri(), calls)
+                    .await;
+                daemon.shutdown().await;
+            };
+            let cache = cache.path().to_path_buf();
+            Box::pin(crate::state::TEST_PACKAGE_CACHE.scope(cache, calls)).await;
+        }
     }
 
     /// An edit of the version of `web`, then a `compose::restart` of `job`, which locks that

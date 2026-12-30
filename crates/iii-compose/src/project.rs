@@ -224,6 +224,8 @@ struct Inner {
     children: Children,
     state: DaemonState,
     restarts: RestartBookkeeping,
+    /// The workers that an update took out of the file and that run until its rebuilds succeed.
+    dropped: std::collections::BTreeSet<String>,
 }
 
 /// The `up` that [`Project::reconcile_locked`] runs after its restarts.
@@ -398,6 +400,7 @@ impl Project {
                 children: BTreeMap::new(),
                 state,
                 restarts: RestartBookkeeping::default(),
+                dropped: Default::default(),
             }),
         });
 
@@ -1663,7 +1666,7 @@ impl Project {
             )),
             None => signal,
         };
-        self.leave_alone(&inner, &mut file, restart).await;
+        self.leave_alone(&mut inner, &mut file, restart).await;
         let up = UpAfter::Except {
             operation_id: format!("{operation_id}-up"),
             skip: self.keep_undeclared(&mut file, &[]).await,
@@ -1715,7 +1718,11 @@ impl Project {
     /// Makes `file`, which a call that restarts `restart` read, the one to hold after it: those of
     /// [`Self::left_alone`] that run something else keep their declaration. A dependency that left
     /// the file leaves those workers too. The engine that runs keeps its section.
-    async fn leave_alone(&self, inner: &Inner, file: &mut ComposeFile, restart: &[String]) {
+    async fn leave_alone(&self, inner: &mut Inner, file: &mut ComposeFile, restart: &[String]) {
+        // Declared again: if it leaves the file once more, that is another edit.
+        inner
+            .dropped
+            .retain(|key| !file.containers.contains_key(key));
         let left = self.left_alone_locked(inner, file, restart).await;
         let held = self.file.read().await;
         file.engine.clone_from(&held.engine);
@@ -1733,8 +1740,8 @@ impl Project {
 
     /// Holds `file`, for a call that restarts nothing and starts workers that do not run.
     pub(crate) async fn hold(&self, mut file: ComposeFile) {
-        let inner = self.inner.lock().await;
-        self.leave_alone(&inner, &mut file, &[]).await;
+        let mut inner = self.inner.lock().await;
+        self.leave_alone(&mut inner, &mut file, &[]).await;
         self.keep_undeclared(&mut file, &[]).await;
         *self.file.write().await = file;
     }
@@ -1756,6 +1763,23 @@ impl Project {
                 fx.trusted_authors.clone_from(&file.fx.trusted_authors);
             }
         }
+    }
+
+    /// An update took `keys` out of the file: they end once its rebuilds succeed, in this call or
+    /// in a retry of it. One that a person took out waits for the next `compose::up`.
+    pub(crate) async fn drop_after_rebuilds(&self, keys: impl IntoIterator<Item = String>) {
+        self.inner.lock().await.dropped.extend(keys);
+    }
+
+    /// What is left of [`Self::drop_after_rebuilds`] and `file` does not declare, dependents first.
+    pub(crate) async fn dropped(&self, file: &ComposeFile) -> Vec<String> {
+        let inner = self.inner.lock().await;
+        let held = self.file.read().await;
+        let waiting = inner.dropped.iter().filter(|key| {
+            held.containers.contains_key(*key) && !file.containers.contains_key(*key)
+        });
+        let waiting = waiting.map(String::as_str).collect();
+        crate::daemon::removal_order(&held, &waiting).unwrap_or_default()
     }
 
     /// The containers of the file this project holds.
@@ -1819,7 +1843,7 @@ impl Project {
         let mut inner = shutdown.run(self.inner.lock()).await?;
         let mut edit = self.edit_locked(&inner, &declared, target).await;
         edit.restart.retain(|key| !held_back.contains(key));
-        self.leave_alone(&inner, &mut declared, &edit.touched())
+        self.leave_alone(&mut inner, &mut declared, &edit.touched())
             .await;
         if edit.is_empty() {
             // Nothing a running worker runs changed: what only the file holds, such as
@@ -1952,6 +1976,7 @@ impl Project {
             children,
             state,
             restarts,
+            ..
         } = inner;
         let file = self.file.read().await;
         let ctx = LifecycleCtx {
@@ -2326,12 +2351,13 @@ impl Project {
         let mut inner = self.inner.lock().await;
         inner.restarts.operator_took_control(None);
         let vms = self.vms_hosted_by_any(&inner, removed).await;
-        self.leave_alone(&inner, &mut file, removed).await;
+        self.leave_alone(&mut inner, &mut file, removed).await;
         let skip = self.keep_undeclared(&mut file, removed).await;
         let Inner {
             children,
             state,
             restarts,
+            ..
         } = &mut *inner;
 
         let stopped = {
