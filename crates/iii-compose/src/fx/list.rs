@@ -1944,7 +1944,7 @@ mod tests {
         assert!(not_reached(&handler, None).is_empty());
     }
 
-    // ---- interface.json in the plan format
+    // ---- interface.json in its written format
 
     /// Worker `a`: `a::f` writes and calls `b::g`; `a::h` calls `a::f`, an
     /// engine function, a function with no file, one with no effects, and one

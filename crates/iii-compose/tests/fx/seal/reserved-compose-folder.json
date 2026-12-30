@@ -1,5 +1,5 @@
 {
-  "about": "A project under /var cannot seal a relative grant (decision B2).",
+  "about": "A project under /var cannot seal a relative grant.",
   "interface": {
     "worker": "w",
     "functions": [

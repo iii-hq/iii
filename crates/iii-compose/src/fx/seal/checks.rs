@@ -4,7 +4,7 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
-//! What a compiled seal must also pass before a sealed start (R7 task 6): the mount sets and
+//! What a compiled seal must also pass before a sealed start: the mount sets and
 //! network limits the adapter takes, and the operator plane, which no seal grants. A value of
 //! the seal can come from a secret: a refusal names no path, and no host or port, except the
 //! operator plane refusal. That one names the host and port of each destination it refuses,

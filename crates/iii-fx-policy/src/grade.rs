@@ -28,7 +28,7 @@ pub enum EarnedGrade {
     Enforced = 4,
 }
 
-/// The grades a file can state (earned-effects.md `FileGrade`).
+/// The grades a file can state.
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
 enum FileGrade {

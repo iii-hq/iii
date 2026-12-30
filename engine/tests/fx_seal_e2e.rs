@@ -511,7 +511,7 @@ async fn a_sealed_guest_expands_only_the_operators_references() {
     control.shutdown_async().await;
 }
 
-/// iii fx (owner decision "open with rules"): a sealed guest writes its own entry, as
+/// iii fx: a sealed guest writes its own entry, as
 /// `storage::saveBucket` does (a raw read, then the whole value back with the operator's
 /// references), and never another entry, a `${VAR}` reference the operator does not write, or
 /// through `register` or `migrate`. A write that races the operator's keeps one whole value,

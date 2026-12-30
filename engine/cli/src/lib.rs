@@ -885,7 +885,7 @@ mod tests {
         }
     }
 
-    /// "trigger" appears in the CLI's help only as an alias of `call` (F4):
+    /// "trigger" appears in the CLI's help only as an alias of `call`:
     /// no command's about text and no argument's help uses the word.
     #[test]
     fn help_text_says_trigger_only_as_an_alias() {

@@ -401,7 +401,7 @@ pub struct ContainerFx {
     pub stale: FxStale,
     tiers: Vec<NamedTier>,
     /// `fx.sealed`: the worker runs only behind a sealed sandbox boundary, never on the host or
-    /// unsealed (R7). A worker's own key; `false` when absent.
+    /// unsealed. A worker's own key; `false` when absent.
     pub sealed: bool,
 }
 
@@ -2021,7 +2021,7 @@ containers:
         assert_eq!(file.containers["api"].fx.stale, FxStale::Refuse);
     }
 
-    /// iii fx: `fx.sealed` is a worker's own key (R7 task 6), `false` when absent.
+    /// iii fx: `fx.sealed` is a worker's own key, `false` when absent.
     #[test]
     fn fx_sealed_is_per_container_and_defaults_to_false() {
         let file = ComposeFile::parse(

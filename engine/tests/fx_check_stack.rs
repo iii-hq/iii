@@ -8,8 +8,8 @@
 //! engine with the record of calls, the client of the check, the record read
 //! page by page, a mock, a call through an observer, a refused client, and the
 //! cleanup on `close`, on a cancel and on a panic. It also pins what the
-//! engine answers the check for a private function's info (R13) and for the
-//! configuration of an id that nobody registered (R14).
+//! engine answers the check for a private function's info and for the
+//! configuration of an id that nobody registered.
 //!
 //! The tests with a VM are ignored. They need `/dev/kvm` (or HVF) and
 //! `III_FX_SANDBOX_ADAPTER`, a build of `sandbox-libkrun` with
@@ -261,7 +261,7 @@ fn the_stack_records_calls_mocks_and_deliveries() {
         );
         reader.during(Some("probe::save"));
 
-        // R13: the engine gives the check the detail of a private function.
+        // The engine gives the check the detail of a private function.
         let info = stack
             .call(
                 "engine::functions::info",
@@ -309,7 +309,7 @@ fn the_stack_records_calls_mocks_and_deliveries() {
             }]
         );
         // The record has the call of the check, and the engine-hosted call
-        // that `calls_of` leaves out (R3).
+        // that `calls_of` leaves out.
         assert!(
             calls
                 .iter()
@@ -471,7 +471,7 @@ fn the_stack_records_calls_mocks_and_deliveries() {
                 .is_err()
         );
 
-        // R14: the configuration of an id that nobody registered. In memory
+        // The configuration of an id that nobody registered. In memory
         // (`flush: false`, as compose and the demo give it) it is kept, and
         // `configuration::get` gives it back.
         let set = stack

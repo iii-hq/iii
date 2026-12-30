@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-# The Rust SDK of the prototype: the branch `demo/earned-effects` of iii-hq/iii.
+# The Rust SDK of a prototype branch of iii-hq/iii.
 # The test builds the worker with the SDK of the iii checkout that it uses.
 iii-sdk = { git = "https://github.com/iii-hq/iii", branch = "demo/earned-effects" }
 schemars = "0.8"

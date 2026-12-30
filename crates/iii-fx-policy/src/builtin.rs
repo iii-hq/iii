@@ -1,4 +1,4 @@
-//! The two tiers that iii ships (earned-effects.md section 16).
+//! The two tiers that iii ships.
 //!
 //! `read-only` allows reads of any worker at `declared` or above. `enforced` allows
 //! everything at `enforced`: only a chain whose every function is `confirmed`,

@@ -108,7 +108,7 @@
       }
     },
     {
-      "name": "a file in the plan format: `source`, `build` and `errors` are not sent; each function sends only its list, its grade and its laws, `from` items as they are",
+      "name": "a written `interface.json` file: `source`, `build` and `errors` are not sent; each function sends only its list, its grade and its laws, `from` items as they are",
       "files": {
         "stock/iii.worker.yaml": "name: stock\nlanguage: rust\nbuild:\n  features: [supplier]\n",
         "stock/interface.json": {

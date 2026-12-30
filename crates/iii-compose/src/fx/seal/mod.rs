@@ -4,7 +4,7 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
-//! The seal of a worker (spec section 18): the network destinations and the files and folders
+//! The seal of a worker: the network destinations and the files and folders
 //! that a sealed worker may reach, compiled from its `interface.json` and the values it runs
 //! with. [`compile`] is a pure function: no file, process, clock or network. The caller reads
 //! the file, the container env and the execution configuration; the same input gives the same
@@ -91,7 +91,7 @@ pub enum InterfaceSource<'a> {
     Unreadable,
 }
 
-/// How the file relates to what the worker runs (spec section 13).
+/// How the file relates to what the worker runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Provenance {
     /// A path worker whose file is as new as its source.
@@ -601,7 +601,7 @@ fn at_each_entry(
 }
 
 /// Whether the author of a worker may place a file or folder grant, by the trust of the
-/// operator and who chose the path (spec section 18, narrowed by owner decision): a trusted
+/// operator and who chose the path: a trusted
 /// author may; an author that is not trusted only through a value the operator set in the
 /// container env or the configuration, never through a fixed path or a default of its own.
 fn author_may_place(ceiling: Ceiling, origin: Origin) -> bool {
@@ -632,7 +632,7 @@ fn grant_path(
     Ok(host_path)
 }
 
-/// A worker with no `interface.json` (spec section 18): the engine, each value of the
+/// A worker with no `interface.json`: the engine, each value of the
 /// container env that is an address, and the library. Compose's own names are not read.
 fn no_interface(input: &SealInput<'_>, base: &Base) -> CompiledSeal {
     let mut network = engine_only(input.engine);

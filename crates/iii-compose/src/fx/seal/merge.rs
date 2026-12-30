@@ -97,7 +97,7 @@ pub(super) fn mounts(
                 grant.wants.iter().filter(|want| want.writable),
                 DiagnosticCode::NestedModeConflict,
             ),
-            // The folder covers it: a file named at run time inside it (spec section 18).
+            // The folder covers it: a file named at run time inside it.
             Some(_) => {}
         }
     }
@@ -125,7 +125,7 @@ pub(super) fn mounts(
             read_only: !grant.writable,
         });
     }
-    // The library is read-only in every sandbox, a sealed one's too (spec section 7).
+    // The library is read-only in every sandbox, a sealed one's too.
     out.extend(library.iter().map(|mount| SealMount {
         host_path: mount.host_path.clone(),
         guest_path: mount.guest_path.clone(),

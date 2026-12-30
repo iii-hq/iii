@@ -52,9 +52,9 @@
 //! verify  `verify=true`: the compare with the file, `fx.stale`, the relink with no run
 //! ```
 //!
-//! The function: the request, the folder of the worker (D5), one check of a
-//! folder at a time, the operation of the daemon (D7), and `interface.json`
-//! in the plan format: an ERROR makes its function `unknown`, and the check
+//! The function: the request, the folder of the worker, one check of a
+//! folder at a time, the operation of the daemon, and `interface.json`
+//! in its format: an ERROR makes its function `unknown`, and the check
 //! writes the file and answers with its `errors`. With `verify=true` it
 //! writes nothing: it compares its bytes with the file (see [`verify`]).
 
@@ -637,7 +637,7 @@ pub(crate) fn decode_request<T: serde::de::DeserializeOwned>(
     crate::request::decode(function_id, input).map_err(|message| FxError::bad(message).to_remote())
 }
 
-/// The compose file of the daemon (D5), unless the request names one (`file`).
+/// The compose file of the daemon, unless the request names one (`file`).
 pub(crate) async fn place_of(daemon: &Daemon, file: Option<&str>) -> Result<Place, FxError> {
     let working = std::env::current_dir()
         .map_err(|error| FxError::bad(format!("the working folder of the daemon: {error}")))?;

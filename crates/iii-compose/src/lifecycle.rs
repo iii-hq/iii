@@ -2567,7 +2567,7 @@ async fn after_failed_sealed_start(
     }
 }
 
-/// iii fx: the sealed run of container `key` (R7 task 6), after its build, `pre_run` and the
+/// iii fx: the sealed run of container `key`, after its build, `pre_run` and the
 /// compare: the seal, its checks, then [`SealedRun::start`](crate::fx::seal::run::SealedRun).
 /// A refusal leaves nothing running, except an unknown boot that the adapter's lease ends.
 /// Boxed here, so no start of an unsealed worker holds its frame.
@@ -5419,7 +5419,7 @@ containers:
     }
 
     /// iii fx: a sealed start whose readiness fails, or that a stop interrupts, revokes its seal
-    /// as failed, not as stopped (R19).
+    /// as failed, not as stopped.
     #[tokio::test]
     async fn a_sealed_start_that_does_not_finish_revokes_failed() {
         use crate::fx::seal::run::tests::{Fake, revoke_reasons, started};

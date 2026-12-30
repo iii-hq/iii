@@ -2185,7 +2185,7 @@ pub struct CallParts {
     /// once each. Not in `calls`: see [`super::run_mocks`].
     pub loose: Vec<String>,
     /// Its calls to a function that no worker registered, and that no mock answered:
-    /// a function the engine hosts, or nobody's. Not in `calls` (R3); the seal warning
+    /// a function the engine hosts, or nobody's. Not in `calls`; the seal warning
     /// reads them (see [`super::sealed_calls`]).
     pub engine: Vec<EngineCall>,
 }
@@ -2194,7 +2194,7 @@ pub struct CallParts {
 /// any name. A call to a function the
 /// engine hosts (`configuration::get`, `engine::*`) is not a call to another
 /// worker: only a function a worker registered, or one that a mock answered,
-/// stays in `calls` (R3). The others go to `engine`, also one of [`CHECK_MOCKED_FUNCTIONS`] that a
+/// stays in `calls`. The others go to `engine`, also one of [`CHECK_MOCKED_FUNCTIONS`] that a
 /// mock answered. An observer calls for the worker that made it, whoever sends the call: the
 /// engine, or the worker of the observed function.
 pub fn calls_of(
@@ -2460,7 +2460,7 @@ mod tests {
                   "function_id": "orders::create", "payload": { "sku": "A-1" },
                   "invocation_id": "11111111-1111-1111-1111-111111111111",
                   "caller": { "worker": "iii-fx-check", "proof": "check-token" } },
-                // Engine-hosted functions: out of the calls (R3), kept for the seal warning.
+                // Engine-hosted functions: out of the calls, kept for the seal warning.
                 { "kind": "call", "at_ms": 6, "namespace": "default",
                   "function_id": "configuration::get", "host": "engine",
                   "payload": { "id": "orders" },

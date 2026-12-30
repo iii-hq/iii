@@ -2991,7 +2991,7 @@ mod tests {
         assert_eq!(answer, json!({ "daemon_pid": 1 }));
     }
 
-    /// F24: during a long `up` the call timed out at its 10 s read deadline, or at a shorter one
+    /// During a long `up` the call timed out at its 10 s read deadline, or at a shorter one
     /// of its caller, and said nothing. It now answers PROJECT_BUSY with details, well before.
     #[tokio::test]
     async fn status_answers_project_busy_while_a_lifecycle_operation_holds_the_project() {
