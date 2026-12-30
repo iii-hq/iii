@@ -5,6 +5,7 @@ signature convention (metadata is forwarded only when the handler accepts
 it -- 1-arg handlers keep working), and the outbound ``call`` API.
 """
 
+import importlib
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -37,13 +38,13 @@ def client(monkeypatch):
 
 def _reset_otel_singletons():
     """Reset OTel global provider singletons so tests stay isolated."""
-    try:
-        import opentelemetry._logs._internal as _li
-
-        _li._LOGGER_PROVIDER = None
-        _li._LOGGER_PROVIDER_SET_ONCE._done = False
-    except Exception:
-        pass
+    for module in ("opentelemetry.logs._internal", "opentelemetry._logs._internal"):
+        try:
+            _li = importlib.import_module(module)
+            _li._LOGGER_PROVIDER = None
+            _li._LOGGER_PROVIDER_SET_ONCE._done = False
+        except Exception:
+            pass
     try:
         import opentelemetry.trace._internal as _ti
 
