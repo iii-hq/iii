@@ -1834,6 +1834,7 @@ pub fn build_list(runs: &Runs) -> (Obj, Vec<Fault>, Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::super::shared::{Shown, Use};
+    use super::super::testing::obj;
     use super::*;
 
     /// The list of a check with one run.
@@ -1846,14 +1847,6 @@ mod tests {
         let file = obj(r#"{"worker": "a", "functions": [
             {"id": "a::f", "effects": []}, {"id": "a::f", "effects": []}]}"#);
         assert!(relink(&file, &IndexMap::new(), false).is_none());
-    }
-
-    fn obj(text: &str) -> Obj {
-        serde_json::from_str::<Json>(text)
-            .expect("JSON")
-            .as_obj()
-            .cloned()
-            .expect("an object")
     }
 
     fn text(effects: &[Obj]) -> Vec<String> {

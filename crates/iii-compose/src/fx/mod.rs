@@ -105,6 +105,8 @@ pub mod stack;
 pub mod start;
 pub mod take;
 pub mod target;
+#[cfg(test)]
+mod testing;
 pub mod tiers;
 pub mod trust;
 pub mod verify;

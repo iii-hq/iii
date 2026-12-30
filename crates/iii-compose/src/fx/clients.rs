@@ -425,31 +425,11 @@ pub fn files(library: &Library) -> Result<(Gate, Vec<(PathBuf, String)>), FxErro
 
 #[cfg(test)]
 mod tests {
+    use super::super::testing::Tree;
     use super::*;
 
-    struct Tree(tempfile::TempDir);
-
-    impl Tree {
-        fn new() -> Self {
-            Tree(tempfile::tempdir().expect("a temp folder"))
-        }
-
-        fn path(&self, relative: &str) -> PathBuf {
-            fs::canonicalize(self.0.path())
-                .expect("canonical")
-                .join(relative)
-        }
-
-        fn write(&self, relative: &str, text: &str) -> &Self {
-            let path = self.path(relative);
-            fs::create_dir_all(path.parent().expect("a parent")).expect("mkdir");
-            fs::write(path, text).expect("write");
-            self
-        }
-
-        fn compose(&self) -> ComposeFile {
-            ComposeFile::load(self.path("worker-compose.yaml")).expect("a compose file")
-        }
+    fn compose(tree: &Tree) -> ComposeFile {
+        ComposeFile::load(tree.path("worker-compose.yaml")).expect("a compose file")
     }
 
     fn sha(text: &str) -> String {
@@ -488,7 +468,7 @@ mod tests {
     #[test]
     fn the_library_has_each_container_with_an_interface() {
         let tree = project();
-        let library = library_of(&tree.compose()).expect("a library");
+        let library = library_of(&compose(&tree)).expect("a library");
         assert_eq!(library.folder, tree.path("worker-clients"));
         let workers: Vec<(&str, PathBuf)> = library
             .workers
@@ -505,7 +485,7 @@ mod tests {
         assert_eq!(library.workers[0].sha256, sha(STATE));
         // No folder: no library.
         fs::remove_dir_all(tree.path("worker-clients")).expect("remove");
-        assert!(library_of(&tree.compose()).is_none());
+        assert!(library_of(&compose(&tree)).is_none());
     }
 
     #[test]
@@ -515,7 +495,7 @@ mod tests {
             "workers/state/interface.json",
             r#"{"functions": [{"id": "state::set"}, {"id": "state::set"}]}"#,
         );
-        let library = library_of(&tree.compose()).expect("a library");
+        let library = library_of(&compose(&tree)).expect("a library");
         let names: Vec<&str> = library.workers.iter().map(|w| w.name.as_str()).collect();
         assert_eq!(names, ["http"]);
     }
@@ -524,7 +504,7 @@ mod tests {
     fn a_called_worker_whose_interface_changed_gives_a_warning() {
         let tree = project();
         let called = BTreeSet::from(["state"]);
-        let library = library_of(&tree.compose()).expect("a library");
+        let library = library_of(&compose(&tree)).expect("a library");
         assert!(stale(&library, "javascript", &called).is_empty());
         // The interface changed after the file was made.
         tree.write(
@@ -538,7 +518,7 @@ mod tests {
                 sha(STATE)
             ),
         );
-        let library = library_of(&tree.compose()).expect("a library");
+        let library = library_of(&compose(&tree)).expect("a library");
         assert_eq!(
             stale(&library, "javascript", &called),
             [
@@ -558,7 +538,7 @@ mod tests {
                 sha("old")
             ),
         );
-        let library = library_of(&tree.compose()).expect("a library");
+        let library = library_of(&compose(&tree)).expect("a library");
         assert_eq!(stale(&library, "javascript", &called).len(), 1);
         assert!(stale(&library, "javascript", &called)[0].starts_with(
             "worker-clients/javascript/state.js is older than workers/state/interface.json. "
@@ -577,12 +557,12 @@ mod tests {
         )
         .expect("a link");
         let called = BTreeSet::from(["state"]);
-        let library = library_of(&tree.compose()).expect("a library");
+        let library = library_of(&compose(&tree)).expect("a library");
         assert_eq!(library.workers[0].interface, tree.path("shared/state.json"));
         assert!(stale(&library, "javascript", &called).is_empty());
         // The target changed: the file made from the link is older.
         tree.write("shared/state.json", r#"{"functions": []}"#);
-        let library = library_of(&tree.compose()).expect("a library");
+        let library = library_of(&compose(&tree)).expect("a library");
         assert_eq!(
             stale(&library, "javascript", &called),
             [
@@ -602,10 +582,10 @@ mod tests {
                 sha(STATE).to_uppercase()
             ),
         );
-        let library = library_of(&tree.compose()).expect("a library");
+        let library = library_of(&compose(&tree)).expect("a library");
         assert!(stale(&library, "python", &BTreeSet::from(["state"])).is_empty());
         tree.write("workers/state/interface.json", "{}");
-        let library = library_of(&tree.compose()).expect("a library");
+        let library = library_of(&compose(&tree)).expect("a library");
         assert_eq!(
             stale(&library, "python", &BTreeSet::from(["state"])),
             [
@@ -643,12 +623,12 @@ mod tests {
         };
         let called = BTreeSet::from(["state"]);
         write(&sha(STATE));
-        let library = library_of(&tree.compose()).expect("a library");
+        let library = library_of(&compose(&tree)).expect("a library");
         for target in ["rust", "python", "go"] {
             assert!(stale(&library, target, &called).is_empty(), "{target}");
         }
         write(&sha("an older interface"));
-        let library = library_of(&tree.compose()).expect("a library");
+        let library = library_of(&compose(&tree)).expect("a library");
         let files: Vec<String> = ["rust", "python", "go"]
             .into_iter()
             .flat_map(|target| stale(&library, target, &called))
@@ -713,7 +693,7 @@ mod tests {
     #[test]
     fn a_vm_has_the_library_at_its_place_from_the_worker() {
         let tree = project();
-        let library = library_of(&tree.compose()).expect("a library");
+        let library = library_of(&compose(&tree)).expect("a library");
         let place = |library: &Library, worker: &str| guest_place(library, &tree.path(worker));
         assert_eq!(place(&library, "workers/state"), "/worker-clients");
         assert_eq!(place(&library, "state"), "/worker-clients");
@@ -733,7 +713,7 @@ mod tests {
         fs::create_dir_all(tree.path("shared")).expect("mkdir");
         fs::rename(tree.path("worker-clients"), tree.path("shared/clients")).expect("move");
         std::os::unix::fs::symlink("shared/clients", tree.path("worker-clients")).expect("a link");
-        let library = library_of(&tree.compose()).expect("a library");
+        let library = library_of(&compose(&tree)).expect("a library");
         assert_eq!(library.folder, tree.path("shared/clients"));
         assert_eq!(place(&library, "."), "/work/worker-clients");
         assert_eq!(place(&library, "workers/state"), "/worker-clients");
@@ -759,7 +739,7 @@ mod tests {
         let tree = project();
         fs::rename(tree.path("worker-clients"), tree.path("lib")).expect("move");
         std::os::unix::fs::symlink("lib", tree.path("worker-clients")).expect("a link");
-        let library = library_of(&tree.compose()).expect("a library");
+        let library = library_of(&compose(&tree)).expect("a library");
         let alias = |worker: &str, language: &str| {
             alias_of(&library, "web", &tree.path(worker), Some(language))
         };
@@ -777,7 +757,7 @@ mod tests {
         fs::rename(tree.path("lib"), tree.path("usr/clients")).expect("move");
         fs::remove_file(tree.path("worker-clients")).expect("rm");
         std::os::unix::fs::symlink("usr/clients", tree.path("worker-clients")).expect("a link");
-        let library = library_of(&tree.compose()).expect("a library");
+        let library = library_of(&compose(&tree)).expect("a library");
         let error = alias_of(
             &library,
             "web",
@@ -874,7 +854,7 @@ mod tests {
         tree.write("worker-clients/javascript/node_modules/x/index.js", "")
             .write("worker-clients/rust/src/lib.rs", "")
             .write("worker-clients/rust/target/debug/x", "");
-        let library = library_of(&tree.compose()).expect("a library");
+        let library = library_of(&compose(&tree)).expect("a library");
         let names: Vec<String> = files(&library)
             .expect("files")
             .1

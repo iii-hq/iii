@@ -378,11 +378,8 @@ pub async fn start(
 
 #[cfg(test)]
 mod tests {
+    use super::super::testing::json;
     use super::*;
-
-    fn json(text: &str) -> Json {
-        serde_json::from_str(text).expect("JSON")
-    }
 
     #[test]
     fn an_observer_has_the_fields_of_the_sdk() {

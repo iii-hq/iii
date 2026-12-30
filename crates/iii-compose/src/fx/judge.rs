@@ -888,15 +888,8 @@ pub fn reads_of(source: &str, project: &Project) -> Vec<Obj> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::testing::{json, obj};
     use super::*;
-
-    fn json(text: &str) -> Json {
-        serde_json::from_str(text).expect("JSON")
-    }
-
-    fn obj(text: &str) -> Obj {
-        json(text).as_obj().cloned().expect("an object")
-    }
 
     fn found(text: &str, effect: &str, lines: (usize, usize), functions: &[&str]) -> Found {
         Found {

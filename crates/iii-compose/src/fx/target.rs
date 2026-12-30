@@ -1851,40 +1851,12 @@ pub(crate) fn pascal(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::super::run::{CallFrom, OwnConnection};
+    use super::super::testing::{Tree, json};
     use super::*;
 
-    struct Tree {
-        root: tempfile::TempDir,
-    }
-
-    impl Tree {
-        fn new() -> Self {
-            Tree {
-                root: tempfile::tempdir().expect("a temp folder"),
-            }
-        }
-
-        fn path(&self, relative: &str) -> PathBuf {
-            fs::canonicalize(self.root.path())
-                .expect("canonical")
-                .join(relative)
-        }
-
-        fn write(&self, relative: &str, text: &str) -> &Self {
-            let path = self.path(relative);
-            fs::create_dir_all(path.parent().expect("a parent")).expect("mkdir");
-            fs::write(path, text).expect("write");
-            self
-        }
-
-        fn compose(&self, text: &str) -> ComposeFile {
-            self.write("worker-compose.yaml", text);
-            load_compose(&self.path("worker-compose.yaml")).expect("a compose file")
-        }
-    }
-
-    fn json(text: &str) -> Json {
-        serde_json::from_str(text).expect("JSON")
+    fn compose_of(tree: &Tree, text: &str) -> ComposeFile {
+        tree.write("worker-compose.yaml", text);
+        load_compose(&tree.path("worker-compose.yaml")).expect("a compose file")
     }
 
     fn refused<T: std::fmt::Debug>(result: Result<T, FxError>) -> String {
@@ -2596,7 +2568,7 @@ containers:
             tree.write(&format!("{folder}/iii.worker.yaml"), manifest)
                 .write(&format!("{folder}/Cargo.toml"), "");
         }
-        let compose = tree.compose(&text);
+        let compose = compose_of(&tree, &text);
         // The adapter is not in the run: the check has its own.
         let starts: Vec<(String, String)> = load_project(&compose, "math")
             .unwrap()
@@ -2628,7 +2600,7 @@ containers:
                 "engine: {url: 'ws://127.0.0.1:1', sandbox: {adapter: my-sandbox}}\n",
             ),
         ] {
-            let compose = tree.compose(&(engine.to_string() + &text.replace(own, adapter)));
+            let compose = compose_of(&tree, &(engine.to_string() + &text.replace(own, adapter)));
             let run = load_project(&compose, "math").unwrap();
             assert!(
                 !run.iter().any(|member| member.name == "sandbox-libkrun"),
@@ -2637,7 +2609,7 @@ containers:
             assert_eq!(run.len(), 4, "{adapter}");
         }
         // Another worker of the run with a line that the check cannot read: `can_start` says it.
-        let compose = tree.compose(&text.replace("worker=tool", "worker=tool env='{}'"));
+        let compose = compose_of(&tree, &text.replace("worker=tool", "worker=tool env='{}'"));
         let unread: Vec<String> = load_project(&compose, "math")
             .unwrap()
             .into_iter()
@@ -2656,7 +2628,7 @@ containers:
         }
         let text = "containers:\n  db: {worker: path://./db}\n  \
                     api: {worker: path://./api, start_after: [db]}\n";
-        let run = |text: &str| load_project(&tree.compose(text), "db").unwrap();
+        let run = |text: &str| load_project(&compose_of(&tree, text), "db").unwrap();
         let members = run(text);
         assert_eq!(members.len(), 2, "{members:?}");
         assert_eq!(run(&format!("restart_default: always\n{text}")), members);
@@ -2664,7 +2636,7 @@ containers:
 
     /// The run of `target` in a compose file with `containers`, and the warning on the adapter.
     fn run_with(tree: &Tree, containers: &str, target: &str) -> (Vec<String>, Option<String>) {
-        let compose = tree.compose(containers);
+        let compose = compose_of(tree, containers);
         let read = read_target(target, &tree.path(""), Some(&compose)).unwrap();
         let names = read.members.iter().map(|m| m.name.clone()).collect();
         (names, read.adapter_warning(Some(&compose)))
@@ -2797,7 +2769,7 @@ containers:
             ),
         ] {
             tree.write("worker-compose.lock", lock);
-            let compose = tree.compose(&format!("{packages}  {more}\n"));
+            let compose = compose_of(&tree, &format!("{packages}  {more}\n"));
             let read = read_target("api", &tree.path(""), Some(&compose)).unwrap();
             let names: Vec<&str> = read.members.iter().map(|m| m.name.as_str()).collect();
             assert_eq!(names, run, "{more}");
@@ -2836,7 +2808,7 @@ containers:
                 );
                 let run: Vec<String> = run.into_iter().map(str::to_string).collect();
                 assert_eq!(run_with(&tree, &text, "api"), (run, None), "{text}");
-                let compose = tree.compose(&text);
+                let compose = compose_of(&tree, &text);
                 let adapter = sandbox::adapter_key(&compose, "sandbox-libkrun").unwrap();
                 assert_eq!(adapter_of(&compose), adapter);
             }
@@ -2856,7 +2828,8 @@ containers:
             tree.path("mine/iii.worker.yaml"),
         )
         .unwrap();
-        let compose = tree.compose(
+        let compose = compose_of(
+            &tree,
             "containers:\n  api: {worker: path://./api, start_after: [mine]}\n  mine: {worker: path://./mine}\n",
         );
         assert_eq!(adapter_of(&compose), None);
@@ -2870,10 +2843,13 @@ containers:
         tree.write("api/iii.worker.yaml", NODE)
             .write("api/cases.json", CASES);
         let read = |line: &str| {
-            let compose = tree.compose(&format!(
-                "containers:\n  api: {{worker: path://./api, start_after: [http]}}\n  http:\n    \
+            let compose = compose_of(
+                &tree,
+                &format!(
+                    "containers:\n  api: {{worker: path://./api, start_after: [http]}}\n  http:\n    \
                  worker: package://http\n    version: 1.0.0\n    scripts:\n      run: |-\n        {line}\n"
-            ));
+                ),
+            );
             read_target("api", &tree.path(""), Some(&compose))
                 .unwrap()
                 .can_start()
@@ -2910,18 +2886,22 @@ containers:
             .write("api/cases.json", CASES);
         let no_start = "`api` has no start command.";
         for more in ["", ", scripts: {run: iii call sandbox::start worker=api}"] {
-            let compose = tree.compose(&format!(
-                "containers:\n  api: {{worker: path://./api{more}}}\n"
-            ));
+            let compose = compose_of(
+                &tree,
+                &format!("containers:\n  api: {{worker: path://./api{more}}}\n"),
+            );
             let read = read_target("api", &tree.path(""), Some(&compose)).unwrap();
             assert_eq!(refused(read.can_start()), no_start, "{more}");
         }
         let alone = read_target("api", &tree.path(""), None).unwrap();
         assert_eq!(refused(alone.can_start()), no_start);
         let line = "iii call sandbox::start worker=api 'command=node a.js'";
-        let compose = tree.compose(&format!(
-            "containers:\n  api: {{worker: path://./api, scripts: {{run: \"{line}\"}}}}\n"
-        ));
+        let compose = compose_of(
+            &tree,
+            &format!(
+                "containers:\n  api: {{worker: path://./api, scripts: {{run: \"{line}\"}}}}\n"
+            ),
+        );
         read_target("api", &tree.path(""), Some(&compose))
             .unwrap()
             .can_start()
@@ -3176,7 +3156,8 @@ containers:
         let tree = Tree::new();
         tree.write("w/iii.worker.yaml", NODE)
             .write("w/cases.json", CASES);
-        let compose = tree.compose(
+        let compose = compose_of(
+            &tree,
             "containers:\n  api:\n    worker: path://./w\n    config_name: api-config\n    \
              environment:\n      Z: '1'\n      A: '2'\n",
         );
@@ -3192,8 +3173,10 @@ containers:
             target.target().environment.keys().collect::<Vec<_>>(),
             vec!["III_CONFIG_NAME", "A", "Z"]
         );
-        let compose = tree
-            .compose("containers:\n  a:\n    worker: path://./w\n  b:\n    worker: path://w/\n");
+        let compose = compose_of(
+            &tree,
+            "containers:\n  a:\n    worker: path://./w\n  b:\n    worker: path://w/\n",
+        );
         let message = refused(read_target("w", &tree.path(""), Some(&compose)));
         assert!(
             message
@@ -3641,7 +3624,8 @@ containers:
         for name in ["dep", "api", "cron", "audit", "store"] {
             tree.write(&format!("{name}/iii.worker.yaml"), NODE);
         }
-        let compose = tree.compose(
+        let compose = compose_of(
+            &tree,
             "containers:\n  dep: {worker: path://./dep}\n  api: {worker: path://./api, start_after: [dep]}\n  \
              cron: {worker: path://./cron, start_after: [api]}\n  store: {worker: path://./store}\n  \
              audit: {worker: path://./audit, start_after: [api, store]}\n",
@@ -3924,7 +3908,8 @@ containers:
                 "user/iii.worker.yaml",
                 &format!("{NODE}dependencies: [api]\n"),
             );
-        let compose = tree.compose(
+        let compose = compose_of(
+            &tree,
             "containers:\n  api:\n    worker: path://./api\n  metrics:\n    worker: path://./metrics\n",
         );
         let names = |members: Vec<Member>| members.into_iter().map(|m| m.name).collect::<Vec<_>>();
@@ -3933,18 +3918,21 @@ containers:
             vec!["api"]
         );
         // In the run, it is read whole.
-        let compose = tree.compose(
+        let compose = compose_of(
+            &tree,
             "containers:\n  api:\n    worker: path://./api\n  metrics:\n    worker: path://./metrics\n    start_after: [api]\n",
         );
         assert!(refused(load_project(&compose, "api")).contains("`scripts` in "));
         // A dependency that cannot be read leaves the run unknown.
         tree.write("metrics/iii.worker.yaml", "dependencies: 3\n");
-        let compose = tree.compose(
+        let compose = compose_of(
+            &tree,
             "containers:\n  api:\n    worker: path://./api\n  metrics:\n    worker: path://./metrics\n",
         );
         assert!(refused(load_project(&compose, "api")).contains("`dependencies` in "));
         // A worker that needs the target by its manifest is in the run.
-        let compose = tree.compose(
+        let compose = compose_of(
+            &tree,
             "containers:\n  api:\n    worker: path://./api\n  user:\n    worker: path://./user\n",
         );
         assert_eq!(
@@ -4264,8 +4252,10 @@ containers:
     }
 
     fn library_target(tree: &Tree, worker: &str) -> Target {
-        let compose =
-            tree.compose(&fs::read_to_string(tree.path("worker-compose.yaml")).expect("read"));
+        let compose = compose_of(
+            tree,
+            &fs::read_to_string(tree.path("worker-compose.yaml")).expect("read"),
+        );
         read_target(
             &format!("workers/{worker}"),
             &compose.base_dir,
@@ -4393,8 +4383,10 @@ containers:
             tree.write("a.test.ts", "");
             let closed = fs::Permissions::from_mode(0o000);
             fs::set_permissions(tree.path("a.test.ts"), closed).expect("close the file");
-            let compose =
-                tree.compose(&fs::read_to_string(tree.path("worker-compose.yaml")).expect("read"));
+            let compose = compose_of(
+                &tree,
+                &fs::read_to_string(tree.path("worker-compose.yaml")).expect("read"),
+            );
             let generated = |path: &str| {
                 let target = read_target(path, &compose.base_dir, Some(&compose)).expect(path);
                 assert!(target.library.is_some(), "{path}");
@@ -4412,8 +4404,10 @@ containers:
     #[test]
     fn the_library_is_read_again_with_the_interfaces() {
         let tree = library_project();
-        let compose =
-            tree.compose(&fs::read_to_string(tree.path("worker-compose.yaml")).expect("read"));
+        let compose = compose_of(
+            &tree,
+            &fs::read_to_string(tree.path("worker-compose.yaml")).expect("read"),
+        );
         let mut web = library_target(&tree, "web");
         let sha = |target: &Target| {
             let library = target.library.as_ref().expect("a library");

@@ -310,15 +310,8 @@ pub fn warnings(
 
 #[cfg(test)]
 mod tests {
+    use super::super::testing::obj as interface;
     use super::*;
-
-    fn interface(text: &str) -> Obj {
-        serde_json::from_str::<Json>(text)
-            .expect("JSON")
-            .as_obj()
-            .cloned()
-            .expect("an object")
-    }
 
     fn hosted(ids: &[&str]) -> BTreeSet<String> {
         ids.iter().map(|id| id.to_string()).collect()

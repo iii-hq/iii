@@ -1216,15 +1216,8 @@ async fn serve_tcp(mut stream: TcpStream, run: u64, destination: Destination, sh
 mod tests {
     use std::sync::mpsc;
 
+    use super::super::testing::{json, obj};
     use super::*;
-
-    fn json(text: &str) -> Json {
-        serde_json::from_str(text).expect("JSON")
-    }
-
-    fn obj(text: &str) -> Obj {
-        json(text).as_obj().cloned().expect("an object")
-    }
 
     fn case(mocks: &[&str]) -> Case {
         Case {
