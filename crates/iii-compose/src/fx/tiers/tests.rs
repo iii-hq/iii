@@ -155,6 +155,7 @@ fn a_private_function_of_another_container_and_a_marked_payload_are_not_permissi
     let project = Project::new(PROJECT);
     let targets = [
         "help::inner",
+        "help::odd",
         "orders::bridge",
         "orders::payload",
         "orders::plain",
@@ -162,11 +163,13 @@ fn a_private_function_of_another_container_and_a_marked_payload_are_not_permissi
     ];
     let mut inner = function("help::inner", "confirmed", json!([]));
     inner["private"] = json!(true);
+    let mut odd = function("help::odd", "confirmed", json!([]));
+    odd["private"] = json!("yes");
     let mut hidden = caller("help::hidden", &["orders::plain"]);
     hidden["private"] = json!(true);
     project.interface(
         "support",
-        json!([caller("help::open", &targets), hidden, inner]),
+        json!([caller("help::open", &targets), hidden, inner, odd]),
     );
     project.interface(
         "orders",
@@ -186,6 +189,7 @@ fn a_private_function_of_another_container_and_a_marked_payload_are_not_permissi
     assert_eq!(open.len(), targets.len());
     for ((decision, id), reason) in open.iter().zip(targets).zip([
         None,
+        Some("'private' is not true or false"),
         None,
         Some("needs actual payload"),
         None,

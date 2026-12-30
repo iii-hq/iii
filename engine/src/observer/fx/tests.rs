@@ -201,6 +201,26 @@ async fn missing_target_is_pending_then_an_allowed_target_delivers() {
     assert_eq!(test_support::next(&mut sink).await["worker_id"], "test");
 }
 
+/// No worker has a tier here: the marked reference alone needs a publication.
+#[tokio::test]
+async fn a_later_target_with_a_marked_reference_and_no_publication_stays_pending() {
+    let engine = Arc::new(Engine::new());
+    let (creator, mut replies) = worker(&engine, "viewer", test_support::CAPTURE_ONLY);
+    let (target, _sink) = worker(&engine, "sink", test_support::CAPTURE_ONLY);
+    register_engine_event_sources(&engine);
+    observe(
+        &engine,
+        &creator,
+        &mut replies,
+        ON_WORKERS_CHANGED,
+        ObserverState::Pending,
+    )
+    .await;
+
+    engine.router_msg(&target, &marked(TARGET)).await.unwrap();
+    assert_fx_pending(&engine);
+}
+
 #[tokio::test]
 async fn a_later_denied_target_stays_pending_until_the_creator_can_call_it() {
     let engine = Arc::new(Engine::new());

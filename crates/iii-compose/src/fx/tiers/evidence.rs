@@ -149,9 +149,7 @@ impl Evidence {
                         None => registration.map(|registration| Recorded {
                             registration,
                             needs_payload: entry.get("request").is_some_and(has_function_ref),
-                            private_to: entry
-                                .get("private")
-                                .is_some_and(|private| *private != Value::Bool(false))
+                            private_to: (entry.get("private") == Some(&Value::Bool(true)))
                                 .then(|| key.clone()),
                         }),
                     },
@@ -369,6 +367,12 @@ fn project(
         && (earned != EarnedGrade::Unknown || entry.get("effects").is_some_and(|v| !v.is_null()))
     {
         return Err("missing or invalid effects array");
+    }
+    if entry
+        .get("private")
+        .is_some_and(|private| !private.is_boolean())
+    {
+        return Err("'private' is not true or false");
     }
     if let Some(list) = list {
         if list.iter().any(|item| {

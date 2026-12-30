@@ -1828,7 +1828,6 @@ fn a_cancelled_stack_stops_its_vm() {
     });
 }
 
-/// The adapter of `III_FX_SANDBOX_ADAPTER`, with `III_FX_E2E_HOME` as its HOME.
 /// The policy of `id` opens the port of the workers, and not the one of the check.
 async fn assert_only_the_guest_port(stack: &Stack, id: &str) {
     let script = "const gateway = require('fs').readFileSync('/etc/resolv.conf', 'utf8') \
