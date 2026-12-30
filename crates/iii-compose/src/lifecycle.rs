@@ -5056,21 +5056,68 @@ fn binary_start(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use std::path::{Path, PathBuf};
+
     use super::*;
+
+    /// What a [`LifecycleCtx`] borrows: the folder of the test, and its engine.
+    pub(crate) struct CtxParts {
+        dir: PathBuf,
+        url: String,
+        pub engine: EngineClient,
+        shutdown: crate::shutdown::ShutdownController,
+        pub post_runs: hooks::PostRunSupervisor,
+        diagnostics: crate::config::EmptyEnvDiagnostics,
+        logs: crate::logs::LogStore,
+        legacy_vms: std::sync::Mutex<BTreeMap<String, crate::state::VmRecord>>,
+    }
+
+    impl CtxParts {
+        pub fn new(dir: &Path, url: &str) -> Self {
+            Self {
+                dir: dir.to_path_buf(),
+                url: url.to_string(),
+                engine: EngineClient::connect(url, "t", "t"),
+                shutdown: Default::default(),
+                post_runs: Default::default(),
+                diagnostics: Default::default(),
+                logs: crate::logs::LogStore::open(dir.join("logs")).unwrap(),
+                legacy_vms: Default::default(),
+            }
+        }
+
+        /// [`Self::new`] with no engine.
+        fn offline(dir: &Path) -> Self {
+            Self::new(dir, "ws://127.0.0.1:1")
+        }
+
+        pub fn ctx<'a>(&'a self, file: &'a ComposeFile) -> LifecycleCtx<'a> {
+            LifecycleCtx {
+                shutdown: &self.shutdown,
+                file,
+                engine: &self.engine,
+                post_runs: &self.post_runs,
+                compose_namespace: "t",
+                project_namespace: "shop",
+                engine_url: &self.url,
+                package_cache: &self.dir,
+                logs: &self.logs,
+                state_dir: &self.dir,
+                sandbox_token: "t",
+                empty_env_diagnostics: &self.diagnostics,
+                legacy_vms: &self.legacy_vms,
+                take_over: None,
+            }
+        }
+    }
 
     /// A sealed container `api` against a fake engine that holds no worker name, and an engine
     /// Compose does not manage: a sealed start of it is refused before any call.
     struct SealedParts {
         dir: tempfile::TempDir,
         file: ComposeFile,
-        url: String,
-        engine: EngineClient,
-        shutdown: crate::shutdown::ShutdownController,
-        post_runs: hooks::PostRunSupervisor,
-        diagnostics: crate::config::EmptyEnvDiagnostics,
-        logs: crate::logs::LogStore,
-        legacy_vms: std::sync::Mutex<BTreeMap<String, crate::state::VmRecord>>,
+        with: CtxParts,
     }
 
     impl SealedParts {
@@ -5097,41 +5144,15 @@ containers:
                 dir.path().join("worker-compose.yaml"),
             )
             .unwrap();
-            let engine = EngineClient::connect(&url, "t", "t");
-            while !engine.is_connected() {
+            let with = CtxParts::new(dir.path(), &url);
+            while !with.engine.is_connected() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            let logs = crate::logs::LogStore::open(dir.path().join("logs")).unwrap();
-            Self {
-                dir,
-                file,
-                url,
-                engine,
-                shutdown: Default::default(),
-                post_runs: Default::default(),
-                diagnostics: Default::default(),
-                logs,
-                legacy_vms: Default::default(),
-            }
+            Self { dir, file, with }
         }
 
         fn ctx(&self) -> LifecycleCtx<'_> {
-            LifecycleCtx {
-                shutdown: &self.shutdown,
-                file: &self.file,
-                engine: &self.engine,
-                post_runs: &self.post_runs,
-                compose_namespace: "t",
-                project_namespace: "shop",
-                engine_url: &self.url,
-                package_cache: self.dir.path(),
-                logs: &self.logs,
-                state_dir: self.dir.path(),
-                sandbox_token: "t",
-                empty_env_diagnostics: &self.diagnostics,
-                legacy_vms: &self.legacy_vms,
-                take_over: None,
-            }
+            self.with.ctx(&self.file)
         }
 
         /// `api` as a live sealed run of `fake`.
@@ -5421,7 +5442,7 @@ containers:
         let start = StartSpec::Shell("true".into());
         let env = BTreeMap::new();
         let spawn_ctx = SpawnCtx {
-            engine_url: &parts.url,
+            engine_url: &parts.with.url,
             namespace: "shop",
             compose_namespace: "t",
             compose_file: &parts.file.path,
@@ -5459,7 +5480,7 @@ containers:
         )
         .await
         .unwrap_err();
-        parts.post_runs.shutdown().await;
+        parts.with.post_runs.shutdown().await;
         let runs = || {
             std::fs::read_to_string(parts.dir.path().join("api/post_run"))
                 .map_or(0, |text| text.lines().count())
@@ -5775,6 +5796,7 @@ containers:
         parts.file.containers.get_mut("api").unwrap().scripts.run =
             Some("iii call sandbox::start worker=api".into());
         parts
+            .with
             .engine
             .set_seal_control(crate::managed_engine::SealControl::for_tests(
                 parts.dir.path(),
@@ -5923,25 +5945,8 @@ containers:
             dir.path().join("worker-compose.yaml"),
         )
         .unwrap();
-        let engine = EngineClient::connect("ws://127.0.0.1:1", "t", "t");
-        let (shutdown, post_runs, diagnostics) = Default::default();
-        let logs = crate::logs::LogStore::open(dir.path().join("logs")).unwrap();
-        let ctx = LifecycleCtx {
-            shutdown: &shutdown,
-            file: &file,
-            engine: &engine,
-            post_runs: &post_runs,
-            compose_namespace: "t",
-            project_namespace: "shop",
-            engine_url: "ws://127.0.0.1:1",
-            package_cache: dir.path(),
-            logs: &logs,
-            state_dir: dir.path(),
-            sandbox_token: "t",
-            empty_env_diagnostics: &diagnostics,
-            legacy_vms: &Default::default(),
-            take_over: None,
-        };
+        let parts = CtxParts::offline(dir.path());
+        let ctx = parts.ctx(&file);
         let env = |key: &str| container_env(&ctx, key, &file.containers[key], false);
         let error = env("bad").unwrap_err();
         assert_eq!(error.code(), "FX_SEALED_RESERVED_ENV", "{error}");
@@ -6029,6 +6034,7 @@ containers:
         api.scripts.pre_run = Some("true".into());
         api.scripts.post_run = Some("echo x >> post_run".into());
         parts
+            .with
             .engine
             .set_seal_control(crate::managed_engine::SealControl::for_tests(
                 parts.dir.path(),
@@ -6091,7 +6097,7 @@ containers:
         let mut records = BTreeMap::new();
         record_start_failure(&ctx, &mut records, "api", &error);
         assert!(!holds_unconfirmed_stop(records.get("api")), "{records:?}");
-        parts.post_runs.shutdown().await;
+        parts.with.post_runs.shutdown().await;
         let runs = std::fs::read_to_string(working_dir.join("post_run"))
             .map_or(0, |text| text.lines().count());
         assert_eq!(runs, 1, "post_run ran for a boot that may still run");
@@ -6191,7 +6197,7 @@ containers:
         )
         .unwrap();
         let control = crate::managed_engine::SealControl::for_tests(parts.dir.path());
-        parts.engine.set_seal_control(control);
+        parts.with.engine.set_seal_control(control);
         (parts, root)
     }
 
@@ -6231,13 +6237,13 @@ containers:
             }
             if shuts_down {
                 tokio::time::sleep(Duration::from_secs(1)).await;
-                parts.shutdown.cancel();
+                parts.with.shutdown.cancel();
             }
         };
         let up = async {
             let result = up(&ctx, &mut children, &mut records, None, "up".into()).await;
             // In the backoff: the start went on until the shutdown.
-            assert_eq!(parts.shutdown.signal().requested(), shuts_down);
+            assert_eq!(parts.with.shutdown.signal().requested(), shuts_down);
             result
         };
         let (result, ()) = tokio::join!(up, shutdown);
@@ -6431,6 +6437,7 @@ containers:
         parts.file.containers.get_mut("api").unwrap().scripts.run =
             Some("iii call sandbox::start worker=api".into());
         parts
+            .with
             .engine
             .set_seal_control(crate::managed_engine::SealControl::for_tests(
                 parts.dir.path(),
@@ -6471,6 +6478,7 @@ containers:
             parts.file.containers.get_mut("api").unwrap().scripts.run =
                 Some("iii call sandbox::start worker=api".into());
             parts
+                .with
                 .engine
                 .set_seal_control(crate::managed_engine::SealControl::for_tests(
                     parts.dir.path(),
@@ -6524,6 +6532,7 @@ containers:
         parts.file.containers.get_mut("api").unwrap().scripts.run =
             Some("iii call sandbox::start worker=api".into());
         parts
+            .with
             .engine
             .set_seal_control(crate::managed_engine::SealControl::for_tests(
                 parts.dir.path(),
@@ -6588,6 +6597,7 @@ containers:
         parts.file.containers.get_mut("api").unwrap().scripts.run =
             Some("iii call sandbox::start worker=api".into());
         parts
+            .with
             .engine
             .set_seal_control(crate::managed_engine::SealControl::for_tests(
                 parts.dir.path(),
@@ -6834,6 +6844,7 @@ containers:
         parts.file.containers.get_mut("api").unwrap().scripts.run =
             Some("iii call sandbox::start worker=api".into());
         parts
+            .with
             .engine
             .set_seal_control(crate::managed_engine::SealControl::for_tests(
                 parts.dir.path(),
@@ -7118,7 +7129,7 @@ containers:
         let start = StartSpec::Shell("true".into());
         let env = BTreeMap::new();
         let spawn_ctx = SpawnCtx {
-            engine_url: &parts.url,
+            engine_url: &parts.with.url,
             namespace: "shop",
             compose_namespace: "t",
             compose_file: &parts.file.path,
@@ -7342,7 +7353,7 @@ containers:
                 _ => not_found(),
             })
             .await;
-            parts.engine.use_config_function("host::config".into());
+            parts.with.engine.use_config_function("host::config".into());
             parts.file = ComposeFile::parse(
                 "containers:\n  api:\n    worker: path://./api\n    config_name: api\n    \
                  fx: {sealed: true}\n    config_override:\n      data: /srv/own\n",
@@ -7456,7 +7467,7 @@ containers:
                 _ => not_found(),
             })
             .await;
-            parts.engine.use_config_function("host::config".into());
+            parts.with.engine.use_config_function("host::config".into());
             parts.file = ComposeFile::parse(
                 &format!("{API}{vault}"),
                 parts.dir.path().join("worker-compose.yaml"),
@@ -7534,6 +7545,7 @@ containers:
         use crate::fx::seal::checks::NOT_COMPILED;
         let parts = SealedParts::new().await;
         parts
+            .with
             .engine
             .set_seal_control(crate::managed_engine::SealControl::for_tests(
                 parts.dir.path(),
@@ -7657,11 +7669,12 @@ containers:
             })
             .await;
         let mut parts = SealedParts::new().await;
-        parts.engine = EngineClient::connect(&url, "t", "t");
-        while !parts.engine.is_connected() {
+        parts.with.engine = EngineClient::connect(&url, "t", "t");
+        while !parts.with.engine.is_connected() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         parts
+            .with
             .engine
             .set_seal_control(crate::managed_engine::SealControl::for_tests(root.path()));
         crate::sandbox::tests::manifest(root.path(), "queue", "scripts: {start: run}\n");
@@ -7839,25 +7852,8 @@ containers:
             dir.path().join("worker-compose.yaml"),
         )
         .unwrap();
-        let engine = EngineClient::connect(&url, "t", "t");
-        let (shutdown, post_runs, diagnostics) = Default::default();
-        let logs = crate::logs::LogStore::open(dir.path().join("logs")).unwrap();
-        let ctx = LifecycleCtx {
-            shutdown: &shutdown,
-            file: &file,
-            engine: &engine,
-            post_runs: &post_runs,
-            compose_namespace: "t",
-            project_namespace: "shop",
-            engine_url: &url,
-            package_cache: dir.path(),
-            logs: &logs,
-            state_dir: dir.path(),
-            sandbox_token: "t",
-            empty_env_diagnostics: &diagnostics,
-            legacy_vms: &Default::default(),
-            take_over: None,
-        };
+        let parts = CtxParts::new(dir.path(), &url);
+        let ctx = parts.ctx(&file);
         let error = sealed_preflight(&ctx, "api").await.unwrap_err();
         assert_eq!(error.code(), crate::fx::seal::checks::NEEDS_MANAGED_ENGINE);
         assert!(!retries_start_failure(RestartPolicy::Always, &error));
@@ -7930,25 +7926,8 @@ containers:
             dir.path().join("worker-compose.yaml"),
         )
         .unwrap();
-        let engine = EngineClient::connect("ws://127.0.0.1:1", "t", "t");
-        let (shutdown, post_runs, diagnostics) = Default::default();
-        let logs = crate::logs::LogStore::open(dir.path().join("logs")).unwrap();
-        let ctx = LifecycleCtx {
-            shutdown: &shutdown,
-            file: &file,
-            engine: &engine,
-            post_runs: &post_runs,
-            compose_namespace: "t",
-            project_namespace: "shop",
-            engine_url: "ws://127.0.0.1:1",
-            package_cache: dir.path(),
-            logs: &logs,
-            state_dir: dir.path(),
-            sandbox_token: "t",
-            empty_env_diagnostics: &diagnostics,
-            legacy_vms: &Default::default(),
-            take_over: None,
-        };
+        let parts = CtxParts::offline(dir.path());
+        let ctx = parts.ctx(&file);
         let stopped = crate::shutdown::ShutdownController::default();
         stopped.cancel();
         let running = crate::shutdown::ShutdownController::default();
@@ -7987,7 +7966,7 @@ containers:
         assert_eq!(compare("fresh", running.signal()).await, "started");
         assert_eq!(compare("fresh", stopped.signal()).await, "interrupted");
         assert_eq!(compare("plain", running.signal()).await, "refused");
-        post_runs.shutdown().await;
+        parts.post_runs.shutdown().await;
 
         let runs = |key: &str| {
             std::fs::read_to_string(dir.path().join(key).join("post_run"))
@@ -8049,25 +8028,8 @@ containers:
             package.author = author.map(str::to_string);
             file.containers[key].resolved_package = Some(package);
         }
-        let engine = EngineClient::connect("ws://127.0.0.1:1", "t", "t");
-        let (shutdown, post_runs, diagnostics) = Default::default();
-        let logs = crate::logs::LogStore::open(dir.path().join("logs")).unwrap();
-        let ctx = LifecycleCtx {
-            shutdown: &shutdown,
-            file: &file,
-            engine: &engine,
-            post_runs: &post_runs,
-            compose_namespace: "t",
-            project_namespace: "shop",
-            engine_url: "ws://127.0.0.1:1",
-            package_cache: dir.path(),
-            logs: &logs,
-            state_dir: dir.path(),
-            sandbox_token: "t",
-            empty_env_diagnostics: &diagnostics,
-            legacy_vms: &Default::default(),
-            take_over: None,
-        };
+        let parts = CtxParts::offline(dir.path());
+        let ctx = parts.ctx(&file);
         let plan = |key: &str| {
             let user_env = container_env(&ctx, key, &file.containers[key], false).unwrap();
             let start =
@@ -8182,25 +8144,8 @@ containers:
         let binary = crate::build_record::package_dir(dir.path(), "state").join("state");
         std::fs::write(&binary, "#!/bin/sh\n").unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let engine = EngineClient::connect("ws://127.0.0.1:1", "t", "t");
-        let (shutdown, post_runs, diagnostics) = Default::default();
-        let logs = crate::logs::LogStore::open(dir.path().join("logs")).unwrap();
-        let ctx = LifecycleCtx {
-            shutdown: &shutdown,
-            file: &file,
-            engine: &engine,
-            post_runs: &post_runs,
-            compose_namespace: "t",
-            project_namespace: "shop",
-            engine_url: "ws://127.0.0.1:1",
-            package_cache: dir.path(),
-            logs: &logs,
-            state_dir: dir.path(),
-            sandbox_token: "t",
-            empty_env_diagnostics: &diagnostics,
-            legacy_vms: &Default::default(),
-            take_over: None,
-        };
+        let parts = CtxParts::offline(dir.path());
+        let ctx = parts.ctx(&file);
         let source = |key: &str| {
             let user_env = container_env(&ctx, key, &file.containers[key], false).unwrap();
             crate::vm_call::sealed_source(&user_env, key)
