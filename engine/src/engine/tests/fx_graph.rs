@@ -344,14 +344,9 @@ async fn graph_order_namespace_teardown() {
         let handler: Arc<crate::function::HandlerFn> =
             Arc::new(|_, _, _, _| Box::pin(async { FunctionResult::Success(None) }));
         let mark = |change| {
-            engine.fx_graphs.on_change(
-                change,
-                ns,
-                "host::run",
-                &handler,
-                &engine.function_owners,
-                &engine.worker_registry,
-            )
+            engine
+                .fx_graphs
+                .on_change(change, ns, "host::run", &handler)
         };
         mark(FunctionChange::Registered);
         let before = engine.fx_graphs.snapshot(ns).unwrap();

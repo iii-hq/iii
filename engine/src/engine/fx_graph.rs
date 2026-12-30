@@ -667,8 +667,6 @@ impl FxGraphs {
         namespace: &str,
         function_id: &str,
         handler: &Arc<HandlerFn>,
-        _owners: &Owners,
-        _workers: &WorkerConnectionRegistry,
     ) {
         use crate::function::FunctionChange;
         match change {

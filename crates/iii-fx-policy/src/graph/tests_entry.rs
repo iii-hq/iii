@@ -114,7 +114,7 @@ fn changing_a_copied_call_target_invalidates_the_guard_and_its_callers() {
         .register(reg("target::run", "target", G::Confirmed))
         .unwrap();
     assert!(view(&graph, "outer::run").evaluate_entry(&path).is_ok());
-    graph.set_ceiling(&f("target::run"), G::Declared).unwrap();
+    assert!(graph.set_owner_ceiling("target", G::Declared));
     assert!(view(&graph, "outer::run").evaluate_entry(&path).is_err());
     assert_matches_rebuild(&graph);
 }
