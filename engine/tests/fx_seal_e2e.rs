@@ -1101,7 +1101,7 @@ async fn functions_info_says_whether_a_sealed_worker_serves_the_function() {
     };
     serves(&host, "host::other");
     engine.owner_of("default", "host::other").await;
-    let mut start = Start::new("default", "vault");
+    let start = Start::new("default", "vault");
     start.arm(&control, None).await.unwrap();
     let vault = guest(&engine.sealed_url(), "vault", "default", &start.token);
     serves(&vault, "host::config");
@@ -1148,7 +1148,7 @@ async fn the_adapter_of_a_live_sealed_run_is_not_handed_over() {
     engine
         .owner_of("orders", "sandbox-libkrun::worker::seal-events")
         .await;
-    let mut start = Start::new("orders", "orders");
+    let start = Start::new("orders", "orders");
     start.arm(&control, None).await.unwrap();
     let sealed = guest(&engine.sealed_url(), "orders", "orders", &start.token);
     serves_total(&sealed);
@@ -1165,7 +1165,7 @@ async fn the_adapter_of_a_live_sealed_run_is_not_handed_over() {
 
     // Once the run ended, it is replaced, but not while another one goes on.
     let opened = call(&control, HANDOVER, open).await.unwrap();
-    let mut another = Start::new("orders", "orders");
+    let another = Start::new("orders", "orders");
     another.arm(&control, None).await.unwrap();
     let next = connect();
     let complete = json!({
