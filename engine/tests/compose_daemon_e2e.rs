@@ -5487,8 +5487,8 @@ async fn take_over_with_one_failing_worker_moves_nothing() {
     seen.client.shutdown_async().await;
 }
 
-/// iii fx: a name moves only to a worker that the engine holds the `fx.tiers` of. An SDK that
-/// ignores them leaves the first copy as it was.
+/// iii fx: a name moves only to a worker that the engine holds the `fx.tiers` of, and that are
+/// those of the running worker. Else the first copy stays as it was.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn take_over_moves_no_name_to_a_worker_that_ignores_its_tiers() {
@@ -5520,6 +5520,13 @@ async fn take_over_moves_no_name_to_a_worker_that_ignores_its_tiers() {
         assert_eq!(tier, "read-only", "{info}");
     }
     a.stop().await;
+
+    // Without the tiers: the worker of `c` keeps its name and its limits.
+    let mut d = ProjectCopy::start(port, namespace, "d", &flags);
+    assert!(!d.exit().await.success(), "{}", d.log());
+    assert!(d.log().contains("TAKE_OVER_FX_CHANGED"), "{}", d.log());
+    assert!(d.starts("api").is_empty(), "{}", d.log());
+    seen.answered_by(&c).await.expect("the running copy");
     c.stop().await;
     seen.client.shutdown_async().await;
 }

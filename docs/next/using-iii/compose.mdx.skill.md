@@ -230,9 +230,10 @@ Before you use it:
 - A sealed worker (`fx.sealed`) runs only on the engine that its Compose starts, so a file that has
   one is refused before anything starts (`FX_SEAL_NEEDS_MANAGED_ENGINE`). When only the running copy
   seals a worker, its name does not move while that run lives.
-- The [`fx.tiers`](#worker-tiers) and the trust of each worker are those of the second copy's file. A
-  name moves only to a worker that the engine holds the tiers of: one whose SDK ignores `fx.tiers`
-  fails with `FX_TIERS_NOT_APPLIED` in step 1.
+- Give each worker the same [`fx.tiers`](#worker-tiers) and the same trust in both copies. The
+  second copy does not take over a worker that runs with others (`TAKE_OVER_FX_CHANGED`): make the
+  change in the running copy first. A name moves only to a worker that the engine holds the tiers
+  of: one whose SDK ignores `fx.tiers` fails with `FX_TIERS_NOT_APPLIED` in step 1.
 - A configuration that the running copy had no value for keeps the one the second copy wrote, also
   when nothing moves: the engine has no way to remove an entry.
 - A second copy that loses the engine for more than 15 s, or is killed with `SIGKILL`, during step 1
@@ -551,9 +552,10 @@ replace a running worker: an engine without `engine::workers::handover`, or a li
 does not expose that function or gives Compose and the worker another auth `context`. A worker that
 crashed, a restart of the whole project, and an update that changes a package start after the stop.
 
-A new process with other `fx.tiers` has them from its first call, while the old one ends its calls
-with its own. It gets the name only after the engine says that it has them: with an SDK that ignores
-`fx.tiers`, the restart fails with `FX_TIERS_NOT_APPLIED` and the running worker keeps serving.
+Compose also stops the worker first when its `fx.tiers`, its `fx.sealed`, or its trust changed, so
+it never goes on without its new limits because its replacement did not start. The new process gets
+the name only after the engine says that it has its `fx.tiers`: with an SDK that ignores them, the
+restart fails with `FX_TIERS_NOT_APPLIED` and the running worker keeps serving.
 
 ### Stopping a project
 
@@ -2880,7 +2882,7 @@ with a message that starts `the request of compose::<name> is not valid:`.
 | Daemon and project  | `NO_COMPOSE_FILE`, `COMPOSE_FILE_AMBIGUOUS`, `WRONG_DAEMON`, `INVALID_REQUEST`, `INVALID_NAMESPACE`, `UNKNOWN_CONTAINER`, `UNKNOWN_PROJECT`, `PROJECT_RESTART_REQUIRED`, `INVALID_STATE_FILE`, `STATE_DIR_UNAVAILABLE`, `DAEMON_ALREADY_SERVING`, `DAEMON_NAMESPACE_TAKEN`, `PROJECT_BUSY`, `IO_ERROR`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | VM workers          | `VM_SCRIPTS_MISSING`, `SANDBOX_ADAPTER_NOT_DECLARED`, `SANDBOX_ADAPTER_TOO_OLD`, `SANDBOX_BUILD_UNSUPPORTED`, `SANDBOX_BINARY_UNSUPPORTED`, `SANDBOX_RUN_NOT_A_VM_WORKER`, `SANDBOX_BINARY_WITHOUT_BASE_IMAGE`, `SANDBOX_BUILD_WITHOUT_RUN`, `SANDBOX_RUN_WITHOUT_BUILD`, `SANDBOX_WORKER_MISMATCH`, `SANDBOX_UNSUPPORTED_PLATFORM`, `SANDBOX_CONTRACT_UNSUPPORTED`, `BUILD_INPUT_CHANGED`, `BUILD_FAILED`, `OPERATION_CANCELLED`                                                                                                                                                                                                                                                                                                                                                        |
 | Sealed workers      | `FX_SEALED_NEEDS_VM`, `FX_SEALED_ADAPTER`, `FX_SEALED_RESERVED_ENV`, `FX_SEAL_NEEDS_MANAGED_ENGINE`, `FX_SEAL_ADAPTER_UNSUPPORTED`, `FX_SEAL_ADAPTER_UNAVAILABLE`, `FX_SEAL_NOT_COMPILED`, `FX_SEAL_WRITABLE_FOLDER`, `FX_SEAL_MOUNT_SET`, `FX_SEAL_LIBRARY`, `FX_SEAL_NETWORK_LIMIT`, `FX_SEAL_OPERATOR_PLANE`, `FX_SEAL_PROTECTED`, `FX_SEAL_CONFIG_REFERENCE`, `FX_SEAL_CONFIG_SHARED`, `FX_SEAL_NO_PACKAGE`, `FX_SEAL_START_REFUSED`, `FX_SEAL_RECEIPT`, `FX_SEAL_PACKAGE_CHANGED`, `FX_SEAL_LOST`, `FX_SEAL_WORKLOAD_EXITED`, `FX_SEAL_STOP_UNCONFIRMED`, `FX_SEAL_EVIDENCE_UNDELIVERED`, `FX_SEAL_CONTROL`; from the engine, unchanged: `FX_SEAL_UNAVAILABLE`, `FX_SEAL_FORBIDDEN`, `FX_SEAL_UNBOUND`, `FX_SEAL_BUSY`, `FX_SEAL_GAP`, `FX_SEAL_INVALID`, `FX_BREACH_NOT_PERSISTED` |
-| Command line        | `FILE_REQUIRES_UP`, `TAKE_OVER_REQUIRES_UP`, `TAKE_OVER_NEEDS_ENGINE`, `TAKE_OVER_NO_DAEMON`, `TAKE_OVER_FORBIDDEN`, `BUILD_CONFLICTS_WITH_SERVE_OPTIONS`, `BUILD_PLAN_STALE`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| Command line        | `FILE_REQUIRES_UP`, `TAKE_OVER_REQUIRES_UP`, `TAKE_OVER_NEEDS_ENGINE`, `TAKE_OVER_NO_DAEMON`, `TAKE_OVER_FORBIDDEN`, `TAKE_OVER_FX_CHANGED`, `BUILD_CONFLICTS_WITH_SERVE_OPTIONS`, `BUILD_PLAN_STALE`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 
 These are literal diagnostic identifiers emitted by Compose, not worker categories.
 `ENGINE_WORKER_IS_BUILTIN` reports that a worker declared under `containers` is already supplied by

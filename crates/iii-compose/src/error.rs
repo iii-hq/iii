@@ -138,6 +138,15 @@ pub enum ComposeError {
     )]
     TakeOverForbidden { container: String, message: String },
 
+    /// iii fx: with a replacement that fails, or with `--leave-running`, the running worker would
+    /// go on with its own.
+    #[error(
+        "container '{container}': the worker that runs has other fx.tiers or another trust than \
+         this file gives it. Make the change in the running copy first, or stop that copy and \
+         start this one without --take-over"
+    )]
+    TakeOverFxChanged { container: String },
+
     #[error(
         "the take-over is incomplete: {containers} did not move to this copy, so check them \
          before you stop the other one"
@@ -1034,6 +1043,7 @@ impl ComposeError {
             Self::TakeOverEngineLost => "TAKE_OVER_ENGINE_LOST",
             Self::TakeOverUnchecked { .. } => "TAKE_OVER_UNCHECKED",
             Self::TakeOverForbidden { .. } => "TAKE_OVER_FORBIDDEN",
+            Self::TakeOverFxChanged { .. } => "TAKE_OVER_FX_CHANGED",
             Self::TakeOverNoDaemon { .. } => "TAKE_OVER_NO_DAEMON",
             Self::FunctionChangesWorker { .. } => "FUNCTION_CHANGES_WORKER",
             Self::TakeOverIncomplete { .. } => "TAKE_OVER_INCOMPLETE",

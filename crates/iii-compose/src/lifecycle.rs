@@ -1679,7 +1679,7 @@ async fn restart_one_scoped(
         report::plan_labeled(&[(key.to_string(), 0)], &version_labels(ctx.file, [key]));
     }
     if retry.is_none()
-        && let Some(handover) = open_handover(ctx, children, key).await
+        && let Some(handover) = open_handover(ctx, children, records, key).await
     {
         let shutdown = match shutdown.clone().filter(|_| cancel_replacement) {
             Some(signal) => signal.or(ctx.shutdown.signal()),
@@ -1894,16 +1894,30 @@ enum Replaced {
 
 /// Opens the handover of a container that restarts `start-first`. `None` when it restarts by
 /// stopping first: it asked for that, it is not running, or it cannot run twice, which is said.
-async fn open_handover(ctx: &LifecycleCtx<'_>, children: &Children, key: &str) -> Option<Handover> {
+///
+/// iii fx: one that gets other limits stops first too. With a replacement that fails, it would go
+/// on without them.
+async fn open_handover(
+    ctx: &LifecycleCtx<'_>,
+    children: &Children,
+    records: &BTreeMap<String, ChildRecord>,
+    key: &str,
+) -> Option<Handover> {
     let container = ctx.file.containers.get(key)?;
     if container.restart.order != RestartOrder::StartFirst || !is_running(children, key) {
         return None;
     }
     let refused = if crate::sandbox::runs_in_vm(container) {
         "it runs in a VM or a jail".to_string()
+    } else if has_outdated_trust(ctx, key, records) {
+        "its trust changed".to_string()
     } else {
-        match open_with_token(ctx, key).await {
-            Ok(handover) => return Some(handover),
+        match has_other_fx(ctx, container, key).await {
+            Ok(false) => match open_with_token(ctx, key).await {
+                Ok(handover) => return Some(handover),
+                Err(reason) => reason.to_string(),
+            },
+            Ok(true) => "its fx.tiers or its trust changed".to_string(),
             Err(reason) => reason.to_string(),
         }
     };
@@ -1912,6 +1926,16 @@ async fn open_handover(ctx: &LifecycleCtx<'_>, children: &Children, key: &str) -
         false,
     );
     None
+}
+
+/// iii fx: whether the worker that runs for container `key` has other limits than the file gives
+/// it: the engine says which ones it registered with.
+async fn has_other_fx(ctx: &LifecycleCtx<'_>, container: &Container, key: &str) -> Result<bool> {
+    let ceiling = crate::fx::trust::ceiling(container, &ctx.file.fx.trusted_authors);
+    let (namespace, tiers) = (ctx.project_namespace, container.fx.tiers());
+    ctx.engine
+        .runs_with_other_fx(namespace, key, tiers, ceiling.as_str())
+        .await
 }
 
 /// Starts the replacement of a running container beside it, and stops the running one once the
@@ -3279,7 +3303,7 @@ async fn report_handed_over(
 /// Starts a container beside the copy of this project that runs it, if one does: under a
 /// handover, so it takes nothing yet, and returns the handover's id. A name nobody holds is
 /// started as usual. One that is held and cannot be handed over is waited for, but for a worker
-/// that this copy may not replace: that is refused at once.
+/// that this copy may not replace, or gives other limits (iii fx): that is refused at once.
 async fn start_beside(
     ctx: &LifecycleCtx<'_>,
     key: &str,
@@ -3301,6 +3325,10 @@ async fn start_beside(
         }
         let refused = if crate::sandbox::runs_in_vm(container) {
             "it runs in a VM or a jail".to_string()
+        } else if has_other_fx(ctx, container, key).await? {
+            return Err(ComposeError::TakeOverFxChanged {
+                container: key.to_string(),
+            });
         } else {
             match open_with_token(ctx, key).await {
                 Ok(handover) => return Ok(Some(handover)),
@@ -7137,6 +7165,7 @@ containers:
             "engine::workers::list" => answered(serde_json::json!({
                 "workers": [{ "name": "api", "namespace": "shop" }]
             })),
+            "engine::workers::info" => answered(serde_json::json!({ "worker": {} })),
             "engine::workers::handover" => serde_json::json!({
                 "error": { "code": "HANDOVER_OTHER_PRINCIPAL", "message": "of another principal" }
             }),
@@ -7155,6 +7184,62 @@ containers:
             panic!("it started");
         };
         assert_eq!(error.code(), "TAKE_OVER_FORBIDDEN", "{error}");
+    }
+
+    /// iii fx: a worker of the running copy keeps its limits until it stops, so a copy that gives
+    /// it others does not take it over. An SDK that sends no `fx` says nothing of the trust.
+    #[tokio::test]
+    async fn a_take_over_that_changes_the_fx_of_a_worker_is_refused() {
+        use crate::sandbox::tests::{answered, not_found};
+        for (runs_with, fx, code) in [
+            (
+                serde_json::json!(null),
+                ", fx: {tiers: [read-only]}",
+                "TAKE_OVER_FX_CHANGED",
+            ),
+            (
+                serde_json::json!({ "ceiling": "self-declared" }),
+                "",
+                "TAKE_OVER_FX_CHANGED",
+            ),
+            (
+                serde_json::json!({ "ceiling": "confirmed", "tiers": [{ "name": "other" }] }),
+                "",
+                "TAKE_OVER_FX_CHANGED",
+            ),
+            // The next step, which this engine refuses.
+            (
+                serde_json::json!({ "ceiling": "confirmed" }),
+                "",
+                "TAKE_OVER_FORBIDDEN",
+            ),
+            (serde_json::json!(null), "", "TAKE_OVER_FORBIDDEN"),
+        ] {
+            let info = serde_json::json!({ "worker": { "fx": runs_with } });
+            let mut parts = SealedParts::with_engine(move |function, _| match function {
+                "engine::workers::list" => answered(serde_json::json!({
+                    "workers": [{ "name": "api", "namespace": "shop" }]
+                })),
+                "engine::workers::info" => answered(info.clone()),
+                "engine::workers::handover" => serde_json::json!({
+                    "error": { "code": "HANDOVER_OTHER_PRINCIPAL", "message": "no" }
+                }),
+                _ => not_found(),
+            })
+            .await;
+            parts.file = ComposeFile::parse(
+                &format!(
+                    "containers:\n  api: {{worker: path://./api, scripts: {{run: ./api}}{fx}}}\n"
+                ),
+                parts.dir.path().join("worker-compose.yaml"),
+            )
+            .unwrap();
+            let started = start_beside(&parts.ctx(), "api", None, "op").await;
+            let (StartAttempt::Failed(error, None), None) = started else {
+                panic!("it started");
+            };
+            assert_eq!(error.code(), code, "{runs_with}{fx}: {error}");
+        }
     }
 
     /// iii fx: the answer of a `--config-function` is checked as any other value, and no grant of
@@ -9057,26 +9142,42 @@ mod start_first_tests {
     const TIERS: &str = "      order: start-first\n    fx: {tiers: [read-only]}\n";
     const NO_TIERS: &str = "      order: start-first\n";
 
-    /// The new process gets its tiers, and still says whose replacement it is.
+    /// An edit of `fx` stops the worker first, so it does not go on without its new limits because
+    /// its replacement did not come up.
     #[tokio::test(flavor = "multi_thread")]
-    async fn an_edit_that_gives_tiers_starts_the_replacement_with_them() {
+    async fn an_edit_that_gives_tiers_stops_the_worker_first() {
         let api = Running::up("").await;
-        let env = api.dir.path().join("env");
-        let script = format!(
-            "echo \"$$III_ISOLATION $$III_FX\" > {}; echo $$$$",
-            env.display()
-        );
-        let path = api.dir.path().join("worker-compose.yaml");
-        let text = std::fs::read_to_string(&path).unwrap();
-        std::fs::write(&path, text.replace("echo $$$$", &script)).unwrap();
+        *api.engine.complete.lock().unwrap() = Some(failure("HANDOVER_TIMEOUT"));
         let up = api.edit(NO_TIERS, TIERS).await;
-        let processes = api.processes();
+        let starts = std::fs::read_to_string(api.dir.path().join("starts")).unwrap();
+        let first = starts.lines().next().unwrap().parse().unwrap();
+        let (first, processes) = (crate::process::is_running(first), api.processes());
         api.project.shutdown().await;
         assert_eq!(up.status, crate::lifecycle::OpStatus::Ok, "{up:?}");
+        assert!(!first, "the process without tiers still runs: {up:?}");
         assert_eq!(processes, (2, true));
-        let env = std::fs::read_to_string(env).unwrap();
-        assert!(env.starts_with("handover:"), "{env}");
-        assert!(env.contains("\"read-only\""), "{env}");
+        let asked = api.engine.asked.load(Ordering::SeqCst);
+        assert!(!asked, "it was replaced beside the running one");
+        let fx = std::fs::read_to_string(api.dir.path().join("fx")).unwrap();
+        assert!(fx.lines().last().unwrap().contains("\"read-only\""), "{fx}");
+    }
+
+    /// So does another trust of its package, also when no edit of the file gave it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn another_trust_stops_the_worker_first() {
+        let api = Running::up("").await;
+        let registered_with = "{\"ceiling\":\"self-declared\"}\n";
+        std::fs::write(api.dir.path().join("fx"), registered_with).unwrap();
+        let engine = api.engine.clone();
+        let (restart, started) = api.restart().await;
+        assert_eq!(
+            restart.status,
+            crate::lifecycle::OpStatus::Ok,
+            "{restart:?}"
+        );
+        assert_eq!(started, 2);
+        let asked = engine.asked.load(Ordering::SeqCst);
+        assert!(!asked, "it was replaced beside the running one");
     }
 
     /// A replacement whose SDK ignores the tiers never gets the name: the worker it was to

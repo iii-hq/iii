@@ -1320,7 +1320,32 @@ impl EngineClient {
     /// the `fx` its SDK sent when it registered, or the one of its sealed run. `None`: no such
     /// worker now.
     async fn holds_tiers(&self, namespace: &str, container: &str) -> Result<Option<bool>> {
-        let response = match self
+        let info = self.worker_info(namespace, container).await?;
+        Ok(info.as_ref().map(has_tiers))
+    }
+
+    /// iii fx: whether the worker named `container` runs with other `fx.tiers` than `tiers`, or
+    /// with another trust than `ceiling`. An SDK that sends no `fx` says nothing of the trust.
+    pub(crate) async fn runs_with_other_fx(
+        &self,
+        namespace: &str,
+        container: &str,
+        tiers: &[iii_fx_policy::NamedTier],
+        ceiling: &str,
+    ) -> Result<bool> {
+        let Some(info) = self.worker_info(namespace, container).await? else {
+            return Ok(false);
+        };
+        let fx = &info["worker"]["fx"];
+        let held = fx["tiers"].as_array().map_or(&[][..], Vec::as_slice);
+        Ok(json!(held) != json!(tiers)
+            || fx["ceiling"].as_str().is_some_and(|held| held != ceiling))
+    }
+
+    /// What the engine says of the worker named `container` in `namespace`. `None`: no such worker
+    /// now.
+    async fn worker_info(&self, namespace: &str, container: &str) -> Result<Option<Value>> {
+        match self
             .client
             .call(
                 CallRequest {
@@ -1333,16 +1358,13 @@ impl EngineClient {
             )
             .await
         {
-            Ok(response) => response,
-            Err(source) if is_not_found(&source) => return Ok(None),
-            Err(source) => {
-                return Err(ComposeError::EngineCallFailed {
-                    function: "engine::workers::info".to_string(),
-                    message: source.to_string(),
-                });
-            }
-        };
-        Ok(Some(has_tiers(&response)))
+            Ok(response) => Ok(Some(response)),
+            Err(source) if is_not_found(&source) => Ok(None),
+            Err(source) => Err(ComposeError::EngineCallFailed {
+                function: "engine::workers::info".to_string(),
+                message: source.to_string(),
+            }),
+        }
     }
 
     /// [`Self::is_registered`]; `None` when the engine is away, or goes away before it says.

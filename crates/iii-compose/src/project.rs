@@ -5169,6 +5169,7 @@ mod adapter_restart_tests {
 
         let root = dir.path().to_path_buf();
         let (url, _called) = fake_engine_url(move |function, data| match function {
+            "engine::workers::info" => answered(json!({ "worker": {} })),
             "engine::workers::handover" if data["action"] == "complete" => {
                 json!({ "error": { "code": "HANDOVER_TIMEOUT", "message": "no" } })
             }
