@@ -787,6 +787,10 @@ pub struct Daemon {
     /// same path a SIGTERM takes, so a remote stop and a local one cannot
     /// diverge in what they tear down.
     stop_requested: std::sync::atomic::AtomicBool,
+    /// The next whole-project `up` takes over another copy of it (`--take-over`).
+    take_over: std::sync::Mutex<Option<BTreeSet<String>>>,
+    /// The open handover of this daemon's own name, until the name is moved.
+    own_handover: std::sync::Mutex<Option<(String, String)>>,
     shutdown: crate::shutdown::ShutdownController,
     /// Joined before project state is cleared; supervision must not write later.
     supervisor: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -1048,6 +1052,7 @@ impl Daemon {
             project_namespace_override,
             engine_policy,
             crate::shutdown::ShutdownController::default(),
+            None,
         )
     }
 
@@ -1057,6 +1062,8 @@ impl Daemon {
         project_namespace_override: Option<String>,
         engine_policy: EnginePolicy,
         shutdown: crate::shutdown::ShutdownController,
+        // Says which handover of its own name this daemon is the replacement of.
+        token: Option<&str>,
     ) -> Arc<Self> {
         // A managed file is the sole engine source. Public callers receive the
         // same guarantee as the CLI: workers and policy checks cannot point at
@@ -1068,10 +1075,11 @@ impl Daemon {
         // The name stays fixed and the *namespace* carries the identity, so
         // the lease is `(daemon_namespace, compose)`: two machines coexist, and two
         // daemons claiming to be the same machine cannot.
-        let engine = Arc::new(EngineClient::connect(
+        let engine = Arc::new(EngineClient::connect_replacing(
             &engine_url,
             DAEMON_WORKER_NAME,
             &daemon_namespace,
+            token,
         ));
 
         let daemon = Arc::new(Self {
@@ -1085,6 +1093,8 @@ impl Daemon {
             mutations: Mutex::new(BTreeMap::new()),
             operations: crate::operation::OperationManager::new(engine.client()),
             stop_requested: std::sync::atomic::AtomicBool::new(false),
+            take_over: Default::default(),
+            own_handover: Default::default(),
             shutdown,
             supervisor: Mutex::new(None),
             builds: Mutex::new(BTreeMap::new()),
@@ -1138,6 +1148,106 @@ impl Daemon {
             .ok_or_else(|| ComposeError::OperationCancelled {
                 operation_id: operation_id.to_string(),
             })
+    }
+
+    /// Makes the next whole-project `up` take over another copy of the project. `own_handover`
+    /// is that of the daemon's name and its token, when another daemon holds it.
+    pub(crate) fn set_take_over(
+        &self,
+        own_handover: Option<(String, String)>,
+        leave_running: BTreeSet<String>,
+    ) {
+        *self.take_over() = Some(leave_running);
+        *self.own_handover() = own_handover;
+    }
+
+    fn take_over(&self) -> std::sync::MutexGuard<'_, Option<BTreeSet<String>>> {
+        self.take_over
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn own_handover(&self) -> std::sync::MutexGuard<'_, Option<(String, String)>> {
+        self.own_handover
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Moves this daemon's name from the copy it took over to this one. Keeps trying, and
+    /// keeps the handover open meanwhile: one that runs out refuses this daemon the name.
+    pub(crate) async fn take_own_name_over(self: &Arc<Self>) {
+        if self.move_own_name().await {
+            return;
+        }
+        let daemon = self.clone();
+        tokio::spawn(async move {
+            let shutdown = daemon.shutdown.signal();
+            loop {
+                if shutdown
+                    .clone()
+                    .run(tokio::time::sleep(OWN_HANDOVER_RETRY))
+                    .await
+                    .is_none()
+                    || daemon.engine.fatal_error().is_some()
+                    || daemon.move_own_name().await
+                {
+                    return;
+                }
+            }
+        });
+    }
+
+    /// Whether there is nothing left to move.
+    async fn move_own_name(&self) -> bool {
+        let Some((mut handover, token)) = self.own_handover().clone() else {
+            return true;
+        };
+        // An engine that restarted gave it to whoever asked first. Opening a handover then
+        // would be against itself, and in the way of the next copy's.
+        if self.engine.holds_name(&self.worker_name).await {
+            self.own_handover().take();
+            return true;
+        }
+        match self
+            .engine
+            .open_handover_as(&self.daemon_namespace, &self.worker_name, &token)
+            .await
+        {
+            Ok(renewed) => {
+                handover = renewed;
+                *self.own_handover() = Some((handover.clone(), token));
+            }
+            // Gone with a restart of the engine: the name is whoever asked for it first.
+            Err(error) if crate::engine::nobody_holds_it(&error) => {}
+            Err(error) => crate::report::daemon_line(&format!("compose::*: {error}"), true),
+        }
+        let moved = self
+            .engine
+            .complete_handover(
+                &handover,
+                &self.worker_name,
+                None,
+                OWN_HANDOVER_WAIT,
+                OWN_HANDOVER_WAIT,
+                Path::new(""),
+            )
+            .await;
+        match moved {
+            Ok(moved) => {
+                if moved.from_a_holder {
+                    self.engine.mark_took_over();
+                }
+                self.own_handover().take();
+                true
+            }
+            Err(error) => {
+                crate::report::daemon_line(
+                    &format!("compose::* still answers from the other copy, trying again: {error}"),
+                    true,
+                );
+                false
+            }
+        }
     }
 
     pub fn engine(&self) -> &EngineClient {
@@ -1475,6 +1585,15 @@ impl Daemon {
             crate::report::containers_starting();
         })
         .await;
+        let take_over = match container {
+            None => self.take_over().take(),
+            Some(_) => None,
+        };
+        if let Some(leave_running) = take_over {
+            return Ok(project
+                .take_over_until_shutdown(operation_id, shutdown, &leave_running)
+                .await);
+        }
         Ok(project
             .up_until_shutdown(container, operation_id, shutdown)
             .await)
@@ -3339,10 +3458,38 @@ impl Daemon {
         container: Option<&str>,
         operation_id: String,
     ) -> Result<OpResult> {
+        self.stop_containers(file, container, false, operation_id)
+            .await
+    }
+
+    /// `down` of one container that leaves those starting after it running, and cancels no build.
+    pub async fn down_alone(
+        &self,
+        file: Option<&Path>,
+        container: &str,
+        operation_id: String,
+    ) -> Result<OpResult> {
+        self.stop_containers(file, Some(container), true, operation_id)
+            .await
+    }
+
+    async fn stop_containers(
+        &self,
+        file: Option<&Path>,
+        container: Option<&str>,
+        alone: bool,
+        operation_id: String,
+    ) -> Result<OpResult> {
         let path = self.resolve_file(file).await?;
         let path = path.as_path();
         let gate = self.build_gate(path).await;
-        let scope = self.teardown_scope(path, container).await?;
+        // Alone, it cancels no build: the build of what starts after it goes on as that worker
+        // does, and has this one in its scope, as a dependency.
+        let only = |scope: Option<BTreeSet<String>>| match alone {
+            true => Some(BTreeSet::new()),
+            false => scope,
+        };
+        let scope = only(self.teardown_scope(path, container).await?);
         // Known resources must stop even if the operator's current YAML or lock is invalid.
         // Close admission before waiting for mutation: preparation may own a new adapter.
         let admitted = async {
@@ -3372,13 +3519,17 @@ impl Daemon {
             None => admitted.await,
         };
         // Re-read only the retained graph: a mutation ahead of down may have replaced it.
-        let _current_stopping = gate.stop(self.teardown_scope(path, container).await?).await;
+        let current = only(self.teardown_scope(path, container).await?);
+        let _current_stopping = gate.stop(current).await;
         crate::report::mutation_begin(path);
         let project = match self.loaded_project(path).await {
             Some(project) => project,
             None => self.project(path).await?,
         };
-        Ok(project.down(container, operation_id).await)
+        Ok(match container {
+            Some(key) if alone => project.down_alone(key, operation_id).await,
+            _ => project.down(container, operation_id).await,
+        })
     }
 
     /// The file a call meant: the one it named, else the project this daemon
@@ -3538,6 +3689,14 @@ impl Daemon {
         self.shutdown.cancel();
         self.operations.cancel_all().await;
         self.stop_supervisor().await;
+        // Not moved yet: a take-over that failed leaves the other daemon as it was. Before the
+        // projects, whose shutdown ends the connection, and not at all without one.
+        let own_handover = self.own_handover().take();
+        if let Some((handover, _)) = own_handover
+            && self.engine.is_connected()
+        {
+            self.engine.cancel_handover(&handover).await;
+        }
         let projects: Vec<Arc<Project>> = self.loaded().await;
         for project in projects {
             project.shutdown().await;
@@ -3557,6 +3716,39 @@ impl Daemon {
         self.engine.shutdown().await;
     }
 
+    /// Stops the workers of a daemon that was taken over and lost the engine, and does not
+    /// connect again. The process stays until it is told to stop.
+    async fn retire(&self) {
+        crate::report::daemon_line(
+            "lost the engine after being taken over: stopping the workers that were replaced; \
+             the others stay, and are not restarted any more",
+            false,
+        );
+        self.engine.mark_exited();
+        self.engine.shutdown().await;
+        for project in self.loaded().await {
+            project.stop_taken().await;
+        }
+    }
+
+    /// Notes each loss of the engine's connection, also one that ends before [`Self::supervise`]
+    /// looks again: a tick of it lasts as long as what it does, a restart or a re-check included.
+    async fn note_drops(
+        weak: std::sync::Weak<Self>,
+        shutdown: crate::shutdown::ShutdownSignal,
+        drops: Arc<Drops>,
+    ) {
+        while shutdown
+            .clone()
+            .run(tokio::time::sleep(SUPERVISION_INTERVAL))
+            .await
+            .is_some()
+        {
+            let Some(daemon) = weak.upgrade() else { return };
+            drops.note(daemon.engine.is_connected(), daemon.engine.is_taken_over());
+        }
+    }
+
     /// Starts the loop that notices a child dying after it was ready, and the
     /// connection coming back.
     ///
@@ -3566,8 +3758,14 @@ impl Daemon {
     fn supervise(daemon: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let weak = Arc::downgrade(daemon);
         let shutdown = daemon.shutdown.signal();
+        let drops = Arc::new(Drops::default());
+        tokio::spawn(Self::note_drops(
+            weak.clone(),
+            shutdown.clone(),
+            drops.clone(),
+        ));
         tokio::spawn(async move {
-            let mut was_connected = true;
+            let mut ticks = 0u32;
             loop {
                 if shutdown
                     .run(tokio::time::sleep(SUPERVISION_INTERVAL))
@@ -3581,9 +3779,28 @@ impl Daemon {
                     return;
                 }
 
+                // Noticed here too, before anything exits: once the later copy is gone,
+                // nothing would show it any more.
+                ticks = ticks.wrapping_add(1);
+                if ticks.is_multiple_of(TAKEN_OVER_CHECK_EVERY)
+                    && !daemon.loaded().await.is_empty()
+                    && shutdown
+                        .clone()
+                        .run(daemon.engine.check_taken_over(DAEMON_WORKER_NAME))
+                        .await
+                        .is_none()
+                {
+                    return;
+                }
+
                 let connected = daemon.engine.is_connected();
-                let reconnected = connected && !was_connected;
-                was_connected = connected;
+                drops.note(connected, daemon.engine.is_taken_over());
+                // Back on the engine, this daemon and its workers would take the names of the
+                // copy that took it over whenever they asked first.
+                if drops.once_taken_over() && !daemon.engine.has_exited() {
+                    daemon.retire().await;
+                }
+                let reconnected = drops.ended(connected);
 
                 let projects: Vec<Arc<Project>> = daemon.loaded().await;
                 for project in projects {
@@ -3604,6 +3821,56 @@ impl Daemon {
                 }
             }
         })
+    }
+}
+
+/// The losses of the engine's connection that supervision has not dealt with yet.
+#[derive(Default)]
+struct Drops {
+    any: std::sync::atomic::AtomicBool,
+    taken_over: std::sync::atomic::AtomicBool,
+}
+
+impl Drops {
+    fn note(&self, connected: bool, taken_over: bool) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if !connected {
+            self.any.store(true, SeqCst);
+            self.taken_over.fetch_or(taken_over, SeqCst);
+        }
+    }
+
+    /// Whether one was after another copy took this daemon over, ended or not.
+    fn once_taken_over(&self) -> bool {
+        self.taken_over.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Whether one ended, said once.
+    fn ended(&self, connected: bool) -> bool {
+        connected && self.any.swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[cfg(test)]
+mod drops_tests {
+    use super::Drops;
+
+    /// A tick can last longer than an outage: what it did not see still counts.
+    #[test]
+    fn a_loss_that_ended_between_two_ticks_is_dealt_with() {
+        let drops = Drops::default();
+        drops.note(true, false);
+        assert!(!drops.ended(true));
+        drops.note(false, false);
+        assert!(!drops.ended(false), "it has not ended");
+        assert!(drops.ended(true));
+        assert!(!drops.ended(true), "said once");
+        // Before the take-over: the workers left here are still this copy's.
+        drops.note(true, true);
+        assert!(!drops.once_taken_over());
+        drops.note(false, true);
+        drops.note(true, true);
+        assert!(drops.once_taken_over());
     }
 }
 
@@ -3759,6 +4026,73 @@ impl From<&crate::lifecycle::OpError> for MutationError {
 /// engine hands to one connection, so a second daemon is refused at
 /// registration rather than left running unreachable.
 pub const DAEMON_WORKER_NAME: &str = "compose";
+
+/// Supervision ticks between two looks at whether another daemon took this one over.
+const TAKEN_OVER_CHECK_EVERY: u32 = 4;
+/// How long moving the daemon's own name may take.
+const OWN_HANDOVER_WAIT: Duration = Duration::from_secs(30);
+/// How long before trying again to move it.
+const OWN_HANDOVER_RETRY: Duration = Duration::from_secs(5);
+
+/// Opens the handover of the daemon name `compose` in `namespace`, for a daemon about to connect
+/// with `--take-over`. `None` when nobody holds the name, when its holder runs other projects and
+/// no copy of `file`'s, or after waiting up to `wait` for the holder to leave an engine that
+/// cannot hand it over.
+pub(crate) async fn open_own_handover(
+    engine_url: &str,
+    namespace: &str,
+    project_namespace: &str,
+    file: &ComposeFile,
+    wait: Duration,
+    token: &str,
+) -> Option<String> {
+    // Under a name of its own: the daemon's is what is being handed over.
+    let name = format!("compose-take-over:{}", uuid::Uuid::new_v4().simple());
+    let engine = EngineClient::connect(engine_url, &name, namespace);
+    if engine
+        .is_registered(namespace, DAEMON_WORKER_NAME)
+        .await
+        .unwrap_or(false)
+        && engine
+            .runs_only_other_projects(project_namespace, file)
+            .await
+    {
+        // The engine refuses this daemon the name, as it does to any `--up`.
+        crate::report::daemon_line(
+            "the compose daemon that is running has no copy of this project to take over",
+            true,
+        );
+        engine.shutdown().await;
+        return None;
+    }
+    let handover = match engine
+        .open_handover_as(namespace, DAEMON_WORKER_NAME, token)
+        .await
+    {
+        Ok(handover) => Some(handover),
+        Err(error) if crate::engine::nobody_holds_it(&error) => None,
+        Err(error) => {
+            crate::report::daemon_line(
+                &format!("waiting for the compose daemon that is running to stop: {error}"),
+                false,
+            );
+            let held = async {
+                while engine
+                    .is_registered(namespace, DAEMON_WORKER_NAME)
+                    .await
+                    .unwrap_or(false)
+                {
+                    tokio::time::sleep(SUPERVISION_INTERVAL).await;
+                }
+            };
+            // Still held, the engine refuses this daemon, which says why.
+            let _ = tokio::time::timeout(wait, held).await;
+            None
+        }
+    };
+    engine.shutdown().await;
+    handover
+}
 
 /// Writes through a temporary file in the same directory, then renames.
 ///
@@ -9000,6 +9334,38 @@ pub(crate) mod findings_lifecycle_tests {
                 .unwrap_err()
                 .code(),
             "OPERATION_CANCELLED"
+        );
+        drop(mutation);
+        let (web, down) = tokio::join!(web, down);
+        assert!(!web.unwrap().cancelled);
+        assert_eq!(down.unwrap().status, crate::lifecycle::OpStatus::Ok);
+    }
+
+    /// A worker stopped alone leaves what starts after it running, and building.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn down_alone_does_not_cancel_the_builds_of_what_starts_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        manifest(dir.path(), "api", "scripts: {start: run}\n");
+        manifest(dir.path(), "web", "scripts: {start: run}\n");
+        let path = compose_path(
+            dir.path(),
+            "containers:\n  api: {worker: path://./api, scripts: {build: echo built, run: echo ready}}\n  web: {worker: path://./web, start_after: [api], scripts: {build: echo built, run: echo ready}}\n",
+        );
+        let daemon = crate::daemon::Daemon::start(
+            "ws://127.0.0.1:1/ws".into(),
+            uuid::Uuid::new_v4().to_string(),
+            None,
+            crate::daemon::EnginePolicy::External,
+        );
+        let _daemon_cleanup = DaemonCleanup(Some(std::sync::Arc::clone(&daemon)));
+        let mutation = daemon.lock_mutation(&path, "compose::add", "test").await;
+        let mut web = Box::pin(daemon.build(Some(&path), Some("web"), "queued-web".into()));
+        assert!(futures::poll!(web.as_mut()).is_pending());
+        let mut down = Box::pin(daemon.down_alone(Some(&path), "api", "down".into()));
+        assert!(futures::poll!(down.as_mut()).is_pending());
+        assert!(
+            futures::poll!(web.as_mut()).is_pending(),
+            "the build of a dependent was cancelled"
         );
         drop(mutation);
         let (web, down) = tokio::join!(web, down);

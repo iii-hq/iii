@@ -159,6 +159,8 @@ enum RestartCause {
 /// a project come back with its budget already spent.
 #[derive(Debug, Default)]
 struct RestartBookkeeping {
+    /// Containers whose name a copy that took this one over has: left as they are.
+    replaced: std::collections::BTreeSet<String>,
     attempts: BTreeMap<String, RestartAttempts>,
     leases: BTreeMap<String, RestartLease>,
     next_lease: u64,
@@ -192,12 +194,14 @@ impl RestartBookkeeping {
     fn operator_took_control(&mut self, target: Option<&str>) {
         match target {
             Some(key) => {
+                self.replaced.remove(key);
                 self.leases.remove(key);
                 if let Some(attempt) = self.attempts.get_mut(key) {
                     attempt.due = None;
                 }
             }
             None => {
+                self.replaced.clear();
                 self.leases.clear();
                 for attempt in self.attempts.values_mut() {
                     attempt.due = None;
@@ -393,7 +397,7 @@ impl Project {
     /// the two are the same outage.
     pub(crate) async fn reconcile_after_reconnect(&self) {
         let shutdown = self.shutdown.signal();
-        if shutdown.requested() {
+        if shutdown.requested() || self.engine.is_taken_over() {
             return;
         }
         daemon_line(
@@ -431,9 +435,10 @@ impl Project {
 
         for (key, budget) in running {
             match self.wait_for_reregistration(&key, budget).await {
-                Some(true) => continue,
-                Some(false) => {}
-                None => return,
+                Some(Reregistered::Yes) => continue,
+                Some(Reregistered::No) => {}
+                // Its next return is another reconnect, and every container is checked then.
+                Some(Reregistered::EngineAway) | None => return,
             }
             if shutdown.requested() {
                 return;
@@ -463,14 +468,15 @@ impl Project {
         }
     }
 
-    /// Polls the engine until `key` is registered again, or the budget runs
-    /// out. Never holds the lock across the wait — `up` and `status` have to
+    /// Polls the engine until `key` is registered again, the budget runs out, or
+    /// the engine goes away again: a worker is not judged by an engine that is
+    /// not there. Never holds the lock across the wait — `up` and `status` have to
     /// stay answerable while a reconnect settles.
     pub(crate) async fn wait_for_reregistration(
         &self,
         key: &str,
         budget: Duration,
-    ) -> Option<bool> {
+    ) -> Option<Reregistered> {
         // None is intentional shutdown, not a registration failure. Do not
         // cascade down or persist a failure record after cancellation.
         self.shutdown
@@ -478,16 +484,17 @@ impl Project {
             .run(async {
                 let deadline = tokio::time::Instant::now() + budget;
                 loop {
-                    if self
+                    match self
                         .engine
-                        .is_registered(&self.project_namespace, key)
+                        .is_registered_now(&self.project_namespace, key)
                         .await
-                        .unwrap_or(false)
                     {
-                        return true;
+                        Some(true) => return Reregistered::Yes,
+                        Some(false) => {}
+                        None => return Reregistered::EngineAway,
                     }
                     if tokio::time::Instant::now() >= deadline {
-                        return false;
+                        return Reregistered::No;
                     }
                     tokio::time::sleep(SUPERVISION_INTERVAL).await;
                 }
@@ -519,6 +526,9 @@ impl Project {
         };
 
         for (key, status) in dead {
+            if self.left_to_successor(&key).await {
+                continue;
+            }
             let clean_exit = status.success();
             let reason = if clean_exit {
                 format!("exited successfully ({status})")
@@ -564,6 +574,51 @@ impl Project {
         crate::report::in_project_scope(&self.file_path, self.drive_restarts_scoped()).await
     }
 
+    /// Whether `key` is no longer this daemon's to restart or report: in a copy taken over, its
+    /// name is the other copy's. Also while the engine does not say, until it does.
+    async fn left_to_successor(&self, key: &str) -> bool {
+        if self.inner.lock().await.restarts.replaced.contains(key) {
+            return true;
+        }
+        // Refused this daemon's name: it can no longer tell, nor start anything.
+        if self.engine.fatal_error().is_some() {
+            return true;
+        }
+        let mut held = self
+            .engine
+            .successor_holds(
+                crate::daemon::DAEMON_WORKER_NAME,
+                &self.project_namespace,
+                key,
+            )
+            .await;
+        // A take-over moves the daemon's name last: a worker's may have gone before.
+        if held == Some(false)
+            && self
+                .engine
+                .name_was_handed_on(&self.project_namespace, key)
+                .await
+        {
+            held = Some(true);
+        }
+        if held == Some(true) {
+            let mut inner = self.inner.lock().await;
+            inner.restarts.operator_took_control(Some(key));
+            inner.restarts.replaced.insert(key.to_string());
+        }
+        held != Some(false)
+    }
+
+    /// Stops the containers whose names a later copy of this project had taken, and no other.
+    pub(crate) async fn stop_taken(&self) {
+        let containers: Vec<String> = self.file.read().await.containers.keys().cloned().collect();
+        for key in containers.iter().rev() {
+            if self.engine.was_taken(&self.project_namespace, key) {
+                self.down_alone(key, "retired".to_string()).await;
+            }
+        }
+    }
+
     async fn drive_restarts_scoped(&self) {
         let now = Instant::now();
         let due: Vec<String> = {
@@ -578,6 +633,9 @@ impl Project {
         };
 
         for key in due {
+            if self.left_to_successor(&key).await {
+                continue;
+            }
             if let Some(lease) = self.claim_restart(&key, RestartCause::RetryDue).await {
                 self.run_restart_attempt(&key, lease, RestartCause::RetryDue)
                     .await;
@@ -1064,8 +1122,21 @@ impl Project {
             target.as_ref().map(std::slice::from_ref),
             operation_id,
             shutdown,
+            None,
         )
         .await
+    }
+
+    /// `up` of the whole project beside another copy of it on the same engine, taking its
+    /// workers over.
+    pub(crate) async fn take_over_until_shutdown(
+        &self,
+        operation_id: String,
+        shutdown: crate::shutdown::ShutdownSignal,
+        leave_running: &std::collections::BTreeSet<String>,
+    ) -> Option<OpResult> {
+        self.up_planned_until_shutdown(None, operation_id, shutdown, Some(leave_running))
+            .await
     }
 
     /// Starts `targets` with the containers they depend on, in one plan: see
@@ -1077,7 +1148,7 @@ impl Project {
         shutdown: crate::shutdown::ShutdownSignal,
     ) -> Option<OpResult> {
         let targets: Vec<&str> = targets.iter().map(String::as_str).collect();
-        self.up_planned_until_shutdown(Some(&targets), operation_id, shutdown)
+        self.up_planned_until_shutdown(Some(&targets), operation_id, shutdown, None)
             .await
     }
 
@@ -1087,6 +1158,7 @@ impl Project {
         targets: Option<&[&str]>,
         operation_id: String,
         shutdown: crate::shutdown::ShutdownSignal,
+        take_over: Option<&std::collections::BTreeSet<String>>,
     ) -> Option<OpResult> {
         let shutdown = shutdown.or(self.shutdown.signal());
         let package_cache = self.package_cache();
@@ -1132,6 +1204,7 @@ impl Project {
             sandbox_token: &self.sandbox_token,
             empty_env_diagnostics: &empty_env_diagnostics,
             legacy_vms: &self.legacy_vms,
+            take_over,
         };
 
         let result = match targets {
@@ -1203,6 +1276,7 @@ impl Project {
             sandbox_token: &self.sandbox_token,
             empty_env_diagnostics: &empty_env_diagnostics,
             legacy_vms: &self.legacy_vms,
+            take_over: None,
         };
 
         let operation = crate::operation::active(&operation_id);
@@ -1308,6 +1382,7 @@ impl Project {
                 sandbox_token: &self.sandbox_token,
                 empty_env_diagnostics: &empty_env_diagnostics,
                 legacy_vms: &self.legacy_vms,
+                take_over: None,
             };
             // Removing an adapter that a VM still needs generates it again: as in
             // `reconcile_file`, its VMs stop first and the `up` below boots them on it.
@@ -1351,6 +1426,7 @@ impl Project {
             sandbox_token: &self.sandbox_token,
             empty_env_diagnostics: &empty_env_diagnostics,
             legacy_vms: &self.legacy_vms,
+            take_over: None,
         };
         let up = lifecycle::up(
             &ctx,
@@ -1524,6 +1600,7 @@ impl Project {
             sandbox_token: &self.sandbox_token,
             empty_env_diagnostics: &empty_env_diagnostics,
             legacy_vms: &self.legacy_vms,
+            take_over: None,
         };
         lifecycle::fail_vms_of_lost_adapter(
             &ctx,
@@ -1590,6 +1667,7 @@ impl Project {
             sandbox_token: &self.sandbox_token,
             empty_env_diagnostics: &empty_env_diagnostics,
             legacy_vms: &self.legacy_vms,
+            take_over: None,
         };
 
         let result = if let Some(shutdown) = shutdown {
@@ -1731,6 +1809,7 @@ impl Project {
             sandbox_token: &self.sandbox_token,
             empty_env_diagnostics: &empty_env_diagnostics,
             legacy_vms: &self.legacy_vms,
+            take_over: None,
         };
         let mut results = Vec::with_capacity(targets.len());
         for key in targets {
@@ -1842,6 +1921,7 @@ impl Project {
             sandbox_token: &self.sandbox_token,
             empty_env_diagnostics: &empty_env_diagnostics,
             legacy_vms: &self.legacy_vms,
+            take_over: None,
         };
         let result = lifecycle::up_until_shutdown(
             &ctx,
@@ -1887,6 +1967,7 @@ impl Project {
             sandbox_token: &self.sandbox_token,
             empty_env_diagnostics: &empty_env_diagnostics,
             legacy_vms: &self.legacy_vms,
+            take_over: None,
         };
         let mut rebuilt = lifecycle::Rebuilt::default();
         for key in keys {
@@ -2029,6 +2110,20 @@ impl Project {
     }
 
     pub async fn down(&self, target: Option<&str>, operation_id: String) -> OpResult {
+        self.stop_containers(target, false, operation_id).await
+    }
+
+    /// `down` of `key` that leaves the containers starting after it running.
+    pub(crate) async fn down_alone(&self, key: &str, operation_id: String) -> OpResult {
+        self.stop_containers(Some(key), true, operation_id).await
+    }
+
+    async fn stop_containers(
+        &self,
+        target: Option<&str>,
+        alone: bool,
+        operation_id: String,
+    ) -> OpResult {
         let package_cache = self.package_cache();
         let empty_env_diagnostics = crate::config::EmptyEnvDiagnostics::default();
         let mut inner = self.inner.lock().await;
@@ -2052,10 +2147,11 @@ impl Project {
             sandbox_token: &self.sandbox_token,
             empty_env_diagnostics: &empty_env_diagnostics,
             legacy_vms: &self.legacy_vms,
+            take_over: None,
         };
 
-        let result =
-            lifecycle::down(&ctx, children, &mut state.containers, target, operation_id).await;
+        let records = &mut state.containers;
+        let result = lifecycle::down(&ctx, children, records, target, alone, operation_id).await;
 
         let snapshot = state.clone();
         drop(inner);
@@ -2245,6 +2341,15 @@ enum Tone {
     Warn,
 }
 
+/// What became of a container's registration after a reconnect.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Reregistered {
+    Yes,
+    No,
+    /// The engine went away again before it said.
+    EngineAway,
+}
+
 /// The daemon runs in the foreground; its log is stderr, like its children's.
 /// The `[compose:<id>]` prefix is dimmed so a project's own output stays the
 /// thing that stands out.
@@ -2261,23 +2366,20 @@ fn daemon_line(id: &str, message: &str, tone: Tone) {
 mod reconnect_shutdown_tests {
     use super::*;
 
-    #[tokio::test]
-    async fn shutdown_interrupts_reconnect_wait_without_recreating_state() {
+    /// A project whose one container, `worker`, runs and has `budget` to register again with the
+    /// engine at `url`, and its process.
+    async fn running(url: &str, budget: &str) -> (tempfile::TempDir, Arc<Project>, u32) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("worker-compose.yaml");
         std::fs::write(&path,
-            "startup_timeout: 60s\nstop_timeout: 100ms\ncontainers:\n  worker:\n    worker: path://.\n    scripts: { run: sleep 60 }\n").unwrap();
-        let engine = Arc::new(EngineClient::connect(
-            "ws://127.0.0.1:1/ws",
-            "compose",
-            "reconnect-test",
-        ));
+            format!("startup_timeout: {budget}\nstop_timeout: 100ms\ncontainers:\n  worker:\n    worker: path://.\n    scripts: {{ run: sleep 60 }}\n")).unwrap();
+        let engine = Arc::new(EngineClient::connect(url, "compose", "reconnect-test"));
         let project = Project::open(
             &format!("reconnect-{}", uuid::Uuid::new_v4()),
             "default".into(),
             ComposeFile::load(&path).unwrap(),
             engine,
-            "ws://127.0.0.1:1/ws".into(),
+            url.into(),
         )
         .await
         .unwrap();
@@ -2293,6 +2395,39 @@ mod reconnect_shutdown_tests {
             );
             inner.children.insert("worker".into(), child);
             project.store.save(&inner.state).unwrap();
+        }
+        (dir, project, pid)
+    }
+
+    /// The engine went away again while the containers were checked: none is given up for it, since
+    /// its next return checks them again.
+    #[tokio::test]
+    async fn a_worker_is_not_given_up_while_the_engine_is_away() {
+        let (_dir, project, pid) = running("ws://127.0.0.1:1/ws", "200ms").await;
+        project.reconcile_after_reconnect().await;
+        assert!(crate::process::is_running(pid), "it was stopped");
+        assert_eq!(
+            project
+                .wait_for_reregistration("worker", Duration::from_secs(60))
+                .await,
+            Some(Reregistered::EngineAway)
+        );
+        project.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_interrupts_reconnect_wait_without_recreating_state() {
+        // An engine that is there and lists no worker.
+        let (url, _called) = crate::sandbox::tests::fake_engine_url(|function, _| match function {
+            "engine::workers::list" => {
+                crate::sandbox::tests::answered(serde_json::json!({ "workers": [] }))
+            }
+            _ => crate::sandbox::tests::not_found(),
+        })
+        .await;
+        let (_dir, project, pid) = running(&url, "60s").await;
+        while !project.engine.is_connected() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
         let mut reconnect = Box::pin(project.reconcile_after_reconnect());
         assert!(futures::poll!(reconnect.as_mut()).is_pending());
