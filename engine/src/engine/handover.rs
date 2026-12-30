@@ -46,6 +46,8 @@ use crate::{
 
 /// The name has no live holder to hand over from.
 pub const HANDOVER_NO_HOLDER: &str = "HANDOVER_NO_HOLDER";
+/// The name is of a sealed run (`fx.sealed`), which ends before another worker has the name.
+pub const HANDOVER_SEALED: &str = "HANDOVER_SEALED";
 /// Another handover of the name is open.
 pub const HANDOVER_IN_PROGRESS: &str = "HANDOVER_IN_PROGRESS";
 /// The handover expired, was cancelled, or never existed.
@@ -111,6 +113,16 @@ impl Engine {
                 format!("no worker named '{name}' is connected in namespace '{namespace}'"),
             ));
         };
+        // No second process shares its seal, and one without the seal is another principal.
+        if holder.fx_seal.is_some() {
+            return Err(ErrorBody::new(
+                HANDOVER_SEALED,
+                format!(
+                    "worker '{name}' in namespace '{namespace}' is a sealed run: stop it before \
+                     its replacement starts"
+                ),
+            ));
+        }
         let id = Uuid::new_v4().to_string();
         match self.handovers.entry(key.clone()) {
             // One whose replacement never came, or is gone, was left behind by a supervisor that

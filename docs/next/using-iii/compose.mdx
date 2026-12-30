@@ -426,11 +426,16 @@ the new process takes over, and the previous ones again if it fails. If they can
 running worker keeps the configuration its replacement got, and the restart's error says so. Where
 there was no entry, the one the new process was started with stays.
 
-`order` applies to `compose::restart` with a `worker`, and to a worker restarted because its settings
-changed. Compose stops the worker first, and says so in its output, when the worker runs in a VM or
-when the engine does not let it replace a running worker: an engine without
-`engine::workers::handover`, or a listener whose `rbac` does not expose that function. A worker that
-crashed, a restart of the whole project, and an update that changes a package start after the stop.
+`order` applies to `compose::restart` with a `worker`, and to a worker restarted because its
+settings changed. Compose stops the worker first, and says so in its output, when the worker runs in
+a VM, when it has or had `fx.sealed` (in a VM or in a jail), or when the engine does not let it
+replace a running worker: an engine without `engine::workers::handover`, or a listener whose `rbac`
+does not expose that function. A worker that crashed, a restart of the whole project, and an update
+that changes a package start after the stop.
+
+A new process with other `fx.tiers` has them from its first call, while the old one ends its calls
+with its own. An SDK that ignores `fx.tiers` is found once the new process has the name: Compose
+stops it, and the worker fails with `FX_TIERS_NOT_APPLIED`.
 
 ### Stopping a project
 
