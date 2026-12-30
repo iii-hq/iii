@@ -714,7 +714,7 @@ fn unknown(function: &str) -> Obj {
 pub(super) const OWN_KEYS: [&str; 2] = ["evidence", "grade"];
 
 /// What a function does, from its entry in an `interface.json`. An item of
-/// another function (`by`, or `from` in the plan format) is part of it: the
+/// another function (`by`, or `from` in `interface.json`) is part of it: the
 /// list names the called function in its own `by`.
 pub fn effects_from(entry: &Obj) -> Vec<Obj> {
     let Some(Json::Array(effects)) = entry.get("effects") else {
@@ -1530,7 +1530,7 @@ mod tests {
                 r#"{"function": "state::set", "kind": "unknown"}"#,
             ]
         );
-        // The plan format gives the same: `from` is not a key of the effect.
+        // The `interface.json` format gives the same: `from` is not a key of the effect.
         assert_eq!(
             texts(does("audit::plan", &project)),
             texts(does("audit::log", &project))

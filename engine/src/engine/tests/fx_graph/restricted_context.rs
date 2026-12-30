@@ -48,7 +48,7 @@ async fn restricted_deliveries_follow_the_live_executor_not_the_request_id() {
     let leaf_id = register_fx(&engine, &leaf, &mut at_leaf, "stock::get", None).await;
     let request = Uuid::new_v4();
     let mut roots = Vec::new();
-    // Direct internal entry is where PR 4 supplies the computed restriction. From this
+    // Direct internal entry supplies the computed restriction. From this
     // point on, use the real dispatch machinery and normal returned worker frames.
     for label in ["alpha", "beta"] {
         let root = engine.remember_invocation(

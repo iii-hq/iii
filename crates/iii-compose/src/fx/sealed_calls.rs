@@ -12,7 +12,7 @@
 //!
 //! ```text
 //! interface.json  an own `call` item to F ─────────┐
-//! the run record  a call of the target to F (R3) ──┤ F hosted by the engine ─► open? no ─► warning
+//! the run record  a call of the target to F      ──┤ F hosted by the engine ─► open? no ─► warning
 //! ```
 //!
 //! An item does not say the payload of a call: only the run tells if the worker reads another
@@ -33,7 +33,7 @@ use super::refusals::shown;
 const DEFAULT_NAMESPACE: &str = "default";
 
 /// A call of the target to a function that no worker of the run registered, and that no
-/// mock answered. The run record keeps it out of the calls of a step (R3); the seal warning
+/// mock answered. The run record keeps it out of the calls of a step; the seal warning
 /// reads it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]

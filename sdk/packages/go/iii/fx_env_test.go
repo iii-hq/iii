@@ -96,7 +96,7 @@ func TestFxEnvUnicodeEscapes(t *testing.T) {
 	}
 }
 
-// A8: fx goes beside isolation, read once at the start: the reconnect sends the same fx
+// fx goes beside isolation, read once at the start: the reconnect sends the same fx
 // after the variable changed.
 func TestWorkerMetadataFxFromEnv(t *testing.T) {
 	t.Setenv(fxEnv, `{"ceiling":"self-declared"}`)
@@ -134,7 +134,7 @@ func TestWorkerMetadataFxFromEnv(t *testing.T) {
 	}
 }
 
-// A8: no III_FX, no fx key.
+// No III_FX, no fx key.
 func TestWorkerMetadataNoFxWithoutEnv(t *testing.T) {
 	t.Setenv(fxEnv, "")
 	m := newMockEngine(t)

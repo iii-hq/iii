@@ -4,7 +4,7 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
-//! The `env` of a sealed start (R7 task 6): the container's own variables, with no `III_*`
+//! The `env` of a sealed start: the container's own variables, with no `III_*`
 //! name of its own, and the [`SEALED_GUEST_ENV`] values Compose sets. `III_FX` is not one:
 //! the ceiling reaches the engine through `engine::fx::seal::arm`. The adapter adds `III_URL`,
 //! `III_ENGINE_URL` and `III_WORKER_NAME` itself.

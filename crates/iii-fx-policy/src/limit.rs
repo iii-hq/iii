@@ -288,7 +288,7 @@ impl NamedTier {
     }
 
     /// The grade this tier requires of a connection: its grade, and `confirmed`
-    /// at least when its connections are a list (section 16).
+    /// at least when its connections are a list.
     pub(crate) fn connection_grade(&self) -> PolicyGrade {
         if self.limit.connects_all() {
             self.grade

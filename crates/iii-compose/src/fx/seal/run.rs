@@ -4,7 +4,7 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
-//! A sealed run, driven by the Compose daemon (R7 task 6). Arm the engine, start the worker
+//! A sealed run, driven by the Compose daemon. Arm the engine, start the worker
 //! through `worker::start-sealed`, bind the receipt, relay every event page, and revoke first on
 //! every way out. A failure before the receipt starts no worker code; a failure after it stops
 //! the run. Nothing falls back to `worker::start`.
@@ -520,7 +520,7 @@ async fn fetch_events(
 }
 
 /// Why the final page of `worker`'s run did not count, from `cause`: a breach of the worker is
-/// not persisted (C9), whether the engine took the page or not, or the page never reached it.
+/// not persisted, whether the engine took the page or not, or the page never reached it.
 fn undelivered(worker: &str, cause: String) -> Refusal {
     let refusal = if cause.starts_with(BREACH_NOT_PERSISTED) {
         Refusal::new(
@@ -1110,7 +1110,7 @@ impl Inner {
     }
 
     /// Reads the page after `live.cursor` and relays it. `last` is the one final page after the
-    /// revoke (X3): it records breaches only. `Ok(true)` when the engine took the page,
+    /// revoke: it records breaches only. `Ok(true)` when the engine took the page,
     /// `Ok(false)` when a call did not answer. `Err` is terminal for the run: a page that does
     /// not hold, or an engine answer that ends the binding.
     async fn relay(&self, live: &mut Live, last: bool) -> Result<bool, Refusal> {

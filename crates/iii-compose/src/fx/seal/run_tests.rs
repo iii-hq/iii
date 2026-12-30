@@ -361,7 +361,7 @@ async fn an_unsupported_refusal_lists_the_adapters_reasons() {
     assert!(flood.reason.len() < bare.reason.len() + 8 * (MAX_REASON_CHARS + 8) + 64);
 }
 
-/// Smoke case a69: on an Apple Silicon Mac whose `~/.iii` fails the folder rule, the adapter says
+/// On an Apple Silicon Mac whose `~/.iii` fails the folder rule, the adapter says
 /// so. The refusal does not claim the host is the wrong kind; it gives the adapter's remedy and the
 /// docs link after it, whole, also for a long reason.
 #[tokio::test]
@@ -891,7 +891,7 @@ async fn start_on(fake: &Arc<Fake>, host_runs_vms: bool) -> SealedRun {
     run
 }
 
-/// The fallback is visible (owner decision B): a sealed run that the adapter put in a jail asks
+/// The fallback is visible: a sealed run that the adapter put in a jail asks
 /// the adapter why it is not in a VM once the run is ready, beside the run, and keeps that reason
 /// while the seal holds. A run in a VM asks nothing more.
 #[tokio::test]
@@ -1554,7 +1554,7 @@ async fn own_end(state: &'static str, exit_code: Value, signal: Value) -> (Seale
     (run, fake)
 }
 
-/// Smoke case 46: a workload that ends by itself with a code that is not 0, once the adapter
+/// A workload that ends by itself with a code that is not 0, once the adapter
 /// gave its final page and the engine took every page, fails with its own code, never
 /// `FX_SEAL_LOST`. `restart` applies to it. Exit 0, and a run the adapter stopped, have none.
 #[tokio::test]
@@ -1636,7 +1636,7 @@ async fn typed_end(exit_code: Value, end_reason: Value) -> (SealedRun, Arc<Fake>
     (run, fake)
 }
 
-/// Smoke case a41: the macOS memory watchdog ends the run, and the adapter's status says so.
+/// The macOS memory watchdog ends the run, and the adapter's status says so.
 /// The run fails with the watchdog's code and text, not a plain `code 1`. `restart` applies.
 #[tokio::test]
 async fn an_end_the_adapter_names_fails_with_its_code() {
@@ -1709,7 +1709,7 @@ async fn an_end_the_adapter_names_fails_with_its_code() {
     );
 }
 
-/// Smoke case 46 on an adapter that cannot prove the run's last events (no end record, an
+/// The same exit on an adapter that cannot prove the run's last events (no end record, an
 /// expired page, a restart): the page call fails, and the run is `FX_SEAL_LOST`, whatever its
 /// exit code.
 #[tokio::test]

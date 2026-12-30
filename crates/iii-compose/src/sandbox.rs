@@ -745,7 +745,7 @@ fn check_scripts(file: &ComposeFile, no_vm_here: bool) -> Result<()> {
     Ok(())
 }
 
-/// The rules of `fx.sealed` (R7 task 6): a sealed worker runs in a VM, the adapter is never one,
+/// The rules of `fx.sealed`: a sealed worker runs in a VM, the adapter is never one,
 /// and Compose alone sets the `III_*` variables of the guest.
 fn check_sealed(file: &ComposeFile) -> Result<()> {
     let sealed: Vec<(&String, &Container)> = file
@@ -4661,7 +4661,7 @@ pub(crate) mod tests {
     }
 
     /// `fx.sealed` runs only in a VM, never on the adapter itself, and Compose alone sets
-    /// `III_TOKEN` of a sealed guest (R7 task 6).
+    /// `III_TOKEN` of a sealed guest.
     #[test]
     fn fx_sealed_needs_the_vm_scripts_is_refused_on_the_adapter_and_refuses_a_user_iii_token() {
         let dir = tempfile::tempdir().unwrap();

@@ -164,8 +164,11 @@ iii call -n dev compose::restart worker=links
         Ok(Processed { slug })
     }
 
-    let url = std::env::var("III_URL").expect("III_URL must be set");
-    let worker = register_worker(&url, InitOptions::default());
+    fn main() {
+        let url = std::env::var("III_URL").expect("III_URL must be set");
+        let _worker = register_worker(&url, InitOptions::default());
+        std::thread::park();
+    }
     ```
 
   </Tab>

@@ -104,7 +104,7 @@ struct PublishedGraph {
     graph: NamespaceGraph,
     publications: HashMap<String, Publication>,
     /// Each owner that left and still has retained nodes: its fx worker and its ceiling
-    /// without a breach. A breach recorded after it left lowers them too (C15), and its
+    /// without a breach. A breach recorded after it left lowers them too, and its
     /// clear gives that ceiling back.
     retired: HashMap<String, Retired>,
     /// The generation of the ids of `default` that the graph has.

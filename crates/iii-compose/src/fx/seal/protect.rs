@@ -4,7 +4,7 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
-//! The protected project objects of a sealed start, by identity (R7 task 6). The compiler
+//! The protected project objects of a sealed start, by identity. The compiler
 //! refuses a grant at, under or above a protected path by its text; this checks the objects on
 //! the path of each grant. A grant is refused when a symbolic link is on its path, when it is a
 //! file with another hard link, or when it is, holds or is under a protected object, by the

@@ -575,7 +575,7 @@ async fn a_sealed_call_never_seeds_an_environment_reference() {
     assert!(!logs.contents().contains(&home), "{}", logs.contents());
 }
 
-/// iii fx (owner decision "open with rules"): a sealed guest writes its own entry, never
+/// iii fx: a sealed guest writes its own entry, never
 /// another, and never a `${VAR}` reference that its operator does not write at that path in
 /// `config_override`: a read of the entry, or the check of the value against its schema,
 /// would fill it from the engine's environment. The refusal names the path and the variable,

@@ -4850,7 +4850,7 @@ mod tests {
         daemon.shutdown().await;
     }
 
-    /// F24: a first `--up` held the project for minutes (a stalled image pull), and every
+    /// A first `--up` held the project for minutes (a stalled image pull), and every
     /// `compose::status` timed out without saying what the start waited on.
     #[tokio::test]
     async fn status_answers_project_busy_naming_what_holds_the_project() {
@@ -7378,7 +7378,7 @@ containers:
         }
     }
 
-    /// F5 and spec 5.3: a hand edit of a package `version` is rebuilt by `compose::up` while the
+    /// Spec 5.3: a hand edit of a package `version` is rebuilt by `compose::up` while the
     /// worker still runs. A failed build leaves it running and fails the call; the next `up`
     /// rebuilds it and restarts it.
     #[cfg(unix)]
@@ -7930,7 +7930,7 @@ containers:
             .to_string()
     }
 
-    /// F5, smoke case 58: `compose::up` reads the compose file again and applies an edit. Only
+    /// `compose::up` reads the compose file again and applies an edit. Only
     /// the worker whose declaration changed restarts, with its new value; the others keep their
     /// process. A `compose::restart` of one worker still starts the declaration Compose holds,
     /// and an `up` of one container applies the whole edit too.
@@ -9051,7 +9051,7 @@ containers:
         daemon.shutdown().await;
     }
 
-    /// F5: a file that does not load, and a change that is the whole project's, are refused
+    /// A file that does not load, and a change that is the whole project's, are refused
     /// before anything stops: every worker keeps its process and Compose keeps the file it held.
     #[cfg(unix)]
     #[tokio::test]
@@ -9110,7 +9110,7 @@ containers:
         daemon.shutdown().await;
     }
 
-    /// F5: `compose::up` starts a worker that is new in the file, and removes one the file no
+    /// `compose::up` starts a worker that is new in the file, and removes one the file no
     /// longer declares, as `compose::remove` does. A worker that did not change keeps running.
     #[cfg(unix)]
     #[tokio::test]
@@ -9158,7 +9158,7 @@ containers:
         daemon.shutdown().await;
     }
 
-    /// F5: a required worker whose restart fails fails the `up`, and a new worker that starts
+    /// A required worker whose restart fails fails the `up`, and a new worker that starts
     /// after it does not start, as after the required failure of any `up`.
     #[cfg(unix)]
     #[tokio::test]

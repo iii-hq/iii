@@ -1,4 +1,4 @@
-# Release proof of sealed workers (iii fx, R7 task 8).
+# Release proof of sealed workers (iii fx).
 #
 # Builds iii and iii-hq/workers at two refs, runs every case of the proof on disposable
 # GitHub-hosted runners (one job per lane), and uploads one JSON report per lane plus a compare.
