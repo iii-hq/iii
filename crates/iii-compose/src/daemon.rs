@@ -9011,6 +9011,75 @@ containers:
         }
     }
 
+    /// `job` started after `z`, and `z` after `y`. A person takes the edge of `job`, or `job`, out of
+    /// the file, then an update of `web` takes `y` and `z` out. Its retry leaves both to the next
+    /// `compose::up`, as `job` still runs what needs them.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_retried_update_leaves_what_a_running_worker_started_after() {
+        for gone in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().to_path_buf();
+            let cache = tempfile::tempdir().unwrap();
+            let calls = async {
+                let (server, path, daemon, _) =
+                    running_package_project(&root, &["web", "job", "y", "z"]).await;
+                let calls = async {
+                    let lock_path = crate::lockfile::lock_path(&path);
+                    let lock = std::fs::read_to_string(&lock_path).unwrap();
+                    let graph = "graphs:\n  web:\n  - web\n  - y\n  - z\n";
+                    std::fs::write(&lock_path, format!("{lock}{graph}")).unwrap();
+                    let need = "    start_after: [z]\n";
+                    let mark = "  # added by compose::add\n";
+                    edit_text(&path, "  y:\n", &format!("{need}{mark}  y:\n"));
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    let text = text.replace("  z:\n", &format!("{mark}  z:\n"));
+                    std::fs::write(&path, format!("{text}    start_after: [y]\n")).unwrap();
+                    let up = operate(&daemon, &path, "up", "0.1.0").await.unwrap();
+                    assert_eq!(up["status"], "ok", "{up}");
+
+                    let pids = ["job", "y", "z"].map(|key| pid_of(&root, key));
+                    let run = || pids.map(crate::process::is_running);
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    let (job, y) = (text.find("  job:\n").unwrap(), text.find(mark).unwrap());
+                    let edited = match gone {
+                        true => format!("{}{}", &text[..job], &text[y..]),
+                        false => text.replace(need, "    environment: {LABEL: free}\n"),
+                    };
+                    std::fs::write(&path, edited).unwrap();
+                    std::fs::write(root.join("fail-web"), "").unwrap();
+                    let failed = operate(&daemon, &path, "update web", "0.2.0")
+                        .await
+                        .unwrap();
+                    assert_eq!(failed["status"], "failed", "{failed}");
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    assert!(
+                        !text.contains("  y:\n") && !text.contains("  z:\n"),
+                        "{text}"
+                    );
+                    std::fs::remove_file(root.join("fail-web")).unwrap();
+
+                    let retry = operate(&daemon, &path, "update web", "0.2.0")
+                        .await
+                        .unwrap();
+                    assert_eq!(retry["status"], "ok", "{retry}");
+                    assert_eq!(ran(&root).0, "0.2.0");
+                    assert_eq!(run(), [true; 3], "gone={gone}: {retry}");
+                    let up = operate(&daemon, &path, "up", "0.2.0").await.unwrap();
+                    assert_eq!(up["status"], "ok", "{up}");
+                    assert_eq!(run(), [false; 3], "gone={gone}: {up}");
+                    assert_eq!(crate::process::is_running(pid_of(&root, "job")), !gone);
+                };
+                crate::registry::TEST_REGISTRY
+                    .scope(server.uri(), calls)
+                    .await;
+                daemon.shutdown().await;
+            };
+            let cache = cache.path().to_path_buf();
+            Box::pin(crate::state::TEST_PACKAGE_CACHE.scope(cache, calls)).await;
+        }
+    }
+
     /// An edit of the version of `web`, then a `compose::restart` of `job`, which locks that
     /// version: a `compose::update` of `web` that changes only the selector applies it.
     #[cfg(unix)]

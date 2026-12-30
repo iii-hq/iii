@@ -1779,14 +1779,31 @@ impl Project {
     }
 
     /// What is left of [`Self::drop_after_rebuilds`] and `file` does not declare, dependents first.
+    /// One that a worker which stays was started after waits for the next `compose::up` too.
     pub(crate) async fn dropped(&self, file: &ComposeFile) -> Vec<String> {
         let inner = self.inner.lock().await;
         let held = self.file.read().await;
-        let waiting = inner.dropped.iter().filter(|key| {
+        let ends = |key: &&String| {
             held.containers.contains_key(*key) && !file.containers.contains_key(*key)
-        });
-        let waiting = waiting.map(String::as_str).collect();
-        crate::daemon::removal_order(&held, &waiting).unwrap_or_default()
+        };
+        let mut ending: std::collections::BTreeSet<&str> = inner
+            .dropped
+            .iter()
+            .filter(ends)
+            .map(String::as_str)
+            .collect();
+        let needed = |ending: &std::collections::BTreeSet<&str>| {
+            let staying = inner.children.keys().filter(|key| runs(&inner, key));
+            let staying = staying.filter(|key| !ending.contains(key.as_str()));
+            let mut needs = staying
+                .filter_map(|key| started(&inner.state, key))
+                .flat_map(|ran| &ran.start_after);
+            needs.find(|need| ending.contains(need.as_str()))
+        };
+        while let Some(need) = needed(&ending) {
+            ending.remove(need.as_str());
+        }
+        crate::daemon::removal_order(&held, &ending).unwrap_or_default()
     }
 
     /// The containers of the file this project holds.
