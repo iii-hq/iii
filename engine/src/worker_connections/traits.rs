@@ -15,6 +15,7 @@ use uuid::Uuid;
 use crate::{
     engine::Outbound,
     function::{FunctionHandler, FunctionResult},
+    fx::refusal::{missing_feature, no_publication_identity},
     invocation::encoded::EncodedJson,
     protocol::{ErrorBody, Message},
     telemetry::{inject_baggage_from_context, inject_traceparent_from_context},
@@ -56,23 +57,8 @@ impl Publication {
                 crate::protocol::FEATURE_FX_PUBLICATION_V1,
             ));
         }
-        self.id.map(Some).ok_or_else(|| {
-            ErrorBody::new("FX_DENIED", "No identity for this FX function publication")
-        })
+        self.id.map(Some).ok_or_else(no_publication_identity)
     }
-}
-
-fn missing_feature(function_id: &str, feature: &str) -> ErrorBody {
-    ErrorBody::new(
-        "FX_DENIED",
-        format!(
-            "Upgrade the worker hosting {function_id}: restricted deliveries require {feature}"
-        ),
-    )
-    .with_details(serde_json::Map::from_iter([
-        ("function_id".into(), Value::String(function_id.into())),
-        ("required_feature".into(), Value::String(feature.into())),
-    ]))
 }
 
 struct PublishedHandler {

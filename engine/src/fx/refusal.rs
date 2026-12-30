@@ -25,6 +25,31 @@ pub(crate) fn denial_error(
     ErrorBody::new("FX_DENIED", message).with_details(details)
 }
 
+/// The worker of `function_id` has no `feature`, which a delivery with limits needs.
+pub(crate) fn missing_feature(function_id: &str, feature: &str) -> ErrorBody {
+    ErrorBody::new(
+        "FX_DENIED",
+        format!(
+            "Upgrade the worker hosting {function_id}: restricted deliveries require {feature}"
+        ),
+    )
+    .with_details(serde_json::Map::from_iter([
+        ("function_id".into(), Value::from(function_id)),
+        ("required_feature".into(), Value::from(feature)),
+    ]))
+}
+
+pub(crate) fn no_publication_identity() -> ErrorBody {
+    ErrorBody::new("FX_DENIED", "No identity for this FX function publication")
+}
+
+pub(crate) fn missing_evidence(namespace: &str, function_id: &str) -> ErrorBody {
+    ErrorBody::new(
+        "FX_DENIED",
+        format!("No current FX policy evidence for {function_id} in namespace {namespace}"),
+    )
+}
+
 /// The breach of the worker of a function, as a refusal explains it.
 pub(crate) struct Breached {
     pub namespace: String,

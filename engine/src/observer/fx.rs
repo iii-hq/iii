@@ -747,11 +747,5 @@ fn creator_gone() -> ErrorBody {
 }
 
 fn missing_evidence(key: &FnKey) -> ErrorBody {
-    ErrorBody::new(
-        "FX_DENIED",
-        format!(
-            "No current FX policy evidence for {} in namespace {}",
-            key.1, key.0
-        ),
-    )
+    crate::fx::refusal::missing_evidence(&key.0, &key.1)
 }

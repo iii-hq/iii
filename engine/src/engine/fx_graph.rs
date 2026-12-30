@@ -37,7 +37,10 @@ use crate::{
         enforced::{ceiling_now, sealed_now},
         function_policy::ReferencePlan,
         graph::{GraphError, Namespace, NamespaceGraph, project_registration},
-        refusal::{denial_error, explain_breach},
+        refusal::{
+            denial_error, explain_breach, missing_evidence, missing_feature,
+            no_publication_identity,
+        },
         seal::SealRegistry,
     },
     observer::ObserverRegistry,
@@ -190,21 +193,10 @@ impl WorkerTransport {
             Self::Regular {
                 publication_id: None,
                 ..
-            } => {
-                return Err(ErrorBody::new(
-                    "FX_DENIED",
-                    "No identity for this FX function publication",
-                ));
-            }
+            } => return Err(no_publication_identity()),
             Self::Regular { .. } => return Ok(()),
         };
-        let message =
-            format!("Upgrade the worker hosting {id}: restricted deliveries require {feature}");
-        let details = serde_json::Map::from_iter([
-            ("function_id".into(), Value::from(id)),
-            ("required_feature".into(), Value::from(feature)),
-        ]);
-        Err(ErrorBody::new("FX_DENIED", message).with_details(details))
+        Err(missing_feature(id, feature))
     }
 }
 
@@ -890,12 +882,7 @@ impl FxGraphs {
         path: Option<&FxPath>,
         input: RouteInput<'_>,
     ) -> Result<Option<FxPath>, ErrorBody> {
-        let unavailable = || {
-            ErrorBody::new(
-                "FX_DENIED",
-                format!("No current FX policy evidence for {function_id} in namespace {namespace}"),
-            )
-        };
+        let unavailable = || missing_evidence(namespace, function_id);
         let (owner, transport, snapshot, policy) = match evidence.ok_or_else(unavailable)? {
             RouteEvidence::PolicyFree if path.is_none() => return Ok(None),
             RouteEvidence::PolicyFree => return Err(unavailable()),
