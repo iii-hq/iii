@@ -182,7 +182,7 @@ impl Engine {
             return None;
         }
         #[cfg(test)]
-        if self.pause_admitted_call.is_some() {
+        if self.pause_admitted_call.is_some() || self.pause_found_call.is_some() {
             return None;
         }
         let call: CallFrame = serde_json::from_str(text).ok()?;
@@ -281,19 +281,23 @@ impl Engine {
             return None;
         }
         // The handler first, as the full path reads it: a registration makes
-        // the function private before it publishes the handler.
-        let handler = self
-            .functions
-            .with_function(namespace, function_id, |function| {
-                function.and_then(|function| function.encoded_handler.clone())
-            })
-            .filter(|handler| handler.forward_to.is_some())?;
-        matches!(
+        // the function private before it publishes the handler, and opens it
+        // after. So the check was for this handler when it is still there.
+        let find = || {
+            self.functions
+                .with_function(namespace, function_id, |function| {
+                    function.and_then(|function| function.encoded_handler.clone())
+                })
+        };
+        let handler = find().filter(|handler| handler.forward_to.is_some())?;
+        let open = matches!(
             self.observers
                 .route(namespace, function_id, Some(worker.id)),
             Ok(None)
-        )
-        .then_some(handler)
+        );
+        let checked = !self.observers.any_hosted_privately()
+            || find().is_some_and(|current| Arc::ptr_eq(&current, &handler));
+        (open && checked).then_some(handler)
     }
 
     fn forward_answer(&self, worker: &WorkerConnection, text: &str) -> Option<()> {

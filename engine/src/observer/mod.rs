@@ -337,6 +337,8 @@ pub struct ObserverRegistry {
     /// last active observer left stays in the view, found by nobody, until
     /// its shard is next copied. Changed with `routed`, under `rebuild`.
     routed_live: AtomicUsize,
+    /// Set by the first private function that a connection hosts.
+    hosted_privately: std::sync::atomic::AtomicBool,
     /// Serializes rebuilds of `routed`.
     rebuild: lifecycle::Lock<()>,
     /// `engine::on-observers-changed` has active observers: what an observer's
@@ -432,6 +434,7 @@ impl ObserverRegistry {
             sealed_args: Default::default(),
             routed: owner::RoutedShards::new(),
             routed_live: AtomicUsize::new(0),
+            hosted_privately: std::sync::atomic::AtomicBool::new(false),
             rebuild: lifecycle::Lock::new(()),
             observers_changed_watched: std::sync::atomic::AtomicBool::new(false),
             notifiers: ByConnection::default(),

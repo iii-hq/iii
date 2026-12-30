@@ -1953,7 +1953,22 @@ impl ObserverRegistry {
                     )
                 },
             ) {
-                Ok(path) => break (handler, encoded_handler, middleware, path),
+                Ok(path) => {
+                    // As in `RouteCheck::enter`: the check is for the handler that is there after.
+                    let refused = self.route(target_namespace, target_function, None).err();
+                    if self.any_hosted_privately()
+                        && deps
+                            .functions
+                            .moved_from(target_namespace, target_function, &handler)
+                    {
+                        continue;
+                    }
+                    if let Some(error) = refused {
+                        count_failure(observer, failure_reason(&error));
+                        return;
+                    }
+                    break (handler, encoded_handler, middleware, path);
+                }
                 Err(error) => error,
             };
             // Registered again since the lookup: the new one decides, and gets the event.

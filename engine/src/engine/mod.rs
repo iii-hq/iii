@@ -712,6 +712,18 @@ pub(crate) struct AdmittedCallPause {
     pub(crate) release: tokio::sync::Notify,
 }
 
+#[cfg(test)]
+impl AdmittedCallPause {
+    async fn hold(&self, function_id: &str) {
+        if self.function_id == function_id
+            && !self.used.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            self.admitted.notify_one();
+            self.release.notified().await;
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Engine {
     pub worker_registry: Arc<WorkerConnectionRegistry>,
@@ -761,6 +773,9 @@ pub struct Engine {
     pause_prepared_http: Option<(Uuid, Arc<tokio::sync::Notify>)>,
     #[cfg(test)]
     pub(crate) pause_admitted_call: Option<Arc<AdmittedCallPause>>,
+    /// The same, between the lookup of the handler and the permission check.
+    #[cfg(test)]
+    pub(crate) pause_found_call: Option<Arc<AdmittedCallPause>>,
     #[cfg(test)]
     pause_after_claim: Option<(Uuid, Arc<tokio::sync::Notify>)>,
     /// Records the current owning WS connection for each live worker name,
@@ -822,6 +837,8 @@ crate::thread_safe::thread_safe!(Engine {
     pause_prepared_http,
     #[cfg(test)]
     pause_admitted_call,
+    #[cfg(test)]
+    pause_found_call,
     #[cfg(test)]
     pause_after_claim,
     worker_name_owners,
@@ -1074,6 +1091,8 @@ impl Engine {
             pause_prepared_http: None,
             #[cfg(test)]
             pause_admitted_call: None,
+            #[cfg(test)]
+            pause_found_call: None,
             #[cfg(test)]
             pause_after_claim: None,
             worker_name_owners: Arc::new(DashMap::new()),
@@ -2298,28 +2317,30 @@ impl Engine {
             // `resolved_namespace` is where the function was found: the
             // observer hook keys on it.
             Ok((resolved_namespace, mut function)) => {
-                let fx_path = if fx_path.is_some() || self.fx_graphs.has_policy() {
-                    if let Err(error) =
-                        self.observers
-                            .route(resolved_namespace, function_id, Some(worker.id))
-                    {
+                #[cfg(test)]
+                if let Some(pause) = &self.pause_found_call {
+                    pause.hold(function_id).await;
+                }
+                let check = self.route_check(Some(worker.id), worker.session.as_deref());
+                if let Err(error) = check.enter(resolved_namespace, function_id, &mut function) {
+                    if error.code == crate::protocol::FORBIDDEN {
                         self.record_unrouted(
                             worker,
                             invocation_id,
                             resolved_namespace,
                             function_id,
                         );
-                        return Ok(Err(error));
                     }
-                    let checked = self
-                        .route_check(Some(worker.id), worker.session.as_deref())
-                        .call_current(
-                            resolved_namespace,
-                            function_id,
-                            &mut function,
-                            fx_path.as_ref(),
-                            fx_graph::RouteInput::Payload(&body),
-                        );
+                    return Ok(Err(error));
+                }
+                let fx_path = if fx_path.is_some() || self.fx_graphs.has_policy() {
+                    let checked = check.call_current(
+                        resolved_namespace,
+                        function_id,
+                        &mut function,
+                        fx_path.as_ref(),
+                        fx_graph::RouteInput::Payload(&body),
+                    );
                     match checked {
                         Ok(path) => path,
                         Err(error) => return Ok(Err(error)),
@@ -2353,12 +2374,8 @@ impl Engine {
                     None => ctx,
                 };
                 #[cfg(test)]
-                if let Some(pause) = &self.pause_admitted_call
-                    && pause.function_id == function_id
-                    && !pause.used.swap(true, std::sync::atomic::Ordering::Relaxed)
-                {
-                    pause.admitted.notify_one();
-                    pause.release.notified().await;
+                if let Some(pause) = &self.pause_admitted_call {
+                    pause.hold(function_id).await;
                 }
                 // The same `FORBIDDEN` can also be the answer of a handler.
                 let routed = |refused: Option<&ErrorBody>| {
@@ -4455,8 +4472,11 @@ impl Engine {
                         .register_service_from_function_id(&namespace, &reg_id);
 
                     // Before the function lands in the registry: the observers
-                    // that registration activates must see these options.
-                    self.observers.set_options(&namespace, &reg_id, options);
+                    // that registration activates must see these options. A function
+                    // that anyone may call opens after it.
+                    let opens = !options.private;
+                    self.observers
+                        .announce_options(&namespace, &reg_id, options);
 
                     // Parse once for both invocation kinds. Bad effects make the
                     // function unknown, not a failed registration.
@@ -4502,6 +4522,9 @@ impl Engine {
                         fx_graph::PUBLICATION.sync_scope(publication, || {
                             module.publish_http_function(&namespace, config, auth)
                         });
+                        if opens {
+                            self.observers.open_callers(&namespace, &reg_id);
+                        }
                         regular_ids.remove(&reg_id);
                         external_ids.insert(reg_id.clone());
                         self.record_registration(worker, &namespace, &reg_id);
@@ -4532,6 +4555,9 @@ impl Engine {
                             receipt.clone(),
                         )
                     });
+                    if opens {
+                        self.observers.open_callers(&namespace, &reg_id);
+                    }
 
                     regular_ids.insert(reg_id.clone());
                     self.record_registration(worker, &namespace, &reg_id);
@@ -4953,17 +4979,15 @@ impl Engine {
         let mut invocation_ctx =
             checked.unwrap_or_else(|| crate::observer::InvocationCtx::internal_forward(namespace));
         let path = invocation_ctx.fx_delivery().map(|fx| fx.path());
-        if unchecked && (path.is_some() || self.fx_graphs.has_policy()) {
-            let checked =
-                if path.is_some() || self.fx_graphs.policy_bearing(namespace, &function_id) {
-                    self.observers
-                        .route(namespace, &function_id, None)
-                        .map(|_| ())
-                } else {
-                    Ok(())
-                }
-                .and_then(|_| {
-                    self.route_check(None, None).call_current(
+        if unchecked {
+            let check = self.route_check(None, None);
+            let checked = check
+                .enter(namespace, &function_id, &mut function)
+                .and_then(|()| {
+                    if path.is_none() && !self.fx_graphs.has_policy() {
+                        return Ok(None);
+                    }
+                    check.call_current(
                         namespace,
                         &function_id,
                         &mut function,

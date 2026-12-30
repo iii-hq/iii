@@ -950,6 +950,28 @@ impl ObserverRegistry {
     /// sees them, and after the registration claimed the function, so a
     /// private function's host is known.
     pub fn set_options(&self, namespace: &str, function_id: &str, options: FunctionOptions) {
+        let private = options.private;
+        self.announce_options(namespace, function_id, options);
+        if !private {
+            self.open_callers(namespace, function_id);
+        }
+    }
+
+    /// Anyone may call the function from now on. Called once its public
+    /// registration is the one a call finds.
+    pub(crate) fn open_callers(&self, namespace: &str, function_id: &str) {
+        self.set_callers(&(namespace.to_string(), function_id.to_string()), false);
+    }
+
+    /// [`Self::set_options`], but a private function that gets public stays
+    /// closed until [`Self::open_callers`]: a call still finds the handler
+    /// that the registration replaces.
+    pub(crate) fn announce_options(
+        &self,
+        namespace: &str,
+        function_id: &str,
+        options: FunctionOptions,
+    ) {
         let key = (namespace.to_string(), function_id.to_string());
         let private = options.private;
         let plan = options
@@ -973,7 +995,9 @@ impl ObserverRegistry {
                 *entry.args_plan.write() = plan.map(Arc::new);
             });
         }
-        self.set_callers(&key, private);
+        if private {
+            self.set_callers(&key, true);
+        }
     }
 
     /// The options `(namespace, function_id)` is registered with now.
@@ -1033,7 +1057,10 @@ impl ObserverRegistry {
                 .get()
                 .and_then(|deps| deps.function_owners.get(key).map(|owner| owner.0))
             {
-                Some(host) => Callers::Host(host),
+                Some(host) => {
+                    self.hosted_privately.store(true, Ordering::Release);
+                    Callers::Host(host)
+                }
                 None => Callers::Nobody,
             }
         } else {
@@ -1164,6 +1191,13 @@ impl ObserverRegistry {
             Callers::Host(_) | Callers::Nobody => return Err(private_refusal(function_id)),
         }
         Ok(routed.active.load_full())
+    }
+
+    /// Whether a connection hosted a private function, now or before: until
+    /// then no handler is one that others may not call.
+    #[inline]
+    pub(crate) fn any_hosted_privately(&self) -> bool {
+        self.hosted_privately.load(Ordering::Acquire)
     }
 
     /// Whether `connection` hosts `(namespace, function_id)` as a private

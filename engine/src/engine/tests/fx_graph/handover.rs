@@ -160,3 +160,71 @@ async fn a_handover_has_a_longest_time() {
     tokio::time::sleep(Duration::from_secs(48 * 3600)).await;
     assert!(engine.handovers.is_empty(), "open for two days");
 }
+
+/// A function that was private on the replaced worker and is public on the new one: a call of
+/// another worker that found the private one does not run there.
+#[tokio::test]
+async fn a_private_function_of_the_replaced_worker_serves_no_other_worker() {
+    ensure_default_meter();
+    let mut engine = Engine::new();
+    let pause = Arc::new(crate::engine::AdmittedCallPause {
+        function_id: GET.to_owned(),
+        used: false.into(),
+        admitted: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    });
+    engine.pause_found_call = Some(pause.clone());
+    let engine = Arc::new(engine);
+    let (other, mut replies) = connect(&engine, NS).await;
+    let (old, mut old_rx) = connect(&engine, NS).await;
+    let (next, mut next_rx) = connect(&engine, NS).await;
+    enable_fx_delivery(&old);
+    enable_fx_delivery(&next);
+    let mut hidden = registration(GET, reads());
+    if let Message::RegisterFunction { private, .. } = &mut hidden {
+        *private = true;
+    }
+    publish_fx(&engine, &old, &mut old_rx, hidden).await;
+
+    engine
+        .router_msg(&other, &call(GET, Some(NS), None))
+        .await
+        .unwrap();
+    pause.admitted.notified().await;
+    engine.abort_namespace_resolution(&old);
+    register_fx(&engine, &next, &mut next_rx, GET, reads()).await;
+    pause.release.notify_one();
+
+    tokio::select! {
+        frame = next_protocol_frame(&mut old_rx) => {
+            panic!("the private function got the call: {frame:?}")
+        }
+        frame = next_protocol_frame(&mut replies) => panic!("refused: {frame:?}"),
+        frame = next_protocol_frame(&mut next_rx) => {
+            assert!(matches!(frame, Message::InvokeFunction { .. }), "{frame:?}")
+        }
+    }
+}
+
+/// While the registration that makes it public is on its way, a private function stays closed:
+/// the handler that a call finds is still the private one.
+#[tokio::test]
+async fn a_private_function_opens_with_its_new_handler() {
+    ensure_default_meter();
+    let engine = Engine::new();
+    let (old, mut old_rx) = connect(&engine, NS).await;
+    enable_fx_delivery(&old);
+    let mut hidden = registration(GET, reads());
+    if let Message::RegisterFunction { private, .. } = &mut hidden {
+        *private = true;
+    }
+    publish_fx(&engine, &old, &mut old_rx, hidden).await;
+    let refused = || engine.observers.route(NS, GET, None).is_err();
+    assert!(refused());
+    engine
+        .observers
+        .announce_options(NS, GET, Default::default());
+    assert!(refused(), "open before the public handler is there");
+    engine.observers.open_callers(NS, GET);
+    assert!(!refused());
+}

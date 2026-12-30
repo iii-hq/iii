@@ -61,9 +61,31 @@ impl RouteCheck<'_> {
         }
     }
 
-    /// [`Self::call`] with a handler that was just looked up. A worker that replaces its host, or a
-    /// registration again, can have put another in its place since: that one is checked then, also
-    /// for a function that is private by now, and the call runs on it.
+    /// The private check of a call of `handler`, which was just looked up. The registration that
+    /// makes a private function public puts its handler in place before it opens the function, so
+    /// the check can be for another handler than this one: the call runs on the one it was for.
+    pub(crate) fn enter(
+        &self,
+        namespace: &str,
+        function_id: &str,
+        handler: &mut Arc<HandlerFn>,
+    ) -> Result<(), ErrorBody> {
+        loop {
+            self.observers.route(namespace, function_id, self.caller)?;
+            if !self.observers.any_hosted_privately() {
+                return Ok(());
+            }
+            match self.functions.get_handler(namespace, function_id) {
+                Some(current) if Arc::ptr_eq(&current, handler) => return Ok(()),
+                Some(current) => *handler = current,
+                None => return Err(self.functions.not_found(namespace, function_id)),
+            }
+        }
+    }
+
+    /// [`Self::call`] with a handler that passed [`Self::enter`]. A worker that replaces its host,
+    /// or a registration again, can have put another in its place since: that one is checked then,
+    /// also for a function that is private by now, and the call runs on it.
     pub(crate) fn call_current(
         &self,
         namespace: &str,
@@ -77,7 +99,7 @@ impl RouteCheck<'_> {
             match self.functions.get_handler(namespace, function_id) {
                 Some(current) if checked.is_err() && !Arc::ptr_eq(&current, handler) => {
                     *handler = current;
-                    self.observers.route(namespace, function_id, self.caller)?;
+                    self.enter(namespace, function_id, handler)?;
                 }
                 _ => return checked,
             }
@@ -92,11 +114,11 @@ impl RouteCheck<'_> {
         path: Option<&FxPath>,
         data: RouteInput<'_>,
     ) -> Result<(), ErrorBody> {
-        self.observers.route(namespace, function_id, self.caller)?;
         let mut handler = self
             .functions
             .get_handler(namespace, function_id)
             .ok_or_else(|| self.functions.not_found(namespace, function_id))?;
+        self.enter(namespace, function_id, &mut handler)?;
         // A job can also call the provider, with one more job in its data.
         self.call_current(namespace, function_id, &mut handler, path, data)
             .map(|_| ())

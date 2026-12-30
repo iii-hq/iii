@@ -666,6 +666,8 @@ impl ObserverRegistry {
                 middleware: Some((middleware, input)),
             });
         }
+        let check = self.route_check(deps, observer);
+        check.enter(&target.0, &target.1, &mut handler)?;
         if path.is_none() && !deps.fx.has_policy() {
             return Ok(CheckedObserverRoute {
                 handler,
@@ -674,8 +676,6 @@ impl ObserverRegistry {
                 middleware: None,
             });
         }
-        let check = self.route_check(deps, observer);
-        self.route(&target.0, &target.1, check.caller)?;
         let path = check.call_current(
             &target.0,
             &target.1,
