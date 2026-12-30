@@ -90,8 +90,9 @@ pub(super) struct Handover {
     /// What the replacement says it is, in its `isolation`. With none, it is
     /// the first newcomer, and it takes a name that comes free.
     token: Option<String>,
-    /// The connection being replaced; the worker's new one when it reattaches.
-    pub(super) holder: Uuid,
+    /// The connection being replaced; the worker's new one when it reattaches. `None` while the
+    /// name is free: it is then whoever takes it before the replacement.
+    pub(super) holder: Option<Uuid>,
     /// The connection waiting for the name. The first to ask is the one.
     replacement: Option<Uuid>,
     /// The replacement and how much it had queued when `ready` found it
@@ -152,7 +153,9 @@ impl Engine {
     /// Lets the connection that says it replaces `(namespace, name)` with
     /// `token` wait for it, for at most `ttl`. Opening again with the same
     /// token renews the handover, its holder gone or not, and its time. Returns the
-    /// handover's id and the holder's. `by` is the session of who asks.
+    /// handover's id and the holder's. `by` is the session of who asks. With `allow_free`
+    /// it opens for a name that nobody holds too: only with a token, and not for a session with
+    /// limits, which has no worker there to speak for.
     pub(crate) fn open_handover(
         &self,
         namespace: &str,
@@ -160,7 +163,8 @@ impl Engine {
         token: Option<&str>,
         ttl: Duration,
         by: Option<&Session>,
-    ) -> Result<(String, Uuid), ErrorBody> {
+        allow_free: bool,
+    ) -> Result<(String, Option<Uuid>), ErrorBody> {
         let key = (namespace.to_string(), name.to_string());
         let holder = self.live_name_holder(&key);
         if holder.as_ref().is_some_and(|holder| is_another(by, holder)) {
@@ -181,11 +185,16 @@ impl Engine {
             ready: None,
             _ends: ends,
         };
-        let no_holder = || {
-            ErrorBody::new(
+        let allow_free =
+            allow_free && token.is_some() && by.is_none_or(|by| by.config.rbac.is_none());
+        let checked = |holder: Option<Uuid>| {
+            if holder.is_some() || allow_free {
+                return Ok(holder);
+            }
+            Err(ErrorBody::new(
                 HANDOVER_NO_HOLDER,
                 format!("no worker named '{name}' is connected in namespace '{namespace}'"),
-            )
+            ))
         };
         let holder = match self.handovers.entry(key.clone()) {
             dashmap::mapref::entry::Entry::Occupied(mut occupied)
@@ -204,7 +213,7 @@ impl Engine {
                     .replacement
                     .is_some_and(|replacement| self.is_live(&replacement)) =>
             {
-                let holder = holder.ok_or_else(no_holder)?;
+                let holder = checked(holder)?;
                 occupied.insert(fresh(holder, ends));
                 holder
             }
@@ -215,7 +224,7 @@ impl Engine {
                 ));
             }
             dashmap::mapref::entry::Entry::Vacant(vacant) => {
-                let holder = holder.ok_or_else(no_holder)?;
+                let holder = checked(holder)?;
                 vacant.insert(fresh(holder, ends));
                 holder
             }
@@ -257,7 +266,7 @@ impl Engine {
             .iter()
             .find(|open| open.id == id)
             .map(|open| {
-                let workers = [Some(open.holder), open.replacement];
+                let workers = [open.holder, open.replacement];
                 (open.key().clone(), workers)
             })
         else {
@@ -315,7 +324,7 @@ impl Engine {
         let Some(mut handover) = self.handovers.get_mut(key) else {
             return false;
         };
-        let session = |id| {
+        let session = |id: &Uuid| {
             let worker = self.worker_registry.get_worker(id)?;
             Some(worker.session)
         };
@@ -325,7 +334,7 @@ impl Engine {
             .as_deref()
             .is_some_and(|open| Some(open) != token)
             || matches!(
-                (session(&handover.holder), session(&worker_id)),
+                (handover.holder.as_ref().and_then(session), session(&worker_id)),
                 (Some(before), Some(now)) if !same_principal(before.as_deref(), now.as_deref())
             )
         {
@@ -419,7 +428,7 @@ impl Engine {
             .filter_map(|function| {
                 let key = (namespace.clone(), function.clone());
                 let owner = self.function_owners.get(&key)?.0;
-                (owner != holder && owner != replacement.id && self.is_live(&owner))
+                (Some(owner) != holder && owner != replacement.id && self.is_live(&owner))
                     .then(|| (function, self.worker_registry.get_worker_name(&owner)))
             })
             .collect();
@@ -611,17 +620,17 @@ impl Engine {
             // it was waiting for it or found it so.
             if let Some(holder) = &holder
                 && (replacement == Some(holder.id)
-                    || (untold && replacement.is_none() && holder.id != replaced))
+                    || (untold && replacement.is_none() && Some(holder.id) != replaced))
             {
                 return Ok((key, holder.clone()));
             }
             // The worker went away and came back, or was restarted: that one is the holder now.
             if let Some(holder) = &holder
-                && holder.id != replaced
+                && Some(holder.id) != replaced
                 && let Some(mut open) = self.handovers.get_mut(&key)
                 && open.id == id
             {
-                open.holder = holder.id;
+                open.holder = Some(holder.id);
             }
             if let Some(replacement) =
                 replacement.and_then(|worker| self.worker_registry.get_worker(&worker))

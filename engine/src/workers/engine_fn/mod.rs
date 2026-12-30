@@ -521,7 +521,7 @@ pub enum WorkerHandoverInput {
     /// Before the replacement starts: the next worker that registers `name` waits for it instead
     /// of being refused.
     Open {
-        /// The worker to replace. It must be connected.
+        /// The worker to replace. It must be connected, but for `allow_free`.
         name: String,
         /// Its namespace. Absent means `default`.
         #[serde(default)]
@@ -531,6 +531,10 @@ pub enum WorkerHandoverInput {
         /// other takes the name, even free. Without one it is the first newcomer.
         #[serde(default)]
         replacement: Option<String>,
+        /// Opens also when no worker has the name now, with `replacement` only. A worker that
+        /// takes the name before `complete` is then the one replaced.
+        #[serde(default)]
+        allow_free: bool,
         /// How long the handover stays open, in milliseconds.
         #[serde(default = "default_handover_timeout_ms")]
         timeout_ms: u64,
@@ -2268,6 +2272,7 @@ impl EngineFunctionsWorker {
                 name,
                 namespace,
                 replacement,
+                allow_free,
                 timeout_ms,
             } => {
                 if crate::protocol::is_blank_namespace(&namespace) {
@@ -2287,11 +2292,12 @@ impl EngineFunctionsWorker {
                         replacement.as_deref(),
                         millis(timeout_ms),
                         session.as_deref(),
+                        allow_free,
                     )
                     .map(|(handover_id, holder)| WorkerHandoverResult {
                         handover_id,
                         status: "open".into(),
-                        worker_id: Some(holder.to_string()),
+                        worker_id: holder.map(|holder| holder.to_string()),
                         ..Default::default()
                     })
             }

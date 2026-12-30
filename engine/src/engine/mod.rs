@@ -4755,9 +4755,9 @@ impl Engine {
                     *owner = worker.id;
                     drop(owner);
                     if let Some(mut handover) = self.handovers.get_mut(&key)
-                        && handover.holder == prev
+                        && handover.holder == Some(prev)
                     {
-                        handover.holder = worker.id;
+                        handover.holder = Some(worker.id);
                     }
                     *worker.moved_lease.lock().expect("moved lease poisoned") = Some(key);
                 }

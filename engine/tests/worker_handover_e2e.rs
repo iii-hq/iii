@@ -1795,3 +1795,54 @@ async fn ready_says_nothing_of_a_function_the_session_may_not_see() {
     let contested = &ready["result"]["contested_functions"];
     assert!(contested.is_null() || contested == &json!([]), "{ready}");
 }
+
+/// A supervisor whose worker is away opens the handover of the free name. The worker comes back
+/// before the replacement asks for the name, and `complete` moves it all the same.
+#[tokio::test]
+async fn a_handover_of_a_free_name_replaces_whoever_takes_it_first() {
+    let t = engine().await;
+    let mut supervisor = connect(&t, "supervisor", true).await;
+    let refused = open(&mut supervisor, "svc", 60_000).await;
+    assert_eq!(refused["error"]["code"], "HANDOVER_NO_HOLDER", "{refused}");
+    let mut free = async |token: Option<&str>| {
+        let asked = json!({
+            "action": "open", "name": "svc", "replacement": token, "allow_free": true,
+        });
+        let asked = supervisor.call(HANDOVER, asked).await;
+        supervisor.result(asked).await
+    };
+    // Without a token the first newcomer would be the replacement: the old worker, here.
+    let refused = free(None).await;
+    assert_eq!(refused["error"]["code"], "HANDOVER_NO_HOLDER", "{refused}");
+    let answer = free(Some("next")).await;
+    assert!(answer["result"]["worker_id"].is_null(), "{answer}");
+    let id = answer["result"]["handover_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut back = connect(&t, "svc", true).await;
+    assert!(eventually(|| holds_name(&t, &back)).await);
+    back.register_function("svc::run").await;
+    registered(&t.engine, "default", "svc::run").await;
+    let mut next = announce_replacement(t.port, "svc").await;
+    next.register_function("svc::run").await;
+    let completing = complete(&mut supervisor, &id, 0).await;
+    let done = supervisor.result(completing).await["result"].clone();
+    assert_eq!(done["worker_id"], next.worker_id.to_string(), "{done}");
+    assert_eq!(done["previous_worker_id"], back.worker_id.to_string());
+    assert!(holds_name(&t, &next));
+}
+
+/// A session with limits does not keep a free name for a worker of its choice.
+#[tokio::test]
+async fn a_session_with_limits_opens_no_handover_of_a_free_name() {
+    let (t, _supervisor) = users(json!(["match(\"*\")"])).await;
+    let mut alice = connect_query(&t, "alice", true, "user=alice").await;
+    let asked = json!({
+        "action": "open", "name": "svc", "replacement": "next", "allow_free": true,
+    });
+    let asked = alice.call(HANDOVER, asked).await;
+    let answer = alice.result(asked).await;
+    assert_eq!(answer["error"]["code"], "HANDOVER_NO_HOLDER", "{answer}");
+}

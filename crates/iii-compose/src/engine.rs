@@ -1111,13 +1111,14 @@ impl EngineClient {
     /// Lets a second worker named `container`, the one that says `token`
     /// ([`replacement_isolation`]), start and wait for the name, or why this engine cannot do it:
     /// it is older, it does not let this daemon, or no worker of that name is connected
-    /// ([`nobody_holds_it`]). Opening again with the same token keeps the handover open longer.
-    /// Returns its id.
+    /// ([`nobody_holds_it`]), which `allow_free` lets it be. Opening again with the same token
+    /// keeps the handover open longer. Returns its id.
     pub(crate) async fn open_handover_as(
         &self,
         namespace: &str,
         container: &str,
         token: &str,
+        allow_free: bool,
     ) -> std::result::Result<String, iii_sdk::Error> {
         let answer = self
             .handover(
@@ -1126,6 +1127,7 @@ impl EngineClient {
                     "name": container,
                     "namespace": namespace,
                     "replacement": token,
+                    "allow_free": allow_free,
                     "timeout_ms": u64::try_from(HANDOVER_OPEN_FOR.as_millis()).unwrap_or(u64::MAX),
                 }),
                 Duration::from_millis(CALL_TIMEOUT_MS),
@@ -1610,6 +1612,8 @@ pub(crate) struct Handover {
     pub(crate) token: String,
     /// What giving it up found, once the engine has said.
     pub(crate) cancelled: std::sync::OnceLock<Cancelled>,
+    /// Whether it was opened for a name that can be free: who has the name was not looked at then.
+    pub(crate) allow_free: bool,
     /// Whether the engine was asked to complete it: only that moves the name.
     pub(crate) completing: std::sync::atomic::AtomicBool,
 }

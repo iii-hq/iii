@@ -155,7 +155,7 @@ async fn a_handover_has_a_longest_time() {
     let (old, _old_rx) = connect(&engine, NS).await;
     engine.claim_worker_name(NS, old.id, "orders").unwrap();
     engine
-        .open_handover(NS, "orders", Some("next"), Duration::MAX, None)
+        .open_handover(NS, "orders", Some("next"), Duration::MAX, None, false)
         .unwrap();
     tokio::time::sleep(Duration::from_secs(48 * 3600)).await;
     assert!(engine.handovers.is_empty(), "open for two days");
