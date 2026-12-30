@@ -44,13 +44,16 @@ use super::{Engine, NamespaceState};
 use crate::{
     protocol::{ErrorBody, Message},
     worker_connections::WorkerConnection,
-    workers::worker::rbac_session::same_principal,
+    workers::worker::rbac_session::{Session, same_principal},
 };
 
 /// The name has no live holder to hand over from.
 pub const HANDOVER_NO_HOLDER: &str = "HANDOVER_NO_HOLDER";
 /// The name is of a sealed run (`fx.sealed`), which ends before another worker has the name.
 pub const HANDOVER_SEALED: &str = "HANDOVER_SEALED";
+
+/// The session of who asks has `rbac`, and the worker is not of its principal.
+pub const HANDOVER_OTHER_PRINCIPAL: &str = "HANDOVER_OTHER_PRINCIPAL";
 /// Another handover of the name is open.
 pub const HANDOVER_IN_PROGRESS: &str = "HANDOVER_IN_PROGRESS";
 /// The handover expired, was cancelled, or never existed.
@@ -105,20 +108,40 @@ pub(crate) struct HandedOver {
     pub left_out: Vec<String>,
 }
 
+/// Whether `by`, limited by `rbac`, is another principal than `worker`. Without `rbac` it is a
+/// supervisor of every worker.
+fn is_another(by: Option<&Session>, worker: &WorkerConnection) -> bool {
+    by.is_some_and(|by| by.config.rbac.is_some()) && !same_principal(by, worker.session.as_deref())
+}
+
+fn another_principal(name: &str, namespace: &str) -> ErrorBody {
+    ErrorBody::new(
+        HANDOVER_OTHER_PRINCIPAL,
+        format!(
+            "worker '{name}' in namespace '{namespace}' is of another principal than this \
+             connection"
+        ),
+    )
+}
+
 impl Engine {
     /// Lets the connection that says it replaces `(namespace, name)` with
     /// `token` wait for it, for at most `ttl`. Opening again with the same
     /// token renews the handover, its holder gone or not. Returns the
-    /// handover's id and the holder's.
+    /// handover's id and the holder's. `by` is the session of who asks.
     pub(crate) fn open_handover(
         &self,
         namespace: &str,
         name: &str,
         token: Option<&str>,
         ttl: Duration,
+        by: Option<&Session>,
     ) -> Result<(String, Uuid), ErrorBody> {
         let key = (namespace.to_string(), name.to_string());
         let holder = self.live_name_holder(&key);
+        if holder.as_ref().is_some_and(|holder| is_another(by, holder)) {
+            return Err(another_principal(name, namespace));
+        }
         // No second process shares its seal, and one without the seal is another principal. Asked
         // of who holds the name now, so a renewed handover is refused too.
         if holder
@@ -187,6 +210,33 @@ impl Engine {
             engine.close_handover(&expiring);
         });
         Ok((id, holder))
+    }
+
+    /// Refuses `by` the open handover `id` between workers of another principal.
+    pub(crate) fn check_handover_principal(
+        &self,
+        id: &str,
+        by: Option<&Session>,
+    ) -> Result<(), ErrorBody> {
+        let Some((key, workers)) = self
+            .handovers
+            .iter()
+            .find(|open| open.id == id)
+            .map(|open| {
+                let workers = [Some(open.holder), open.replacement];
+                (open.key().clone(), workers)
+            })
+        else {
+            return Ok(());
+        };
+        let mut workers = workers
+            .into_iter()
+            .flatten()
+            .filter_map(|worker| self.worker_registry.get_worker(&worker));
+        if workers.any(|worker| is_another(by, &worker)) {
+            return Err(another_principal(&key.1, &key.0));
+        }
+        Ok(())
     }
 
     /// The namespace of handover `id`, while it is open.

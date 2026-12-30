@@ -132,6 +132,13 @@ pub enum ComposeError {
     TakeOverUnchecked { message: String },
 
     #[error(
+        "container '{container}': the engine does not let this copy replace the worker that \
+         runs: {message}. Give both copies the same credentials, or stop the running copy and \
+         start this one without --take-over"
+    )]
+    TakeOverForbidden { container: String, message: String },
+
+    #[error(
         "the take-over is incomplete: {containers} did not move to this copy, so check them \
          before you stop the other one"
     )]
@@ -1026,6 +1033,7 @@ impl ComposeError {
             Self::TakeOverNeedsEngine => "TAKE_OVER_NEEDS_ENGINE",
             Self::TakeOverEngineLost => "TAKE_OVER_ENGINE_LOST",
             Self::TakeOverUnchecked { .. } => "TAKE_OVER_UNCHECKED",
+            Self::TakeOverForbidden { .. } => "TAKE_OVER_FORBIDDEN",
             Self::TakeOverNoDaemon { .. } => "TAKE_OVER_NO_DAEMON",
             Self::FunctionChangesWorker { .. } => "FUNCTION_CHANGES_WORKER",
             Self::TakeOverIncomplete { .. } => "TAKE_OVER_INCOMPLETE",

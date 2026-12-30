@@ -901,6 +901,50 @@ async fn only_the_same_principal_replaces_a_worker() {
     }
 }
 
+/// Who has `rbac` neither ends nor starts a handover of another principal's worker, and does not
+/// decide when its name moves.
+#[tokio::test]
+async fn another_principal_has_no_part_in_a_handover() {
+    let rbac = json!({ "auth_function_id": "test::auth", "expose_functions": ["match(\"*\")"] });
+    let t = spawn_engine_with(ObserversConfig::default(), Some(rbac)).await;
+    let trusted = unrestricted_listener(&t).await;
+    in_process(
+        &t.engine,
+        "test::auth",
+        |input| json!({ "context": { "user": input["query_params"]["user"] } }),
+    );
+    let mut supervisor = Client::connect(trusted, "supervisor", true).await;
+    let alice = connect_query(&t, "svc", true, "user=alice").await;
+    assert!(eventually(|| holds_name(&t, &alice)).await);
+    let id = opened(&mut supervisor, "svc").await;
+
+    let mut bob = connect_query(&t, "bob", true, "user=bob").await;
+    let refused = open(&mut bob, "svc", 60_000).await;
+    assert_eq!(refused["error"]["code"], "HANDOVER_OTHER_PRINCIPAL");
+    for action in ["ready", "cancel", "complete"] {
+        let asked = json!({ "action": action, "handover_id": id });
+        let asked = bob.call(HANDOVER, asked).await;
+        let refused = bob.result(asked).await;
+        assert_eq!(
+            refused["error"]["code"], "HANDOVER_OTHER_PRINCIPAL",
+            "{action}: {refused}"
+        );
+    }
+
+    let next = Client::open_query(t.port, "svc", "user=alice").await;
+    let next = replaces(next, "svc").await;
+    let completing = complete(&mut supervisor, &id, 0).await;
+    let done = supervisor.result(completing).await;
+    assert_eq!(
+        done["result"]["worker_id"],
+        next.worker_id.to_string(),
+        "{done}"
+    );
+    // Her own supervisor replaces her worker.
+    let mut hers = connect_query(&t, "hers", true, "user=alice").await;
+    opened(&mut hers, "svc").await;
+}
+
 /// The holder leaves once its replacement waits, and another principal takes the free name: the
 /// replacement does not get it.
 #[tokio::test]

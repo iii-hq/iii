@@ -4287,6 +4287,12 @@ pub(crate) async fn open_own_handover(
     {
         Ok(handover) => Some(handover),
         Err(error) if crate::engine::nobody_holds_it(&error) => None,
+        // The engine refuses this daemon the name, now as after a wait.
+        Err(error) if crate::engine::of_another_principal(&error) => {
+            let refused = format!("cannot take over the compose daemon that is running: {error}");
+            crate::report::daemon_line(&refused, true);
+            None
+        }
         Err(error) => {
             crate::report::daemon_line(
                 &format!("waiting for the compose daemon that is running to stop: {error}"),

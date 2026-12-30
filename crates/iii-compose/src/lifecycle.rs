@@ -3278,7 +3278,8 @@ async fn report_handed_over(
 
 /// Starts a container beside the copy of this project that runs it, if one does: under a
 /// handover, so it takes nothing yet, and returns the handover's id. A name nobody holds is
-/// started as usual. One that is held and cannot be handed over is waited for.
+/// started as usual. One that is held and cannot be handed over is waited for, but for a worker
+/// that this copy may not replace: that is refused at once.
 async fn start_beside(
     ctx: &LifecycleCtx<'_>,
     key: &str,
@@ -3286,7 +3287,9 @@ async fn start_beside(
     operation_id: &str,
 ) -> (StartAttempt, Option<Handover>) {
     let held = async {
-        let container = ctx.file.containers.get(key)?;
+        let Some(container) = ctx.file.containers.get(key) else {
+            return Ok(None);
+        };
         let registered = async || {
             ctx.engine
                 .is_registered(ctx.project_namespace, key)
@@ -3294,14 +3297,20 @@ async fn start_beside(
                 .unwrap_or(false)
         };
         if !registered().await {
-            return None;
+            return Ok(None);
         }
         let refused = if crate::sandbox::runs_in_vm(container) {
             "it runs in a VM or a jail".to_string()
         } else {
             match open_with_token(ctx, key).await {
-                Ok(handover) => return Some(handover),
-                Err(error) if crate::engine::nobody_holds_it(&error) => return None,
+                Ok(handover) => return Ok(Some(handover)),
+                Err(error) if crate::engine::nobody_holds_it(&error) => return Ok(None),
+                Err(error) if crate::engine::of_another_principal(&error) => {
+                    return Err(ComposeError::TakeOverForbidden {
+                        container: key.to_string(),
+                        message: error.to_string(),
+                    });
+                }
                 Err(error) => error.to_string(),
             }
         };
@@ -3313,14 +3322,18 @@ async fn start_beside(
         while registered().await && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        None
+        Ok(None)
     };
-    let handover = match shutdown.as_mut() {
+    let held = match shutdown.as_mut() {
         Some(signal) => match signal.run(held).await {
-            Some(handover) => handover,
+            Some(held) => held,
             None => return (StartAttempt::Interrupted(None), None),
         },
         None => held.await,
+    };
+    let handover = match held {
+        Ok(handover) => handover,
+        Err(error) => return (StartAttempt::Failed(error, None), None),
     };
     let beside = handover.as_ref().map_or(Beside::None, Beside::Ready);
     let outcome = start_one_with_retries(ctx, key, shutdown, Some(operation_id), beside).await;
@@ -7114,6 +7127,34 @@ containers:
         let (resolved, sets) = start(true, None, Some("token: ${GH_TOKEN}"), operator).await;
         resolved.expect("the operator passes the package's reference");
         assert_eq!(sets, [serde_json::json!({ "token": "${GH_TOKEN}" })]);
+    }
+
+    /// A worker of another principal is refused at once: nothing starts, and nothing waits for it.
+    #[tokio::test]
+    async fn a_take_over_of_another_principals_worker_is_refused_at_once() {
+        use crate::sandbox::tests::{answered, not_found};
+        let mut parts = SealedParts::with_engine(|function, _| match function {
+            "engine::workers::list" => answered(serde_json::json!({
+                "workers": [{ "name": "api", "namespace": "shop" }]
+            })),
+            "engine::workers::handover" => serde_json::json!({
+                "error": { "code": "HANDOVER_OTHER_PRINCIPAL", "message": "of another principal" }
+            }),
+            _ => not_found(),
+        })
+        .await;
+        parts.file = ComposeFile::parse(
+            "startup_timeout: 60s\ncontainers:\n  api: {worker: path://./api, scripts: {run: ./api}}\n",
+            parts.dir.path().join("worker-compose.yaml"),
+        )
+        .unwrap();
+        let ctx = parts.ctx();
+        let refused = start_beside(&ctx, "api", None, "op");
+        let refused = tokio::time::timeout(Duration::from_secs(10), refused).await;
+        let (StartAttempt::Failed(error, None), None) = refused.expect("it does not wait") else {
+            panic!("it started");
+        };
+        assert_eq!(error.code(), "TAKE_OVER_FORBIDDEN", "{error}");
     }
 
     /// iii fx: the answer of a `--config-function` is checked as any other value, and no grant of

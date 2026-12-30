@@ -2242,7 +2242,10 @@ impl EngineFunctionsWorker {
         | WorkerHandoverInput::Complete { handover_id, .. }
         | WorkerHandoverInput::Cancel { handover_id } = &input
             && let Some(namespace) = self.engine.handover_namespace(handover_id)
-            && let Err(refused) = granted(&namespace)
+            && let Err(refused) = granted(&namespace).and_then(|()| {
+                let by = session.as_deref();
+                self.engine.check_handover_principal(handover_id, by)
+            })
         {
             return FunctionResult::Failure(refused);
         }
@@ -2264,7 +2267,13 @@ impl EngineFunctionsWorker {
                     return FunctionResult::Failure(refused);
                 }
                 self.engine
-                    .open_handover(namespace, &name, replacement.as_deref(), millis(timeout_ms))
+                    .open_handover(
+                        namespace,
+                        &name,
+                        replacement.as_deref(),
+                        millis(timeout_ms),
+                        session.as_deref(),
+                    )
                     .map(|(handover_id, holder)| WorkerHandoverResult {
                         handover_id,
                         status: "open".into(),

@@ -133,6 +133,11 @@ pub(crate) fn nobody_holds_it(error: &iii_sdk::Error) -> bool {
     matches!(error, iii_sdk::Error::Remote { code, .. } if code == "HANDOVER_NO_HOLDER")
 }
 
+/// Whether the worker is of another principal than this connection, which never replaces it.
+pub(crate) fn of_another_principal(error: &iii_sdk::Error) -> bool {
+    matches!(error, iii_sdk::Error::Remote { code, .. } if code == "HANDOVER_OTHER_PRINCIPAL")
+}
+
 /// Whether a call failure is the configuration worker reporting an
 /// unregistered id, as opposed to anything that went wrong reaching it.
 ///
