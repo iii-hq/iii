@@ -9241,9 +9241,8 @@ containers:
         let (id, file) = (operation.to_string(), Some(path));
         let web = [format!("web@{version}")];
         let job = |version: &str| [format!("job@{version}")];
-        let add = |workers: [String; 1], id| {
-            answer(async move { daemon.add(file, &workers, id).await })
-        };
+        let add =
+            |workers: [String; 1], id| answer(async move { daemon.add(file, &workers, id).await });
         let update = |workers: [String; 1], id| {
             answer(async move { daemon.update(file, &workers, id).await })
         };

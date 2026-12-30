@@ -229,7 +229,7 @@ Before you use it:
   connect again, so what it still runs is no longer restarted.
 - A sealed worker (`fx.sealed`) runs only on the engine that its Compose starts, so a file that has
   one is refused before anything starts (`FX_SEAL_NEEDS_MANAGED_ENGINE`). When only the running copy
-  seals a worker, its name does not move while that run lives.
+  seals a worker, its name does not move until that run ends.
 - Give each worker the same [`fx.tiers`](#worker-tiers) and the same trust in both copies. The
   second copy does not take over a worker that runs with others (`TAKE_OVER_FX_CHANGED`): make the
   change in the running copy first. A name moves only to a worker that the engine holds the tiers
