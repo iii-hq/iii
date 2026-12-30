@@ -149,7 +149,6 @@ inventory = "0.3"
 base64 = "0.22.1"
 tokio = { version = "1", features = ["process", "macros", "rt-multi-thread", "fs", "signal", "time", "io-std", "io-util", "test-util"] }
 serial_test = "3"
-temp-env = "0.3"
 criterion = { version = "0.5", features = ["async_tokio", "html_reports"] }
 tempfile = "3"
 wiremock = "0.6"
