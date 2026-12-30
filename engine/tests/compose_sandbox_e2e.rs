@@ -914,7 +914,7 @@ fn without_vms_the_workers_of_the_file_run_on_the_host() {
     // What makes the guest one is in the manifests' `env`, which a VM gives its worker too.
     let manifest = |start: &str| {
         format!(
-            "runtime: {{base_image: python}}\nenv: {{{FAKE_GUEST}: 1}}\nscripts:\n  start: {start}\n"
+            "runtime: {{base_image: python}}\nenv: {{{FAKE_GUEST}: '1'}}\nscripts:\n  start: {start}\n"
         )
     };
     let vm = |key: &str, command: &str| {

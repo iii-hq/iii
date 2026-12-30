@@ -2864,12 +2864,11 @@ async fn start_one_until_shutdown(
                 // A bundle runs what the file says: `iii call sandbox::start` boots its VM, another
                 // command runs it on the host from `.iii/workers/<container>/` (spec 7.5). Under
                 // `--no-vm`, that command is the bundle's own when the file has none.
-                crate::registry::Payload::Bundle(_) => {
+                crate::registry::Payload::Bundle(package) => {
                     let run = match container.scripts.run.clone() {
                         Some(run) => run,
                         None if crate::sandbox::no_vm() => {
-                            let dir = crate::build_step::worker_dir(&ctx.file.path, key, container);
-                            crate::manifest::start_command(key, &dir)?
+                            crate::manifest::start_command(key, &package)?
                         }
                         None => {
                             return Err(ComposeError::VmScriptsNotWritten {
@@ -3029,6 +3028,7 @@ async fn start_one_until_shutdown(
     } else {
         // iii fx: chosen now, as the build or `pre_run` can write `interface.json`.
         let mut run_env = user_env.clone();
+        crate::sandbox::layer_manifest_env(ctx.file, key, &mut run_env)?;
         if let Some(interface) = interface_env(&ctx.file.path, key, container) {
             run_env.insert(crate::spawn::INTERFACE_ENV.to_string(), interface);
         }
@@ -4527,7 +4527,6 @@ pub(crate) fn container_env(
             name: name.clone(),
         });
     }
-    crate::sandbox::layer_manifest_env(ctx.file, key, &mut user_env)?;
     crate::sandbox::layer_adapter_env(
         ctx.file,
         key,

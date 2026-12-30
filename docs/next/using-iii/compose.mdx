@@ -67,7 +67,7 @@ and other machines go on running those workers in VMs.
   manifest. Install the dependencies of a `path://` worker before you start the project. The programs
   of the image, such as `node`, come from the host.
 - A bundle runs from its folder in `.iii/workers/`, which an update of the package replaces, with what
-  the bundle wrote there. Give it a `working_dir` or a path outside that folder for its data.
+  the bundle wrote there. Give it a path outside that folder for its data.
 - The [adapter container](#vm-workers) of the file still starts, as any other container does. It runs no
   VM, and it needs a host that its package has a build for.
 - A worker with [`fx.sealed`](#a-sealed-worker) still needs its VM or its jail.

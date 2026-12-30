@@ -40,8 +40,6 @@ pub struct Manifest {
     pub base_image: Option<String>,
     /// The `iii_engine_version` range, already checked against the grammar.
     pub iii_engine_version: Option<String>,
-    /// As written: only [`env`] reads it.
-    env: Option<serde_yaml::Value>,
 }
 
 /// Reads the manifest in `dir`, if there is one. A missing manifest is not an
@@ -85,7 +83,6 @@ pub fn read_manifest(dir: &Path) -> Result<Option<Manifest>> {
         start: raw.scripts.and_then(|scripts| scripts.start),
         base_image,
         iii_engine_version,
-        env: raw.env,
     }))
 }
 
@@ -246,21 +243,27 @@ pub(crate) fn start_command(key: &str, dir: &Path) -> Result<String> {
 
 /// The `env` of the manifest in `dir`, as the VM adapter reads it: without the engine's address.
 pub(crate) fn env(dir: &Path) -> Result<BTreeMap<String, String>> {
-    let env = read_manifest(dir)?.and_then(|manifest| manifest.env);
-    let Some(serde_yaml::Value::Mapping(env)) = env else {
-        return Ok(BTreeMap::new());
+    /// Apart from [`RawManifest`], which every worker's manifest is read with: this field is
+    /// another tool's, and checked for the workers that need it alone.
+    #[derive(Deserialize)]
+    struct ManifestEnv {
+        #[serde(default)]
+        env: Option<BTreeMap<String, String>>,
+    }
+    let path = dir.join(MANIFEST_FILE);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(source) => return Err(ComposeError::Io { path, source }),
     };
-    let text = |value: &serde_yaml::Value| match value {
-        serde_yaml::Value::String(text) => Some(text.clone()),
-        serde_yaml::Value::Number(number) => Some(number.to_string()),
-        serde_yaml::Value::Bool(flag) => Some(flag.to_string()),
-        _ => None,
-    };
-    Ok(env
-        .iter()
-        .filter_map(|(name, value)| Some((text(name)?, text(value)?)))
-        .filter(|(name, _)| name != "III_URL" && name != "III_ENGINE_URL")
-        .collect())
+    let ManifestEnv { env } =
+        serde_yaml::from_str(&text).map_err(|err| ComposeError::InvalidManifest {
+            path,
+            message: err.to_string(),
+        })?;
+    let mut env = env.unwrap_or_default();
+    env.retain(|name, _| name != "III_URL" && name != "III_ENGINE_URL");
+    Ok(env)
 }
 
 /// What one container would do on `up`.
@@ -441,8 +444,6 @@ struct RawManifest {
     /// gets the range-grammar message instead of a serde type error.
     #[serde(default)]
     iii_engine_version: Option<serde_yaml::Value>,
-    #[serde(default)]
-    env: Option<serde_yaml::Value>,
 }
 
 #[derive(Debug, Deserialize)]
