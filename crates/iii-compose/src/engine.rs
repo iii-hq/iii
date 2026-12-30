@@ -1207,6 +1207,25 @@ impl EngineClient {
             .any(|found| found == namespace))
     }
 
+    /// [`Self::is_registered`]; `None` when the engine is away, or goes away before it says.
+    pub(crate) async fn is_registered_now(&self, namespace: &str, container: &str) -> Option<bool> {
+        tokio::select! {
+            biased;
+            () = self.until_away() => None,
+            found = self.is_registered(namespace, container) => match found {
+                Ok(found) => Some(found),
+                Err(_) => self.is_connected().then_some(false),
+            },
+        }
+    }
+
+    /// Returns once the engine is away.
+    async fn until_away(&self) {
+        while self.is_connected() {
+            tokio::time::sleep(READINESS_POLL_INTERVAL).await;
+        }
+    }
+
     /// Every worker name currently connected in `namespace`.
     pub async fn workers_in(&self, namespace: &str) -> Result<Vec<String>> {
         Ok(self
@@ -1310,14 +1329,9 @@ impl EngineClient {
     /// [`Self::worker_entries`] for what supervision asks: an error at once when the engine is
     /// away, or goes away meanwhile, so that no tick waits for it.
     async fn worker_entries_now(&self) -> Result<Vec<Value>> {
-        let away = async {
-            while self.is_connected() {
-                tokio::time::sleep(READINESS_POLL_INTERVAL).await;
-            }
-        };
         tokio::select! {
             biased;
-            () = away => Err(ComposeError::EngineCallFailed {
+            () = self.until_away() => Err(ComposeError::EngineCallFailed {
                 function: "engine::workers::list".to_string(),
                 message: "the engine is away".to_string(),
             }),

@@ -435,9 +435,10 @@ impl Project {
 
         for (key, budget) in running {
             match self.wait_for_reregistration(&key, budget).await {
-                Some(true) => continue,
-                Some(false) => {}
-                None => return,
+                Some(Reregistered::Yes) => continue,
+                Some(Reregistered::No) => {}
+                // Its next return is another reconnect, and every container is checked then.
+                Some(Reregistered::EngineAway) | None => return,
             }
             if shutdown.requested() {
                 return;
@@ -467,14 +468,15 @@ impl Project {
         }
     }
 
-    /// Polls the engine until `key` is registered again, or the budget runs
-    /// out. Never holds the lock across the wait — `up` and `status` have to
+    /// Polls the engine until `key` is registered again, the budget runs out, or
+    /// the engine goes away again: a worker is not judged by an engine that is
+    /// not there. Never holds the lock across the wait — `up` and `status` have to
     /// stay answerable while a reconnect settles.
     pub(crate) async fn wait_for_reregistration(
         &self,
         key: &str,
         budget: Duration,
-    ) -> Option<bool> {
+    ) -> Option<Reregistered> {
         // None is intentional shutdown, not a registration failure. Do not
         // cascade down or persist a failure record after cancellation.
         self.shutdown
@@ -482,16 +484,17 @@ impl Project {
             .run(async {
                 let deadline = tokio::time::Instant::now() + budget;
                 loop {
-                    if self
+                    match self
                         .engine
-                        .is_registered(&self.project_namespace, key)
+                        .is_registered_now(&self.project_namespace, key)
                         .await
-                        .unwrap_or(false)
                     {
-                        return true;
+                        Some(true) => return Reregistered::Yes,
+                        Some(false) => {}
+                        None => return Reregistered::EngineAway,
                     }
                     if tokio::time::Instant::now() >= deadline {
-                        return false;
+                        return Reregistered::No;
                     }
                     tokio::time::sleep(SUPERVISION_INTERVAL).await;
                 }
@@ -2338,6 +2341,15 @@ enum Tone {
     Warn,
 }
 
+/// What became of a container's registration after a reconnect.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Reregistered {
+    Yes,
+    No,
+    /// The engine went away again before it said.
+    EngineAway,
+}
+
 /// The daemon runs in the foreground; its log is stderr, like its children's.
 /// The `[compose:<id>]` prefix is dimmed so a project's own output stays the
 /// thing that stands out.
@@ -2354,23 +2366,20 @@ fn daemon_line(id: &str, message: &str, tone: Tone) {
 mod reconnect_shutdown_tests {
     use super::*;
 
-    #[tokio::test]
-    async fn shutdown_interrupts_reconnect_wait_without_recreating_state() {
+    /// A project whose one container, `worker`, runs and has `budget` to register again with the
+    /// engine at `url`, and its process.
+    async fn running(url: &str, budget: &str) -> (tempfile::TempDir, Arc<Project>, u32) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("worker-compose.yaml");
         std::fs::write(&path,
-            "startup_timeout: 60s\nstop_timeout: 100ms\ncontainers:\n  worker:\n    worker: path://.\n    scripts: { run: sleep 60 }\n").unwrap();
-        let engine = Arc::new(EngineClient::connect(
-            "ws://127.0.0.1:1/ws",
-            "compose",
-            "reconnect-test",
-        ));
+            format!("startup_timeout: {budget}\nstop_timeout: 100ms\ncontainers:\n  worker:\n    worker: path://.\n    scripts: {{ run: sleep 60 }}\n")).unwrap();
+        let engine = Arc::new(EngineClient::connect(url, "compose", "reconnect-test"));
         let project = Project::open(
             &format!("reconnect-{}", uuid::Uuid::new_v4()),
             "default".into(),
             ComposeFile::load(&path).unwrap(),
             engine,
-            "ws://127.0.0.1:1/ws".into(),
+            url.into(),
         )
         .await
         .unwrap();
@@ -2386,6 +2395,39 @@ mod reconnect_shutdown_tests {
             );
             inner.children.insert("worker".into(), child);
             project.store.save(&inner.state).unwrap();
+        }
+        (dir, project, pid)
+    }
+
+    /// The engine went away again while the containers were checked: none is given up for it, since
+    /// its next return checks them again.
+    #[tokio::test]
+    async fn a_worker_is_not_given_up_while_the_engine_is_away() {
+        let (_dir, project, pid) = running("ws://127.0.0.1:1/ws", "200ms").await;
+        project.reconcile_after_reconnect().await;
+        assert!(crate::process::is_running(pid), "it was stopped");
+        assert_eq!(
+            project
+                .wait_for_reregistration("worker", Duration::from_secs(60))
+                .await,
+            Some(Reregistered::EngineAway)
+        );
+        project.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_interrupts_reconnect_wait_without_recreating_state() {
+        // An engine that is there and lists no worker.
+        let (url, _called) = crate::sandbox::tests::fake_engine_url(|function, _| match function {
+            "engine::workers::list" => {
+                crate::sandbox::tests::answered(serde_json::json!({ "workers": [] }))
+            }
+            _ => crate::sandbox::tests::not_found(),
+        })
+        .await;
+        let (_dir, project, pid) = running(&url, "60s").await;
+        while !project.engine.is_connected() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
         let mut reconnect = Box::pin(project.reconcile_after_reconnect());
         assert!(futures::poll!(reconnect.as_mut()).is_pending());

@@ -3724,6 +3724,26 @@ impl Daemon {
         }
     }
 
+    /// Notes each loss of the engine's connection, also one that ends before [`Self::supervise`]
+    /// looks again: a tick of it lasts as long as what it does, a restart or a re-check included.
+    async fn note_drops(
+        weak: std::sync::Weak<Self>,
+        shutdown: crate::shutdown::ShutdownSignal,
+        dropped: Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        while shutdown
+            .clone()
+            .run(tokio::time::sleep(SUPERVISION_INTERVAL))
+            .await
+            .is_some()
+        {
+            let Some(daemon) = weak.upgrade() else { return };
+            if !daemon.engine.is_connected() {
+                dropped.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    }
+
     /// Starts the loop that notices a child dying after it was ready, and the
     /// connection coming back.
     ///
@@ -3733,8 +3753,13 @@ impl Daemon {
     fn supervise(daemon: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let weak = Arc::downgrade(daemon);
         let shutdown = daemon.shutdown.signal();
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        tokio::spawn(Self::note_drops(
+            weak.clone(),
+            shutdown.clone(),
+            dropped.clone(),
+        ));
         tokio::spawn(async move {
-            let mut was_connected = true;
             let mut ticks = 0u32;
             loop {
                 if shutdown
@@ -3769,8 +3794,11 @@ impl Daemon {
                 if !connected && daemon.engine.is_taken_over() && !daemon.engine.has_exited() {
                     daemon.retire().await;
                 }
-                let reconnected = connected && !was_connected;
-                was_connected = connected;
+                if !connected {
+                    dropped.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                let reconnected =
+                    connected && dropped.swap(false, std::sync::atomic::Ordering::SeqCst);
 
                 let projects: Vec<Arc<Project>> = daemon.loaded().await;
                 for project in projects {
