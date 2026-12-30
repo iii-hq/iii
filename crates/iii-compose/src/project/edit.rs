@@ -103,6 +103,8 @@ pub(crate) fn same(started: &Container, after: &Container) -> bool {
         config_override,
         scripts,
         base_image,
+        // Of a VM that this host does not run: its image is nothing to the process.
+        vm_in_file: _,
         working_dir,
         environment,
         env_file,

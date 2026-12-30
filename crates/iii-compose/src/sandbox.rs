@@ -461,9 +461,14 @@ pub(crate) fn no_vm() -> bool {
 /// image to build. The file keeps what it says. A sealed worker is left as it is: it runs behind
 /// its seal or not at all.
 pub(crate) fn on_this_host(key: &str, container: &mut Container) -> Result<()> {
-    if container.fx.sealed {
+    if container.fx.sealed || !(runs_in_vm(container) || container.base_image.is_some()) {
         return Ok(());
     }
+    container.vm_in_file = Some(crate::config::VmInFile {
+        build: container.scripts.build.clone(),
+        run: container.scripts.run.clone(),
+        base_image: container.base_image.take(),
+    });
     if let Some(run) = container
         .scripts
         .run
@@ -479,7 +484,30 @@ pub(crate) fn on_this_host(key: &str, container: &mut Container) -> Result<()> {
         .scripts
         .build
         .take_if(|build| is_sandbox_build(build.as_str()));
-    container.base_image = None;
+    Ok(())
+}
+
+/// Whether container `key` runs in a VM elsewhere and is a process here, for `--no-vm`. `file`
+/// must be lock-attached.
+fn out_of_its_vm(file: &ComposeFile, container: &Container) -> bool {
+    no_vm()
+        && !container.fx.sealed
+        && (container.vm_in_file.is_some() || vm_unwritten(file, container))
+}
+
+/// The `env` of its manifest, which its VM would give container `key`, under what `vars` has.
+pub(crate) fn layer_manifest_env(
+    file: &ComposeFile,
+    key: &str,
+    vars: &mut std::collections::BTreeMap<String, String>,
+) -> Result<()> {
+    let container = &file.containers[key];
+    if out_of_its_vm(file, container) {
+        let dir = crate::build_step::worker_dir(&file.path, key, container);
+        for (name, value) in crate::manifest::env(&dir)? {
+            vars.entry(name).or_insert(value);
+        }
+    }
     Ok(())
 }
 
@@ -526,9 +554,11 @@ fn has_base_image(container: &Container) -> bool {
 /// `iii call sandbox::start` without `scripts.build` or the adapter in `start_after`. Keyed on
 /// `scripts` alone, so a rewritten container is never due again. Nor is one of a `--no-vm` host.
 pub(crate) fn migration_due(file: &ComposeFile, container: &Container) -> bool {
-    if no_vm() && !container.fx.sealed {
-        return false;
-    }
+    (container.fx.sealed || !no_vm()) && vm_unwritten(file, container)
+}
+
+/// [`migration_due`], on any host.
+fn vm_unwritten(file: &ComposeFile, container: &Container) -> bool {
     if is_bundle(container) && container.scripts.run.is_none() {
         return true;
     }
@@ -5162,6 +5192,11 @@ pub(crate) mod tests {
         assert_eq!(scripts("tool"), (None, None));
         assert_eq!(file.containers["tool"].base_image, None);
         assert_eq!(scripts("host"), (Some("make"), Some("./host")));
+        // An edit starts from what the file says: a new image is one for its VM.
+        let mut image = edit::parse_worker("tool@1.0.0").unwrap();
+        image.fields = serde_yaml::from_str("runtime: {base_image: node}").unwrap();
+        let edited = crate::config::effective_container(&file, &image).unwrap();
+        assert!(runs_in_vm(&edited));
         // The seal is the VM's: it is never run without.
         assert!(runs_in_vm(&file.containers["sealed"]));
         assert_eq!(due_migrations(&file), ["api", "own", "plain", "sealed"]);

@@ -320,6 +320,9 @@ pub struct Container {
     /// `runtime.base_image`: the image the container's VM build starts from, over the worker
     /// manifest's. A binary package names none, so one that runs in a VM needs it (spec 4.2).
     pub base_image: Option<String>,
+    /// `--no-vm`: what the file has in place of the `scripts.build`, `scripts.run` and
+    /// `base_image` above, when it puts the worker in a VM ([`crate::sandbox::on_this_host`]).
+    pub vm_in_file: Option<VmInFile>,
     /// Declared working directory, resolved against the compose file's
     /// directory. `None` means "the worker's own directory".
     pub working_dir: Option<PathBuf>,
@@ -355,6 +358,14 @@ pub struct Container {
     pub restart: RestartConfig,
     /// iii fx: its `fx` group, over the file's `fx`.
     pub fx: ContainerFx,
+}
+
+/// The part of a [`Container`] that puts it in a VM, as the file has it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VmInFile {
+    pub build: Option<String>,
+    pub run: Option<String>,
+    pub base_image: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -801,14 +812,18 @@ pub(crate) fn effective_container(
     use serde_yaml::Value;
     let mut fields = serde_yaml::Mapping::new();
     if let Some(old) = file.containers.get(&new.key) {
+        let (build, run, base_image) = match &old.vm_in_file {
+            Some(vm) => (&vm.build, &vm.run, &vm.base_image),
+            None => (&old.scripts.build, &old.scripts.run, &old.base_image),
+        };
         // These fields decide the package platform. Preserve omitted fields, including the
         // entire scripts map, but never merge individual keys into a supplied scripts/runtime.
         fields.insert(
             Value::from("scripts"),
             serde_yaml::to_value(serde_json::json!({
-                "build": old.scripts.build,
+                "build": build,
                 "build_timeout": format!("{}ms", old.scripts.build_timeout.as_millis()),
-                "run": old.scripts.run,
+                "run": run,
                 "pre_run": old.scripts.pre_run,
                 "pre_run_timeout": old.scripts.pre_run.as_ref().map(|_|
                     format!("{}ms", old.scripts.pre_run_timeout.as_millis())),
@@ -819,7 +834,7 @@ pub(crate) fn effective_container(
                 message: error.to_string(),
             })?,
         );
-        if let Some(image) = &old.base_image {
+        if let Some(image) = base_image {
             fields.insert(
                 Value::from("runtime"),
                 serde_yaml::to_value(serde_json::json!({"base_image": image})).map_err(
@@ -986,6 +1001,7 @@ fn validate_container(
         config_override: raw.config_override.clone(),
         scripts,
         base_image,
+        vm_in_file: None,
         working_dir: raw
             .working_dir
             .as_ref()
@@ -2402,6 +2418,7 @@ containers:
             config_override: None,
             scripts: Scripts::default(),
             base_image: None,
+            vm_in_file: None,
             working_dir: None,
             environment: BTreeMap::new(),
             env_file,

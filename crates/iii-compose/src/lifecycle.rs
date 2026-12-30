@@ -4535,6 +4535,7 @@ pub(crate) fn container_env(
             name: name.clone(),
         });
     }
+    crate::sandbox::layer_manifest_env(ctx.file, key, &mut user_env)?;
     crate::sandbox::layer_adapter_env(
         ctx.file,
         key,

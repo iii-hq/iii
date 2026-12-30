@@ -67,9 +67,9 @@ struct LockedContainer {
 }
 
 impl LockedContainer {
-    /// The platform whose build this entry installs: this host's under `--no-vm`.
+    /// The platform whose build this entry locks.
     fn platform(&self) -> Platform {
-        if self.vm && !crate::sandbox::no_vm() {
+        if self.vm {
             Platform::Vm
         } else {
             Platform::Host
@@ -77,12 +77,11 @@ impl LockedContainer {
     }
 
     /// Whether this entry still answers a declaration of `worker` at `requested` on `platform`:
-    /// a binary package moved between the host and a VM is resolved again. Not under `--no-vm`,
-    /// which moves none: the lock keeps what it says.
+    /// a binary package moved between the host and a VM is resolved again.
     fn matches(&self, worker: &str, requested: &str, platform: Platform) -> bool {
         self.worker == worker
             && self.requested == requested
-            && (self.vm == vm_entry(platform, &self.resolved) || crate::sandbox::no_vm())
+            && self.vm == vm_entry(platform, &self.resolved)
     }
 }
 
@@ -101,6 +100,8 @@ pub struct PreparedLock {
     changed: bool,
     package_changes: BTreeSet<String>,
     install_statuses: BTreeMap<String, crate::registry::InstallStatus>,
+    /// The containers that `--no-vm` takes out of their VM: this host installs its own build.
+    out_of_vm: BTreeSet<String>,
 }
 
 impl PreparedLock {
@@ -181,11 +182,11 @@ impl PreparedLock {
     }
 
     /// The platform whose build container `key` installs: [`Platform::Vm`] for a binary package
-    /// that runs in a VM, else [`Platform::Host`].
+    /// that runs in a VM, on this host too, else [`Platform::Host`].
     pub fn platform(&self, key: &str) -> Platform {
-        self.lock
-            .containers
-            .get(key)
+        let entry = self.lock.containers.get(key);
+        entry
+            .filter(|_| !self.out_of_vm.contains(key))
             .map_or(Platform::Host, LockedContainer::platform)
     }
 
@@ -212,7 +213,7 @@ impl PreparedLock {
 
     fn check_platforms(&self) -> Result<()> {
         for (key, entry) in &self.lock.containers {
-            crate::registry::check_package_platform(key, &entry.resolved, entry.platform())?;
+            crate::registry::check_package_platform(key, &entry.resolved, self.platform(key))?;
         }
         Ok(())
     }
@@ -225,7 +226,7 @@ impl PreparedLock {
             .lock
             .containers
             .iter()
-            .map(|(key, entry)| (key.clone(), entry.resolved.clone(), entry.platform()))
+            .map(|(key, entry)| (key.clone(), entry.resolved.clone(), self.platform(key)))
             .collect::<Vec<_>>();
         let cache_root = cache_root.to_path_buf();
         let mut installs =
@@ -271,7 +272,7 @@ fn attach_entries(lock: &ComposeLock, compose: &mut ComposeFile) {
         };
         let requested = container.version.as_deref().unwrap_or("*");
         let worker = format!("package://{reference}");
-        let platform = crate::vm_binary::platform(container);
+        let platform = crate::vm_binary::platform_in_file(container);
         if let Some(entry) = lock
             .containers
             .get(key)
@@ -354,6 +355,7 @@ pub async fn prepare_frozen(compose: &mut ComposeFile, cache_root: &Path) -> Res
         changed: false,
         package_changes: BTreeSet::new(),
         install_statuses: BTreeMap::new(),
+        out_of_vm: out_of_vm(compose),
     };
     prepared.install(cache_root).await?;
     Ok(prepared)
@@ -399,7 +401,8 @@ fn frozen_lock(compose: &ComposeFile) -> Result<ComposeLock> {
                 ),
             });
         }
-        crate::registry::check_package_platform(key, &entry.resolved, *platform)?;
+        let here = crate::vm_binary::platform(&compose.containers[key]);
+        crate::registry::check_package_platform(key, &entry.resolved, here)?;
     }
     if let Some(extra) = lock
         .containers
@@ -430,7 +433,7 @@ pub(crate) fn concrete_versions(compose: &ComposeFile) -> Result<BTreeMap<String
             };
             let requested = container.version.as_deref().unwrap_or("*");
             let worker = format!("package://{reference}");
-            let platform = crate::vm_binary::platform(container);
+            let platform = crate::vm_binary::platform_in_file(container);
             lock.containers
                 .get(key)
                 .filter(|entry| entry.matches(&worker, requested, platform))
@@ -737,25 +740,33 @@ where
         graphs,
     };
     validate(&path, &lock)?;
-    // A lock written for iii cloud (`lock_published`) is not installed here: iii cloud checks its builds.
-    if check_host {
-        for (key, entry) in &lock.containers {
-            crate::registry::check_package_platform(key, &entry.resolved, entry.platform())?;
-        }
-    }
-    attach_entries(&lock, compose);
     let changed = previous.as_ref() != Some(&lock);
-    Ok(PreparedLock {
+    let prepared = PreparedLock {
         path,
         lock,
         existed: previous.is_some(),
         changed,
         package_changes,
         install_statuses: BTreeMap::new(),
-    })
+        out_of_vm: out_of_vm(compose),
+    };
+    // A lock written for iii cloud (`lock_published`) is not installed here: iii cloud checks its builds.
+    if check_host {
+        prepared.check_platforms()?;
+    }
+    attach_entries(&prepared.lock, compose);
+    Ok(prepared)
 }
 
-/// Every `package://` container: its key, reference, selector, and the platform it runs on.
+fn out_of_vm(compose: &ComposeFile) -> BTreeSet<String> {
+    let containers = compose.containers.iter();
+    containers
+        .filter(|(_, container)| container.vm_in_file.is_some())
+        .map(|(key, _)| key.clone())
+        .collect()
+}
+
+/// Every `package://` container: its key, reference, selector, and the platform the file runs it on.
 fn package_declarations(compose: &ComposeFile) -> Vec<(String, String, String, Platform)> {
     compose
         .containers
@@ -765,7 +776,7 @@ fn package_declarations(compose: &ComposeFile) -> Vec<(String, String, String, P
                 key.clone(),
                 reference.clone(),
                 container.version.clone().unwrap_or_else(|| "*".to_string()),
-                crate::vm_binary::platform(container),
+                crate::vm_binary::platform_in_file(container),
             )),
             WorkerSource::Path { .. } => None,
         })
@@ -1248,6 +1259,7 @@ mod tests {
             changed: true,
             package_changes: BTreeSet::new(),
             install_statuses: BTreeMap::new(),
+            out_of_vm: BTreeSet::new(),
         };
         let mut invalid = invalid;
         invalid
@@ -1979,6 +1991,36 @@ mod tests {
         assert_eq!(calls.into_inner(), [("vm".to_string(), Platform::Vm)]);
         assert!(prepared.lock.containers["vm"].vm);
         assert_eq!(prepared.package_changes, BTreeSet::from(["vm".to_string()]));
+    }
+
+    /// `--no-vm` installs the host's build, and the lock goes on naming the VM's, also after an
+    /// update: a host that runs the VM starts from it.
+    #[tokio::test]
+    async fn without_vms_the_lock_keeps_the_vm_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker-compose.yaml");
+        let force = BTreeSet::from(["vm".to_string()]);
+        let locked = async |no_vm: bool, force: &BTreeSet<String>| {
+            let prepare = async {
+                let mut compose = ComposeFile::parse(PLACED, &path).unwrap();
+                let resolve = |key: String, _, _, _| std::future::ready(Ok(placed_package(&key)));
+                let none = BTreeMap::new();
+                let prepared = prepare_metadata_with_resolver(&mut compose, force, &none, resolve);
+                let prepared = prepared.await.unwrap();
+                prepared.write_if_changed().unwrap();
+                preflight_frozen(&compose).unwrap();
+                assert!(compose.containers["vm"].resolved_package.is_some());
+                prepared
+            };
+            crate::sandbox::TEST_NO_VM.scope(no_vm, prepare).await
+        };
+        assert_eq!(locked(false, &force).await.platform("vm"), Platform::Vm);
+        for force in [&BTreeSet::new(), &force] {
+            let prepared = locked(true, force).await;
+            assert_eq!(prepared.platform("vm"), Platform::Host);
+            assert!(!prepared.changed);
+            assert_eq!(prepared.package_changes, BTreeSet::new());
+        }
     }
 
     #[test]

@@ -52,13 +52,18 @@ iii compose --up --no-vm
 
 Each worker that the file puts in a VM then runs as a process of that host: the `command` of its
 `iii call sandbox::start` line, or its manifest's `scripts.start` when the line names none. So does a
-bundle, and a worker with a `base_image`, that the next `up` would write into a VM. The file and the
-lock stay as they are, and other machines go on running those workers in VMs.
+bundle, and a worker with a `base_image`, that the next `up` would write into a VM. The process gets the
+`env` of its manifest too, under the variables of the container. The file and the lock stay as they are,
+and other machines go on running those workers in VMs.
 
 - The workers lose the isolation of the VM. Use it only where the host isolates the whole project.
 - Nothing is built: `iii call sandbox::build` does not run, nor does the `scripts.install` of the
   manifest. Install the dependencies of a `path://` worker before you start the project. The programs
   of the image, such as `node`, come from the host.
+- A bundle runs from its folder in `.iii/workers/`, which an update of the package replaces, with what
+  the bundle wrote there. Give it a `working_dir` or a path outside that folder for its data.
+- The [adapter container](#vm-workers) of the file still starts, as any other container does. It runs no
+  VM, and it needs a host that its package has a build for.
 - A worker with [`fx.sealed`](#a-sealed-worker) still needs its VM or its jail.
 - Compose reads the `iii call sandbox::start` line without running it. One that it can't read, such as a
   line with a `$VARIABLE` of the shell, fails with `NO_VM_RUN_UNREADABLE`.

@@ -911,7 +911,12 @@ fn a_registry_binary_runs_its_linux_build_in_a_vm() {
 fn without_vms_the_workers_of_the_file_run_on_the_host() {
     use sha2::Digest;
     let guest = this_test_binary_runs("fake_guest").join(" ");
-    let manifest = format!("runtime: {{base_image: python}}\nscripts:\n  start: {guest}\n");
+    // What makes the guest one is in the manifests' `env`, which a VM gives its worker too.
+    let manifest = |start: &str| {
+        format!(
+            "runtime: {{base_image: python}}\nenv: {{{FAKE_GUEST}: 1}}\nscripts:\n  start: {start}\n"
+        )
+    };
     let vm = |key: &str, command: &str| {
         format!(
             "    scripts:\n      build: iii call sandbox::build worker={key}\n      \
@@ -920,9 +925,9 @@ fn without_vms_the_workers_of_the_file_run_on_the_host() {
     };
     let env = format!("    environment: {{{FAKE_GUEST}: '1'}}\n");
     let mut project = Project::declaring(&format!(
-        "  local:\n    worker: path://./local\n{env}{}  own:\n    worker: path://./own\n{env}{}  \
-         plain:\n    worker: path://./plain\n{env}  \
-         bundled:\n    worker: package://api.workers.iii.dev/bundled\n    version: 1.0.0\n{env}  \
+        "  local:\n    worker: path://./local\n{}  own:\n    worker: path://./own\n{}  \
+         plain:\n    worker: path://./plain\n  \
+         bundled:\n    worker: package://api.workers.iii.dev/bundled\n    version: 1.0.0\n  \
          binary:\n    worker: package://api.workers.iii.dev/binary\n    version: 1.0.0\n{env}    \
          runtime: {{base_image: python}}\n{}",
         vm("local", ""),
@@ -931,13 +936,10 @@ fn without_vms_the_workers_of_the_file_run_on_the_host() {
     ));
     let root = project.dir.path().to_path_buf();
     for (key, manifest) in [
-        ("local", manifest.as_str()),
-        // Its own command wins over this one, which would fail.
-        (
-            "own",
-            "runtime: {base_image: python}\nscripts: {start: exit 1}\n",
-        ),
-        ("plain", manifest.as_str()),
+        ("local", manifest(&guest)),
+        // The line's own command wins over this one, which would fail.
+        ("own", manifest("exit 1")),
+        ("plain", manifest(&guest)),
     ] {
         std::fs::create_dir(root.join(key)).unwrap();
         std::fs::write(root.join(key).join("iii.worker.yaml"), manifest).unwrap();
@@ -947,7 +949,7 @@ fn without_vms_the_workers_of_the_file_run_on_the_host() {
         (
             "bundled",
             "bundle",
-            package(&[("iii.worker.yaml", 0o644, &manifest)]),
+            package(&[("iii.worker.yaml", 0o644, &manifest(&guest))]),
         ),
         ("binary", "binary", package(&[("binary", 0o755, &program)])),
     ];
@@ -979,7 +981,12 @@ fn without_vms_the_workers_of_the_file_run_on_the_host() {
     let lock = root.join("worker-compose.lock");
     let locked = json!({ "version": 1, "containers": locked });
     std::fs::write(&lock, serde_yaml::to_string(&locked).unwrap()).unwrap();
-    let texts = || [&project.file, &lock].map(|file| std::fs::read_to_string(file).unwrap());
+    let files = [project.file.clone(), lock];
+    let texts = || {
+        files
+            .each_ref()
+            .map(|file| std::fs::read_to_string(file).unwrap())
+    };
     let before = texts();
 
     project.start_with(&["--no-vm"]);
@@ -991,7 +998,6 @@ fn without_vms_the_workers_of_the_file_run_on_the_host() {
             "{key}: {alive:?}"
         );
     }
-    let texts = || [&project.file, &lock].map(|file| std::fs::read_to_string(file).unwrap());
     assert_eq!(texts(), before);
     project.shutdown();
 }
