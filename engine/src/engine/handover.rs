@@ -63,6 +63,9 @@ pub const HANDOVER_TIMEOUT: &str = "HANDOVER_TIMEOUT";
 /// The replacement left after taking the name and before all it registers applied.
 pub const HANDOVER_REPLACEMENT_LOST: &str = "HANDOVER_REPLACEMENT_LOST";
 
+/// The longest that a handover stays open, whatever its `open` asks for.
+const LONGEST: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// What precedes the replacement's token in its `isolation`.
 pub(crate) const REPLACEMENT_PREFIX: &str = "handover:";
 
@@ -94,6 +97,27 @@ pub(super) struct Handover {
     /// The replacement and how much it had queued when `ready` found it
     /// complete: completing does not wait for it to settle again.
     ready: Option<(Uuid, usize)>,
+    /// Closes it in time. It goes with the handover.
+    _ends: Ends,
+}
+
+/// The task that closes a handover once its time is over.
+struct Ends(tokio::task::AbortHandle);
+
+impl Ends {
+    fn after(time: Duration, engine: Engine, handover: String) -> Self {
+        let closes = iii_compose_base::task::spawn(async move {
+            tokio::time::sleep(time).await;
+            engine.close_handover(&handover);
+        });
+        Self(closes.abort_handle())
+    }
+}
+
+impl Drop for Ends {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// What [`Engine::complete_handover`] did.
@@ -127,7 +151,7 @@ fn another_principal(name: &str, namespace: &str) -> ErrorBody {
 impl Engine {
     /// Lets the connection that says it replaces `(namespace, name)` with
     /// `token` wait for it, for at most `ttl`. Opening again with the same
-    /// token renews the handover, its holder gone or not. Returns the
+    /// token renews the handover, its holder gone or not, and its time. Returns the
     /// handover's id and the holder's. `by` is the session of who asks.
     pub(crate) fn open_handover(
         &self,
@@ -158,12 +182,14 @@ impl Engine {
         }
         let holder = holder.map(|holder| holder.id);
         let id = Uuid::new_v4().to_string();
-        let fresh = |holder| Handover {
+        let ends = Ends::after(ttl.min(LONGEST), self.clone(), id.clone());
+        let fresh = |holder, ends| Handover {
             id: id.clone(),
             token: token.map(str::to_string),
             holder,
             replacement: None,
             ready: None,
+            _ends: ends,
         };
         let no_holder = || {
             ErrorBody::new(
@@ -177,6 +203,7 @@ impl Engine {
             {
                 let open = occupied.get_mut();
                 open.id = id.clone();
+                open._ends = ends;
                 open.holder
             }
             // One whose replacement never came, or is gone, was left behind by a supervisor that
@@ -188,7 +215,7 @@ impl Engine {
                     .is_some_and(|replacement| self.is_live(&replacement)) =>
             {
                 let holder = holder.ok_or_else(no_holder)?;
-                occupied.insert(fresh(holder));
+                occupied.insert(fresh(holder, ends));
                 holder
             }
             dashmap::mapref::entry::Entry::Occupied(_) => {
@@ -199,16 +226,10 @@ impl Engine {
             }
             dashmap::mapref::entry::Entry::Vacant(vacant) => {
                 let holder = holder.ok_or_else(no_holder)?;
-                vacant.insert(fresh(holder));
+                vacant.insert(fresh(holder, ends));
                 holder
             }
         };
-        let engine = self.clone();
-        let expiring = id.clone();
-        iii_compose_base::task::spawn(async move {
-            tokio::time::sleep(ttl).await;
-            engine.close_handover(&expiring);
-        });
         Ok((id, holder))
     }
 

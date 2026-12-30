@@ -901,6 +901,39 @@ async fn only_the_same_principal_replaces_a_worker() {
     }
 }
 
+/// A handover that ended leaves no timer behind, however long it was to stay open.
+#[tokio::test]
+async fn an_ended_handover_leaves_no_task() {
+    const TIMES: usize = 200;
+    let t = engine().await;
+    let mut supervisor = connect(&t, "supervisor", true).await;
+    let old = connect(&t, "svc", true).await;
+    assert!(eventually(|| holds_name(&t, &old)).await);
+    let tasks = || {
+        tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks()
+    };
+    let before = tasks();
+    for _ in 0..TIMES {
+        // The second one renews the first.
+        opened(&mut supervisor, "svc").await;
+        let renewed = open(&mut supervisor, "svc", u64::MAX).await;
+        let id = &renewed["result"]["handover_id"];
+        let cancel = json!({ "action": "cancel", "handover_id": id });
+        let asked = supervisor.call(HANDOVER, cancel).await;
+        assert_eq!(
+            supervisor.result(asked).await["result"]["status"],
+            "cancelled"
+        );
+    }
+    assert!(
+        eventually(|| tasks() < before + TIMES / 10).await,
+        "{}",
+        tasks()
+    );
+}
+
 /// Who has `rbac` neither ends nor starts a handover of another principal's worker, and does not
 /// decide when its name moves.
 #[tokio::test]

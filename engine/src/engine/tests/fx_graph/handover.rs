@@ -146,3 +146,17 @@ async fn a_call_with_limits_is_not_refused_while_its_function_moves() {
     }
     moving.abort();
 }
+
+/// The engine ends a handover that nobody ends, however long it was to stay open.
+#[tokio::test(start_paused = true)]
+async fn a_handover_has_a_longest_time() {
+    ensure_default_meter();
+    let engine = Engine::new();
+    let (old, _old_rx) = connect(&engine, NS).await;
+    engine.claim_worker_name(NS, old.id, "orders").unwrap();
+    engine
+        .open_handover(NS, "orders", Some("next"), Duration::MAX, None)
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(48 * 3600)).await;
+    assert!(engine.handovers.is_empty(), "open for two days");
+}
