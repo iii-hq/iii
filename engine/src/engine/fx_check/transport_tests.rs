@@ -146,15 +146,6 @@ async fn preview_checks_middleware_transport_before_returning_undetermined() {
     };
     test_support::publish_fx(&engine, &peer, &mut frames, registration(ID, true)).await;
     assert_eq!(preview().code, "route_undetermined");
-    let mut bounded = registration(ID, false);
-    if let Message::RegisterFunction { bound, .. } = &mut bounded {
-        *bound = Some(json!({"grade":"declared", "effects":{"connects":"all"}, "unknown":"all"}));
-    }
-    test_support::publish_fx(&engine, &peer, &mut frames, bounded).await;
-    let refusal = preview();
-    assert_eq!(refusal.code, "FX_DENIED");
-    let details = refusal.details.unwrap();
-    assert_eq!(details["required_feature"], FEATURE_FX_CONTEXT_V1);
     assert!(frames.try_recv().is_err(), "preview dispatched middleware");
 }
 

@@ -548,7 +548,6 @@ fn register_message(function_id: &str) -> Message {
         private: false,
         observable: true,
         observe: None,
-        bound: None,
         effects: None,
     }
 }

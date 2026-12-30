@@ -16,7 +16,12 @@ const EFFECTIVE: &str = "tenant::catalog::lookup";
 fn fixture(key: &str) -> Value {
     let document: Value =
         serde_json::from_str(include_str!("../../../sdk/fixtures/fx/publication-v1.json")).unwrap();
-    document[key].clone()
+    let mut frame = document[key].clone();
+    // A marked reference: the engine then delivers a call only with the id of the publication.
+    frame["request_format"] = json!({"type":"object", "properties":{
+        "ref":{"type":"string", "x-iii-function-ref":true}
+    }});
+    frame
 }
 
 fn session(engine: &Engine, allow: bool, hook: bool) -> Session {
@@ -296,7 +301,7 @@ async fn superseded_http_preparation_rejects_its_own_attempt() {
     let resume = Arc::new(tokio::sync::Notify::new());
     paused.pause_prepared_http = Some((worker.id, resume.clone()));
     let mut a = fixture("register_a");
-    a.as_object_mut().unwrap().remove("bound");
+    a.as_object_mut().unwrap().remove("request_format");
     a["invocation"] = json!({"url": "https://192.0.2.1/unused"});
     let mut pending = std::pin::pin!(register(&paused, &worker, &a));
     assert!(futures_util::poll!(&mut pending).is_pending());
@@ -320,7 +325,7 @@ async fn external_handoff_and_invalid_replacements_leave_no_stale_receipt() {
     let engine = Arc::new(Engine::new());
     let (worker, mut rx) = peer(&engine, session(&engine, true, false), &[PUB, "observe.v1"]);
     let mut a = fixture("register_a");
-    a.as_object_mut().unwrap().remove("bound");
+    a.as_object_mut().unwrap().remove("request_format");
     a["invocation"] = json!({"url": "https://192.0.2.1/unused"});
     register(&engine, &worker, &a).await;
     let unavailable = frame(&mut rx);
@@ -345,25 +350,16 @@ async fn external_handoff_and_invalid_replacements_leave_no_stale_receipt() {
     register(&engine, &worker, &b).await;
     outcome(&frame(&mut rx), "functionregistered", &b);
     let current = engine.functions.get_handler(NS, EFFECTIVE).unwrap();
-    for invalid in [
-        json!({"bound":"no-such-tier"}),
-        json!({"bound":"read-only", "invocation":a["invocation"]}),
-    ] {
-        let mut request = a.clone();
-        request.as_object_mut().unwrap().remove("invocation");
-        request
-            .as_object_mut()
-            .unwrap()
-            .extend(invalid.as_object().unwrap().clone());
-        register(&engine, &worker, &request).await;
-        let rejected = frame(&mut rx);
-        outcome(&rejected, "registrationrejected", &a);
-        assert_eq!(rejected["code"], "INVALID_FUNCTION_POLICY");
-        assert!(Arc::ptr_eq(
-            &current,
-            &engine.functions.get_handler(NS, EFFECTIVE).unwrap()
-        ));
-    }
+    let mut marked = a.clone();
+    marked["request_format"] = b["request_format"].clone();
+    register(&engine, &worker, &marked).await;
+    let rejected = frame(&mut rx);
+    outcome(&rejected, "registrationrejected", &a);
+    assert_eq!(rejected["code"], "INVALID_FUNCTION_POLICY");
+    assert!(Arc::ptr_eq(
+        &current,
+        &engine.functions.get_handler(NS, EFFECTIVE).unwrap()
+    ));
     engine
         .router_msg(&worker, &Message::UnregisterFunction { id: LOCAL.into() })
         .await
@@ -409,7 +405,7 @@ async fn an_id_that_a_listener_calls_is_refused_at_each_step_of_a_publication() 
     };
     let regular = fixture("register_a");
     let mut http = regular.clone();
-    http.as_object_mut().unwrap().remove("bound");
+    http.as_object_mut().unwrap().remove("request_format");
     http["invocation"] = json!({"url": "https://192.0.2.1/unused"});
 
     let listener = reserve(&engine);

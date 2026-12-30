@@ -16,7 +16,7 @@ use crate::{
             next_protocol_frame,
         },
     },
-    protocol::{DEFAULT_NAMESPACE, ErrorBody, Message},
+    protocol::{ErrorBody, Message},
     worker_connections::WorkerConnection,
     workers::{
         engine_fn::EngineFunctionsWorker, observability::metrics::ensure_default_meter,
@@ -45,7 +45,6 @@ use tokio::{
 use uuid::Uuid;
 
 const NS: &str = "sdk-fx-interop";
-const SELECT: &str = "interop::select";
 const MARKED: &str = "interop::marked";
 const INDIRECT: &str = "interop::indirect";
 const NARROW: &str = "interop::narrow";
@@ -61,9 +60,9 @@ struct Selection {
 }
 
 #[tokio::test]
-async fn sdk_routes_bound_payload_references_and_intersects_worker_tiers() {
+async fn sdk_routes_payload_references_and_intersects_worker_tiers() {
     isolated(
-        "sdk_routes_bound_payload_references_and_intersects_worker_tiers",
+        "sdk_routes_payload_references_and_intersects_worker_tiers",
         exercise_routes(),
     )
     .await;
@@ -174,7 +173,6 @@ async fn exercise_routes() {
             }
         }));
 
-    let selects = Arc::new(AtomicUsize::new(0));
     let marked = Arc::new(AtomicUsize::new(0));
     let reads = Arc::new(AtomicUsize::new(0));
     let writes = Arc::new(AtomicUsize::new(0));
@@ -182,28 +180,6 @@ async fn exercise_routes() {
     let narrowed = Arc::new(AtomicUsize::new(0));
     let unknown = Arc::new(AtomicUsize::new(0));
 
-    // No SDK registers a function with a bound: a raw connection hosts this one.
-    let (selector, mut frames) = connect(&engine, NS).await;
-    enable_fx_delivery(&selector);
-    let publication = publish_fx(
-        &engine,
-        &selector,
-        &mut frames,
-        bounded(
-            json!({"type": "registerfunction", "id": SELECT, "bound": "read-only"}),
-            Some(selection_schema()),
-        ),
-    )
-    .await;
-    let host = tokio::spawn(serve_select(
-        engine.clone(),
-        selector,
-        frames,
-        publication,
-        selects.clone(),
-    ));
-
-    // The same selector without the bound, through the SDK.
     let started = marked.clone();
     relay.register_function(
         MARKED,
@@ -223,7 +199,7 @@ async fn exercise_routes() {
     store.register_function(LEGACY, counted_echo(&unknown));
 
     timeout(WAIT, async {
-        while [SELECT, MARKED, INDIRECT, NARROW, READ, WRITE, LEGACY]
+        while [MARKED, INDIRECT, NARROW, READ, WRITE, LEGACY]
             .into_iter()
             .any(|id| engine.functions.get(NS, id).is_none())
         {
@@ -233,53 +209,42 @@ async fn exercise_routes() {
     .await
     .expect("worker function publication");
 
-    let read = call(&support, SELECT, json!({"target": READ}))
+    let scope = json!({"worker": "support"});
+    let read = call(&support, MARKED, json!({"target": READ}))
         .await
         .unwrap();
     assert_eq!(read["order"], ORDER);
-    assert_eq!(read["scopes"][0]["origin"], json!({"worker": "support"}));
-    assert_eq!(read["scopes"][1]["origin"], json!({"bound": SELECT}));
-    assert_eq!(reads.load(Ordering::Relaxed), 1);
-
-    // The reference of the SDK takes the caller's tier too, and adds no scope.
-    let read_marked = call(&support, MARKED, json!({"target": READ}))
-        .await
-        .unwrap();
-    assert_eq!(read_marked["order"], ORDER);
-    assert_eq!(read_marked["scopes"], json!([read["scopes"][0]]));
-    assert_eq!(reads.load(Ordering::Relaxed), 2);
-    let refusal = denial(call(&support, MARKED, json!({"target": WRITE})).await)
-        .details
-        .unwrap();
-    assert_eq!(refusal["tier_from"], json!({"worker": "support"}));
+    assert_eq!(read["scopes"].as_array().unwrap().len(), 1);
+    assert_eq!(read["scopes"][0]["origin"], scope);
     assert_eq!(marked.load(Ordering::Relaxed), 1);
-    assert_eq!(writes.load(Ordering::Relaxed), 0);
+    assert_eq!(reads.load(Ordering::Relaxed), 1);
 
     // Keep the same published selector and change only the reference string.
     let input = json!({"target": WRITE});
     let preview = call(
         &support,
         FX_CHECK,
-        json!({"calls": [{"function_id": SELECT, "namespace": NS, "payload": input}]}),
+        json!({"calls": [{"function_id": MARKED, "namespace": NS, "payload": input.clone()}]}),
     )
     .await
     .unwrap();
-    let refused = denial(call(&support, SELECT, input.clone()).await);
+    let refused = denial(call(&support, MARKED, input).await);
     // No application call runs between preview and entry refusal, so the graph
     // version must match too. This compares the full structured wire error.
-    assert_eq!(preview["scopes"], json!([read["scopes"][0]]));
+    assert_eq!(preview["scopes"], read["scopes"]);
     assert_eq!(
         preview["decisions"],
-        json!([{"function_id": SELECT, "namespace": NS, "allowed": false, "error": refused}]),
+        json!([{"function_id": MARKED, "namespace": NS, "allowed": false, "error": refused}]),
     );
     let details = refused.details.unwrap();
+    assert_eq!(details["tier_from"], scope);
     assert_eq!(
         details["missing"],
         json!([{"kind": "write", "name": RESOURCE}])
     );
     assert_eq!(details["grade_found"], "declared");
-    assert_eq!(details["path"], json!([SELECT]));
-    assert_eq!(selects.load(Ordering::Relaxed), 1);
+    assert_eq!(details["path"], json!([MARKED]));
+    assert_eq!(marked.load(Ordering::Relaxed), 1);
     assert_eq!(writes.load(Ordering::Relaxed), 0);
 
     let direct = denial(call(&support, WRITE, json!(ORDER)).await)
@@ -288,13 +253,7 @@ async fn exercise_routes() {
     assert_eq!(direct["tier_from"], json!({"worker": "support"}));
     assert_eq!(writes.load(Ordering::Relaxed), 0);
 
-    // The bound is enforced even when the caller has no tier.
-    let bound = denial(call(&relay, SELECT, input).await).details.unwrap();
-    assert_eq!(bound["tier_from"], json!({"bound": SELECT}));
-    assert_eq!(selects.load(Ordering::Relaxed), 1);
-    assert_eq!(writes.load(Ordering::Relaxed), 0);
-
-    // This intermediary has no tier or bound and no learned edge yet. Its
+    // This intermediary has no tier and no learned edge yet. Its
     // first handler starts, but the correlated child still holds support's scope.
     let through_relay = denial(call(&support, INDIRECT, json!(WRITE)).await)
         .details
@@ -325,93 +284,7 @@ async fn exercise_routes() {
     for client in [&support, &relay, &strict, &store] {
         client.shutdown_async().await;
     }
-    host.abort();
     socket.shutdown().await;
-}
-
-fn selection_schema() -> Value {
-    json!(schemars::schema_for!(Selection))
-}
-
-/// `frame`, a registration with a bound, with the evidence that an SDK takes from
-/// its interface file.
-fn bounded(mut frame: Value, request_format: Option<Value>) -> Message {
-    assert!(frame.get("bound").is_some());
-    frame["effects"] = json!({"list": [], "grade": "declared"});
-    if let Some(request_format) = request_format {
-        frame["request_format"] = request_format;
-    }
-    serde_json::from_value(frame).unwrap()
-}
-
-async fn send(engine: &Engine, worker: &WorkerConnection, frame: Value) {
-    engine
-        .router_msg(worker, &serde_json::from_value(frame).unwrap())
-        .await
-        .unwrap();
-}
-
-/// The handler of [`SELECT`]: it calls the reference and answers the order, and
-/// the scopes that it holds.
-async fn serve_select(
-    engine: Arc<Engine>,
-    host: WorkerConnection,
-    mut frames: mpsc::Receiver<Outbound>,
-    publication: Uuid,
-    started: Arc<AtomicUsize>,
-) {
-    while let Some(frame) = frames.recv().await {
-        let Some(Message::InvokeFunction {
-            invocation_id: Some(parent),
-            function_id,
-            data,
-            fx_context: Some(scope),
-            publication_id: Some(stamp),
-            ..
-        }) = frame.into_message()
-        else {
-            panic!("expected a scoped delivery");
-        };
-        assert_eq!((function_id.as_str(), stamp), (SELECT, publication));
-        started.fetch_add(1, Ordering::Relaxed);
-        let mut results = Vec::new();
-        for (target, namespace, data) in [
-            (data["target"].as_str().unwrap(), NS, json!(ORDER)),
-            (FX_CHECK, DEFAULT_NAMESPACE, json!({})),
-        ] {
-            let child = Uuid::new_v4();
-            send(
-                &engine,
-                &host,
-                json!({
-                    "type": "invokefunction", "function_id": target, "namespace": namespace,
-                    "invocation_id": child, "data": data, "fx_context": scope,
-                    "caller": {"function_id": SELECT, "invocation_id": parent}
-                }),
-            )
-            .await;
-            let Message::InvocationResult {
-                invocation_id,
-                result: Some(result),
-                error: None,
-                ..
-            } = next_protocol_frame(&mut frames).await
-            else {
-                panic!("expected the result of {target}");
-            };
-            assert_eq!(invocation_id, child);
-            results.push(result);
-        }
-        send(
-            &engine,
-            &host,
-            json!({
-                "type": "invocationresult", "function_id": SELECT, "invocation_id": parent,
-                "result": {"order": results[0], "scopes": results[1]["scopes"]}
-            }),
-        )
-        .await;
-    }
 }
 
 fn worker(socket: &TestSocket, name: &str, fx: Option<Value>) -> IIIClient {

@@ -367,12 +367,13 @@ impl ObserverRegistry {
         scope: Option<&ScopeLimit>,
     ) -> Result<Option<ErrorBody>, ErrorBody> {
         // A target that is not there yet can still be a function of the observing worker.
-        let through_middleware = deps
-            .functions
-            .get_handler(&target.0, &target.1)
-            .is_some_and(|handler| Self::through_middleware(deps, target, &handler, observing));
-        if through_middleware {
-            Self::check_middleware_route(deps, target, scope.is_some())?;
+        let through_middleware = || {
+            deps.functions
+                .get_handler(&target.0, &target.1)
+                .is_some_and(|handler| Self::through_middleware(deps, target, &handler, observing))
+        };
+        if scope.is_some() && through_middleware() {
+            return Err(restricted_middleware_refusal());
         }
         let mut publishing = None;
         for (key, reading) in [(source, true), (target, false)] {
@@ -401,15 +402,6 @@ impl ObserverRegistry {
             }
     }
 
-    /// As for a direct call: no middleware carries limits on, neither those of the call
-    /// (`limited`) nor the ones that start at the target.
-    fn check_middleware_route(deps: &Deps, target: &FnKey, limited: bool) -> Result<(), ErrorBody> {
-        if limited || deps.fx.may_start_restricted_route(&target.0, &target.1) {
-            return Err(restricted_middleware_refusal());
-        }
-        Ok(())
-    }
-
     /// The policy of the middleware itself, for the call with `input`: it runs as a call of the
     /// engine, with no limits of the observer.
     pub(super) fn check_fx_middleware(
@@ -417,9 +409,9 @@ impl ObserverRegistry {
         deps: &Deps,
         middleware: &Middleware,
         input: &serde_json::Value,
-    ) -> Result<Option<FxPath>, ErrorBody> {
+    ) -> Result<(), ErrorBody> {
         if !deps.fx.has_policy() {
-            return Ok(None);
+            return Ok(());
         }
         let (namespace, function_id) = &middleware.key;
         RouteCheck {
@@ -436,6 +428,7 @@ impl ObserverRegistry {
             None,
             RouteInput::Payload(input),
         )
+        .map(|_| ())
     }
 
     fn check_fx_endpoint(
@@ -636,8 +629,10 @@ impl ObserverRegistry {
         let target = &*observer.target;
         if through_middleware {
             // The call that the middleware makes has its own check.
-            Self::check_middleware_route(deps, target, scope.is_some())?;
-            return Ok(None);
+            return match scope {
+                Some(_) => Err(restricted_middleware_refusal()),
+                None => Ok(None),
+            };
         }
         self.route_check(deps, observer).call(
             &target.0,
@@ -692,14 +687,17 @@ impl ObserverRegistry {
         }
         let path = FxPath::with_worker(parent, scope.as_deref());
         if let Some(middleware) = middleware {
-            Self::check_middleware_route(deps, target, path.is_some())?;
+            // As for a direct call: no middleware carries limits on.
+            if path.is_some() {
+                return Err(restricted_middleware_refusal());
+            }
             let action = call.fire_and_forget.then_some(CallAction::Void);
             // Moved: only the middleware gets it.
             let input = middleware.input(target, call.data.take(), &action);
-            let path = self.check_fx_middleware(deps, &middleware, &input)?;
+            self.check_fx_middleware(deps, &middleware, &input)?;
             return Ok(CheckedObserverRoute {
                 handler: middleware.handler.clone(),
-                path,
+                path: None,
                 observing,
                 middleware: Some((middleware, input)),
             });

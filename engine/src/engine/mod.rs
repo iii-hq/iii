@@ -2254,18 +2254,6 @@ impl Engine {
         }
     }
 
-    fn middleware_refuses_fx_route(
-        &self,
-        namespace: &str,
-        function_id: &str,
-        path: Option<&crate::fx::context::FxPath>,
-    ) -> bool {
-        path.is_some()
-            || self
-                .fx_graphs
-                .may_start_restricted_route(namespace, function_id)
-    }
-
     fn resolve_function_with<T>(
         &self,
         requested_ns: Option<&str>,
@@ -3425,11 +3413,7 @@ impl Engine {
                         worker.id,
                     ) {
                         // This forwarding path cannot carry a restricted continuation.
-                        if self.middleware_refuses_fx_route(
-                            effective_namespace(namespace),
-                            function_id,
-                            fx_path.as_ref(),
-                        ) {
+                        if fx_path.is_some() {
                             if let Some(id) = invocation_id.filter(|_| {
                                 !matches!(action, Some(crate::protocol::CallAction::Void))
                             }) {
@@ -3553,8 +3537,6 @@ impl Engine {
                                     fx_graph::RouteInput::Payload(data),
                                 )
                                 .and_then(|()| {
-                                    // Not the path of the target: its bound limits
-                                    // the target, not who queues it.
                                     let Some(path) = &fx_path else {
                                         return Ok(());
                                     };
@@ -3568,22 +3550,16 @@ impl Engine {
                                         }
                                     };
                                     let handler = found.insert(handler);
-                                    let check = |path| {
-                                        self.fx_graphs.check_route(
-                                            ns,
-                                            ENQUEUE_PROVIDER_FUNCTION_ID,
-                                            handler,
-                                            path,
-                                            fx_graph::RouteInput::Payload(&enqueue_input),
-                                        )
-                                    };
-                                    check(Some(path))?;
-                                    // It runs under its own bound, not under `path`.
-                                    let mut ctx = crate::observer::InvocationCtx::engine_internal()
+                                    self.fx_graphs.check_route(
+                                        ns,
+                                        ENQUEUE_PROVIDER_FUNCTION_ID,
+                                        handler,
+                                        Some(path),
+                                        fx_graph::RouteInput::Payload(&enqueue_input),
+                                    )?;
+                                    // It does not run under `path`.
+                                    let ctx = crate::observer::InvocationCtx::engine_internal()
                                         .with_checked_publication();
-                                    if let Some(own) = check(None)? {
-                                        ctx = ctx.with_fx_path(own, ns);
-                                    }
                                     provider = Some(Ok((handler.clone(), Some(ctx))));
                                     Ok(())
                                 });
@@ -4046,7 +4022,6 @@ impl Engine {
                 args_format,
                 private,
                 observable,
-                bound,
                 observe,
                 effects,
                 publication_id,
@@ -4327,23 +4302,17 @@ impl Engine {
                     return Ok(());
                 }
 
-                let policy = {
-                    let assigned = self.worker_registry.fx_scope(&worker.id).flatten();
-                    crate::fx::function_policy::FunctionPolicy::compile(
-                        &reg_id,
-                        bound.as_ref(),
-                        req.as_ref(),
-                        assigned.as_deref(),
-                        options.private,
-                    )
-                    .and_then(|policy| {
-                        if policy.is_some() && invocation.is_some() {
-                            Err("HTTP invocation registrations cannot carry function policy")
-                        } else {
-                            Ok(policy.map(Arc::new))
-                        }
-                    })
-                };
+                let policy = crate::fx::function_policy::ReferencePlan::of_registration(
+                    &reg_id,
+                    req.as_ref(),
+                )
+                .and_then(|policy| {
+                    if policy.is_some() && invocation.is_some() {
+                        Err("HTTP invocation registrations cannot carry function policy")
+                    } else {
+                        Ok(policy.map(Arc::new))
+                    }
+                });
                 let policy = match policy {
                     Ok(policy) => policy,
                     Err(reason) => {
@@ -7461,7 +7430,6 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
-            bound: None,
             effects: None,
         };
 
@@ -7570,7 +7538,6 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
-                    bound: None,
                     effects: None,
                 },
             )
@@ -7647,7 +7614,6 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
-            bound: None,
             effects: None,
         };
 
@@ -7735,7 +7701,6 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
-            bound: None,
             effects: None,
         };
 
@@ -8380,7 +8345,6 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
-                    bound: None,
                     effects: None,
                 },
             )
@@ -8424,7 +8388,6 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
-            bound: None,
             effects: None,
         };
         engine
@@ -8515,7 +8478,6 @@ mod tests {
                 private: false,
                 observable: true,
                 observe: None,
-                bound: None,
                 effects: None,
             };
             engine
@@ -8543,7 +8505,6 @@ mod tests {
                 private: false,
                 observable: true,
                 observe: None,
-                bound: None,
                 effects: None,
             };
             engine
@@ -8576,7 +8537,6 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
-            bound: None,
             effects: None,
         };
         engine
@@ -8621,7 +8581,6 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
-            bound: None,
             effects: None,
         };
 
@@ -8731,7 +8690,6 @@ mod tests {
                 private: false,
                 observable: true,
                 observe: None,
-                bound: None,
                 effects: None,
             };
             engine.router_msg(&worker, &shadow).await.unwrap();
@@ -8838,7 +8796,6 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
-            bound: None,
             effects: None,
         };
         engine.router_msg(&worker, &early).await.unwrap();
@@ -8928,7 +8885,6 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
-            bound: None,
             effects: None,
         };
         engine
@@ -9028,7 +8984,6 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
-            bound: None,
             effects: None,
         };
         engine
@@ -9141,7 +9096,6 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
-            bound: None,
             effects: None,
         };
         engine
@@ -9215,7 +9169,6 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
-                    bound: None,
                     effects: None,
                 },
             )
@@ -9323,7 +9276,6 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
-                    bound: None,
                     effects: None,
                 },
             )
@@ -9833,33 +9785,18 @@ mod tests {
             drop(lease);
 
             // Deliver the stored target and input as the consumer does, after A is gone.
-            let b = publish(
-                &engine,
-                &host,
-                &mut rx,
-                json!({"id":target,"bound":"read-only"}),
-            )
-            .await;
+            let b = publish(&engine, &host, &mut rx, json!({"id":target})).await;
+            assert_ne!(a, b);
             send(&engine, &queue, json!({"type":"invokefunction", "invocation_id":Uuid::new_v4(),
                 "namespace":data["namespace"], "function_id":data["function_id"], "data":data["data"]})).await;
             let Message::InvokeFunction {
                 invocation_id: Some(id),
-                publication_id: Some(stamp),
-                fx_context: Some(reference),
+                fx_context: None,
                 ..
             } = next_protocol_frame(&mut rx).await
             else {
-                panic!("expected new delivery")
+                panic!("expected a new delivery with no path")
             };
-            assert_eq!(stamp, b);
-            let path = host
-                .fx_bindings
-                .resolve(Some(reference), "jobs")
-                .unwrap()
-                .unwrap();
-            assert_eq!(path.calls(), &[target.to_owned()]);
-            assert_eq!(path.as_ref().len(), 1);
-            assert_eq!(json!(path.as_ref()[0].origin()), json!({"bound":target}));
             answer(&engine, &host, id, target).await;
             assert!(matches!(
                 next_protocol_frame(&mut queued).await,
@@ -10525,7 +10462,6 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
-            bound: None,
             effects: None,
         };
 
@@ -10658,7 +10594,6 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
-            bound: None,
             effects: None,
         };
         engine
@@ -10713,7 +10648,6 @@ mod tests {
                 private: false,
                 observable: true,
                 observe: None,
-                bound: None,
                 effects: None,
             };
             engine
@@ -11108,7 +11042,6 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
-            bound: None,
             effects: None,
         };
         engine
@@ -11167,7 +11100,6 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
-            bound: None,
             effects: None,
         };
         engine
@@ -11275,7 +11207,6 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
-            bound: None,
             effects: None,
         };
 
@@ -11417,7 +11348,6 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
-                    bound: None,
                     effects: None,
                 },
             )
@@ -11514,7 +11444,6 @@ mod tests {
                         private: false,
                         observable: true,
                         observe: None,
-                        bound: None,
                         effects: None,
                     },
                 )
@@ -11548,7 +11477,6 @@ mod tests {
                             private: false,
                             observable: true,
                             observe: None,
-                            bound: None,
                             effects: None,
                         },
                     )
@@ -11618,7 +11546,6 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
-                    bound: None,
                     effects: None,
                 },
             )
@@ -11679,7 +11606,6 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
-                    bound: None,
                     effects: None,
                 },
             )
@@ -11757,7 +11683,6 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
-                    bound: None,
                     effects: None,
                 },
             )
@@ -11924,7 +11849,6 @@ mod tests {
                 private: false,
                 observable: true,
                 observe: None,
-                bound: None,
                 effects: None,
             };
             engine
@@ -12018,7 +11942,6 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
-                    bound: None,
                     effects: None,
                 },
             )
@@ -12049,7 +11972,6 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
-                    bound: None,
                     effects: None,
                 },
             )
@@ -12152,7 +12074,6 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
-            bound: None,
             effects: None,
         };
 
@@ -12433,7 +12354,6 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
-            bound: None,
             effects: None,
         }
     }
@@ -13226,7 +13146,6 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
-                    bound: None,
                     effects: None,
                 },
             )
@@ -13616,7 +13535,6 @@ mod tests {
             private: false,
             observable,
             observe: None,
-            bound: None,
             effects: None,
         };
         for (id, observable) in [("vault::read-secret", false), ("orders::echo", true)] {

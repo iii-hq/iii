@@ -15,7 +15,7 @@ UUID is correlation, not a grant, and an invoking caller cannot select it.
 | No FX path and no function policy | None. Keep the legacy frame and local function ID. |
 | Marked function references, but no FX path | Accepted publication on the selected worker connection; no context is minted. |
 | The queue provider, for an enqueuer with an FX path | The publication that admission checked, and `fx.context.v1`, as for a direct call; the enqueuer's context is not sent. |
-| Inherited FX path or a function bound that starts one | The same publication, plus `fx.context.v1` for the continuation. |
+| Inherited FX path | The same publication, plus `fx.context.v1` for the continuation. |
 
 The graph checks the selected handler and its worker lease. The value and
 encoded handlers carry their publication into the send; the writer orders the
@@ -33,10 +33,9 @@ target and then the queue provider against the enqueuer's path. So does a direct
 call of the provider, with the target that its input names (`fx::route`). For an
 `enqueue`, the provider's delivery names the publication that was checked: the
 engine does not select or check it again, and the SDK refuses the delivery if a
-newer registration took its place. That delivery carries no path but the one of
-the provider's own bound. The job persists neither the enqueuer's context nor a
-publication ID. The consumer selects the current publication and starts a new
-tree.
+newer registration took its place. That delivery carries no path. The job
+persists neither the enqueuer's context nor a publication ID. The consumer
+selects the current publication and starts a new tree.
 
 For encoded observer input, the engine indexes an immutable payload once and
 queries only the paths in the selected plan. The index is size-limited and its

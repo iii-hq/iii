@@ -310,13 +310,6 @@ pub struct FunctionDetail {
     /// connection has a live seal. Absent when `effects` is absent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub grade: Option<crate::fx::enforced::ShownGrade>,
-    /// Original validated tier name or inline bound of this public registration.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub bound: Option<Value>,
-    /// Connection UUID that published `bound`. Compare it with `engine::workers::info`
-    /// `worker.id`; a worker name alone does not identify a publication's owner.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub bound_owner_id: Option<String>,
     /// iii fx: whether the connection that serves the function is one of a sealed run
     /// (`fx.sealed`), its seal live or not. Always there: an answer without it is of an older
     /// engine.
@@ -1151,24 +1144,9 @@ impl EngineFunctionsWorker {
         // Match metadata-based grants against the same Function used for the
         // detail, after the async owner index has been built.
         Self::check_function_info_visibility(session, namespace, function_id, &function)?;
-        let publication =
-            self.engine
-                .published_public_bound(namespace, function_id, &function.handler);
-        let owner = publication.as_ref().map(|(owner, _)| owner);
-        let worker_name = match owner {
-            Some(owner) => self
-                .engine
-                .worker_registry
-                .get_worker_name(owner)
-                .unwrap_or_else(|| Self::first_segment(function_id)),
-            None => Self::worker_name_for_function_id(index, namespace, function_id),
-        };
+        let worker_name = Self::worker_name_for_function_id(index, namespace, function_id);
         let grade = self.engine.fx_info_grade(namespace, function_id, &function);
         let effects = function.effects.as_deref().cloned();
-        let (bound_owner_id, bound) = match publication {
-            Some((owner, bound)) => (Some(owner.to_string()), Some(bound)),
-            None => (None, None),
-        };
 
         Ok(Some(FunctionDetail {
             function_id: function_id.to_string(),
@@ -1180,8 +1158,6 @@ impl EngineFunctionsWorker {
             metadata: function.metadata,
             effects,
             grade,
-            bound,
-            bound_owner_id,
             sealed: self.is_served_by_a_sealed_run(namespace, function_id),
             observe: self.observe_info(namespace, function_id),
         }))
@@ -2989,7 +2965,6 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
-                    bound: None,
                     effects: None,
                 },
             )
@@ -3054,7 +3029,6 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
-                    bound: None,
                     effects: None,
                 },
             )
@@ -3234,7 +3208,6 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
-                    bound: None,
                     effects: None,
                 },
             )
@@ -3304,7 +3277,6 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
-                    bound: None,
                     effects: None,
                 },
             )
@@ -3999,7 +3971,6 @@ mod tests {
                 private: false,
                 observable: true,
                 observe: None,
-                bound: None,
                 effects,
             };
         let info = |id: &str| {
@@ -4069,7 +4040,6 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
-            bound: None,
             effects: grade.map(|grade| serde_json::json!({ "list": [], "grade": grade })),
         }
     }
@@ -4088,141 +4058,11 @@ mod tests {
         }
     }
 
-    fn register_catalog_bound(
-        id: &str,
-        bound: Option<Value>,
-        private: bool,
-        visible: bool,
-    ) -> crate::protocol::Message {
-        let mut frame = serde_json::json!({
-            "type": "registerfunction", "id": id, "private": private,
-            "metadata": {"visible": visible}
-        });
-        if let Some(bound) = bound {
-            frame["bound"] = bound;
-        }
-        serde_json::from_value(frame).unwrap()
-    }
-
-    #[tokio::test]
-    async fn functions_info_preserves_named_and_inline_bounds_with_their_owner() {
-        use serde_json::json;
-
-        let (engine, module) = setup_engine_and_module();
-        let (tx, _rx) = tokio::sync::mpsc::channel(8);
-        let mut worker = WorkerConnection::new(tx);
-        worker.name = Some("actual-owner".into());
-        engine.worker_registry.register_worker(worker.clone());
-        let declarations = [
-            ("catalog::named", json!("read-only")),
-            (
-                "catalog::inline",
-                json!({"grade": "confirmed", "effects": {}, "unknown": ["catalog::other"]}),
-            ),
-        ];
-        for (id, bound) in &declarations {
-            let frame = register_catalog_bound(id, Some(bound.clone()), false, true);
-            engine.router_msg(&worker, &frame).await.unwrap();
-            let detail = function_detail(&module, id).await;
-            assert_eq!(detail["bound"], *bound);
-            assert_eq!(detail["bound_owner_id"], worker.id.to_string());
-            assert_eq!(detail["worker_name"], "actual-owner");
-        }
-
-        let result = module
-            .functions_info(
-                FunctionInfoInput {
-                    function_id: None,
-                    function_ids: Some(declarations.iter().map(|(id, _)| id.to_string()).collect()),
-                    namespace: None,
-                },
-                None,
-            )
-            .await;
-        let FunctionResult::Success(FunctionInfoOutput::Batch(batch)) = result else {
-            panic!("expected catalog batch");
-        };
-        let batch = serde_json::to_value(batch).unwrap();
-        for ((id, bound), detail) in declarations
-            .iter()
-            .zip(batch["functions"].as_array().unwrap())
-        {
-            assert_eq!(detail["function_id"], *id);
-            assert_eq!(detail["bound"], *bound);
-            assert_eq!(detail["bound_owner_id"], worker.id.to_string());
-        }
-    }
-
-    #[tokio::test]
-    async fn functions_info_uses_the_privacy_of_the_bound_publication() {
-        let (engine, module) = setup_engine_and_module();
-        let (tx, _rx) = tokio::sync::mpsc::channel(8);
-        let worker = WorkerConnection::new(tx);
-        let id = "catalog::private";
-        let frame = register_catalog_bound(id, Some(serde_json::json!("read-only")), true, true);
-        engine.router_msg(&worker, &frame).await.unwrap();
-        let detail = function_detail(&module, id).await;
-        assert_eq!(detail["private"], true);
-        assert!(detail.get("bound").is_none());
-        assert!(detail.get("bound_owner_id").is_none());
-
-        // Observer options are keyed by id, and can already be set for a
-        // replacement before it publishes. They cannot make this bound public.
-        engine.observers.set_options(
-            crate::protocol::DEFAULT_NAMESPACE,
-            id,
-            FunctionOptions::default(),
-        );
-        let detail = function_detail(&module, id).await;
-        assert!(detail.get("bound").is_none());
-        assert!(detail.get("bound_owner_id").is_none());
-    }
-
-    #[tokio::test]
-    async fn functions_info_drops_bounds_after_replacement_or_owner_mismatch() {
-        use crate::protocol::DEFAULT_NAMESPACE;
-        use serde_json::json;
-
-        let (engine, module) = setup_engine_and_module();
-        let (tx, _rx) = tokio::sync::mpsc::channel(8);
-        let worker = WorkerConnection::new(tx);
-        let id = "catalog::replaced";
-        let frame = register_catalog_bound(id, Some(json!("read-only")), false, true);
-        engine.router_msg(&worker, &frame).await.unwrap();
-        let first = engine.functions.get(DEFAULT_NAMESPACE, id).unwrap();
-        assert_eq!(function_detail(&module, id).await["bound"], "read-only");
-
-        let frame = register_catalog_bound(id, Some(json!("enforced")), false, false);
-        engine.router_msg(&worker, &frame).await.unwrap();
-        assert!(
-            engine
-                .published_public_bound(DEFAULT_NAMESPACE, id, &first.handler)
-                .is_none()
-        );
-        let detail = function_detail(&module, id).await;
-        assert_eq!(detail["bound"], "enforced");
-        assert_eq!(detail["metadata"], json!({"visible": false}));
-
-        // Model a new connection having claimed the key but not yet installed
-        // its handler. The lease no longer proves the old publication's owner.
-        let key = (DEFAULT_NAMESPACE.to_owned(), id.to_owned());
-        let old = {
-            let mut lease = engine.function_owners.get_mut(&key).unwrap();
-            let old = *lease;
-            lease.0 = uuid::Uuid::new_v4();
-            old
-        };
-        let detail = function_detail(&module, id).await;
-        assert!(detail.get("bound").is_none());
-        assert!(detail.get("bound_owner_id").is_none());
-        engine.function_owners.insert(key, old);
-
-        let frame = register_catalog_bound(id, None, false, true);
-        engine.router_msg(&worker, &frame).await.unwrap();
-        let detail = function_detail(&module, id).await;
-        assert_eq!(detail["metadata"], json!({"visible": true}));
-        assert!(detail.get("bound").is_none());
-        assert!(detail.get("bound_owner_id").is_none());
+    fn catalog_registration(id: &str, visible: bool) -> crate::protocol::Message {
+        serde_json::from_value(serde_json::json!({
+            "type": "registerfunction", "id": id, "metadata": {"visible": visible}
+        }))
+        .unwrap()
     }
 
     #[tokio::test]
@@ -4258,7 +4098,7 @@ mod tests {
             .unwrap(),
         );
         let id = "catalog::scoped";
-        let frame = register_catalog_bound(id, Some(json!("read-only")), false, true);
+        let frame = catalog_registration(id, true);
         engine.router_msg(&worker, &frame).await.unwrap();
         let input = FunctionInfoInput {
             function_id: Some(id.into()),
@@ -4267,7 +4107,7 @@ mod tests {
         };
         assert!(
             matches!(module.functions_info(input.clone(), Some(session.clone())).await,
-            FunctionResult::Success(FunctionInfoOutput::Single(detail)) if detail.bound == Some(json!("read-only")))
+            FunctionResult::Success(FunctionInfoOutput::Single(detail)) if detail.metadata == Some(json!({"visible": true})))
         );
 
         let batch_input = FunctionInfoInput {
@@ -4282,7 +4122,7 @@ mod tests {
             std::pin::pin!(module.functions_info(batch_input.clone(), Some(session.clone())));
         assert!(futures::poll!(lookup.as_mut()).is_pending());
         assert!(futures::poll!(batch_lookup.as_mut()).is_pending());
-        let replacement = register_catalog_bound(id, Some(json!("enforced")), false, false);
+        let replacement = catalog_registration(id, false);
         engine.router_msg(&worker, &replacement).await.unwrap();
 
         // The same lock is still held: requests starting after the hidden

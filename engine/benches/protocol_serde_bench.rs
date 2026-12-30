@@ -25,7 +25,6 @@ fn build_messages() -> Vec<(&'static str, Message)> {
                 private: false,
                 observable: true,
                 observe: None,
-                bound: None,
                 effects: None,
             },
         ),

@@ -22,8 +22,6 @@ pub enum Origin {
     Session(SessionId),
     /// An entry point: one observer of an event source.
     EntryPoint(FunctionId),
-    /// A bound function: a function that narrows the call.
-    Bound(FunctionId),
 }
 
 impl TryFrom<BTreeMap<String, String>> for Origin {
@@ -32,7 +30,7 @@ impl TryFrom<BTreeMap<String, String>> for Origin {
     fn try_from(map: BTreeMap<String, String>) -> Result<Self, PolicyError> {
         if map.len() != 1 {
             return Err(PolicyError::Malformed(
-                "an origin has exactly one key: worker, session, entry_point or bound".to_owned(),
+                "an origin has exactly one key: worker, session or entry_point".to_owned(),
             ));
         }
         let Some((key, value)) = map.into_iter().next() else {
@@ -42,7 +40,6 @@ impl TryFrom<BTreeMap<String, String>> for Origin {
             "worker" => Ok(Origin::Worker(Name::new(&value)?)),
             "session" => Ok(Origin::Session(SessionId::new(&value)?)),
             "entry_point" => Ok(Origin::EntryPoint(FunctionId::new(&value)?)),
-            "bound" => Ok(Origin::Bound(FunctionId::new(&value)?)),
             other => Err(PolicyError::Malformed(format!(
                 "unknown origin key {other:?}"
             ))),
@@ -56,7 +53,6 @@ impl Serialize for Origin {
             Origin::Worker(name) => ("worker", name.as_str()),
             Origin::Session(id) => ("session", id.as_str()),
             Origin::EntryPoint(id) => ("entry_point", id.as_str()),
-            Origin::Bound(id) => ("bound", id.as_str()),
         };
         let mut map = serializer.serialize_map(Some(1))?;
         map.serialize_entry(key, value)?;

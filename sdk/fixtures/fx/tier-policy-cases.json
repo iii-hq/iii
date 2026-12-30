@@ -195,7 +195,7 @@
       "name": "an unknown admitted by one scope still needs a grade: unknown never raises it",
       "path": [
         {"origin": {"worker": "support"}, "tiers": [{"name": "lenient", "effects": {"read": "all", "connects": "all"}, "grade": "declared", "unknown": ["legacy::sync"]}]},
-        {"origin": {"bound": "orders::get"}, "tiers": [{"name": "strict", "effects": {"read": "all", "connects": "all"}, "grade": "declared"}]}
+        {"origin": {"entry_point": "orders::get"}, "tiers": [{"name": "strict", "effects": {"read": "all", "connects": "all"}, "grade": "declared"}]}
       ],
       "call": {"function_id": "orders::get", "read": ["orders:Orders"], "write": [], "delete": [], "connects": [], "io": false, "grade": "declared", "unknown": ["legacy::sync"]},
       "expect": {"deny": {"function_id": "orders::get", "origin": {"worker": "support"}, "tier": "lenient", "reason": {"kind": "grade", "required": "declared", "found": "unknown", "source": {"kind": "effect", "level": "read", "name": "orders:Orders"}}}}

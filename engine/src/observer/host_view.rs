@@ -147,7 +147,6 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
-                    bound: None,
                     effects: None,
                 },
             )
