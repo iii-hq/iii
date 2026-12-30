@@ -2967,7 +2967,8 @@ class III:
             >>> class GreetOutput(BaseModel):
             ...     message: str
             >>> async def greet(data: GreetInput) -> GreetOutput:
-            ...     return GreetOutput(message=f"Hello, {data.name}!")
+            ...     req = GreetInput.model_validate(data)  # the handler gets a dict
+            ...     return GreetOutput(message=f"Hello, {req.name}!")
             >>> fn = worker.register_function("greet", greet, description="Greets a user")
 
             >>> on_tick = worker.register_function(

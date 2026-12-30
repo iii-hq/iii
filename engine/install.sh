@@ -270,7 +270,7 @@ Options:
                         Same as setting III_NON_INTERACTIVE.
 
 Environment variables:
-  VERSION               Engine version to install (e.g., 0.11.0)
+  VERSION               Engine version to install (e.g., 0.28.2)
   BIN_DIR               Engine binary installation directory
                         (default: $PREFIX/bin if set, else $HOME/.local/bin)
   PREFIX                Installation prefix (default: $HOME/.local)
@@ -287,13 +287,13 @@ Environment variables:
 Requires: curl, jq, tar (unzip if installing a .zip asset)
 
 Examples:
-  curl -fsSL https://iii.dev/install.sh | sh
-  curl -fsSL https://iii.dev/install.sh | sh -s -- --next
-  curl -fsSL https://iii.dev/install.sh | sh -s -- --rc
-  curl -fsSL https://iii.dev/install.sh | sh -s -- --non-interactive
-  curl -fsSL https://iii.dev/install.sh | III_NON_INTERACTIVE=1 sh
-  curl -fsSL https://iii.dev/install.sh | VERSION=0.11.0 sh
-  curl -fsSL https://iii.dev/install.sh | BIN_DIR=/usr/local/bin sh
+  curl -fsSL https://iii.dev/registry/install/iii/latest.sh | sh
+  curl -fsSL https://iii.dev/registry/install/iii/latest.sh | sh -s -- --next
+  curl -fsSL https://iii.dev/registry/install/iii/latest.sh | sh -s -- --rc
+  curl -fsSL https://iii.dev/registry/install/iii/latest.sh | sh -s -- --non-interactive
+  curl -fsSL https://iii.dev/registry/install/iii/latest.sh | III_NON_INTERACTIVE=1 sh
+  curl -fsSL https://iii.dev/registry/install/iii/latest.sh | VERSION=0.28.2 sh
+  curl -fsSL https://iii.dev/registry/install/iii/latest.sh | BIN_DIR=/usr/local/bin sh
 USAGE
       exit 0
       ;;
@@ -530,9 +530,9 @@ if [ -z "$asset_url" ]; then
     fi
     echo ""
     echo "Try:"
-    echo "  - Install a stable release:  curl -fsSL https://iii.dev/install.sh | sh"
-    echo "  - Pin a different version:   curl -fsSL https://iii.dev/install.sh | VERSION=<x.y.z> sh"
-    echo "  - Override target triple:    curl -fsSL https://iii.dev/install.sh | TARGET=<triple> sh"
+    echo "  - Install a stable release:  curl -fsSL https://iii.dev/registry/install/iii/latest.sh | sh"
+    echo "  - Pin a different version:   curl -fsSL https://iii.dev/registry/install/iii/latest.sh | VERSION=<x.y.z> sh"
+    echo "  - Override target triple:    curl -fsSL https://iii.dev/registry/install/iii/latest.sh | TARGET=<triple> sh"
     echo "  - Browse all releases:       https://github.com/$REPO/releases"
   } >&2
   err "download" "no release asset found for target: $target"

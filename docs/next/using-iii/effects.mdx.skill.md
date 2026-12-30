@@ -322,7 +322,8 @@ check writes `interface.json` in the folder of the worker. This is a part of the
 }
 ```
 
-- `name` is the worker and your type. A tier uses this name.
+- `name` is the worker and your type. For a host that a variable or a configuration key gives, it
+  is the worker and that variable or key, such as `orders:MAIL_URL`. A tier uses this name.
 - `evidence` is `seen` when the check saw the effect, `ran` when it knows only that the line ran,
   and `in code` when no case ran the line. The check does not see a read of a file, so a forgotten
   `Read` gives no error.
@@ -392,14 +393,18 @@ if (total < 0) {
    declared   orders::create           no case ran src/worker.ts:16
 ```
 
+`create` is `declared` because the check found an effect in its code. In a worker with no effect
+type, such as `reports`, and for a function with no effect in its code, such a line makes the
+function `unknown`, with an ERROR.
+
 Add a case with a negative `total`, and the function is `confirmed` again. The check warns that this
 case ended with an error, which is what you want here. For a line that runs only
 when an operation fails, such as a full disk, see [Faults](../reference/fx-check#faults).
 
 ## 6. Set the limit
 
-`reports` only has to read. Give it the tier `read-only`, which iii ships: it allows reads and
-connections, of functions with the grade `declared` or better. In `worker-compose.yaml`, add the key
+`reports` only has to read. Give it the tier `read-only`, which iii ships: it allows reads, and the
+connections of those reads, of functions with the grade `declared` or better. In `worker-compose.yaml`, add the key
 `fx` under `reports`, and keep its other keys:
 
 ```yaml
@@ -502,6 +507,9 @@ EROFS: read-only file system, open '/home/you/shop/data/orders/../../outside.jso
 - A connection to an address that is not in the list fails, and it is a **breach**: a tier then
   refuses each function of the worker. `iii call engine::fx::breaches` shows the address. After you
   correct the worker, run `iii call engine::fx::clear-breach namespace=default worker=orders`.
+- A host name that is not in the list does not resolve. The call fails, and there is no breach.
+- A sealed worker cannot be built while it runs. After you change its dependencies, follow
+  [Rebuild a VM worker](./compose#rebuild-a-vm-worker).
 
 For what a seal opens and what it needs, see [A sealed worker](./compose#a-sealed-worker).
 

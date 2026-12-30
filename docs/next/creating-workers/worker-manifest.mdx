@@ -113,7 +113,9 @@ without a warning.
 ### TypeScript workers
 
 Node 22.18 and later removes the types of a `.ts` file and runs it, with no build step. The `Node`
-tab above starts the worker with `node`, and starts it again after each save in `src`:
+tab above starts the worker with `node`, and starts it again after each save in `src`. A worker that
+uses `import` fails when its `package.json` has `"type": "commonjs"`, which `npm init -y` of npm 11
+writes: run `npm pkg set type=module`.
 
 | Part                                       | Effect                                                                                                                                                                                    |
 | ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

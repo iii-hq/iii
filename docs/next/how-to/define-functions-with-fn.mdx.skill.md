@@ -28,7 +28,9 @@ function id is the worker's name and the handler's name.
   value of another form (`name: [orders]`).
 
 - The iii SDK of the worker's language: `iii-sdk` from npm, PyPI, or crates.io, or the Go module
-  `github.com/iii-hq/iii/sdk/packages/go/iii`. A Rust worker also needs `serde` and `schemars`.
+  `github.com/iii-hq/iii/sdk/packages/go/iii`. A Rust worker also needs `serde` and `schemars`
+  0.8, the version that `iii-sdk` uses: `cargo add schemars@0.8` and
+  `cargo add serde --features derive`.
 - A running iii engine.
 
 ## Steps

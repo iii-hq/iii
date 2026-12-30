@@ -22,7 +22,9 @@ SDK closes, aborts, or cancels each stream that the handler received. See
 </Note>
 
 The examples define their functions with `fn` (`@fn` in Python, `#[iii_sdk::function]` in Rust,
-`iii.Fn` in Go). See [Register a function](./functions#register-a-function).
+`iii.Fn` in Go). See [Register a function](./functions#register-a-function). The Rust examples need
+these crates: `cargo add schemars@0.8 serde_json bytes futures`,
+`cargo add serde --features derive` and `cargo add tokio --features full`.
 
 ## Receive a stream
 
@@ -175,7 +177,7 @@ In the worker `reports`:
   <Tab title="Rust">
     ```rust
     use bytes::Bytes;
-    use futures::TryStreamExt;
+    use futures::{StreamExt, TryStreamExt};
     use iii_sdk::{Error, InputStream};
     use schemars::JsonSchema;
     use serde::{Deserialize, Serialize};
@@ -193,10 +195,12 @@ In the worker `reports`:
 
     #[iii_sdk::function]
     async fn export(req: ExportRequest) -> Result<Export, Error> {
+        let header = futures::stream::iter([Ok(Bytes::from("id,total\n"))]);
         let lines = db
             .rows(req.report_id.clone())
             .map_ok(|row| Bytes::from(format!("{},{}\n", row.id, row.total)));
-        Ok(Export { report_id: req.report_id, csv: InputStream::from_stream(lines) })
+        let csv = InputStream::from_stream(header.chain(lines));
+        Ok(Export { report_id: req.report_id, csv })
     }
     ```
 

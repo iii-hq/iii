@@ -171,6 +171,12 @@ func (c *Client) RegisterFunction(id string, handler Handler, opts ...RegisterFu
     <ParamField body="Observable" type="*bool">
       Observable false refuses every observer of the function (NOT_OBSERVABLE), for a function whose payloads carry credentials. nil means true.
     </ParamField>
+    <ParamField body="TracePayloads" type="*bool">
+      TracePayloads false records no call's input or output on the function's own "execute" span (the iii.invocation.input and iii.invocation.output events), for a function whose payloads are a person's own data. nil means true, unless the process sets III_DISABLE_TRACE_PAYLOADS, which turns them off for every function; true does not override it. Only this function's span: an observer that captures the call, and a caller that passes the result on, record what they receive under their own settings. The span itself, its status and a failed call's exception event are still recorded, and an error's message can quote the input (`RegisterFunctionTyped`'s decoding error does). A function registered with `Client.RegisterHTTPFunction` runs no handler here, so it has no effect on one. It stays on the worker: the engine never sees it. Set at most one of TracePayloads and TracePayloadsWhen; registration refuses both.
+    </ParamField>
+    <ParamField body="TracePayloadsWhen" type="func(input json.RawMessage) bool">
+      TracePayloadsWhen records a call's input and output on the function's own "execute" span only when it returns true for the call's input: a function that serves many callers can keep some calls out of the traces, by what the input names. It gets the raw input the handler gets, which it must not modify, and runs before the handler, only while payloads are recorded at all (a sampled span, without III_DISABLE_TRACE_PAYLOADS); the output follows the same decision. A panic in it records nothing, and the call proceeds. What is still recorded is as for TracePayloads. Admit what is known to be safe rather than exclude what is not, so an input that names nothing records nothing. It runs on the dispatch path of every recorded call, concurrently for concurrent calls: keep it cheap, with no I/O. It gets no context, so it must only look at its input and must not call a function. Set at most one of TracePayloads and TracePayloadsWhen.
+    </ParamField>
   </Expandable>
 </ParamField>
 
@@ -947,6 +953,12 @@ func (c *Client) RegisterHTTPFunction(id string, invocation HTTPInvocationRef, o
     <ParamField body="Observable" type="*bool">
       Observable false refuses every observer of the function (NOT_OBSERVABLE), for a function whose payloads carry credentials. nil means true.
     </ParamField>
+    <ParamField body="TracePayloads" type="*bool">
+      TracePayloads false records no call's input or output on the function's own "execute" span (the iii.invocation.input and iii.invocation.output events), for a function whose payloads are a person's own data. nil means true, unless the process sets III_DISABLE_TRACE_PAYLOADS, which turns them off for every function; true does not override it. Only this function's span: an observer that captures the call, and a caller that passes the result on, record what they receive under their own settings. The span itself, its status and a failed call's exception event are still recorded, and an error's message can quote the input (`RegisterFunctionTyped`'s decoding error does). A function registered with `Client.RegisterHTTPFunction` runs no handler here, so it has no effect on one. It stays on the worker: the engine never sees it. Set at most one of TracePayloads and TracePayloadsWhen; registration refuses both.
+    </ParamField>
+    <ParamField body="TracePayloadsWhen" type="func(input json.RawMessage) bool">
+      TracePayloadsWhen records a call's input and output on the function's own "execute" span only when it returns true for the call's input: a function that serves many callers can keep some calls out of the traces, by what the input names. It gets the raw input the handler gets, which it must not modify, and runs before the handler, only while payloads are recorded at all (a sampled span, without III_DISABLE_TRACE_PAYLOADS); the output follows the same decision. A panic in it records nothing, and the call proceeds. What is still recorded is as for TracePayloads. Admit what is known to be safe rather than exclude what is not, so an input that names nothing records nothing. It runs on the dispatch path of every recorded call, concurrently for concurrent calls: keep it cheap, with no I/O. It gets no context, so it must only look at its input and must not call a function. Set at most one of TracePayloads and TracePayloadsWhen.
+    </ParamField>
   </Expandable>
 </ParamField>
 
@@ -1168,7 +1180,7 @@ The id is FunctionID of the options, else the name of the worker, "::", and the 
 
 The schemas are, in order: RequestFormat and ResponseFormat of the options, the schemas that `InferSchema` gives for Req and Resp, and the request and response of the function's entry in interface.json.
 
-Fn panics when the handler is nil, when it gets more than one options value, when it cannot infer the id and FunctionID is empty, when a format is not valid JSON, when a type has no JSON Schema, and when the id is defined already or a live client registered it already.
+Fn panics when the handler is nil, when it gets more than one options value, when it cannot infer the id and FunctionID is empty, when a format is not valid JSON, when a type has no JSON Schema, when the options set both TracePayloads and TracePayloadsWhen, and when the id is defined already or a live client registered it already.
 
 **Signature**
 
@@ -1211,6 +1223,12 @@ func Fn[Req any, Resp any](handler TypedHandler[Req, Resp], opts ...RegisterFunc
     </ParamField>
     <ParamField body="Observable" type="*bool">
       Observable false refuses every observer of the function (NOT_OBSERVABLE), for a function whose payloads carry credentials. nil means true.
+    </ParamField>
+    <ParamField body="TracePayloads" type="*bool">
+      TracePayloads false records no call's input or output on the function's own "execute" span (the iii.invocation.input and iii.invocation.output events), for a function whose payloads are a person's own data. nil means true, unless the process sets III_DISABLE_TRACE_PAYLOADS, which turns them off for every function; true does not override it. Only this function's span: an observer that captures the call, and a caller that passes the result on, record what they receive under their own settings. The span itself, its status and a failed call's exception event are still recorded, and an error's message can quote the input (`RegisterFunctionTyped`'s decoding error does). A function registered with `Client.RegisterHTTPFunction` runs no handler here, so it has no effect on one. It stays on the worker: the engine never sees it. Set at most one of TracePayloads and TracePayloadsWhen; registration refuses both.
+    </ParamField>
+    <ParamField body="TracePayloadsWhen" type="func(input json.RawMessage) bool">
+      TracePayloadsWhen records a call's input and output on the function's own "execute" span only when it returns true for the call's input: a function that serves many callers can keep some calls out of the traces, by what the input names. It gets the raw input the handler gets, which it must not modify, and runs before the handler, only while payloads are recorded at all (a sampled span, without III_DISABLE_TRACE_PAYLOADS); the output follows the same decision. A panic in it records nothing, and the call proceeds. What is still recorded is as for TracePayloads. Admit what is known to be safe rather than exclude what is not, so an input that names nothing records nothing. It runs on the dispatch path of every recorded call, concurrently for concurrent calls: keep it cheap, with no I/O. It gets no context, so it must only look at its input and must not call a function. Set at most one of TracePayloads and TracePayloadsWhen.
     </ParamField>
   </Expandable>
 </ParamField>
@@ -1866,6 +1884,12 @@ func RegisterFunctionTyped[Req any, Resp any](c *Client, id string, handler Type
     </ParamField>
     <ParamField body="Observable" type="*bool">
       Observable false refuses every observer of the function (NOT_OBSERVABLE), for a function whose payloads carry credentials. nil means true.
+    </ParamField>
+    <ParamField body="TracePayloads" type="*bool">
+      TracePayloads false records no call's input or output on the function's own "execute" span (the iii.invocation.input and iii.invocation.output events), for a function whose payloads are a person's own data. nil means true, unless the process sets III_DISABLE_TRACE_PAYLOADS, which turns them off for every function; true does not override it. Only this function's span: an observer that captures the call, and a caller that passes the result on, record what they receive under their own settings. The span itself, its status and a failed call's exception event are still recorded, and an error's message can quote the input (`RegisterFunctionTyped`'s decoding error does). A function registered with `Client.RegisterHTTPFunction` runs no handler here, so it has no effect on one. It stays on the worker: the engine never sees it. Set at most one of TracePayloads and TracePayloadsWhen; registration refuses both.
+    </ParamField>
+    <ParamField body="TracePayloadsWhen" type="func(input json.RawMessage) bool">
+      TracePayloadsWhen records a call's input and output on the function's own "execute" span only when it returns true for the call's input: a function that serves many callers can keep some calls out of the traces, by what the input names. It gets the raw input the handler gets, which it must not modify, and runs before the handler, only while payloads are recorded at all (a sampled span, without III_DISABLE_TRACE_PAYLOADS); the output follows the same decision. A panic in it records nothing, and the call proceeds. What is still recorded is as for TracePayloads. Admit what is known to be safe rather than exclude what is not, so an input that names nothing records nothing. It runs on the dispatch path of every recorded call, concurrently for concurrent calls: keep it cheap, with no I/O. It gets no context, so it must only look at its input and must not call a function. Set at most one of TracePayloads and TracePayloadsWhen.
     </ParamField>
   </Expandable>
 </ParamField>
@@ -2604,7 +2628,6 @@ FnDef is a function defined with `Fn`. Every `Client` of the process registers i
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
 | `ID` | `string` | Yes | ID is the function's id: `RegisterFunctionOptions`.FunctionID, else the id that Fn inferred. |
-| `Fn` | func[Req any, Resp any](handler [`TypedHandler`](#typedhandler)[Req, Resp], opts ...[`RegisterFunctionOptions`](#registerfunctionoptions)) *[`FnDef`](#fndef) | Yes | Fn defines a function of the process with a typed handler, and returns its definition. It takes the options of `Client.RegisterFunction`, and sends the same registration: every `Client` made in the process registers the function when it is made, and a definition made while clients exist registers on each of them. So Fn can run before main makes the client: |
 
 ---
 
@@ -3355,6 +3378,8 @@ ArgsFormat, Private and Observable false need an engine with observe.v2, as a ma
 | `ArgsFormat` | `json.RawMessage` | No | ArgsFormat is the JSON Schema of the observers' args, sent as "args_format": the engine validates every observer's args against it (INVALID_ARGS), and refuses a schema that is not valid (INVALID_ARGS_FORMAT). It must be valid JSON; nil means the function takes no args. |
 | `Private` | `bool` | No | Private lets only this worker call the function (the engine answers anyone else with FORBIDDEN); other workers may observe it, and it cannot be an observer's target. A call this worker makes to it passes the input and the result by reference: the handler and the hooks treat both as read-only. |
 | `Observable` | `*bool` | No | Observable false refuses every observer of the function (NOT_OBSERVABLE), for a function whose payloads carry credentials. nil means true. |
+| `TracePayloads` | `*bool` | No | TracePayloads false records no call's input or output on the function's own "execute" span (the iii.invocation.input and iii.invocation.output events), for a function whose payloads are a person's own data. nil means true, unless the process sets III_DISABLE_TRACE_PAYLOADS, which turns them off for every function; true does not override it.<br /><br />Only this function's span: an observer that captures the call, and a caller that passes the result on, record what they receive under their own settings. The span itself, its status and a failed call's exception event are still recorded, and an error's message can quote the input (`RegisterFunctionTyped`'s decoding error does). A function registered with `Client.RegisterHTTPFunction` runs no handler here, so it has no effect on one. It stays on the worker: the engine never sees it. Set at most one of TracePayloads and TracePayloadsWhen; registration refuses both. |
+| `TracePayloadsWhen` | `func(input json.RawMessage) bool` | No | TracePayloadsWhen records a call's input and output on the function's own "execute" span only when it returns true for the call's input: a function that serves many callers can keep some calls out of the traces, by what the input names. It gets the raw input the handler gets, which it must not modify, and runs before the handler, only while payloads are recorded at all (a sampled span, without III_DISABLE_TRACE_PAYLOADS); the output follows the same decision. A panic in it records nothing, and the call proceeds. What is still recorded is as for TracePayloads. Admit what is known to be safe rather than exclude what is not, so an input that names nothing records nothing. It runs on the dispatch path of every recorded call, concurrently for concurrent calls: keep it cheap, with no I/O. It gets no context, so it must only look at its input and must not call a function. Set at most one of TracePayloads and TracePayloadsWhen. |
 
 ---
 
