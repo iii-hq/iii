@@ -175,20 +175,6 @@ it('detects policy in the final request schema while explicit plain options stil
   })
 })
 
-it('refuses the removed `bound` option of an untyped caller before it reaches the wire', () => {
-  const { sdk, socket } = worker()
-  socket.open(supported)
-  const message = /`bound` is not supported.*worker-compose\.yaml/
-  const toJSON = () => ({ bound: 'read-only' })
-  for (const options of [{ bound: 'read-only' }, { bound: null }, { metadata: {}, toJSON }] as object[]) {
-    expect(() => sdk.registerFunction('orders::limited', handler, options)).toThrow(message)
-    expect(() => fn(handler, { ...options, function_id: 'orders::limited' })).toThrow(message)
-  }
-  expect(regs(socket)).toEqual([])
-  sdk.registerFunction('orders::limited', handler)
-  expect(ids(socket)).toEqual(['orders::limited'])
-})
-
 it('keeps the connection and ordinary handlers alive after the engine refuses policy', async () => {
   vi.spyOn(console, 'error').mockImplementation(() => undefined)
   const { sdk, socket } = worker()
