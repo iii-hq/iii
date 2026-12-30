@@ -164,5 +164,9 @@ uploads `components.html`, `components.txt` and `components/`; the two syncs of 
 build fails, the site deploys and the components that are live stay. A change there starts this workflow
 (`native-ui-docs-publish` in its `ci.yml`).
 
+Its pages have this site's analytics, after the same choice (`iii_cookie_consent`). They load `/posthog-consent.js` from
+here and rely on it calling `window.iiiFlushPostHog`; the rest is a copy in that package (`src/lib/analytics.ts`), so a
+new tag or another container has to be put there too.
+
 Its playground holds a visitor's own API key, so `/components/playground*` and `/components/lab/*` have a
 Content-Security-Policy of their own in `infra/terraform/website/cloudfront.tf`.
