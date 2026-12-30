@@ -25,7 +25,7 @@ use super::{
 use crate::{
     engine::{
         ENQUEUE_PROVIDER_FUNCTION_ID,
-        fx_graph::{EndpointEvidence, RouteEvidence, RouteInput},
+        fx_graph::{AckWait, EndpointEvidence, RouteEvidence, RouteInput},
         restricted_middleware_refusal,
     },
     function::HandlerFn,
@@ -526,6 +526,11 @@ impl ObserverRegistry {
             .ok_or_else(creator_gone)
     }
 
+    /// Whether only an acknowledged registration may get the calls of `observer`.
+    pub(super) fn limits_target(&self, deps: &Deps, observer: &Observer) -> bool {
+        !matches!(self.fx_observer_scope(deps, observer), Ok(None))
+    }
+
     /// [`FxGraphs::unacknowledged`] of the target of `observer`.
     ///
     /// [`FxGraphs::unacknowledged`]: crate::engine::fx_graph::FxGraphs::unacknowledged
@@ -534,10 +539,29 @@ impl ObserverRegistry {
         deps: &Deps,
         observer: &Observer,
         limited: bool,
+        wait: &mut AckWait,
     ) -> Option<futures::future::BoxFuture<'static, ()>> {
-        let limited = limited || !matches!(self.fx_observer_scope(deps, observer), Ok(None));
+        let limited = limited || self.limits_target(deps, observer);
         let (namespace, function_id) = &*observer.target;
-        deps.fx.unacknowledged(namespace, function_id, limited)
+        deps.fx
+            .unacknowledged(namespace, function_id, limited, wait)
+    }
+
+    /// [`FxGraphs::moved`] of the target of `observer`.
+    ///
+    /// [`FxGraphs::moved`]: crate::engine::fx_graph::FxGraphs::moved
+    pub(super) fn target_moved(
+        &self,
+        deps: &Deps,
+        observer: &Observer,
+        limited: bool,
+        handler: &Arc<HandlerFn>,
+        wait: &mut AckWait,
+    ) -> bool {
+        let limited = limited || self.limits_target(deps, observer);
+        let (namespace, function_id) = &*observer.target;
+        deps.fx
+            .moved(namespace, function_id, limited, handler, wait)
     }
 
     fn route_check<'a>(&'a self, deps: &'a Deps, observer: &Observer) -> RouteCheck<'a> {

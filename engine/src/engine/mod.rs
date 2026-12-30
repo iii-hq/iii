@@ -590,8 +590,10 @@ pub(crate) struct PublicationReceipt {
     revision: std::sync::OnceLock<u64>,
     policy_bearing: bool,
     ready: std::sync::atomic::AtomicBool,
-    /// Wakes the calls that wait for `ready`.
-    opened: tokio::sync::Notify,
+    /// Another registration took its place: no ACK opens it.
+    retired: std::sync::atomic::AtomicBool,
+    /// Wakes the calls that wait for `ready` or `retired`.
+    settled: tokio::sync::Notify,
 }
 
 /// The `fx` of a worker's register, with the limits it gives to the calls of the worker.
@@ -611,24 +613,34 @@ impl PublicationReceipt {
             revision: std::sync::OnceLock::new(),
             policy_bearing,
             ready: std::sync::atomic::AtomicBool::new(false),
-            opened: tokio::sync::Notify::new(),
+            retired: std::sync::atomic::AtomicBool::new(false),
+            settled: tokio::sync::Notify::new(),
         })
     }
 
     /// The worker has the ACK: calls that need this registration may go to it.
     fn open(&self) {
         self.ready.store(true, std::sync::atomic::Ordering::Release);
-        self.opened.notify_waiters();
+        self.settled.notify_waiters();
     }
 
-    async fn is_open(&self) {
+    fn retire(&self) {
+        self.retired
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.settled.notify_waiters();
+    }
+
+    /// Waits until the ACK opens it, or another takes its place.
+    async fn is_settled(&self) {
         loop {
-            // Before the read, so an `open` in between is not missed.
-            let opened = self.opened.notified();
-            if self.ready.load(std::sync::atomic::Ordering::Acquire) {
+            // Before the read, so a change in between is not missed.
+            let settled = self.settled.notified();
+            if self.ready.load(std::sync::atomic::Ordering::Acquire)
+                || self.retired.load(std::sync::atomic::Ordering::Acquire)
+            {
                 return;
             }
-            opened.await;
+            settled.await;
         }
     }
 
@@ -2314,15 +2326,12 @@ impl Engine {
                     pause.hold(function_id).await;
                 }
                 let check = self.route_check(Some(worker.id), worker.session.as_deref());
-                let unacknowledged = || {
-                    let limited = fx_path.is_some();
-                    self.fx_graphs
-                        .unacknowledged(resolved_namespace, function_id, limited)
-                };
-                let mut waited = false;
+                let (graphs, limited) = (&self.fx_graphs, fx_path.is_some());
+                let mut wait = fx_graph::AckWait::default();
                 let fx_path = loop {
-                    if !waited && let Some(acknowledged) = unacknowledged() {
-                        waited = true;
+                    while let Some(acknowledged) =
+                        graphs.unacknowledged(resolved_namespace, function_id, limited, &mut wait)
+                    {
                         acknowledged.await;
                     }
                     if let Err(error) = check.enter(resolved_namespace, function_id, &mut function)
@@ -2348,8 +2357,14 @@ impl Engine {
                         fx_graph::RouteInput::Payload(&body),
                     );
                     match checked {
-                        // The function moved during the check.
-                        Ok(_) if !waited && unacknowledged().is_some() => {}
+                        Ok(_)
+                            if graphs.moved(
+                                resolved_namespace,
+                                function_id,
+                                limited,
+                                &function,
+                                &mut wait,
+                            ) => {}
                         Ok(path) => break path,
                         Err(error) => return Ok(Err(error)),
                     }
@@ -3512,20 +3527,23 @@ impl Engine {
                         if ns != DEFAULT_NAMESPACE {
                             enqueue_input["namespace"] = Value::from(ns);
                         }
-                        if fx_path.is_some()
-                            && let Some(acknowledged) = self.fx_graphs.unacknowledged(
-                                ns,
-                                ENQUEUE_PROVIDER_FUNCTION_ID,
-                                true,
-                            )
-                        {
-                            acknowledged.await;
-                        }
                         // With a path: the provider that was checked and the
                         // context of its call, or that nobody has it. The task
                         // below calls no other one.
                         let mut provider = None;
-                        if fx_path.is_some() || self.fx_graphs.policy_bearing(ns, function_id) {
+                        let mut wait = fx_graph::AckWait::default();
+                        while fx_path.is_some() || self.fx_graphs.policy_bearing(ns, function_id) {
+                            while fx_path.is_some()
+                                && let Some(acknowledged) = self.fx_graphs.unacknowledged(
+                                    ns,
+                                    ENQUEUE_PROVIDER_FUNCTION_ID,
+                                    true,
+                                    &mut wait,
+                                )
+                            {
+                                acknowledged.await;
+                            }
+                            let mut found = None;
                             let checked = self
                                 .route_check(Some(worker.id), worker.session.as_deref())
                                 .job(
@@ -3549,11 +3567,12 @@ impl Engine {
                                             return Ok(());
                                         }
                                     };
+                                    let handler = found.insert(handler);
                                     let check = |path| {
                                         self.fx_graphs.check_route(
                                             ns,
                                             ENQUEUE_PROVIDER_FUNCTION_ID,
-                                            &handler,
+                                            handler,
                                             path,
                                             fx_graph::RouteInput::Payload(&enqueue_input),
                                         )
@@ -3565,9 +3584,20 @@ impl Engine {
                                     if let Some(own) = check(None)? {
                                         ctx = ctx.with_fx_path(own, ns);
                                     }
-                                    provider = Some(Ok((handler, Some(ctx))));
+                                    provider = Some(Ok((handler.clone(), Some(ctx))));
                                     Ok(())
                                 });
+                            if let Some(handler) = &found
+                                && self.fx_graphs.moved(
+                                    ns,
+                                    ENQUEUE_PROVIDER_FUNCTION_ID,
+                                    true,
+                                    handler,
+                                    &mut wait,
+                                )
+                            {
+                                continue;
+                            }
                             if let Err(error) = checked {
                                 if let Some(id) = invocation_id {
                                     self.send_msg(
@@ -3589,6 +3619,7 @@ impl Engine {
                             }
                             // Only admission is authorized by the current path.
                             // The consumer starts a fresh tree, with no delivery reference.
+                            break;
                         }
                         let engine = self.clone();
                         let worker = worker.clone();
@@ -4476,6 +4507,7 @@ impl Engine {
                         return Ok(());
                     }
                 }
+                let mut replaced = None;
                 let result = fx_graph::defer_refresh(|| {
                     let (mut publication_guard, mut external_ids, mut regular_ids) =
                         (publication_guard, external_ids, regular_ids);
@@ -4526,12 +4558,15 @@ impl Engine {
                     // Update under the same mutation lock as revocation and catch-up.
                     let receipt = publication_id
                         .map(|id| PublicationReceipt::new(worker, id, policy_bearing));
-                    if let Some(receipt) = &receipt {
-                        self.publication_ids
-                            .insert(request.key.clone(), receipt.clone());
-                    } else {
-                        self.publication_ids.remove(&request.key);
-                    }
+                    replaced = match &receipt {
+                        Some(receipt) => self
+                            .publication_ids
+                            .insert(request.key.clone(), receipt.clone()),
+                        None => self
+                            .publication_ids
+                            .remove(&request.key)
+                            .map(|(_, replaced)| replaced),
+                    };
                     *publication_guard = request.sequence;
                     if let Some((module, config, auth)) = prepared {
                         fx_graph::PUBLICATION.sync_scope(publication, || {
@@ -4594,6 +4629,10 @@ impl Engine {
                     }
                     Ok(())
                 });
+                // Now that the new handler is there for the calls that this wakes.
+                if let Some(replaced) = replaced {
+                    replaced.retire();
+                }
                 if let Err(conflict) = result {
                     self.reject_function_claim(worker, conflict, publication_id)
                         .await;
@@ -4941,21 +4980,36 @@ impl Engine {
         metadata: Option<Arc<Value>>,
     ) -> Result<Option<Value>, ErrorBody> {
         let made = |_: Option<&ErrorBody>| self.record_made(&cause, namespace, function_id);
-        let function = found.inspect_err(|error| made(Some(error)))?;
-        if function.1.is_none() {
-            let limited = crate::observer::InvocationCtx::current()
-                .is_some_and(|ctx| ctx.needs_publication());
-            if let Some(acknowledged) =
-                self.fx_graphs
-                    .unacknowledged(namespace, function_id, limited)
-            {
-                acknowledged.await;
+        let (mut function, checked) = found.inspect_err(|error| made(Some(error)))?;
+        let ctx = match checked {
+            Some(ctx) => ctx,
+            None => {
+                let limited = crate::observer::InvocationCtx::current()
+                    .is_some_and(|ctx| ctx.needs_publication());
+                let mut wait = fx_graph::AckWait::default();
+                loop {
+                    while let Some(acknowledged) =
+                        self.fx_graphs
+                            .unacknowledged(namespace, function_id, limited, &mut wait)
+                    {
+                        acknowledged.await;
+                    }
+                    let ctx = self
+                        .check_internal_call(namespace, function_id, &mut function, &input)
+                        .inspect_err(|error| made(Some(error)))?;
+                    if !self
+                        .fx_graphs
+                        .moved(namespace, function_id, limited, &function, &mut wait)
+                    {
+                        break ctx;
+                    }
+                }
             }
-        }
+        };
         self.call_handler_with_metadata(
             namespace,
             function_id.to_owned(),
-            function,
+            (function, ctx),
             input,
             metadata,
             &made,
@@ -4990,11 +5044,37 @@ impl Engine {
             })
     }
 
+    /// The checks of a call that the engine itself makes, and the context of that call.
+    fn check_internal_call(
+        &self,
+        namespace: &str,
+        function_id: &str,
+        function: &mut Arc<crate::function::HandlerFn>,
+        input: &Value,
+    ) -> Result<crate::observer::InvocationCtx, ErrorBody> {
+        let ctx = crate::observer::InvocationCtx::internal_forward(namespace);
+        let check = self.route_check(None, None);
+        check.enter(namespace, function_id, function)?;
+        let path = ctx.fx_delivery().map(|fx| fx.path());
+        if path.is_none() && !self.fx_graphs.has_policy() {
+            return Ok(ctx);
+        }
+        let input = fx_graph::RouteInput::Payload(input);
+        let path = check.call_current(namespace, function_id, function, path, input)?;
+        Ok(match path {
+            Some(path) => ctx.with_fx_path(path, namespace),
+            None => ctx,
+        })
+    }
+
     fn call_handler_with_metadata<'a>(
         &'a self,
         namespace: &'a str,
         function_id: String,
-        (mut function, checked): FoundHandler,
+        (function, invocation_ctx): (
+            Arc<crate::function::HandlerFn>,
+            crate::observer::InvocationCtx,
+        ),
         input: Value,
         metadata: Option<Arc<Value>>,
         routed: crate::invocation::Routed<'a>,
@@ -5003,36 +5083,6 @@ impl Engine {
         let ctx = tracing::Span::current().context();
         let traceparent = inject_traceparent_from_context(&ctx);
         let baggage = inject_baggage_from_context(&ctx);
-        let unchecked = checked.is_none();
-        let mut invocation_ctx =
-            checked.unwrap_or_else(|| crate::observer::InvocationCtx::internal_forward(namespace));
-        let path = invocation_ctx.fx_delivery().map(|fx| fx.path());
-        if unchecked {
-            let check = self.route_check(None, None);
-            let checked = check
-                .enter(namespace, &function_id, &mut function)
-                .and_then(|()| {
-                    if path.is_none() && !self.fx_graphs.has_policy() {
-                        return Ok(None);
-                    }
-                    check.call_current(
-                        namespace,
-                        &function_id,
-                        &mut function,
-                        path,
-                        fx_graph::RouteInput::Payload(&input),
-                    )
-                });
-            match checked {
-                Ok(Some(path)) => invocation_ctx = invocation_ctx.with_fx_path(path, namespace),
-                Ok(None) => (),
-                Err(error) => {
-                    routed(Some(&error));
-                    return std::future::ready(Err(error)).left_future();
-                }
-            }
-        }
-
         let invocation = self.invocations.handle_invocation_with_handler(
             None,
             None,
@@ -5048,17 +5098,15 @@ impl Engine {
             Some(routed),
         );
         // Adapt the existing future without an extra async frame for its arguments.
-        invocation
-            .map(|result| match result {
-                Ok(result) => result,
-                Err(err) => Err(ErrorBody {
-                    code: "invocation_error".into(),
-                    message: err.to_string(),
-                    stacktrace: None,
-                    details: None,
-                }),
-            })
-            .right_future()
+        invocation.map(|result| match result {
+            Ok(result) => result,
+            Err(err) => Err(ErrorBody {
+                code: "invocation_error".into(),
+                message: err.to_string(),
+                stacktrace: None,
+                details: None,
+            }),
+        })
     }
 
     /// Admission uses the same permission as the subsequent worker announcement,

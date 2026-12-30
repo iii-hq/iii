@@ -1787,11 +1787,12 @@ For a delivery whose FX decision depends on the selected registration, `invokefu
 registration's `publication_id`. The SDK checks it before running a hook or handler. If A was
 selected and the worker has since replaced A with B, the SDK returns `FX_DENIED` without running B.
 A fresh call is checked against B normally. The engine sends such a call only after the registration
-outcome: a call that comes before waits up to 2 seconds for it, and then fails with `FX_DENIED`.
-Callers do not select the publication, and the UUID does not grant permission. A restricted call
-also requires `fx.context.v1` to preserve the limit on subsequent hops. A target that cannot provide
-the required guarantee does not receive that call. Ordinary legacy calls keep their wire shape; the
-Browser does not advertise these FX capabilities.
+outcome: a call that comes before waits for it. When the function registers again meanwhile, the
+call waits for the new outcome. After 2 seconds in all, it fails with `FX_DENIED`. Callers do not
+select the publication, and the UUID does not grant permission. A restricted call also requires
+`fx.context.v1` to preserve the limit on subsequent hops. A target that cannot provide the required
+guarantee does not receive that call. Ordinary legacy calls keep their wire shape; the Browser does
+not advertise these FX capabilities.
 
 ### Inspect calls without running them
 
