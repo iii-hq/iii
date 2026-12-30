@@ -2,7 +2,7 @@ name: License Header Check
 
 on:
   push:
-    branches: [main, feat/effects]
+    branches: [main]
     paths-ignore:
       - 'docs/**'
       - 'skills/**'
@@ -11,7 +11,7 @@ on:
       - '**/*.mdx'
       - '.cursor/**'
   pull_request:
-    branches: [main, feat/effects]
+    branches: [main]
     paths-ignore:
       - 'docs/**'
       - 'skills/**'

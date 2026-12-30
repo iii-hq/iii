@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, feat/effects]
+    branches: [main]
     paths-ignore:
       - "docs/**"
       - "skills/**"
@@ -12,7 +12,7 @@ on:
       - "**/*.mdx"
       - ".cursor/**"
   pull_request:
-    branches: [main, feat/effects]
+    branches: [main]
     paths-ignore:
       - "docs/**"
       - "skills/**"
@@ -443,9 +443,8 @@ jobs:
       # Before the workers checkout, so its files are not in the cache key.
       - uses: Swatinem/rust-cache@v2
         with:
-          # As every cache above, a pull request does not save. main has no cache of this job yet, so
-          # feat/effects saves it too.
-          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/effects' }}
+          # As every cache above, a pull request does not save.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           key: fx-generate-e2e-linux
 
       - uses: actions/checkout@v4
