@@ -783,8 +783,9 @@ pub struct Engine {
     handovers: Arc<DashMap<(String, String), handover::Handover>>,
     /// The handovers that moved their name, so that a lost answer can be told apart.
     completed_handovers: Arc<dashmap::DashSet<String>>,
-    /// The connections a handover replaced: one that reconnects is replaced still.
-    replaced_workers: Arc<std::sync::Mutex<std::collections::VecDeque<Uuid>>>,
+    /// The connections a handover replaced, with their reattach tokens: one that reconnects is
+    /// replaced still.
+    replaced_workers: Arc<std::sync::Mutex<std::collections::VecDeque<(Uuid, Uuid)>>>,
     /// Namespace resolution state per WS connection, seeded by
     /// `begin_namespace_resolution` when the connection is accepted and dropped
     /// by `cleanup_worker`. A connection with no entry here (in-process
@@ -4678,12 +4679,15 @@ impl Engine {
                     return Ok(());
                 }
                 // A replaced worker stays one across its connections. Ids are public, so this
-                // is taken on its word: claiming it only costs the claimant its name.
+                // is taken on its word: claiming it only costs the claimant its name. Its next
+                // connection is one too only when this one had the token.
                 if self.was_replaced(&prev) {
                     worker
                         .replaced
                         .store(true, std::sync::atomic::Ordering::SeqCst);
-                    self.remember_replaced(worker.id);
+                    if self.is_token_of_replaced(&prev, reattach_token.as_deref()) {
+                        self.remember_replaced(worker);
+                    }
                 }
                 let Some(old) = self.worker_registry.get_worker(&prev) else {
                     // The previous connection is already torn down; its

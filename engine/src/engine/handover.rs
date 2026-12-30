@@ -336,19 +336,34 @@ impl Engine {
 
     /// Whether the connection `worker_id` had its name taken by a replacement.
     pub(super) fn was_replaced(&self, worker_id: &Uuid) -> bool {
-        self.replaced().contains(worker_id)
+        self.replaced().iter().any(|(id, _)| id == worker_id)
     }
 
-    /// Ids of replaced connections, the oldest forgotten: nothing says a worker is gone for good.
-    pub(super) fn remember_replaced(&self, worker_id: Uuid) {
+    /// Whether the replaced connection `worker_id` had this reattach token: only who it was sent
+    /// to is that worker again.
+    pub(super) fn is_token_of_replaced(&self, worker_id: &Uuid, token: Option<&str>) -> bool {
+        let of_it = self
+            .replaced()
+            .iter()
+            .find(|(id, _)| id == worker_id)
+            .copied();
+        of_it.is_some_and(|(_, of_it)| token == Some(of_it.to_string().as_str()))
+    }
+
+    /// Ids of replaced connections, each once, with their reattach tokens. The oldest is
+    /// forgotten: nothing says a worker is gone for good.
+    pub(super) fn remember_replaced(&self, worker: &WorkerConnection) {
         let mut replaced = self.replaced();
+        if replaced.iter().any(|(id, _)| *id == worker.id) {
+            return;
+        }
         if replaced.len() >= REPLACED_REMEMBERED {
             replaced.pop_front();
         }
-        replaced.push_back(worker_id);
+        replaced.push_back((worker.id, worker.reattach_token));
     }
 
-    fn replaced(&self) -> std::sync::MutexGuard<'_, VecDeque<Uuid>> {
+    fn replaced(&self) -> std::sync::MutexGuard<'_, VecDeque<(Uuid, Uuid)>> {
         self.replaced_workers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -457,7 +472,7 @@ impl Engine {
             "Handing the worker name to its replacement"
         );
         previous.replaced.store(true, Ordering::SeqCst);
-        self.remember_replaced(previous.id);
+        self.remember_replaced(&previous);
         replacement.took_over.store(true, Ordering::SeqCst);
         self.worker_names_released.notify_waiters();
         self.registrations_applied(&key, &replacement).await?;

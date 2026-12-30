@@ -282,3 +282,25 @@ async fn a_call_waits_for_the_ack_and_is_checked_after_it() {
         writer.abort();
     }
 }
+
+/// A replaced worker stays one across its connections, whatever others say of themselves: ids
+/// are public, and one connection that names a replaced one again and again is one more.
+#[tokio::test]
+async fn a_stranger_does_not_make_the_engine_forget_a_replaced_worker() {
+    ensure_default_meter();
+    let engine = Engine::new();
+    let (old, _old_rx) = connect(&engine, NS).await;
+    let (other, _other_rx) = connect(&engine, NS).await;
+    engine.remember_replaced(&old);
+    assert!(engine.was_replaced(&old.id));
+    let claim = Message::Reattach {
+        previous_worker_id: old.id.to_string(),
+        reattach_token: None,
+    };
+    engine.router_msg(&other, &claim).await.unwrap();
+    assert!(engine.was_replaced(&old.id), "one claim changes nothing");
+    for _ in 0..1100 {
+        engine.router_msg(&other, &claim).await.unwrap();
+    }
+    assert!(engine.was_replaced(&old.id), "forgotten");
+}
