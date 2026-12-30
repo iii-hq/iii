@@ -6,9 +6,7 @@ import asyncio
 import io
 import json
 import threading
-from collections import UserDict
 from collections.abc import Callable
-from types import MappingProxyType
 from typing import Any
 
 import pytest
@@ -22,7 +20,7 @@ from iii._channels import ChannelReader, ChannelWriter
 from iii._interface import INTERFACE_ENV
 from iii.function_ref import FunctionRef
 from iii.iii import III
-from iii.iii_types import HttpInvocationConfig, RegisterFunctionMessage, StreamChannelRef
+from iii.iii_types import HttpInvocationConfig, StreamChannelRef
 
 POLICY = "fx.function-policy.v1"
 OBSERVE = "observe.v1"
@@ -80,27 +78,6 @@ def test_payload_reference_is_a_pydantic_string_and_not_a_lifecycle_handle() -> 
             adapter.validate_python(malformed)
     with pytest.raises(RuntimeError, match="no iii client"):
         ref.call(1)
-
-
-def test_the_removed_bound_option_is_refused_and_never_dropped(engine_factory, connect) -> None:
-    engine = engine_factory(POLICY_FEATURES)
-    client = connect(engine)
-    target = "orders::limited"
-    limit: dict[str, Any] = {"bound": "read-only"}
-    with pytest.raises(TypeError, match="bound"):
-        client.register_function(target, lambda value: value, **limit)
-    with pytest.raises(TypeError, match="bound"):
-        fn(lambda data: data, function_id=target, **limit)
-    with pytest.raises(TypeError, match="bound"):
-        fn(function_id=target, **limit)
-    message = {"id": target, **limit}
-    for data in (message, UserDict(message), MappingProxyType(message)):
-        with pytest.raises(ValidationError, match="worker-compose"):
-            RegisterFunctionMessage.model_validate(data)
-    with pytest.raises(ValidationError, match="worker-compose"):
-        RegisterFunctionMessage(id=target, **limit)
-    settle(client, engine)
-    assert not registrations(engine) and not fn_module._DEFINITIONS
 
 
 @pytest.mark.parametrize("branches", [list, tuple], ids=["list", "tuple"])

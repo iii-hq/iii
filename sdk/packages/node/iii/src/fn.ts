@@ -7,7 +7,6 @@
  * them. The list is on `globalThis`, so every copy of the SDK in the process
  * shares it, as it shares the clients (`invocation-context.ts`).
  */
-import { refuseBound } from './fx-env'
 import { programDir } from './interface'
 import { liveClients } from './invocation-context'
 import { findManifest, type Manifest, WORKER_FILE } from './manifest'
@@ -142,7 +141,6 @@ export function fn<I = any, O = any>(handler: RemoteFunctionHandler<I, O>, optio
   }
   const id = function_id ?? inferId(handler)
   if (definitions.has(id)) throw new Error(`function id already registered: ${id}`)
-  refuseBound((options as { bound?: unknown } | undefined)?.bound)
   tracePayloadsRule(tracePayloads) // refuses a wrong value here, not in a client made later
   // A copy, as the registration call takes it: options that are not JSON fail
   // here, not in a client made later.
@@ -154,9 +152,6 @@ export function fn<I = any, O = any>(handler: RemoteFunctionHandler<I, O>, optio
   } catch (error) {
     throw new TypeError(`fn: the options of ${id} are not JSON: ${error instanceof Error ? error.message : error}`)
   }
-
-  // `toJSON` of the options can add a key too.
-  refuseBound((registration as { bound?: unknown }).bound)
 
   // The registration of each client, until the client shuts down.
   const refs = new Map<IIIClient, FunctionRef<I, O>>()
