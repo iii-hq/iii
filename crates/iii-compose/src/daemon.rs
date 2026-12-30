@@ -8847,6 +8847,48 @@ containers:
         Box::pin(crate::state::TEST_PACKAGE_CACHE.scope(cache, calls)).await;
     }
 
+    /// An update of `web` fails in its build, and a person puts the file and the lock back. `web`
+    /// still runs that version: an `up` restarts nothing, and brings its files back to it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_up_after_an_update_taken_back_puts_the_package_files_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let cache = tempfile::tempdir().unwrap();
+        let calls = async {
+            let (server, path, daemon, _) = running_package_project(&root, &["web"]).await;
+            let calls = async {
+                let web = pid_of(&root, "web");
+                let files = [path.clone(), crate::lockfile::lock_path(&path)];
+                let before = files.clone().map(|file| std::fs::read(file).unwrap());
+                std::fs::write(root.join("fail-web"), "").unwrap();
+                let failed = operate(&daemon, &path, "update web", "0.2.0")
+                    .await
+                    .unwrap();
+                assert_eq!(failed["status"], "failed", "{failed}");
+                std::fs::remove_file(root.join("fail-web")).unwrap();
+                for (file, text) in files.iter().zip(before) {
+                    std::fs::write(file, text).unwrap();
+                }
+
+                let up = operate(&daemon, &path, "up", "0.1.0").await.unwrap();
+                assert_eq!(up["status"], "ok", "{up}");
+                assert_eq!(pid_of(&root, "web"), web);
+                let packages = crate::registry::read_project_packages(&root).unwrap();
+                assert_eq!(packages.unwrap().containers["web"].version, "0.1.0");
+                let manifest = root.join(".iii/workers/web/iii.worker.yaml");
+                let manifest = std::fs::read_to_string(manifest).unwrap();
+                assert!(manifest.contains("# 0.1.0"), "{manifest}");
+            };
+            crate::registry::TEST_REGISTRY
+                .scope(server.uri(), calls)
+                .await;
+            daemon.shutdown().await;
+        };
+        let cache = cache.path().to_path_buf();
+        Box::pin(crate::state::TEST_PACKAGE_CACHE.scope(cache, calls)).await;
+    }
+
     /// The `scripts` of the bundle `web` leave the file, or its `build` gets one for a VM beside a
     /// `run` on the host. An update to the version that runs cannot start `web` from either, says
     /// so, and leaves `web` running.

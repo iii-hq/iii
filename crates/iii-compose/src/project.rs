@@ -1683,8 +1683,9 @@ impl Project {
     /// The running workers that a call which reads `file` and restarts `restart` leaves alone:
     /// nothing of theirs changes before a restart. Their files in `.iii/workers/`, their entry in
     /// `.packages.json`, and their declaration here stay as they are, together. One that runs what
-    /// `file` says is one of them: its files stay also when `.packages.json` lost its entry. A VM
-    /// that goes down with a restarted adapter is not.
+    /// `file` says is one of them only when `.packages.json` lost its entry: else its files follow
+    /// the lock, as after a failed update that a person took back. A VM that goes down with a
+    /// restarted adapter is not.
     pub(crate) async fn left_alone(
         &self,
         file: &ComposeFile,
@@ -1707,8 +1708,14 @@ impl Project {
             let container = held.containers.get(key);
             !container.is_some_and(|held_one| crate::sandbox::migration_due(&held, held_one))
         };
-        let left = |key: &&String| {
-            !file.containers.contains_key(*key) || (!vms.contains(key) && startable(key))
+        let packages = crate::registry::read_project_packages(&file.base_dir);
+        let packages = packages.ok().flatten().unwrap_or_default().containers;
+        let left = |key: &&String| match file.containers.get(*key) {
+            None => true,
+            Some(after) => {
+                let same = started(&inner.state, key).is_some_and(|ran| edit::same(ran, after));
+                !(same && packages.contains_key(*key)) && !vms.contains(key) && startable(key)
+            }
         };
         let running = inner.children.keys().filter(|key| runs(inner, key));
         let running = running.filter(|key| !restart.contains(key));
