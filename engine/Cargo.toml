@@ -143,7 +143,7 @@ indexmap = { version = "2", features = ["serde"] }
 redis = { version = "1.0.1", features = ["tokio-comp", "connection-manager"] }
 async-trait = "0.1.89"
 once_cell = "1.21.3"
-# R6 effect policy: the call summary and grades the namespace graph reads.
+# Effect policy: the call summary and grades the namespace graph reads.
 iii-fx-policy = { path = "../crates/iii-fx-policy" }
 inventory = "0.3"
 base64 = "0.22.1"

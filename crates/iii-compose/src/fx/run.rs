@@ -207,7 +207,7 @@ pub struct Step {
     /// call, or nobody knows.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub after_second: Option<RanLines>,
-    /// The calls of the target to a function that no worker registered (R3): for the
+    /// The calls of the target to a function that no worker registered: for the
     /// warning of the seal, not for the list.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub engine: Vec<EngineCall>,

@@ -1,4 +1,4 @@
-# R7 task 8: the release proof project (iii fx, sealed workers).
+# The release proof project (iii fx, sealed workers).
 #
 # The driver (driver/fxproof.py) copies this folder to /srv/fxproof/project on a disposable
 # GitHub-hosted runner. Every path, address and port below is a fixed constant of the driver,
@@ -120,7 +120,8 @@ containers:
   # <<< fxslow
   # >>> state
   # Case C15 only, with the state_version input: an exact `state` test version (X.Y.Z-fx.N).
-  # 0.23.6-fx.1 is built with iii-sdk 0.27.1-alpha.1, before R6 and R7. Without it: gated.
+  # 0.23.6-fx.1 is built with iii-sdk 0.27.1-alpha.1, before the effect policy and sealed workers.
+  # Without it: gated.
   # The RW folder grant: Compose has no `mounts` key. The package's interface.json claims
   # read/write/delete of the folder at `adapter.config.file_path`; the value set here is an
   # operator value, so the seal gets one writable directory mount for data/state.

@@ -409,7 +409,7 @@ fn an_arm_holds_the_override_only_when_there_is_one_and_never_shows_it() {
     assert_eq!(value, arm["config_override"]);
 }
 
-/// R7 task 6: what a sealed guest keeps of the `III_*` names of its request env, and the address
+/// What a sealed guest keeps of the `III_*` names of its request env, and the address
 /// at which it reaches the host's loopback. Both sides of the wire pin these literals.
 #[test]
 fn sealed_guest_env_and_gateway_constants_are_pinned() {

@@ -369,7 +369,7 @@ impl Vm {
     }
 
     /// Reads a file through the stream of `sandbox::fs::read`, bound to the
-    /// client of the check (R9): the handler's own client is another engine's.
+    /// client of the check: the handler's own client is another engine's.
     pub async fn read(&self, stack: &Stack, path: &str) -> Result<Vec<u8>, FxError> {
         let failed = |error: &dyn std::fmt::Display| {
             sandbox_error(format!(
@@ -397,7 +397,7 @@ impl Vm {
             .map_err(|error| failed(&error))
     }
 
-    /// R11: the tools of the scripts are in the image.
+    /// The tools of the scripts are in the image.
     pub async fn check_tools(&self, stack: &Stack, image: &str) -> Result<(), FxError> {
         let done = self.exec(stack, TOOLS, SHORT).await?;
         if done.ok() {

@@ -4,7 +4,7 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
-//! iii fx (F26): a worker with `fx.tiers` whose SDK does not read `III_FX` registers without
+//! iii fx: a worker with `fx.tiers` whose SDK does not read `III_FX` registers without
 //! them. Compose stops it with `FX_TIERS_NOT_APPLIED` and starts it again for no `restart:`
 //! policy. The engine here is a fake: it lists the worker while its process runs, and its
 //! `engine::workers::info` shows the `fx` that the SDK of the worker would send.
@@ -200,7 +200,7 @@ fn alive(pid: &Path) -> Option<u32> {
         .filter(|pid| crate::process::is_running(*pid))
 }
 
-/// The rule of soak test S2 for `api`, as `compose::status` showed it: no clean `stopped` on
+/// The rule of a sealed exit for `api`, as `compose::status` showed it: no clean `stopped` on
 /// the way, and one final `failed` with `FX_TIERS_NOT_APPLIED`.
 fn assert_fails_once_with_the_code(seen: &super::sealed_tests::Seen) {
     let states = &seen["api"];

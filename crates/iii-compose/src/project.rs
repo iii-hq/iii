@@ -3837,7 +3837,7 @@ mod sealed_tests {
         }
     }
 
-    /// iii fx (smoke case 46): a sealed workload that exits by itself with code 3, after its
+    /// iii fx: a sealed workload that exits by itself with code 3, after its
     /// evidence reached the engine, fails with its own code and end, not `FX_SEAL_LOST`.
     #[tokio::test]
     async fn a_sealed_workload_that_exits_by_itself_shows_its_own_code() {
@@ -3940,7 +3940,7 @@ mod sealed_tests {
             .is_some_and(|at| at + 1 == states.len())
     }
 
-    /// Soak test S2: a sealed workload that exits with code 3 shows `failed` with its code to
+    /// A sealed workload that exits with code 3 shows `failed` with its code to
     /// every `compose::status` reader, never a clean `stopped` first. `web`, which starts after
     /// it, shows `stopped` once.
     #[tokio::test]
@@ -4245,7 +4245,7 @@ mod sealed_tests {
         assert_eq!(shown, [None, None]);
     }
 
-    /// iii fx (owner decision B): `compose::status` shows why a live sealed run in a jail is
+    /// iii fx: `compose::status` shows why a live sealed run in a jail is
     /// not in a VM, as the adapter said when the run became ready. An unsealed worker has none,
     /// and a sealed one has none once its run ended.
     #[tokio::test]
@@ -4481,7 +4481,7 @@ mod sealed_tests {
         );
     }
 
-    /// F5, smoke case 58: `compose::up` of a file that changes a sealed worker revokes its live
+    /// `compose::up` of a file that changes a sealed worker revokes its live
     /// run as reconfigured, stops it, and starts a new sealed run from the new declaration, with
     /// every check of a start: here the engine is not Compose's, so the new start is refused,
     /// the worker stays failed, and, as it is required, the `up` fails. The same `up` does not
@@ -5400,7 +5400,7 @@ mod adapter_restart_tests {
         fixture.project.shutdown().await;
     }
 
-    /// F5: a `compose::up` of the adapter whose declaration changed restarts it, and boots its
+    /// A `compose::up` of the adapter whose declaration changed restarts it, and boots its
     /// VMs again on it, though they start after it. The worker that did not change keeps running.
     #[tokio::test]
     async fn an_up_of_one_container_that_restarts_the_adapter_boots_its_vms_again() {

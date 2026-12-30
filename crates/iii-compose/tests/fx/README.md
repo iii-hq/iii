@@ -4,8 +4,8 @@ Recorded runs of the boundary test of the demo (`validate.py check <worker>`).
 `tests/fx_replay.rs` gives each run to the `Replay` driver and checks that
 `fx::check` writes the same `effects.json` and `interface.json`, byte for byte.
 `effects.json` has the bytes of the demo, with the later `not_seen` of `orders`.
-`interface.json` is in the plan format (`from` items, `build`, the wider
-`source`): see "The plan format" below.
+`interface.json` is in the current format (`from` items, `build`, the wider
+`source`): see "The current format" below.
 
 ## Files
 
@@ -18,7 +18,7 @@ One folder per worker:
 | `project.json` | The other `path://` workers of the run (what compose gives to each, and its scan), and the `interface.json` of each dependency of the target: the file of the other fixture, and for `state` the file of the registry package. |
 | `check.json` | Each type of the target with its place resolved, and the errors and warnings of the list. |
 | `effects.json` | The list that the demo wrote. |
-| `interface.json` | The interface that `fx::check` writes, in the plan format. |
+| `interface.json` | The interface that `fx::check` writes, in the current format. |
 
 No worker source is here.
 
@@ -41,9 +41,9 @@ No worker source is here.
 Each run gave the expected `interface.json` and `effects.json` before its
 dump was kept.
 
-## The plan format
+## The current format
 
-A one-off step changed the files of the demo to the plan format, with the
+A one-off step changed the files of the demo to the current format, with the
 runs as they were:
 
 - `observed.json`: `source` with the files of the source rule (the code, the
@@ -277,7 +277,7 @@ does. It also checks that the writers refuse the names that they must refuse.
 
 ## `fx::seal`
 
-`seal/` has one file per case of the seal compiler (spec section 18). Each file
+`seal/` has one file per case of the seal compiler. Each file
 gives the input (an interface, or `interface_file` of a worker in this folder,
 or `interface_text`, or `interface_state`: `absent` or `unreadable`; and
 `provenance`, `ceiling`, `env`, `config`, `grant_config` (the configuration

@@ -20,7 +20,7 @@ const (
 	FxGradeSelfDeclared FxGrade = "self-declared"
 	FxGradeDeclared     FxGrade = "declared"
 	FxGradeConfirmed    FxGrade = "confirmed"
-	// Enforced and proven are policy requirements no R6 call can earn.
+	// Enforced and proven are policy requirements no SDK call can earn.
 	FxGradeEnforced FxGrade = "enforced"
 	FxGradeProven   FxGrade = "proven"
 )

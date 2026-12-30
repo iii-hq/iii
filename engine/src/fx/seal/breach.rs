@@ -204,7 +204,7 @@ impl BreachBook {
 
     /// Writes `table` in place of the one on disk. When that fails, the table on disk is
     /// older than the memory: it is emptied in place, so the next start finds it unreadable
-    /// and breaches every worker until the operator clears it (C8).
+    /// and breaches every worker until the operator clears it.
     fn write(&self, table: &FxBreachTable) -> Result<(), String> {
         let Some(path) = self.path.get() else {
             return Ok(());

@@ -4,7 +4,7 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
-//! The seal of one sealed start (R7 task 6): the compiler's input from what Compose has for
+//! The seal of one sealed start: the compiler's input from what Compose has for
 //! the container, the compile, and every check the adapter and the operator plane need. Runs
 //! after the build and `pre_run`, which can write `interface.json`. Nothing here starts
 //! anything; a refusal leaves the container stopped.
@@ -72,7 +72,7 @@ pub fn seal_for_start(input: &StartInput<'_>) -> Result<CompiledSeal, Refusal> {
         ));
     }
     // A binary runs no code of the library; a bundle or a path worker that needs the mount
-    // cannot have it: the adapter takes one provisioned folder alone (owner decision G3).
+    // cannot have it: the adapter takes one provisioned folder alone.
     let binary = crate::vm_binary::is_binary(container);
     if !binary && !input.library.is_empty() {
         return Err(Refusal::new(

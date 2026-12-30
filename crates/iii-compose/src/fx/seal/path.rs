@@ -5,7 +5,7 @@
 // See LICENSE and PATENTS files for details.
 
 //! Paths of grants, as text with `/`: the sealed guest is POSIX on every host, and Windows
-//! builds this crate too. A path resolves as the crate `worker-paths` does (spec section 7):
+//! builds this crate too. A path resolves as the crate `worker-paths` does:
 //! an absolute path stays, `~` and `~/…` start at `HOME`, any other starts at the compose
 //! folder. The guest path of a grant is its host path, so the worker finds it where it looks.
 

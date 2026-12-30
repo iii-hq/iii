@@ -15,7 +15,7 @@ const effects: RegisterFunctionEffects = {
 
 export const message: Pick<RegisterFunctionMessage, 'id' | 'effects'> = { id: 'notes::save', effects }
 
-// The grade that the pipeline writes for a worker that it did not check (R5),
+// The grade that the pipeline writes for a worker that it did not check,
 // and the grade below a ceiling of `self-declared` (iii compose).
 export const selfDeclared: RegisterFunctionEffects = { list: [], grade: 'self-declared' }
 

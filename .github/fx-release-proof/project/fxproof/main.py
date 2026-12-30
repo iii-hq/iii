@@ -1,4 +1,4 @@
-"""fxproof: the sealed worker of the R7 release proof (task 8).
+"""fxproof: the sealed worker of the release proof.
 
 `fxproof::allowed` and `fxproof::whoami` have a case in cases.json, so fx::check grades them
 `confirmed`; under a live seal the engine counts them `enforced`. The `denied_*` functions have
