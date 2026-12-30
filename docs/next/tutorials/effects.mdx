@@ -20,7 +20,7 @@ code—and the engine rejects any call that exceeds the caller's configured limi
 ## Before you start
 
 - iii 0.29. See [Install](../install).
-- Node 22.18 or later (runs TypeScript without a build step).
+- Node 22.18 or later.
 - For running checks and sealing workers: Linux with KVM, or a Mac with Apple Silicon. Linux without
   KVM falls back to a process-isolating jail without a VM. Both modes use `sandbox-libkrun` 0.5.4 or
   later, which iii downloads automatically. Ubuntu 24.04 and later require one `sudo` command for
@@ -145,9 +145,9 @@ is only meant to read.
 
 ## 2. Define the effects
 
-`satisfies Fx<Write<Orders>>` marks a statement as writing to the `Orders` resource. It is only a
-type, and Node removes it at runtime. Add an effect annotation to each line that touches something
-outside the code (calls to functions of other workers need no annotation):
+`satisfies Fx<Write<Orders>>` marks a statement as writing to the `Orders` resource. Add an
+effect annotation to each line that touches something outside the code (calls to functions of other
+workers need no annotation):
 
 | What your code does                | What you write on that line                                                                                                             |
 | ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |

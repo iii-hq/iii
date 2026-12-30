@@ -148,13 +148,13 @@ not know what a process does on its own.
 A law is a statement by the author about what happens when a function is called again or in another
 order:
 
-- `Idempotent`: two calls with the same payload leave the same state as one call.
-- `Commutative`: two calls leave the same state in either order.
+- `Idempotent`: any two calls with the same payload leave the same state as one call.
+- `Commutative`: any two calls leave the same state in either order.
 - `Deterministic`: the same payload always gives the same result.
 
 Unlike an effect, which describes external actions and can be checked by `fx::check`, a law is not
 tested. Grades and tiers do not use laws. Laws still help callers decide, for example, whether a
-retry is safe, but callers have only the author's word.
+retry is safe, but callers have only the author's promise.
 
 ## Where to go from here
 
