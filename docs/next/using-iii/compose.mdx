@@ -41,11 +41,38 @@ iii compose --up --namespace dev -f worker-compose.dev.yaml
 | `--take-over`           | With `--up`, start beside a running copy of the project and [take its workers over](#replacing-a-running-copy-of-a-project)                              |
 | `--leave-running <NAME>` | With `--take-over`, [do not stop this worker](#replacing-a-running-copy-of-a-project) in the running copy. Repeatable                                    |
 | `--config-function <ID>` | Ask this function for [the last word on each worker's configuration](#configuration-precedence) before writing it                                        |
+| `--no-vm`               | Run the workers that the file puts in a VM as [processes of this host](#running-without-vms)                                                              |
 | `-f, --file <PATH>`     | The compose file. Only valid with `--up`. Defaults to `./worker-compose.yaml`, the same fallback `compose::up` uses when a call names no file            |
 
 `Ctrl^C`, `SIGINT`, `SIGTERM`, and `SIGHUP` stop the daemon, its workers, and the engine it started
 with `--up`. [`compose::stop`](#stopping-the-daemon) does the same from a function call. An engine
 Compose did not start keeps running.
+
+### Running without VMs
+
+A host that can boot no VM, such as a container, starts the project with `--no-vm`:
+
+```bash
+iii compose --up --no-vm
+```
+
+Each worker that the file puts in a VM then runs as a process of that host: the `command` of its
+`iii call sandbox::start` line, or its manifest's `scripts.start` when the line names none. So does a
+bundle, and a worker with a `base_image`, that the next `up` would write into a VM. The process gets the
+`env` of its manifest too, under the variables of the container. The file and the lock stay as they are,
+and other machines go on running those workers in VMs.
+
+- The workers lose the isolation of the VM. Use it only where the host isolates the whole project.
+- Nothing is built: `iii call sandbox::build` does not run, nor does the `scripts.install` of the
+  manifest. Install the dependencies of a `path://` worker before you start the project. The programs
+  of the image, such as `node`, come from the host.
+- A bundle runs from its folder in `.iii/workers/`, which an update of the package replaces, with what
+  the bundle wrote there. Give it a path outside that folder for its data.
+- The [adapter container](#vm-workers) of the file still starts, as any other container does. It runs no
+  VM, and it needs a host that its package has a build for.
+- A worker with [`fx.sealed`](#a-sealed-worker) still needs its VM or its jail.
+- Compose reads the `iii call sandbox::start` line without running it. One that it can't read, such as a
+  line with a `$VARIABLE` of the shell, fails with `NO_VM_RUN_UNREADABLE`.
 
 ### Process names on Linux
 
@@ -245,7 +272,7 @@ Before you use it:
 - A second copy that loses the engine for more than 15 s, or is killed with `SIGKILL`, during step 1
   leaves its configuration values in place of the first copy's, in memory only. `compose::restart` of a
   worker on the first copy writes that copy's values again.
-- A worker that runs in a VM cannot run twice. Neither can any worker on an engine without
+- A worker that runs in a VM cannot run twice (with [`--no-vm`](#running-without-vms), it can). Neither can any worker on an engine without
   `engine::workers::handover`, or behind a listener whose `rbac` does not expose it. Compose says
   what it is waiting for, waits up to `startup_timeout` for the running copy to be stopped, and then
   starts.
@@ -2911,7 +2938,7 @@ with a message that starts `the request of compose::<name> is not valid:`.
 | Start and readiness | `SPAWN_FAILED`, `HOOK_SPAWN_FAILED`, `HOOK_FAILED`, `HOOK_TIMEOUT`, `STARTUP_TIMEOUT`, `HANDOVER_NOT_OPEN`, `CHILD_EXITED_BEFORE_REGISTRATION`, `WORKER_IGNORED_NAMESPACE`, `WORKER_NAME_MISMATCH`, `FUNCTIONS_IN_WRONG_NAMESPACE`, `CONTAINER_NAME_TAKEN`, `CONFIG_FETCH_FAILED`, `CONFIG_PUBLISH_FAILED`, `ENGINE_CALL_FAILED`, `PROJECT_DID_NOT_START`, `INTERFACE_STALE`, `FX_TIERS_NOT_APPLIED`                                                                                                                                                                                                                                                                                                                                                                                     |
 | Managed engine      | `ENGINE_SECTION_REQUIRES_MANAGED_START`, `ENGINE_ALREADY_OWNED`, `ENGINE_RESTART_REQUIRED`, `ENGINE_WORKER_IS_INJECTED`, `UNSUPPORTED_ENGINE_WORKER`, `INVALID_ENGINE_WORKER_CONFIG`, `INVALID_MANAGED_ENGINE_URL`, `MANAGED_ENGINE_ENDPOINT_MISMATCH`, `MANAGED_ENGINE_LISTENER_UNAVAILABLE`, `ENGINE_SPAWN_FAILED`, `ENGINE_STARTUP_TIMEOUT`, `ENGINE_EXITED`                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | Daemon and project  | `NO_COMPOSE_FILE`, `COMPOSE_FILE_AMBIGUOUS`, `WRONG_DAEMON`, `INVALID_REQUEST`, `INVALID_NAMESPACE`, `UNKNOWN_CONTAINER`, `UNKNOWN_PROJECT`, `PROJECT_RESTART_REQUIRED`, `INVALID_STATE_FILE`, `STATE_DIR_UNAVAILABLE`, `DAEMON_ALREADY_SERVING`, `DAEMON_NAMESPACE_TAKEN`, `PROJECT_BUSY`, `IO_ERROR`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| VM workers          | `VM_SCRIPTS_MISSING`, `SANDBOX_ADAPTER_NOT_DECLARED`, `SANDBOX_ADAPTER_TOO_OLD`, `SANDBOX_BUILD_UNSUPPORTED`, `SANDBOX_BINARY_UNSUPPORTED`, `SANDBOX_RUN_NOT_A_VM_WORKER`, `SANDBOX_BINARY_WITHOUT_BASE_IMAGE`, `SANDBOX_BUILD_WITHOUT_RUN`, `SANDBOX_RUN_WITHOUT_BUILD`, `SANDBOX_WORKER_MISMATCH`, `SANDBOX_UNSUPPORTED_PLATFORM`, `SANDBOX_CONTRACT_UNSUPPORTED`, `BUILD_INPUT_CHANGED`, `BUILD_FAILED`, `OPERATION_CANCELLED`                                                                                                                                                                                                                                                                                                                                                        |
+| VM workers          | `VM_SCRIPTS_MISSING`, `SANDBOX_ADAPTER_NOT_DECLARED`, `SANDBOX_ADAPTER_TOO_OLD`, `SANDBOX_BUILD_UNSUPPORTED`, `SANDBOX_BINARY_UNSUPPORTED`, `SANDBOX_RUN_NOT_A_VM_WORKER`, `SANDBOX_BINARY_WITHOUT_BASE_IMAGE`, `SANDBOX_BUILD_WITHOUT_RUN`, `SANDBOX_RUN_WITHOUT_BUILD`, `SANDBOX_WORKER_MISMATCH`, `SANDBOX_UNSUPPORTED_PLATFORM`, `NO_VM_RUN_UNREADABLE`, `SANDBOX_CONTRACT_UNSUPPORTED`, `BUILD_INPUT_CHANGED`, `BUILD_FAILED`, `OPERATION_CANCELLED`                                                                                                                                                                                                                                                                                                                                                        |
 | Sealed workers      | `FX_SEALED_NEEDS_VM`, `FX_SEALED_ADAPTER`, `FX_SEALED_RESERVED_ENV`, `FX_SEAL_NEEDS_MANAGED_ENGINE`, `FX_SEAL_ADAPTER_UNSUPPORTED`, `FX_SEAL_ADAPTER_UNAVAILABLE`, `FX_SEAL_NOT_COMPILED`, `FX_SEAL_WRITABLE_FOLDER`, `FX_SEAL_MOUNT_SET`, `FX_SEAL_LIBRARY`, `FX_SEAL_NETWORK_LIMIT`, `FX_SEAL_OPERATOR_PLANE`, `FX_SEAL_PROTECTED`, `FX_SEAL_CONFIG_REFERENCE`, `FX_SEAL_CONFIG_SHARED`, `FX_SEAL_NO_PACKAGE`, `FX_SEAL_START_REFUSED`, `FX_SEAL_RECEIPT`, `FX_SEAL_PACKAGE_CHANGED`, `FX_SEAL_LOST`, `FX_SEAL_WORKLOAD_EXITED`, `FX_SEAL_STOP_UNCONFIRMED`, `FX_SEAL_EVIDENCE_UNDELIVERED`, `FX_SEAL_CONTROL`; from the engine, unchanged: `FX_SEAL_UNAVAILABLE`, `FX_SEAL_FORBIDDEN`, `FX_SEAL_UNBOUND`, `FX_SEAL_BUSY`, `FX_SEAL_GAP`, `FX_SEAL_INVALID`, `FX_BREACH_NOT_PERSISTED` |
 | Command line        | `FILE_REQUIRES_UP`, `TAKE_OVER_REQUIRES_UP`, `TAKE_OVER_NEEDS_ENGINE`, `TAKE_OVER_NO_DAEMON`, `TAKE_OVER_FORBIDDEN`, `TAKE_OVER_FX_CHANGED`, `BUILD_CONFLICTS_WITH_SERVE_OPTIONS`, `BUILD_PLAN_STALE`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 

@@ -4265,7 +4265,7 @@ impl ProjectCopy {
     /// with `hang:` before the name, or registers and, before the others are ready, exits with
     /// `late:` or leaves the engine and goes on running with `away:`. With `background`, the shell that starts each waits beside it. `required` is what
     /// both containers are. With `tiers`, both have `fx.tiers`, and with `untiered:` before the
-    /// name, that one's process does not get them.
+    /// name, that one's process does not get them. With `vm`, the file puts both in a VM.
     fn start_failing(
         port: u16,
         namespace: &str,
@@ -4335,6 +4335,10 @@ impl ProjectCopy {
         } else {
             "on-failure"
         };
+        let beside = match failing == "background" {
+            true => " & wait",
+            false => "",
+        };
         let untiered = failing.strip_prefix("untiered:");
         let tiers = match failing == "tiers" || untiered.is_some() {
             true => "    fx: {tiers: [read-only]}\n",
@@ -4344,6 +4348,23 @@ impl ProjectCopy {
             let without = match untiered == Some(key) {
                 true => "env -u III_FX ",
                 false => "",
+            };
+            let fixture = format!("--exact take_over_fixture_worker --nocapture{beside}");
+            // With `vm`, the first runs its manifest's command and the others one of their own.
+            let scripts = match (failing == "vm", key == containers[0].0) {
+                (true, true) => format!(
+                    "      build: iii call sandbox::build worker={key}\n      \
+                     run: iii call sandbox::start worker={key}\n"
+                ),
+                (true, false) => format!(
+                    "      build: iii call sandbox::build worker={key}\n      \
+                     run: \"iii call sandbox::start worker={key} 'command={exe} {fixture}'\"\n",
+                    exe = exe.display(),
+                ),
+                _ => format!(
+                    "      run: \"{without}'{exe}' {fixture}\"\n",
+                    exe = exe.display()
+                ),
             };
             format!(
                 r#"  {key}:
@@ -4359,17 +4380,10 @@ impl ProjectCopy {
       FIXTURE_FAIL: "{failing}"
       FIXTURE_FUNCTION: "{function}"
     scripts:
-      run: "{without}'{exe}' --exact take_over_fixture_worker --nocapture{beside}"
-"#,
-                exe = exe.display(),
-                beside = if failing == "background" {
-                    " & wait"
-                } else {
-                    ""
-                },
+{scripts}"#,
             )
         };
-        project(
+        let path = project(
             dir,
             &format!(
                 "namespace: {namespace}\nrequired_default: {required}\nstartup_timeout: 30s\n\
@@ -4393,7 +4407,19 @@ impl ProjectCopy {
                         .unwrap_or_default(),
             ),
             &containers.iter().map(|(key, _)| *key).collect::<Vec<_>>(),
-        )
+        );
+        if failing == "vm" {
+            for (key, _) in containers {
+                let manifest = format!(
+                    "runtime: {{base_image: python}}\nscripts:\n  start: {} --exact \
+                     take_over_fixture_worker --nocapture\n",
+                    exe.display()
+                );
+                std::fs::write(dir.join(format!("workers/{key}/iii.worker.yaml")), manifest)
+                    .unwrap();
+            }
+        }
+        path
     }
 
     fn log(&self) -> String {
@@ -5189,9 +5215,12 @@ async fn eventually_dead(pid: i32) {
 
 /// Copy `b` takes over from `a`, then `c` from `b`, under a steady stream of calls: none fails.
 /// What was replaced is stopped, with nothing reported as a crash.
-async fn taken_over_twice(port: u16, namespace: &str) {
+async fn taken_over_twice(port: u16, namespace: &str, flags: &[&str], failing: &str) {
     let seen = Arc::new(Observed::new(port, namespace));
-    let mut a = ProjectCopy::start(port, namespace, "a", &[]);
+    let take_over = [flags, &["--take-over"]].concat();
+    let copy =
+        |name, flags| ProjectCopy::start_failing(port, namespace, name, flags, failing, true);
+    let mut a = copy("a", flags);
     seen.wait_for(&a).await;
 
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -5212,7 +5241,7 @@ async fn taken_over_twice(port: u16, namespace: &str) {
         }
     });
 
-    let mut b = ProjectCopy::start(port, namespace, "b", &["--take-over"]);
+    let mut b = copy("b", &take_over);
     seen.wait_for(&b).await;
     for key in ["api", "web"] {
         assert_eq!(seen.configuration(key).await, json!({ "copy": "b" }));
@@ -5227,7 +5256,7 @@ async fn taken_over_twice(port: u16, namespace: &str) {
     assert!(!a.log().contains("exited"), "{}", a.log());
     assert_eq!((a.starts("api").len(), a.starts("web").len()), (1, 1));
 
-    let mut c = ProjectCopy::start(port, namespace, "c", &["--take-over"]);
+    let mut c = copy("c", &take_over);
     seen.wait_for(&c).await;
     for key in ["api", "web"] {
         eventually_dead(b.starts(key)[0]).await;
@@ -5405,7 +5434,17 @@ async fn take_over_goes_on_when_the_replaced_worker_is_not_stopped() {
 async fn take_over_fails_no_call_and_a_third_copy_takes_over_in_turn() {
     isolate_state();
     let port = spawn_engine().await;
-    taken_over_twice(port, "take-over").await;
+    taken_over_twice(port, "take-over", &[], "").await;
+}
+
+/// With `--no-vm`, workers that the file puts in a VM are processes of the host, so a copy starts
+/// beside the running one and takes them over as any other. Two of one VM cannot run at once.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn take_over_fails_no_call_to_the_vm_workers_of_a_host_without_vms() {
+    isolate_state();
+    let port = spawn_engine().await;
+    taken_over_twice(port, "take-over-no-vm", &["--no-vm"], "vm").await;
 }
 
 #[cfg(unix)]
@@ -5413,7 +5452,7 @@ async fn take_over_fails_no_call_and_a_third_copy_takes_over_in_turn() {
 async fn take_over_works_on_an_rbac_listener() {
     isolate_state();
     let port = spawn_engine_listening(true, None, Some(&[])).await;
-    taken_over_twice(port, "take-over-rbac").await;
+    taken_over_twice(port, "take-over-rbac", &[], "").await;
 }
 
 /// One worker of the second copy does not start: the first is as it was, configuration included.

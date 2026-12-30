@@ -10,6 +10,7 @@
 //! another tool's file, so unknown keys are tolerated here — the opposite of
 //! the compose file's strictness.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -228,6 +229,41 @@ pub fn resolve_start(key: &str, container: &Container) -> Result<StartSpec> {
     };
 
     Ok(StartSpec::Shell(start))
+}
+
+/// The `scripts.start` of the manifest in `dir`, the worker of container `key`.
+pub(crate) fn start_command(key: &str, dir: &Path) -> Result<String> {
+    read_manifest(dir)?
+        .and_then(|manifest| manifest.start)
+        .ok_or_else(|| ComposeError::MissingStartCommand {
+            container: key.to_string(),
+            manifest: dir.join(MANIFEST_FILE),
+        })
+}
+
+/// The `env` of the manifest in `dir`, as the VM adapter reads it: without the engine's address.
+pub(crate) fn env(dir: &Path) -> Result<BTreeMap<String, String>> {
+    /// Apart from [`RawManifest`], which every worker's manifest is read with: this field is
+    /// another tool's, and checked for the workers that need it alone.
+    #[derive(Deserialize)]
+    struct ManifestEnv {
+        #[serde(default)]
+        env: Option<BTreeMap<String, String>>,
+    }
+    let path = dir.join(MANIFEST_FILE);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(source) => return Err(ComposeError::Io { path, source }),
+    };
+    let ManifestEnv { env } =
+        serde_yaml::from_str(&text).map_err(|err| ComposeError::InvalidManifest {
+            path,
+            message: err.to_string(),
+        })?;
+    let mut env = env.unwrap_or_default();
+    env.retain(|name, _| name != "III_URL" && name != "III_ENGINE_URL");
+    Ok(env)
 }
 
 /// What one container would do on `up`.

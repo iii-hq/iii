@@ -57,6 +57,15 @@ pub fn platform(container: &Container) -> Platform {
     }
 }
 
+/// [`platform`] as the file has it, which is what the lock records: `--no-vm` takes the worker
+/// out of its VM on this host alone.
+pub fn platform_in_file(container: &Container) -> Platform {
+    match container.vm_in_file {
+        Some(_) => Platform::Vm,
+        None => platform(container),
+    }
+}
+
 /// Whether `container` is a binary package. Only a lock-attached package is known to be one.
 pub fn is_binary(container: &Container) -> bool {
     matches!(container.worker, WorkerSource::Package { .. })

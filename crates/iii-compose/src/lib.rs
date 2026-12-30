@@ -219,6 +219,9 @@ pub(crate) fn host_version() -> Option<&'static str> {
 /// the other `iii` subcommands.
 pub async fn run(cli: ComposeCli) -> i32 {
     engine_update::remember_running_binary();
+    if cli.no_vm {
+        sandbox::set_no_vm();
+    }
     let command = match cli.plan() {
         Ok(command) => command,
         Err(err) => return report_error(&err),

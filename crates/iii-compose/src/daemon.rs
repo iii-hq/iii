@@ -2459,8 +2459,10 @@ impl Daemon {
         let mut declared = compose.clone();
         crate::lockfile::attach(&mut declared)?;
         let namespace = self.project_namespace(&declared);
-        // The generated adapter goes once this edit leaves no VM needing it.
-        let allow_remove = !crate::sandbox::needs(&declared, &namespace).is_empty();
+        // The generated adapter goes once this edit leaves no VM needing it, which `--no-vm`
+        // can't tell: `needs` has only the VMs of this host.
+        let allow_remove =
+            !crate::sandbox::no_vm() && !crate::sandbox::needs(&declared, &namespace).is_empty();
         let plan = self
             .prepare_for(
                 operation_id,
@@ -3027,9 +3029,9 @@ impl Daemon {
         let requested = workers.iter().map(String::as_str).collect::<BTreeSet<_>>();
         let mut before = crate::ComposeFile::parse_as_loaded(&text, path)?;
         crate::lockfile::attach(&mut before)?;
-        // The generated adapter goes once this edit leaves no VM needing it.
-        let allow_remove =
-            !crate::sandbox::needs(&before, &self.project_namespace(&before)).is_empty();
+        // As in an add.
+        let allow_remove = !crate::sandbox::no_vm()
+            && !crate::sandbox::needs(&before, &self.project_namespace(&before)).is_empty();
         let mut removal_order = removal_order(&before, &requested)?;
         for worker in &workers {
             if !before.containers.contains_key(worker) {
