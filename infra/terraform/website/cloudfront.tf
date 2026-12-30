@@ -155,6 +155,21 @@ resource "aws_cloudfront_distribution" "site" {
     }
   }
 
+  # The native-ui component library (iii-hq/workers, packages/native-ui-docs).
+  origin {
+    origin_id   = "components"
+    domain_name = var.components_origin
+
+    custom_origin_config {
+      http_port                = 80
+      https_port               = 443
+      origin_protocol_policy   = "https-only"
+      origin_ssl_protocols     = ["TLSv1.2"]
+      origin_keepalive_timeout = 5
+      origin_read_timeout      = 30
+    }
+  }
+
   # domain_name is docs.iii.dev so origin TLS SNI matches iii-dev-tls-docs at
   # ingress-nginx; the /registry* behaviors forward Host: iii.dev via
   # AllViewer, which reaches the iii-edge-proxy nginx server block for iii.dev.
@@ -280,6 +295,36 @@ resource "aws_cloudfront_distribution" "site" {
 
     cache_policy_id          = local.cache_policy_disabled_id
     origin_request_policy_id = local.origin_request_all_viewer_id
+  }
+
+  # Component library: straight to Vercel, since the app's basePath is already
+  # /components and nothing has to be rewritten. Two behaviors for the same
+  # reason as /registry. No function (it would 404 the app's paths) and no
+  # response headers policy: the app sends its own headers, and the
+  # Content-Security-Policy of /components/playground, which holds a visitor's
+  # API key, must reach the browser as the app wrote it. Vercel's CDN caches.
+  ordered_cache_behavior {
+    path_pattern           = "/components"
+    target_origin_id       = "components"
+    viewer_protocol_policy = "redirect-to-https"
+    allowed_methods        = ["GET", "HEAD", "OPTIONS"]
+    cached_methods         = ["GET", "HEAD"]
+    compress               = true
+
+    cache_policy_id          = local.cache_policy_disabled_id
+    origin_request_policy_id = local.origin_request_all_viewer_except_host_id
+  }
+
+  ordered_cache_behavior {
+    path_pattern           = "/components/*"
+    target_origin_id       = "components"
+    viewer_protocol_policy = "redirect-to-https"
+    allowed_methods        = ["GET", "HEAD", "OPTIONS"]
+    cached_methods         = ["GET", "HEAD"]
+    compress               = true
+
+    cache_policy_id          = local.cache_policy_disabled_id
+    origin_request_policy_id = local.origin_request_all_viewer_except_host_id
   }
 
   viewer_certificate {
