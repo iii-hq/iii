@@ -315,10 +315,25 @@ async fn a_stranger_does_not_make_the_engine_forget_a_replaced_worker() {
     };
     engine.router_msg(&other, &claim).await.unwrap();
     assert!(engine.was_replaced(&old.id), "one claim changes nothing");
+    assert!(!engine.was_replaced(&other.id), "without its token");
     for _ in 0..1100 {
         engine.router_msg(&other, &claim).await.unwrap();
     }
     assert!(engine.was_replaced(&old.id), "forgotten");
+
+    // The worker itself, back twice.
+    let mut last = old;
+    for _ in 0..2 {
+        engine.worker_registry.unregister_worker(&last.id);
+        let (back, _back_rx) = connect(&engine, NS).await;
+        let claim = Message::Reattach {
+            previous_worker_id: last.id.to_string(),
+            reattach_token: Some(last.reattach_token.to_string()),
+        };
+        engine.router_msg(&back, &claim).await.unwrap();
+        assert!(engine.was_replaced(&back.id), "with its token");
+        last = back;
+    }
 }
 
 /// What brings a call with limits to [`GET`], or to the queue provider.
