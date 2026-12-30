@@ -825,6 +825,83 @@ async fn only_the_same_principal_replaces_a_worker() {
     }
 }
 
+/// A handover that ended leaves no timer behind, however long it was to stay open.
+#[tokio::test]
+async fn an_ended_handover_leaves_no_task() {
+    const TIMES: usize = 200;
+    let t = engine().await;
+    let mut supervisor = connect(&t, "supervisor", true).await;
+    let old = connect(&t, "svc", true).await;
+    assert!(eventually(|| holds_name(&t, &old)).await);
+    let tasks = || {
+        tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks()
+    };
+    let before = tasks();
+    for _ in 0..TIMES {
+        // The second one renews the first.
+        opened(&mut supervisor, "svc").await;
+        let renewed = open(&mut supervisor, "svc", u64::MAX).await;
+        let id = &renewed["result"]["handover_id"];
+        let cancel = json!({ "action": "cancel", "handover_id": id });
+        let asked = supervisor.call(HANDOVER, cancel).await;
+        assert_eq!(
+            supervisor.result(asked).await["result"]["status"],
+            "cancelled"
+        );
+    }
+    assert!(
+        eventually(|| tasks() < before + TIMES / 10).await,
+        "{}",
+        tasks()
+    );
+}
+
+/// Who has `rbac` neither ends nor starts a handover of another principal's worker, and does not
+/// decide when its name moves.
+#[tokio::test]
+async fn another_principal_has_no_part_in_a_handover() {
+    let rbac = json!({ "auth_function_id": "test::auth", "expose_functions": ["match(\"*\")"] });
+    let t = spawn_engine_with(ObserversConfig::default(), Some(rbac)).await;
+    let trusted = unrestricted_listener(&t).await;
+    in_process(
+        &t.engine,
+        "test::auth",
+        |input| json!({ "context": { "user": input["query_params"]["user"] } }),
+    );
+    let mut supervisor = Client::connect(trusted, "supervisor", true).await;
+    let alice = connect_query(&t, "svc", true, "user=alice").await;
+    assert!(eventually(|| holds_name(&t, &alice)).await);
+    let id = opened(&mut supervisor, "svc").await;
+
+    let mut bob = connect_query(&t, "bob", true, "user=bob").await;
+    let refused = open(&mut bob, "svc", 60_000).await;
+    assert_eq!(refused["error"]["code"], "HANDOVER_OTHER_PRINCIPAL");
+    for action in ["ready", "cancel", "complete"] {
+        let asked = json!({ "action": action, "handover_id": id });
+        let asked = bob.call(HANDOVER, asked).await;
+        let refused = bob.result(asked).await;
+        assert_eq!(
+            refused["error"]["code"], "HANDOVER_OTHER_PRINCIPAL",
+            "{action}: {refused}"
+        );
+    }
+
+    let next = Client::open_query(t.port, "svc", "user=alice").await;
+    let next = replaces(next, "svc").await;
+    let completing = complete(&mut supervisor, &id, 0).await;
+    let done = supervisor.result(completing).await;
+    assert_eq!(
+        done["result"]["worker_id"],
+        next.worker_id.to_string(),
+        "{done}"
+    );
+    // Her own supervisor replaces her worker.
+    let mut hers = connect_query(&t, "hers", true, "user=alice").await;
+    opened(&mut hers, "svc").await;
+}
+
 /// The holder leaves once its replacement waits, and another principal takes the free name: the
 /// replacement does not get it.
 #[tokio::test]
@@ -1417,4 +1494,33 @@ async fn a_refused_function_is_listed_until_it_is_served() {
     svc.register_function("shared::run").await;
     registered(&t.engine, "default", "shared::run").await;
     assert_eq!(refused().await, Value::Null);
+}
+
+/// A replaced worker stays connected while it ends its calls. Who asks for the worker by its name
+/// gets the one that has the name.
+#[tokio::test]
+async fn a_replaced_worker_is_not_described_in_place_of_its_replacement() {
+    let t = engine().await;
+    let mut supervisor = connect(&t, "supervisor", true).await;
+    let mut first = connect(&t, "svc", true).await;
+    first.register_function("svc::run").await;
+    registered(&t.engine, "default", "svc::run").await;
+    let mut connected = vec![first];
+    for _ in 0..5 {
+        let id = opened(&mut supervisor, "svc").await;
+        let next = replacement(&t, &["svc::run"]).await;
+        let completing = complete(&mut supervisor, &id, 0).await;
+        let done = supervisor.result(completing).await;
+        assert_eq!(done["result"]["status"], "completed", "{done}");
+        let info = supervisor
+            .call("engine::workers::info", json!({ "name": "svc" }))
+            .await;
+        let info = supervisor.result(info).await;
+        assert_eq!(
+            info["result"]["worker"]["id"],
+            next.worker_id.to_string(),
+            "{info}"
+        );
+        connected.push(next);
+    }
 }
