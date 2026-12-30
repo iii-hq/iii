@@ -2891,6 +2891,7 @@ impl Daemon {
 
         // Spec 5.3: what changed package is rebuilt while it still runs. A build that fails leaves
         // the project running as it is, on its old builds: the restart below would stop it.
+        let mut built = Vec::new();
         if let Some(project) = self.loaded_project(path).await {
             let gone = compose.containers.keys();
             let gone = gone.filter(|key| !current.containers.contains_key(*key));
@@ -2923,6 +2924,7 @@ impl Daemon {
                     results.iter(),
                 ));
             }
+            built = rebuilt.built;
         }
 
         // The whole project, not just this container, and deliberately so. A
@@ -2930,7 +2932,25 @@ impl Daemon {
         // picked up once the project is dropped and re-read — and dropping it
         // while its other children run would leave them supervised by nothing.
         // `compose::restart worker=` is the surgical one; this is the safe one.
-        let plan = self.plan_restart(path, &operation_id).await?;
+        let plan = match self.plan_restart(path, &operation_id).await {
+            Ok(plan) => plan,
+            // As after a cancel of the rebuilds: the files are the new ones, and nothing restarts.
+            Err(error) => {
+                if let Some(project) = self.loaded_project(path).await {
+                    project.hold_unbuilt(&current, &builds).await;
+                }
+                return Err(match error {
+                    ComposeError::OperationCancelled { .. } if !built.is_empty() => {
+                        ComposeError::RebuildCancelled {
+                            operation_id,
+                            operation: "update".to_string(),
+                            rebuilt: built,
+                        }
+                    }
+                    error => error,
+                });
+            }
+        };
         let (down, up) = self.restart_project(path, plan, &operation_id).await?;
         finish_updated_workers(
             path,
@@ -9183,6 +9203,100 @@ containers:
         };
         let cache = cache.path().to_path_buf();
         Box::pin(crate::state::TEST_PACKAGE_CACHE.scope(cache, calls)).await;
+    }
+
+    /// The rebuild of `web` passes, then the restart is refused, as an `env_file` of `job` went
+    /// meanwhile, or it is cancelled while it fetches a package again. Nothing stops, and `web` has
+    /// its new files: a restart of it starts them.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_update_that_ends_between_its_rebuild_and_its_restart_keeps_the_new_files() {
+        for cancel in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().to_path_buf();
+            let cache = tempfile::tempdir().unwrap();
+            let cached = cache.path().to_path_buf();
+            let calls = async {
+                let (server, path, daemon, _) =
+                    running_package_project(&root, &["web", "job"]).await;
+                let calls = async {
+                    let (at, away) = (root.display(), root.join("away"));
+                    std::fs::create_dir(&away).unwrap();
+                    std::fs::write(root.join("one.env"), "").unwrap();
+                    let taken = match cancel {
+                        true => format!("{}/job-*", cached.display()),
+                        false => format!("{at}/one.env"),
+                    };
+                    let take = format!("(grep -q 0.2.0 iii.worker.yaml && mv {taken} {at}/away)");
+                    let build = format!("build: 'test ! -e {at}/fail-web");
+                    let build_and_take = build.replace("'test", &format!("'{take}; test"));
+                    edit_text(&path, &build, &build_and_take);
+                    edit_text(&path, "  job:\n", "  job:\n    env_file: [./one.env]\n");
+                    let up = operate(&daemon, &path, "up", "").await.unwrap();
+                    assert_eq!(up["status"], "ok", "{up}");
+
+                    let pids = ["web", "job"].map(|key| pid_of(&root, key));
+                    let fetched = async || {
+                        let all = server.received_requests().await.unwrap();
+                        let job = all
+                            .iter()
+                            .filter(|one| one.url.path() == "/bundle/job/0.1.0");
+                        job.count()
+                    };
+                    let before = fetched().await;
+                    let slow = wiremock::ResponseTemplate::new(200);
+                    let slow = slow.set_delay(std::time::Duration::from_secs(60));
+                    wiremock::Mock::given(wiremock::matchers::path("/bundle/job/0.1.0"))
+                        .respond_with(slow)
+                        .with_priority(1)
+                        .mount(&server)
+                        .await;
+                    let operation = daemon.operations.create(1).await;
+                    let workers = ["web@0.2.0".to_string()];
+                    let update = daemon.update(Some(&path), &workers, operation.id().to_string());
+                    let cancelled = async {
+                        while cancel && fetched().await == before {
+                            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        }
+                        if cancel {
+                            operation.cancel();
+                        }
+                    };
+                    let error = tokio::join!(update, cancelled).0.unwrap_err();
+                    if cancel {
+                        let said = error.to_string();
+                        assert!(
+                            said.contains("rebuilt and not yet restarted: web"),
+                            "{said}"
+                        );
+                    } else {
+                        assert_eq!(error.code(), "MISSING_ENV_FILE", "{error}");
+                    }
+                    assert!(pids.iter().all(|pid| crate::process::is_running(*pid)));
+
+                    let back = if cancel { &cached } else { &root };
+                    for entry in std::fs::read_dir(&away).unwrap() {
+                        let entry = entry.unwrap();
+                        std::fs::rename(entry.path(), back.join(entry.file_name())).unwrap();
+                    }
+                    let restart = operate(&daemon, &path, "restart web", "").await.unwrap();
+                    assert_eq!(restart["status"], "ok", "{restart}");
+                    assert_eq!(ran(&root).0, "0.2.0", "cancel={cancel}");
+                    assert!(crate::process::is_running(pids[1]), "job restarted too");
+                };
+                crate::registry::TEST_REGISTRY
+                    .scope(server.uri(), calls)
+                    .await;
+                daemon.shutdown().await;
+            };
+            let calls = crate::state::TEST_PACKAGE_CACHE.scope(cache.path().to_path_buf(), calls);
+            let limit = std::time::Duration::from_secs(120);
+            let ended = tokio::time::timeout(limit, Box::pin(calls)).await;
+            assert!(
+                ended.is_ok(),
+                "cancel={cancel}: the update never came to its restart"
+            );
+        }
     }
 
     /// The file names another version while a restart of the project stops its workers: that
