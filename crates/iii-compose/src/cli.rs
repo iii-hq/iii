@@ -74,8 +74,9 @@ pub struct ComposeCli {
 
     /// Start beside a running copy of this project on the same engine
     /// (another directory, machine or pod) and take its workers over without a
-    /// gap. All of them move or none does, and the running copy is asked to
-    /// stop what was replaced. With nothing running, a plain `--up`.
+    /// gap. Nothing moves until every required one is ready. Once names are
+    /// moving there is no way back. The running copy is asked to stop what was
+    /// replaced. With nothing running, a plain `--up`.
     #[arg(long, requires = "up")]
     pub take_over: bool,
 

@@ -177,8 +177,9 @@ its name back: once you stop the second copy, nobody serves that name until you 
 Until step 2 starts, the second copy takes nothing the first may still need. A worker of the first
 copy that loses its connection or restarts gets its name back as usual, and is the one replaced.
 
-If a `required` worker fails to start in step 1, nothing moves: Compose stops what it started, puts
-the workers' configuration back, and exits with an error that names the worker. A worker that is not
+If a `required` worker fails to start in step 1, or is no longer running and registered when Compose
+takes its last look before step 2, nothing moves: Compose stops what it started, puts the workers'
+configuration back, and exits with an error that names the worker. A worker that is not
 `required` and fails stays with the running copy while the others are taken over. Interrupting the
 command in step 1 also moves nothing, and so does:
 
@@ -240,6 +241,10 @@ Before you use it:
   starts.
 - On a listener with `rbac`, the auth function must return the same non-empty `context` for both
   copies.
+- On a listener whose `rbac` has `on_function_registration_function_id`, the check for a function
+  that changes worker compares the ids as the workers send them, not as the hook renames them. A
+  renamed function can change worker unnoticed, and be left with nobody serving it: do not move
+  functions between workers in a take-over there.
 
 ## The `compose::*` functions
 
@@ -267,7 +272,7 @@ iii call compose::stop    --namespace dev
 | ------------------------ | ----------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
 | `compose::up`            | `file`, `container`, `frozen`, `stderr`                                                   | An operation result; with `stderr`, its progress first.                                         |
 | `compose::down`          | `file`, `container`, `stderr`                                                             | An operation result; with `stderr`, its progress first.                                         |
-| `compose::down-alone`    | `file`, `container` (required)                                                            | An operation result. Containers that start after `container` keep running.                      |
+| `compose::down-alone`    | `file`, `container` (required)                                                            | An operation result. Containers that start after `container` keep running; no build stops.      |
 | `compose::status`        | `file`                                                                                    | Namespace, file, state directory, daemon pid, host targets, worker states.                      |
 | `compose::ps`            | `file`                                                                                    | The daemon pid and the operating-system processes of its projects.                              |
 | `compose::logs`          | `file`, `container`, `cursors`, `tail`, `stream`, `wait_ms`, `follow`, `stdout`, `stderr` | Bounded stdout/stderr entries and one cursor per worker; with streams, the lines as text.       |

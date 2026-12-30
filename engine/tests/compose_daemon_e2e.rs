@@ -3939,6 +3939,11 @@ async fn take_over_fixture_worker() {
         tokio::time::sleep(Duration::from_millis(1_500)).await;
         client.shutdown_async().await;
     }
+    // A test asks it to leave the engine and go on running.
+    while !std::path::Path::new("leave").exists() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    client.shutdown_async().await;
     std::future::pending::<()>().await;
 }
 
@@ -5451,6 +5456,133 @@ async fn take_over_leaves_a_worker_that_left_the_engine_when_it_is_not_required(
     assert_eq!(seen.configuration("api").await, json!({ "copy": "a" }));
     eventually_dead(b.starts("api")[0]).await;
     b.stop().await;
+    a.stop().await;
+    seen.client.shutdown_async().await;
+}
+
+/// Copy `a`, and copy `b` taking it over through `through`, caught between the last check of its
+/// workers and the first move: its `web`, not required, left the engine, and takes its whole
+/// `stop_timeout` to be stopped. `api`, required, is ready, and nothing has moved.
+#[cfg(unix)]
+async fn take_over_stopping_web(
+    port: u16,
+    through: u16,
+    namespace: &str,
+    seen: &Observed,
+) -> (ProjectCopy, ProjectCopy) {
+    let containers = [("web", "web"), ("api", "api")];
+    let a = ProjectCopy::start_with(port, namespace, "a", &[], "", true, &containers);
+    seen.wait_for(&a).await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = ProjectCopy::write(dir.path(), namespace, "b", "away:web", true, &containers);
+    let text = std::fs::read_to_string(&file).unwrap();
+    // `web` is the first: its shell says when it is asked to stop, and it does not.
+    let exe = format!("'{}'", std::env::current_exe().unwrap().display());
+    let text = text
+        .replacen("workers/web\n", "workers/web\n    required: false\n", 1)
+        .replacen(
+            &format!("run: \"{exe} --exact take_over_fixture_worker --nocapture\""),
+            &format!(
+                "run: \"(trap '' TERM; exec {exe} --exact take_over_fixture_worker --nocapture) \
+                 & trap 'touch ../../stopping' TERM; while :; do sleep 0.1; done\""
+            ),
+            1,
+        );
+    std::fs::write(&file, text).unwrap();
+    let b = ProjectCopy::start_file(through, "b", &["--take-over"], dir, &file);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while !b.dir.path().join("stopping").exists() {
+        assert!(tokio::time::Instant::now() < deadline, "{}", b.log());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!a.log().contains("took this one over"), "{}", a.log());
+    (a, b)
+}
+
+/// Nothing of `a` moved: it serves both workers with its own processes and configuration.
+#[cfg(unix)]
+async fn untouched(seen: &Observed, a: &ProjectCopy) {
+    for worker in ["api", "web"] {
+        let who = seen.call(&format!("{worker}::who"), json!({})).await;
+        assert_eq!(who, Ok(json!("a")), "{worker}: {}", a.log());
+        assert_eq!(seen.configuration(worker).await, json!({ "copy": "a" }));
+        assert!(alive(a.starts(worker)[0]), "{worker}: {}", a.log());
+    }
+}
+
+/// The connection drops for a moment while a worker is being given up, after the checks.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn take_over_moves_nothing_when_the_engine_drops_just_before_the_moves() {
+    isolate_state();
+    let port = spawn_engine().await;
+    let through = Proxy::to(port).await;
+    let namespace = "take-over-last-drop";
+    let seen = Observed::new(port, namespace);
+    let (mut a, mut b) = take_over_stopping_web(port, through.port, namespace, &seen).await;
+    through.cut();
+    assert!(!b.exit().await.success(), "{}", b.log());
+    assert!(b.log().contains("TAKE_OVER_ENGINE_LOST"), "{}", b.log());
+    untouched(&seen, &a).await;
+    a.stop().await;
+    seen.client.shutdown_async().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn take_over_interrupted_just_before_the_moves_leaves_the_first_copy() {
+    isolate_state();
+    let port = spawn_engine().await;
+    let namespace = "take-over-last-stop";
+    let seen = Observed::new(port, namespace);
+    let (mut a, mut b) = take_over_stopping_web(port, port, namespace, &seen).await;
+    b.stop().await;
+    untouched(&seen, &a).await;
+    a.stop().await;
+    seen.client.shutdown_async().await;
+}
+
+/// A `required` replacement that was ready leaves the engine, and goes on running, before anything
+/// moves.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn take_over_moves_nothing_when_a_replacement_leaves_just_before_the_moves() {
+    isolate_state();
+    let port = spawn_engine().await;
+    let namespace = "take-over-last-left";
+    let seen = Observed::new(port, namespace);
+    let (mut a, mut b) = take_over_stopping_web(port, port, namespace, &seen).await;
+    std::fs::write(b.dir.path().join("workers/api/leave"), "").unwrap();
+    assert!(!b.exit().await.success(), "{}", b.log());
+    untouched(&seen, &a).await;
+    a.stop().await;
+    seen.client.shutdown_async().await;
+}
+
+/// A `required` worker that the running copy has none of starts without a handover: one that died
+/// since it was ready stops the take-over all the same.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn take_over_moves_nothing_when_a_new_worker_dies_after_it_was_ready() {
+    isolate_state();
+    let port = spawn_engine().await;
+    let namespace = "take-over-new-dies";
+    let seen = Observed::new(port, namespace);
+    let mut a = ProjectCopy::start(port, namespace, "a", &[]);
+    seen.wait_for(&a).await;
+    let containers = [("api", "api"), ("web", "web"), ("extra", "extra")];
+    let flags = ["--take-over"];
+    let mut b = ProjectCopy::start_with(
+        port,
+        namespace,
+        "b",
+        &flags,
+        "late:extra",
+        true,
+        &containers,
+    );
+    assert!(!b.exit().await.success(), "{}", b.log());
+    untouched(&seen, &a).await;
     a.stop().await;
     seen.client.shutdown_async().await;
 }

@@ -3462,7 +3462,7 @@ impl Daemon {
             .await
     }
 
-    /// `down` of one container that leaves those starting after it running.
+    /// `down` of one container that leaves those starting after it running, and cancels no build.
     pub async fn down_alone(
         &self,
         file: Option<&Path>,
@@ -3483,7 +3483,13 @@ impl Daemon {
         let path = self.resolve_file(file).await?;
         let path = path.as_path();
         let gate = self.build_gate(path).await;
-        let scope = self.teardown_scope(path, container).await?;
+        // Alone, it cancels no build: the build of what starts after it goes on as that worker
+        // does, and has this one in its scope, as a dependency.
+        let only = |scope: Option<BTreeSet<String>>| match alone {
+            true => Some(BTreeSet::new()),
+            false => scope,
+        };
+        let scope = only(self.teardown_scope(path, container).await?);
         // Known resources must stop even if the operator's current YAML or lock is invalid.
         // Close admission before waiting for mutation: preparation may own a new adapter.
         let admitted = async {
@@ -3513,7 +3519,8 @@ impl Daemon {
             None => admitted.await,
         };
         // Re-read only the retained graph: a mutation ahead of down may have replaced it.
-        let _current_stopping = gate.stop(self.teardown_scope(path, container).await?).await;
+        let current = only(self.teardown_scope(path, container).await?);
+        let _current_stopping = gate.stop(current).await;
         crate::report::mutation_begin(path);
         let project = match self.loaded_project(path).await {
             Some(project) => project,
@@ -9282,6 +9289,38 @@ pub(crate) mod findings_lifecycle_tests {
                 .unwrap_err()
                 .code(),
             "OPERATION_CANCELLED"
+        );
+        drop(mutation);
+        let (web, down) = tokio::join!(web, down);
+        assert!(!web.unwrap().cancelled);
+        assert_eq!(down.unwrap().status, crate::lifecycle::OpStatus::Ok);
+    }
+
+    /// A worker stopped alone leaves what starts after it running, and building.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn down_alone_does_not_cancel_the_builds_of_what_starts_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        manifest(dir.path(), "api", "scripts: {start: run}\n");
+        manifest(dir.path(), "web", "scripts: {start: run}\n");
+        let path = compose_path(
+            dir.path(),
+            "containers:\n  api: {worker: path://./api, scripts: {build: echo built, run: echo ready}}\n  web: {worker: path://./web, start_after: [api], scripts: {build: echo built, run: echo ready}}\n",
+        );
+        let daemon = crate::daemon::Daemon::start(
+            "ws://127.0.0.1:1/ws".into(),
+            uuid::Uuid::new_v4().to_string(),
+            None,
+            crate::daemon::EnginePolicy::External,
+        );
+        let _daemon_cleanup = DaemonCleanup(Some(std::sync::Arc::clone(&daemon)));
+        let mutation = daemon.lock_mutation(&path, "compose::add", "test").await;
+        let mut web = Box::pin(daemon.build(Some(&path), Some("web"), "queued-web".into()));
+        assert!(futures::poll!(web.as_mut()).is_pending());
+        let mut down = Box::pin(daemon.down_alone(Some(&path), "api", "down".into()));
+        assert!(futures::poll!(down.as_mut()).is_pending());
+        assert!(
+            futures::poll!(web.as_mut()).is_pending(),
+            "the build of a dependent was cancelled"
         );
         drop(mutation);
         let (web, down) = tokio::join!(web, down);

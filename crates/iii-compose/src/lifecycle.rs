@@ -725,38 +725,37 @@ async fn up_scoped(
     // The project as the running copy names it: its own compose file.
     let mut peer_file = None;
     if ctx.take_over.is_some() {
-        let mut not_ready = Vec::new();
-        let conflicts = conflicts(
+        // On the heap: this function's own state is near what a test thread's stack holds.
+        let verdict = Box::pin(before_moving(
             ctx,
             children,
+            records,
             &started,
-            &take_over,
+            &mut take_over,
+            &mut results,
             &mut peer_file,
-            &mut not_ready,
-        );
-        let conflicts = match shutdown.clone() {
-            Some(signal) => signal.run(conflicts).await,
-            None => Some(conflicts.await),
-        };
-        // Ended before the last look: nothing drops the connection from here.
+            &mut not_required_failures,
+            shutdown.clone(),
+            &operation_id,
+        ))
+        .await;
+        // The watch ends here, past the last look: nothing drops the connection from now on.
         ctx.engine.disarm_watch();
         let lost =
             ctx.engine.is_lost() || (ctx.engine.holds_handover() && !ctx.engine.is_connected());
         if lost {
             ctx.engine.drop_lost().await;
         }
-        let (error, interrupted) = match conflicts {
-            Some(Some((key, error))) if !lost => (Some((key, error)), false),
-            Some(None) if !lost => (None, false),
-            _ => (None, true),
-        };
-        if let Some((key, error)) = &error {
-            report::failed(key, error.code(), &error.to_string());
-            if let Some(result) = results.iter_mut().find(|result| &result.container == key) {
-                result.error = Some(OpError::from(error));
+        // Lost or asked to stop, whatever the checks said.
+        let stop = lost || shutdown.as_ref().is_some_and(|signal| signal.requested());
+        let verdict = verdict.filter(|_| !stop);
+        if !matches!(verdict, Some(None)) {
+            if let Some(Some((key, error))) = &verdict {
+                report::failed(key, error.code(), &error.to_string());
+                if let Some(result) = results.iter_mut().find(|result| &result.container == key) {
+                    result.error = Some(OpError::from(error));
+                }
             }
-        }
-        if error.is_some() || interrupted {
             report::plan_done();
             rollback(
                 ctx,
@@ -768,7 +767,7 @@ async fn up_scoped(
                 &operation_id,
             )
             .await;
-            let Some((_, error)) = error else {
+            let Some(Some((_, error))) = verdict else {
                 return engine_lost(ctx, operation_id, results, began);
             };
             report::summary_failed("up", error.code(), began.elapsed());
@@ -779,20 +778,6 @@ async fn up_scoped(
                 containers: results,
                 primary_error: Some(OpError::from(&error)),
             });
-        }
-        if !not_ready.is_empty() {
-            not_required_failures.extend(not_ready.iter().map(|(key, _)| key.clone()));
-            // On the heap: this function's own state is near what a test thread's stack holds.
-            let left = leave_with_the_running_copy(
-                ctx,
-                children,
-                records,
-                &mut take_over,
-                &mut results,
-                not_ready,
-                &operation_id,
-            );
-            Box::pin(left).await;
         }
     }
 
@@ -839,6 +824,86 @@ async fn up_scoped(
         containers: results,
         primary_error: incomplete.as_ref().map(OpError::from),
     })
+}
+
+/// All of a take-over between the new workers' start and the first name to move: compares the two
+/// copies, gives up on the workers that are not `required` and not ready, and takes one last look
+/// at the rest. Answers why nothing may move, if anything; `None` when `shutdown` cut it short.
+#[allow(clippy::too_many_arguments)]
+async fn before_moving(
+    ctx: &LifecycleCtx<'_>,
+    children: &mut Children,
+    records: &mut BTreeMap<String, ChildRecord>,
+    started: &[String],
+    take_over: &mut TakeOver,
+    results: &mut [ContainerResult],
+    peer_file: &mut Option<String>,
+    not_required_failures: &mut Vec<String>,
+    shutdown: Option<crate::shutdown::ShutdownSignal>,
+    operation_id: &str,
+) -> Option<Option<(String, ComposeError)>> {
+    let mut not_ready = Vec::new();
+    let conflicts = conflicts(ctx, children, started, take_over, peer_file, &mut not_ready);
+    let conflict = match shutdown.clone() {
+        Some(signal) => signal.run(conflicts).await?,
+        None => conflicts.await,
+    };
+    if conflict.is_some() {
+        return Some(conflict);
+    }
+    if !not_ready.is_empty() {
+        not_required_failures.extend(not_ready.iter().map(|(key, _)| key.clone()));
+        leave_with_the_running_copy(
+            ctx,
+            children,
+            records,
+            take_over,
+            results,
+            not_ready,
+            operation_id,
+        )
+        .await;
+    }
+    if !ctx.engine.holds_handover() {
+        return Some(None);
+    }
+    let look = last_look(ctx, children, started, take_over);
+    match shutdown {
+        Some(signal) => signal.run(look).await,
+        None => Some(look.await),
+    }
+}
+
+/// The last look before the first name moves, after everything that can take long: the first
+/// `required` worker of the new copy, held or not, that is no longer alive and ready.
+async fn last_look(
+    ctx: &LifecycleCtx<'_>,
+    children: &Children,
+    started: &[String],
+    take_over: &TakeOver,
+) -> Option<(String, ComposeError)> {
+    for key in started.iter().filter(|key| is_required(ctx.file, key)) {
+        let Some(child) = children.get(key) else {
+            continue;
+        };
+        let (wait, logs) = (ctx.file.stop_timeout, ctx.logs.dir());
+        let ready = match take_over.held.get(key) {
+            Some(handover) => ctx
+                .engine
+                .handover_ready(&handover.id, key, child, wait, logs)
+                .await
+                .map(drop),
+            None => {
+                ctx.engine
+                    .still_ready(ctx.project_namespace, key, child, wait, logs)
+                    .await
+            }
+        };
+        if let Err(error) = ready {
+            return Some((key.clone(), error));
+        }
+    }
+    None
 }
 
 /// Gives up on each worker of the new copy that is `not_ready`, and not `required`: its name stays
@@ -1018,25 +1083,6 @@ async fn conflicts(
                 from,
                 to: key.clone(),
             };
-            return Some((key.clone(), error));
-        }
-    }
-    // The first ones looked at may have died while the others were.
-    for (key, handover) in &take_over.held {
-        if let Some(child) = children.get(key)
-            && is_required(ctx.file, key)
-            && matches!(child.poll(), Outcome::Exited(_))
-            && let Err(error) = ctx
-                .engine
-                .handover_ready(
-                    &handover.id,
-                    key,
-                    child,
-                    ctx.file.stop_timeout,
-                    ctx.logs.dir(),
-                )
-                .await
-        {
             return Some((key.clone(), error));
         }
     }
@@ -2732,6 +2778,12 @@ async fn complete_take_over(
                 }
                 StartAttempt::Failed(error) => {
                     record_start_failure(ctx, records, key, &error);
+                    if let Some(result) = results.iter_mut().find(|result| &result.container == key)
+                    {
+                        result.state = ChildStatus::Failed;
+                        result.changed = false;
+                        result.error = Some(OpError::from(&error));
+                    }
                     left.push(key.clone());
                 }
                 StartAttempt::Interrupted => {}
@@ -4006,6 +4058,94 @@ mod start_first_tests {
         api.project.shutdown().await;
         assert_eq!(error.code, "CONFIG_FETCH_FAILED", "{error:?}");
         assert!(!api.dir.path().join("starts").exists(), "nothing started");
+    }
+
+    /// A name the engine lost while the others moved, whose worker then does not start again, is
+    /// a failed container as any other left behind.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_worker_that_cannot_be_started_again_after_a_take_over_is_reported_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        for key in ["a", "b"] {
+            std::fs::create_dir_all(dir.path().join("workers").join(key)).unwrap();
+            std::fs::write(
+                dir.path().join(format!("workers/{key}/iii.worker.yaml")),
+                format!("name: {key}\n"),
+            )
+            .unwrap();
+        }
+        let path = dir.path().join("worker-compose.yaml");
+        let started = dir.path().join("started");
+        // `a` runs once: started again, it exits.
+        std::fs::write(
+            &path,
+            format!(
+                "startup_timeout: 3s\nstop_timeout: 500ms\ncontainers:\n  a:\n    worker: path://./workers/a\n    scripts:\n      run: 'test ! -e {once} && touch {once} && exec sleep 60'\n  b:\n    worker: path://./workers/b\n    start_after: [a]\n    scripts:\n      run: 'exec sleep 60'\n",
+                once = started.display()
+            ),
+        )
+        .unwrap();
+        let file = ComposeFile::load(&path).unwrap();
+
+        // `a` moves; `b`'s handover is forgotten, and by then nobody holds `a`.
+        let forgotten = Arc::new(AtomicBool::new(false));
+        let lost = forgotten.clone();
+        let completed = std::sync::atomic::AtomicUsize::new(0);
+        let (url, _called) = fake_engine_url(move |function, data| match function {
+            "engine::workers::list" => {
+                let names: &[&str] = match lost.load(Ordering::SeqCst) {
+                    true => &["b"],
+                    false => &["a", "b"],
+                };
+                let workers: Vec<_> = names
+                    .iter()
+                    .map(|name| serde_json::json!({ "name": name, "namespace": "shop" }))
+                    .collect();
+                answered(serde_json::json!({ "workers": workers }))
+            }
+            "engine::functions::list" => answered(serde_json::json!({ "functions": [] })),
+            "engine::workers::handover" => match data["action"].as_str() {
+                Some("complete") if completed.fetch_add(1, Ordering::SeqCst) == 1 => {
+                    lost.store(true, Ordering::SeqCst);
+                    failure("HANDOVER_NOT_FOUND")
+                }
+                Some("cancel") => failure("HANDOVER_NOT_FOUND"),
+                _ => answered(serde_json::json!({ "handover_id": "one" })),
+            },
+            "compose::list" => answered(serde_json::json!({ "projects": [] })),
+            "configuration::get" => failure("NOT_FOUND"),
+            "configuration::set" => answered(serde_json::json!({})),
+            "configuration::migration-capabilities" => {
+                answered(serde_json::json!({ "source_priority_archive_revision": 1 }))
+            }
+            "configuration::migrate" => answered(serde_json::json!({ "action": "missing" })),
+            _ => not_found(),
+        })
+        .await;
+        let engine = Arc::new(crate::engine::EngineClient::connect(&url, "t", "shop"));
+        while !engine.is_connected() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        // As the take-over of the daemon's name does.
+        engine.mark_handover();
+        let project = crate::project::Project::open(
+            &format!("take-over-again-{}", uuid::Uuid::new_v4()),
+            "shop".into(),
+            file,
+            engine,
+            url,
+        )
+        .await
+        .unwrap();
+        let shutdown = crate::shutdown::ShutdownController::default();
+        let up = project
+            .take_over_until_shutdown("take".into(), shutdown.signal(), &Default::default())
+            .await
+            .expect("it is not interrupted");
+        project.shutdown().await;
+        let a = up.containers.iter().find(|result| result.container == "a");
+        let a = a.expect("a has a result");
+        assert_eq!(a.state, crate::state::ChildStatus::Failed, "{up:?}");
+        assert!(a.error.is_some(), "{up:?}");
     }
 
     /// With nothing started, a handover that cannot be given up is no reason to stop the worker.

@@ -318,12 +318,21 @@ impl EngineClient {
         let since = self
             .successor_since
             .load(std::sync::atomic::Ordering::SeqCst);
-        let workers = self.worker_entries_now().await.ok()?;
-        Some(workers.iter().any(|worker| {
-            worker["name"] == container
-                && worker["namespace"] == namespace
-                && worker["connected_at_ms"].as_u64().unwrap_or_default() > since
-        }))
+        let listed = async || {
+            let workers = self.worker_entries_now().await.ok()?;
+            Some(workers.iter().any(|worker| {
+                worker["name"] == container
+                    && worker["namespace"] == namespace
+                    && worker["connected_at_ms"].as_u64().unwrap_or_default() > since
+            }))
+        };
+        if !listed().await? {
+            return Some(false);
+        }
+        // Looked at twice, apart: a process that has just exited may still be listed, and one of
+        // this copy's that came back is later than the successor too.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        listed().await
     }
 
     fn taken(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeSet<(String, String)>> {
@@ -431,8 +440,9 @@ impl EngineClient {
         Ok(copy.unwrap_or_default())
     }
 
-    /// Whether the daemon here runs projects and none is a copy of `file`'s: its name is not one
-    /// to take over. `false` when it does not say.
+    /// Whether the daemon here has projects and runs no copy of `file`'s: none is listed, or the
+    /// one that is was stopped while another project runs. Its name is not one to take over.
+    /// `false` when it does not say.
     pub(crate) async fn runs_only_other_projects(
         &self,
         namespace: &str,
@@ -446,10 +456,16 @@ impl EngineClient {
             )
             .await;
         listed.is_ok_and(|listed| {
-            listed["projects"]
-                .as_array()
-                .is_some_and(|projects| !projects.is_empty())
-                && running_copy(&listed, namespace, file).is_none()
+            let Some(projects) = listed["projects"].as_array() else {
+                return false;
+            };
+            match running_copy(&listed, namespace, file) {
+                None => !projects.is_empty(),
+                Some(copy) => {
+                    !runs_any(copy, |key| file.containers.contains_key(key))
+                        && projects.iter().any(|project| runs_any(project, |_| true))
+                }
+            }
         })
     }
 
@@ -1058,6 +1074,38 @@ impl EngineClient {
         })
     }
 
+    /// Whether `child`, started without a handover and ready since, still is: running, and
+    /// registered, or back within `wait`.
+    pub(crate) async fn still_ready(
+        &self,
+        namespace: &str,
+        container: &str,
+        child: &Child,
+        wait: Duration,
+        log_dir: &std::path::Path,
+    ) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            if let crate::process::Outcome::Exited(status) = child.poll() {
+                return Err(ComposeError::ChildExitedBeforeReady {
+                    container: container.to_string(),
+                    code: status.code().unwrap_or(-1),
+                    tail: log_tail(log_dir, container),
+                });
+            }
+            if self.is_registered(namespace, container).await? {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(ComposeError::ReadinessTimeout {
+                    container: container.to_string(),
+                    seconds: wait.as_secs(),
+                });
+            }
+            tokio::time::sleep(READINESS_POLL_INTERVAL).await;
+        }
+    }
+
     /// Moves the name to `child` once it has registered, within `wait`, and gives the worker it
     /// replaces `drain` to answer the calls it is running. Returns what it left behind. Without a
     /// `child`, the replacement is this connection.
@@ -1448,6 +1496,25 @@ fn containers_of(project: &Value) -> Vec<String> {
         .collect()
 }
 
+/// The containers of a project of `compose::list` that run, or are on their way to.
+fn running_containers(project: &Value) -> impl Iterator<Item = &str> {
+    project["containers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|it| {
+            matches!(
+                it["state"].as_str(),
+                Some("starting" | "ready" | "restarting")
+            )
+        })
+        .filter_map(|it| it["container"].as_str())
+}
+
+fn runs_any(project: &Value, of: impl Fn(&str) -> bool) -> bool {
+    running_containers(project).any(of)
+}
+
 /// The project in the answer of `compose::list` that is a copy of `file`'s: one of `namespace`
 /// with a container of the same name. Of several, the one that runs the most of them: a daemon
 /// also lists the projects it stopped.
@@ -1459,21 +1526,8 @@ fn running_copy<'a>(listed: &'a Value, namespace: &str, file: &ComposeFile) -> O
             .count()
     };
     let running = |project: &Value| {
-        project["containers"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|it| {
-                matches!(
-                    it["state"].as_str(),
-                    Some("starting" | "ready" | "restarting")
-                )
-            })
-            .filter(|it| {
-                it["container"]
-                    .as_str()
-                    .is_some_and(|key| file.containers.contains_key(key))
-            })
+        running_containers(project)
+            .filter(|key| file.containers.contains_key(*key))
             .count()
     };
     listed["projects"]
@@ -1584,6 +1638,89 @@ mod tests {
             super::log_tail(dir.path(), "api").as_deref(),
             Some("  api: loading settings\n  api: DATABASE_URL is not set")
         );
+    }
+
+    /// A client of an engine that answers `function` with what `answer` gives.
+    async fn connected_to(
+        answer: impl Fn(&str) -> serde_json::Value + Send + Sync + 'static,
+    ) -> super::EngineClient {
+        use crate::sandbox::tests::{fake_engine_url, not_found};
+        let (url, _called) = fake_engine_url(move |function, _| match answer(function) {
+            serde_json::Value::Null => not_found(),
+            answer => answer,
+        })
+        .await;
+        let engine = super::EngineClient::connect(&url, "t", "shop");
+        while !engine.is_connected() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        engine
+    }
+
+    /// A process that has just exited may still be listed: that is no successor's worker, and
+    /// the worker is this copy's to restart.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_worker_listed_as_it_exits_is_not_left_to_the_successor() {
+        use crate::sandbox::tests::answered;
+        let listed = std::sync::atomic::AtomicUsize::new(0);
+        let engine = connected_to(move |function| {
+            if function != "engine::workers::list" {
+                return serde_json::Value::Null;
+            }
+            let first = listed.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+            let row = serde_json::json!(
+                { "name": "api", "namespace": "shop", "connected_at_ms": 5 }
+            );
+            let workers: Vec<_> = first.then_some(row).into_iter().collect();
+            answered(serde_json::json!({ "workers": workers }))
+        })
+        .await;
+        engine
+            .successor_since
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            engine.successor_holds("compose", "shop", "api").await,
+            Some(false)
+        );
+        engine.shutdown().await;
+    }
+
+    /// A daemon that stopped a copy of the project and runs another one is not running this one:
+    /// its name is not one to take over.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_daemon_with_a_stopped_copy_and_another_project_runs_only_the_other() {
+        use crate::sandbox::tests::answered;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker-compose.yaml");
+        std::fs::write(
+            &path,
+            "containers:\n  api:\n    worker: path://.\n    scripts: { run: sleep 60 }\n",
+        )
+        .unwrap();
+        let file = crate::ComposeFile::load(&path).unwrap();
+        for (ours, others, expected) in [
+            ("stopped", "ready", true),
+            ("ready", "ready", false),
+            // Nothing runs at all: as with no copy running, a plain `--up`.
+            ("stopped", "stopped", false),
+        ] {
+            let engine = connected_to(move |function| {
+                if function != "compose::list" {
+                    return serde_json::Value::Null;
+                }
+                answered(serde_json::json!({ "projects": [
+                    { "namespace": "shop", "containers": [{ "container": "api", "state": ours }] },
+                    { "namespace": "else", "containers": [{ "container": "db", "state": others }] },
+                ] }))
+            })
+            .await;
+            assert_eq!(
+                engine.runs_only_other_projects("shop", &file).await,
+                expected,
+                "ours {ours}, the other {others}"
+            );
+            engine.shutdown().await;
+        }
     }
 
     fn functions(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
