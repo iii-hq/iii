@@ -32,8 +32,10 @@ use super::super::target::{binding_names, pascal};
 use super::calls::{self, Node};
 use super::schema::{Lang, MAX_NODES, MAX_TEXT, Schemas, Ty};
 use super::select::Interface;
-use super::text::{function_doc, header, id_of, public_functions};
-use super::{Exports, File, Found, Writer, is_generated, shell_word};
+use super::text::{
+    escape_u4, function_doc, header, id_of, joined, public_functions, string_literal,
+};
+use super::{Exports, File, Found, Writer, bad, is_generated, shell_word};
 use crate::config::ComposeFile;
 
 /// The language of [`binding_names`] for this library.
@@ -117,10 +119,6 @@ const RESERVED: &[&str] = &[
     "withClient",
     "Client",
 ];
-
-fn bad(message: impl Into<String>) -> FxError {
-    FxError::bad(message)
-}
 
 /// The schemas of a worker expand past the budget, at the function `id`.
 pub(crate) fn too_big(worker: &str, id: &str) -> FxError {
@@ -634,12 +632,6 @@ pub fn common_files(workers: &[(String, Exports)]) -> Vec<File> {
 // Text
 // ---------------------------------------------------------------------------
 
-fn joined(lines: &[String]) -> String {
-    let mut text = lines.join("\n");
-    text.push('\n');
-    text
-}
-
 /// The lines of a text of a worker.
 fn lines_of(text: &str) -> Vec<String> {
     text.lines()
@@ -667,24 +659,7 @@ fn doc_block(lines: &[String], pad: &str) -> Vec<String> {
 
 /// A text as a JavaScript string with single quotes.
 fn js_string(text: &str) -> String {
-    let mut out = String::from("'");
-    for c in text.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '\'' => out.push_str("\\'"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c.is_control()
-                || matches!(c, '\u{2028}' | '\u{2029}' | '\u{feff}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') =>
-            {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('\'');
-    out
+    string_literal(text, '\'', escape_u4)
 }
 
 /// A key of an object: a name as it is, another text quoted.

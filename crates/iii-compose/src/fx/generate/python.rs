@@ -29,9 +29,12 @@ use super::calls::{self, Node, first_id};
 use super::schema::{Lang, Schemas, Ty};
 use super::sdk::{Published, published, tree_version};
 use super::select::Interface;
-use super::text::{GENERATED, comment_text, function_doc, header, id_of, names_of, worker_line};
+use super::text::{
+    GENERATED, comment_text, escape_u4, function_doc, header, id_of, joined, lines_of, names_of,
+    string_literal, worker_line,
+};
 use super::typed::{Def, Namer, Shape, folded, is_identifier, literal_kind, type_name};
-use super::{Exports, File, Found, Writer, files_in, found_by_header, shell_word};
+use super::{Exports, File, Found, Writer, bad, files_in, found_by_header, shell_word};
 use crate::config::ComposeFile;
 
 /// The language of [`binding_names`](super::super::target::binding_names).
@@ -75,10 +78,6 @@ const TYPING: [&str; 6] = [
 /// names reads the builtin from `builtins`, as `_<name>`.
 const BUILTINS: [&str; 6] = ["bool", "dict", "float", "int", "list", "str"];
 
-fn bad(message: impl Into<String>) -> FxError {
-    FxError::bad(message)
-}
-
 /// The Python writer.
 pub struct Python;
 
@@ -96,20 +95,6 @@ impl Writer for Python {
 
     fn worker_files(&self, interface: &Interface) -> Result<(Vec<File>, Exports), FxError> {
         worker_files(interface)
-    }
-
-    fn kept_exports(
-        &self,
-        _folder: &Path,
-        _worker: &str,
-        files: &[String],
-        _shown_file: &dyn Fn(&str) -> String,
-    ) -> Result<Exports, FxError> {
-        let modules = files.iter().filter_map(|file| self.module_of(file));
-        Ok(Exports {
-            calls: modules.map(|module| vec![module]).collect(),
-            types: Vec::new(),
-        })
     }
 
     fn module_of(&self, file: &str) -> Option<String> {
@@ -467,8 +452,7 @@ fn module_file(
             Node::Group(_) => lines.push(format!("{key} = _CURRENT.{key}")),
         }
     }
-    let mut text = lines.join("\n");
-    text.push('\n');
+    let text = joined(&lines);
     Ok(File {
         name: format!("{PACKAGE}/{name}.py"),
         text,
@@ -643,10 +627,6 @@ fn py_literal(value: &Json) -> Option<String> {
     }
 }
 
-fn lines_of(text: &str) -> Vec<String> {
-    text.lines().map(str::to_string).collect()
-}
-
 /// `#` lines at `pad`.
 fn comments(text: Option<&str>, pad: &str) -> Vec<String> {
     text.into_iter()
@@ -689,24 +669,7 @@ fn docstring(lines: &[String], pad: &str) -> Vec<String> {
 
 /// A text as a Python string literal.
 fn py_string(text: &str) -> String {
-    let mut out = String::from("\"");
-    for c in text.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c.is_control()
-                || matches!(c, '\u{2028}' | '\u{2029}' | '\u{feff}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') =>
-            {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
+    string_literal(text, '"', escape_u4)
 }
 
 /// The rules of a type in Python.
@@ -811,9 +774,7 @@ fn init(modules: &BTreeSet<&str>) -> String {
         "    \"\"\"".into(),
         "    return Clients(client)".into(),
     ]);
-    let mut text = lines.join("\n");
-    text.push('\n');
-    text
+    joined(&lines)
 }
 
 /// `worker_clients/client.py`: where a call gets its client.

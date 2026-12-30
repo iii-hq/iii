@@ -37,6 +37,7 @@ use regex::Regex;
 use super::super::error::FxError;
 use super::super::source::{read_toml, relative, workspace_root};
 use super::super::target::read_manifest;
+use super::bad;
 use crate::config::{ComposeFile, WorkerSource};
 
 /// The Rust SDK of this tree: its version is the version of iii.
@@ -58,10 +59,6 @@ static GO_VERSION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$")
         .expect("a valid regex")
 });
-
-fn bad(message: impl Into<String>) -> FxError {
-    FxError::bad(message)
-}
 
 /// The version of the SDK of this iii: the version of the Rust SDK of its tree.
 pub fn tree_version() -> String {

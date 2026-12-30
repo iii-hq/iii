@@ -160,14 +160,21 @@ pub trait Writer {
     fn worker_files(&self, interface: &Interface) -> Result<(Vec<File>, Exports), FxError>;
 
     /// The names that the files of a worker that the call keeps give, as the
-    /// files on the disk have them: the call does not make them again.
+    /// files on the disk have them: the call does not make them again. Here:
+    /// the module of each file ([`Self::module_of`]).
     fn kept_exports(
         &self,
-        folder: &Path,
-        worker: &str,
+        _folder: &Path,
+        _worker: &str,
         files: &[String],
-        shown_file: &dyn Fn(&str) -> String,
-    ) -> Result<Exports, FxError>;
+        _shown_file: &dyn Fn(&str) -> String,
+    ) -> Result<Exports, FxError> {
+        let modules = files.iter().filter_map(|file| self.module_of(file));
+        Ok(Exports {
+            calls: modules.map(|module| vec![module]).collect(),
+            types: Vec::new(),
+        })
+    }
 
     /// The first name of the calls of a file that more than one worker can
     /// give: `src/cron.rs` is `cron`. None: a file is of one worker.
