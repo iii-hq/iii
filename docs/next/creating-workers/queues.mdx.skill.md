@@ -641,7 +641,7 @@ iii call -n dev engine::queue::list_topics
 ]
 ```
 
-The engine observes `email:signup` and `harness:usage` for its telemetry, so they are in the list.
+The engine observes `email:signup` and `harness:usage` for its anonymous usage telemetry, so they are in the list.
 
 Get the counters of the `emails` topic:
 
