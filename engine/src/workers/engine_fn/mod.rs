@@ -1882,6 +1882,7 @@ impl EngineFunctionsWorker {
     pub async fn workers_list(
         &self,
         input: WorkersListInput,
+        session: Option<Arc<Session>>,
     ) -> FunctionResult<WorkersListResult, ErrorBody> {
         let mut workers = self.list_worker_summaries(None).await;
 
@@ -1897,6 +1898,16 @@ impl EngineFunctionsWorker {
             && !search.is_empty()
         {
             workers.retain(|w| Self::matches_search(search, &[w.name.as_deref().unwrap_or("")]));
+        }
+
+        // Function ids: a session reads here only those `engine::functions::list` shows it.
+        if let Some(session) = &session {
+            for worker in &mut workers {
+                let namespace = &worker.namespace;
+                worker.refused_functions.retain(|refused| {
+                    self.session_allows_function(session, namespace, &refused.function_id)
+                });
+            }
         }
 
         FunctionResult::Success(WorkersListResult { workers })
@@ -2969,13 +2980,8 @@ mod tests {
         );
     }
 
-    /// A connection scoped to `orders`, with one function waiting for its
-    /// namespace.
-    async fn scoped_connection(
-        engine: &Arc<Engine>,
-    ) -> crate::worker_connections::WorkerConnection {
-        let (tx, _rx) = tokio::sync::mpsc::channel(8);
-        let session = Session {
+    fn scoped_session(engine: &Arc<Engine>) -> Session {
+        Session {
             engine: engine.clone(),
             config: Arc::new(crate::workers::worker::WorkerManagerConfig::default()),
             ip_address: "127.0.0.1".to_string(),
@@ -2987,7 +2993,16 @@ mod tests {
             context: serde_json::json!({}),
             function_registration_prefix: None,
             fx_seal: None,
-        };
+        }
+    }
+
+    /// A connection scoped to `orders`, with one function waiting for its
+    /// namespace.
+    async fn scoped_connection(
+        engine: &Arc<Engine>,
+    ) -> crate::worker_connections::WorkerConnection {
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let session = scoped_session(engine);
         let worker = crate::worker_connections::WorkerConnection::with_session(tx, session);
         engine.worker_registry.register_worker(worker.clone());
         engine.begin_namespace_resolution(&worker);
@@ -3013,6 +3028,47 @@ mod tests {
             .await
             .expect("buffer register");
         worker
+    }
+
+    /// A session reads the functions a worker was refused by the rule of
+    /// `engine::functions::list`.
+    #[tokio::test]
+    async fn workers_list_shows_a_session_only_the_refused_functions_it_may_see() {
+        let (engine, module) = setup_engine_and_module();
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let refused = crate::worker_connections::WorkerConnection::new(tx);
+        for function in ["orders::open", "vault::secret"] {
+            refused.note_refused(function, Some(Some("vault".to_string())));
+        }
+        let id = refused.id;
+        engine.worker_registry.register_worker(refused);
+        engine.worker_registry.update_worker_metadata(
+            &id,
+            "node".to_string(),
+            None,
+            Some("orders".to_string()),
+            None,
+            None,
+            None,
+            Some(1),
+            None,
+            None,
+        );
+        let mut session = scoped_session(&engine);
+        session.forbidden_functions = vec!["vault::secret".to_string()];
+        let listed = async |session: Option<Session>| {
+            let answer = module
+                .workers_list(WorkersListInput::default(), session.map(Arc::new))
+                .await;
+            let FunctionResult::Success(list) = answer else {
+                panic!("expected success");
+            };
+            let refused = &list.workers[0].refused_functions;
+            let ids = refused.iter().map(|refused| refused.function_id.clone());
+            ids.collect::<Vec<_>>()
+        };
+        assert_eq!(listed(None).await, ["orders::open", "vault::secret"]);
+        assert_eq!(listed(Some(session)).await, ["orders::open"]);
     }
 
     /// Whatever brings the announce here, a scoped connection gets no
@@ -4625,7 +4681,7 @@ mod tests {
             internal: false,
         });
 
-        let all = module.workers_list(WorkersListInput::default()).await;
+        let all = module.workers_list(WorkersListInput::default(), None).await;
         match all {
             FunctionResult::Success(result) => {
                 assert_eq!(result.workers.len(), 2);
@@ -4634,10 +4690,13 @@ mod tests {
         }
 
         let by_search = module
-            .workers_list(WorkersListInput {
-                search: Some("queue".to_string()),
-                ..Default::default()
-            })
+            .workers_list(
+                WorkersListInput {
+                    search: Some("queue".to_string()),
+                    ..Default::default()
+                },
+                None,
+            )
             .await;
         match by_search {
             FunctionResult::Success(result) => {
@@ -4648,10 +4707,13 @@ mod tests {
         }
 
         let by_runtime = module
-            .workers_list(WorkersListInput {
-                runtime: Some("engine".to_string()),
-                ..Default::default()
-            })
+            .workers_list(
+                WorkersListInput {
+                    runtime: Some("engine".to_string()),
+                    ..Default::default()
+                },
+                None,
+            )
             .await;
         match by_runtime {
             FunctionResult::Success(result) => {
@@ -4677,7 +4739,7 @@ mod tests {
             internal: false,
         });
 
-        match module.workers_list(WorkersListInput::default()).await {
+        match module.workers_list(WorkersListInput::default(), None).await {
             FunctionResult::Success(result) => {
                 let worker = result
                     .workers
@@ -4852,10 +4914,13 @@ mod tests {
         }
 
         let result = module
-            .workers_list(WorkersListInput {
-                search: Some("named".to_string()),
-                ..Default::default()
-            })
+            .workers_list(
+                WorkersListInput {
+                    search: Some("named".to_string()),
+                    ..Default::default()
+                },
+                None,
+            )
             .await;
         match result {
             FunctionResult::Success(result) => {
