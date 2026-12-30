@@ -67,9 +67,9 @@ struct LockedContainer {
 }
 
 impl LockedContainer {
-    /// The platform whose build this entry installs.
+    /// The platform whose build this entry installs: this host's under `--no-vm`.
     fn platform(&self) -> Platform {
-        if self.vm {
+        if self.vm && !crate::sandbox::no_vm() {
             Platform::Vm
         } else {
             Platform::Host
@@ -77,11 +77,12 @@ impl LockedContainer {
     }
 
     /// Whether this entry still answers a declaration of `worker` at `requested` on `platform`:
-    /// a binary package moved between the host and a VM is resolved again.
+    /// a binary package moved between the host and a VM is resolved again. Not under `--no-vm`,
+    /// which moves none: the lock keeps what it says.
     fn matches(&self, worker: &str, requested: &str, platform: Platform) -> bool {
         self.worker == worker
             && self.requested == requested
-            && self.vm == vm_entry(platform, &self.resolved)
+            && (self.vm == vm_entry(platform, &self.resolved) || crate::sandbox::no_vm())
     }
 }
 

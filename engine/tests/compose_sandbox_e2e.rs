@@ -253,12 +253,17 @@ impl Project {
     }
 
     fn start(&mut self) {
+        self.start_with(&[]);
+    }
+
+    fn start_with(&mut self, flags: &[&str]) {
         let log = File::create(self.home.path().join("compose.log")).unwrap();
         self.compose = Some(
             iii_bin()
                 .current_dir(self.dir.path())
                 .env("HOME", self.home.path())
                 .args(["compose", "--namespace", NAMESPACE, "--up"])
+                .args(flags)
                 .stdin(Stdio::null())
                 .stdout(log.try_clone().unwrap())
                 .stderr(log)
@@ -753,7 +758,7 @@ const BINARY_PACKAGE: &str = "iii-e2e-binary";
 /// registers `iii-e2e-binary::hello`. Its manifest's `scripts.install` installs the SDK in the
 /// build, as a binary package's manifest may (contract 1.4).
 fn binary_package() -> Vec<u8> {
-    let files: [(&str, u32, &str); 4] = [
+    package(&[
         (
             "iii.worker.yaml",
             0o644,
@@ -774,10 +779,14 @@ fn binary_package() -> Vec<u8> {
             0o755,
             "#!/bin/sh\ncd /workspace && exec node index.js\n",
         ),
-    ];
+    ])
+}
+
+/// The archive of a package: `(name, mode, content)` of each file.
+fn package(files: &[(&str, u32, &str)]) -> Vec<u8> {
     let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     let mut archive = tar::Builder::new(encoder);
-    for (name, mode, body) in files {
+    for &(name, mode, body) in files {
         let mut header = tar::Header::new_gnu();
         header.set_size(body.len() as u64);
         header.set_mode(mode);
@@ -891,6 +900,99 @@ fn a_registry_binary_runs_its_linux_build_in_a_vm() {
     );
 
     project.remove_last_vm("indexer");
+    project.shutdown();
+}
+
+/// `--no-vm`: every worker that the file puts in a VM, or that `up` would write into one, runs as
+/// a process of this host, with no adapter: a bundle, a `binary` package locked for a VM, and
+/// `path://` workers with and without a command of their own. The file and the lock stay as they are.
+#[test]
+#[serial_test::serial(sandbox_vm)]
+fn without_vms_the_workers_of_the_file_run_on_the_host() {
+    use sha2::Digest;
+    let guest = this_test_binary_runs("fake_guest").join(" ");
+    let manifest = format!("runtime: {{base_image: python}}\nscripts:\n  start: {guest}\n");
+    let vm = |key: &str, command: &str| {
+        format!(
+            "    scripts:\n      build: iii call sandbox::build worker={key}\n      \
+             run: \"iii call sandbox::start worker={key}{command}\"\n"
+        )
+    };
+    let env = format!("    environment: {{{FAKE_GUEST}: '1'}}\n");
+    let mut project = Project::declaring(&format!(
+        "  local:\n    worker: path://./local\n{env}{}  own:\n    worker: path://./own\n{env}{}  \
+         plain:\n    worker: path://./plain\n{env}  \
+         bundled:\n    worker: package://api.workers.iii.dev/bundled\n    version: 1.0.0\n{env}  \
+         binary:\n    worker: package://api.workers.iii.dev/binary\n    version: 1.0.0\n{env}    \
+         runtime: {{base_image: python}}\n{}",
+        vm("local", ""),
+        vm("own", &format!(" 'command={guest}'")),
+        vm("binary", ""),
+    ));
+    let root = project.dir.path().to_path_buf();
+    for (key, manifest) in [
+        ("local", manifest.as_str()),
+        // Its own command wins over this one, which would fail.
+        (
+            "own",
+            "runtime: {base_image: python}\nscripts: {start: exit 1}\n",
+        ),
+        ("plain", manifest.as_str()),
+    ] {
+        std::fs::create_dir(root.join(key)).unwrap();
+        std::fs::write(root.join(key).join("iii.worker.yaml"), manifest).unwrap();
+    }
+    let program = format!("#!/bin/sh\nexec {guest}\n");
+    let packages = [
+        (
+            "bundled",
+            "bundle",
+            package(&[("iii.worker.yaml", 0o644, &manifest)]),
+        ),
+        ("binary", "binary", package(&[("binary", 0o755, &program)])),
+    ];
+    let mut locked = serde_json::Map::new();
+    for (key, kind, archive) in packages {
+        let digest = hex::encode(sha2::Sha256::digest(&archive));
+        let url = serve(archive);
+        let artifacts: serde_json::Map<String, Value> = [
+            "x86_64-unknown-linux-musl",
+            "x86_64-unknown-linux-gnu",
+            "aarch64-unknown-linux-musl",
+            "aarch64-unknown-linux-gnu",
+            "x86_64-apple-darwin",
+            "aarch64-apple-darwin",
+        ]
+        .into_iter()
+        .map(|target| (target.to_string(), json!({ "sha256": digest, "url": url })))
+        .collect();
+        let mut entry = json!({
+            "worker": format!("package://api.workers.iii.dev/{key}"),
+            "requested": "1.0.0",
+            "resolved": { "name": key, "version": "1.0.0", "type": kind, "artifacts": artifacts },
+        });
+        if kind == "binary" {
+            entry["vm"] = json!(true);
+        }
+        locked.insert(key.to_string(), entry);
+    }
+    let lock = root.join("worker-compose.lock");
+    let locked = json!({ "version": 1, "containers": locked });
+    std::fs::write(&lock, serde_yaml::to_string(&locked).unwrap()).unwrap();
+    let texts = || [&project.file, &lock].map(|file| std::fs::read_to_string(file).unwrap());
+    let before = texts();
+
+    project.start_with(&["--no-vm"]);
+    for key in ["local", "own", "plain", "bundled", "binary"] {
+        project.wait_ready(key, SHORT);
+        let alive = project.call(Some(NAMESPACE), &format!("{key}::alive"), json!({}), SHORT);
+        assert!(
+            alive.as_ref().is_ok_and(|alive| alive["pid"].is_u64()),
+            "{key}: {alive:?}"
+        );
+    }
+    let texts = || [&project.file, &lock].map(|file| std::fs::read_to_string(file).unwrap());
+    assert_eq!(texts(), before);
     project.shutdown();
 }
 

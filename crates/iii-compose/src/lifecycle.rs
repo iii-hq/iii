@@ -2870,13 +2870,21 @@ async fn start_one_until_shutdown(
                     installed.default_config,
                 ),
                 // A bundle runs what the file says: `iii call sandbox::start` boots its VM, another
-                // command runs it on the host from `.iii/workers/<container>/` (spec 7.5).
+                // command runs it on the host from `.iii/workers/<container>/` (spec 7.5). Under
+                // `--no-vm`, that command is the bundle's own when the file has none.
                 crate::registry::Payload::Bundle(_) => {
-                    let Some(run) = container.scripts.run.clone() else {
-                        return Err(ComposeError::VmScriptsNotWritten {
-                            container: key.to_string(),
+                    let run = match container.scripts.run.clone() {
+                        Some(run) => run,
+                        None if crate::sandbox::no_vm() => {
+                            let dir = crate::build_step::worker_dir(&ctx.file.path, key, container);
+                            crate::manifest::start_command(key, &dir)?
                         }
-                        .into());
+                        None => {
+                            return Err(ComposeError::VmScriptsNotWritten {
+                                container: key.to_string(),
+                            }
+                            .into());
+                        }
                     };
                     (StartSpec::Shell(run), installed.default_config)
                 }

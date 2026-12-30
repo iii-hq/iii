@@ -92,6 +92,12 @@ pub struct ComposeCli {
     #[arg(long, value_name = "FUNCTION_ID")]
     pub config_function: Option<String>,
 
+    /// Run the workers the file puts in a VM as processes of this host. For a
+    /// host that can boot no VM and isolates the whole project itself, such as
+    /// a container. The file is not changed. A sealed worker still needs its VM.
+    #[arg(long)]
+    pub no_vm: bool,
+
     /// The compose file. Only valid with `--up`. Defaults to
     /// `./worker-compose.yaml`, the same fallback `compose::up` uses when a
     /// call names no file.
@@ -222,6 +228,7 @@ impl ComposeCli {
                         || self.take_over
                         || !self.leave_running.is_empty()
                         || self.config_function.is_some()
+                        || self.no_vm
                         || self.file.is_some()
                     {
                         return Err(ComposeError::BuildConflictsWithServeOptions);

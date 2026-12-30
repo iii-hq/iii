@@ -564,19 +564,20 @@ impl ComposeFile {
                     second: key.clone(),
                 });
             }
-            containers.insert(
-                key.clone(),
-                validate_container(
-                    key,
-                    raw_container,
-                    &base_dir,
-                    startup_timeout,
-                    required_default,
-                    &restart_default,
-                    &fx,
-                    &path,
-                )?,
-            );
+            let mut container = validate_container(
+                key,
+                raw_container,
+                &base_dir,
+                startup_timeout,
+                required_default,
+                &restart_default,
+                &fx,
+                &path,
+            )?;
+            if crate::sandbox::no_vm() {
+                crate::sandbox::on_this_host(key, &mut container)?;
+            }
+            containers.insert(key.clone(), container);
         }
 
         let file = Self {

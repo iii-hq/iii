@@ -348,6 +348,13 @@ pub enum ComposeError {
     SandboxRunNotAVmWorker { container: String },
 
     #[error(
+        "container '{container}': --no-vm runs the command of scripts.run on this host, and can't \
+         read it: {reason}. Write iii call sandbox::start worker={container}, with \
+         'command=<command>' for a command of its own"
+    )]
+    NoVmRunUnreadable { container: String, reason: String },
+
+    #[error(
         "container '{container}': scripts.build is iii call sandbox::build, which only builds \
          for scripts.run: iii call sandbox::start"
     )]
@@ -1078,6 +1085,7 @@ impl ComposeError {
             Self::SandboxBuildWithoutRun { .. } => "SANDBOX_BUILD_WITHOUT_RUN",
             Self::SandboxRunWithoutBuild { .. } => "SANDBOX_RUN_WITHOUT_BUILD",
             Self::SandboxUnsupportedPlatform { .. } => "SANDBOX_UNSUPPORTED_PLATFORM",
+            Self::NoVmRunUnreadable { .. } => "NO_VM_RUN_UNREADABLE",
             Self::SandboxWorkerMismatch { .. } => "SANDBOX_WORKER_MISMATCH",
             Self::BuildFailed { .. } | Self::PackageRebuildFailed { .. } => "BUILD_FAILED",
             Self::PreRunTimeoutWithoutPreRun { .. } => "PRE_RUN_TIMEOUT_WITHOUT_PRE_RUN",

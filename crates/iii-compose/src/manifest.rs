@@ -230,6 +230,16 @@ pub fn resolve_start(key: &str, container: &Container) -> Result<StartSpec> {
     Ok(StartSpec::Shell(start))
 }
 
+/// The `scripts.start` of the manifest in `dir`, the worker of container `key`.
+pub(crate) fn start_command(key: &str, dir: &Path) -> Result<String> {
+    read_manifest(dir)?
+        .and_then(|manifest| manifest.start)
+        .ok_or_else(|| ComposeError::MissingStartCommand {
+            container: key.to_string(),
+            manifest: dir.join(MANIFEST_FILE),
+        })
+}
+
 /// What one container would do on `up`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContainerPlan {

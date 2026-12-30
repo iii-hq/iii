@@ -433,6 +433,56 @@ fn vm_needs(file: &ComposeFile) -> Vec<Need> {
         .collect()
 }
 
+/// `--no-vm`: this host runs what the file puts in a VM as processes of its own.
+static NO_VM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Sets `--no-vm` for this process, before it reads any file.
+pub(crate) fn set_no_vm() {
+    NO_VM.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// `--no-vm`, in place of this process's.
+    pub(crate) static TEST_NO_VM: bool;
+}
+
+/// Whether this process runs with `--no-vm`.
+pub(crate) fn no_vm() -> bool {
+    #[cfg(test)]
+    if let Ok(no_vm) = TEST_NO_VM.try_with(|no_vm| *no_vm) {
+        return no_vm;
+    }
+    NO_VM.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `container`, just read from the file, as a `--no-vm` host runs it: the command its VM would
+/// run is a process here (its worker's `scripts.start` when the line names none), and there is no
+/// image to build. The file keeps what it says. A sealed worker is left as it is: it runs behind
+/// its seal or not at all.
+pub(crate) fn on_this_host(key: &str, container: &mut Container) -> Result<()> {
+    if container.fx.sealed {
+        return Ok(());
+    }
+    if let Some(run) = container
+        .scripts
+        .run
+        .take_if(|run| is_sandbox_run(run.as_str()))
+    {
+        container.scripts.run =
+            guest_command(key, &run).map_err(|reason| ComposeError::NoVmRunUnreadable {
+                container: key.to_string(),
+                reason,
+            })?;
+    }
+    container
+        .scripts
+        .build
+        .take_if(|build| is_sandbox_build(build.as_str()));
+    container.base_image = None;
+    Ok(())
+}
+
 /// Whether `container`'s `scripts.run` is `iii call sandbox::start`: to Compose a process, which boots
 /// the container's VM through the adapter.
 pub(crate) fn runs_in_vm(container: &Container) -> bool {
@@ -474,8 +524,11 @@ fn has_base_image(container: &Container) -> bool {
 /// without `scripts.run`; a container with `runtime.base_image`, its own or its `path://`
 /// manifest's, and no `scripts.build`, or its own and no `scripts.run`; or an
 /// `iii call sandbox::start` without `scripts.build` or the adapter in `start_after`. Keyed on
-/// `scripts` alone, so a rewritten container is never due again.
+/// `scripts` alone, so a rewritten container is never due again. Nor is one of a `--no-vm` host.
 pub(crate) fn migration_due(file: &ComposeFile, container: &Container) -> bool {
+    if no_vm() && !container.fx.sealed {
+        return false;
+    }
     if is_bundle(container) && container.scripts.run.is_none() {
         return true;
     }
@@ -5090,6 +5143,35 @@ pub(crate) mod tests {
 
         assert_eq!(guest.get("KEY,HOST_ONLY").map(String::as_str), Some("v"));
         assert!(!guest.contains_key("HOST_ONLY"), "{guest:?}");
+    }
+
+    /// `--no-vm`: what the file puts in a VM is a process of this host, and nothing is written.
+    #[test]
+    fn without_vms_a_worker_runs_the_command_its_vm_would() {
+        let dir = tempfile::tempdir().unwrap();
+        manifest(dir.path(), "api", VM_MANIFEST);
+        let text = "containers:\n  api:\n    worker: path://./api\n    scripts: {build: iii call sandbox::build worker=api, run: iii call sandbox::start worker=api}\n  own:\n    worker: path://./api\n    scripts: {build: iii call sandbox::build, run: \"iii call sandbox::start worker=own 'command=node it''s.js'\"}\n  plain: {worker: path://./api}\n  tool:\n    worker: package://tool\n    version: 1.0.0\n    runtime: {base_image: python}\n    scripts: {build: iii call sandbox::build, run: iii call sandbox::start}\n  host:\n    worker: path://./api\n    scripts: {build: make, run: ./host}\n  sealed:\n    worker: path://./api\n    fx: {sealed: true}\n    scripts: {build: iii call sandbox::build, run: iii call sandbox::start}\n";
+        let mut file = TEST_NO_VM.sync_scope(true, || parse(dir.path(), text));
+        file.containers["tool"].resolved_package = Some(package("name: tool, type: binary"));
+        let scripts = |key: &str| {
+            let scripts = &file.containers[key].scripts;
+            (scripts.build.as_deref(), scripts.run.as_deref())
+        };
+        assert_eq!(scripts("api"), (None, None));
+        assert_eq!(scripts("own"), (None, Some("node its.js")));
+        assert_eq!(scripts("tool"), (None, None));
+        assert_eq!(file.containers["tool"].base_image, None);
+        assert_eq!(scripts("host"), (Some("make"), Some("./host")));
+        // The seal is the VM's: it is never run without.
+        assert!(runs_in_vm(&file.containers["sealed"]));
+        assert_eq!(due_migrations(&file), ["api", "own", "plain", "sealed"]);
+        TEST_NO_VM.sync_scope(true, || {
+            assert_eq!(due_migrations(&file), ["sealed"]);
+            let line = "iii call sandbox::start worker=api command=$RUN";
+            let odd = format!("containers:\n  api: {{worker: path://./api, scripts: {{build: iii call sandbox::build, run: {line}}}}}\n");
+            let refused = ComposeFile::parse(&odd, dir.path().join("worker-compose.yaml"));
+            assert_eq!(refused.unwrap_err().code(), "NO_VM_RUN_UNREADABLE");
+        });
     }
 
     /// Spec 8.3 and 9.4: the guest gets the container's own variables, its user's own
