@@ -97,7 +97,7 @@ impl WorkerFx {
             .and_then(|name| Name::new(name).ok())
             .map_or_else(|| Name::new(worker_id), Ok)
             .map_err(|error| error.to_string())?;
-        ScopeLimit::new(Origin::Worker(name), tiers.clone())
+        ScopeLimit::new(Origin { worker: name }, tiers.clone())
             .map(Some)
             .map_err(|error| error.to_string())
     }

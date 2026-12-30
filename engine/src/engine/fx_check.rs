@@ -127,16 +127,9 @@ fn schema_keywords<const N: usize>(keywords: [(&str, Value); N]) -> Schema {
 fn origin_schema(_: &mut SchemaGenerator) -> Schema {
     schema_keywords([
         ("type", json!("object")),
-        ("minProperties", json!(1)),
-        ("maxProperties", json!(1)),
         ("additionalProperties", json!(false)),
-        (
-            "properties",
-            json!({
-                "worker": {"type": "string"}, "session": {"type": "string"},
-                "entry_point": {"type": "string"}
-            }),
-        ),
+        ("required", json!(["worker"])),
+        ("properties", json!({"worker": {"type": "string"}})),
     ])
 }
 

@@ -26,7 +26,9 @@ fn copy_from(mut registration: Registration, from: &str, name: &str) -> Registra
 }
 
 fn enforced_path() -> Vec<ScopeLimit> {
-    let origin = Origin::Worker(crate::Name::new("agent").unwrap());
+    let origin = Origin {
+        worker: crate::Name::new("agent").unwrap(),
+    };
     vec![ScopeLimit::new(origin, vec![builtin::enforced()]).unwrap()]
 }
 

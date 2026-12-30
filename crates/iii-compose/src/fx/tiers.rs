@@ -70,7 +70,7 @@ pub fn inspect(request: &TiersRequest, place: &Place) -> Result<TiersResult, FxE
             Ok(None)
         } else {
             scope_name(&compose, key)
-                .and_then(|name| ScopeLimit::new(Origin::Worker(name), tiers.to_vec()))
+                .and_then(|worker| ScopeLimit::new(Origin { worker }, tiers.to_vec()))
                 .map(Some)
                 .map_err(|error| {
                     format!("container '{key}' cannot provide a worker tier scope: {error}")
@@ -219,9 +219,8 @@ fn decide(
                 .and_then(Value::as_str)
                 .unwrap_or("call refused by the worker tier")
                 .to_owned();
-            if let Origin::Worker(label) = &denial.origin
-                && label.as_str() != key
-            {
+            let label = &denial.origin.worker;
+            if label.as_str() != key {
                 message.push_str(&format!(
                     " The offline scope label {label} represents Compose container {key:?}."
                 ));
