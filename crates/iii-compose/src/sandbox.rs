@@ -3788,7 +3788,9 @@ pub(crate) mod tests {
                             || (function.starts_with("engine::workers::")
                                 && !matches!(
                                     function,
-                                    "engine::workers::list" | "engine::workers::info"
+                                    "engine::workers::list"
+                                        | "engine::workers::info"
+                                        | "engine::workers::handover"
                                 ))
                         {
                             continue;
@@ -3895,6 +3897,7 @@ pub(crate) mod tests {
             sealed_run: None,
             last_sealed_run: None,
             ceiling: None,
+            update_pending: false,
         };
         for mut records in [
             BTreeMap::from([("vm".to_string(), failed)]),

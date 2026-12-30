@@ -488,6 +488,80 @@ where
     Value::deserialize(deserializer).map(Some)
 }
 
+/// How long a handover waits for its replacement, by default.
+const HANDOVER_TIMEOUT_MS: u64 = 60_000;
+/// How long the previous worker may take to answer the calls it is running, by default.
+const HANDOVER_DRAIN_MS: u64 = 10_000;
+
+fn default_handover_timeout_ms() -> u64 {
+    HANDOVER_TIMEOUT_MS
+}
+
+fn default_handover_drain_ms() -> u64 {
+    HANDOVER_DRAIN_MS
+}
+
+/// The steps of replacing a connected worker with one started beside it.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(tag = "action", rename_all = "lowercase")]
+pub enum WorkerHandoverInput {
+    /// Before the replacement starts: the next worker that registers `name` waits for it instead
+    /// of being refused.
+    Open {
+        /// The worker to replace. It must be connected.
+        name: String,
+        /// Its namespace. Absent means `default`.
+        #[serde(default)]
+        namespace: Option<String>,
+        /// A token of the caller's choosing: the replacement is then the worker that registers
+        /// with `isolation` `handover:<token>` (`III_ISOLATION` in its environment), and no
+        /// other takes the name, even free. Without one it is the first newcomer.
+        #[serde(default)]
+        replacement: Option<String>,
+        /// How long the handover stays open, in milliseconds.
+        #[serde(default = "default_handover_timeout_ms")]
+        timeout_ms: u64,
+    },
+    /// Once it has started: waits for its registrations, moves the name, the functions and the
+    /// observers to it, and answers when the previous worker finished the calls it was running.
+    Complete {
+        /// The id `open` answered.
+        handover_id: String,
+        /// How long to wait for the replacement, in milliseconds. Past it, nothing moves.
+        #[serde(default = "default_handover_timeout_ms")]
+        timeout_ms: u64,
+        /// How long the previous worker may take to finish, in milliseconds.
+        #[serde(default = "default_handover_drain_ms")]
+        drain_timeout_ms: u64,
+    },
+    /// Gives up: the worker keeps its name, and a waiting replacement is refused it.
+    Cancel {
+        /// The id `open` answered.
+        handover_id: String,
+    },
+}
+
+#[derive(Debug, Clone, Default, Serialize, JsonSchema)]
+pub struct WorkerHandoverResult {
+    pub handover_id: String,
+    /// `open`, `completed` or `cancelled`.
+    pub status: String,
+    /// Connection id of the worker that held the name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_worker_id: Option<String>,
+    /// Connection id of the worker that holds it now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_id: Option<String>,
+    /// Calls the previous worker had not answered when `drain_timeout_ms` ended.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unfinished_calls: Option<usize>,
+    /// After `complete`: functions the previous worker served and the new one had not registered
+    /// when it took over. No worker serves them until one registers them. Not given when there
+    /// are none, or when the previous worker had disconnected.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub functions_left_out: Vec<String>,
+}
+
 // ── Worker ──────────────────────────────────────────────────────────────
 
 #[derive(Clone)]
@@ -1796,9 +1870,8 @@ impl EngineFunctionsWorker {
     )]
     pub async fn register_worker(
         &self,
-        input: RegisterWorkerInput,
+        mut input: RegisterWorkerInput,
     ) -> FunctionResult<RegisterWorkerResult, ErrorBody> {
-        let mut input = input;
         let worker_id = input.worker_id.clone();
         let worker_name = input.name.clone().and_then(sanitize_worker_text);
 
@@ -1982,7 +2055,12 @@ impl EngineFunctionsWorker {
             && let Ok(uuid) = uuid::Uuid::parse_str(&worker_id)
             && let Err(conflict) = self
                 .engine
-                .claim_worker_name_or_wait(&namespace, uuid, worker_name)
+                .claim_worker_name_or_wait(
+                    &namespace,
+                    uuid,
+                    worker_name,
+                    input.isolation.as_deref(),
+                )
                 .await
         {
             // Fatal, unlike a function-id conflict: reject and close. Return
@@ -2003,6 +2081,13 @@ impl EngineFunctionsWorker {
         }
         if check_worker.is_some() {
             input.name = check_worker;
+        }
+        // The token in a replacement's `isolation` was for the claim: it is not listed, where
+        // people read `docker` or `libkrun`.
+        if input.isolation.as_deref().is_some_and(|isolation| {
+            isolation.starts_with(crate::engine::handover::REPLACEMENT_PREFIX)
+        }) {
+            input.isolation = None;
         }
         let features_fixed = self.register_worker_metadata(input).await;
 
@@ -2058,6 +2143,97 @@ impl EngineFunctionsWorker {
         );
 
         FunctionResult::Success(RegisterWorkerResult { success: true })
+    }
+
+    #[function(
+        id = "engine::workers::handover",
+        description = "Replace a connected worker with one started beside it, without a gap: open, start the replacement, complete."
+    )]
+    pub async fn worker_handover(
+        &self,
+        input: WorkerHandoverInput,
+        session: Option<Arc<Session>>,
+    ) -> FunctionResult<WorkerHandoverResult, ErrorBody> {
+        let millis = std::time::Duration::from_millis;
+        // The rule of `engine::workers::register`.
+        let granted = |namespace: &str| match &session {
+            Some(session) if !session.may_declare(namespace) => Err(ErrorBody::new(
+                "FORBIDDEN",
+                format!("this connection has no grant in namespace '{namespace}'"),
+            )),
+            _ => Ok(()),
+        };
+        if let WorkerHandoverInput::Complete { handover_id, .. }
+        | WorkerHandoverInput::Cancel { handover_id } = &input
+            && let Some(namespace) = self.engine.handover_namespace(handover_id)
+            && let Err(refused) = granted(&namespace)
+        {
+            return FunctionResult::Failure(refused);
+        }
+        let result = match input {
+            WorkerHandoverInput::Open {
+                name,
+                namespace,
+                replacement,
+                timeout_ms,
+            } => {
+                if crate::protocol::is_blank_namespace(&namespace) {
+                    return FunctionResult::Failure(ErrorBody::new(
+                        crate::protocol::INVALID_NAMESPACE,
+                        "namespace is empty: give it a name, or omit the field to use 'default'",
+                    ));
+                }
+                let namespace = crate::protocol::effective_namespace(&namespace);
+                if let Err(refused) = granted(namespace) {
+                    return FunctionResult::Failure(refused);
+                }
+                self.engine
+                    .open_handover(namespace, &name, replacement.as_deref(), millis(timeout_ms))
+                    .map(|(handover_id, holder)| WorkerHandoverResult {
+                        handover_id,
+                        status: "open".into(),
+                        worker_id: Some(holder.to_string()),
+                        ..Default::default()
+                    })
+            }
+            WorkerHandoverInput::Complete {
+                handover_id,
+                timeout_ms,
+                drain_timeout_ms,
+            } => self
+                .engine
+                .complete_handover(&handover_id, millis(timeout_ms), millis(drain_timeout_ms))
+                .await
+                .map(|moved| WorkerHandoverResult {
+                    handover_id,
+                    status: "completed".into(),
+                    previous_worker_id: Some(moved.previous.to_string()),
+                    worker_id: Some(moved.current.to_string()),
+                    unfinished_calls: Some(moved.unfinished),
+                    functions_left_out: moved.left_out,
+                }),
+            WorkerHandoverInput::Cancel { handover_id } => {
+                if self.engine.close_handover(&handover_id) {
+                    Ok(WorkerHandoverResult {
+                        handover_id,
+                        status: "cancelled".into(),
+                        ..Default::default()
+                    })
+                } else if self.engine.handover_completed(&handover_id) {
+                    Ok(WorkerHandoverResult {
+                        handover_id,
+                        status: "completed".into(),
+                        ..Default::default()
+                    })
+                } else {
+                    Err(crate::engine::handover::not_found(&handover_id))
+                }
+            }
+        };
+        match result {
+            Ok(result) => FunctionResult::Success(result),
+            Err(error) => FunctionResult::Failure(error),
+        }
     }
 
     #[function(

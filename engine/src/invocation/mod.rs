@@ -333,6 +333,14 @@ impl InvocationHandler {
             .is_some_and(|invocation| invocation.function_id == function_id)
     }
 
+    /// The connection that made a running call (`None` inside: the engine),
+    /// or `None` when the call is not running.
+    pub(crate) fn caller_of(&self, invocation_id: &Uuid) -> Option<Option<Uuid>> {
+        self.invocations
+            .get(invocation_id)
+            .map(|invocation| invocation.worker_id)
+    }
+
     pub fn halt_invocation(&self, invocation_id: &Uuid) {
         self.halt_generation(invocation_id, None);
     }

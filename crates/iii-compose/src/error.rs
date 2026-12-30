@@ -675,6 +675,12 @@ pub enum ComposeError {
     ReadinessTimeout { container: String, seconds: u64 },
 
     #[error(
+        "the engine closed the replacement of container '{container}' before it took over: restart \
+         it again"
+    )]
+    HandoverNotOpen { container: String },
+
+    #[error(
         "container '{container}' never registered, but worker '{registered_as}' appeared in \
          '{namespace}' while it was starting: a worker that names itself ignores \
          III_WORKER_NAME, so the container has to carry that same name"
@@ -1041,6 +1047,7 @@ impl ComposeError {
             Self::EngineReadinessTimeout { .. } => "ENGINE_STARTUP_TIMEOUT",
             Self::FunctionsInWrongNamespace { .. } => "FUNCTIONS_IN_WRONG_NAMESPACE",
             Self::ReadinessTimeout { .. } => "STARTUP_TIMEOUT",
+            Self::HandoverNotOpen { .. } => "HANDOVER_NOT_OPEN",
             Self::WorkerIgnoredNamespace { .. } => "WORKER_IGNORED_NAMESPACE",
             Self::FxTiersNotApplied { .. } => crate::fx::trust::TIERS_NOT_APPLIED,
             Self::WorkerNameMismatch { .. } => "WORKER_NAME_MISMATCH",

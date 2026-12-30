@@ -59,6 +59,27 @@ pub struct Session {
     pub fx_seal: Option<Arc<crate::fx::seal::SealBond>>,
 }
 
+/// Whether two connections are the same principal: both on ports without
+/// `rbac`, or both on RBAC ports with the same auth context, one that names
+/// someone (an empty context names no one). A worker name is no proof: it is
+/// whatever a connection declares.
+pub(crate) fn same_principal(before: Option<&Session>, now: Option<&Session>) -> bool {
+    let rbac = |session: Option<&Session>| session.is_some_and(|s| s.config.rbac.is_some());
+    match (before, now) {
+        (Some(before), Some(now)) if rbac(Some(before)) && rbac(Some(now)) => {
+            let names_someone = match &before.context {
+                Value::Null => false,
+                Value::Object(fields) => !fields.is_empty(),
+                _ => true,
+            };
+            names_someone && before.context == now.context
+        }
+        (Some(before), Some(now)) => !rbac(Some(before)) && !rbac(Some(now)),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 impl Session {
     /// Whether the limits of this session apply to the jobs that it queues: the queue worker runs
     /// them on its own connection, which has none of those limits.

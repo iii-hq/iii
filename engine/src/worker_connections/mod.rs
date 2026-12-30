@@ -612,6 +612,9 @@ pub struct WorkerConnection {
     /// returning early, so `cleanup_worker` returning always means the
     /// teardown has COMPLETED.
     pub cleanup_claimed: Arc<AtomicBool>,
+    /// Calls on their way to this connection and not in [`Self::invocations`] yet: they wait
+    /// for room in its queue.
+    pub(crate) calls_queueing: Arc<AtomicUsize>,
     /// Flips to true when the connection's teardown has completed.
     /// `subscribe()` + `wait_for(|d| *d)` to await it.
     pub cleanup_done: Arc<watch::Sender<bool>>,
@@ -700,6 +703,7 @@ crate::thread_safe::thread_safe!(WorkerConnection {
     pending_reattach,
     moved_lease,
     activity,
+    calls_queueing,
 });
 
 /// `(previous connection, reattach token)` of a deferred `Reattach`.
@@ -762,6 +766,7 @@ impl WorkerConnection {
             writer: Arc::default(),
             has_reader: Arc::new(AtomicBool::new(false)),
             cleanup_claimed: Arc::new(AtomicBool::new(false)),
+            calls_queueing: Arc::default(),
             cleanup_done: Arc::new(watch::channel(false).0),
             reattach_token: Uuid::new_v4(),
             features: Arc::new(WorkerFeatures::default()),
@@ -808,6 +813,7 @@ impl WorkerConnection {
             writer: Arc::default(),
             has_reader: Arc::new(AtomicBool::new(false)),
             cleanup_claimed: Arc::new(AtomicBool::new(false)),
+            calls_queueing: Arc::default(),
             cleanup_done: Arc::new(watch::channel(false).0),
             receive_message_limit: Arc::new(AtomicUsize::new(
                 crate::workers::worker::MAX_JSON_FRAME_BYTES,

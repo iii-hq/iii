@@ -1508,13 +1508,16 @@ impl ObserverRegistry {
         }
     }
 
-    /// Whether `connection` hosts `(namespace, function_id)` now.
+    /// Whether `connection` hosts `(namespace, function_id)` now, or did when
+    /// the worker that hosts it now replaced it: it answers for the calls it
+    /// was running then ([`Self::hand_over`]).
     fn hosts(&self, connection: Uuid, namespace: &str, function_id: &str) -> bool {
-        self.deps.get().is_some_and(|deps| {
+        let owner = self.deps.get().and_then(|deps| {
             deps.function_owners
                 .get(&(namespace, function_id) as &dyn crate::function::FunctionKey)
-                .is_some_and(|owner| owner.0 == connection)
-        })
+                .map(|owner| owner.0)
+        });
+        owner.is_some_and(|owner| self.calls_its_own(connection, owner, namespace, function_id))
     }
 
     /// The observers a host's match hook named for a call of `(namespace,
@@ -1796,7 +1799,15 @@ impl ObserverRegistry {
                 through_middleware,
                 &mut |plan| {
                     let id = fx_activation_id.get_or_insert_with(|| super::new_uuid().to_string());
-                    project_fx(observer, completed, id, encoded.is_some(), plan)
+                    let observer_id = observer.id_for_worker();
+                    project_fx(
+                        observer,
+                        &observer_id,
+                        completed,
+                        id,
+                        encoded.is_some(),
+                        plan,
+                    )
                 },
             ) {
                 tracing::debug!(observer_id = %observer.id, reason = %error.message, "activation denied by FX policy");
@@ -1909,6 +1920,8 @@ impl ObserverRegistry {
                 return;
             }
         };
+        // Read once: the worker may take the observer over under another id.
+        let observer_id = observer.id_for_worker();
         let activation_id = pending
             .fx_activation_id
             .clone()
@@ -1922,6 +1935,7 @@ impl ObserverRegistry {
             &mut |plan| {
                 project_fx(
                     observer,
+                    &observer_id,
                     &pending.event,
                     &activation_id,
                     encoded_handler.is_some(),
@@ -1979,7 +1993,7 @@ impl ObserverRegistry {
         // is the last holder.
         let (called, dispatch, fx_path, session) = match (&middleware, encoded_handler) {
             (Some(middleware), _) => {
-                let mut payload = project_owned(observer, &mut event, &activation_id);
+                let mut payload = project_owned(observer, &observer_id, &mut event, &activation_id);
                 if observer.deliver == Deliver::Payload {
                     describe_streams(&mut payload);
                 }
@@ -2002,7 +2016,7 @@ impl ObserverRegistry {
                 let dispatch = Dispatch::Encoded {
                     handler: encoded,
                     registration: handler,
-                    body: project_encoded(observer, &event, &activation_id),
+                    body: project_encoded(observer, &observer_id, &event, &activation_id),
                 };
                 let session = observing.session.clone();
                 (&*observer.target, dispatch, fx_path, session)
@@ -2010,7 +2024,7 @@ impl ObserverRegistry {
             (None, None) => {
                 let dispatch = Dispatch::Value {
                     handler,
-                    body: project_owned(observer, &mut event, &activation_id),
+                    body: project_owned(observer, &observer_id, &mut event, &activation_id),
                 };
                 let session = observing.session.clone();
                 (&*observer.target, dispatch, fx_path, session)
@@ -2031,7 +2045,7 @@ impl ObserverRegistry {
             },
             event.depth.saturating_add(1),
             Activation {
-                observer_id: observer.id.clone(),
+                observer_id,
                 activation_id: Some(activation_id),
             },
         );
@@ -2301,7 +2315,7 @@ impl ObserverRegistry {
                 .into_iter()
                 .filter(|id| seen.insert(id.clone()))
                 .collect();
-            if self.owner_of(&key).map(|owner| owner.connection) != Some(connection) {
+            if !self.hosts(connection, &key.0, &key.1) {
                 self.drop_matched(&key, &matched, observe_codes::REPORTER_NOT_OWNER);
                 continue;
             }
@@ -2547,12 +2561,6 @@ impl ObserverRegistry {
             .await
     }
 
-    /// Whether `connection` hosts the function that `observer` observes.
-    fn hosts_source(&self, connection: Uuid, observer: &Observer) -> bool {
-        self.owner_of(&observer.function)
-            .is_some_and(|owner| owner.connection == connection)
-    }
-
     /// The checks before policy: the observer exists, `worker` hosts its
     /// function and it is active. A refused fire-and-forget call counts a
     /// drop under the refusal's code: in the observer's counters, or, for
@@ -2579,7 +2587,7 @@ impl ObserverRegistry {
                 format!("no observer `{observer_id}`"),
             );
         };
-        if !self.hosts_source(worker, &observer) {
+        if !self.hosts(worker, &observer.function.0, &observer.function.1) {
             return refuse(
                 Some(&observer),
                 observe_codes::NOT_FUNCTION_OWNER,
@@ -2735,7 +2743,7 @@ impl ObserverRegistry {
             call.caller,
             depth.saturating_add(1),
             Activation {
-                observer_id: observer.id.clone(),
+                observer_id: observer.id_for_worker(),
                 activation_id: Some(Uuid::new_v4().to_string()),
             },
         );
@@ -3225,7 +3233,13 @@ impl Payload {
 /// stays whole.
 #[cfg(test)]
 fn project(observer: &Observer, completed: &Completed, activation_id: &str) -> Value {
-    payload(observer, completed, activation_id, None)
+    payload(
+        observer,
+        &observer.id_for_worker(),
+        completed,
+        activation_id,
+        None,
+    )
 }
 
 /// The target's first argument for the activation holding `completed`.
@@ -3235,11 +3249,12 @@ fn project(observer: &Observer, completed: &Completed, activation_id: &str) -> V
 /// field.
 fn project_owned(
     observer: &Observer,
+    observer_id: &str,
     completed: &mut Arc<Completed>,
     activation_id: &str,
 ) -> Value {
     let taken = Arc::get_mut(completed).map(Taken::from);
-    payload(observer, completed, activation_id, taken)
+    payload(observer, observer_id, completed, activation_id, taken)
 }
 
 /// The payload (the top-level fields plus what the observer captures that
@@ -3250,12 +3265,14 @@ fn project_owned(
 /// v0.25 did.
 fn payload(
     observer: &Observer,
+    observer_id: &str,
     completed: &Completed,
     activation_id: &str,
     mut taken: Option<Taken>,
 ) -> Value {
     build_payload(
         observer,
+        observer_id,
         completed,
         activation_id,
         |part| match &mut taken {
@@ -3267,6 +3284,7 @@ fn payload(
 
 fn build_payload(
     observer: &Observer,
+    observer_id: &str,
     completed: &Completed,
     activation_id: &str,
     mut part: impl FnMut(Part) -> Option<Value>,
@@ -3278,6 +3296,7 @@ fn build_payload(
     }
     build_envelope(
         observer,
+        observer_id,
         completed,
         activation_id,
         |_| true,
@@ -3287,6 +3306,7 @@ fn build_payload(
 
 fn build_envelope(
     observer: &Observer,
+    observer_id: &str,
     completed: &Completed,
     activation_id: &str,
     include: impl Fn(&str) -> bool,
@@ -3299,7 +3319,7 @@ fn build_envelope(
             envelope.insert(key.into(), value());
         }
     };
-    field("observer_id", &|| observer.id.clone().into());
+    field("observer_id", &|| observer_id.into());
     field("activation_id", &|| activation_id.into());
     field("function_id", &|| completed.function.1.clone().into());
     field("namespace", &|| completed.function.0.clone().into());
@@ -3343,6 +3363,7 @@ fn build_envelope(
 /// checks; neither the projected values nor a policy decision are retained.
 fn project_fx(
     observer: &Observer,
+    observer_id: &str,
     event: &Completed,
     id: &str,
     encoded: bool,
@@ -3356,7 +3377,7 @@ fn project_fx(
     // envelope field before cloning it (in particular a reported invocation ID).
     if matches!(observer.deliver, Deliver::Payload) {
         for (key, len) in [
-            ("observer_id", observer.id.len()),
+            ("observer_id", observer_id.len()),
             ("activation_id", id.len()),
             ("function_id", event.function.1.len()),
             ("namespace", event.function.0.len()),
@@ -3387,6 +3408,7 @@ fn project_fx(
         Deliver::Output => part(Part::Output, plan, 0).unwrap_or(Value::Null),
         Deliver::Payload => build_envelope(
             observer,
+            observer_id,
             event,
             id,
             |key| plan.property(key).is_some(),
@@ -3452,7 +3474,12 @@ type EncodedReader = fn(&Completed) -> Option<Arc<str>>;
 /// [`payload`] as JSON text, for a target a worker connection hosts: the
 /// same value, with the event's payloads encoded once and shared by its
 /// activations instead of copied into each.
-fn project_encoded(observer: &Observer, completed: &Completed, activation_id: &str) -> EncodedJson {
+fn project_encoded(
+    observer: &Observer,
+    observer_id: &str,
+    completed: &Completed,
+    activation_id: &str,
+) -> EncodedJson {
     let shipped = |text: Option<Arc<str>>| match text {
         Some(text) => EncodedJson::shared(text),
         None => EncodedJson::of(&Value::Null),
@@ -3464,7 +3491,7 @@ fn project_encoded(observer: &Observer, completed: &Completed, activation_id: &s
     }
     let capture = observer.capture;
     let mut envelope = ObjectWriter::new();
-    envelope.field("observer_id", &observer.id);
+    envelope.field("observer_id", &observer_id);
     envelope.field("activation_id", &activation_id);
     envelope.field("function_id", &completed.function.1);
     envelope.field("namespace", &completed.function.0);
@@ -5425,6 +5452,7 @@ mod tests {
                     function_available: true,
                     target_available: true,
                     owner_acked: true,
+                    ack_kept: false,
                     returning: false,
                     announced: None,
                     rejected_by_owner: false,
@@ -5530,7 +5558,12 @@ mod tests {
                 for capture in [CaptureSet::DEFAULT, every, none] {
                     let observer = observer(deliver, capture);
                     let mut text = String::new();
-                    let encoded = super::project_encoded(&observer, completed, "a-1");
+                    let encoded = super::project_encoded(
+                        &observer,
+                        &observer.id_for_worker(),
+                        completed,
+                        "a-1",
+                    );
                     encoded.write_to(&mut text);
                     assert_eq!(text.len(), encoded.len());
                     assert_eq!(
@@ -6312,7 +6345,8 @@ mod tests {
 
         for event in [&echoed, &plain] {
             let mut sent = String::new();
-            super::project_encoded(&observer, event, "a-1").write_to(&mut sent);
+            super::project_encoded(&observer, &observer.id_for_worker(), event, "a-1")
+                .write_to(&mut sent);
             assert_eq!(
                 serde_json::from_str::<Value>(&sent).unwrap(),
                 super::project(&observer, event, "a-1")
