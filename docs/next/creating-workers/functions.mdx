@@ -482,7 +482,9 @@ engine:
 ```
 
 Then stop Compose and start it again: it does not apply a change of the `engine:` section while it
-runs.
+runs. These steps apply when Compose starts the engine (`iii compose --up`). For an engine that
+Compose did not start, such as one that `--engine` or `III_URL` names, add `iii-http-functions` to
+the `workers` list of that engine's `config.yaml`, and restart that engine.
 
 For its security settings, see
 [Migrate from HTTP-invoked functions](../upgrading/migrate-from-http-functions).

@@ -856,9 +856,9 @@ newer events. Each event has `kind`, `at_ms` (host time, milliseconds since the 
 | `dns`        | `name`, `record_type` (`A`, `AAAA`, ...) and `answers`, the addresses the guest got.                                                                                                                                               |
 | `tcp`, `udp` | `address` and `port`; `name`, the name the guest looked up to get `address`, when it did; `to`, `host` or `outside`; `action`, `allowed`, `refused` or `forwarded`. A UDP flow gives one event per destination and second at most. |
 
-The adapter keeps a bounded number of events per sandbox. The reply's `dropped` counts each event
-of the sandbox that it did not keep, whatever `after` is. The reply leaves `dropped` out when it is
-0. A check that must see every event fails when the reply has it.
+The adapter keeps a bounded number of events per sandbox. The reply's `dropped` counts the events
+after `after` that it did not keep. An absent `dropped` is 0. A check that must see every event fails
+when `dropped` is more than 0.
 
 ## Boundaries
 

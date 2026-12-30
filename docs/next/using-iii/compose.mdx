@@ -605,7 +605,9 @@ A change that applies to the whole project and not to one worker is refused befo
 
 While the `engine:` section of the file differs from the one that Compose holds, `compose::status`
 and `compose::validate` also fail with `ENGINE_RESTART_REQUIRED`. `compose::down` still stops the
-workers.
+workers. On an external engine, a section added to a file that had none gives these calls
+`ENGINE_SECTION_REQUIRES_MANAGED_START`, and with `--engine` or `III_URL` they do not compare a
+section that the file already had.
 
 Other calls that read the file:
 
