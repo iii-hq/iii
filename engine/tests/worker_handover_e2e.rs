@@ -76,20 +76,48 @@ async fn announce_replacement(port: u16, name: &str) -> Client {
     replaces(next, name).await
 }
 
-async fn replaces(mut next: Client, name: &str) -> Client {
-    next.send(json!({
-        "type": "invokefunction",
-        "function_id": "engine::workers::register",
-        "data": {
-            "runtime": "test", "version": "0.25.0", "name": name,
-            // Only a worker with a process is listed.
-            "pid": std::process::id(), "isolation": "handover:next",
-            "features": observe_support::OBSERVE_V1,
-        },
-        "action": { "type": "void" },
-    }))
-    .await;
-    next
+async fn replaces(next: Client, name: &str) -> Client {
+    announces(next, name, json!({ "isolation": "handover:next" })).await
+}
+
+/// Registers `worker` as `name`, with `more` in what it says of itself.
+async fn announces(mut worker: Client, name: &str, more: Value) -> Client {
+    let mut data = json!({
+        "runtime": "test", "version": "0.25.0", "name": name,
+        // Only a worker with a process is listed.
+        "pid": std::process::id(),
+        "features": observe_support::OBSERVE_V1,
+    });
+    let more = more.as_object().cloned().unwrap_or_default();
+    data.as_object_mut().unwrap().extend(more);
+    worker
+        .send(json!({
+            "type": "invokefunction",
+            "function_id": "engine::workers::register",
+            "data": data,
+            "action": { "type": "void" },
+        }))
+        .await;
+    worker
+}
+
+/// What a worker declares so that the engine gives it calls with limits.
+const TAKES_LIMITS: [&str; 4] = [
+    "observe.v1",
+    "local-dispatch.v1",
+    "fx.context.v1",
+    "fx.publication.v1",
+];
+
+/// Tiers that open each read, and with `unknown` a function that does not say what it does.
+fn reads(unknown: bool) -> Value {
+    let mut tier = json!({
+        "name": "reads", "grade": "declared", "effects": { "read": "all", "connects": "all" },
+    });
+    if unknown {
+        tier["unknown"] = json!("all");
+    }
+    json!({ "tiers": [tier] })
 }
 
 /// Opens the handover of `svc` for the worker that says it is `next`.
@@ -1259,3 +1287,54 @@ async fn a_replaced_worker_has_no_part_in_another_principals_functions() {
     let event = watcher.invoked("watcher::on").await;
     assert_eq!(event["data"]["input"]["n"], 2, "{event}");
 }
+
+/// The tiers of a replacement are in force before it takes the name: what it registers is not
+/// held back by them, and none of its calls runs without them.
+#[tokio::test]
+async fn a_replacement_brings_its_own_tiers() {
+    let t = engine().await;
+    let mut supervisor = connect(&t, "supervisor", true).await;
+    let mut other = connect(&t, "other", true).await;
+    other.register_function("other::write").await;
+    registered(&t.engine, "default", "other::write").await;
+    let mut old = connect(&t, "svc", true).await;
+    old.register_function("svc::run").await;
+    registered(&t.engine, "default", "svc::run").await;
+    let call = old.call("other::write", json!({})).await;
+    let served = other.invoked("other::write").await;
+    other.reply(&served, json!({ "by": "other" })).await;
+    assert_eq!(old.result(call).await["result"]["by"], "other");
+
+    let id = opened_for_next(&mut supervisor).await;
+    let next = Client::open(t.port, "svc").await;
+    let more = json!({ "isolation": "handover:next", "fx": reads(false) });
+    let mut next = announces(next, "svc", more).await;
+    next.register_function("svc::run").await;
+    let completing = complete(&mut supervisor, &id, 1_000).await;
+    let done = supervisor.result(completing).await;
+    assert_eq!(done["result"]["status"], "completed", "{done}");
+    let call = next.call("other::write", json!({})).await;
+    let denied = next.result(call).await;
+    assert_eq!(denied["error"]["code"], "FX_DENIED", "{denied}");
+}
+
+/// What it calls before it has the name has its limits too.
+#[tokio::test]
+async fn a_waiting_replacement_is_held_to_its_tiers() {
+    let t = engine().await;
+    let mut supervisor = connect(&t, "supervisor", true).await;
+    let mut other = connect(&t, "other", true).await;
+    other.register_function("other::write").await;
+    registered(&t.engine, "default", "other::write").await;
+    let _old = connect(&t, "svc", true).await;
+
+    opened_for_next(&mut supervisor).await;
+    let next = Client::open(t.port, "svc").await;
+    let more = json!({ "isolation": "handover:next", "fx": reads(false) });
+    let mut next = announces(next, "svc", more).await;
+    let call = next.call("other::write", json!({})).await;
+    let denied = next.result(call).await;
+    assert_eq!(denied["error"]["code"], "FX_DENIED", "{denied}");
+    assert!(!holds_name(&t, &next));
+}
+

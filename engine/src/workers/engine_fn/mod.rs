@@ -1912,7 +1912,7 @@ impl EngineFunctionsWorker {
                 Ok::<_, String>((fx, scope))
             })
             .transpose();
-        let fx = match fx {
+        let mut fx = match fx {
             Ok(fx) => fx,
             Err(reason) => {
                 // The reason can quote the worker's own keys and values.
@@ -2060,6 +2060,7 @@ impl EngineFunctionsWorker {
                     uuid,
                     worker_name,
                     input.isolation.as_deref(),
+                    &mut fx,
                 )
                 .await
         {

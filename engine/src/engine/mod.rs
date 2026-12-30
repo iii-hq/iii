@@ -592,6 +592,9 @@ pub(crate) struct PublicationReceipt {
     ready: std::sync::atomic::AtomicBool,
 }
 
+/// The `fx` of a worker's register, with the limits it gives to the calls of the worker.
+pub(crate) type AnnouncedFx = (crate::fx::WorkerFx, Option<iii_fx_policy::ScopeLimit>);
+
 /// A handler and, when limits were checked before the call, the context of that call.
 type FoundHandler = (
     Arc<crate::function::HandlerFn>,
@@ -5935,12 +5938,16 @@ impl Engine {
     /// away first, or when its handover closes.
     /// Its registrations stay queued meanwhile, since its namespace is not
     /// resolved yet.
+    ///
+    /// `fx` is what the connection announced: a replacement gets it here, before
+    /// it waits, and any other after the claim, from the caller.
     pub(crate) async fn claim_worker_name_or_wait(
         &self,
         namespace: &str,
         worker_id: Uuid,
         worker_name: &str,
         isolation: Option<&str>,
+        fx: &mut Option<AnnouncedFx>,
     ) -> Result<(), NamespaceConflict> {
         let key = (namespace.to_string(), worker_name.to_string());
         let token = isolation.and_then(|value| value.strip_prefix(handover::REPLACEMENT_PREFIX));
@@ -6005,11 +6012,14 @@ impl Engine {
             };
             // Asked first: on a `wait` listener too, a handover with no token has to know
             // which connection is the replacement.
-            if !replacing
-                && !self.joins_handover(&key, worker_id, None)
-                && !waits_for_its_name(&waiter)
-            {
+            let joined = replacing || self.joins_handover(&key, worker_id, None);
+            if !joined && !waits_for_its_name(&waiter) {
                 return Err(conflict);
+            }
+            // `complete` waits for the registrations of the replacement, and those wait for its
+            // tiers.
+            if joined && let Some((fx, scope)) = fx.take() {
+                self.set_worker_fx(&worker_id, fx, scope);
             }
             // The register cancelled the grace timer before it came here. If
             // the timer had already drained (a register later than the grace
@@ -7696,7 +7706,7 @@ mod tests {
             let (engine, id) = (engine.clone(), worker.id);
             tokio::spawn(async move {
                 engine
-                    .claim_worker_name_or_wait("orders", id, "state", None)
+                    .claim_worker_name_or_wait("orders", id, "state", None, &mut None)
                     .await
             })
         };
@@ -7781,7 +7791,7 @@ mod tests {
             let (engine, id) = (engine.clone(), waiter.id);
             tokio::spawn(async move {
                 engine
-                    .claim_worker_name_or_wait("orders", id, "state", None)
+                    .claim_worker_name_or_wait("orders", id, "state", None, &mut None)
                     .await
             })
         };
