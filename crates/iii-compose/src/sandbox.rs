@@ -897,7 +897,7 @@ fn is_generated_adapter(text: &str, file: &ComposeFile, key: &str) -> Result<boo
     if !matches!(file.containers[key].worker, WorkerSource::Package { .. }) {
         return Ok(false);
     }
-    let graphs = crate::lockfile::graphs(&file.path)?;
+    let graphs = crate::lockfile::graphs(file)?;
     Ok(crate::daemon::generated_dependencies(text, file, &graphs)?.contains(key))
 }
 
@@ -1066,7 +1066,7 @@ async fn rewrite_checked(
         return Ok(None);
     }
 
-    let mut next = ComposeFile::parse(&text, path)?;
+    let mut next = ComposeFile::parse_as_loaded(&text, path)?;
     prepared.attach_to(&mut next);
     check(&next)?;
     crate::dag::validate_dependencies(&next)?;
@@ -1194,7 +1194,7 @@ async fn reprepare(
     selected: &BTreeMap<String, String>,
     selections: &BTreeMap<String, crate::registry::Selection>,
 ) -> Result<()> {
-    *current = ComposeFile::parse(edited, path)?;
+    *current = ComposeFile::parse_as_loaded(edited, path)?;
     let mut versions = selected.clone();
     for key in current.containers.keys() {
         if let Some(version) = prepared.resolved_version(key) {
@@ -3898,6 +3898,7 @@ pub(crate) mod tests {
             sealed_run: None,
             last_sealed_run: None,
             ceiling: None,
+            started: None,
             update_pending: false,
         };
         for mut records in [

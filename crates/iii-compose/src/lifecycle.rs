@@ -723,7 +723,7 @@ async fn up_scoped(
             })
             .collect();
         let mut outdated = starting.clone();
-        outdated.retain(|key| has_outdated_trust(ctx, key, records));
+        outdated.retain(|key| started_otherwise(ctx, key, records));
         let mut outcomes = futures::stream::iter(starting.into_iter().map(|key| {
             let shutdown = shutdown.clone();
             let start_operation_id = operation_id.clone();
@@ -1440,6 +1440,7 @@ fn record_unconfirmed(
             sealed_run: None,
             last_sealed_run: None,
             ceiling: None,
+            started: None,
             update_pending: false,
         });
     record.status = ChildStatus::Failed;
@@ -1461,15 +1462,19 @@ pub(crate) fn record_of(ctx: &LifecycleCtx<'_>, child: &Child, status: ChildStat
     record
 }
 
-/// iii fx: whether container `key` last started with another trust than the file gives it now. Its
-/// VM keeps that trust, so no start reattaches to it.
-fn has_outdated_trust(
+/// Whether container `key` last started from another declaration than the file has now, or (iii fx)
+/// with another trust. Its VM keeps both, so no start reattaches to it.
+fn started_otherwise(
     ctx: &LifecycleCtx<'_>,
     key: &str,
     records: &BTreeMap<String, ChildRecord>,
 ) -> bool {
-    let record = records.get(key);
-    record.is_some_and(|record| crate::fx::trust::is_outdated(ctx.file, key, record))
+    let (Some(record), Some(container)) = (records.get(key), ctx.file.containers.get(key)) else {
+        return false;
+    };
+    let started = record.started.as_deref();
+    crate::fx::trust::is_outdated(ctx.file, key, record)
+        || started.is_some_and(|started| !crate::project::edit::same(started, container))
 }
 
 /// The record of a supervisor attempt that failed: the supervisor retries, or marks the
@@ -1508,6 +1513,7 @@ fn record_start_failure(
             sealed_run: None,
             last_sealed_run: None,
             ceiling: None,
+            started: None,
             update_pending: false,
         });
     record.status = ChildStatus::Failed;
@@ -1770,13 +1776,14 @@ async fn restart_one_scoped(
         // The VM of a dead `iii call sandbox::start` stays up under the name. A supervised
         // retry has no release to wait for, as its command reattaches; a restart
         // someone asked for, after an edit say, boots that VM anew. A sealed run never
-        // reattaches, nor does a VM that booted with another trust than the file gives now.
+        // reattaches, nor does a VM that booted from another declaration or trust than the file
+        // gives now.
         let sealed = ctx
             .file
             .containers
             .get(key)
             .is_some_and(|container| container.fx.sealed);
-        let outdated = has_outdated_trust(ctx, key, records);
+        let outdated = started_otherwise(ctx, key, records);
         let released = async {
             if retry.is_none() || sealed || outdated {
                 // A sealed start checks this stop again, before it goes on.
@@ -1931,8 +1938,8 @@ async fn open_handover(
     }
     let refused = if crate::sandbox::runs_in_vm(container) {
         "it runs in a VM or a jail".to_string()
-    } else if has_outdated_trust(ctx, key, records) {
-        "its trust changed".to_string()
+    } else if started_with_other_fx(ctx, key, records) {
+        "its fx or its trust changed".to_string()
     } else {
         match has_other_fx(ctx, container, key).await {
             Ok(false) => match open_with_token(ctx, key, false).await {
@@ -1948,6 +1955,21 @@ async fn open_handover(
         false,
     );
     None
+}
+
+/// iii fx: whether container `key` started with another `fx` than the file has now, or with another
+/// trust. Another edit of it does not stop it before its replacement starts.
+fn started_with_other_fx(
+    ctx: &LifecycleCtx<'_>,
+    key: &str,
+    records: &BTreeMap<String, ChildRecord>,
+) -> bool {
+    let (Some(record), Some(container)) = (records.get(key), ctx.file.containers.get(key)) else {
+        return false;
+    };
+    let started = record.started.as_deref();
+    crate::fx::trust::is_outdated(ctx.file, key, record)
+        || started.is_some_and(|started| started.fx != container.fx)
 }
 
 /// iii fx: whether the worker that runs for container `key` has other limits than the file gives
@@ -2902,6 +2924,16 @@ async fn start_one_until_shutdown(
             .into());
     }
     slot.starting();
+    if let Some(resolved) = &container.resolved_package {
+        let file = crate::spawn::canonical_compose_file(&ctx.file.path);
+        wait_or_interrupt!(crate::registry::place_package(
+            file.parent().unwrap_or(std::path::Path::new(".")),
+            ctx.package_cache,
+            key,
+            resolved,
+            crate::vm_binary::platform(container),
+        ))?;
+    }
     if let Some(reason) = crate::build_step::due(&ctx.file.path, key, container).await {
         let detail = reason.describe();
         report::daemon_line(&format!("{key}: {detail}"), false);
@@ -3054,6 +3086,7 @@ async fn start_one_until_shutdown(
     let mut record = record_of(ctx, &child, ChildStatus::Ready);
     let ceiling = crate::fx::trust::ceiling(container, &ctx.file.fx.trusted_authors);
     record.ceiling = Some(ceiling.as_str().to_string());
+    record.started = Some(Box::new(container.clone()));
     Ok((record, child))
 }
 
@@ -4601,11 +4634,13 @@ pub(crate) async fn build_one(
 }
 
 /// Makes `.iii/workers/` match the lock after a package install (spec 7.5, 11.2). A project that
-/// locks no package and has no `.iii/workers/` has nothing to match.
+/// locks no package and has no `.iii/workers/` has nothing to match. The directory of a container
+/// of `keep` stays as it is, whatever the lock says: its worker still runs from it.
 pub(crate) async fn materialize_packages(
     compose_file: &std::path::Path,
     package_cache: &std::path::Path,
     lock: &crate::lockfile::PreparedLock,
+    keep: &std::collections::BTreeSet<String>,
 ) -> Result<()> {
     let compose_file = crate::spawn::canonical_compose_file(compose_file);
     let compose_dir = compose_file.parent().unwrap_or(std::path::Path::new("."));
@@ -4613,7 +4648,8 @@ pub(crate) async fn materialize_packages(
     if lock.packages().next().is_none() && !workers.exists() {
         return Ok(());
     }
-    crate::registry::materialize_project(compose_dir, package_cache, lock).await
+    crate::registry::materialize_project_checked(compose_dir, package_cache, lock, keep, || Ok(()))
+        .await
 }
 
 /// Tells the operation `operation_id` belongs to, when one is followed, what `key` is doing.
@@ -5650,6 +5686,7 @@ containers:
                     sealed_run: Some(exact_boot()),
                     last_sealed_run: None,
                     ceiling: None,
+                    started: None,
                     update_pending: false,
                 },
             )])
@@ -5774,6 +5811,7 @@ containers:
             sealed_run: None,
             last_sealed_run: None,
             ceiling: None,
+            started: None,
             update_pending: false,
         };
         let failed = |code| sealed_refusal("api", Refusal::new(code, "the attempt failed"));
@@ -5812,6 +5850,7 @@ containers:
             sealed_run: None,
             last_sealed_run: None,
             ceiling: None,
+            started: None,
             update_pending: false,
         };
         let refusal =
@@ -5856,6 +5895,7 @@ containers:
             sealed_run: None,
             last_sealed_run: None,
             ceiling: None,
+            started: None,
             update_pending: false,
         };
         let refusal =
@@ -6527,6 +6567,7 @@ containers:
                 sealed_run: boot,
                 last_sealed_run: None,
                 ceiling: None,
+                started: None,
                 update_pending: false,
             },
         )])
@@ -8830,6 +8871,7 @@ mod start_first_tests {
         dir: tempfile::TempDir,
         project: Arc<crate::project::Project>,
         engine: Arc<Faults>,
+        url: String,
         _cleanup: crate::daemon::findings_lifecycle_tests::ProcessCleanup,
     }
 
@@ -8934,6 +8976,7 @@ mod start_first_tests {
                     };
                     fault.unwrap_or_else(|| answered(serde_json::json!({ "handover_id": "one" })))
                 }
+                "compose::list" => answered(serde_json::json!({ "projects": [] })),
                 "configuration::get" if wrong.unreadable.swap(false, Ordering::SeqCst) => {
                     failure("TIMEOUT")
                 }
@@ -8958,7 +9001,7 @@ mod start_first_tests {
                 "shop".into(),
                 file,
                 engine,
-                url,
+                url.clone(),
             )
             .await
             .unwrap();
@@ -8968,6 +9011,7 @@ mod start_first_tests {
                 dir,
                 project,
                 engine: faults,
+                url,
                 _cleanup: cleanup,
             }
         }
@@ -9400,6 +9444,81 @@ mod start_first_tests {
         assert_eq!(unchanged, processes, "applied once");
     }
 
+    /// What `api` runs, seen from the file before and after its `sleep 60` became `sleep 61`: for
+    /// each, whether `api` still has to restart for it.
+    async fn outdated_for(api: &Running, before: &ComposeFile) -> (bool, bool) {
+        let after = ComposeFile::load(api.dir.path().join("worker-compose.yaml")).unwrap();
+        let outdated = async |file| api.project.outdated(file).await == ["api"];
+        (outdated(before).await, outdated(&after).await)
+    }
+
+    /// An edit of another setting than `fx` starts the replacement beside the running worker. It
+    /// took over, so the worker runs the edit.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_replacement_that_takes_over_runs_the_edit() {
+        let api = Running::up("").await;
+        let before = api.project.held_file().await;
+        let up = api.edit("sleep 60", "sleep 61").await;
+        let outdated = outdated_for(&api, &before).await;
+        api.project.shutdown().await;
+        assert_eq!(up.status, crate::lifecycle::OpStatus::Ok, "{up:?}");
+        let asked = api.engine.asked.load(Ordering::SeqCst);
+        assert!(asked, "the running one stopped first");
+        assert_eq!(outdated, (true, false));
+    }
+
+    /// One that fails leaves the worker as it was, and the edit open.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_replacement_that_fails_leaves_the_edit_open() {
+        let api = Running::up("").await;
+        let before = api.project.held_file().await;
+        *api.engine.complete.lock().unwrap() = Some(failure("HANDOVER_TIMEOUT"));
+        let up = api.edit("sleep 60", "sleep 61").await;
+        let outdated = outdated_for(&api, &before).await;
+        api.project.shutdown().await;
+        assert_eq!(up.status, crate::lifecycle::OpStatus::Failed, "{up:?}");
+        assert_eq!(outdated, (false, true));
+    }
+
+    /// A second copy with an edited file takes `api` over from the running one: the worker that it
+    /// started runs that file.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_worker_that_was_taken_over_runs_the_file_of_the_new_copy() {
+        let api = Running::up("").await;
+        let before = api.project.held_file().await;
+        let path = api.dir.path().join("worker-compose.yaml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, text.replace("sleep 60", "sleep 61")).unwrap();
+        let after = ComposeFile::load(&path).unwrap();
+        let engine = crate::engine::EngineClient::connect(&api.url, "second", "shop");
+        while !engine.is_connected() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        // As the take-over of the daemon's name does.
+        engine.mark_handover();
+        let copy = crate::project::Project::open(
+            &format!("second-copy-{}", uuid::Uuid::new_v4()),
+            "shop".into(),
+            after.clone(),
+            Arc::new(engine),
+            api.url.clone(),
+        )
+        .await
+        .unwrap();
+        let shutdown = crate::shutdown::ShutdownController::default();
+        let up = copy
+            .take_over_until_shutdown("take".into(), shutdown.signal(), &Default::default())
+            .await
+            .expect("it is not interrupted");
+        let outdated = (copy.outdated(&before).await, copy.outdated(&after).await);
+        copy.shutdown().await;
+        api.project.shutdown().await;
+        assert_eq!(up.status, crate::lifecycle::OpStatus::Ok, "{up:?}");
+        let asked = api.engine.asked.load(Ordering::SeqCst);
+        assert!(asked, "it did not take the name over");
+        assert_eq!(outdated, (vec!["api".to_string()], vec![]));
+    }
+
     const TIERS: &str = "      order: start-first\n    fx: {tiers: [read-only]}\n";
     const NO_TIERS: &str = "      order: start-first\n";
 
@@ -9556,7 +9675,9 @@ mod start_first_tests {
     async fn an_update_cancelled_before_it_got_to_a_worker_is_still_pending() {
         let api = Running::up("").await;
         let operations = crate::operation::OperationManager::new(api.project.engine().client());
-        let operation = operations.create_with_id("add".into(), 1).await.unwrap();
+        // An id of its own: operations are found by their prefix, in the whole process.
+        let id = format!("cancelled-{}", uuid::Uuid::new_v4());
+        let operation = operations.create_with_id(id.clone(), 1).await.unwrap();
         operation.cancel();
         let path = api.dir.path().join("worker-compose.yaml");
         let text = std::fs::read_to_string(&path).unwrap();
@@ -9564,7 +9685,7 @@ mod start_first_tests {
         let file = ComposeFile::load(&path).unwrap();
         let (_, _, interrupted) = api
             .project
-            .reconcile_file(file.clone(), &["api".into()], "add".into())
+            .reconcile_file(file.clone(), &["api".into()], id)
             .await;
         let pending = api.project.pending_rebuilds(&file).await;
         api.project.shutdown().await;

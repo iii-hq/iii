@@ -742,7 +742,7 @@ iii call compose::up
 `compose::up` reads the file again and checks all of it before it stops anything. A file that does
 not load is refused with the error of a load, such as `INVALID_COMPOSE_FILE` or
 `UNKNOWN_DEPENDENCY`, and every worker keeps running. Then `compose::up` compares each worker's
-declaration in the file with the declaration that Compose holds:
+declaration in the file with the declaration that the running worker started from:
 
 | In the file on disk                      | What `compose::up` does                                                                             |
 | ---------------------------------------- | --------------------------------------------------------------------------------------------------- |
@@ -762,6 +762,9 @@ in the file.
   that the worker takes: `startup_timeout`, `required_default`, `restart_default`, `fx.stale`,
   `fx.tiers`, and the grade ceiling that `fx.trust.authors` gives the worker. A changed
   `stop_timeout` restarts no worker: it applies to the next stop.
+- For a registry worker, the version that `worker-compose.lock` resolves counts, and not the text
+  of the selector: a pin of the version that runs restarts nothing. A `start_after` that only loses
+  workers restarts nothing.
 - A new value in an `env_file`, and a change in the worker's own files, such as its code or its
   `interface.json`, are not a change of the declaration. They apply at the worker's next start, such
   as `compose::restart worker=<key>`.
@@ -782,7 +785,9 @@ in the file.
 - When the restart of a changed worker fails, the worker stays `failed`, and the same `compose::up`
   does not start it again. A worker that is not required is named in `not_required_failures`. A
   required worker fails the call with its code, as a `compose::restart` of that worker does, the
-  workers that start after it do not start, and nothing is rolled back.
+  workers that start after it do not start, and nothing is rolled back. A worker with
+  `order: start-first` keeps running its previous declaration instead, and the next `compose::up`
+  tries again.
 - When a `compose::up` is cancelled before it restarts a changed worker, that worker keeps running
   its previous declaration, and the next `compose::up` restarts it.
 - A sealed worker that changed gets a new sealed run with a new seal: see
@@ -809,16 +814,25 @@ Other calls that read the file:
   first.
 - A new start of Compose, such as `iii compose --up`, also reads the file.
 - `compose::restart worker=<key>` restarts the worker from the declaration that Compose holds. It
-  does not apply an edit of the file, as `docker compose restart` does not. It reads the file only
-  to check it, to resolve its packages, and to take `fx.trust.authors`, so a removed author counts
-  no more. It fails when the file does not load. Each start reads its `env_file` again.
+  does not apply an edit of the file, as `docker compose restart` does not, also when the edit gives
+  the worker another package version. It reads the file only to check it, to resolve and lock its
+  packages, and to take `fx.trust.authors`, so a removed author counts no more. It fails when the
+  file does not load. Each start reads its `env_file` again.
+- `compose::build` also builds the declaration that Compose holds. Apply the edit first, with
+  `compose::up`: it builds a new package version itself.
 - When `compose::add` or `compose::remove` changes the file, Compose then holds the file as it is
   on disk, with that change. The call starts, restarts, or stops the workers its change touches,
   then starts every declared worker that is not running, from that file. An edit by hand of another
-  running worker applies at that worker's next start: as Compose then holds the edited declaration,
-  `compose::up` does not restart the worker, unless `fx.trust.authors`, or an author that
-  `compose::update` recorded in the lock, gives it another ceiling.
-- A `compose::update` that restarts the project reads the file again.
+  running worker waits for the next `compose::up`: until then that worker keeps the declaration that
+  it runs, with its package files in `.iii/workers/`, also when it starts again after a crash. A
+  worker that an edit by hand took out of the file also keeps running until the next `compose::up`,
+  which removes it. When it is a VM and the call restarts its sandbox adapter, it stops with the
+  adapter, and the answer names it.
+- `compose::add` also compares the workers that it names with the file, as `compose::up` does, and
+  restarts one that runs something else, also when the file already has all that the call asks for.
+- A `compose::update` that moves a package restarts the project from the file. One that moves none
+  compares the workers that it updates with the file, and restarts only those that run something
+  else.
 
 ### Updating workers
 
@@ -1199,11 +1213,12 @@ For what a failed or cancelled build leaves, see
 iii call compose::status --namespace dev file=./worker-compose.yaml
 ```
 
-Each worker has its `state`, `version` (the locked version, or `local` for a `path://` worker),
-`requested` selector, `pid`, `owned`, `log_path`, and `last_error` when there is one. `owned` is
-`false` for a worker the daemon knows about but did not start. A [sealed worker](#a-sealed-worker)
-with a run also has `boundary`: `vm` or `jail`, as the adapter's receipt states, until Compose
-revokes the seal of the run. With `boundary: jail`, it also has `vm_unavailable`: why the run is
+Each worker has its `state`, `version` (the version that it runs, the locked version when it does
+not run, or `local` for a `path://` worker), `requested` selector, `pid`, `owned`, `log_path`, and
+`last_error` when there is one. `owned` is `false` for a worker the daemon knows about but did not
+start. A [sealed worker](#a-sealed-worker) with a run also has `boundary`: `vm` or `jail`, as the
+adapter's receipt states, until Compose revokes the seal of the run. With `boundary: jail`, it also
+has `vm_unavailable`: why the run is
 not in a VM, as the adapter said after the run became ready (see
 [In a jail and not in a VM](#in-a-jail-and-not-in-a-vm)). When the seal leaves out a place of
 `interface.json`, it also has `seal_left_out` (see

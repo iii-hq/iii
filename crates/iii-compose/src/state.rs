@@ -116,6 +116,12 @@ pub struct ChildRecord {
     /// `None` for a child that never became ready, and in state written before it existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ceiling: Option<String>,
+    /// The declaration, with its locked package, that the child started from: what `compose::up`
+    /// compares with the file. In memory only, as it can hold secrets of `environment`. `None` for
+    /// a child that never became ready, and for an adopted one: `compose::up` restarts that one,
+    /// unless another live compose owns it.
+    #[serde(skip)]
+    pub started: Option<Box<crate::config::Container>>,
     /// An edit of it did not start, so it runs as it was before: the next add or update starts
     /// what the file says now.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -154,6 +160,7 @@ impl ChildRecord {
             sealed_run: None,
             last_sealed_run: None,
             ceiling: None,
+            started: None,
             update_pending: false,
         }
     }
@@ -177,6 +184,7 @@ impl ChildRecord {
                 sealed_run: None,
                 last_sealed_run: Some(run.run().clone()),
                 ceiling: None,
+                started: None,
                 update_pending: false,
             },
         }
@@ -233,6 +241,11 @@ impl Owner {
             return self.birth == birth_identity(self.pid);
         }
         crate::process::is_running(self.pid) && self.birth.matches(&birth_identity(self.pid))
+    }
+
+    /// Whether it is a compose process other than this one, and still running.
+    pub fn is_another_alive(&self) -> bool {
+        self.pid != std::process::id() && self.is_alive()
     }
 }
 
@@ -511,6 +524,7 @@ mod reconcile_tests {
             sealed_run: None,
             last_sealed_run: None,
             ceiling: None,
+            started: None,
             update_pending: false,
         };
         assert_eq!(reconcile(&never_ran), Reconciliation::Stopped);
@@ -619,6 +633,7 @@ mod reconcile_tests {
             sealed_run: None,
             last_sealed_run: None,
             ceiling: None,
+            started: None,
             update_pending: false,
         };
         let text = serde_json::to_string(&record).unwrap();

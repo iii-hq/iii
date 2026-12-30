@@ -57,17 +57,12 @@ async fn build_with_mode(file: &Path, frozen: bool) -> Result<BuildReport> {
     // Read through the canonical path, once, and parsed from that read: the snapshot the stale
     // checks compare with. A symlink that changes targets meanwhile, or a second read, could
     // otherwise pair one project's text with another's directory.
-    let canonical = std::fs::canonicalize(file)
-        .or_else(|_| std::path::absolute(file))
-        .map_err(|source| ComposeError::Io {
-            path: file.to_path_buf(),
-            source,
-        })?;
+    let canonical = crate::spawn::canonical_compose_file(file);
     let text = std::fs::read_to_string(&canonical).map_err(|source| ComposeError::Io {
         path: file.to_path_buf(),
         source,
     })?;
-    let mut file = ComposeFile::parse(&text, canonical)?;
+    let mut file = ComposeFile::parse_as_loaded(&text, canonical)?;
     // The lock as this build found it, before anything read it. Beside the
     // canonical file, as `prepare` reads it: a symlinked compose file has its
     // lock beside its target.
@@ -195,8 +190,14 @@ async fn build_with_mode(file: &Path, frozen: bool) -> Result<BuildReport> {
         Ok(())
     };
     let compose_dir = crate::build_record::compose_dir(&file.path);
-    if let Err(error) =
-        registry::materialize_project_checked(compose_dir, &cache, &prepared, unchanged).await
+    if let Err(error) = registry::materialize_project_checked(
+        compose_dir,
+        &cache,
+        &prepared,
+        &Default::default(),
+        unchanged,
+    )
+    .await
     {
         report::plan_done();
         report::summary_failed("build", error.code(), began.elapsed());

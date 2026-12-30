@@ -165,7 +165,7 @@ pub(crate) fn on_startup(
         return Ok(None);
     }
     // As `ComposeFile::load` names it, which is how the old daemon named it.
-    let file = super::check::canonical(file);
+    let file = crate::spawn::canonical_compose_file(file);
     let paths = Paths::for_project(&file);
     if !paths.record.exists() {
         return Ok(None);
@@ -175,7 +175,7 @@ pub(crate) fn on_startup(
         Loaded::Missing => return Ok(None),
         Loaded::Damaged => {
             let exe = std::env::current_exe()
-                .map(|path| super::check::canonical(&path))
+                .map(|path| crate::spawn::canonical_compose_file(&path))
                 .map_err(|error| ComposeError::EngineUpdateFailed {
                     reason: format!("this process cannot tell where its iii binary is: {error}"),
                 })?;
