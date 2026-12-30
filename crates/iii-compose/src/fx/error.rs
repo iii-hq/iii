@@ -69,7 +69,7 @@ pub enum FxError {
     /// `compose::cancel` stopped the check. The message does not name the
     /// operation, as compose's own cancel error does not.
     #[error("operation cancelled")]
-    Cancelled { operation_id: String },
+    Cancelled,
 
     /// `fx::generate` made a file that does not parse. It wrote nothing.
     #[error("{0}")]
@@ -136,10 +136,7 @@ impl FxError {
             Self::RecordLost { record, .. } => {
                 record.insert_str(0, &format!("the run `{run}`: "));
             }
-            Self::Busy { .. }
-            | Self::Cancelled { .. }
-            | Self::GenerateFailed(_)
-            | Self::Stale(_) => {}
+            Self::Busy { .. } | Self::Cancelled | Self::GenerateFailed(_) | Self::Stale(_) => {}
         }
         self
     }
@@ -157,7 +154,7 @@ impl FxError {
             | Self::CoverageLost(text)
             | Self::GenerateFailed(text)
             | Self::Stale(text) => *text = change(text),
-            Self::RecordLost { .. } | Self::Busy { .. } | Self::Cancelled { .. } => {}
+            Self::RecordLost { .. } | Self::Busy { .. } | Self::Cancelled => {}
         }
         self
     }
@@ -172,7 +169,7 @@ impl FxError {
             Self::CoverageLost(_) => "FX_COVERAGE_LOST",
             Self::RecordLost { .. } => "FX_RECORD_LOST",
             Self::Busy { .. } => "FX_BUSY",
-            Self::Cancelled { .. } => "OPERATION_CANCELLED",
+            Self::Cancelled => "OPERATION_CANCELLED",
             Self::GenerateFailed(_) => "FX_GENERATE_FAILED",
             Self::Stale(_) => "FX_STALE",
         }
@@ -244,12 +241,7 @@ mod tests {
                 },
                 "FX_BUSY",
             ),
-            (
-                FxError::Cancelled {
-                    operation_id: "op-1".into(),
-                },
-                "OPERATION_CANCELLED",
-            ),
+            (FxError::Cancelled, "OPERATION_CANCELLED"),
             (FxError::GenerateFailed(String::new()), "FX_GENERATE_FAILED"),
             (FxError::Stale(String::new()), "FX_STALE"),
         ];
@@ -271,9 +263,7 @@ mod tests {
 
     #[test]
     fn a_cancel_does_not_name_the_operation_in_its_message() {
-        let error = FxError::Cancelled {
-            operation_id: "op-7".into(),
-        };
+        let error = FxError::Cancelled;
         assert_eq!(error.to_string(), "operation cancelled");
     }
 

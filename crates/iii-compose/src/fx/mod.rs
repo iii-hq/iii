@@ -824,7 +824,7 @@ fn ending(result: &Result<CheckResult, FxError>) -> Ending {
             errors(result),
             result.interface.display()
         )),
-        Err(FxError::Cancelled { .. }) => Ending::Cancelled("the check was cancelled".into()),
+        Err(FxError::Cancelled) => Ending::Cancelled("the check was cancelled".into()),
         Err(error) => Ending::Failed(format!("the check failed ({})", error.code())),
     }
 }
@@ -853,11 +853,11 @@ async fn run_operation<B: Bench>(
     };
     let result = tokio::select! {
         result = work => result,
-        () = cancelled => Err(FxError::Cancelled { operation_id: operation.id().to_string() }),
+        () = cancelled => Err(FxError::Cancelled),
     };
     let (status, detail) = match &result {
         Ok(_) => (OperationStatus::Succeeded, "checked".to_string()),
-        Err(FxError::Cancelled { .. }) => (
+        Err(FxError::Cancelled) => (
             OperationStatus::Cancelled,
             "operation cancelled".to_string(),
         ),

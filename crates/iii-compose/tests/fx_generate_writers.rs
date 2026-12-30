@@ -26,8 +26,7 @@ use iii_compose::fx::generate::sdk::{Published, published, tree_version};
 use iii_compose::fx::generate::{GenerateRequest, GenerateResult, Install, generate};
 
 use generate_fixture::{
-    GO_SDK, RUST_SDK, all, cargo_toml, files, fixtures, go_mod, names, place, project, request,
-    small_project,
+    all, cargo_toml, files, fixtures, go_mod, names, place, project, request, small_project,
 };
 
 const TARGETS: [&str; 3] = ["rust", "python", "go"];
@@ -188,8 +187,11 @@ fn a_linked_library_installs_through_its_link_in_each_target() {
             )
             .expect("interface");
             match language {
-                "rust" => fs::write(folder.join("Cargo.toml"), cargo_toml(RUST_SDK)),
-                "go" => fs::write(folder.join("go.mod"), go_mod(GO_SDK)),
+                "rust" => fs::write(
+                    folder.join("Cargo.toml"),
+                    cargo_toml(generate_fixture::RUST_SDK),
+                ),
+                "go" => fs::write(folder.join("go.mod"), go_mod(generate_fixture::GO_SDK)),
                 _ => Ok(()),
             }
             .expect("the SDK");
