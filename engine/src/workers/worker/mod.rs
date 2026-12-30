@@ -364,9 +364,19 @@ impl Worker for WorkerManager {
         };
 
         let addr = format!("{}:{}", config.host, config.port);
-        let listener = TcpListener::bind(&addr)
-            .await
-            .map_err(|err| crate::workers::traits::bind_address_error(&addr, err))?;
+        // From before the wait for the address until the server ends: a stop must not get lost.
+        let mut stop = Box::pin(shutdown_signal());
+        let mut stopped = shutdown_tx.subscribe();
+        let bound = tokio::select! {
+            bound = bind_when_free(&addr, ADDRESS_WAIT) => bound,
+            _ = &mut stop => {
+                let _ = shutdown_tx.send(true);
+                return Ok(());
+            }
+            _ = stopped.wait_for(|stopped| *stopped) => return Ok(()),
+        };
+        let listener =
+            bound.map_err(|err| crate::workers::traits::bind_address_error(&addr, err))?;
         tracing::info!("Engine listening on address: {}", addr.purple());
         // Lets `iii ps` and `iii kill --port` find this engine by its port.
         // Removed when the server task below ends.
@@ -382,7 +392,7 @@ impl Worker for WorkerManager {
             let _marker = marker;
             let shutdown = async move {
                 tokio::select! {
-                    _ = shutdown_signal() => {
+                    _ = stop => {
                         let _ = shutdown_tx.send(true);
                     }
                     _ = async {
@@ -683,9 +693,92 @@ crate::register_worker!(
     mandatory
 );
 
+/// How long an engine waits for an address that another socket holds. The default port is in
+/// the range that Linux lends to outgoing connections, so an engine that restarts can find it
+/// taken for a moment. Without a second try, the engine would run and never listen.
+const ADDRESS_WAIT: Duration = Duration::from_secs(10);
+
+/// Binds `addr`. While the address is in use, it tries again for up to `wait`.
+async fn bind_when_free(addr: &str, wait: Duration) -> io::Result<TcpListener> {
+    let end = tokio::time::Instant::now() + wait;
+    let mut told = false;
+    loop {
+        match TcpListener::bind(addr).await {
+            Err(err)
+                if err.kind() == io::ErrorKind::AddrInUse && tokio::time::Instant::now() < end =>
+            {
+                if !told {
+                    tracing::warn!(
+                        "address {addr} is in use: trying again for up to {} s",
+                        wait.as_secs()
+                    );
+                    told = true;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            bound => return bound,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_listener_takes_its_address_when_another_socket_lets_it_go() {
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = held.local_addr().unwrap().to_string();
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            drop(held);
+        });
+        let listener = bind_when_free(&addr, ADDRESS_WAIT).await.unwrap();
+        assert_eq!(listener.local_addr().unwrap().to_string(), addr);
+        release.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stop_ends_the_wait_for_an_address() {
+        crate::workers::observability::metrics::ensure_default_meter();
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = json!({ "host": "127.0.0.1", "port": held.local_addr().unwrap().port() });
+        let worker = WorkerManager::create(Arc::new(Engine::new()), Some(config))
+            .await
+            .unwrap();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let started = std::time::Instant::now();
+        let start = worker.start_background_tasks(shutdown_rx, shutdown_tx.clone());
+        let stop = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            shutdown_tx.send(true).unwrap();
+        };
+        tokio::join!(start, stop).0.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn an_address_that_stays_in_use_is_an_error_after_the_wait() {
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = held.local_addr().unwrap().to_string();
+        let started = std::time::Instant::now();
+        let err = bind_when_free(&addr, Duration::from_millis(400))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+        assert!(started.elapsed() >= Duration::from_millis(400));
+    }
+
+    #[tokio::test]
+    async fn an_address_that_cannot_be_bound_is_an_error_at_once() {
+        let started = std::time::Instant::now();
+        // TEST-NET-1: no computer has this address.
+        let err = bind_when_free("192.0.2.1:1", ADDRESS_WAIT)
+            .await
+            .unwrap_err();
+        assert_ne!(err.kind(), io::ErrorKind::AddrInUse);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
     use serde_json::json;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
