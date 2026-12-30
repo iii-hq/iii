@@ -190,6 +190,16 @@ pub(crate) async fn owner_for(
     Ok(owner)
 }
 
+/// Refuses a file that the daemon could not start on iii `target`, once the update stopped the
+/// project. A `path://` worker can need that very engine.
+pub(super) async fn startable_on(
+    daemon: &crate::daemon::Daemon,
+    file: &Path,
+    target: &str,
+) -> Result<()> {
+    iii_registry::for_engine_version(target, async { daemon.check_file(file) }).await
+}
+
 /// `compose::engine-check`. A named `version` is always looked up; the latest stable release
 /// comes from [`LatestReleases`], looked up again with `fresh`.
 pub(crate) async fn check(
@@ -204,8 +214,12 @@ pub(crate) async fn check(
     };
     let current = current_version();
     let management = Management::of(daemon);
+    let mut startable = Ok(());
     let workers = match owner_for(daemon, file).await {
-        Ok(owner) if owner.is_file() => workers_on(&owner, &release.version).await?,
+        Ok(owner) if owner.is_file() => {
+            startable = startable_on(daemon, &owner, &release.version).await;
+            workers_on(&owner, &release.version).await?
+        }
         // Named another file than the engine's: the update would refuse it too.
         Err(error @ ComposeError::EngineNotManaged { .. }) => return Err(error),
         // No compose file here: nothing to say about workers.
@@ -225,7 +239,8 @@ pub(crate) async fn check(
             release.version
         ))
     } else {
-        None
+        let refused = startable.err().map(|error| error.to_string());
+        refused.map(|error| format!("{}.", error.trim_end_matches('.')))
     };
     Ok(EngineCheck {
         current,

@@ -987,8 +987,9 @@ A worker named in `workers` still moves only forward. One that is not declared, 
 below the locked version fails the update the same way, before anything restarts. To move a worker
 back, use `compose::update`.
 
-A compose file that cannot start, such as one with a missing `env_file`, is refused with the code
-that `compose::up` gives, and nothing starts.
+A compose file that cannot start on that release, such as one with a missing `env_file`, is refused
+with the code that `compose::up` gives, and nothing starts. `compose::engine-check` then answers
+`can_update: false`.
 
 It answers `{ operation_id, status: "accepted", requested }` at once, and goes on through these
 phases:

@@ -848,18 +848,32 @@ async fn an_update_restarts_on_the_new_build_and_keeps_it() {
     assert_eq!(check["workers"][0]["key"], "api", "{check}");
     assert_eq!(check["workers"][0]["status"], "unknown", "{check}");
 
-    // A file that neither binary could start again is refused while its project runs.
+    // A file that the new build could not start is refused while its project runs, and the check
+    // says so before.
     let text = std::fs::read_to_string(&link).unwrap();
     let broken = format!("{text}    env_file: [./gone.env]\n");
     std::fs::write(&link, broken).unwrap();
     let request = json!({ "version": NEW, "file": link.to_string_lossy() });
-    let refused = case.call_registered("compose::engine-update", request);
+    let check = case.call("compose::engine-check", request.clone()).await;
+    let check = check.unwrap();
+    assert_eq!(check["can_update"], false, "{check}");
+    let reason = check["reason"].as_str().unwrap();
+    assert!(reason.contains("gone.env"), "{check}");
+    let refused = case.call_registered("compose::engine-update", request.clone());
     let refused = refused
         .await
         .expect_err("an update of a file that cannot start");
     assert!(refused.contains("MISSING_ENV_FILE"), "{refused}");
     assert!(case.record().is_none(), "no update began");
     assert_eq!(case.daemon_pid(), pid);
+
+    // An `engine:` section that only a restart applies, and a worker that needs the new build, are
+    // no reason to refuse: the update below installs what `api` needs.
+    let manifest = format!("name: api\niii_engine_version: \">={NEW}\"\n");
+    std::fs::write(case.path("project/iii.worker.yaml"), manifest).unwrap();
+    std::fs::write(&link, text.replace("host: 127.0.0.1", "host: localhost")).unwrap();
+    let check = case.call("compose::engine-check", request).await.unwrap();
+    assert_eq!(check["can_update"], true, "{check}");
     std::fs::write(&link, text).unwrap();
 
     let operation_id = format!("compose:engine-update-{}", uuid::Uuid::new_v4());

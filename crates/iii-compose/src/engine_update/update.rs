@@ -14,7 +14,7 @@ use std::{
 
 use super::{
     ENGINE_CONTAINER, Management, ReleaseArchive, WorkerCheck, WorkerStatus,
-    check::{lookup, owner_for, unavailable, workers_on},
+    check::{lookup, owner_for, startable_on, unavailable, workers_on},
     current_version, parse_version, phase,
     record::{self, Locked, Paths, Phase, Record, WorkerMove},
     refusal, release,
@@ -139,8 +139,7 @@ pub(crate) async fn accept(
         supervision: management.supervision,
         _mutations: mutations,
     };
-    // The restart stops the project, and neither binary could start this file again.
-    daemon.check_file(&accepted.owner)?;
+    startable_on(daemon, &accepted.owner, &accepted.to).await?;
     let rows = workers_on(&accepted.owner, &accepted.to).await?;
     accepted.incompatible = rows
         .iter()

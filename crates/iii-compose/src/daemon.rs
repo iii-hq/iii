@@ -1391,10 +1391,10 @@ impl Daemon {
         crate::manifest::validate_offline(file, &self.project_namespace(file)).map(drop)
     }
 
-    /// [`Self::check_start`] of the file at `path` with its lock, as another daemon would read it.
+    /// [`Self::check_start`] of the file at `path` with its lock, for the daemon that comes after
+    /// this one: it also takes the `engine:` section as the file has it then.
     pub(crate) fn check_file(&self, path: &Path) -> Result<()> {
         let mut file = ComposeFile::load(path)?;
-        self.engine_policy.validate_project(&file)?;
         crate::lockfile::attach(&mut file)?;
         self.check_start(&file)
     }
