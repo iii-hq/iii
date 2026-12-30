@@ -35,7 +35,7 @@ iii compose --up --namespace dev -f worker-compose.dev.yaml
 | `--take-over`           | With `--up`, start beside a running copy of the project and [take its workers over](#replacing-a-running-copy-of-a-project)                              |
 | `--leave-running <NAME>` | With `--take-over`, [do not stop this worker](#replacing-a-running-copy-of-a-project) in the running copy. Repeatable                                    |
 | `--config-function <ID>` | Ask this function for [the last word on each worker's configuration](#configuration-precedence) before writing it                                        |
-| `--no-vm` | Run the workers that the file puts in a VM as [processes of this host](#running-without-vms) |
+| `--no-vm`               | Run the workers that the file puts in a VM as [processes of this host](#running-without-vms)                                                              |
 | `-f, --file <PATH>`     | The compose file. Only valid with `--up`. Defaults to `./worker-compose.yaml`, the same fallback `compose::up` uses when a call names no file            |
 
 `Ctrl^C`, `SIGINT`, `SIGTERM`, and `SIGHUP` stop the daemon, its workers, and the engine it started
