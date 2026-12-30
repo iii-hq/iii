@@ -1371,7 +1371,6 @@ fn other_functions(each: &[OneRun]) -> (Vec<Fault>, Vec<String>) {
             };
             for (key, is_error) in [
                 ("private", true),
-                ("bound", true),
                 ("description", false),
                 ("request_schema", false),
                 ("response_schema", false),
@@ -1780,7 +1779,6 @@ mod tests {
         };
         for (key, errors, warnings) in [
             ("private", 1, 0),
-            ("bound", 1, 0),
             ("description", 0, 1),
             ("request_schema", 0, 1),
             ("response_schema", 0, 1),

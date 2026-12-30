@@ -21,11 +21,12 @@
 //! ```
 #![cfg(unix)]
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
 use std::time::{Instant, SystemTime};
 
 use iii_compose::fx::build::{Arch, Built, Host, Kind, Request, elf_arch};
@@ -33,26 +34,8 @@ use iii_compose::fx::builder::{self, DEFAULT_RUST, Job};
 use iii_compose::fx::error::FxError;
 use iii_compose::fx::live::build_request;
 use iii_compose::fx::report::Progress;
-use iii_compose::fx::stack::{ADAPTER_ENV, Options, Sandbox, Stack};
+use iii_compose::fx::stack::{Options, Stack};
 use iii_compose::fx::target::read_manifest;
-
-/// The user's HOME, before the first test moved it.
-static USER_HOME: OnceLock<Option<PathBuf>> = OnceLock::new();
-
-/// The first test moves HOME to the target folder before any thread of its
-/// own, so the `iii ps` markers stay out of the user's `~/.iii`.
-fn private_home() -> Option<PathBuf> {
-    USER_HOME
-        .get_or_init(|| {
-            let user = std::env::var_os("HOME").map(PathBuf::from);
-            let home = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fx-check-builder-home");
-            fs::create_dir_all(&home).expect("a private HOME");
-            // SAFETY: no thread of this binary runs a test now (one test at a time).
-            unsafe { std::env::set_var("HOME", &home) };
-            user
-        })
-        .clone()
-}
 
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
@@ -317,14 +300,8 @@ fn assert_program(built: &Built, temp: &Path, name: &str) -> PathBuf {
 /// Starts a stack with the adapter and the images of `jobs`, runs the
 /// builder, and closes the stack.
 fn build(jobs: &[Job], temp: &Path) -> Result<Vec<Built>, FxError> {
-    let home = private_home();
-    let binary = std::env::var_os(ADAPTER_ENV)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| panic!("set {ADAPTER_ENV} to a sandbox-libkrun with network.policy"));
-    let mut sandbox = Sandbox::new(binary);
-    sandbox.home = std::env::var_os("III_FX_E2E_HOME")
-        .map(PathBuf::from)
-        .or(home);
+    let user = common::fx_check::private_home("fx-check-builder");
+    let mut sandbox = common::fx_check::adapter(user);
     sandbox.custom_images = builder::images(jobs)
         .iter()
         .map(|image| (image.key(), image.reference()))

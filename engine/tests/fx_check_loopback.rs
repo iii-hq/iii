@@ -13,60 +13,29 @@
 //! `cargo test -p iii --test fx_check_loopback -- --ignored --nocapture --test-threads 1`
 #![cfg(unix)]
 
-use std::ffi::OsString;
-use std::path::Path;
-use std::sync::OnceLock;
+mod common;
 
+use std::path::Path;
+
+use iii_compose::fx::CheckRequest;
 use iii_compose::fx::boundary::SandboxChoice;
 use iii_compose::fx::error::FxError;
-use iii_compose::fx::live::{SANDBOX_HOME_ENV, Settings};
-use iii_compose::fx::report::Progress;
-use iii_compose::fx::{CheckRequest, LiveBench, Place, check_request};
 use serde_json::Value;
 
 /// A check of a copy of the worker: with `cases.json`, or with a file of `cases/`.
 fn check(cases: &str, sandbox: SandboxChoice) -> Result<Value, FxError> {
     let root = tempfile::tempdir().expect("a temp root");
-    // The HOME of this process moves: only the first check has the one of the user.
-    static USER_HOME: OnceLock<Option<OsString>> = OnceLock::new();
-    let user = USER_HOME.get_or_init(|| std::env::var_os("HOME")).clone();
-    let user = std::env::var_os("III_FX_E2E_HOME").or(user);
-    // SAFETY: no thread of this binary runs a test now (one test at a time).
-    unsafe {
-        std::env::set_var(SANDBOX_HOME_ENV, user.expect("a HOME"));
-        std::env::set_var("HOME", root.path());
-    }
-    iii_compose::set_host_version(env!("CARGO_PKG_VERSION"));
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../crates/iii-compose/tests/fx/loopback-e2e/lo");
-    // The check writes interface.json.
     let folder = root.path().join("lo");
-    std::fs::create_dir_all(folder.join("src")).expect("mkdir");
-    for file in [
-        "iii.worker.yaml",
-        "package.json",
-        "src/lo.ts",
-        "src/worker.ts",
-    ] {
-        std::fs::copy(source.join(file), folder.join(file)).expect("a copy");
-    }
+    common::fx_check::copy(&source, &folder);
     std::fs::copy(source.join(cases), folder.join("cases.json")).expect("a copy");
-    let place = Place {
-        compose: None,
-        working: folder,
-    };
-    let bench = LiveBench(Settings {
-        iii: Some(env!("CARGO_BIN_EXE_iii").into()),
-    });
     let request = CheckRequest {
-        path: ".".into(),
         sandbox,
         ..CheckRequest::default()
     };
-    let runtime = tokio::runtime::Runtime::new().expect("a runtime");
-    let progress = Progress::default();
-    let checked = runtime.block_on(check_request(&request, &place, &bench, &progress));
-    checked.map(|checked| serde_json::to_value(&checked).expect("JSON"))
+    let user = common::fx_check::private_home("fx-check-loopback");
+    common::fx_check::check(folder, request, user)
 }
 
 fn grade(checked: &Value, name: &str) -> String {

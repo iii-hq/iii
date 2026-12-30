@@ -272,13 +272,6 @@ pub enum Message {
         /// not its registration (see [`crate::fx::FunctionEffects::parse`]).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         effects: Option<Value>,
-        /// A function-local scope, validated before claiming or publishing the handler.
-        #[serde(
-            default,
-            deserialize_with = "deserialize_present",
-            skip_serializing_if = "Option::is_none"
-        )]
-        bound: Option<Value>,
         #[serde(
             default,
             deserialize_with = "deserialize_publication_id",
@@ -607,7 +600,7 @@ pub const ENGINE_FEATURES: [&str; 7] = [
 ];
 /// The peer can correlate a registration, its outcome and delivery to that publication.
 pub const FEATURE_FX_PUBLICATION_V1: &str = "fx.publication.v1";
-/// Engine feature: function registrations enforce bounds and marked payload references.
+/// Engine feature: function registrations enforce marked payload references.
 pub const FEATURE_FX_FUNCTION_POLICY_V1: &str = "fx.function-policy.v1";
 /// The peer can preserve an engine-owned delivery reference across local calls.
 pub const FEATURE_FX_CONTEXT_V1: &str = "fx.context.v1";
@@ -2432,7 +2425,6 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
-            bound: None,
             effects: None,
         });
         assert_no_new_keys(&Message::InvocationResult {

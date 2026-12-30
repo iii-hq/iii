@@ -40,7 +40,6 @@
 //! `cargo test -p iii --test fx_generate_e2e fx_test_version_e2e -- --nocapture`
 
 use std::ffi::OsString;
-use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
@@ -50,8 +49,8 @@ use wiremock::{Mock, ResponseTemplate, matchers};
 
 use super::fx_trust_e2e::{Registry, Tls, openssl_runs};
 use super::{
-    CALL, KEEP_ENV, LIBRARY, Process, REQUIRED_ENV, UP, collect_ids, free_port, iii, json_of,
-    repository, wait_for,
+    LIBRARY, Process, REQUIRED_ENV, UP, call, collect_ids, iii, repository, run_folder,
+    start_engine, wait_for,
 };
 
 const PACKAGE: &str = "state";
@@ -257,18 +256,8 @@ struct TestVersion {
 impl TestVersion {
     /// Step 1.
     fn new() -> TestVersion {
-        let folder = tempfile::Builder::new()
-            .prefix("fx-test-version-e2e-")
-            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
-            .expect("a folder");
-        let root = folder.path().canonicalize().expect("the run folder");
-        let folder = if std::env::var_os(KEEP_ENV).is_some_and(|value| value == "1") {
-            eprintln!("the run stays in {}", root.display());
-            drop(folder.keep());
-            None
-        } else {
-            Some(folder)
-        };
+        let (root, folder) = run_folder("fx-test-version-e2e-");
+        let root = root.canonicalize().expect("the run folder");
 
         let tls = Tls::new(&root.join("tls"));
         let registry = registry(&tls);
@@ -294,27 +283,7 @@ impl TestVersion {
         ];
 
         let logs = root.join("logs");
-        let engine_dir = root.join("engine");
-        std::fs::create_dir_all(&logs).expect("logs");
-        std::fs::create_dir_all(&engine_dir).expect("engine folder");
-        let port = free_port();
-        let url = format!("ws://127.0.0.1:{port}");
-        std::fs::write(
-            engine_dir.join("config.yaml"),
-            format!(
-                "workers:\n  - name: iii-worker-manager\n    config:\n      host: 127.0.0.1\n      port: {port}\n"
-            ),
-        )
-        .expect("engine config");
-        let engine_log = logs.join("engine.log");
-        let engine = Process::start(
-            iii(&env).args(["-c", "config.yaml", "--no-update-check"]),
-            &engine_dir,
-            &engine_log,
-        );
-        wait_for("the engine", &engine_log, UP, || {
-            TcpStream::connect(("127.0.0.1", port)).is_ok()
-        });
+        let (engine, url) = start_engine(&root, &logs, &env);
         let daemon_log = logs.join("daemon.log");
         let daemon = Process::start(
             iii(&env).args(["compose", "--engine", &url]),
@@ -339,23 +308,7 @@ impl TestVersion {
 
     /// `iii call` of `function` with `input`.
     fn call(&self, function: &str, input: &Value) -> Result<Value, String> {
-        let output = iii(&self.env)
-            .args(["call", function, "--engine", &self.url])
-            .args(["--timeout-ms", &CALL.as_millis().to_string()])
-            .args(["--json", &input.to_string()])
-            .current_dir(&self.root)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|error| format!("iii call {function}: {error}"))?;
-        if !output.status.success() {
-            return Err(format!(
-                "iii call {function} {input} ({}):\n{}{}",
-                output.status,
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            ));
-        }
-        Ok(json_of(&output, function))
+        call(&self.env, &self.url, &self.root, function, input, &[])
     }
 
     /// The function ids of the engine, or `None` when the list call fails.

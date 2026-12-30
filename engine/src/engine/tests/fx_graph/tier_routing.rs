@@ -191,12 +191,14 @@ async fn a_worker_tier_gates_direct_void_and_queue_before_dispatch() {
 
     // The provider stores a job, not a grant to execute the admitted handler.
     // Replace it before consumption; the consumer has no tier of its own.
-    let mut replacement = registration("orders::get", effects(json!([])));
-    let Message::RegisterFunction { bound, .. } = &mut replacement else {
-        unreachable!()
-    };
-    *bound = Some(json!("read-only"));
-    let next_id = publish_fx(&engine, &orders, &mut delivered, replacement).await;
+    let next_id = register_fx(
+        &engine,
+        &orders,
+        &mut delivered,
+        "orders::get",
+        effects(json!([])),
+    )
+    .await;
     assert_ne!(next_id, read_id);
     let (consumer, mut completed) = connect(&engine, ns).await;
     let request = uuid::Uuid::new_v4();
@@ -208,25 +210,12 @@ async fn a_worker_tier_gates_direct_void_and_queue_before_dispatch() {
     engine.router_msg(&consumer, &dequeue).await.unwrap();
     let Message::InvokeFunction {
         invocation_id: Some(execution),
-        publication_id: Some(stamp),
-        fx_context: Some(reference),
+        fx_context: None,
         ..
     } = next_protocol_frame(&mut delivered).await
     else {
         panic!("expected dequeued delivery")
     };
-    assert_eq!(stamp, next_id);
-    let tree = orders
-        .fx_bindings
-        .resolve(Some(reference), ns)
-        .unwrap()
-        .unwrap();
-    assert_eq!(tree.calls(), &["orders::get"]);
-    assert_eq!(tree.as_ref().len(), 1);
-    assert_eq!(
-        json!(tree.as_ref()[0].origin()),
-        json!({"bound":"orders::get"})
-    );
     let reply = serde_json::from_value(
         json!({"type":"invocationresult", "function_id":"orders::get",
         "invocation_id":execution, "result":true}),

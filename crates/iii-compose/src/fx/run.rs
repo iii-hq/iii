@@ -58,9 +58,8 @@ use super::runs::{Runs, add_fault, add_text, did_not_run, unique};
 use super::sealed_calls::{self, EngineCall, Own};
 use super::shared::{self, Shown, in_process, uses_of};
 use super::source::not_scanned;
-use super::stack::{CallsReader, Registered};
+use super::stack::CallsReader;
 use super::take::{NO_VALUE, Take};
-use super::tiers::bound::Bound;
 
 /// An outside connection of a step, without the traffic to the engine.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -357,7 +356,6 @@ pub trait Driver {
     fn start(&mut self) -> impl Future<Output = Result<Started, RunError>> + Send;
 
     /// What the engine has for each function (`engine::functions::info`), by id.
-    /// A bound here must be verified against the recorded publication's connection.
     fn catalog(
         &mut self,
         functions: &BTreeSet<String>,
@@ -462,10 +460,6 @@ pub struct Observed {
     /// Each function that a worker of the run registered, with the worker.
     #[serde(skip_serializing_if = "IndexMap::is_empty")]
     pub registered: IndexMap<String, String>,
-    /// Registration events through the catalog read, oldest first. Display names
-    /// in `registered` or the catalog itself are not evidence of a bound's owner.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub publications: Vec<Registered>,
     /// See [`Driver::refusals`].
     #[serde(skip_serializing_if = "Refusals::is_empty")]
     pub refusals: Refusals,
@@ -507,29 +501,11 @@ impl Driver for Replay {
         &mut self,
         functions: &BTreeSet<String>,
     ) -> Result<IndexMap<String, Json>, RunError> {
-        let mut publications = CallsReader::new();
-        for row in &self.observed.publications {
-            publications.record(row.clone());
-        }
-        let owner = &self.observed.worker;
-        let mut out = IndexMap::new();
-        for (id, detail) in &self.observed.catalog {
-            if !functions.contains(id) {
-                continue;
-            }
-            let detail = if detail.get("bound").is_some() {
-                let invalid = |why| RunError::Replay(format!("catalog for `{id}`: {why}"));
-                let (namespace, connection) =
-                    recorded_identity(&publications, id, owner).map_err(invalid)?;
-                let value = serde_json::to_value(detail)
-                    .map_err(|error| RunError::Replay(format!("catalog for `{id}`: {error}")))?;
-                publication_detail(id, namespace, owner, connection, value).map_err(invalid)?
-            } else {
-                detail.clone()
-            };
-            out.insert(id.clone(), detail);
-        }
-        Ok(out)
+        let catalog = self.observed.catalog.iter();
+        Ok(catalog
+            .filter(|(id, _)| functions.contains(*id))
+            .map(|(id, detail)| (id.clone(), detail.clone()))
+            .collect())
     }
 
     async fn call(&mut self, run: Run<'_>) -> Result<Step, RunError> {
@@ -600,16 +576,16 @@ impl Driver for Replay {
     }
 }
 
-/// The current connection of the only exact worker/namespace that published the bare ID.
+/// The namespace of the only publication of the bare ID, which is one of `owner`.
 pub(super) fn recorded_identity<'a>(
-    publications: &'a CallsReader,
+    calls: &'a CallsReader,
     function_id: &str,
     owner: &str,
-) -> Result<(&'a str, Option<&'a str>), &'static str> {
-    publications
+) -> Result<&'a str, &'static str> {
+    calls
         .publication(function_id)
-        .filter(|(namespace, worker, _)| *worker == owner && !namespace.trim().is_empty())
-        .map(|(namespace, _, connection)| (namespace, connection))
+        .filter(|(namespace, worker)| *worker == owner && !namespace.trim().is_empty())
+        .map(|(namespace, _)| namespace)
         .ok_or("no unambiguous recorded namespace and owner")
 }
 
@@ -617,8 +593,7 @@ pub(super) fn publication_detail(
     function_id: &str,
     namespace: &str,
     owner: &str,
-    recorded_owner_id: Option<&str>,
-    mut detail: Value,
+    detail: Value,
 ) -> Result<Json, &'static str> {
     if [
         ("function_id", function_id),
@@ -630,26 +605,8 @@ pub(super) fn publication_detail(
     {
         return Err("catalog identity does not match the recorded publication");
     }
-    match detail.get("private") {
-        Some(Value::Bool(true)) => {
-            // Keep the private function's existing evidence, not its bound.
-            if let Some(fields) = detail.as_object_mut() {
-                fields.remove("bound");
-                fields.remove("bound_owner_id");
-            }
-        }
-        Some(Value::Bool(false)) | None => {
-            if let Some(bound) = detail.get("bound") {
-                let recorded = recorded_owner_id.filter(|id| !id.trim().is_empty());
-                if recorded.is_none()
-                    || detail.get("bound_owner_id").and_then(Value::as_str) != recorded
-                {
-                    return Err("cannot prove that the bound belongs to the recorded connection");
-                }
-                Bound::parse(bound)?;
-            }
-        }
-        Some(_) => return Err("invalid private flag"),
+    if detail.get("private").is_some_and(|flag| !flag.is_boolean()) {
+        return Err("invalid private flag");
     }
     Ok(Json::from(&detail))
 }

@@ -5,11 +5,10 @@
 // See LICENSE and PATENTS files for details.
 
 //! Offline entry previews for explicit calls in Compose workers' interfaces.
-//! A callsite uses the source container's tiers and the recorded source and
-//! target bounds. The source's effects and upstream context are not part of
-//! the entry check. Copied effects can restrict it but do not declare callsites.
+//! A callsite uses the source container's tiers. The source's effects and
+//! upstream context are not part of the entry check. Copied effects can restrict
+//! it but do not declare callsites.
 
-pub(super) mod bound;
 mod evidence;
 #[cfg(test)]
 mod tests;
@@ -35,7 +34,7 @@ pub use wire::{
 pub const FUNCTION_ID: &str = "fx::tiers";
 const DESCRIPTION: &str = "Preview Compose worker tiers and their declared outbound calls using only local files. No workers run, and nothing is installed or written. Offline tier decisions are not live authorization.";
 const GRANT_UNION: &str = "Within a worker, grants add per effect; the lowest applicable minimum grade wins. No assigned tiers means no worker-tier restriction.";
-const LIMITATIONS: &str = "Decisions describe only the Compose files and recorded interface facts. They do not establish live ownership, hosted routes, RBAC, learned or dynamic calls, or upstream scopes. Recorded source and immediate-target bounds narrow the entry independently. Bounds at deeper declared hops need exact hop context (copies are not hops); private bounds are unavailable. Enforced is earned only at run time, while a live seal holds; `requires-seal` names the fx.sealed containers a call needs and is a requirement, not a live seal. A breach that the engine recorded for a worker makes all its functions unknown at run time; this report does not read the breach table, so it can still say `allowed` or `requires-seal` for that worker. Marked FunctionRef requests at the target or a deeper declared hop require actual payload data. A local interface without a source fingerprint is used as recorded; packages use matching lock entries and installed receipts, not source fingerprint comparison or rehashing of extracted bytes.";
+const LIMITATIONS: &str = "Decisions describe only the Compose files and recorded interface facts. They do not establish live ownership, hosted routes, RBAC, learned or dynamic calls, or upstream scopes. Enforced is earned only at run time, while a live seal holds; `requires-seal` names the fx.sealed containers a call needs and is a requirement, not a live seal. A breach that the engine recorded for a worker makes all its functions unknown at run time; this report does not read the breach table, so it can still say `allowed` or `requires-seal` for that worker. Marked FunctionRef requests at the target or a deeper declared hop require actual payload data. A local interface without a source fingerprint is used as recorded; packages use matching lock entries and installed receipts, not source fingerprint comparison or rehashing of extracted bytes.";
 
 /// Read only local files. `container` filters the report, not the dependency graph.
 pub fn inspect(request: &TiersRequest, place: &Place) -> Result<TiersResult, FxError> {
@@ -137,33 +136,19 @@ fn decide(
     key: &str,
     source: &FunctionId,
     target: &FunctionId,
-    worker_scopes: &[ScopeLimit],
+    scopes: &[ScopeLimit],
 ) -> Decision {
-    let source_record = match evidence.definition(source) {
-        Ok(recorded) => recorded,
-        Err(reason) => return Decision::Unknown { reason },
-    };
-    let entry = match evidence.entry_evidence(target) {
-        Ok(entry) => entry,
+    if let Err(reason) = evidence.definition(source) {
+        return Decision::Unknown { reason };
+    }
+    let needs_payload = match evidence.entry_evidence(target) {
+        Ok(needs_payload) => needs_payload,
         Err(reason) => return Decision::Unknown { reason },
     };
     let target_record = match evidence.definition(target) {
         Ok(recorded) => recorded,
         Err(reason) => return Decision::Unknown { reason },
     };
-    let mut scopes = worker_scopes.to_vec();
-    let mut bound_problem = None;
-    for bound in std::iter::once(&source_record.bound)
-        .chain((source != target).then_some(&target_record.bound))
-    {
-        match bound {
-            Ok(Some(scope)) => scopes.push(scope.clone()),
-            Err(reason) => {
-                bound_problem.get_or_insert(reason);
-            }
-            Ok(None) => (),
-        }
-    }
     // The source's request affects admission to that source, not the
     // static scopes it carries into this independently recorded call.
     let payload_unknown = |id: &FunctionId| Decision::Unknown {
@@ -178,10 +163,10 @@ fn decide(
     };
     // A second pass reads each `fx.sealed` worker as sealed. A seal only raises
     // grades, so it can turn only a refusal into a seal requirement.
-    let checked = match view.evaluate_entry(&scopes) {
+    let checked = match view.evaluate_entry(scopes) {
         Ok(()) => Ok(None),
         Err(denial) => match evidence.sealed_snapshot.function(target) {
-            Some(sealed) if sealed.evaluate_entry(&scopes).is_ok() => {
+            Some(sealed) if sealed.evaluate_entry(scopes).is_ok() => {
                 Ok(Some(evidence.sealed_workers(target)))
             }
             _ => Err(denial),
@@ -189,18 +174,16 @@ fn decide(
     };
     match checked {
         Ok(seal) => {
-            if let Some(reason) = bound_problem {
+            if target_record
+                .private_to
+                .as_deref()
+                .is_some_and(|owner| owner != key)
+            {
                 Decision::Unknown {
-                    reason: reason.clone(),
+                    reason: format!("'{target}' is private; only its own worker can call it"),
                 }
-            } else if let Some(id) = entry.needs_payload {
+            } else if let Some(id) = needs_payload {
                 payload_unknown(id)
-            } else if let Some(id) = entry.bound_hop {
-                Decision::Unknown {
-                    reason: format!(
-                        "'{id}' has a known or unavailable function bound at a deeper hop; the exact hop context cannot be checked offline"
-                    ),
-                }
             } else if let Some(workers) = seal {
                 Decision::RequiresSeal { workers }
             } else {
@@ -208,8 +191,7 @@ fn decide(
             }
         }
         Err(mut denial) => {
-            if entry.needs_payload == Some(target) && denial_can_depend_on_payload(&denial, &scopes)
-            {
+            if needs_payload == Some(target) && denial_can_depend_on_payload(&denial, scopes) {
                 // One conditional refusal must not hide an independent static one.
                 let (effective, guard) = view.summaries_with_refs(SummaryMode::Entry, &[]);
                 let proved = [&effective, &guard].into_iter().find_map(|summary| {

@@ -219,19 +219,14 @@ async fn a_tier_holds_the_write_of_the_job_as_a_direct_call() {
 }
 
 #[tokio::test]
-async fn a_caller_with_no_tier_queues_also_a_function_with_a_bound() {
+async fn a_caller_with_no_tier_queues_also_a_function_with_references() {
     ensure_default_meter();
     let engine = Engine::new();
     let (client, mut replies) = connect(&engine, NS).await;
-    let (orders, mut delivered) = orders(&engine).await;
-    let mut bounded = registration("orders::list", effects(json!([])));
-    if let Message::RegisterFunction { bound, .. } = &mut bounded {
-        *bound = Some(json!("read-only"));
-    }
-    publish_fx(&engine, &orders, &mut delivered, bounded).await;
+    let (_orders, _delivered) = orders(&engine).await;
+    let _notes = marked(&engine, "notes::list", effects(json!([]))).await;
     let mut queue = queue(&engine, jobs()).await;
-    // The bound limits the function when it runs, not the caller that queues it.
-    for target in ["orders::create", "orders::list"] {
+    for target in ["orders::create", "notes::list"] {
         let message = enqueue(target, NS);
         engine.router_msg(&client, &message).await.unwrap();
         queued(&engine, &mut queue, &mut replies, target, false).await;
@@ -359,13 +354,15 @@ async fn the_tier_of_the_first_caller_holds_a_job_of_a_later_function() {
     }
 }
 
-/// A worker of one function with a bound. With one in the engine, it checks each call.
-async fn bounded(engine: &Engine, bound: Value, name: &str, list: Option<Value>) -> Queue {
+/// A worker of one function with a marked reference. With one in the engine, it checks each call.
+async fn marked(engine: &Engine, name: &str, list: Option<Value>) -> Queue {
     let (worker, mut inbox) = connect(engine, NS).await;
     enable_fx_delivery(&worker);
     let mut message = registration(name, list);
-    if let Message::RegisterFunction { bound: field, .. } = &mut message {
-        *field = Some(bound);
+    if let Message::RegisterFunction { request_format, .. } = &mut message {
+        *request_format = Some(json!({"type":"object","properties":{
+            "ref":{"type":"string","x-iii-function-ref":true}
+        }}));
     }
     let publication = publish_fx(engine, &worker, &mut inbox, message).await;
     Queue {
@@ -384,13 +381,7 @@ async fn the_provider_that_was_checked_is_the_one_that_is_called() {
         let (support, mut replies) = connect(&engine, NS).await;
         let (_orders, _delivered) = orders(&engine).await;
         if policies {
-            bounded(
-                &engine,
-                json!("read-only"),
-                "notes::list",
-                effects(json!([])),
-            )
-            .await;
+            marked(&engine, "notes::list", effects(json!([]))).await;
         }
         set_tier(&engine, &support, reads(), json!([]));
         let get = enqueue("orders::get", NS);
@@ -426,13 +417,7 @@ async fn a_job_names_the_registration_that_was_checked() {
         let (support, mut replies) = connect(&engine, NS).await;
         let (_orders, _delivered) = orders(&engine).await;
         if policies {
-            bounded(
-                &engine,
-                json!("read-only"),
-                "notes::list",
-                effects(json!([])),
-            )
-            .await;
+            marked(&engine, "notes::list", effects(json!([]))).await;
         }
         let mut queue = queue(&engine, jobs()).await;
         let grants = json!({"read":"all","write":["queue:Jobs"],"connects":"all"});
@@ -459,35 +444,6 @@ async fn a_job_names_the_registration_that_was_checked() {
         engine.router_msg(&support, &get).await.unwrap();
         denied(&mut replies, "orders::get").await;
     }
-}
-
-/// The provider runs under its own bound, and never under the limits of the caller.
-#[tokio::test]
-async fn a_bound_of_the_provider_stays_the_only_limit_of_its_call() {
-    ensure_default_meter();
-    let engine = Engine::new();
-    let (support, _replies) = connect(&engine, NS).await;
-    let (_orders, _delivered) = orders(&engine).await;
-    let bound = json!({"grade":"declared","effects":{"write":["queue:Jobs"],"connects":"all"}});
-    let mut queue = bounded(&engine, bound, PROVIDER, jobs()).await;
-    let grants = json!({"read":"all","write":"all","connects":"all"});
-    set_tier(&engine, &support, grants, json!([]));
-    let get = enqueue("orders::get", NS);
-    engine.router_msg(&support, &get).await.unwrap();
-    let Message::InvokeFunction {
-        publication_id: Some(publication),
-        fx_context: Some(reference),
-        ..
-    } = next_protocol_frame(&mut queue.inbox).await
-    else {
-        panic!("expected a call under the bound")
-    };
-    assert_eq!(publication, queue.publication);
-    let bindings = &queue.worker.fx_bindings;
-    let path = bindings.resolve(Some(reference), NS).unwrap().unwrap();
-    assert_eq!(path.calls(), &[PROVIDER.to_owned()]);
-    assert_eq!(path.as_ref().len(), 1);
-    assert_eq!(json!(path.as_ref()[0].origin()), json!({"bound":PROVIDER}));
 }
 
 /// A rule that reads the payload gets the input of the provider, not the data of the caller.

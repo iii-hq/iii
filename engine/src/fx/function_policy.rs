@@ -6,89 +6,12 @@
 
 use std::collections::HashSet;
 
-use iii_fx_policy::{FunctionId, NamedTier, Origin, ScopeLimit, builtin};
+use iii_fx_policy::FunctionId;
 use serde_json::{Map, Value};
 
 const MARKER: &str = "x-iii-function-ref";
 const SCHEMA_LIMIT: usize = 4096;
 const DEPTH_LIMIT: usize = 64;
-
-pub(crate) struct FunctionPolicy {
-    pub bound: Option<FunctionBound>,
-    pub references: Option<ReferencePlan>,
-}
-
-pub(crate) struct FunctionBound {
-    pub scope: ScopeLimit,
-    declared: Value,
-    private: bool,
-}
-
-impl FunctionBound {
-    pub(crate) fn public_declaration(&self) -> Option<&Value> {
-        (!self.private).then_some(&self.declared)
-    }
-}
-
-impl FunctionPolicy {
-    pub(crate) fn compile(
-        id: &str,
-        bound: Option<&Value>,
-        schema: Option<&Value>,
-        assigned: Option<&ScopeLimit>,
-        private: bool,
-    ) -> Result<Option<Self>, &'static str> {
-        let references = schema.map(ReferencePlan::compile).transpose()?.flatten();
-        if bound.is_none() && references.is_none() {
-            return Ok(None);
-        }
-        let id = FunctionId::new(id).map_err(|_| "function policy requires a valid function id")?;
-        let bound = bound
-            .map(|value| {
-                resolve_bound(id, value, assigned).map(|scope| FunctionBound {
-                    scope,
-                    declared: value.clone(),
-                    private,
-                })
-            })
-            .transpose()?;
-        Ok(Some(Self { bound, references }))
-    }
-}
-
-fn resolve_bound(
-    id: FunctionId,
-    value: &Value,
-    assigned: Option<&ScopeLimit>,
-) -> Result<ScopeLimit, &'static str> {
-    let invalid =
-        "invalid function bound: expected a tier name or an object with grade and effects";
-    let tier = match value {
-        Value::String(name) => match name.as_str() {
-            "read-only" => builtin::read_only(),
-            "enforced" => builtin::enforced(),
-            name => assigned
-                .and_then(|scope| {
-                    scope
-                        .tiers()
-                        .iter()
-                        .find(|tier| tier.name().as_str() == name)
-                })
-                .cloned()
-                .ok_or(
-                    "function bound names neither a built-in nor a tier assigned to this worker",
-                )?,
-        },
-        Value::Object(fields) if !fields.contains_key("name") => {
-            // Reuse the shared strict NamedTier grammar and supply only its engineering label.
-            let mut fields = fields.clone();
-            fields.insert("name".into(), Value::String("inline".into()));
-            serde_json::from_value::<NamedTier>(Value::Object(fields)).map_err(|_| invalid)?
-        }
-        _ => return Err(invalid),
-    };
-    ScopeLimit::new(Origin::Bound(id), vec![tier]).map_err(|_| invalid)
-}
 
 #[derive(Clone)]
 pub(crate) enum ReferencePlan {
@@ -220,6 +143,18 @@ impl ReferencePlan {
         }
         .iter()
         .map(|p| (p.name.as_str(), &p.plan))
+    }
+
+    /// The plan of the `request_format` of the registration of `id`.
+    pub(crate) fn of_registration(
+        id: &str,
+        request_format: Option<&Value>,
+    ) -> Result<Option<Self>, &'static str> {
+        let plan = request_format.map(Self::compile).transpose()?.flatten();
+        if plan.is_some() {
+            FunctionId::new(id).map_err(|_| "function policy requires a valid function id")?;
+        }
+        Ok(plan)
     }
 
     fn compile(schema: &Value) -> Result<Option<Self>, &'static str> {

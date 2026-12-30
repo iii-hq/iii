@@ -1080,8 +1080,6 @@ pub struct Registered {
     pub worker: String,
     #[serde(default)]
     pub namespace: String,
-    #[serde(default)]
-    pub owner_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proof: Option<Proof>,
 }
@@ -1322,7 +1320,6 @@ const EVENT_LOST: &str = "the engine no longer has the observer that called it, 
 
 #[derive(Clone, Debug, Default)]
 struct Publication {
-    connection: Option<String>,
     /// The worker has the function no more.
     released: bool,
 }
@@ -1408,7 +1405,7 @@ impl CallsReader {
         (function, ids): (&str, &[String]),
         limit: Duration,
     ) -> Result<(Vec<RecordedCall>, bool), FxError> {
-        let by = self.publication(function).map(|(_, worker, _)| worker);
+        let by = self.publication(function).map(|(_, worker)| worker);
         let by = by.unwrap_or_default().to_string();
         let end = tokio::time::Instant::now() + limit;
         let mut calls = Vec::new();
@@ -1839,7 +1836,7 @@ impl CallsReader {
     /// `of_engine`: the engine itself has the function.
     pub fn stopped(&self, worker: &str, call: &Stopped, of_engine: bool) -> RecordedCall {
         let owner = self.publication(&call.function_id);
-        let owner = owner.map(|(namespace, owner, _)| (namespace, Host::Worker(owner.into())));
+        let owner = owner.map(|(namespace, owner)| (namespace, Host::Worker(owner.into())));
         let (namespace, host) = match owner {
             Some((namespace, host)) => (Some(namespace), Some(host)),
             None => (None, of_engine.then_some(Host::Engine)),
@@ -1942,17 +1939,14 @@ impl CallsReader {
     }
 
     pub(super) fn record(&mut self, row: Registered) {
-        self.registered.entry(row.function_id).or_default().insert(
-            (row.namespace, row.worker),
-            Publication {
-                connection: row.owner_id,
-                released: false,
-            },
-        );
+        self.registered
+            .entry(row.function_id)
+            .or_default()
+            .insert((row.namespace, row.worker), Publication { released: false });
     }
 
     /// The only recorded publication for a bare ID, if its owner is unambiguous.
-    pub(super) fn publication(&self, function_id: &str) -> Option<(&str, &str, Option<&str>)> {
+    pub(super) fn publication(&self, function_id: &str) -> Option<(&str, &str)> {
         let publications = self.registered.get(function_id)?;
         let mut held = publications.iter().filter(|(_, by)| !by.released);
         // Nobody has it now: the only worker that had it.
@@ -1961,8 +1955,7 @@ impl CallsReader {
             (None, _) if publications.len() == 1 => publications.first_key_value(),
             _ => None,
         };
-        let ((namespace, worker), publication) = one?;
-        Some((namespace, worker, publication.connection.as_deref()))
+        one.map(|((namespace, worker), _)| (namespace.as_str(), worker.as_str()))
     }
 
     /// `{function id: worker}` for unambiguous owners, in record order.
@@ -1971,7 +1964,7 @@ impl CallsReader {
             .keys()
             .filter_map(|id| {
                 self.publication(id)
-                    .map(|(_, worker, _)| (id.clone(), worker.into()))
+                    .map(|(_, worker)| (id.clone(), worker.into()))
             })
             .collect()
     }
@@ -3696,12 +3689,11 @@ mod tests {
         assert!(!reader.unrouted());
     }
 
-    fn registration(namespace: &str, worker: &str, connection: &str) -> CallEvent {
+    fn registration(namespace: &str, worker: &str) -> CallEvent {
         CallEvent::Register(Registered {
             function_id: "w::f".into(),
             namespace: namespace.into(),
             worker: worker.into(),
-            owner_id: Some(connection.into()),
             proof: Some(Proof::RunToken),
         })
     }
@@ -3709,23 +3701,14 @@ mod tests {
     #[test]
     fn a_republication_supersedes_only_the_same_namespace_and_worker() {
         let mut reader = CallsReader::new();
-        reader.take(vec![registration("chosen", "w", "first")]);
-        assert_eq!(
-            reader.publication("w::f"),
-            Some(("chosen", "w", Some("first")))
-        );
-        // Reattach can preserve the ID; a new connection can republish the function.
-        reader.take(vec![
-            registration("chosen", "w", "first"),
-            registration("chosen", "w", "next"),
-        ]);
-        assert_eq!(
-            reader.publication("w::f"),
-            Some(("chosen", "w", Some("next")))
-        );
+        // A new connection of the worker can republish the function.
+        for _ in 0..2 {
+            reader.take(vec![registration("chosen", "w")]);
+            assert_eq!(reader.publication("w::f"), Some(("chosen", "w")));
+        }
         for (namespace, worker) in [("default", "w"), ("chosen", "other")] {
             let mut ambiguous = reader.clone();
-            ambiguous.take(vec![registration(namespace, worker, "foreign")]);
+            ambiguous.take(vec![registration(namespace, worker)]);
             assert_eq!(ambiguous.publication("w::f"), None);
             assert!(!ambiguous.registered().contains_key("w::f"));
             assert!(ambiguous.functions_of("w").contains("w::f"));
@@ -3746,7 +3729,7 @@ mod tests {
                 }))
             }))
         };
-        read(1, vec![registration("chosen", "w", "first")], &mut reader).unwrap();
+        read(1, vec![registration("chosen", "w")], &mut reader).unwrap();
         let event = CallEvent::Call(RecordedCall {
             at_ms: 0,
             invocation_id: None,
@@ -3770,18 +3753,12 @@ mod tests {
         let calls = read(2, vec![event.clone()], &mut reader).unwrap();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].function_id, "other::run");
-        assert_eq!(
-            reader.publication("w::f"),
-            Some(("chosen", "w", Some("first")))
-        );
+        assert_eq!(reader.publication("w::f"), Some(("chosen", "w")));
         assert!(read(2, vec![event], &mut reader).unwrap().is_empty());
-        let error = read(4, vec![registration("chosen", "w", "next")], &mut reader).unwrap_err();
+        let error = read(4, vec![registration("chosen", "w")], &mut reader).unwrap_err();
         assert!(matches!(error, FxError::RecordLost { count: 1, .. }));
         assert_eq!(reader.after, 2);
-        assert_eq!(
-            reader.publication("w::f"),
-            Some(("chosen", "w", Some("first")))
-        );
+        assert_eq!(reader.publication("w::f"), Some(("chosen", "w")));
     }
 
     #[test]
@@ -3791,7 +3768,6 @@ mod tests {
             function_id: "state::get".into(),
             worker: "6b1f0c1e-connection".into(),
             namespace: "default".into(),
-            owner_id: None,
             proof: Some(Proof::RunToken),
         })]);
         assert!(reader.has_any_of("state"));

@@ -49,12 +49,9 @@ pub fn is_of_check(name: &str) -> bool {
     worker == ADAPTER || worker == CLIENT_NAME || worker == "fx"
 }
 
-/// Only `worker` has the function, by the record of the run. Read the record before.
-pub fn by_record(
-    calls: &CallsReader,
-    worker: &str,
-    function_id: &str,
-) -> Result<(String, Option<String>), FxError> {
+/// The namespace of the function, which only `worker` has by the record of the run. Read the
+/// record before.
+pub fn by_record(calls: &CallsReader, worker: &str, function_id: &str) -> Result<String, FxError> {
     let bad = |why: &str| refused(function_id, worker, why);
     if !calls.is_worker_function(function_id) {
         return Err(bad("no worker of the run registered it"));
@@ -62,27 +59,21 @@ pub fn by_record(
     if !calls.functions_of(worker).contains(function_id) {
         return Err(bad("it is of another worker, or its worker released it"));
     }
-    let (namespace, connection) = recorded_identity(calls, function_id, worker)
-        .map_err(|_| bad("more than one worker of the run has it"))?;
-    Ok((namespace.to_string(), connection.map(str::to_string)))
+    recorded_identity(calls, function_id, worker)
+        .map(str::to_string)
+        .map_err(|_| bad("more than one worker of the run has it"))
 }
 
 /// What the engine says of the function is what the record says.
 fn by_engine(
-    (namespace, connection): &(String, Option<String>),
+    namespace: &str,
     worker: &str,
     function_id: &str,
     detail: Value,
 ) -> Result<(), FxError> {
-    publication_detail(
-        function_id,
-        namespace,
-        worker,
-        connection.as_deref(),
-        detail,
-    )
-    .map(drop)
-    .map_err(|why| refused(function_id, worker, why))
+    publication_detail(function_id, namespace, worker, detail)
+        .map(drop)
+        .map_err(|why| refused(function_id, worker, why))
 }
 
 /// Just before a call: only `worker` has the function now.
@@ -92,13 +83,13 @@ pub async fn check(
     worker: &str,
     function_id: &str,
 ) -> Result<(), FxError> {
-    let recorded = by_record(calls, worker, function_id)?;
-    let asked = json!({ "function_id": function_id, "namespace": recorded.0 });
+    let namespace = by_record(calls, worker, function_id)?;
+    let asked = json!({ "function_id": function_id, "namespace": namespace });
     let detail = stack
         .call("engine::functions::info", asked, INFO)
         .await
         .map_err(|_| refused(function_id, worker, "the engine does not know who has it"))?;
-    by_engine(&recorded, worker, function_id, detail)
+    by_engine(&namespace, worker, function_id, detail)
 }
 
 #[cfg(test)]
@@ -109,7 +100,6 @@ mod tests {
     fn registered(worker: &str, function_id: &str) -> Registered {
         serde_json::from_value(json!({
             "function_id": function_id, "namespace": "default", "worker": worker,
-            "owner_id": format!("{worker}-1"),
         }))
         .expect("a registration")
     }
@@ -153,6 +143,7 @@ mod tests {
     #[test]
     fn the_engine_must_name_the_same_worker() {
         let recorded = by_record(&record(), "w", "w::f").expect("w::f");
+        assert_eq!(recorded, "default");
         let says = |id: &str, namespace: &str, worker: &str| {
             let detail =
                 json!({ "function_id": id, "namespace": namespace, "worker_name": worker });

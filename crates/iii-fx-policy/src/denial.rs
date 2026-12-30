@@ -81,7 +81,6 @@ fn origin_label(origin: &Origin) -> String {
         Origin::Worker(name) => format!("worker {name}"),
         Origin::Session(_) => "the authenticated session".to_owned(),
         Origin::EntryPoint(id) => format!("entry point {id}"),
-        Origin::Bound(id) => format!("bound function {id}"),
     }
 }
 

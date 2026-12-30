@@ -4,7 +4,7 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
-mod function_bounds;
+mod payload_references;
 
 use super::*;
 use crate::{fx::context::FxPath, workers::worker::worker_socket::WorkerSocketUpgrade};

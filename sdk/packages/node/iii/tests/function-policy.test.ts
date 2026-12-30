@@ -727,9 +727,6 @@ it('dispatches only the accepted effective publication from the shared fixture',
   socket.open(supported)
   const { submitted_id, effective_id, register_a, register_b, accepted_b, rejected_a, deliveries_after_b } = publication
   const [delayed, current, missing] = deliveries_after_b.map(({ frame }) => frame)
-  // The shared frames carry a key that no SDK sends.
-  const { bound: _a, ...sent_a } = register_a
-  const { bound: _b, ...sent_b } = register_b
   const options = policy()
   const a = vi.fn(() => 'A')
   const b = vi.fn(() => 'B')
@@ -737,13 +734,13 @@ it('dispatches only the accepted effective publication from the shared fixture',
   const uuid = vi.spyOn(crypto, 'randomUUID')
   uuid.mockReturnValueOnce(register_a.publication_id as ReturnType<typeof crypto.randomUUID>)
   const old = sdk.registerFunction(submitted_id, a, options)
-  expect(regs(socket)[0]).toEqual({ ...sent_a, ...options })
+  expect(regs(socket)[0]).toEqual({ ...register_a, ...options })
   socket.deliver({ ...accepted_b, publication_id: register_a.publication_id })
   // The engine admitted this A frame. Hold it outside the receiver until B is current.
   old.unregister()
   uuid.mockReturnValueOnce(register_b.publication_id as ReturnType<typeof crypto.randomUUID>)
   sdk.registerFunction(submitted_id, b, options).onObservationDeliver(deliver)
-  expect(regs(socket)[1]).toEqual({ ...sent_b, ...options })
+  expect(regs(socket)[1]).toEqual({ ...register_b, ...options })
   const self = sdk.call({ function_id: submitted_id, payload: 'self', action: CallAction.Void() })
   socket.deliver({ ...accepted_b, namespace: 'other' })
   socket.deliver({ ...accepted_b, publication_id: register_a.publication_id })

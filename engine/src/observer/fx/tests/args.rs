@@ -88,7 +88,7 @@ impl Routes {
     }
 
     async fn publish(&mut self, id: &str, list: Value) {
-        let message = registration(id, list, None);
+        let message = registration(id, list);
         test_support::publish_fx(&self.engine, &self.auth, &mut self.calls, message).await;
     }
 
@@ -413,12 +413,12 @@ async fn a_middleware_that_registers_while_the_route_is_made_does_not_lose_it() 
         .engine
         .resolve_connection_namespace(&away, "away")
         .await;
-    let target = registration(TARGET, json!([]), None);
+    let target = registration(TARGET, json!([]));
     test_support::publish_fx(&routes.engine, &away, &mut sink, target).await;
     let mut request = test_support::request(OBSERVER, SOURCE, TARGET, None);
     request.target.namespace = Some("away".into());
     request.source.args = Some(json!({"middleware_function_ids":["auth::late"]}));
-    let mut message = registration("auth::late", effect("read"), None);
+    let mut message = registration("auth::late", effect("read"));
     if let Message::RegisterFunction { publication_id, .. } = &mut message {
         *publication_id = Some(Uuid::new_v4());
     }
