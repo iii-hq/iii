@@ -166,19 +166,9 @@ impl Engine {
         if holder.as_ref().is_some_and(|holder| is_another(by, holder)) {
             return Err(another_principal(name, namespace));
         }
-        // No second process shares its seal, and one without the seal is another principal. Asked
-        // of who holds the name now, so a renewed handover is refused too.
-        if holder
-            .as_ref()
-            .is_some_and(|holder| holder.fx_seal.is_some())
-        {
-            return Err(ErrorBody::new(
-                HANDOVER_SEALED,
-                format!(
-                    "worker '{name}' in namespace '{namespace}' is a sealed run: stop it before \
-                     its replacement starts"
-                ),
-            ));
+        // Asked of who holds the name now, so a renewed handover is refused too.
+        if let Some(holder) = &holder {
+            self.check_no_seal(&key, holder)?;
         }
         let holder = holder.map(|holder| holder.id);
         let id = Uuid::new_v4().to_string();
@@ -231,6 +221,29 @@ impl Engine {
             }
         };
         Ok((id, holder))
+    }
+
+    /// Refuses to replace `holder` when it is a sealed run, or an adapter that may have one. No
+    /// second process shares its seal, and one without the seal is another principal; and another
+    /// adapter knows nothing of the run.
+    fn check_no_seal(
+        &self,
+        (namespace, name): &(String, String),
+        holder: &WorkerConnection,
+    ) -> Result<(), ErrorBody> {
+        let why = if holder.fx_seal.is_some() {
+            "is a sealed run: stop it"
+        } else if self.may_host_sealed_run(holder.id) {
+            "is an adapter, and a sealed run goes on: stop both"
+        } else {
+            return Ok(());
+        };
+        Err(ErrorBody::new(
+            HANDOVER_SEALED,
+            format!(
+                "worker '{name}' in namespace '{namespace}' {why} before its replacement starts"
+            ),
+        ))
     }
 
     /// Refuses `by` the open handover `id` between workers of another principal.
@@ -452,6 +465,12 @@ impl Engine {
         drain: Duration,
     ) -> Result<HandedOver, ErrorBody> {
         let (key, replacement) = self.replacement_ready(id, wait).await?;
+        // A run can have started since `open`.
+        if let Some(holder) = self.live_name_holder(&key)
+            && holder.id != replacement.id
+        {
+            self.check_no_seal(&key, &holder)?;
+        }
         let Some(previous) = self.move_name(&key, id, &replacement)? else {
             // It went away on its own: the name is the replacement's.
             self.worker_names_released.notify_waiters();
