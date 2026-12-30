@@ -2473,7 +2473,11 @@ writes what it answers:
 
 It answers every entry, those it has nothing to say about with the value as it came. It is not asked
 about a worker without a value. If it fails, or answers no `value` or a null one, the worker does not
-start (`CONFIG_FETCH_FAILED`).
+start (`CONFIG_FETCH_FAILED`). The same happens when a sealed worker (`fx.sealed`) of any project
+serves that function: Compose does not ask it, since the function is one of the host. Compose sees
+that in `sealed` of the answer of `engine::functions::info`, so a listener with `rbac` must expose
+it too. An engine older than 0.29.0 answers no `sealed`: with one, Compose finds only the sealed
+workers of its own compose file, not those of other projects.
 
 ### Readable configuration names and migration
 

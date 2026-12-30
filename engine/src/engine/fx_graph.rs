@@ -80,9 +80,28 @@ pub(crate) struct FxGraphs {
     receipts: Arc<DashMap<(String, String), Arc<super::PublicationReceipt>>>,
 }
 
-/// How long a call waits for the ACK of the registration it goes to, which is on its way to the
-/// worker by then.
+/// How long a call waits in all for the ACK of the registration it goes to, which is on its way
+/// to the worker by then.
 const ACKNOWLEDGED_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The time of one call for [`FxGraphs::unacknowledged`] and [`FxGraphs::moved`]. It starts with
+/// the first wait.
+#[derive(Default)]
+pub(crate) struct AckWait(Option<tokio::time::Instant>);
+
+impl AckWait {
+    fn until(&mut self) -> tokio::time::Instant {
+        *self
+            .0
+            .get_or_insert_with(|| tokio::time::Instant::now() + ACKNOWLEDGED_WITHIN)
+    }
+
+    /// The end of the time, or `None` past it.
+    fn left(&mut self) -> Option<tokio::time::Instant> {
+        let until = self.until();
+        (tokio::time::Instant::now() < until).then_some(until)
+    }
+}
 
 /// The ids that the engine hosts in `default`, by generation. A generation
 /// orders the copies of concurrent changes: a graph never takes an older one.
@@ -424,13 +443,55 @@ impl FxGraphs {
 
     /// What to wait for before the check of a call, when only an acknowledged registration may get
     /// it: the call is `limited`, or the function has a policy. The check comes after the wait, so
-    /// it holds when the call goes out. Bounded: a call that still has no ACK then is refused.
+    /// it holds when the call goes out. Asked again after the wait: the function can have
+    /// registered again. `None` too once `wait` is over: a call that still has no ACK is refused.
     pub(crate) fn unacknowledged(
         &self,
         namespace: &str,
         function_id: &str,
         limited: bool,
+        wait: &mut AckWait,
     ) -> Option<futures::future::BoxFuture<'static, ()>> {
+        let receipt = self.pending_receipt(namespace, function_id, limited)?;
+        let until = wait.left()?;
+        Some(Box::pin(async move {
+            let _ = tokio::time::timeout_at(until, receipt.is_settled()).await;
+        }))
+    }
+
+    /// Whether a call that passed its check on `handler` has to look again before it goes out:
+    /// the function moved or registered again during the check, and what it has now may wait for
+    /// its ACK. `false` once `wait` is over.
+    pub(crate) fn moved(
+        &self,
+        namespace: &str,
+        function_id: &str,
+        limited: bool,
+        handler: &Arc<HandlerFn>,
+        wait: &mut AckWait,
+    ) -> bool {
+        if !limited && !self.has_policy() {
+            return false;
+        }
+        // The receipt first. A registration puts its receipt in place before its handler, and
+        // opens it after: with no receipt to wait for, a handler that is still there has its ACK.
+        let moved = self
+            .pending_receipt(namespace, function_id, limited)
+            .is_some()
+            || self
+                .functions
+                .upgrade()
+                .and_then(|functions| functions.get_handler(namespace, function_id))
+                .is_some_and(|current| !Arc::ptr_eq(&current, handler));
+        moved && wait.left().is_some()
+    }
+
+    fn pending_receipt(
+        &self,
+        namespace: &str,
+        function_id: &str,
+        limited: bool,
+    ) -> Option<Arc<super::PublicationReceipt>> {
         if !limited && !self.has_policy() {
             return None;
         }
@@ -439,10 +500,7 @@ impl FxGraphs {
         if !limited && !receipt.policy_bearing {
             return None;
         }
-        let receipt = super::PublicationReceipt::pending(&Some(receipt))?;
-        Some(Box::pin(async move {
-            let _ = tokio::time::timeout(ACKNOWLEDGED_WITHIN, receipt.is_open()).await;
-        }))
+        super::PublicationReceipt::pending(&Some(receipt))
     }
 
     pub(super) fn policy_bearing(&self, namespace: &str, function_id: &str) -> bool {

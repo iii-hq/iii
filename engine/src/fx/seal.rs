@@ -403,6 +403,17 @@ impl SealRegistry {
         })
     }
 
+    /// Whether a run goes on: armed, live, or suspended, which can be live again.
+    fn has_runs(&self) -> bool {
+        let now = Instant::now();
+        self.lock().by_worker.values().any(|binding| {
+            matches!(
+                binding.state_at(now),
+                SealState::Armed | SealState::Live | SealState::Suspended
+            )
+        })
+    }
+
     /// Whether (`namespace`, `worker`) is breached: every function of the worker counts as
     /// Unknown, on every connection, sealed or not.
     pub fn is_breached(&self, namespace: &str, worker: &str) -> bool {
@@ -831,6 +842,20 @@ impl Engine {
             Some(info) => Some(owner_of(&info)?.is_none()),
             None => Some(true),
         }
+    }
+
+    /// Whether connection `worker` is an adapter while a sealed run goes on. The engine is not
+    /// told which adapter a run has, so each one counts.
+    pub(crate) fn may_host_sealed_run(&self, worker: Uuid) -> bool {
+        let is_info = |id: &str| {
+            let prefix = id.strip_suffix(ADAPTER_INFO_SUFFIX);
+            prefix.is_some_and(|prefix| prefix.ends_with("::"))
+        };
+        self.fx_seal.has_runs()
+            && self
+                .function_owners
+                .iter()
+                .any(|owned| owned.value().0 == worker && is_info(&owned.key().1))
     }
 
     /// Whether `namespace` has an adapter with the prefix of `function_id`.
