@@ -89,11 +89,14 @@ jobs:
           assert_header_contains "/docs" "content-type" "text/html"
           assert_status "/docs/quickstart" 200
 
-          # /components* is proxied to the component library on Vercel. The
-          # playground holds a visitor's API key: its own CSP must get through.
+          # The component library (iii-hq/workers) is uploaded next to the site.
+          # Its playground holds a visitor's API key: the page may reach the
+          # model providers and nothing else, and the worker beside it nothing.
           assert_status "/components" 200
-          assert_status "/components/dashboards" 200
-          assert_header_contains "/components/playground" "content-security-policy" "connect-src https://api.anthropic.com"
+          assert_status "/components/dashboards/deliveries" 200
+          assert_status "/components/chart.md" 200
+          assert_header_contains "/components/playground" "content-security-policy" "connect-src https://api.anthropic.com https://api.openai.com https://api.deepseek.com;"
+          assert_header_contains "/components/lab/lab.js" "content-security-policy" "connect-src 'none'"
 
           # llms.txt / AGENTS.md are generated into every deploy on purpose
           assert_status "/llms.txt" 200

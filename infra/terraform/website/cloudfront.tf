@@ -10,6 +10,8 @@ locals {
     "connect-src 'self' https://www.google-analytics.com https://analytics.google.com https://www.googletagmanager.com https://api.cr-relay.com https://${var.posthog_proxy_domain} https://${var.search_api_origin} https://api.github.com https://discord.com",
     # 'self': the landing page embeds its own /console-demo/index.html.
     "frame-src 'self' https://www.googletagmanager.com",
+    # blob: for the previews of /components, each app in a worker of its own.
+    "worker-src 'self' blob:",
     "form-action 'self'",
     "object-src 'none'",
     "base-uri 'self'",
@@ -95,6 +97,74 @@ resource "aws_cloudfront_response_headers_policy" "site" {
   }
 }
 
+# /components/playground holds a visitor's own API key, in the tab and nowhere
+# else: the page may send a request to the three model providers and to no
+# other address, iii.dev included. Always enforced, whatever csp_report_only
+# says. The same policies are in iii-hq/workers for local runs and previews
+# (packages/native-ui-docs/next.config.ts): change both.
+locals {
+  components_headers = {
+    playground = {
+      csp = join("; ", [
+        "default-src 'self'",
+        "connect-src https://api.anthropic.com https://api.openai.com https://api.deepseek.com",
+        "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob:",
+        "worker-src 'self' blob:",
+        "style-src 'self' 'unsafe-inline'",
+        "img-src 'self' data: blob:",
+        "font-src 'self' data:",
+        "frame-src 'none'",
+        "object-src 'none'",
+        "base-uri 'none'",
+        "form-action 'none'",
+        "frame-ancestors 'none'",
+      ])
+      paths = "/components/playground*"
+    }
+    # The worker that compiles and first runs what a model wrote: no network.
+    # A worker takes its policy from its own response, not from the page's.
+    lab = {
+      csp   = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'none'"
+      paths = "/components/lab/*"
+    }
+  }
+}
+
+resource "aws_cloudfront_response_headers_policy" "components" {
+  for_each = local.components_headers
+
+  name    = "iii-website-prod-components-${each.key}"
+  comment = "Security headers of iii.dev${each.value.paths}"
+
+  security_headers_config {
+    content_security_policy {
+      content_security_policy = each.value.csp
+      override                = true
+    }
+
+    content_type_options {
+      override = true
+    }
+
+    frame_options {
+      frame_option = "DENY"
+      override     = true
+    }
+
+    referrer_policy {
+      referrer_policy = "no-referrer"
+      override        = true
+    }
+
+    strict_transport_security {
+      access_control_max_age_sec = 31536000
+      include_subdomains         = true
+      preload                    = false
+      override                   = true
+    }
+  }
+}
+
 locals {
   cache_policy_optimized_id    = "658327ea-f89d-4fab-a63d-7e88639e58f6" # CachingOptimized
   cache_policy_disabled_id     = "4135ea2d-6df8-44a3-9df3-4b5a84be39ad" # CachingDisabled
@@ -144,21 +214,6 @@ resource "aws_cloudfront_distribution" "site" {
   origin {
     origin_id   = "subscribe-api"
     domain_name = var.subscribe_origin
-
-    custom_origin_config {
-      http_port                = 80
-      https_port               = 443
-      origin_protocol_policy   = "https-only"
-      origin_ssl_protocols     = ["TLSv1.2"]
-      origin_keepalive_timeout = 5
-      origin_read_timeout      = 30
-    }
-  }
-
-  # The native-ui component library (iii-hq/workers, packages/native-ui-docs).
-  origin {
-    origin_id   = "components"
-    domain_name = var.components_origin
 
     custom_origin_config {
       http_port                = 80
@@ -297,34 +352,29 @@ resource "aws_cloudfront_distribution" "site" {
     origin_request_policy_id = local.origin_request_all_viewer_id
   }
 
-  # Component library: straight to Vercel, since the app's basePath is already
-  # /components and nothing has to be rewritten. Two behaviors for the same
-  # reason as /registry. No function (it would 404 the app's paths) and no
-  # response headers policy: the app sends its own headers, and the
-  # Content-Security-Policy of /components/playground, which holds a visitor's
-  # API key, must reach the browser as the app wrote it. Vercel's CDN caches.
-  ordered_cache_behavior {
-    path_pattern           = "/components"
-    target_origin_id       = "components"
-    viewer_protocol_policy = "redirect-to-https"
-    allowed_methods        = ["GET", "HEAD", "OPTIONS"]
-    cached_methods         = ["GET", "HEAD"]
-    compress               = true
+  # /components is part of the static site (S3, the default behavior). Only the
+  # paths with a Content-Security-Policy of their own are here: the same origin,
+  # cache and function as the default behavior, other headers.
+  dynamic "ordered_cache_behavior" {
+    for_each = local.components_headers
 
-    cache_policy_id          = local.cache_policy_disabled_id
-    origin_request_policy_id = local.origin_request_all_viewer_except_host_id
-  }
+    content {
+      path_pattern           = ordered_cache_behavior.value.paths
+      target_origin_id       = "s3-site"
+      viewer_protocol_policy = "redirect-to-https"
+      allowed_methods        = ["GET", "HEAD", "OPTIONS"]
+      cached_methods         = ["GET", "HEAD"]
+      compress               = true
 
-  ordered_cache_behavior {
-    path_pattern           = "/components/*"
-    target_origin_id       = "components"
-    viewer_protocol_policy = "redirect-to-https"
-    allowed_methods        = ["GET", "HEAD", "OPTIONS"]
-    cached_methods         = ["GET", "HEAD"]
-    compress               = true
+      cache_policy_id            = local.cache_policy_optimized_id
+      origin_request_policy_id   = local.origin_request_cors_s3_id
+      response_headers_policy_id = aws_cloudfront_response_headers_policy.components[ordered_cache_behavior.key].id
 
-    cache_policy_id          = local.cache_policy_disabled_id
-    origin_request_policy_id = local.origin_request_all_viewer_except_host_id
+      function_association {
+        event_type   = "viewer-request"
+        function_arn = aws_cloudfront_function.redirects.arn
+      }
+    }
   }
 
   viewer_certificate {

@@ -195,6 +195,20 @@ async function handler(event) {
     return request
   }
 
+  // The native-ui component library, a static export of its own (iii-hq/workers,
+  // packages/native-ui-docs): /components/<page> -> <page>.html, no trailing
+  // slash. It has no KVS keys, because deploy-website.yml uploads it apart from
+  // website/dist/.
+  if (uri === '/components' || uri.indexOf('/components/') === 0) {
+    if (uri.charAt(uri.length - 1) === '/') {
+      return redirect(
+        'https://' + redirectHost + uri.replace(/\/+$/, '') + serializeQuerystring(request.querystring),
+      )
+    }
+    if (uri.substring(uri.lastIndexOf('/') + 1).indexOf('.') === -1) request.uri = uri + '.html'
+    return request
+  }
+
   // Extensionless top-level paths resolve to a pretty page via the KVS route
   // map (e.g. /privacy-policy → /privacy-policy.html), or return a real 404.
   // Previously the map was hardcoded here, so a new page needed a `terraform

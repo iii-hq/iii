@@ -40,12 +40,6 @@ variable "subscribe_origin" {
   default     = "iii.iii.cloud"
 }
 
-variable "components_origin" {
-  description = "Vercel hostname of the native-ui component library (iii-hq/workers, packages/native-ui-docs) that /components* is proxied to"
-  type        = string
-  default     = "native-ui-docs-three.vercel.app"
-}
-
 variable "alarm_email" {
   description = "Email address that receives SNS notifications for production alarms"
   type        = string

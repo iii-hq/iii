@@ -155,3 +155,14 @@ and Discord counts need no keys; they are read at build time from public endpoin
 Production: merge to `main`; `deploy-website.yml` builds and syncs `dist/` to S3, updates the KeyValueStore route map,
 and invalidates CloudFront. Vercel previews: Root Directory `website`, framework Next.js (set in `vercel.json`),
 "Include source files outside of the Root Directory" enabled so `../tech-specs` is available at build time.
+
+### /components
+
+The native-ui component library lives in iii-hq/workers (`packages/native-ui-docs`) and is part of this site's bucket
+without being part of `dist/`. `deploy-website.yml` builds it from that repository's `main` in a job of its own, and
+uploads `components.html`, `components.txt` and `components/`; the two syncs of `dist/` leave those paths alone. When its
+build fails, the site deploys and the components that are live stay. A change there starts this workflow
+(`native-ui-docs-publish` in its `ci.yml`).
+
+Its playground holds a visitor's own API key, so `/components/playground*` and `/components/lab/*` have a
+Content-Security-Policy of their own in `infra/terraform/website/cloudfront.tf`.
