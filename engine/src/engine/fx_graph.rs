@@ -747,6 +747,17 @@ pub(crate) enum RouteInput<'a> {
     Projected(&'a mut dyn FnMut(&crate::fx::function_policy::ReferencePlan) -> Value),
 }
 
+impl RouteInput<'_> {
+    /// The same input, for one more check.
+    pub(crate) fn again(&mut self) -> RouteInput<'_> {
+        match self {
+            Self::Static => RouteInput::Static,
+            Self::Payload(value) => RouteInput::Payload(value),
+            Self::Projected(project) => RouteInput::Projected(&mut **project),
+        }
+    }
+}
+
 pub(crate) fn unresolved_reference(function_id: &str, namespace: &str) -> ErrorBody {
     ErrorBody::new(
         "FX_DENIED",
@@ -755,6 +766,10 @@ pub(crate) fn unresolved_reference(function_id: &str, namespace: &str) -> ErrorB
         ),
     )
 }
+
+/// How long a check waits for the facts of a handler that is already visible: its registration
+/// has no more to do than to store them.
+const PUBLISHES_WITHIN: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// An observation can wait for a replaced or publishing endpoint, but not for
 /// a settled publication that supplied no usable evidence.
@@ -789,6 +804,36 @@ impl FxGraphs {
         })
     }
 
+    /// The evidence of a registration that another thread publishes: its handler is visible a few
+    /// steps before its facts. `None`: it has none, or `handler` is no longer the current one.
+    fn published_evidence(
+        &self,
+        namespace: &str,
+        function_id: &str,
+        handler: &Arc<HandlerFn>,
+        needs_path_or_source: bool,
+    ) -> Option<RouteEvidence> {
+        let functions = self.functions.upgrade()?;
+        let until = std::time::Instant::now() + PUBLISHES_WITHIN;
+        while !functions.moved_from(namespace, function_id, handler) {
+            let evidence = self.endpoint_evidence(
+                &functions,
+                namespace,
+                function_id,
+                handler,
+                needs_path_or_source,
+            );
+            match evidence {
+                EndpointEvidence::Settled(evidence) => return evidence,
+                EndpointEvidence::Pending if std::time::Instant::now() < until => {
+                    std::thread::yield_now();
+                }
+                EndpointEvidence::Pending => break,
+            }
+        }
+        None
+    }
+
     /// Pin the checked handler to its publication. Unconfigured traffic does
     /// not acquire a graph snapshot or inspect its payload.
     pub(crate) fn check_route(
@@ -807,7 +852,9 @@ impl FxGraphs {
         {
             return Ok(None);
         }
-        let evidence = self.selected_evidence(namespace, function_id, handler, path.is_some());
+        let evidence = self
+            .selected_evidence(namespace, function_id, handler, path.is_some())
+            .or_else(|| self.published_evidence(namespace, function_id, handler, path.is_some()));
         self.check_evidence(namespace, function_id, evidence, path, input)
     }
 

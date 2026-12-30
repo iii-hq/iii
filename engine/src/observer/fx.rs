@@ -617,7 +617,7 @@ impl ObserverRegistry {
         })?;
         // Pin the exact handler before reading the sticky policy bit. A new
         // policy registration must never be selected after an unchecked fast path.
-        let handler = deps
+        let mut handler = deps
             .functions
             .get_handler(&target.0, &target.1)
             .ok_or_else(|| target_not_found(target))?;
@@ -662,10 +662,10 @@ impl ObserverRegistry {
         }
         let check = self.route_check(deps, observer);
         self.route(&target.0, &target.1, check.caller)?;
-        let path = check.call(
+        let path = check.call_current(
             &target.0,
             &target.1,
-            &handler,
+            &mut handler,
             path.as_ref(),
             RouteInput::Payload(&call.data),
         )?;

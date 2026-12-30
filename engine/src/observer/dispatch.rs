@@ -1780,36 +1780,45 @@ impl ObserverRegistry {
             && Self::checks_activations(deps, observer)
         {
             let (namespace, target) = &*observer.target;
-            let Some((handler, encoded)) = deps.functions.get_handlers(namespace, target) else {
-                count_failure(observer, failure_reasons::TARGET_UNAVAILABLE);
-                return false;
-            };
-            let observing = observer.observing();
-            let through_middleware = Self::through_middleware(
-                deps,
-                &observer.target,
-                &handler,
-                (observing.connection, observing.session.as_deref()),
-            );
-            if let Err(error) = self.check_fx_activation(
-                deps,
-                observer,
-                &completed.source,
-                &handler,
-                through_middleware,
-                &mut |plan| {
-                    let id = fx_activation_id.get_or_insert_with(|| super::new_uuid().to_string());
-                    let observer_id = observer.id_for_worker();
-                    project_fx(
-                        observer,
-                        &observer_id,
-                        completed,
-                        id,
-                        encoded.is_some(),
-                        plan,
-                    )
-                },
-            ) {
+            loop {
+                let Some((handler, encoded)) = deps.functions.get_handlers(namespace, target)
+                else {
+                    count_failure(observer, failure_reasons::TARGET_UNAVAILABLE);
+                    return false;
+                };
+                let observing = observer.observing();
+                let through_middleware = Self::through_middleware(
+                    deps,
+                    &observer.target,
+                    &handler,
+                    (observing.connection, observing.session.as_deref()),
+                );
+                let Err(error) = self.check_fx_activation(
+                    deps,
+                    observer,
+                    &completed.source,
+                    &handler,
+                    through_middleware,
+                    &mut |plan| {
+                        let id =
+                            fx_activation_id.get_or_insert_with(|| super::new_uuid().to_string());
+                        let observer_id = observer.id_for_worker();
+                        project_fx(
+                            observer,
+                            &observer_id,
+                            completed,
+                            id,
+                            encoded.is_some(),
+                            plan,
+                        )
+                    },
+                ) else {
+                    break;
+                };
+                // Registered again since the lookup: the new one decides.
+                if deps.functions.moved_from(namespace, target, &handler) {
+                    continue;
+                }
                 tracing::debug!(observer_id = %observer.id, reason = %error.message, "activation denied by FX policy");
                 count_failure(observer, failure_reasons::FX_DENIED);
                 return false;
@@ -1904,51 +1913,59 @@ impl ObserverRegistry {
             return;
         };
         let (target_namespace, target_function) = &*observer.target;
-        let Some((handler, encoded_handler)) = deps
-            .functions
-            .get_handlers(target_namespace, target_function)
-        else {
-            count_failure(observer, failure_reasons::TARGET_UNAVAILABLE);
-            return;
-        };
         // One read: a `Reattach` between two would pair one connection with another's session.
         let observing = observer.observing();
-        let middleware = match self.middleware_for(deps, observer, &observing) {
-            Ok(middleware) => middleware,
-            Err(error) => {
-                count_failure(observer, failure_reason(&error));
-                return;
-            }
-        };
         // Read once: the worker may take the observer over under another id.
         let observer_id = observer.id_for_worker();
         let activation_id = pending
             .fx_activation_id
             .clone()
             .unwrap_or_else(|| super::new_uuid().to_string());
-        let fx_path = match self.check_fx_activation(
-            deps,
-            observer,
-            &pending.event.source,
-            &handler,
-            middleware.is_some(),
-            &mut |plan| {
-                project_fx(
-                    observer,
-                    &observer_id,
-                    &pending.event,
-                    &activation_id,
-                    encoded_handler.is_some(),
-                    plan,
-                )
-            },
-        ) {
-            Ok(path) => path,
-            Err(error) => {
-                tracing::debug!(observer_id = %observer.id, reason = %error.message, "activation denied by FX policy");
-                count_failure(observer, failure_reasons::FX_DENIED);
+        let (handler, encoded_handler, middleware, fx_path) = loop {
+            let Some((handler, encoded_handler)) = deps
+                .functions
+                .get_handlers(target_namespace, target_function)
+            else {
+                count_failure(observer, failure_reasons::TARGET_UNAVAILABLE);
                 return;
+            };
+            let middleware = match self.middleware_for(deps, observer, &observing) {
+                Ok(middleware) => middleware,
+                Err(error) => {
+                    count_failure(observer, failure_reason(&error));
+                    return;
+                }
+            };
+            let error = match self.check_fx_activation(
+                deps,
+                observer,
+                &pending.event.source,
+                &handler,
+                middleware.is_some(),
+                &mut |plan| {
+                    project_fx(
+                        observer,
+                        &observer_id,
+                        &pending.event,
+                        &activation_id,
+                        encoded_handler.is_some(),
+                        plan,
+                    )
+                },
+            ) {
+                Ok(path) => break (handler, encoded_handler, middleware, path),
+                Err(error) => error,
+            };
+            // Registered again since the lookup: the new one decides, and gets the event.
+            if deps
+                .functions
+                .moved_from(target_namespace, target_function, &handler)
+            {
+                continue;
             }
+            tracing::debug!(observer_id = %observer.id, reason = %error.message, "activation denied by FX policy");
+            count_failure(observer, failure_reasons::FX_DENIED);
+            return;
         };
         // Nothing gets the activation of a target that is private by now.
         let routed = |refused: Option<&ErrorBody>| {

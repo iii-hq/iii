@@ -219,9 +219,51 @@ async fn a_replacement_takes_over_and_the_old_worker_finishes_its_call() {
 #[tokio::test]
 async fn no_call_fails_during_a_handover() {
     let t = engine().await;
-    let mut supervisor = connect(&t, "supervisor", true).await;
     let mut old = connect(&t, "svc", true).await;
     old.register_function("svc::run").await;
+    let caller = connect(&t, "caller", true).await;
+    calls_through_a_handover(&t, vec![caller], old, replacement(&t, &["svc::run"])).await;
+}
+
+/// Calls with limits too, which run only where the engine said that it has the registration.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_call_with_limits_fails_during_a_handover() {
+    let serving = |t: &TestEngine| {
+        let port = t.port;
+        async move {
+            let more = json!({ "features": TAKES_LIMITS, "isolation": "handover:next" });
+            let mut worker = announces(Client::open(port, "svc").await, "svc", more).await;
+            let effects = json!({ "list": [], "grade": "declared", "laws": [] });
+            worker
+                .register_function_with(json!({
+                    "type": "registerfunction", "id": "svc::run", "effects": effects,
+                    "publication_id": Uuid::new_v4(),
+                }))
+                .await;
+            worker
+        }
+    };
+    for _ in 0..5 {
+        let t = engine().await;
+        let old = serving(&t).await;
+        let mut callers = Vec::new();
+        for n in 0..4 {
+            let name = format!("caller{n}");
+            let caller = Client::open(t.port, &name).await;
+            callers.push(announces(caller, &name, json!({ "fx": reads(false) })).await);
+        }
+        calls_through_a_handover(&t, callers, old, serving(&t)).await;
+    }
+}
+
+/// Hands `svc` over from `old` to `next` while `callers` call `svc::run`: no call fails.
+async fn calls_through_a_handover(
+    t: &TestEngine,
+    callers: Vec<Client>,
+    old: Client,
+    next: impl Future<Output = Client>,
+) {
+    let mut supervisor = connect(t, "supervisor", true).await;
     registered(&t.engine, "default", "svc::run").await;
 
     let (stop, stopped) = tokio::sync::watch::channel(false);
@@ -242,28 +284,33 @@ async fn no_call_fails_during_a_handover() {
             }
         })
     };
-    let mut caller = connect(&t, "caller", true).await;
     let calling = Arc::new(AtomicBool::new(true));
-    let until = calling.clone();
-    let calls = tokio::spawn(async move {
-        let mut answers = Vec::new();
-        while until.load(Ordering::Relaxed) {
-            let call = caller.call("svc::run", json!({})).await;
-            answers.push(caller.result(call).await);
-        }
-        answers
+    let calls = callers.into_iter().map(|mut caller| {
+        let until = calling.clone();
+        tokio::spawn(async move {
+            let mut answers = Vec::new();
+            while until.load(Ordering::Relaxed) {
+                let call = caller.call("svc::run", json!({})).await;
+                answers.push(caller.result(call).await);
+            }
+            answers
+        })
     });
+    let calls: Vec<_> = calls.collect();
 
     let serving_old = serve(old, "old");
     let id = opened(&mut supervisor, "svc").await;
-    let serving_next = serve(replacement(&t, &["svc::run"]).await, "next");
+    let serving_next = serve(next.await, "next");
     let completing = complete(&mut supervisor, &id, 5_000).await;
     let done = supervisor.result(completing).await;
     assert_eq!(done["result"]["status"], "completed", "{done}");
     tokio::time::sleep(Duration::from_millis(100)).await;
     // The last call is answered before the workers go.
     calling.store(false, Ordering::Relaxed);
-    let answers = calls.await.unwrap();
+    let mut answers = Vec::new();
+    for calls in calls {
+        answers.extend(calls.await.unwrap());
+    }
     stop.send_replace(true);
     serving_old.await.unwrap();
     serving_next.await.unwrap();

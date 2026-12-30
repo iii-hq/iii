@@ -496,6 +496,18 @@ impl FunctionsRegistry {
         })
     }
 
+    /// Whether another handler than `handler`, or none, has the function now.
+    pub(crate) fn moved_from(
+        &self,
+        namespace: &str,
+        function_id: &str,
+        handler: &Arc<HandlerFn>,
+    ) -> bool {
+        self.with_function(namespace, function_id, |function| {
+            function.is_none_or(|function| !Arc::ptr_eq(&function.handler, handler))
+        })
+    }
+
     /// The handler of `(namespace, function_id)`, and the one taking its input
     /// already encoded when it has one (see [`Function::encoded_handler`]),
     /// read together.

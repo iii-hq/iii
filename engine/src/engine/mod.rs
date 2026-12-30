@@ -2293,7 +2293,7 @@ impl Engine {
         match self.resolve_function_handler(namespace, function_id) {
             // `resolved_namespace` is where the function was found: the
             // observer hook keys on it.
-            Ok((resolved_namespace, function)) => {
+            Ok((resolved_namespace, mut function)) => {
                 let fx_path = if fx_path.is_some() || self.fx_graphs.has_policy() {
                     if let Err(error) =
                         self.observers
@@ -2309,10 +2309,10 @@ impl Engine {
                     }
                     let checked = self
                         .route_check(Some(worker.id), worker.session.as_deref())
-                        .call(
+                        .call_current(
                             resolved_namespace,
                             function_id,
-                            &function,
+                            &mut function,
                             fx_path.as_ref(),
                             fx_graph::RouteInput::Payload(&body),
                         );
@@ -4927,7 +4927,7 @@ impl Engine {
         &'a self,
         namespace: &'a str,
         function_id: String,
-        (function, checked): FoundHandler,
+        (mut function, checked): FoundHandler,
         input: Value,
         metadata: Option<Arc<Value>>,
         routed: crate::invocation::Routed<'a>,
@@ -4950,10 +4950,10 @@ impl Engine {
                     Ok(())
                 }
                 .and_then(|_| {
-                    self.route_check(None, None).call(
+                    self.route_check(None, None).call_current(
                         namespace,
                         &function_id,
-                        &function,
+                        &mut function,
                         path,
                         fx_graph::RouteInput::Payload(&input),
                     )
@@ -5916,6 +5916,17 @@ impl Engine {
         )
     }
 
+    /// Whether the connection of `worker_id` is open: its cleanup has not begun.
+    fn is_connected(&self, worker_id: &Uuid) -> bool {
+        self.worker_registry
+            .get_worker(worker_id)
+            .is_some_and(|worker| {
+                !worker
+                    .cleanup_claimed
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            })
+    }
+
     /// Takes the ownership lease on `(namespace, worker_name)` for `worker_id`.
     ///
     /// Fails when a *different* worker that is still live in this namespace holds
@@ -6286,7 +6297,9 @@ impl Engine {
                 if !commit {
                     return Ok(());
                 }
-                if previous != worker_id {
+                // The connection of a replaced worker is still open: its facts hold for a call
+                // that finds it, until the new registration puts its own in their place.
+                if previous != worker_id && !self.is_connected(&previous) {
                     self.fx_graphs.disconnect(namespace, function_id, &previous);
                 }
                 occupied.insert((worker_id, kind));
