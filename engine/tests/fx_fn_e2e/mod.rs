@@ -32,7 +32,6 @@
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
-use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -51,8 +50,8 @@ use indexmap::IndexMap;
 use serde_json::{Value, json};
 
 use super::{
-    CALL, KEEP_ENV, Process, REQUIRED_ENV, UP, build_sdk, collect_ids, copy_tree, free_port, iii,
-    json_of, repository, run, tool_runs, wait_for,
+    Process, REQUIRED_ENV, UP, build_sdk, call, collect_ids, copy_tree, node, repository, run,
+    run_folder, start_engine, tool_runs, wait_for,
 };
 
 const WORKER: &str = "orders";
@@ -96,18 +95,7 @@ struct Chain {
 impl Chain {
     /// Step 1.
     fn new() -> Chain {
-        let folder = tempfile::Builder::new()
-            .prefix("fx-fn-e2e-")
-            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
-            .expect("a folder");
-        let root = folder.path().to_path_buf();
-        let folder = if std::env::var_os(KEEP_ENV).is_some_and(|value| value == "1") {
-            eprintln!("the run stays in {}", root.display());
-            drop(folder.keep());
-            None
-        } else {
-            Some(folder)
-        };
+        let (root, folder) = run_folder("fx-fn-e2e-");
 
         build_sdk();
         let sdk = repository().join("sdk/packages/node/iii");
@@ -133,12 +121,6 @@ impl Chain {
             linked.display()
         );
 
-        let node = run(
-            Command::new("node").args(["-p", "process.execPath"]),
-            "node",
-        );
-        let node = PathBuf::from(String::from_utf8_lossy(&node.stdout).trim());
-
         // The engine, the worker and each `iii call` have their own HOME.
         let home = root.join("home");
         std::fs::create_dir_all(&home).expect("home");
@@ -148,30 +130,11 @@ impl Chain {
             ("NO_COLOR", "1".into()),
         ];
         let logs = root.join("logs");
-        let engine_dir = root.join("engine");
-        std::fs::create_dir_all(&logs).expect("logs");
-        std::fs::create_dir_all(&engine_dir).expect("engine folder");
-        let port = free_port();
-        std::fs::write(
-            engine_dir.join("config.yaml"),
-            format!(
-                "workers:\n  - name: iii-worker-manager\n    config:\n      host: 127.0.0.1\n      port: {port}\n"
-            ),
-        )
-        .expect("engine config");
-        let engine_log = logs.join("engine.log");
-        let engine = Process::start(
-            iii(&env).args(["-c", "config.yaml", "--no-update-check"]),
-            &engine_dir,
-            &engine_log,
-        );
-        wait_for("the engine", &engine_log, UP, || {
-            TcpStream::connect(("127.0.0.1", port)).is_ok()
-        });
+        let (engine, url) = start_engine(&root, &logs, &env);
         Chain {
             _engine: engine,
-            url: format!("ws://127.0.0.1:{port}"),
-            node,
+            url,
+            node: node(),
             worker,
             logs,
             env,
@@ -181,22 +144,7 @@ impl Chain {
 
     /// `iii call` of `function` with `input`: its JSON, or the error text.
     fn call(&self, function: &str, input: &Value) -> Result<Value, String> {
-        let output = iii(&self.env)
-            .args(["call", function, "--engine", &self.url])
-            .args(["--timeout-ms", &CALL.as_millis().to_string()])
-            .args(["--json", &input.to_string()])
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|error| format!("iii call {function}: {error}"))?;
-        if !output.status.success() {
-            return Err(format!(
-                "iii call {function} {input} ({}):\n{}{}",
-                output.status,
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            ));
-        }
-        Ok(json_of(&output, function))
+        call(&self.env, &self.url, Path::new("."), function, input, &[])
     }
 
     /// The function ids of the engine's list, with the worker of each.
