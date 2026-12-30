@@ -8656,7 +8656,7 @@ mod start_first_tests {
         /// The answer to `complete`, which also makes the next read fail when `unreadable_after`.
         complete: Mutex<Option<serde_json::Value>>,
         unreadable_after: AtomicBool,
-        /// Holds that answer back while set; `asked` once it does.
+        /// Holds that answer back while set; `asked` once `complete` comes.
         slow: AtomicBool,
         asked: AtomicBool,
         /// The first process does not get its name back.
@@ -9192,6 +9192,7 @@ mod start_first_tests {
             "{limited:?}"
         );
         let up = api.edit("$$III_FX", "an old SDK").await;
+        let name_moved = api.engine.asked.load(Ordering::SeqCst);
         let starts = std::fs::read_to_string(api.dir.path().join("starts")).unwrap();
         let running: Vec<bool> = starts
             .lines()
@@ -9206,6 +9207,7 @@ mod start_first_tests {
             "{failed:?}"
         );
         assert_eq!(running, [false, true, false], "{up:?}");
+        assert!(!name_moved, "{up:?}");
     }
 
     /// An update cancelled before it got to a worker leaves that one for the next.
