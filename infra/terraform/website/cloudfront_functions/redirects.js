@@ -195,17 +195,12 @@ async function handler(event) {
     return request
   }
 
-  // The native-ui component library, a static export of its own (iii-hq/workers,
-  // packages/native-ui-docs): /components/<page> -> <page>.html, no trailing
-  // slash. It has no KVS keys, because deploy-website.yml uploads it apart from
-  // website/dist/.
-  if (uri === '/components' || uri.indexOf('/components/') === 0) {
-    if (uri.charAt(uri.length - 1) === '/') {
-      return redirect(
-        'https://' + redirectHost + uri.replace(/\/+$/, '') + serializeQuerystring(request.querystring),
-      )
-    }
-    if (uri.substring(uri.lastIndexOf('/') + 1).indexOf('.') === -1) request.uri = uri + '.html'
+  // The component library, uploaded apart from website/dist/ (so no KVS keys):
+  // /components/<page> → <page>.html, no trailing slash.
+  if (/^\/components(\/|$)/.test(uri)) {
+    var bare = uri.replace(/\/+$/, '')
+    if (bare !== uri) return redirect('https://' + redirectHost + bare + serializeQuerystring(request.querystring))
+    if (!/\.[^/]*$/.test(uri)) request.uri = uri + '.html'
     return request
   }
 

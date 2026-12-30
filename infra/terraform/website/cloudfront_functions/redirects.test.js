@@ -71,6 +71,13 @@ function isNotFound(result) {
   return result && typeof result === 'object' && result.statusCode === 404
 }
 
+// CloudFront refuses a larger function, comments included. `terraform plan` does
+// not check it, so without this the first to know is the apply after the merge.
+test('the function fits in the 10 KB that CloudFront Functions allow', () => {
+  const size = Buffer.byteLength(rawSource)
+  assert.ok(size <= 10 * 1024, `redirects.js is ${size} bytes, over 10240: shorten a comment`)
+})
+
 // The component library: a static export beside the site, with no KVS keys.
 test('/components and /components/<page> → their .html, at any depth', async () => {
   for (const uri of ['/components', '/components/chart', '/components/dashboards/deliveries', '/components/playground']) {
