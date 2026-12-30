@@ -1539,7 +1539,6 @@ impl Engine {
                     namespace: namespace.to_string(),
                     function_id: function_id.to_string(),
                     worker: self.worker_label(worker),
-                    owner_id: Some(worker.id.to_string()),
                     proof: calls_record::proof_of(worker),
                 },
             ));

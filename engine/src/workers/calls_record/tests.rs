@@ -24,7 +24,6 @@ fn registered(n: u64) -> CallEvent {
         namespace: "default".into(),
         function_id: format!("f{n}"),
         worker: "w".into(),
-        owner_id: None,
         proof: None,
     })
 }
@@ -214,7 +213,6 @@ fn a_reply_holds_one_page_of_events_and_next_goes_on_from_it() {
             namespace: "default".into(),
             function_id: big.clone(),
             worker: "w".into(),
-            owner_id: None,
             proof: None,
         }));
     }
@@ -248,7 +246,6 @@ fn an_event_bigger_than_a_page_comes_alone() {
         namespace: "default".into(),
         function_id: "x".repeat(MAX_PAGE_BYTES + 1),
         worker: "w".into(),
-        owner_id: None,
         proof: None,
     }));
     record.record(registered(2));
