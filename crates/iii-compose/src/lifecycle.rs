@@ -3269,7 +3269,7 @@ pub(crate) async fn build_one(
 
 /// Makes `.iii/workers/` match the lock after a package install (spec 7.5, 11.2). A project that
 /// locks no package and has no `.iii/workers/` has nothing to match. The directory of a container
-/// of `keep` stays when the lock no longer has it: its worker still runs.
+/// of `keep` stays as it is, whatever the lock says: its worker still runs from it.
 pub(crate) async fn materialize_packages(
     compose_file: &std::path::Path,
     package_cache: &std::path::Path,

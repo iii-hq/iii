@@ -627,9 +627,11 @@ Other calls that read the file:
   on disk, with that change. The call starts, restarts, or stops the workers its change touches,
   then starts every declared worker that is not running, from that file. An edit by hand of another
   running worker does not restart the worker in this call. It applies at that worker's next start,
-  and the next `compose::up` restarts the worker to apply it. A worker that an edit by hand took out
-  of the file also keeps running until the next `compose::up`, which removes it. When it is a VM
-  and the call restarts its sandbox adapter, it stops with the adapter, and the answer names it.
+  and the next `compose::up` restarts the worker to apply it. A new package version waits for that
+  `compose::up`: until then the worker keeps the package that it runs, with its files in
+  `.iii/workers/`. A worker that an edit by hand took out of the file also keeps running until the
+  next `compose::up`, which removes it. When it is a VM and the call restarts its sandbox adapter,
+  it stops with the adapter, and the answer names it.
 - A `compose::update` that restarts the project reads the file again.
 
 ### Updating workers

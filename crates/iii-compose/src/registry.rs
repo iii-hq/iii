@@ -1084,7 +1084,7 @@ pub async fn materialize_project(
 /// [`materialize_project`], calling `check` before anything changes, once `.iii/workers/.lock` is
 /// held: `iii compose build` makes sure there that the compose file and the lock it worked from
 /// are still the ones on disk, so a stale build never undoes the daemon's newer copy. A directory
-/// of `keep` is not removed.
+/// of `keep` is neither removed nor replaced: a worker runs from it.
 pub(crate) async fn materialize_project_checked(
     compose_dir: &Path,
     cache_root: &Path,
@@ -1171,7 +1171,8 @@ pub(crate) async fn materialize_project_checked(
     }
     let mut failure = None;
     for (container, (resolved, platform, package)) in &wanted {
-        if record.containers.get(container) == Some(package) {
+        let kept = |found: &ProjectPackage| found == package || keep.contains(container);
+        if record.containers.get(container).is_some_and(kept) {
             continue;
         }
         // Out of `.packages.json` before the directory changes: a run stopped before the copy is

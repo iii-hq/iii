@@ -1582,6 +1582,7 @@ impl Project {
             )),
             None => signal,
         };
+        self.keep_packages(&inner, &mut file);
         let up = UpAfter::Except {
             operation_id: format!("{operation_id}-up"),
             skip: self.keep_undeclared(&mut file, &[]).await,
@@ -1593,6 +1594,36 @@ impl Project {
         drop(inner);
         let _ = self.store.save(&snapshot);
         (reconciled.restarted, reconciled.up, reconciled.interrupted)
+    }
+
+    /// Puts back into `file`, which a `compose::add` or a `compose::remove` makes the held one, the
+    /// declaration that a worker last started from, when the file gives it another package and
+    /// `.iii/workers/` still has that one: a restart by its policy runs what its files are, and the
+    /// next `compose::up` applies the edit.
+    fn keep_packages(&self, inner: &Inner, file: &mut ComposeFile) {
+        let packages = crate::registry::read_project_packages(&file.base_dir);
+        let packages = packages.ok().flatten();
+        let installed = |key: &str, container: &crate::config::Container| {
+            container.resolved_package.as_ref().is_some_and(|package| {
+                let platform = crate::vm_binary::platform(container);
+                crate::registry::installed_artifact(packages.as_ref(), key, package, platform)
+                    .is_some()
+            })
+        };
+        for (key, container) in &mut file.containers {
+            if let Some(ran) = started(&inner.state, key)
+                && matches!(
+                    container.worker,
+                    crate::config::WorkerSource::Package { .. }
+                )
+                && !installed(key, container)
+                && installed(key, ran)
+            {
+                let start_after = std::mem::take(&mut container.start_after);
+                *container = ran.clone();
+                container.start_after = start_after;
+            }
+        }
     }
 
     /// Puts into `file`, which a `compose::add` or a `compose::remove` of `removed` makes the held
@@ -2146,6 +2177,7 @@ impl Project {
         let mut inner = self.inner.lock().await;
         inner.restarts.operator_took_control(None);
         let vms = self.vms_hosted_by_any(&inner, removed).await;
+        self.keep_packages(&inner, &mut file);
         let skip = self.keep_undeclared(&mut file, removed).await;
         let Inner {
             children,
