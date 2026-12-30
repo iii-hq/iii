@@ -7408,6 +7408,8 @@ mod start_first_tests {
         refuses_first: AtomicBool,
         /// The answer to `cancel`.
         cancel: Mutex<Option<serde_json::Value>>,
+        /// The SDK of `api` does not know `fx.tiers`.
+        ignores_tiers: AtomicBool,
     }
 
     fn failure(code: &str) -> serde_json::Value {
@@ -7465,6 +7467,13 @@ mod start_first_tests {
                     answered(serde_json::json!({ "workers": workers }))
                 }
                 "engine::functions::list" => answered(serde_json::json!({ "functions": [] })),
+                "engine::workers::info" => {
+                    let mut worker = serde_json::json!({ "name": "api", "namespace": "shop" });
+                    if !wrong.ignores_tiers.load(Ordering::SeqCst) {
+                        worker["fx"] = serde_json::json!({ "tiers": [{ "name": "read-only" }] });
+                    }
+                    answered(serde_json::json!({ "worker": worker }))
+                }
                 "engine::workers::handover" => {
                     let fault = match data["action"].as_str() {
                         Some("complete") => {
@@ -7530,6 +7539,35 @@ mod start_first_tests {
                 engine: faults,
                 _cleanup: cleanup,
             }
+        }
+
+        /// `compose::up` of the file with `from` changed to `to`.
+        async fn edit(&self, from: &str, to: &str) -> crate::lifecycle::OpResult {
+            let path = self.dir.path().join("worker-compose.yaml");
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(text.contains(from), "{text}");
+            std::fs::write(&path, text.replace(from, to)).unwrap();
+            self.project
+                .up_declared_until_shutdown(
+                    ComposeFile::load(&path).unwrap(),
+                    None,
+                    &Default::default(),
+                    Vec::new(),
+                    "edit".into(),
+                    crate::shutdown::ShutdownController::default().signal(),
+                )
+                .await
+                .unwrap()
+        }
+
+        /// The processes that `api` has had, and whether the last one runs.
+        fn processes(&self) -> (usize, bool) {
+            let starts = std::fs::read_to_string(self.dir.path().join("starts")).unwrap();
+            let last = starts.lines().last().and_then(|pid| pid.parse().ok());
+            (
+                starts.lines().count(),
+                last.is_some_and(crate::process::is_running),
+            )
         }
 
         /// Restarts `api`, and answers the result and how many processes it has had.
@@ -7696,6 +7734,67 @@ mod start_first_tests {
             "{restart:?}"
         );
         assert_eq!(started, 3, "the replacement, and the worker again");
+    }
+
+    /// The replacement of an edit failed, so the worker runs what it ran before: the next `up` of
+    /// the same file tries the edit again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_edit_whose_replacement_failed_is_tried_again_by_the_next_up() {
+        let api = Running::up("").await;
+        *api.engine.complete.lock().unwrap() = Some(failure("HANDOVER_TIMEOUT"));
+        let failed = api.edit("sleep 60", "sleep 61").await;
+        assert_eq!(failed.status, crate::lifecycle::OpStatus::Failed);
+        *api.engine.complete.lock().unwrap() = None;
+        let again = api.edit("sleep 61", "sleep 61").await;
+        let processes = api.processes();
+        let last = api.edit("sleep 61", "sleep 61").await;
+        let unchanged = api.processes();
+        api.project.shutdown().await;
+        assert_eq!(again.status, crate::lifecycle::OpStatus::Ok, "{again:?}");
+        assert_eq!(processes, (3, true));
+        assert_eq!(last.status, crate::lifecycle::OpStatus::Ok, "{last:?}");
+        assert_eq!(unchanged, processes, "applied once");
+    }
+
+    const TIERS: &str = "      order: start-first\n    fx: {tiers: [read-only]}\n";
+    const NO_TIERS: &str = "      order: start-first\n";
+
+    /// The new process gets its tiers, and still says whose replacement it is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_edit_that_gives_tiers_starts_the_replacement_with_them() {
+        let api = Running::up("").await;
+        let env = api.dir.path().join("env");
+        let script = format!(
+            "echo \"$$III_ISOLATION $$III_FX\" > {}; echo $$$$",
+            env.display()
+        );
+        let path = api.dir.path().join("worker-compose.yaml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, text.replace("echo $$$$", &script)).unwrap();
+        let up = api.edit(NO_TIERS, TIERS).await;
+        let processes = api.processes();
+        api.project.shutdown().await;
+        assert_eq!(up.status, crate::lifecycle::OpStatus::Ok, "{up:?}");
+        assert_eq!(processes, (2, true));
+        let env = std::fs::read_to_string(env).unwrap();
+        assert!(env.starts_with("handover:"), "{env}");
+        assert!(env.contains("\"read-only\""), "{env}");
+    }
+
+    /// An SDK that ignores the tiers took the name already: neither process stays, and the
+    /// answer says why.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_replacement_that_ignores_its_tiers_does_not_keep_the_name() {
+        let api = Running::up("").await;
+        api.engine.ignores_tiers.store(true, Ordering::SeqCst);
+        *api.engine.cancel.lock().unwrap() =
+            Some(answered(serde_json::json!({ "status": "completed" })));
+        let up = api.edit(NO_TIERS, TIERS).await;
+        let (_, running) = api.processes();
+        api.project.shutdown().await;
+        let failed = up.containers.iter().find_map(|it| it.error.as_ref());
+        assert_eq!(failed.expect("why").code, "FX_TIERS_NOT_APPLIED", "{up:?}");
+        assert!(!running);
     }
 
     /// An update cancelled before it got to a worker leaves that one for the next.

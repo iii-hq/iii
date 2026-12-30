@@ -1740,6 +1740,7 @@ impl Project {
         let mut unapplied = inner.unapplied.clone();
         // iii fx: whichever call read the file first, a trust that is gone ends here.
         unapplied.extend(outdated_trust(inner, declared));
+        unapplied.extend(kept_by_failed_updates(inner));
         let mut edit = edit::Edit::of(&*self.file.read().await, declared, &unapplied, &running);
         let deferred = edit.within(declared, target);
         (edit, deferred)
@@ -2398,6 +2399,15 @@ fn outdated_trust(inner: &Inner, file: &ComposeFile) -> Vec<String> {
         .filter(|(key, record)| {
             runs(inner, key) && crate::fx::trust::is_outdated(file, key, record)
         })
+        .map(|(key, _)| key.clone())
+        .collect()
+}
+
+/// The workers of `inner` that run as they were because their replacement failed.
+fn kept_by_failed_updates(inner: &Inner) -> Vec<String> {
+    let records = inner.state.containers.iter();
+    records
+        .filter(|(key, record)| record.update_pending && runs(inner, key))
         .map(|(key, _)| key.clone())
         .collect()
 }
