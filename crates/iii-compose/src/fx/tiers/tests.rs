@@ -970,24 +970,30 @@ containers:
     let prepared = lockfile::prepare_metadata(&mut compose, &BTreeSet::new())
         .await
         .unwrap();
-    let error = crate::registry::materialize_project_checked(base, base, &prepared, || {
-        let overlapping = std::thread::scope(|scope| {
-            scope
-                .spawn(|| project.inspect(Some("support")))
-                .join()
-                .unwrap()
-        });
-        let decision = &overlapping["workers"][0]["sources"][0]["calls"][0];
-        assert_eq!(decision["function_id"], "orders::get");
-        assert_eq!(decision["status"], "unknown");
-        assert!(
-            decision["reason"]
-                .as_str()
-                .unwrap()
-                .contains("cannot lock installed package evidence")
-        );
-        Err(crate::error::ComposeError::BuildPlanStale { path })
-    })
+    let error = crate::registry::materialize_project_checked(
+        base,
+        base,
+        &prepared,
+        &Default::default(),
+        || {
+            let overlapping = std::thread::scope(|scope| {
+                scope
+                    .spawn(|| project.inspect(Some("support")))
+                    .join()
+                    .unwrap()
+            });
+            let decision = &overlapping["workers"][0]["sources"][0]["calls"][0];
+            assert_eq!(decision["function_id"], "orders::get");
+            assert_eq!(decision["status"], "unknown");
+            assert!(
+                decision["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("cannot lock installed package evidence")
+            );
+            Err(crate::error::ComposeError::BuildPlanStale { path })
+        },
+    )
     .await
     .unwrap_err();
     assert_eq!(error.code(), "BUILD_PLAN_STALE");

@@ -31,7 +31,7 @@ use tokio::{
     time::Instant,
 };
 
-mod edit;
+pub(crate) mod edit;
 
 use crate::report;
 use crate::{
@@ -220,17 +220,14 @@ struct Inner {
     children: Children,
     state: DaemonState,
     restarts: RestartBookkeeping,
-    /// Workers that an edit gave a new declaration and did not restart, as it was cancelled
-    /// first: the next `compose::up` restarts them.
-    unapplied: std::collections::BTreeSet<String>,
 }
 
 /// The `up` that [`Project::reconcile_locked`] runs after its restarts.
 enum UpAfter<'a> {
-    /// Of every declared worker except those an unconfirmed sealed stop holds, and `kept`.
+    /// Of every declared worker except those an unconfirmed sealed stop holds, and `skip`.
     Except {
         operation_id: String,
-        kept: Vec<String>,
+        skip: Vec<String>,
     },
     /// Of `target` and what it depends on, or of every declared worker, as a `compose::up` of
     /// them: without a worker whose restart failed, nor one that an unconfirmed sealed stop of
@@ -248,9 +245,6 @@ struct Reconciled {
     restarted: Vec<OpResult>,
     up: OpResult,
     interrupted: bool,
-    /// The restarts an interruption left undone: those workers still run their previous
-    /// declaration.
-    unreached: Vec<String>,
 }
 
 /// One result of the parts of an operation, in their order. A worker in several parts keeps its
@@ -291,6 +285,38 @@ fn merge_results(operation_id: String, parts: Vec<OpResult>) -> OpResult {
         changed,
         containers: containers.into_values().collect(),
         primary_error,
+    }
+}
+
+/// The VMs of `vms`, which ended with their adapter, that `skip` keeps down: their entry left the
+/// file by hand, and a VM boots only from an entry. Not those of `failed`, which are named already.
+fn ended_op(
+    operation_id: &str,
+    vms: &[String],
+    skip: &[String],
+    failed: &[(String, crate::error::ComposeError)],
+) -> Option<OpResult> {
+    let ended: Vec<&String> = vms
+        .iter()
+        .filter(|vm| skip.contains(vm) && !failed.iter().any(|(key, _)| key == *vm))
+        .collect();
+    (!ended.is_empty()).then(|| stopped_op(format!("{operation_id}-stop-ended"), &ended))
+}
+
+/// The result of `stopped`, which an operation stopped and does not say otherwise.
+fn stopped_op(operation_id: String, stopped: &[&String]) -> OpResult {
+    let stopped = stopped.iter().map(|key| lifecycle::ContainerResult {
+        container: (*key).clone(),
+        state: ChildStatus::Stopped,
+        changed: true,
+        error: None,
+    });
+    OpResult {
+        operation_id,
+        status: OpStatus::Ok,
+        changed: true,
+        containers: stopped.collect(),
+        primary_error: None,
     }
 }
 
@@ -368,7 +394,6 @@ impl Project {
                 children: BTreeMap::new(),
                 state,
                 restarts: RestartBookkeeping::default(),
-                unapplied: std::collections::BTreeSet::new(),
             }),
         });
 
@@ -398,41 +423,14 @@ impl Project {
     /// Cancellation while waiting for the metadata lock leaves disk untouched;
     /// after it is acquired, persistence and attachment have no cancellation point.
     /// The declarations of `rewritten`, the containers the explicit VM mode was just written for
-    /// (spec 7.3) and the adapter it added or updated, are taken whole from `resolved`. One that
-    /// `written`, the file before that rewrite, already declared in another way than this project
-    /// holds is an edit that nothing applied yet: it stays marked for the next `up`, which finds
-    /// no difference any more. A worker the edit seals never keeps running unsealed that way. So
-    /// does `updated_adapter`, the adapter among them, when it runs another declaration or
-    /// version, until its restart. No edit is a file that only lost what an earlier rewrite added:
-    /// rewritten again, it is the declaration held.
+    /// (spec 7.3) and the adapter it added or updated, are taken whole from `resolved`.
     pub(crate) async fn commit_prepared_packages(
         &self,
-        written: &ComposeFile,
         resolved: &ComposeFile,
         prepared: &crate::lockfile::PreparedLock,
         rewritten: &[String],
-        updated_adapter: Option<&str>,
     ) -> Result<()> {
-        // Before the file, as every other holder of both takes them.
-        let inner = if rewritten.is_empty() {
-            None
-        } else {
-            Some(self.inner.lock().await)
-        };
         let mut current = self.file.write().await;
-        let edited: Vec<String> = rewritten
-            .iter()
-            .filter(|key| inner.as_ref().is_some_and(|inner| runs(inner, key)))
-            .filter(|key| {
-                let differs = |file: &ComposeFile| {
-                    let held = current.containers.get(*key);
-                    held.zip(file.containers.get(*key))
-                        .is_some_and(|(held, now)| !edit::same(&current, held, file, now))
-                };
-                differs(resolved) && (updated_adapter == Some(key.as_str()) || differs(written))
-            })
-            .cloned()
-            .collect();
         // Built aside and swapped in, so a dependency cycle leaves both the lock and
         // the held file as they were.
         let mut next = current.clone();
@@ -460,9 +458,6 @@ impl Project {
         crate::dag::validate_dependencies(&next)?;
         prepared.write_if_changed()?;
         *current = next;
-        if let Some(mut inner) = inner {
-            inner.unapplied.extend(edited);
-        }
         Ok(())
     }
 
@@ -473,18 +468,12 @@ impl Project {
     /// file and the lock but restarts nothing, so nothing re-reads the file.
     /// Without this the held declaration keeps the selector the update
     /// replaced, and `compose::status` reports it until the next restart.
-    /// Only a declaration whose source did not change is refreshed, and only at
-    /// the version this project holds: with another one, it is an edit that the
-    /// next `compose::up` applies.
+    /// Only a declaration whose source did not change is refreshed.
     pub(crate) async fn adopt_updated_selectors<'a>(
         &self,
         updated: &ComposeFile,
         keys: impl IntoIterator<Item = &'a String>,
     ) {
-        let version = |container: &crate::config::Container| {
-            let package = container.resolved_package.as_ref();
-            package.map(|package| package.version.clone())
-        };
         let mut current = self.file.write().await;
         for key in keys {
             let (Some(container), Some(source)) =
@@ -492,7 +481,7 @@ impl Project {
             else {
                 continue;
             };
-            if source.worker == container.worker && version(source) == version(container) {
+            if source.worker == container.worker {
                 container.version = source.version.clone();
                 container.resolved_package = source.resolved_package.clone();
             }
@@ -913,7 +902,6 @@ impl Project {
                 None,
             )
             .await;
-        applied(&mut inner, key, &result);
         let ready = result
             .containers
             .iter()
@@ -1287,6 +1275,12 @@ impl Project {
                                 Tone::Plain,
                             );
                             inner.children.insert(key.clone(), child.into());
+                            // The nearest that is known: its own is gone with the project that
+                            // started it.
+                            let held = self.file.read().await.containers.get(&key).cloned();
+                            if let Some(entry) = inner.state.containers.get_mut(&key) {
+                                entry.started = held.map(Box::new);
+                            }
                         }
                         // `reconcile` verified the identity a moment ago, so this
                         // means the process exited in between. Record it as gone
@@ -1580,20 +1574,6 @@ impl Project {
     /// declarations that are not already running.
     pub async fn reconcile_file(
         &self,
-        file: ComposeFile,
-        restart: &[String],
-        operation_id: String,
-    ) -> (Vec<OpResult>, OpResult, bool) {
-        let written = file.clone();
-        self.reconcile_added(&written, file, restart, operation_id)
-            .await
-    }
-
-    /// [`Self::reconcile_file`] of `file`, which `compose::add` made of `written`, the file on
-    /// disk before it.
-    pub(crate) async fn reconcile_added(
-        &self,
-        written: &ComposeFile,
         mut file: ComposeFile,
         restart: &[String],
         operation_id: String,
@@ -1608,50 +1588,30 @@ impl Project {
             )),
             None => signal,
         };
-        let kept = self
-            .keep_edits(&mut inner, written, &mut file, restart)
-            .await;
         let up = UpAfter::Except {
             operation_id: format!("{operation_id}-up"),
-            kept,
+            skip: self.keep_undeclared(&mut file, &[]).await,
         };
         let reconciled =
             Box::pin(self.reconcile_locked(&mut inner, file, restart, up, &operation_id, shutdown))
                 .await;
-        inner.unapplied.extend(reconciled.unreached);
         let snapshot = inner.state.clone();
         drop(inner);
         let _ = self.store.save(&snapshot);
         (reconciled.restarted, reconciled.up, reconciled.interrupted)
     }
 
-    /// Keeps for the next `compose::up` what a person edited in `written`, the file on disk before
-    /// a call that changes only `own` and makes this project hold `file`. A running worker with
-    /// another declaration is marked, but not a VM that ends with an adapter of `own`: it boots
-    /// from `file`. A worker with no entry stays in `file`, so that `up` removes it. Those are
-    /// returned: the call must not start them.
-    async fn keep_edits(
-        &self,
-        inner: &mut Inner,
-        written: &ComposeFile,
-        file: &mut ComposeFile,
-        own: &[String],
-    ) -> Vec<String> {
-        let (by_hand, _) = self.edit_locked(inner, written, None).await;
-        let (edit::Edit { restart, removed }, _) = self.edit_locked(inner, file, None).await;
-        let rebooted = self.vms_hosted_by_any(inner, own).await;
-        // Every other worker runs what `file` declares, or starts from it.
-        inner.unapplied = restart
-            .into_iter()
-            .filter(|key| !own.contains(key))
-            .filter(|key| by_hand.restart.contains(key) || by_hand.removed.contains(key))
-            .filter(|key| !rebooted.contains(key) || !crate::sandbox::runs_own_vm(file, key))
-            .collect();
-        let kept: Vec<String> = removed
-            .into_iter()
-            .filter(|key| !own.contains(key))
-            .collect();
+    /// Puts into `file`, which a `compose::add` or a `compose::remove` of `removed` makes the held
+    /// one, each worker that a person took out of the file on disk, so that the next `compose::up`
+    /// removes it. Returns them: that call must not start them.
+    async fn keep_undeclared(&self, file: &mut ComposeFile, removed: &[String]) -> Vec<String> {
         let held = self.file.read().await;
+        let kept: Vec<String> = held
+            .containers
+            .keys()
+            .filter(|key| !file.containers.contains_key(*key) && !removed.contains(key))
+            .cloned()
+            .collect();
         for key in &kept {
             let mut container = held.containers[key].clone();
             container
@@ -1695,21 +1655,12 @@ impl Project {
         }
         let shutdown = shutdown.or(self.shutdown.signal());
         let mut inner = shutdown.run(self.inner.lock()).await?;
-        let (mut edit, deferred) = self.edit_locked(&inner, &declared, target).await;
+        let mut edit = self.edit_locked(&inner, &declared, target).await;
         edit.restart.retain(|key| !held_back.contains(key));
-        // What keeps running a declaration the file no longer gives it. Not a VM of an adapter
-        // this edit restarts: it stops with the adapter, and boots from the new file.
-        let rebooted = self.vms_hosted_by_any(&inner, &edit.restart).await;
-        let unapplied: std::collections::BTreeSet<String> = deferred
-            .into_iter()
-            .chain(held_back.iter().cloned())
-            .filter(|key| declared.containers.contains_key(key) && !rebooted.contains(key))
-            .collect();
         if edit.is_empty() {
             // Nothing a running worker runs changed: what only the file holds, such as
             // `stop_timeout`, applies from now on, and a worker that does not run starts from it.
             *self.file.write().await = declared;
-            inner.unapplied = unapplied;
             drop(inner);
             let up = self
                 .up_until_shutdown(target, operation_id.clone(), shutdown)
@@ -1752,9 +1703,6 @@ impl Project {
             shutdown,
         ))
         .await;
-        // Every other worker restarted, or does not run and starts from the file held now.
-        inner.unapplied = unapplied;
-        inner.unapplied.extend(reconciled.unreached);
         let snapshot = inner.state.clone();
         drop(inner);
         let _ = self.store.save(&snapshot);
@@ -1780,29 +1728,34 @@ impl Project {
             .or(self.shutdown.signal())
             .run(self.inner.lock())
             .await?;
-        Some(self.edit_locked(&inner, declared, target).await.0)
+        Some(self.edit_locked(&inner, declared, target).await)
     }
 
-    /// The edit to `declared` for an `up` of `target`, and the changed running workers that up
-    /// does not start.
+    /// The workers that run here from another declaration than `file` gives them.
+    pub(crate) async fn outdated(&self, file: &ComposeFile) -> Vec<String> {
+        let inner = self.inner.lock().await;
+        self.edit_locked(&inner, file, None).await.restart
+    }
+
+    /// The edit to `declared` for an `up` of `target`.
     async fn edit_locked(
         &self,
         inner: &Inner,
         declared: &ComposeFile,
         target: Option<&str>,
-    ) -> (edit::Edit, Vec<String>) {
-        let running: std::collections::BTreeSet<String> = inner
+    ) -> edit::Edit {
+        let held = self.file.read().await;
+        let running = inner
             .children
             .keys()
             .filter(|key| runs(inner, key))
-            .cloned()
+            .filter_map(|key| Some((key.clone(), started(&inner.state, key)?.clone())))
             .collect();
-        let mut unapplied = inner.unapplied.clone();
         // iii fx: whichever call read the file first, a trust that is gone ends here.
-        unapplied.extend(outdated_trust(inner, declared));
-        let mut edit = edit::Edit::of(&*self.file.read().await, declared, &unapplied, &running);
-        let deferred = edit.within(declared, target);
-        (edit, deferred)
+        let outdated_trust = outdated_trust(inner, declared).into_iter().collect();
+        let mut edit = edit::Edit::of(&held, declared, &outdated_trust, &running);
+        edit.within(declared, target);
+        edit
     }
 
     /// Removes `removed`, which the file no longer declares, against the file this project
@@ -1830,7 +1783,6 @@ impl Project {
             children,
             state,
             restarts,
-            unapplied,
         } = inner;
         let file = self.file.read().await;
         let ctx = LifecycleCtx {
@@ -1874,7 +1826,6 @@ impl Project {
                 .await,
             );
             restarts.remove(key);
-            unapplied.remove(key);
         }
         drop(file);
         report::empty_env_warnings(&empty_env_diagnostics.snapshot());
@@ -1894,7 +1845,7 @@ impl Project {
     ) -> Reconciled {
         let package_cache = self.package_cache();
         let empty_env_diagnostics = crate::config::EmptyEnvDiagnostics::default();
-        let (declared, held) = {
+        let (declared, mut held) = {
             let mut current = self.file.write().await;
             let declared: std::collections::BTreeSet<String> =
                 current.containers.keys().cloned().collect();
@@ -1904,6 +1855,12 @@ impl Project {
         let Inner {
             children, state, ..
         } = inner;
+        // An earlier call can hold a declaration that the worker did not start from yet.
+        for key in restart.iter().filter(|key| child_runs(children, key)) {
+            if let Some(started) = started(state, key).cloned() {
+                held.containers.insert(key.clone(), started);
+            }
+        }
         // A worker that the edit moves out of its own VM: the start of its new declaration does
         // not look for that VM, which still holds its name. Stopped against the declaration it
         // ran.
@@ -1969,7 +1926,7 @@ impl Project {
             .flatten();
         let late: Vec<&String> = restart
             .iter()
-            // Cancelled: each keeps running its previous declaration, as `unreached` below says.
+            // Cancelled: each keeps running its previous declaration.
             .filter(|key| !shutdown.requested() && !vms.contains(key))
             .filter(|key| {
                 let mut needs = crate::dag::dependency_closure(&file, key);
@@ -1987,14 +1944,14 @@ impl Project {
             .collect();
         // A VM ends with its adapter, so one being restarted stops them first, and the `up` below
         // boots them on its replacement. This one lock keeps the reaper from seeing them gone.
-        let mut unreached = Vec::new();
+        let mut interrupted = false;
         let mut stopped_late = Vec::with_capacity(late.len());
         for vm in vms.iter().chain(late.iter().copied()).rev() {
             let stop = if late.contains(&vm) {
                 // Cancelled during the stop of another one: this one keeps running its previous
-                // declaration, and the edit stays unapplied for it.
+                // declaration.
                 if shutdown.requested() {
-                    unreached.push(vm.clone());
+                    interrupted = true;
                     continue;
                 }
                 // `compose::add` restarts also a worker that does not run.
@@ -2012,21 +1969,11 @@ impl Project {
         let mut restarted = Vec::with_capacity(restart.len() + 2);
         // Said even when the `up` below never reaches them, as after the failure of what they need.
         if !stopped_late.is_empty() {
-            restarted.push(OpResult {
-                operation_id: format!("{operation_id}-stop-edited"),
-                status: OpStatus::Ok,
-                changed: true,
-                containers: stopped_late
-                    .iter()
-                    .map(|key| lifecycle::ContainerResult {
-                        container: (*key).clone(),
-                        state: ChildStatus::Stopped,
-                        changed: true,
-                        error: None,
-                    })
-                    .collect(),
-                primary_error: None,
-            });
+            let operation_id = format!("{operation_id}-stop-edited");
+            restarted.push(stopped_op(operation_id, &stopped_late));
+        }
+        if let UpAfter::Except { skip, .. } = &after {
+            restarted.extend(ended_op(operation_id, &vms, skip, &failed_stops));
         }
         restarted.extend(lifecycle::unconfirmed_stops_op(
             format!("{operation_id}-stop-vms"),
@@ -2062,11 +2009,9 @@ impl Project {
             .filter(|key| !vms.contains(key) && !late.contains(key))
             .collect();
         keys.sort_by_key(|key| rank.get(*key).copied().unwrap_or(usize::MAX));
-        let mut interrupted = !unreached.is_empty();
         for key in keys {
             if interrupted {
-                unreached.push(key.clone());
-                continue;
+                break;
             }
             let restart_operation_id = format!("{operation_id}-restart-{key}");
             let result = if fresh.contains(key) || earlier.contains(key) {
@@ -2094,8 +2039,7 @@ impl Project {
             let Some(result) = result else {
                 // Interrupted before its stop: it still runs its previous declaration.
                 interrupted = true;
-                unreached.push(key.clone());
-                continue;
+                break;
             };
             fresh.extend(lifecycle::held_by_unconfirmed_stops(
                 &file,
@@ -2110,8 +2054,8 @@ impl Project {
             UpAfter::Skipping { operation_id, .. } if interrupted => {
                 lifecycle::cancelled_op(operation_id)
             }
-            UpAfter::Except { operation_id, kept } => {
-                let held = fresh.union(&earlier).cloned().chain(kept).collect();
+            UpAfter::Except { operation_id, skip } => {
+                let held = fresh.union(&earlier).cloned().chain(skip).collect();
                 let result = lifecycle::up_except_until_shutdown(
                     &ctx,
                     children,
@@ -2182,7 +2126,6 @@ impl Project {
             restarted,
             up,
             interrupted,
-            unreached,
         }
     }
 
@@ -2191,11 +2134,9 @@ impl Project {
     /// Removed workers are stopped against the old declaration so their cleanup
     /// hooks and environments are still available. The validated new declaration
     /// then replaces the held file, and normal idempotent `up` starts only
-    /// anything that was already missing. `written` is the file on disk before
-    /// the removals.
+    /// anything that was already missing.
     pub async fn reconcile_removals(
         &self,
-        written: &ComposeFile,
         mut file: ComposeFile,
         removed: &[String],
         operation_id: String,
@@ -2206,11 +2147,11 @@ impl Project {
         let mut inner = self.inner.lock().await;
         inner.restarts.operator_took_control(None);
         let vms = self.vms_hosted_by_any(&inner, removed).await;
+        let skip = self.keep_undeclared(&mut file, removed).await;
         let Inner {
             children,
             state,
             restarts,
-            ..
         } = &mut *inner;
 
         let stopped = {
@@ -2240,7 +2181,8 @@ impl Project {
                     failed_stops.push((vm.clone(), error));
                 }
             }
-            let mut stopped = Vec::with_capacity(removed.len() + 1);
+            let mut stopped = Vec::with_capacity(removed.len() + 2);
+            stopped.extend(ended_op(&operation_id, &vms, &skip, &failed_stops));
             stopped.extend(lifecycle::unconfirmed_stops_op(
                 format!("{operation_id}-stop-vms"),
                 &failed_stops,
@@ -2262,12 +2204,6 @@ impl Project {
             stopped
         };
 
-        let kept = self
-            .keep_edits(&mut inner, written, &mut file, removed)
-            .await;
-        let Inner {
-            children, state, ..
-        } = &mut *inner;
         {
             let mut current = self.file.write().await;
             *current = file;
@@ -2294,7 +2230,7 @@ impl Project {
             &file,
             stopped.iter().flat_map(|result| &result.containers),
         );
-        held.extend(kept);
+        held.extend(skip);
         let up_operation_id = format!("{operation_id}-up");
         let up = lifecycle::up_except_until_shutdown(
             &ctx,
@@ -2364,7 +2300,6 @@ impl Project {
                 shutdown.clone(),
             )
             .await;
-        applied(&mut inner, key, &result);
 
         let ready = result
             .containers
@@ -2387,7 +2322,6 @@ impl Project {
                     )
                     .await
                 };
-                applied(&mut inner, vm, &bounced);
                 held.extend(lifecycle::held_by_unconfirmed_stops(
                     &*self.file.read().await,
                     &bounced.containers,
@@ -2434,12 +2368,9 @@ fn outdated_trust(inner: &Inner, file: &ComposeFile) -> Vec<String> {
         .collect()
 }
 
-/// Takes the mark of `key`, which a restart started from the declaration this project holds: no
-/// `compose::up` restarts it again. One that a cancel left as it was keeps its mark.
-fn applied(inner: &mut Inner, key: &str, result: &OpResult) {
-    if result.changed || !runs(inner, key) {
-        inner.unapplied.remove(key);
-    }
+/// The declaration that running container `key` started from.
+fn started<'a>(state: &'a DaemonState, key: &str) -> Option<&'a crate::config::Container> {
+    state.containers.get(key)?.started.as_deref()
 }
 
 /// Whether container `key` has a process that has not exited.
@@ -2516,7 +2447,10 @@ impl Project {
         file.start_order()
             .unwrap_or_default()
             .into_iter()
-            .filter(|vm| inner.children.contains_key(vm) && crate::sandbox::runs_own_vm(&file, vm))
+            .filter(|vm| {
+                inner.children.contains_key(vm)
+                    && started(&inner.state, vm).is_some_and(crate::sandbox::runs_in_vm)
+            })
             .collect()
     }
 
@@ -2610,10 +2544,17 @@ impl Project {
         lifecycle::stop_held(&ctx, children, &mut state.containers, key, operation_id).await
     }
 
-    /// Whether container `key` runs from another declaration than the one this project holds.
-    pub(crate) async fn runs_unapplied(&self, key: &str) -> bool {
+    /// Whether container `key` runs here from another declaration than the one this project holds.
+    pub(crate) async fn runs_outdated(&self, key: &str) -> bool {
+        let held = self.file.read().await.clone();
+        self.outdated(&held).await.iter().any(|other| other == key)
+    }
+
+    /// The containers that run here now.
+    pub(crate) async fn running(&self) -> std::collections::BTreeSet<String> {
         let inner = self.inner.lock().await;
-        inner.unapplied.contains(key) && runs(&inner, key)
+        let running = inner.children.keys().filter(|key| runs(&inner, key));
+        running.cloned().collect()
     }
 
     /// Whether container `key` runs here now.
@@ -3414,6 +3355,53 @@ mod sealed_tests {
             .expect("the unsealed child still runs");
     }
 
+    /// An edit after a load that adopted a surviving child: the child runs the declaration of that
+    /// load, also once a `compose::add` holds the edit.
+    #[tokio::test]
+    async fn an_adopted_child_runs_what_the_file_said_when_it_was_adopted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker-compose.yaml");
+        let entry = "stop_timeout: 100ms\ncontainers:\n  worker:\n    worker: path://.\n    scripts: { run: sleep 60 }\n";
+        std::fs::write(&path, entry).unwrap();
+        let namespace = format!("adoption-{}", uuid::Uuid::new_v4());
+        let open = || async {
+            let url = "ws://127.0.0.1:1/ws";
+            Project::open(
+                &namespace,
+                "default".into(),
+                ComposeFile::load(&path).unwrap(),
+                Arc::new(EngineClient::connect(url, "compose", "adoption-test")),
+                url.into(),
+            )
+            .await
+            .unwrap()
+        };
+        let first = open().await;
+        let mut command = tokio::process::Command::new("sleep");
+        command.arg("60");
+        let child = crate::process::spawn_supervised(command).unwrap();
+        {
+            let mut inner = first.inner.lock().await;
+            let record = crate::state::ChildRecord::from_supervised(&child, ChildStatus::Ready);
+            inner.state.containers.insert("worker".into(), record);
+            first.store.save(&inner.state).unwrap();
+        }
+        let second = open().await;
+        assert_eq!(
+            second.running().await.into_iter().collect::<Vec<_>>(),
+            ["worker"]
+        );
+
+        std::fs::write(&path, entry.replace("sleep 60", "sleep 61")).unwrap();
+        let edited = ComposeFile::load(&path).unwrap();
+        *second.file.write().await = edited.clone();
+        assert_eq!(second.outdated(&edited).await, ["worker"]);
+        second.shutdown().await;
+        tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .expect("the adopted child still runs");
+    }
+
     /// iii fx: a load of a project whose recorded owner is another live compose leaves that
     /// owner's child alone, even when the file now seals it: it is not this load's to stop, and
     /// the engine refuses this load.
@@ -3661,6 +3649,7 @@ mod sealed_tests {
                 sealed_run: Some(boot.clone()),
                 last_sealed_run: None,
                 ceiling: None,
+                started: None,
             },
         );
         StateStore::for_project(&namespace, &file.path)
@@ -3752,11 +3741,11 @@ mod sealed_tests {
         .unwrap();
         let child =
             crate::lifecycle::Child::Sealed(crate::fx::seal::run::tests::started(fake).await);
+        let mut record = crate::state::ChildRecord::from_child(&child, ChildStatus::Ready);
+        let declared = project.held_file().await.containers["api"].clone();
+        record.started = Some(Box::new(declared));
         let mut inner = project.inner.lock().await;
-        inner.state.containers.insert(
-            "api".into(),
-            crate::state::ChildRecord::from_child(&child, ChildStatus::Ready),
-        );
+        inner.state.containers.insert("api".into(), record);
         inner.children.insert("api".into(), child);
         drop(inner);
         (dir, project)
@@ -4126,6 +4115,7 @@ mod sealed_tests {
                 sealed_run: None,
                 last_sealed_run: None,
                 ceiling: None,
+                started: None,
             },
         );
         until_ended(&project).await;
@@ -4692,11 +4682,11 @@ mod sealed_tests {
     async fn add_running_web(project: &Project, fake: &Arc<crate::fx::seal::run::tests::Fake>) {
         let child =
             crate::lifecycle::Child::Sealed(crate::fx::seal::run::tests::started(fake).await);
+        let mut record = crate::state::ChildRecord::from_child(&child, ChildStatus::Ready);
+        let declared = project.held_file().await.containers["web"].clone();
+        record.started = Some(Box::new(declared));
         let mut inner = project.inner.lock().await;
-        inner.state.containers.insert(
-            "web".into(),
-            crate::state::ChildRecord::from_child(&child, ChildStatus::Ready),
-        );
+        inner.state.containers.insert("web".into(), record);
         inner.children.insert("web".into(), child);
     }
 
@@ -5165,6 +5155,21 @@ mod adapter_restart_tests {
         }
 
         /// The VM containers whose `iii call sandbox::start` started since the fixture was up.
+        /// `compose::up` of the file on disk.
+        async fn up_again(&self) -> OpResult {
+            self.project
+                .up_declared_until_shutdown(
+                    self.file(),
+                    None,
+                    &Default::default(),
+                    Vec::new(),
+                    "up".into(),
+                    self.project.shutdown.signal(),
+                )
+                .await
+                .unwrap()
+        }
+
         fn started(&self) -> Vec<String> {
             std::fs::read_to_string(self.dir.path().join("started"))
                 .unwrap_or_default()
@@ -5536,20 +5541,90 @@ mod adapter_restart_tests {
             .reconcile_file(fixture.file(), &["sb".into()], "add".into())
             .await;
         assert_eq!(fixture.started(), ["vm", "web"]);
-        let up = fixture
-            .project
-            .up_declared_until_shutdown(
-                fixture.file(),
-                None,
-                &Default::default(),
-                Vec::new(),
-                "up".into(),
-                fixture.project.shutdown.signal(),
-            )
-            .await
-            .unwrap();
+        let up = fixture.up_again().await;
         assert!(!up.changed, "{up:?}");
         assert_eq!(fixture.started(), ["vm", "web"], "a VM restarted");
+        fixture.project.shutdown().await;
+    }
+
+    /// Whether `results` say that `key` stopped.
+    fn names_stopped(results: &[OpResult], key: &str) -> bool {
+        let mut results = results.iter().flat_map(|result| &result.containers);
+        results.any(|result| {
+            result.container == key && result.changed && result.state == ChildStatus::Stopped
+        })
+    }
+
+    /// A VM whose entry left the file by hand, then a `compose::add` that restarts the adapter: the
+    /// VM ends with the adapter, as it has no entry to boot from, and the answer names it.
+    #[tokio::test]
+    async fn an_add_that_restarts_the_adapter_names_the_vm_with_no_entry_that_ends_with_it() {
+        let fixture = fixture("").await;
+        let path = fixture.dir.path().join("worker-compose.yaml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let text: String = text
+            .lines()
+            .filter(|line| !line.starts_with("  web:"))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        std::fs::write(&path, text).unwrap();
+        let (restarted, up, _) = fixture
+            .project
+            .reconcile_file(fixture.file(), &["sb".into()], "add".into())
+            .await;
+        assert_eq!(up.status, OpStatus::Ok, "{up:?}");
+        assert_eq!(fixture.started(), ["vm"]);
+        assert_eq!(fixture.alive("web"), None);
+        assert!(names_stopped(&restarted, "web"), "{restarted:?}");
+        let up = fixture.up_again().await;
+        assert_eq!(up.status, OpStatus::Ok, "{up:?}");
+        fixture.project.shutdown().await;
+    }
+
+    /// An edit moves a host worker into a VM, then a `compose::add` restarts the adapter: the
+    /// worker is no VM yet and keeps running, and the next `compose::up` moves it, once.
+    #[tokio::test]
+    async fn an_add_that_restarts_the_adapter_leaves_a_worker_that_an_edit_moves_into_a_vm() {
+        let fixture = fixture("").await;
+        let host = fixture.alive("api");
+        let path = fixture.dir.path().join("worker-compose.yaml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let vm = text.lines().find(|line| line.starts_with("  vm:")).unwrap();
+        let api = vm.replace("  vm:", "  api:").replace("./vm", "./api");
+        let text = text.replace("  api: {worker: path://./api}", &api);
+        std::fs::write(&path, text).unwrap();
+        fixture
+            .project
+            .reconcile_file(fixture.file(), &["sb".into()], "add".into())
+            .await;
+        assert_eq!(fixture.started(), ["vm", "web"]);
+        assert_eq!(fixture.alive("api"), host);
+        let up = fixture.up_again().await;
+        assert_eq!(up.status, OpStatus::Ok, "{up:?}");
+        assert_eq!(fixture.started(), ["vm", "web", "api"]);
+        let up = fixture.up_again().await;
+        assert!(!up.changed, "{up:?}");
+        fixture.project.shutdown().await;
+    }
+
+    /// The adapter leaves with a `compose::remove`, and no worker of the file needs one: a VM whose
+    /// entry left the file by hand ends with it, and the answer names it.
+    #[tokio::test]
+    async fn a_remove_of_the_adapter_names_the_vm_with_no_entry_that_ends_with_it() {
+        let fixture = fixture("").await;
+        let api = "containers:\n  api: {worker: path://./api}\n";
+        let path = fixture.dir.path().join("worker-compose.yaml");
+        std::fs::write(&path, api).unwrap();
+        let (stopped, up) = fixture
+            .project
+            .reconcile_removals(fixture.file(), &["sb".into()], "remove".into(), false)
+            .await;
+        assert_eq!(up.status, OpStatus::Ok, "{up:?}");
+        assert_eq!(fixture.started(), Vec::<String>::new());
+        for vm in ["vm", "web"] {
+            assert_eq!(fixture.alive(vm), None);
+            assert!(names_stopped(&stopped, vm), "{vm}: {stopped:?}");
+        }
         fixture.project.shutdown().await;
     }
 
@@ -5626,13 +5701,7 @@ mod adapter_restart_tests {
 
         let (stopped, _up) = fixture
             .project
-            .reconcile_removals(
-                &fixture.file(),
-                fixture.file(),
-                &["sb".into()],
-                "remove".into(),
-                false,
-            )
+            .reconcile_removals(fixture.file(), &["sb".into()], "remove".into(), false)
             .await;
 
         assert!(
@@ -5718,13 +5787,7 @@ mod adapter_restart_tests {
 
         let (stopped, up) = fixture
             .project
-            .reconcile_removals(
-                &fixture.file(),
-                fixture.file(),
-                &["sb".into()],
-                "remove".into(),
-                false,
-            )
+            .reconcile_removals(fixture.file(), &["sb".into()], "remove".into(), false)
             .await;
         fixture.supervise().await;
 
@@ -5979,6 +6042,72 @@ mod adapter_restart_tests {
             assert_eq!(record.ceiling.as_deref(), Some("confirmed"));
             project.shutdown().await;
         }
+    }
+
+    /// A VM edited before a `compose::add`, whose command then ends: neither its policy nor an `up`
+    /// reattaches to the VM of the first declaration.
+    #[tokio::test]
+    async fn a_killed_iii_sandbox_run_of_an_edited_vm_boots_its_vm_anew() {
+        for policy in ["restart: always", ""] {
+            let (dir, project, vm) = own_vm_project(policy).await;
+            let up = project.up(None, "up".into()).await;
+            assert_eq!(up.status, OpStatus::Ok, "{up:?}");
+            let mut edited = project.held_file().await;
+            let own = edited.containers.get_mut("own").unwrap();
+            own.environment.insert("LABEL".into(), "v2".into());
+            let (_, up, _) = project.reconcile_file(edited, &[], "add".into()).await;
+            assert!(!up.changed, "{up:?}");
+
+            let killed = kill_own_vm_command(dir.path(), &project, &vm).await;
+            if policy.is_empty() {
+                let up = project.up(None, "up".into()).await;
+                assert_eq!(up.status, OpStatus::Ok, "{up:?}");
+            }
+
+            assert_own_vm_came_back(&project, killed).await;
+            assert_eq!(vm.lock().unwrap().stops.len(), 1, "{policy:?}");
+            project.shutdown().await;
+        }
+    }
+
+    /// An edit moves a worker out of its VM before a `compose::add` of another worker: the next
+    /// `up` stops the VM, which the file has no more, and starts the worker on the host.
+    #[tokio::test]
+    async fn an_up_after_an_add_stops_the_vm_that_an_edit_moved_a_worker_out_of() {
+        let (dir, project, vm) = own_vm_project("").await;
+        let up = project.up(None, "up".into()).await;
+        assert_eq!(up.status, OpStatus::Ok, "{up:?}");
+        {
+            let mut vm = vm.lock().unwrap();
+            vm.state = Some(State::Running);
+            vm.name_held = true;
+        }
+        manifest(dir.path(), "own", "scripts: {start: run}\n");
+        let mut edited = project.held_file().await;
+        let own = edited.containers.get_mut("own").unwrap();
+        own.scripts.build = None;
+        own.scripts.run = Some("exec sh ../sb/run.sh".into());
+        let (_, add, _) = project
+            .reconcile_file(edited.clone(), &[], "add".into())
+            .await;
+        assert!(!add.changed, "{add:?}");
+
+        let up = project
+            .up_declared_until_shutdown(
+                edited,
+                None,
+                &Default::default(),
+                Vec::new(),
+                "up".into(),
+                project.shutdown.signal(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(up.status, OpStatus::Ok, "{up:?}");
+        assert_eq!(vm.lock().unwrap().stops.len(), 1, "{up:?}");
+        let own = own_status(&project).await;
+        assert_eq!(own.state, ChildStatus::Ready, "{:?}", own.last_error);
+        project.shutdown().await;
     }
 
     /// A restart someone asked for, after an edit say, boots the VM anew even though the
@@ -6374,6 +6503,7 @@ mod adapter_restart_tests {
                 sealed_run: None,
                 last_sealed_run: None,
                 ceiling: None,
+                started: None,
             },
         );
         store.save(&state).unwrap();
@@ -6613,6 +6743,7 @@ mod adapter_restart_tests {
                     sealed_run: None,
                     last_sealed_run: None,
                     ceiling: None,
+                    started: None,
                 },
             );
             assert_eq!(
@@ -6639,6 +6770,7 @@ mod adapter_restart_tests {
                 sealed_run: None,
                 last_sealed_run: None,
                 ceiling: None,
+                started: None,
             },
         );
         let down = project.down(Some("own"), "down".into()).await;
@@ -6698,7 +6830,7 @@ mod adapter_restart_tests {
             )
             .unwrap();
             let (removed, _) = project
-                .reconcile_removals(&next.clone(), next, &["own".into()], "remove".into(), prune)
+                .reconcile_removals(next, &["own".into()], "remove".into(), prune)
                 .await;
             assert_eq!(removed[0].status, OpStatus::Ok, "{removed:?}");
             let expected: Vec<(String, Option<bool>)> = if prune {
@@ -6778,7 +6910,7 @@ mod adapter_restart_tests {
         )
         .unwrap();
         let (removed, _) = project
-            .reconcile_removals(&next.clone(), next, &["own".into()], "remove".into(), true)
+            .reconcile_removals(next, &["own".into()], "remove".into(), true)
             .await;
 
         assert_eq!(removed[0].status, OpStatus::Ok, "{removed:?}");

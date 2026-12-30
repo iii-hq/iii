@@ -116,6 +116,11 @@ pub struct ChildRecord {
     /// `None` for a child that never became ready, and in state written before it existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ceiling: Option<String>,
+    /// The declaration, with its locked package, that the child started from: what `compose::up`
+    /// compares with the file. In memory only, as it can hold secrets of `environment`. `None` for
+    /// a child that never became ready; of an adopted one, what the file said at that time.
+    #[serde(skip)]
+    pub started: Option<Box<crate::config::Container>>,
 }
 
 /// iii fx: [`ChildRecord::last_sealed_run`], or `None` when the stored value does not read, as
@@ -150,6 +155,7 @@ impl ChildRecord {
             sealed_run: None,
             last_sealed_run: None,
             ceiling: None,
+            started: None,
         }
     }
 
@@ -172,6 +178,7 @@ impl ChildRecord {
                 sealed_run: None,
                 last_sealed_run: Some(run.run().clone()),
                 ceiling: None,
+                started: None,
             },
         }
     }
@@ -505,6 +512,7 @@ mod reconcile_tests {
             sealed_run: None,
             last_sealed_run: None,
             ceiling: None,
+            started: None,
         };
         assert_eq!(reconcile(&never_ran), Reconciliation::Stopped);
         // A restart that failed reuses the stopped record, dead pid and all.
@@ -612,6 +620,7 @@ mod reconcile_tests {
             sealed_run: None,
             last_sealed_run: None,
             ceiling: None,
+            started: None,
         };
         let text = serde_json::to_string(&record).unwrap();
         assert_eq!(serde_json::from_str::<ChildRecord>(&text).unwrap(), record);

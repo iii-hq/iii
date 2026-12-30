@@ -195,8 +195,14 @@ async fn build_with_mode(file: &Path, frozen: bool) -> Result<BuildReport> {
         Ok(())
     };
     let compose_dir = crate::build_record::compose_dir(&file.path);
-    if let Err(error) =
-        registry::materialize_project_checked(compose_dir, &cache, &prepared, unchanged).await
+    if let Err(error) = registry::materialize_project_checked(
+        compose_dir,
+        &cache,
+        &prepared,
+        &Default::default(),
+        unchanged,
+    )
+    .await
     {
         report::plan_done();
         report::summary_failed("build", error.code(), began.elapsed());

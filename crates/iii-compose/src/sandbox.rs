@@ -3895,6 +3895,7 @@ pub(crate) mod tests {
             sealed_run: None,
             last_sealed_run: None,
             ceiling: None,
+            started: None,
         };
         for mut records in [
             BTreeMap::from([("vm".to_string(), failed)]),

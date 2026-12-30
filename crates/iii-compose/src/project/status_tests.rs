@@ -49,7 +49,6 @@ impl ProjectFixture {
                     children: BTreeMap::new(),
                     state,
                     restarts: RestartBookkeeping::default(),
-                    unapplied: Default::default(),
                 }),
                 shutdown: crate::shutdown::ShutdownController::default(),
             },

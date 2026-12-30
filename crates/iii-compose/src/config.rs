@@ -281,7 +281,7 @@ impl EmptyEnvDiagnostics {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Container {
     pub worker: WorkerSource,
     pub version: Option<String>,

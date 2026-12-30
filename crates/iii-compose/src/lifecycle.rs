@@ -618,7 +618,7 @@ async fn up_scoped(
             })
             .collect();
         let mut outdated = starting.clone();
-        outdated.retain(|key| has_outdated_trust(ctx, key, records));
+        outdated.retain(|key| started_otherwise(ctx, key, records));
         let mut outcomes = futures::stream::iter(starting.into_iter().map(|key| {
             let shutdown = shutdown.clone();
             let start_operation_id = operation_id.clone();
@@ -839,6 +839,7 @@ fn record_unconfirmed(
             sealed_run: None,
             last_sealed_run: None,
             ceiling: None,
+            started: None,
         });
     record.status = ChildStatus::Failed;
     record.last_error = Some(error.to_string());
@@ -859,15 +860,19 @@ pub(crate) fn record_of(ctx: &LifecycleCtx<'_>, child: &Child, status: ChildStat
     record
 }
 
-/// iii fx: whether container `key` last started with another trust than the file gives it now. Its
-/// VM keeps that trust, so no start reattaches to it.
-fn has_outdated_trust(
+/// Whether container `key` last started from another declaration than the file has now, or (iii fx)
+/// with another trust. Its VM keeps both, so no start reattaches to it.
+fn started_otherwise(
     ctx: &LifecycleCtx<'_>,
     key: &str,
     records: &BTreeMap<String, ChildRecord>,
 ) -> bool {
-    let record = records.get(key);
-    record.is_some_and(|record| crate::fx::trust::is_outdated(ctx.file, key, record))
+    let (Some(record), Some(container)) = (records.get(key), ctx.file.containers.get(key)) else {
+        return false;
+    };
+    let started = record.started.as_deref();
+    crate::fx::trust::is_outdated(ctx.file, key, record)
+        || started.is_some_and(|started| !crate::project::edit::same(started, container))
 }
 
 /// The record of a supervisor attempt that failed: the supervisor retries, or marks the
@@ -906,6 +911,7 @@ fn record_start_failure(
             sealed_run: None,
             last_sealed_run: None,
             ceiling: None,
+            started: None,
         });
     record.status = ChildStatus::Failed;
     record.last_error = Some(error.to_string());
@@ -1143,13 +1149,14 @@ async fn restart_one_scoped(
         // The VM of a dead `iii call sandbox::start` stays up under the name. A supervised
         // retry has no release to wait for, as its command reattaches; a restart
         // someone asked for, after an edit say, boots that VM anew. A sealed run never
-        // reattaches, nor does a VM that booted with another trust than the file gives now.
+        // reattaches, nor does a VM that booted from another declaration or trust than the file
+        // gives now.
         let sealed = ctx
             .file
             .containers
             .get(key)
             .is_some_and(|container| container.fx.sealed);
-        let outdated = has_outdated_trust(ctx, key, records);
+        let outdated = started_otherwise(ctx, key, records);
         let released = async {
             if retry.is_none() || sealed || outdated {
                 // A sealed start checks this stop again, before it goes on.
@@ -2170,6 +2177,7 @@ async fn start_one_until_shutdown(
     let mut record = record_of(ctx, &child, ChildStatus::Ready);
     let ceiling = crate::fx::trust::ceiling(container, &ctx.file.fx.trusted_authors);
     record.ceiling = Some(ceiling.as_str().to_string());
+    record.started = Some(Box::new(container.clone()));
     Ok((record, child))
 }
 
@@ -3260,11 +3268,13 @@ pub(crate) async fn build_one(
 }
 
 /// Makes `.iii/workers/` match the lock after a package install (spec 7.5, 11.2). A project that
-/// locks no package and has no `.iii/workers/` has nothing to match.
+/// locks no package and has no `.iii/workers/` has nothing to match. The directory of a container
+/// of `keep` stays when the lock no longer has it: its worker still runs.
 pub(crate) async fn materialize_packages(
     compose_file: &std::path::Path,
     package_cache: &std::path::Path,
     lock: &crate::lockfile::PreparedLock,
+    keep: &std::collections::BTreeSet<String>,
 ) -> Result<()> {
     let compose_file = crate::spawn::canonical_compose_file(compose_file);
     let compose_dir = compose_file.parent().unwrap_or(std::path::Path::new("."));
@@ -3272,7 +3282,8 @@ pub(crate) async fn materialize_packages(
     if lock.packages().next().is_none() && !workers.exists() {
         return Ok(());
     }
-    crate::registry::materialize_project(compose_dir, package_cache, lock).await
+    crate::registry::materialize_project_checked(compose_dir, package_cache, lock, keep, || Ok(()))
+        .await
 }
 
 /// Tells the operation `operation_id` belongs to, when one is followed, what `key` is doing.
@@ -4127,6 +4138,7 @@ containers:
                     sealed_run: Some(exact_boot()),
                     last_sealed_run: None,
                     ceiling: None,
+                    started: None,
                 },
             )])
         };
@@ -4249,6 +4261,7 @@ containers:
             sealed_run: None,
             last_sealed_run: None,
             ceiling: None,
+            started: None,
         };
         let failed = |code| sealed_refusal("api", Refusal::new(code, "the attempt failed"));
 
@@ -4286,6 +4299,7 @@ containers:
             sealed_run: None,
             last_sealed_run: None,
             ceiling: None,
+            started: None,
         };
         let refusal =
             |code, reason: String| sealed_refusal("api", Refusal::new(code, reason)).to_string();
@@ -4329,6 +4343,7 @@ containers:
             sealed_run: None,
             last_sealed_run: None,
             ceiling: None,
+            started: None,
         };
         let refusal =
             |code, reason: String| sealed_refusal("api", Refusal::new(code, reason)).to_string();
@@ -4990,6 +5005,7 @@ containers:
                 sealed_run: boot,
                 last_sealed_run: None,
                 ceiling: None,
+                started: None,
             },
         )])
     }

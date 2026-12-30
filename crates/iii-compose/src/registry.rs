@@ -1071,16 +1071,25 @@ pub async fn materialize_project(
     cache_root: &Path,
     lock: &PreparedLock,
 ) -> Result<()> {
-    materialize_project_checked(compose_dir, cache_root, lock, || Ok(())).await
+    materialize_project_checked(
+        compose_dir,
+        cache_root,
+        lock,
+        &Default::default(),
+        || Ok(()),
+    )
+    .await
 }
 
 /// [`materialize_project`], calling `check` before anything changes, once `.iii/workers/.lock` is
 /// held: `iii compose build` makes sure there that the compose file and the lock it worked from
-/// are still the ones on disk, so a stale build never undoes the daemon's newer copy.
+/// are still the ones on disk, so a stale build never undoes the daemon's newer copy. A directory
+/// of `keep` is not removed.
 pub(crate) async fn materialize_project_checked(
     compose_dir: &Path,
     cache_root: &Path,
     lock: &PreparedLock,
+    keep: &std::collections::BTreeSet<String>,
     check: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     let workers = crate::build_record::workers_root(compose_dir);
@@ -1127,7 +1136,9 @@ pub(crate) async fn materialize_project_checked(
         .containers
         .keys()
         .filter(|container| {
-            !wanted.contains_key(*container) && crate::build_record::is_directory_name(container)
+            !wanted.contains_key(*container)
+                && !keep.contains(*container)
+                && crate::build_record::is_directory_name(container)
         })
         .cloned()
         .collect();
@@ -1146,7 +1157,7 @@ pub(crate) async fn materialize_project_checked(
             .containers
             .into_iter()
             .filter(|(container, _)| {
-                wanted.contains_key(container)
+                (wanted.contains_key(container) || keep.contains(container))
                     && std::fs::symlink_metadata(workers.join(container))
                         .is_ok_and(|metadata| metadata.is_dir())
             })
@@ -5600,11 +5611,17 @@ mod tests {
         let lock = locked(project.path(), cache.path(), &[("state", "1.0.0", &state)]).await;
         assert!(!workers.exists());
 
-        let error = materialize_project_checked(project.path(), cache.path(), &lock, || {
-            Err(ComposeError::BuildPlanStale {
-                path: project.path().join("worker-compose.yaml"),
-            })
-        })
+        let error = materialize_project_checked(
+            project.path(),
+            cache.path(),
+            &lock,
+            &Default::default(),
+            || {
+                Err(ComposeError::BuildPlanStale {
+                    path: project.path().join("worker-compose.yaml"),
+                })
+            },
+        )
         .await
         .unwrap_err();
 
@@ -5807,11 +5824,17 @@ mod tests {
             &[("state", "1.1.0", &updated)],
         )
         .await;
-        let error = materialize_project_checked(project.path(), cache.path(), &lock, || {
-            Err(ComposeError::BuildPlanStale {
-                path: project.path().join("worker-compose.yaml"),
-            })
-        })
+        let error = materialize_project_checked(
+            project.path(),
+            cache.path(),
+            &lock,
+            &Default::default(),
+            || {
+                Err(ComposeError::BuildPlanStale {
+                    path: project.path().join("worker-compose.yaml"),
+                })
+            },
+        )
         .await
         .unwrap_err();
 

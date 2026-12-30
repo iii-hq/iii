@@ -544,7 +544,7 @@ iii call compose::up
 `compose::up` reads the file again and checks all of it before it stops anything. A file that does
 not load is refused with the error of a load, such as `INVALID_COMPOSE_FILE` or
 `UNKNOWN_DEPENDENCY`, and every worker keeps running. Then `compose::up` compares each worker's
-declaration in the file with the declaration that Compose holds:
+declaration in the file with the declaration that the running worker started from:
 
 | In the file on disk                      | What `compose::up` does                                                                             |
 | ---------------------------------------- | --------------------------------------------------------------------------------------------------- |
@@ -564,6 +564,9 @@ in the file.
   that the worker takes: `startup_timeout`, `required_default`, `restart_default`, `fx.stale`,
   `fx.tiers`, and the grade ceiling that `fx.trust.authors` gives the worker. A changed
   `stop_timeout` restarts no worker: it applies to the next stop.
+- For a registry worker, the version that `worker-compose.lock` resolves counts, and not the text
+  of the selector: a pin of the version that runs restarts nothing. A `start_after` that only loses
+  workers restarts nothing.
 - A new value in an `env_file`, and a change in the worker's own files, such as its code or its
   `interface.json`, are not a change of the declaration. They apply at the worker's next start, such
   as `compose::restart worker=<key>`.
@@ -613,7 +616,8 @@ Other calls that read the file:
   then starts every declared worker that is not running, from that file. An edit by hand of another
   running worker does not restart the worker in this call. It applies at that worker's next start,
   and the next `compose::up` restarts the worker to apply it. A worker that an edit by hand took out
-  of the file also keeps running until the next `compose::up`, which removes it.
+  of the file also keeps running until the next `compose::up`, which removes it. When it is a VM
+  and the call restarts its sandbox adapter, it stops with the adapter, and the answer names it.
 - A `compose::update` that restarts the project reads the file again.
 
 ### Updating workers

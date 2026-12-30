@@ -402,6 +402,39 @@ async fn an_up_gives_the_tiers_of_an_edit_made_before_an_add() {
     fixture.project.shutdown().await;
 }
 
+/// Tiers that an edit gives to a running worker, then two calls that change another worker, the
+/// second one while the entry is out of the file: the next `compose::up` of the entry as edited
+/// starts the worker with its tiers.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_up_gives_the_tiers_of_an_entry_taken_out_and_put_back() {
+    let fixture = Fixture::new(Sdk::Fx, "", "", false).await;
+    let up = fixture.project.up(None, "up".into()).await;
+    assert_eq!(up.status, OpStatus::Ok, "{up:?}");
+    let declared = fixture.edit("fx: {tiers: [read-only]}");
+    let mut without = declared.clone();
+    without.containers.shift_remove("api");
+    for (file, id) in [(declared.clone(), "add-1"), (without, "add-2")] {
+        let (_, up, _) = fixture.project.reconcile_file(file, &[], id.into()).await;
+        assert_eq!(up.status, OpStatus::Ok, "{up:?}");
+    }
+    let up = fixture
+        .project
+        .up_declared_until_shutdown(
+            declared,
+            None,
+            &Default::default(),
+            Vec::new(),
+            "up-edit".into(),
+            fixture.project.shutdown.signal(),
+        )
+        .await
+        .unwrap();
+    let starts = fixture.starts();
+    fixture.project.shutdown().await;
+    assert_eq!(up.status, OpStatus::Ok, "{up:?}");
+    assert_eq!(starts, 2, "api runs without its tiers: {up:?}");
+}
+
 /// A supervisor restart checks too: a worker that ran with its tiers, crashed, and starts again
 /// on an SDK before iii fx is stopped, and no further `restart: always` attempt follows.
 /// `compose::status` shows `failed` once, never a clean `stopped` first.
