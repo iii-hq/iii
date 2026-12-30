@@ -610,8 +610,8 @@ build while the new one builds, so the restart that follows only runs the new bu
 
 - **A failed rebuild** keeps the container running on its old build, and Compose does not restart
   it. The operation fails with `BUILD_FAILED`. The file and the lock already name the new version:
-  retry the add or update, or run `iii call compose::build worker=<container>` and, once it built,
-  `iii call compose::restart worker=<container>`, to finish it.
+  retry the add or update to finish it. `iii call compose::build worker=<container>` and, once it
+  built, `iii call compose::restart worker=<container>` start the new version of that container only.
 - **A retried add or update** finishes what an earlier one left: it rebuilds a container still on
   the build of its old package, and restarts one it rebuilt but did not restart.
 - **An explicit build**, from `compose::build`, does not make a later add, or a retried add or

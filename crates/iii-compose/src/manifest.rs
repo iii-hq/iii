@@ -337,6 +337,15 @@ pub fn validate_offline(file: &ComposeFile, namespace: &str) -> Result<Validatio
     })
 }
 
+/// What of [`validate_offline`] concerns the start of one worker, whatever the others declare.
+pub(crate) fn check_start(key: &str, container: &Container) -> Result<()> {
+    check_env_files(key, container)?;
+    match container.worker {
+        WorkerSource::Package { .. } => Ok(()),
+        WorkerSource::Path { .. } => resolve_start(key, container).map(drop),
+    }
+}
+
 /// Everything an env file can be judged on without an engine: that it is
 /// there, and that it does not claim a name the daemon owns.
 ///

@@ -6,7 +6,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
+    path::{Path, PathBuf},
     time::Instant,
 };
 
@@ -52,17 +52,24 @@ pub async fn build_frozen(file: &Path) -> Result<BuildReport> {
     build_with_mode(file, true).await
 }
 
+/// The text and the declaration of the compose file at `resolved`, the path that `named` led to.
+/// Not resolved again: another process can put a link in its place meanwhile.
+fn read_resolved(named: &Path, resolved: PathBuf) -> Result<(String, ComposeFile)> {
+    let text = std::fs::read_to_string(&resolved).map_err(|source| ComposeError::Io {
+        path: named.to_path_buf(),
+        source,
+    })?;
+    let file = ComposeFile::parse(&text, resolved)?;
+    Ok((text, file))
+}
+
 async fn build_with_mode(file: &Path, frozen: bool) -> Result<BuildReport> {
     let began = Instant::now();
     // Read through the canonical path, once, and parsed from that read: the snapshot the stale
     // checks compare with. A symlink that changes targets meanwhile, or a second read, could
     // otherwise pair one project's text with another's directory.
     let canonical = crate::spawn::canonical_compose_file(file);
-    let text = std::fs::read_to_string(&canonical).map_err(|source| ComposeError::Io {
-        path: file.to_path_buf(),
-        source,
-    })?;
-    let mut file = ComposeFile::parse_as_loaded(&text, canonical)?;
+    let (text, mut file) = read_resolved(file, canonical)?;
     // The lock as this build found it, before anything read it. Beside the
     // canonical file, as `prepare` reads it: a symlinked compose file has its
     // lock beside its target.
@@ -371,6 +378,26 @@ mod tests {
     use super::*;
     use crate::error::ComposeError;
     use crate::registry::{InstalledPackage, Payload};
+
+    /// The path was resolved, then a link to the same file of another project took its place: the
+    /// folder and the lock stay those of the resolved path.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_put_in_place_of_a_resolved_file_moves_no_build() {
+        let (one, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let [path, target] = [&one, &other].map(|dir| dir.path().join("worker-compose.yaml"));
+        for file in [&path, &target] {
+            std::fs::write(file, "containers:\n  api: {worker: path://./api}\n").unwrap();
+        }
+        let resolved = crate::spawn::canonical_compose_file(&path);
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+
+        let (_, file) = read_resolved(&path, resolved.clone()).unwrap();
+
+        assert_eq!(file.path, resolved);
+        assert_eq!(Some(file.base_dir.as_path()), resolved.parent());
+    }
 
     fn package(status: InstallStatus) -> InstalledPackage {
         InstalledPackage {

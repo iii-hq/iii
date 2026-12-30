@@ -802,16 +802,16 @@ section that the file already had.
 
 Other calls that read the file:
 
-- `compose::restart` without a worker stops the project, reads the file again, and starts the
-  project from it. It refuses a file that is not YAML before it stops anything, but a file that
-  parses and does not load leaves the project stopped: check the file with `compose::validate`
-  first.
+- `compose::restart` without a worker reads the file again, checks all of it, and downloads its
+  packages. Then it stops the project and starts it from that file. A file that cannot start, or a
+  package that cannot be downloaded, stops nothing.
 - A new start of Compose, such as `iii compose --up`, also reads the file.
 - `compose::restart worker=<key>` restarts the worker from the declaration that Compose holds. It
   does not apply an edit of the file, as `docker compose restart` does not, also when the edit gives
   the worker another package version. It reads the file only to check it, to resolve and lock its
   packages, and to take `fx.trust.authors`, so a removed author counts no more. It fails when the
-  file does not load. Each start reads its `env_file` again.
+  file does not load, or when an `env_file` that Compose holds for the worker is missing: the worker
+  then keeps running. Each start reads its `env_file` again.
 - `compose::build` also builds the declaration that Compose holds. Apply the edit first, with
   `compose::up`: it builds a new package version itself.
 - When `compose::add` or `compose::remove` changes the file, Compose then holds the file as it is
@@ -827,6 +827,8 @@ Other calls that read the file:
 - A `compose::update` that moves a package restarts the project from the file. One that moves none
   compares the workers that it updates with the file, and restarts only those that run something
   else.
+- A `compose::add` or a `compose::update` that restarts a worker first checks the file as
+  `compose::up` does. A file that cannot start stops nothing.
 
 ### Updating workers
 
@@ -984,6 +986,10 @@ A worker named in `workers` still moves only forward. One that is not declared, 
 `INVALID_WORKER_SPEC`, and the message names each one; nothing starts. A range or tag that resolves
 below the locked version fails the update the same way, before anything restarts. To move a worker
 back, use `compose::update`.
+
+A compose file that cannot start on that release, such as one with a missing `env_file`, is refused
+with the code that `compose::up` gives, and nothing starts. `compose::engine-check` then answers
+`can_update: false`.
 
 It answers `{ operation_id, status: "accepted", requested }` at once, and goes on through these
 phases:

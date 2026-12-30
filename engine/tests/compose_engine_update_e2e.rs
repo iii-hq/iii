@@ -848,6 +848,45 @@ async fn an_update_restarts_on_the_new_build_and_keeps_it() {
     assert_eq!(check["workers"][0]["key"], "api", "{check}");
     assert_eq!(check["workers"][0]["status"], "unknown", "{check}");
 
+    // A file that the new build could not start, or that no longer says which engine to run, is
+    // refused while its project runs, and the check says so before.
+    let text = std::fs::read_to_string(&link).unwrap();
+    let request = json!({ "version": NEW, "file": link.to_string_lossy() });
+    let section = text.find("engine:\n").unwrap()..text.find("containers:\n").unwrap();
+    let mut no_engine = text.clone();
+    no_engine.replace_range(section, "");
+    for (edited, says, code) in [
+        (
+            format!("{text}    env_file: [./gone.env]\n"),
+            "gone.env",
+            "MISSING_ENV_FILE",
+        ),
+        (no_engine, "engine section", "ENGINE_RESTART_REQUIRED"),
+    ] {
+        std::fs::write(&link, edited).unwrap();
+        let check = case.call("compose::engine-check", request.clone()).await;
+        let check = check.unwrap();
+        assert_eq!(check["can_update"], false, "{check}");
+        let reason = check["reason"].as_str().unwrap();
+        assert!(reason.contains(says), "{check}");
+        let refused = case
+            .call_registered("compose::engine-update", request.clone())
+            .await
+            .expect_err(code);
+        assert!(refused.contains(code), "{refused}");
+        assert!(case.record().is_none(), "no update began");
+        assert_eq!(case.daemon_pid(), pid);
+    }
+
+    // An edited `engine:` section is no reason to refuse an update that moves no worker, and a
+    // worker that needs the new build is none either: the update below installs what `api` needs.
+    let manifest = format!("name: api\niii_engine_version: \">={NEW}\"\n");
+    std::fs::write(case.path("project/iii.worker.yaml"), manifest).unwrap();
+    std::fs::write(&link, text.replace("host: 127.0.0.1", "host: localhost")).unwrap();
+    let check = case.call("compose::engine-check", request).await.unwrap();
+    assert_eq!(check["can_update"], true, "{check}");
+    std::fs::write(&link, text).unwrap();
+
     let operation_id = format!("compose:engine-update-{}", uuid::Uuid::new_v4());
     // Held in its download until another client tried a change.
     std::fs::write(case.path("release/hold"), "").unwrap();
