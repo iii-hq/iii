@@ -201,10 +201,7 @@ def _resolve_int(
 def _configure_log_provider(resource: Any, connection: Any, cfg: OtelConfig) -> None:
     """Set up a global SdkLoggerProvider with EngineLogExporter."""
     global _log_provider
-    from opentelemetry import _logs
-    from opentelemetry.sdk._logs import LoggerProvider as SdkLoggerProvider
-    from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
-
+    from ._otel_logs import logs_api, logs_export, logs_sdk
     from .telemetry_exporters import EngineLogExporter
 
     log_exporter = EngineLogExporter(connection)
@@ -221,15 +218,15 @@ def _configure_log_provider(resource: Any, connection: Any, cfg: OtelConfig) -> 
         minimum=1,
     )
 
-    log_provider = SdkLoggerProvider(resource=resource)
+    log_provider = logs_sdk().LoggerProvider(resource=resource)
     log_provider.add_log_record_processor(
-        BatchLogRecordProcessor(
+        logs_export().BatchLogRecordProcessor(
             cast(Any, log_exporter),
             schedule_delay_millis=logs_flush_interval_ms,
             max_export_batch_size=logs_batch_size,
         )
     )
-    _logs.set_logger_provider(log_provider)
+    logs_api().set_logger_provider(log_provider)
     _log_provider = log_provider
 
     logging.getLogger("iii.telemetry").debug(
@@ -469,9 +466,9 @@ def get_logger() -> Any:
     """Return the active OTel logger, or None if OTel has not been initialized."""
     if not _initialized:
         return None
-    from opentelemetry import _logs
+    from ._otel_logs import logs_api
 
-    return _logs.get_logger("iii-python-sdk")
+    return logs_api().get_logger("iii-python-sdk")
 
 
 async def with_span(
