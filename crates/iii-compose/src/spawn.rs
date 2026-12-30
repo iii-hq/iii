@@ -91,7 +91,8 @@ pub const INTERFACE_ENV: &str = "III_INTERFACE";
 /// iii fx: the worker's trust ceiling and optional named tier blocks, for its SDK.
 pub const FX_ENV: &str = "III_FX";
 
-/// The compose file as `III_COMPOSE_FILE` names it: canonical, else absolute, else as given.
+/// The one name of a compose file, however a call names it: canonical, else absolute, else as
+/// given. `III_COMPOSE_FILE` and a `ComposeFile` read from disk have it, and the lock is beside it.
 pub(crate) fn canonical_compose_file(path: &Path) -> PathBuf {
     path.canonicalize()
         .or_else(|_| std::path::absolute(path))

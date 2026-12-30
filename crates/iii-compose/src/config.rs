@@ -471,19 +471,14 @@ impl ComposeFile {
     }
 
     /// Parses `text`, the file at `path` or an edit of it, as [`Self::load`] reads it: a path
-    /// through a link gives the same declaration.
-    pub(crate) fn parse_as_loaded(text: &str, path: impl Into<PathBuf>) -> Result<Self> {
-        let path = path.into();
-        let canonical = std::fs::canonicalize(&path)
-            .or_else(|_| std::path::absolute(&path))
-            .map_err(|source| ComposeError::Io {
-                path: path.clone(),
-                source,
-            })?;
-        Self::parse(text, canonical)
+    /// through a link gives the same declaration. The `path` of the answer is the one that the
+    /// lock is beside.
+    pub(crate) fn parse_as_loaded(text: &str, path: impl AsRef<Path>) -> Result<Self> {
+        Self::parse(text, crate::spawn::canonical_compose_file(path.as_ref()))
     }
 
-    /// Parses compose YAML that is already in memory. `path` is used for
+    /// Parses compose YAML that is already in memory; a file on disk goes
+    /// through `parse_as_loaded`. `path` is used for
     /// diagnostics and to resolve relative paths. A relative `path` is made
     /// absolute first, so what is resolved against it (a VM's `host_path`)
     /// does not depend on the working directory of whoever reads it next.

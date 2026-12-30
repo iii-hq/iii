@@ -1097,7 +1097,7 @@ pub async fn materialize_project(
 /// [`materialize_project`], calling `check` before anything changes, once `.iii/workers/.lock` is
 /// held: `iii compose build` makes sure there that the compose file and the lock it worked from
 /// are still the ones on disk, so a stale build never undoes the daemon's newer copy. A directory
-/// of `keep` is neither removed nor replaced: a worker runs from it.
+/// of `keep` is neither removed nor replaced, with or without an entry: a worker runs from it.
 pub(crate) async fn materialize_project_checked(
     compose_dir: &Path,
     cache_root: &Path,
@@ -1165,14 +1165,15 @@ pub(crate) async fn materialize_project_checked(
     // A directory that is gone takes its entry with it, so a failure below leaves no entry
     // naming a package that is not on disk.
     let found = previous.containers.len();
+    let in_place = |container: &str| {
+        std::fs::symlink_metadata(workers.join(container)).is_ok_and(|metadata| metadata.is_dir())
+    };
     let mut record = ProjectPackages {
         containers: previous
             .containers
             .into_iter()
             .filter(|(container, _)| {
-                (wanted.contains_key(container) || keep.contains(container))
-                    && std::fs::symlink_metadata(workers.join(container))
-                        .is_ok_and(|metadata| metadata.is_dir())
+                (wanted.contains_key(container) || keep.contains(container)) && in_place(container)
             })
             .collect(),
         ..ProjectPackages::default()
@@ -1184,8 +1185,10 @@ pub(crate) async fn materialize_project_checked(
     }
     let mut failure = None;
     for (container, (resolved, platform, package)) in &wanted {
-        let kept = |found: &ProjectPackage| found == package || keep.contains(container);
-        if record.containers.get(container).is_some_and(kept) {
+        // One to keep stays also without an entry, as after a run that was stopped.
+        if record.containers.get(container) == Some(package)
+            || (keep.contains(container) && in_place(container))
+        {
             continue;
         }
         let replaced = replace_package(
@@ -1264,8 +1267,10 @@ pub(crate) async fn place_package(
     let mut record = read_project_packages(compose_dir)?.unwrap_or_default();
     let package = ProjectPackage::locked(container, resolved, platform)?;
     let package = (container, resolved, platform, &package);
-    replace_package(compose_dir, cache_root, &mut record, package, &guard).await?;
-    write_project_packages(&workers, &record)
+    let replaced = replace_package(compose_dir, cache_root, &mut record, package, &guard).await;
+    // After a failure too: the entry of the directory that stays comes back.
+    let written = write_project_packages(&workers, &record);
+    replaced.and(written)
 }
 
 /// Deletes `.iii/build/<container>/build.json` when it records a host build made from `package`,
@@ -5345,6 +5350,78 @@ mod tests {
             recorded(project.path())["containers"]["state"],
             serde_json::json!({ "name": "state", "version": "1.0.0", "sha256": sha256_of(&one) })
         );
+    }
+
+    /// The package that a start asks for cannot be fetched: the directory of the previous one stays,
+    /// with its entry, so that a start of the previous one does not copy it again.
+    #[tokio::test]
+    async fn a_start_that_cannot_place_its_package_keeps_the_previous_entry() {
+        let project = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let workers = crate::build_record::workers_root(project.path());
+        let (one, two) = (package_archive("state 1"), package_archive("state 2"));
+        let old = locked(project.path(), cache.path(), &[("state", "1.0.0", &one)]).await;
+        let new = locked(project.path(), cache.path(), &[("state", "1.1.0", &two)]).await;
+        let place = async |lock: &PreparedLock| {
+            let (_, package) = lock.packages().find(|(key, _)| *key == "state").unwrap();
+            let host = Platform::Host;
+            place_package(project.path(), cache.path(), "state", package, host).await
+        };
+        place(&old).await.unwrap();
+        std::fs::write(workers.join("state/built"), "").unwrap();
+        let cached = cache_entry(cache.path(), &new, "state").join("lib/data.txt");
+        std::fs::write(cached, "damaged").unwrap();
+
+        let error = place(&new).await.unwrap_err();
+
+        assert_eq!(error.code(), "PACKAGE_DOWNLOAD_FAILED", "{error}");
+        assert_eq!(
+            recorded(project.path())["containers"]["state"],
+            serde_json::json!({ "name": "state", "version": "1.0.0", "sha256": sha256_of(&one) })
+        );
+        place(&old).await.unwrap();
+        assert!(workers.join("state/built").exists(), "copied once more");
+    }
+
+    /// `state` runs, and a run that was stopped left its directory without an entry: a call that
+    /// keeps `state` does not touch the directory and records no version of it. A directory that is
+    /// gone is made again. The next start of `state` places its package.
+    #[tokio::test]
+    async fn a_directory_to_keep_stays_without_an_entry_too() {
+        let project = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let workers = crate::build_record::workers_root(project.path());
+        let (one, two) = (package_archive("state 1"), package_archive("state 2"));
+        let queue = package_archive("queue 1");
+        let packages = [("queue", "1.0.0", &queue[..]), ("state", "1.0.0", &one)];
+        let old = locked(project.path(), cache.path(), &packages).await;
+        materialize_project(project.path(), cache.path(), &old)
+            .await
+            .unwrap();
+        write_project_packages(&workers, &ProjectPackages::default()).unwrap();
+        std::fs::remove_dir_all(workers.join("queue")).unwrap();
+        let data =
+            |key: &str| std::fs::read_to_string(workers.join(key).join("lib/data.txt")).unwrap();
+
+        let packages = [("queue", "1.0.0", &queue[..]), ("state", "1.1.0", &two)];
+        let new = locked(project.path(), cache.path(), &packages).await;
+        let keep = ["queue", "state"].map(str::to_string).into();
+        materialize_project_checked(project.path(), cache.path(), &new, &keep, || Ok(()))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            (data("state"), data("queue")),
+            ("state 1".into(), "queue 1".into())
+        );
+        let entries = recorded(project.path());
+        assert!(entries["containers"]["state"].is_null(), "{entries}");
+        assert_eq!(entries["containers"]["queue"]["version"], "1.0.0");
+        let (_, package) = new.packages().find(|(key, _)| *key == "state").unwrap();
+        let host = Platform::Host;
+        let placed = place_package(project.path(), cache.path(), "state", package, host);
+        placed.await.unwrap();
+        assert_eq!(data("state"), "state 2");
     }
 
     /// The tree a package update replaced stays aside, whole, for a host process that still runs

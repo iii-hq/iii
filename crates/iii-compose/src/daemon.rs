@@ -32,6 +32,7 @@ use crate::{
     lifecycle::{OpResult, OpStatus},
     logs::{LogCursor, LogStream, LogsOutcome},
     project::Project,
+    spawn::canonical_compose_file,
 };
 
 fn version_message(phase: &str, from: Option<&str>, to: &str) -> String {
@@ -252,7 +253,7 @@ impl EnginePolicy {
     }
 
     fn validate_engine_section(&self, path: &Path, engine: Option<&EngineSpec>) -> Result<()> {
-        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let path = canonical_compose_file(path);
         match self {
             Self::External if engine.is_some() => {
                 Err(ComposeError::EngineSectionRequiresManagedStart { path })
@@ -555,7 +556,6 @@ struct UpdateSelection {
 
 /// Selects what `workers` asks an update to move: the named specs, or every declared package.
 fn select_update(
-    path: &Path,
     text: &str,
     compose: &crate::ComposeFile,
     workers: &[String],
@@ -563,7 +563,7 @@ fn select_update(
     // Explicit exact no-ops must not need a readable lock. Only an
     // update-all needs graph ownership to select its roots up front.
     let previous_graphs = if workers.is_empty() {
-        crate::lockfile::graphs(path)?
+        crate::lockfile::graphs(compose)?
     } else {
         BTreeMap::new()
     };
@@ -1367,7 +1367,7 @@ impl Daemon {
 
     /// [`Self::loaded_project`], but `None` for one that still loads: it runs nothing.
     async fn opened_project(&self, file: &Path) -> Option<Arc<Project>> {
-        let key = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
+        let key = canonical_compose_file(file);
         let cell = self.projects.lock().await.get(&key).cloned()?;
         cell.get().cloned()
     }
@@ -1521,7 +1521,7 @@ impl Daemon {
                 cwd: std::env::current_dir().unwrap_or_default(),
             });
         }
-        let key = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
+        let key = canonical_compose_file(file);
 
         // The map lock is held only long enough to claim the cell. Loading under
         // it would make one slow project block `compose::list` and every other
@@ -1569,7 +1569,7 @@ impl Daemon {
     /// finish afterwards holding what the mutation replaced. Loading takes no
     /// daemon lock, so a caller holding the mutation lock cannot deadlock here.
     async fn loaded_project(&self, file: &Path) -> Option<Arc<Project>> {
-        let key = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
+        let key = canonical_compose_file(file);
         // The map lock is released before waiting, as in `project`.
         let cell = self.projects.lock().await.get(&key).cloned()?;
         // Holding no load, the cell runs this initializer, which fails and
@@ -2316,10 +2316,10 @@ impl Daemon {
         })?;
         let compose = crate::ComposeFile::parse_as_loaded(&text, path)?;
         self.engine_policy.validate_project(&compose)?;
-        let selection = select_update(path, &text, &compose, workers)?;
+        let selection = select_update(&text, &compose, workers)?;
         let unchanged = |considered: &[String]| {
             // The update resolves nothing here and needs no readable lock, so neither does this.
-            let locked = crate::lockfile::locked_versions(path).unwrap_or_default();
+            let locked = crate::lockfile::locked_versions(&compose).unwrap_or_default();
             UpdatePlan::unchanged(&compose, &locked, considered.iter().cloned().collect())
         };
         if selection.requested_names.is_empty() && selection.generated_adapter.is_none() {
@@ -2331,7 +2331,7 @@ impl Daemon {
         }
         // What each container moves from: the version its lock entry holds, even one that no
         // longer matches the declaration, so a selector edited by hand reads as what it is.
-        let locked = crate::lockfile::locked_versions(path)?;
+        let locked = crate::lockfile::locked_versions(&compose)?;
         let resolved = self
             .resolve_update(
                 path,
@@ -2402,7 +2402,7 @@ impl Daemon {
         let previous_graphs = if workers.is_empty() {
             previous_graphs
         } else {
-            crate::lockfile::graphs(path)?
+            crate::lockfile::graphs(compose)?
         };
         let generated = generated_dependencies(text, compose, &previous_graphs)?;
         let mut declared = compose.clone();
@@ -2602,7 +2602,7 @@ impl Daemon {
             requested_names,
             previous_graphs,
             generated_adapter,
-        } = select_update(path, &text, &compose, workers)?;
+        } = select_update(&text, &compose, workers)?;
         let primary = requested.first().map(String::as_str);
         if requested_names.is_empty() && generated_adapter.is_none() {
             crate::report::daemon_line("Everything already up to date.", false);
@@ -2626,7 +2626,7 @@ impl Daemon {
         // What it names. Below, also what it moves with them.
         let mut named: BTreeSet<String> = requested_names.iter().cloned().collect();
         if all_explicit_exact_unchanged && !roots.is_empty() {
-            let graphs = crate::lockfile::graphs(path).unwrap_or_default();
+            let graphs = crate::lockfile::graphs(&compose).unwrap_or_default();
             let moved = roots.iter().filter_map(|root| graphs.get(&root.key));
             named.extend(moved.flatten().cloned());
             let version = primary.and_then(|primary| {
@@ -3155,13 +3155,13 @@ impl Daemon {
     /// handles, and forgetting it while they run would leave them supervised by
     /// nothing.
     async fn forget(&self, file: &Path) {
-        let key = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
+        let key = canonical_compose_file(file);
         self.projects.lock().await.remove(&key);
     }
 
     /// The mutation lock of one canonical compose-file path.
     async fn mutation_lock(&self, file: &Path) -> (PathBuf, Arc<MutationLock>) {
-        let key = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
+        let key = canonical_compose_file(file);
         let mut mutations = self.mutations.lock().await;
         let entry = Arc::clone(mutations.entry(key.clone()).or_default());
         (key, entry)
@@ -3571,7 +3571,7 @@ impl Daemon {
 
     /// The build gate of the project `file` names.
     async fn build_gate(&self, file: &Path) -> Arc<BuildGate> {
-        let key = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
+        let key = canonical_compose_file(file);
         Arc::clone(self.builds.lock().await.entry(key).or_default())
     }
 
@@ -3900,7 +3900,7 @@ impl Daemon {
     /// What holds `file`'s project, as far as this daemon knows: the change that holds its
     /// mutation lock, with each worker's latest phase when a client can follow its operation.
     async fn busy(&self, file: &Path) -> crate::error::BusyProject {
-        let key = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
+        let key = canonical_compose_file(file);
         // Looked up, not created: a project that no change or status call named has none yet.
         let entry = self.mutations.lock().await.get(&key).cloned();
         let holder = match &entry {
@@ -7544,6 +7544,15 @@ containers:
         daemon
     }
 
+    /// Each version its own archive: an unchanged digest is an unchanged package.
+    fn bundle(name: &str, version: &str) -> Vec<u8> {
+        archive_of(
+            crate::registry::BUNDLE_MANIFEST,
+            0o644,
+            format!("name: {name}\n# {version}\n").as_bytes(),
+        )
+    }
+
     /// Host bundles `keys`, each locked at 0.1.0 and running on a stand-in engine, with the
     /// registry that serves any version of them. The build of `<key>` fails while
     /// `<root>/fail-<key>` exists; while `<root>/slow` does, the first build passes and the next
@@ -7556,14 +7565,6 @@ containers:
         use sha2::{Digest, Sha256};
         use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
 
-        // Each version its own archive: an unchanged digest is an unchanged package.
-        let bundle = |name: &str, version: &str| {
-            archive_of(
-                crate::registry::BUNDLE_MANIFEST,
-                0o644,
-                format!("name: {name}\n# {version}\n").as_bytes(),
-            )
-        };
         let server = MockServer::start().await;
         let uri = server.uri();
         Mock::given(matchers::method("POST"))
@@ -7609,7 +7610,7 @@ containers:
         let path = root.join("worker-compose.yaml");
         std::fs::write(
             &path,
-            format!("startup_timeout: 5s\nstop_timeout: 100ms\ncontainers:\n{containers}"),
+            format!("startup_timeout: 60s\nstop_timeout: 100ms\ncontainers:\n{containers}"),
         )
         .unwrap();
         std::fs::write(
@@ -7627,6 +7628,10 @@ containers:
                     .unwrap();
                 let up = project.up(None, "first".into()).await;
                 assert_eq!(up.status, OpStatus::Ok, "{up:?}");
+                assert!(
+                    up.containers.iter().all(|one| one.error.is_none()),
+                    "{up:?}"
+                );
                 project
             })
             .await;
@@ -8724,6 +8729,59 @@ containers:
         daemon.shutdown().await;
     }
 
+    /// `web` runs 0.1.0 of `latest`, and an edit by hand locks 0.2.0 for it. A call that restarts
+    /// or adds another worker leaves that to the next `compose::up`, also for the policy of `web`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_policy_leaves_an_edit_of_the_lock_to_the_next_up() {
+        for operation in ["restart job", "add n"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().to_path_buf();
+            let cache = tempfile::tempdir().unwrap();
+            let calls = async {
+                let (server, path, daemon, _) =
+                    running_package_project(&root, &["web", "job"]).await;
+                let calls = async {
+                    let lock_path = crate::lockfile::lock_path(&path);
+                    // The lock of `web` for `latest`, with what `version` resolves to.
+                    let locked = async |version: &str| {
+                        let update = operate(&daemon, &path, "update web", version).await;
+                        assert_eq!(update.unwrap()["status"], "ok", "{version}");
+                        let lock = std::fs::read_to_string(&lock_path).unwrap();
+                        let (head, web) = lock.split_at(lock.find("  web:\n").unwrap());
+                        let asked = format!("requested: {version}");
+                        assert!(web.contains(&asked), "{web}");
+                        format!("{head}{}", web.replacen(&asked, "requested: latest", 1))
+                    };
+                    let new = locked("0.2.0").await;
+                    let old = locked("0.1.0").await;
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    std::fs::write(&path, text.replacen("\"0.1.0\"", "latest", 1)).unwrap();
+                    std::fs::write(&lock_path, old).unwrap();
+                    let up = operate(&daemon, &path, "up", "latest").await.unwrap();
+                    assert_eq!(up["status"], "ok", "{up}");
+
+                    std::fs::write(&lock_path, new).unwrap();
+                    let other = operate(&daemon, &path, operation, "latest").await.unwrap();
+                    assert_eq!(other["status"], "ok", "{operation}: {other}");
+                    let project = daemon.loaded_project(&path).await.unwrap();
+                    let again = project.restart_one("web", "policy".into()).await;
+                    assert_eq!(again.status, OpStatus::Ok, "{operation}: {again:?}");
+                    assert_eq!(ran(&root).0, "0.1.0", "{operation}");
+                    let up = operate(&daemon, &path, "up", "latest").await.unwrap();
+                    assert_eq!(up["status"], "ok", "{operation}: {up}");
+                    assert_eq!(ran(&root).0, "0.2.0", "{operation}");
+                };
+                crate::registry::TEST_REGISTRY
+                    .scope(server.uri(), calls)
+                    .await;
+                daemon.shutdown().await;
+            };
+            let cache = cache.path().to_path_buf();
+            Box::pin(crate::state::TEST_PACKAGE_CACHE.scope(cache, calls)).await;
+        }
+    }
+
     /// An edit of the version of `web`, then a `compose::restart` of `job`, which locks that
     /// version: a `compose::update` of `web` that changes only the selector applies it.
     #[cfg(unix)]
@@ -9253,6 +9311,7 @@ containers:
             "add web" => add(web, id),
             "add job" => add(job("0.1.0"), id),
             "add n" => answer(async move {
+                let path = path.canonicalize().unwrap();
                 let root = path.parent().unwrap();
                 std::fs::create_dir_all(root.join("n")).unwrap();
                 let run = format!("echo $$$$ > {}/n/pid; exec sleep 60", root.display());
@@ -9610,6 +9669,211 @@ containers:
             })
             .await;
         daemon.shutdown().await;
+    }
+
+    /// The compose file at `path` as a call names it: `direct`, through a link to its `folder`, or
+    /// by a link to the `file`. The link is in `dir`.
+    #[cfg(unix)]
+    fn named_as(kind: &str, path: &Path, dir: &Path) -> PathBuf {
+        let link = |to: &Path, name: &str| {
+            std::os::unix::fs::symlink(to, dir.join(name)).unwrap();
+            dir.join(name)
+        };
+        match kind {
+            "direct" => path.to_path_buf(),
+            "folder" => link(path.parent().unwrap(), "linked").join("worker-compose.yaml"),
+            "file" => link(path, "worker-compose.yaml"),
+            other => unreachable!("{other}"),
+        }
+    }
+
+    /// However a call names the compose file, it answers and writes the same, and restarts the
+    /// same workers. `y` is a dependency that `web` brought, as only the lock says.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_name_of_a_compose_file_gives_the_same() {
+        use sha2::{Digest, Sha256};
+        use wiremock::{Mock, ResponseTemplate, matchers};
+        const STEPS: [&str; 10] = [
+            "update web",
+            "check",
+            "update",
+            "check",
+            "add n",
+            "add n",
+            "restart job",
+            "remove n",
+            "up",
+            "remove web",
+        ];
+        let mut direct = Vec::new();
+        for kind in ["direct", "folder", "file"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let links = tempfile::tempdir().unwrap();
+            let cache = tempfile::tempdir().unwrap();
+            let calls = async {
+                let (server, path, daemon, _) =
+                    running_package_project(&root, &["web", "job", "y"]).await;
+                let uri = server.uri();
+                Mock::given(matchers::path("/resolve"))
+                    .and(matchers::body_partial_json(
+                        serde_json::json!({ "worker": "web" }),
+                    ))
+                    .respond_with(move |_: &wiremock::Request| {
+                        let node = |name: &str, version: &str| {
+                            serde_json::json!({
+                                "name": name, "version": version, "type": "bundle",
+                                "author": { "handle": "acme" },
+                                "archive_url": format!("{uri}/bundle/{name}/{version}"),
+                                "sha256": hex::encode(Sha256::digest(bundle(name, version))),
+                            })
+                        };
+                        ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                            "graph": [node("web", "0.2.0"), node("y", "0.1.0")],
+                            "edges": [{ "from": "web", "to": "y" }],
+                        }))
+                    })
+                    .with_priority(1)
+                    .mount(&server)
+                    .await;
+                edit_text(&path, "  y:\n", "  # added by compose::add\n  y:\n");
+                let named = named_as(kind, &path, links.path());
+                let mut seen = Vec::new();
+                let steps = async {
+                    for step in STEPS {
+                        let pids = || ["web", "job", "y"].map(|key| pid_of(&root, key));
+                        let before = pids();
+                        let answer = match step {
+                            "check" => {
+                                let plan = daemon.update_check(Some(&named), &[]).await;
+                                serde_json::to_value(plan.unwrap()).unwrap()
+                            }
+                            "update" => {
+                                let update = daemon.update(Some(&named), &[], step.into()).await;
+                                serde_json::to_value(update.unwrap()).unwrap()
+                            }
+                            "remove n" | "remove web" => {
+                                let key = [step.trim_start_matches("remove ").to_string()];
+                                let remove = daemon.remove(Some(&named), &key, step.into(), false);
+                                serde_json::to_value(remove.await.unwrap()).unwrap()
+                            }
+                            _ => operate(&daemon, &named, step, "0.2.0").await.unwrap(),
+                        };
+                        let files = [path.clone(), crate::lockfile::lock_path(&path)];
+                        let [text, lock] = files.map(|file| std::fs::read_to_string(file).unwrap());
+                        let same = before == pids();
+                        let step = format!("{step}: {answer}, no restart {same}\n{text}\n{lock}");
+                        let step = step.replace(&server.uri(), "REGISTRY");
+                        seen.push(step.replace(root.to_str().unwrap(), "ROOT"));
+                    }
+                };
+                crate::registry::TEST_REGISTRY
+                    .scope(server.uri(), steps)
+                    .await;
+                daemon.shutdown().await;
+                seen
+            };
+            let cache = cache.path().to_path_buf();
+            let seen = Box::pin(crate::state::TEST_PACKAGE_CACHE.scope(cache, calls)).await;
+            if kind == "direct" {
+                direct = seen;
+                continue;
+            }
+            for (seen, direct) in seen.iter().zip(&direct) {
+                assert_eq!(seen, direct, "{kind}");
+            }
+        }
+        let changed = |step: usize| !direct[step].contains("\"changed\":false");
+        assert_eq!(
+            [1, 3, 4, 5, 8].map(changed),
+            [true, false, true, false, false]
+        );
+        assert!(direct[8].contains("graphs:"), "{}", direct[8]);
+    }
+
+    /// The same for the sandbox adapter, which the first VM worker brings and the last one takes.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn each_name_of_a_compose_file_gives_the_same_adapter() {
+        let server = crate::sandbox::tests::adapter_registry(&adapter_archive()).await;
+        let registry = &crate::registry::TEST_REGISTRY;
+        let mut direct = Vec::new();
+        for kind in ["direct", "folder", "file"] {
+            let (dir, path) = vm_project(
+                "containers:\n  api:\n    worker: path://./api\n    scripts: { run: exit 0 }\n",
+            );
+            std::fs::create_dir(dir.path().join("api")).unwrap();
+            let path = path.canonicalize().unwrap();
+            let links = tempfile::tempdir().unwrap();
+            let named = named_as(kind, &path, links.path());
+            let read = || {
+                let files = [path.clone(), crate::lockfile::lock_path(&path)];
+                files.map(|file| std::fs::read_to_string(file).unwrap_or_default())
+            };
+            let daemon = Daemon::start(
+                "ws://127.0.0.1:1/ws".to_string(),
+                format!("adapter-{kind}-{}", uuid::Uuid::new_v4()),
+                None,
+                EnginePolicy::External,
+            );
+            let vm = ["./vm".to_string()];
+            let add = daemon.add(Some(&named), &vm, "add".into());
+            let landed = until_written(&path, registry.scope(server.uri(), add)).await;
+            assert!(landed, "{kind}: the add wrote nothing");
+            let added = read();
+            let adapter = ["sandbox-libkrun@latest".to_string()];
+            let check = daemon.update_check(Some(&named), &adapter);
+            let check = registry.scope(server.uri(), check).await.unwrap();
+            assert!(!check.changed, "{kind}: {check:?}");
+
+            // What a call that changes the adapter holds is what `compose::up` reads.
+            let mut edited = added[0].replace("0.5.0", "0.3.1").replace("^0.5", "0.3.1");
+            std::fs::write(&path, &edited).unwrap();
+            let up = ComposeFile::load(&named).unwrap();
+            let mut current = ComposeFile::parse_as_loaded(&edited, &named).unwrap();
+            let change = registry.scope(server.uri(), async {
+                let mut prepared =
+                    crate::lockfile::prepare_metadata(&mut current, &BTreeSet::new())
+                        .await
+                        .unwrap();
+                crate::sandbox::apply_adapter_change(
+                    &named,
+                    &mut edited,
+                    &mut current,
+                    "adapter-links",
+                    &mut prepared,
+                    &mut BTreeSet::new(),
+                    &mut BTreeMap::new(),
+                    true,
+                    false,
+                )
+                .await
+                .unwrap()
+            });
+            assert!(change.await.is_some(), "{kind}: {edited}");
+            assert_eq!(current.path, path, "{kind}");
+            let api = [&up, &current].map(|file| &file.containers["api"]);
+            assert!(crate::project::edit::same(api[0], api[1]), "{kind}");
+            std::fs::write(&path, &added[0]).unwrap();
+
+            let vm = ["vm".to_string()];
+            let remove = daemon.remove(Some(&named), &vm, "remove".into(), false);
+            let landed = until_written(&path, registry.scope(server.uri(), remove)).await;
+            assert!(landed, "{kind}: the removal wrote nothing");
+            daemon.shutdown().await;
+            let removed = read();
+            assert!(
+                !removed[0].contains("sandbox-libkrun"),
+                "{kind}: {removed:?}"
+            );
+            let seen = [added, removed];
+            if kind == "direct" {
+                direct.extend(seen);
+            } else {
+                assert_eq!(seen[..], direct[..], "{kind}");
+            }
+        }
     }
 
     /// A person writes the new worker `n` in the file, and a `compose::add` of it changes nothing
@@ -11267,7 +11531,7 @@ containers:
                     assert_eq!(text.contains("sandbox-libkrun:"), kept, "{adds:?}: {text}");
                     // The next removal reads this lock: the root must outlive this one.
                     assert_eq!(
-                        crate::lockfile::graphs(&path)
+                        crate::lockfile::graphs(&ComposeFile::load(&path).unwrap())
                             .unwrap()
                             .contains_key("sandbox-libkrun"),
                         kept,
@@ -11321,7 +11585,7 @@ containers:
         )
         .await;
         assert!(
-            !crate::lockfile::graphs(&path)
+            !crate::lockfile::graphs(&ComposeFile::load(&path).unwrap())
                 .unwrap()
                 .contains_key("sandbox-libkrun"),
             "the update made the adapter a root"

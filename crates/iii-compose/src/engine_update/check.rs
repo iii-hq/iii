@@ -20,6 +20,7 @@ use super::{EngineRelease, Management, ReleaseError, current_version, refusal, r
 use crate::{
     config::WorkerSource,
     error::{ComposeError, Result},
+    spawn::canonical_compose_file,
 };
 
 /// The answer of `compose::engine-check`.
@@ -175,9 +176,9 @@ pub(crate) async fn owner_for(
         crate::daemon::EnginePolicy::Managed { owner, .. } => owner.clone(),
         _ => daemon.resolve_file(file).await?,
     };
-    let owner = canonical(&owner);
+    let owner = canonical_compose_file(&owner);
     if let Some(file) = file
-        && canonical(file) != owner
+        && canonical_compose_file(file) != owner
     {
         return Err(ComposeError::EngineNotManaged {
             reason: format!(
@@ -187,13 +188,6 @@ pub(crate) async fn owner_for(
         });
     }
     Ok(owner)
-}
-
-/// `path` as `ComposeFile::load` names a project: canonical when it exists, absolute when not.
-pub(crate) fn canonical(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path)
-        .or_else(|_| std::path::absolute(path))
-        .unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// `compose::engine-check`. A named `version` is always looked up; the latest stable release

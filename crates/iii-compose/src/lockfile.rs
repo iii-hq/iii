@@ -438,9 +438,10 @@ pub(crate) fn concrete_versions(compose: &ComposeFile) -> Result<BTreeMap<String
         .collect())
 }
 
-/// The version each lock entry holds, whether or not it still matches its declaration.
-pub(crate) fn locked_versions(compose_path: &Path) -> Result<BTreeMap<String, String>> {
-    Ok(load(&lock_path(compose_path))?
+/// The version each entry of the lock of `compose` holds, whether or not it still matches its
+/// declaration.
+pub(crate) fn locked_versions(compose: &ComposeFile) -> Result<BTreeMap<String, String>> {
+    Ok(load(&lock_path(&compose.path))?
         .map(|lock| {
             lock.containers
                 .into_iter()
@@ -450,9 +451,9 @@ pub(crate) fn locked_versions(compose_path: &Path) -> Result<BTreeMap<String, St
         .unwrap_or_default())
 }
 
-/// Returns package graph ownership recorded beside one compose file.
-pub(crate) fn graphs(compose_path: &Path) -> Result<BTreeMap<String, BTreeSet<String>>> {
-    Ok(load(&lock_path(compose_path))?
+/// Returns package graph ownership recorded in the lock of `compose`.
+pub(crate) fn graphs(compose: &ComposeFile) -> Result<BTreeMap<String, BTreeSet<String>>> {
+    Ok(load(&lock_path(&compose.path))?
         .map(|lock| lock.graphs)
         .unwrap_or_default())
 }
@@ -803,7 +804,9 @@ fn runtime_package_changed_for(
 }
 
 /// The lock sits beside its compose file and replaces only the final extension.
-/// For example, `worker-compose.dev.yaml` uses `worker-compose.dev.lock`.
+/// For example, `worker-compose.dev.yaml` uses `worker-compose.dev.lock`. A file named through a
+/// link has its lock beside the real file: give this the path of a [`ComposeFile`] on disk, or
+/// one from `canonical_compose_file`.
 pub fn lock_path(compose_path: &Path) -> PathBuf {
     compose_path.with_extension("lock")
 }
