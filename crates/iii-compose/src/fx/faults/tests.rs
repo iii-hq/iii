@@ -922,6 +922,7 @@ mod grades {
         Started, Step, by_function, check, conclude, one_run,
     };
     use super::super::super::target::{Cases, cases_of};
+    use super::super::super::testing::{json, obj as effect};
     use super::*;
 
     const WRITE: u32 = 11;
@@ -1011,14 +1012,6 @@ mod grades {
             function: "w::b",
             ..did
         }
-    }
-
-    fn json(text: &str) -> Json {
-        serde_json::from_str(text).expect("JSON")
-    }
-
-    fn effect(text: &str) -> Obj {
-        json(text).as_obj().expect("an object").clone()
     }
 
     /// A type of `w::a` on the line.

@@ -331,6 +331,91 @@ fn json_of(output: &Output, what: &str) -> Value {
     })
 }
 
+/// The folder of a run, in the target folder. With `III_FX_E2E_KEEP=1` it stays.
+fn run_folder(prefix: &str) -> (PathBuf, Option<tempfile::TempDir>) {
+    let folder = tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .expect("a folder");
+    let root = folder.path().to_path_buf();
+    if std::env::var_os(KEEP_ENV).is_some_and(|value| value == "1") {
+        eprintln!("the run stays in {}", root.display());
+        drop(folder.keep());
+        return (root, None);
+    }
+    (root, Some(folder))
+}
+
+/// The program of `node`, not a shim: a shim reads the HOME of the run.
+fn node() -> PathBuf {
+    let node = run(
+        Command::new("node").args(["-p", "process.execPath"]),
+        "node",
+    );
+    PathBuf::from(String::from_utf8_lossy(&node.stdout).trim())
+}
+
+/// `PATH`, with the folder of [`node`] first.
+fn path_with_node() -> OsString {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let node = node().parent().map(Path::to_path_buf);
+    std::env::join_paths(node.into_iter().chain(std::env::split_paths(&path))).expect("PATH")
+}
+
+/// Starts an engine in `<root>/engine`, with its log in `logs`. Returns it and its address.
+fn start_engine(root: &Path, logs: &Path, env: &[(&'static str, OsString)]) -> (Process, String) {
+    let dir = root.join("engine");
+    std::fs::create_dir_all(logs).expect("logs");
+    std::fs::create_dir_all(&dir).expect("engine folder");
+    let port = free_port();
+    std::fs::write(
+        dir.join("config.yaml"),
+        format!(
+            "workers:\n  - name: iii-worker-manager\n    config:\n      host: 127.0.0.1\n      port: {port}\n"
+        ),
+    )
+    .expect("engine config");
+    let log = logs.join("engine.log");
+    let engine = Process::start(
+        iii(env).args(["-c", "config.yaml", "--no-update-check"]),
+        &dir,
+        &log,
+    );
+    wait_for("the engine", &log, UP, || {
+        TcpStream::connect(("127.0.0.1", port)).is_ok()
+    });
+    (engine, format!("ws://127.0.0.1:{port}"))
+}
+
+/// `iii call` of `function` with `input`, from `dir`: its JSON, or the error text.
+fn call(
+    env: &[(&'static str, OsString)],
+    url: &str,
+    dir: &Path,
+    function: &str,
+    input: &Value,
+    more: &[&str],
+) -> Result<Value, String> {
+    let output = iii(env)
+        .args(["call", function, "--engine", url])
+        .args(["--timeout-ms", &CALL.as_millis().to_string()])
+        .args(["--json", &input.to_string()])
+        .args(more)
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| format!("iii call {function}: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "iii call {function} {input} ({}):\n{}{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    Ok(json_of(&output, function))
+}
+
 fn strings(value: &Value) -> Vec<String> {
     value
         .as_array()
@@ -356,19 +441,7 @@ struct Project {
 impl Project {
     /// Step 1.
     fn new(workers: &Path, adapter: Option<&Path>) -> Project {
-        let folder = tempfile::Builder::new()
-            .prefix("fx-generate-e2e-")
-            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
-            .expect("a folder");
-        let root = folder.path().to_path_buf();
-        let keep = std::env::var_os(KEEP_ENV).is_some_and(|value| value == "1");
-        let folder = if keep {
-            eprintln!("the run stays in {}", root.display());
-            drop(folder.keep());
-            None
-        } else {
-            Some(folder)
-        };
+        let (root, folder) = run_folder("fx-generate-e2e-");
 
         let dir = root.join("project");
         copy_tree(
@@ -395,18 +468,9 @@ impl Project {
         let real_home = PathBuf::from(std::env::var_os("HOME").expect("HOME"));
         let home = root.join("home");
         std::fs::create_dir_all(&home).expect("home");
-        let node = run(
-            Command::new("node").args(["-p", "process.execPath"]),
-            "node",
-        );
-        let node = PathBuf::from(String::from_utf8_lossy(&node.stdout).trim());
-        let path = std::env::join_paths(node.parent().map(Path::to_path_buf).into_iter().chain(
-            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
-        ))
-        .expect("PATH");
         let mut env: Vec<(&'static str, OsString)> = vec![
             ("HOME", home.into_os_string()),
-            ("PATH", path),
+            ("PATH", path_with_node()),
             (
                 "CARGO_HOME",
                 std::env::var_os("CARGO_HOME").unwrap_or_else(|| real_home.join(".cargo").into()),
@@ -431,27 +495,7 @@ impl Project {
         }
 
         let logs = root.join("logs");
-        let engine_dir = root.join("engine");
-        std::fs::create_dir_all(&logs).expect("logs");
-        std::fs::create_dir_all(&engine_dir).expect("engine folder");
-        let port = free_port();
-        let url = format!("ws://127.0.0.1:{port}");
-        std::fs::write(
-            engine_dir.join("config.yaml"),
-            format!(
-                "workers:\n  - name: iii-worker-manager\n    config:\n      host: 127.0.0.1\n      port: {port}\n"
-            ),
-        )
-        .expect("engine config");
-        let engine_log = logs.join("engine.log");
-        let engine = Process::start(
-            iii(&env).args(["-c", "config.yaml", "--no-update-check"]),
-            &engine_dir,
-            &engine_log,
-        );
-        wait_for("the engine", &engine_log, UP, || {
-            TcpStream::connect(("127.0.0.1", port)).is_ok()
-        });
+        let (engine, url) = start_engine(&root, &logs, &env);
         let daemon_log = logs.join("daemon.log");
         let daemon = Process::start(
             iii(&env).args(["compose", "--engine", &url]),

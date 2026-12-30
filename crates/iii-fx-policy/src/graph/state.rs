@@ -217,19 +217,6 @@ impl NamespaceGraph {
         Ok((outcome, true))
     }
 
-    /// Changes the ceiling of a function without registering it again.
-    pub fn set_ceiling(&mut self, id: &FunctionId, ceiling: EarnedGrade) -> Result<(), GraphError> {
-        let node = self
-            .nodes
-            .get_mut(id)
-            .ok_or_else(|| GraphError::UnknownFunction(id.clone()))?;
-        if node.ceiling != ceiling {
-            node.ceiling = ceiling;
-            self.invalidate(id);
-        }
-        Ok(())
-    }
-
     /// Changes the ceiling of every live registration of `owner`, and publishes
     /// once. Registrations of other owners and disconnected ones keep theirs.
     /// Returns whether any ceiling changed.
@@ -267,15 +254,6 @@ impl NamespaceGraph {
     /// Whether any registration of `owner`, live or retained, is in the graph.
     pub fn has_owner(&self, owner: &str) -> bool {
         self.nodes.values().any(|node| node.owner == owner)
-    }
-
-    /// Records that `caller` called `callee`. Idempotent: `Ok(false)` when the
-    /// edge is already there. The edge is kept even when the call was refused.
-    pub fn learn(&mut self, caller: &FunctionId, callee: &FunctionId) -> Result<bool, GraphError> {
-        if !self.nodes.contains_key(caller) {
-            return Err(GraphError::UnknownFunction(caller.clone()));
-        }
-        Ok(self.add_learned(caller, callee.clone()))
     }
 
     /// Records a call seen by the engine, from `caller` of `owner` only. Does
@@ -576,26 +554,6 @@ impl NamespaceGraph {
             functions,
             hosted: self.hosted.clone(),
         })
-    }
-}
-
-/// The graphs of all namespaces. A lookup always names its namespace.
-#[derive(Debug, Default)]
-pub struct NamespaceGraphs {
-    graphs: BTreeMap<Namespace, NamespaceGraph>,
-}
-
-impl NamespaceGraphs {
-    /// The graph of `namespace`, created empty when it is new.
-    pub fn get_or_create(&mut self, namespace: &Namespace) -> &mut NamespaceGraph {
-        self.graphs
-            .entry(namespace.clone())
-            .or_insert_with(|| NamespaceGraph::new(namespace.clone()))
-    }
-
-    /// The graph of `namespace`, if it exists. No fallback to another namespace.
-    pub fn get(&self, namespace: &Namespace) -> Option<&NamespaceGraph> {
-        self.graphs.get(namespace)
     }
 }
 

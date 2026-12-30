@@ -30,27 +30,18 @@ fn schema() -> Value {
     }, "required":["cb"], "$defs":{"Function":{"type":"string","x-iii-function-ref":true}}})
 }
 
-fn policy_message(target: &str, bound: Option<Value>, request: Option<Value>) -> Message {
+fn policy_message(target: &str, request: Option<Value>) -> Message {
     let mut frame =
         json!({"type":"registerfunction", "id":target, "effects":{"grade":"confirmed","list":[]}});
-    if let Some(bound) = bound {
-        frame["bound"] = bound;
-    }
     if let Some(request) = request {
         frame["request_format"] = request;
     }
     serde_json::from_value(frame).unwrap()
 }
 
-async fn policy(
-    engine: &Engine,
-    worker: &WorkerConnection,
-    target: &str,
-    bound: Option<Value>,
-    request: Option<Value>,
-) {
+async fn policy(engine: &Engine, worker: &WorkerConnection, target: &str, request: Option<Value>) {
     engine
-        .router_msg(worker, &policy_message(target, bound, request))
+        .router_msg(worker, &policy_message(target, request))
         .await
         .unwrap();
 }
@@ -128,84 +119,6 @@ fn assign(engine: &Engine, worker: &WorkerConnection, grade: &str, effects: Valu
 }
 
 #[tokio::test]
-async fn malformed_or_unassigned_bound_cannot_claim_or_publish() {
-    ensure_default_meter();
-    let engine = Engine::new();
-    let (owner, mut replies) = connect(&engine, NS).await;
-    let (other, _) = connect(&engine, NS).await;
-    enable_fx_delivery(&owner);
-    assign(
-        &engine,
-        &other,
-        "declared",
-        json!({"read":"all","connects":"all"}),
-    );
-    for bound in [
-        json!(null),
-        json!("custom"),
-        json!("missing"),
-        json!({"effects":{}}),
-        json!({"grade":"confirmed"}),
-        json!({"grade":"confirmed","effects":null}),
-        json!({"grade":"confirmed","effects":{},"name":"custom"}),
-        json!({"grade":"confirmed","effects":{},"unknown":null}),
-    ] {
-        let attempt = Uuid::new_v4();
-        let mut msg = policy_message(SELECT, Some(bound), None);
-        let Message::RegisterFunction { publication_id, .. } = &mut msg else {
-            unreachable!()
-        };
-        *publication_id = Some(attempt);
-        engine.router_msg(&owner, &msg).await.unwrap();
-        assert!(matches!(next_protocol_frame(&mut replies).await,
-            Message::RegistrationRejected { code, publication_id, .. }
-            if code == "INVALID_FUNCTION_POLICY" && publication_id == Some(attempt)));
-        assert!(
-            !engine
-                .function_owners
-                .contains_key(&(NS.into(), SELECT.into()))
-        );
-        assert!(engine.functions.get_handler(NS, SELECT).is_none());
-    }
-    assign(
-        &engine,
-        &owner,
-        "declared",
-        json!({"read":"all","connects":"all"}),
-    );
-    publish_fx(
-        &engine,
-        &owner,
-        &mut replies,
-        policy_message(SELECT, Some(json!("custom")), Some(schema())),
-    )
-    .await;
-    // Changing the assigned tier must not change the publication's already-resolved bound.
-    assign(&engine, &owner, "enforced", json!({"connects":"all"}));
-    register(
-        &engine,
-        &other,
-        READ,
-        effects(json!([{"kind":"read","name":"orders:Table"}])),
-    )
-    .await;
-    let handler = engine.functions.get_handler(NS, SELECT).unwrap();
-    let path = engine
-        .fx_graphs
-        .check_route(
-            NS,
-            SELECT,
-            &handler,
-            None,
-            RouteInput::Payload(&json!({"cb":READ})),
-        )
-        .unwrap()
-        .unwrap();
-    assert_eq!(json!(path.as_ref()[0].origin()), json!({"bound":SELECT}));
-    assert_eq!(json!(path.as_ref()[0].tiers()[0].grade()), "declared");
-}
-
-#[tokio::test]
 async fn ambiguous_or_indirect_marked_schemas_cannot_publish() {
     ensure_default_meter();
     let engine = Engine::new();
@@ -217,7 +130,7 @@ async fn ambiguous_or_indirect_marked_schemas_cannot_publish() {
         json!({"$ref":"https://example.invalid/schema","$defs":{"Ref":mark}}),
         json!({"$ref":"#/${defs}/Link","$defs":{"Link":{"properties":{"ref":mark,"next":{"$ref":"#/${defs}/Link"}}}}}),
     ] {
-        policy(&engine, &owner, SELECT, None, Some(declaration)).await;
+        policy(&engine, &owner, SELECT, Some(declaration)).await;
         assert!(matches!(next_protocol_frame(&mut replies).await,
             Message::RegistrationRejected { code, .. } if code == "INVALID_FUNCTION_POLICY"));
         assert!(engine.functions.get_handler(NS, SELECT).is_none());
@@ -226,7 +139,6 @@ async fn ambiguous_or_indirect_marked_schemas_cannot_publish() {
         &engine,
         &owner,
         SELECT,
-        None,
         Some(json!({"type":"string","examples":[mark]})),
     )
     .await;
@@ -235,7 +147,7 @@ async fn ambiguous_or_indirect_marked_schemas_cannot_publish() {
 }
 
 #[tokio::test]
-async fn bound_only_tree_checks_refs_without_learning_or_inheriting_the_references_bound() {
+async fn the_tier_of_the_caller_checks_the_references_without_learning_them() {
     ensure_default_meter();
     let engine = Engine::new();
     let (client, mut replies) = connect(&engine, NS).await;
@@ -244,25 +156,27 @@ async fn bound_only_tree_checks_refs_without_learning_or_inheriting_the_referenc
     for worker in [&selector, &leaf] {
         enable_fx_delivery(worker);
     }
+    assign(
+        &engine,
+        &client,
+        "declared",
+        json!({"read":"all","connects":"all"}),
+    );
     let selector_id = publish_fx(
         &engine,
         &selector,
         &mut selections,
-        policy_message(SELECT, Some(json!("read-only")), Some(schema())),
+        policy_message(SELECT, Some(schema())),
     )
     .await;
-    // A bound on a mentioned function doesn't apply until it is actually called.
-    let mut read = register_function_msg(READ);
-    if let Message::RegisterFunction {
-        bound,
-        effects: facts,
-        ..
-    } = &mut read
-    {
-        *bound = Some(json!("enforced"));
-        *facts = effects(json!([{"kind":"read","name":"orders:Table"}]));
-    }
-    publish_fx(&engine, &leaf, &mut leaves, read).await;
+    register_fx(
+        &engine,
+        &leaf,
+        &mut leaves,
+        READ,
+        effects(json!([{"kind":"read","name":"orders:Table"}])),
+    )
+    .await;
     register_fx(
         &engine,
         &leaf,
@@ -307,11 +221,8 @@ async fn bound_only_tree_checks_refs_without_learning_or_inheriting_the_referenc
         .await
         .unwrap();
     let (invocation, reference) = delivery(&mut selections, SELECT, Some(selector_id)).await;
-    assert!(
-        reference.is_some(),
-        "bound starts a delivery context without a worker tier"
-    );
-    // Preview from inside the delivery keeps the live bound and the path up to this hop.
+    assert!(reference.is_some());
+    // Preview from inside the delivery keeps the live scope and the path up to this hop.
     let builtins = EngineFunctionsWorker::create(Arc::new(engine.clone()), None)
         .await
         .unwrap();
@@ -333,7 +244,7 @@ async fn bound_only_tree_checks_refs_without_learning_or_inheriting_the_referenc
     else {
         panic!("preview must answer without delivering the target");
     };
-    assert_eq!(preview["scopes"][0]["origin"], json!({"bound":SELECT}));
+    assert_eq!(preview["scopes"][0]["origin"], json!({"worker":"fixture"}));
     assert_eq!(
         preview["decisions"][0]["error"]["details"]["path"],
         json!([SELECT, WRITE])
@@ -341,19 +252,17 @@ async fn bound_only_tree_checks_refs_without_learning_or_inheriting_the_referenc
     assert!(leaves.try_recv().is_err());
     assert!(view(&engine, NS, SELECT).unwrap().learned.is_empty());
 
-    for target in [READ, WRITE] {
-        engine
-            .router_msg(&selector, &invoke(target, json!({}), reference, None))
-            .await
-            .unwrap();
-        let error = denied(&mut selections).await;
-        assert_eq!(
-            error.details.unwrap()["tier_from"],
-            json!({"bound": if target == READ { READ } else { SELECT }})
-        );
-        assert!(leaves.try_recv().is_err());
-    }
-    // A genuinely routed downstream void call receives the same inherited bound.
+    engine
+        .router_msg(&selector, &invoke(WRITE, json!({}), reference, None))
+        .await
+        .unwrap();
+    let error = denied(&mut selections).await;
+    assert_eq!(
+        error.details.unwrap()["tier_from"],
+        json!({"worker":"fixture"})
+    );
+    assert!(leaves.try_recv().is_err());
+    // A genuinely routed downstream void call receives the same inherited scope.
     engine
         .router_msg(
             &selector,
@@ -370,7 +279,10 @@ async fn bound_only_tree_checks_refs_without_learning_or_inheriting_the_referenc
     assert_ne!(reference, child_ref);
     let child = leaf.fx_bindings.resolve(child_ref, NS).unwrap().unwrap();
     assert_eq!(child.calls(), &[SELECT, "orders::alternate"]);
-    assert_eq!(json!(child.as_ref()[0].origin()), json!({"bound":SELECT}));
+    assert_eq!(
+        json!(child.as_ref()[0].origin()),
+        json!({"worker":"fixture"})
+    );
     answer(&engine, &leaf, id, "orders::alternate").await;
     answer(&engine, &selector, invocation, SELECT).await;
     assert!(
@@ -388,22 +300,25 @@ async fn a_known_unknown_uses_grants_but_an_unresolved_reference_never_does() {
     // The shared evaluator permits a target whose own Unknown is explicitly
     // admitted, but does not take the grade of only the known references.
     let mut registration = register_function_msg(SELECT);
-    if let Message::RegisterFunction {
-        bound,
-        request_format,
-        ..
-    } = &mut registration
-    {
-        *bound = Some(json!({"grade":"declared", "effects":{"connects":"all"}, "unknown":"all"}));
+    if let Message::RegisterFunction { request_format, .. } = &mut registration {
         *request_format = Some(schema());
     }
     publish_fx(&engine, &worker, &mut frames, registration).await;
+    let scope = serde_json::from_value(json!({"origin":{"worker":"client"}, "tiers":[{
+        "name":"lenient", "grade":"declared", "effects":{"connects":"all"}, "unknown":"all"
+    }]}))
+    .unwrap();
+    let path = crate::fx::context::FxPath::root(&scope);
     register_fx(&engine, &worker, &mut frames, "known::unknown", None).await;
     let handler = engine.functions.get_handler(NS, SELECT).unwrap();
     let check = |input| {
-        engine
-            .fx_graphs
-            .check_route(NS, SELECT, &handler, None, RouteInput::Payload(&input))
+        engine.fx_graphs.check_route(
+            NS,
+            SELECT,
+            &handler,
+            Some(&path),
+            RouteInput::Payload(&input),
+        )
     };
     assert!(check(json!({"cb":"known::unknown"})).unwrap().is_some());
     let err = check(json!({"cb":"missing::unknown"})).unwrap_err();
@@ -425,14 +340,7 @@ async fn no_reference_legacy_route_does_not_project_or_create_context() {
     for active in [false, true] {
         if active {
             let (host, _) = connect(&engine, NS).await;
-            policy(
-                &engine,
-                &host,
-                SELECT,
-                Some(json!("read-only")),
-                Some(schema()),
-            )
-            .await;
+            policy(&engine, &host, SELECT, Some(schema())).await;
         }
         assert!(
             engine
@@ -473,18 +381,19 @@ async fn enqueue_rejects_before_queue_routing_and_preflight_never_allows_unresol
     let (selector, mut frames) = connect(&engine, NS).await;
     let (leaf, _) = connect(&engine, NS).await;
     enable_fx_delivery(&selector);
-    for (target, bound) in [
-        (SELECT, Some(json!("read-only"))),
-        ("flow::unbounded", None),
-    ] {
-        publish_fx(
-            &engine,
-            &selector,
-            &mut frames,
-            policy_message(target, bound, Some(schema())),
-        )
-        .await;
-    }
+    assign(
+        &engine,
+        &client,
+        "declared",
+        json!({"read":"all","connects":"all"}),
+    );
+    publish_fx(
+        &engine,
+        &selector,
+        &mut frames,
+        policy_message(SELECT, Some(schema())),
+    )
+    .await;
     register(
         &engine,
         &leaf,
@@ -515,20 +424,17 @@ async fn enqueue_rejects_before_queue_routing_and_preflight_never_allows_unresol
         .unwrap();
     let error = denied(&mut replies).await;
     let snapshot = engine.fx_graphs.snapshot(NS).unwrap();
-    let preview = engine.fx_check(
-        serde_json::from_value(json!({"calls":[
-            {"function_id":SELECT,"namespace":NS,"payload":{"cb":READ}},
-            {"function_id":SELECT,"namespace":NS,"payload":{"cb":WRITE}},
-            {"function_id":"flow::unbounded","namespace":NS,"payload":{"cb":"absent::function"}}
-        ]}))
-        .unwrap(),
-        None,
-    );
-    let preview = json!(preview);
-    assert_eq!(preview["decisions"][0]["allowed"], true);
-    assert_eq!(preview["decisions"][1]["error"], json!(error));
-    assert_eq!(preview["decisions"][2]["allowed"], false);
-    assert!(!preview.to_string().contains("absent::function"));
+    let scope = client.fx_scope.current.load_full().unwrap();
+    let path = crate::fx::context::FxPath::root(&scope);
+    let preview = |payload, path| {
+        engine
+            .preview_fx_route(None, None, Some(NS), SELECT, path, payload)
+            .map_err(|error| json!(error))
+    };
+    assert_eq!(preview(json!({"cb":READ}), Some(&path)), Ok(()));
+    assert_eq!(preview(json!({"cb":WRITE}), Some(&path)), Err(json!(error)));
+    let unresolved = preview(json!({"cb":"absent::function"}), None).unwrap_err();
+    assert!(!unresolved.to_string().contains("absent::function"));
     assert!(Arc::ptr_eq(
         &snapshot,
         &engine.fx_graphs.snapshot(NS).unwrap()
@@ -556,7 +462,7 @@ async fn unscoped_marked_calls_match_preview_without_evaluating_effects() {
         &engine,
         &selector,
         &mut frames,
-        policy_message(SELECT, None, Some(schema())),
+        policy_message(SELECT, Some(schema())),
     )
     .await;
     register(&engine, &leaf, WRITE, None).await;
@@ -607,7 +513,7 @@ async fn context_only_peer_loses_marked_delivery_but_can_serve_an_ordinary_repla
             .set(&[crate::protocol::FEATURE_FX_CONTEXT_V1.into()])
     );
     register(&engine, &peer, READ, effects(json!([]))).await;
-    policy(&engine, &peer, SELECT, None, Some(schema())).await;
+    policy(&engine, &peer, SELECT, Some(schema())).await;
     let request = invoke(SELECT, json!({"cb":READ}), None, None);
     engine.router_msg(&client, &request).await.unwrap();
     let error = denied(&mut replies).await;
@@ -633,7 +539,7 @@ async fn context_only_peer_loses_marked_delivery_but_can_serve_an_ordinary_repla
 }
 
 #[tokio::test]
-async fn marked_only_routes_enter_middleware_without_prechecking_its_input() {
+async fn marked_routes_enter_middleware_without_prechecking_its_input() {
     ensure_default_meter();
     let engine = Arc::new(Engine::new());
     EngineFunctionsWorker::create(engine.clone(), None)
@@ -641,11 +547,8 @@ async fn marked_only_routes_enter_middleware_without_prechecking_its_input() {
         .unwrap()
         .register_functions(engine.clone());
     let (tx, mut replies) = mpsc::channel(32);
-    let bounded = "flow::bounded";
     let mut session = super::super::session_with_hooks(None, None);
-    session
-        .namespaces
-        .insert(NS.into(), vec![SELECT.into(), bounded.into()]);
+    session.namespaces.insert(NS.into(), vec![SELECT.into()]);
     Arc::make_mut(&mut session.config).middleware_function_id = Some("flow::middleware".into());
     let caller = WorkerConnection::with_session(tx, session);
     engine.worker_registry.register_worker(caller.clone());
@@ -656,14 +559,7 @@ async fn marked_only_routes_enter_middleware_without_prechecking_its_input() {
         &engine,
         &selector,
         &mut frames,
-        policy_message(SELECT, None, Some(schema())),
-    )
-    .await;
-    publish_fx(
-        &engine,
-        &selector,
-        &mut frames,
-        policy_message(bounded, Some(json!("read-only")), None),
+        policy_message(SELECT, Some(schema())),
     )
     .await;
     let calls = Arc::new(AtomicUsize::new(0));
@@ -679,10 +575,7 @@ async fn marked_only_routes_enter_middleware_without_prechecking_its_input() {
     let payload = json!({"as_sent":true});
     let mut preview = call(FX_CHECK, None, None);
     if let Message::InvokeFunction { data, .. } = &mut preview {
-        *data = json!({"calls":[
-            {"function_id":SELECT, "namespace":NS, "payload":payload},
-            {"function_id":bounded, "namespace":NS}
-        ]});
+        *data = json!({"calls":[{"function_id":SELECT, "namespace":NS, "payload":payload}]});
     }
     engine.router_msg(&caller, &preview).await.unwrap();
     let Message::InvocationResult {
@@ -696,7 +589,6 @@ async fn marked_only_routes_enter_middleware_without_prechecking_its_input() {
         result["decisions"][0]["error"]["code"],
         "route_undetermined"
     );
-    assert_eq!(result["decisions"][1]["error"]["code"], "FX_DENIED");
     assert_eq!(calls.load(Ordering::Relaxed), 0);
 
     engine
@@ -713,11 +605,6 @@ async fn marked_only_routes_enter_middleware_without_prechecking_its_input() {
     assert_eq!(result["function_id"], SELECT);
     assert_eq!(result["namespace"], NS);
     assert_eq!(result["payload"], payload);
-    engine
-        .router_msg(&caller, &invoke(bounded, json!({}), None, None))
-        .await
-        .unwrap();
-    denied(&mut replies).await;
     assert_eq!(calls.load(Ordering::Relaxed), 1);
     assert!(frames.try_recv().is_err());
 
@@ -729,7 +616,6 @@ async fn marked_only_routes_enter_middleware_without_prechecking_its_input() {
         &mut frames,
         policy_message(
             "flow::middleware",
-            None,
             Some(
                 json!({"type":"object", "required":["function_id", "payload"], "properties":{
                     "function_id": marker,
@@ -743,7 +629,7 @@ async fn marked_only_routes_enter_middleware_without_prechecking_its_input() {
     if let Message::InvokeFunction { data, .. } = &mut preview {
         *data = json!({"calls":[
             {"function_id": SELECT, "namespace": NS, "payload": {}},
-            {"function_id": SELECT, "namespace": NS, "payload": {"cb": bounded}}
+            {"function_id": SELECT, "namespace": NS, "payload": {"cb": SELECT}}
         ]});
     }
     engine.router_msg(&caller, &preview).await.unwrap();
@@ -770,7 +656,7 @@ async fn marked_only_routes_enter_middleware_without_prechecking_its_input() {
     );
     assert!(frames.try_recv().is_err());
     engine
-        .router_msg(&caller, &invoke(SELECT, json!({"cb": bounded}), None, None))
+        .router_msg(&caller, &invoke(SELECT, json!({"cb": SELECT}), None, None))
         .await
         .unwrap();
     let (id, reference) = delivery(&mut frames, "flow::middleware", Some(middleware_id)).await;
@@ -795,6 +681,9 @@ async fn delayed_prefixed_delivery_keeps_the_accepted_publication() {
     let engine = Engine::new();
     let (first, _first_replies) = connect(&engine, ns).await;
     let (second, mut replies) = connect(&engine, ns).await;
+    for client in [&first, &second] {
+        assign(&engine, client, "declared", json!({"connects":"all"}));
+    }
     let (tx, mut socket) = mpsc::channel(16);
     let host = WorkerConnection::with_session(tx, session_with_prefix("tenant"));
     enable_fx_delivery(&host);
@@ -803,8 +692,8 @@ async fn delayed_prefixed_delivery_keeps_the_accepted_publication() {
     let mut held = Vec::new();
     for (key, client) in [("register_a", &first), ("register_b", &second)] {
         let mut attempt = fixture[key].clone();
-        // The vector describes identity; supply confirmed effects so this read-only
-        // bound really admits the engine call instead of refusing an unknown handler.
+        // The vector describes identity; supply confirmed effects so the tier of the
+        // caller really admits the engine call instead of refusing an unknown handler.
         attempt["effects"] = json!({"grade":"confirmed", "list":[]});
         let registration = serde_json::from_value(attempt.clone()).unwrap();
         engine.router_msg(&host, &registration).await.unwrap();
@@ -851,15 +740,8 @@ async fn only_the_exact_policy_free_replacement_can_run_before_publication() {
     let engine = Engine::new();
     let (client, mut replies) = connect(&engine, NS).await;
     let (owner, mut frames) = connect(&engine, NS).await;
-    policy(
-        &engine,
-        &owner,
-        "flow::unrelated",
-        Some(json!("read-only")),
-        None,
-    )
-    .await;
-    policy(&engine, &owner, SELECT, None, None).await;
+    policy(&engine, &owner, "flow::unrelated", Some(schema())).await;
+    policy(&engine, &owner, SELECT, None).await;
     let (tx, mut proxied_replies) = mpsc::channel(32);
     let mut session = super::super::session_with_hooks(None, None);
     session.namespaces.insert(NS.into(), vec![SELECT.into()]);
@@ -903,7 +785,7 @@ async fn only_the_exact_policy_free_replacement_can_run_before_publication() {
         let registration = tokio::task::spawn_blocking({
             let engine = engine.clone();
             let owner = owner.clone();
-            move || runtime.block_on(policy(&engine, &owner, SELECT, None, marked.then(schema)))
+            move || runtime.block_on(policy(&engine, &owner, SELECT, marked.then(schema)))
         });
         tokio::time::timeout(Duration::from_secs(10), visible)
             .await
@@ -912,8 +794,6 @@ async fn only_the_exact_policy_free_replacement_can_run_before_publication() {
         let new = engine.functions.get_handler(NS, SELECT).unwrap();
         assert!(!Arc::ptr_eq(&new, &old));
         assert!(engine.fx_graphs.route_evidence(NS, SELECT, &new).is_none());
-        assert_eq!(engine.middleware_refuses_fx_route(NS, SELECT, None), marked);
-        assert!(engine.middleware_refuses_fx_route(NS, SELECT, Some(&path)));
         assert!(
             engine
                 .fx_graphs
@@ -924,18 +804,14 @@ async fn only_the_exact_policy_free_replacement_can_run_before_publication() {
             .router_msg(&proxied, &invoke(SELECT, json!({}), None, None))
             .await
             .unwrap();
-        if marked {
-            denied(&mut proxied_replies).await;
-        } else {
-            let Message::InvocationResult {
-                result: Some(envelope),
-                ..
-            } = next_protocol_frame(&mut proxied_replies).await
-            else {
-                panic!("the proven policy-free handler must not block middleware");
-            };
-            assert_eq!(envelope["function_id"], SELECT);
-        }
+        let Message::InvocationResult {
+            result: Some(envelope),
+            ..
+        } = next_protocol_frame(&mut proxied_replies).await
+        else {
+            panic!("a caller with no limits must reach the middleware");
+        };
+        assert_eq!(envelope["function_id"], SELECT);
 
         let preview = preview_one(&engine, json!({}));
         assert_eq!(preview["allowed"], !marked);

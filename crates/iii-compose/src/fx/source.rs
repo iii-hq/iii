@@ -49,7 +49,7 @@ use sha2::{Digest, Sha256};
 
 use super::build::source_files;
 use super::clients::generated_package;
-use super::error::FxError;
+use super::error::{FxError, bad};
 use super::fixtures;
 use super::gate::{Gate, of_the_host, read_text};
 use super::includes::{Included, Refused, git_ignores, included, output, project_rule};
@@ -108,10 +108,6 @@ const CONFIG_FILES: [&str; 4] = [
     "rust-toolchain",
     "rust-toolchain.toml",
 ];
-
-fn bad(message: impl Into<String>) -> FxError {
-    FxError::bad(message)
-}
 
 pub(super) fn digest(bytes: &[u8]) -> String {
     format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
@@ -1422,34 +1418,14 @@ fn workspace_path<'a>(table: &'a toml::Table, name: &str) -> Option<&'a str> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::testing::Tree;
     use super::*;
 
-    struct Tree(tempfile::TempDir);
-
-    impl Tree {
-        fn new() -> Self {
-            Tree(tempfile::tempdir().expect("a temp folder"))
-        }
-
-        /// A project with a repository: a link and a `#[path]` can leave their package.
-        fn repository() -> Self {
-            let tree = Tree::new();
-            tree.write(".git/HEAD", "");
-            tree
-        }
-
-        fn path(&self, relative: &str) -> PathBuf {
-            fs::canonicalize(self.0.path())
-                .expect("canonical")
-                .join(relative)
-        }
-
-        fn write(&self, relative: &str, text: &str) -> &Self {
-            let path = self.path(relative);
-            fs::create_dir_all(path.parent().expect("a parent")).expect("mkdir");
-            fs::write(path, text).expect("write");
-            self
-        }
+    /// A project with a repository: a link and a `#[path]` can leave their package.
+    fn repository() -> Tree {
+        let tree = Tree::new();
+        tree.write(".git/HEAD", "");
+        tree
     }
 
     fn keys(source: &Obj) -> Vec<&str> {
@@ -1905,7 +1881,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_warning_of_the_scan_does_not_quote_the_manifest() {
-        let tree = Tree::repository();
+        let tree = repository();
         tree.write("w/main.py", "print(1)\n")
             .write("secret", "TOKEN: TOP-SECRET\n");
         std::os::unix::fs::symlink("../secret", tree.path("w/pyproject.toml")).expect("link");
@@ -1998,7 +1974,7 @@ mod tests {
     /// `interface.json` stale. It does not read one above the worker folder.
     #[test]
     fn the_settings_of_the_javascript_code_are_in_the_source() {
-        let tree = Tree::repository();
+        let tree = repository();
         tree.write("package.json", "{}")
             .write("tsconfig.json", "{}")
             .write("w/ui/src/page.ts", "export {}\n")
@@ -2265,7 +2241,7 @@ mod tests {
 
     #[test]
     fn the_build_closure_has_the_path_dependencies_of_each_member() {
-        let tree = Tree::repository();
+        let tree = repository();
         tree.write(
             "ws/Cargo.toml",
             "[workspace]\nmembers = [\"w\", \"other\", \"tools/*\", \"../far\"]\n\
@@ -2374,7 +2350,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_build_closure_reads_a_member_from_where_the_root_names_it() {
-        let tree = Tree::repository();
+        let tree = repository();
         let absolute = tree.path("absm");
         tree.write(
             "ws/Cargo.toml",
@@ -2427,7 +2403,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_link_to_a_file_is_a_file_in_its_canonical_folder() {
-        let tree = Tree::repository();
+        let tree = repository();
         tree.write("w/Cargo.toml", "[package]\nname = \"w\"\n")
             .write("w/src/main.rs", "fn main() {}\n")
             .write("shared/notes.md", "x");
@@ -2482,7 +2458,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_build_closure_follows_a_link_to_a_target_folder_only() {
-        let tree = Tree::repository();
+        let tree = repository();
         tree.write(
             "w/Cargo.toml",
             "[package]\nname = \"w\"\n[[bin]]\nname = \"tool\"\npath = \"tools/main.rs\"\n",
@@ -2533,7 +2509,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_build_closure_follows_a_target_link_of_a_member_in_the_root() {
-        let tree = Tree::repository();
+        let tree = repository();
         tree.write(
             "ws/Cargo.toml",
             "[workspace]\nmembers = [\"w\", \"other\"]\n",
@@ -2557,7 +2533,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_build_closure_follows_a_link_to_a_module_folder() {
-        let tree = Tree::repository();
+        let tree = repository();
         tree.write("w/Cargo.toml", "[package]\nname = \"w\"\n")
             .write("w/src/main.rs", "mod util;\nfn main() {}\n")
             .write(
@@ -2587,7 +2563,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_build_closure_has_the_links_on_the_way_to_a_path_module() {
-        let tree = Tree::repository();
+        let tree = repository();
         tree.write("w/Cargo.toml", "[package]\nname = \"w\"\n")
             .write(
                 "w/src/main.rs",
@@ -2750,7 +2726,7 @@ mod tests {
     /// As `voice` in iii-hq/workers: its code is of the project, and no registry has it.
     #[test]
     fn a_patched_path_crate_of_the_project_is_in_the_source_and_in_the_upload() {
-        let tree = Tree::repository();
+        let tree = repository();
         // Out of the repository: an ERROR, and not in the upload.
         let outside = tempfile::tempdir().expect("a folder");
         let place = fs::canonicalize(outside.path()).expect("canonical");
@@ -2820,7 +2796,7 @@ mod tests {
     /// `cargo vendor`: cargo compares the sum of the crate with the one of `Cargo.lock`.
     #[test]
     fn a_vendored_crate_that_the_lock_pins_is_no_error() {
-        let tree = Tree::repository();
+        let tree = repository();
         let krate = |name: &str, version: &str| {
             tree.write(
                 &format!("w/vendor/{name}/Cargo.toml"),
@@ -2863,7 +2839,7 @@ mod tests {
     /// `cc -MP` writes the headers of C code in a `.d` file too.
     #[test]
     fn the_advice_of_the_error_is_for_the_files_that_it_names() {
-        let tree = Tree::repository();
+        let tree = repository();
         tree.write("w/Cargo.toml", "[package]\nname = \"w\"\n")
             .write("w/src/main.rs", "")
             .write("w/a.md", "")

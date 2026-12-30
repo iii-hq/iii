@@ -6,7 +6,6 @@
 //! - `EffectName`: `worker:Type`, the place of a read, write or delete.
 //! - `Connection`: `worker:VARIABLE`, the connection a limit lists.
 //! - `Selector`: `worker` or `worker:Type`, one item of a limit's read, write or delete list.
-//! - `SessionId`: the id of an authenticated session, non-empty, without control characters.
 
 use std::{fmt, sync::Arc};
 
@@ -60,10 +59,6 @@ fn selector_ok(value: &str) -> bool {
     } else {
         name_ok(value)
     }
-}
-
-fn session_ok(value: &str) -> bool {
-    !value.is_empty() && !value.chars().any(char::is_control)
 }
 
 macro_rules! text_type {
@@ -140,12 +135,6 @@ text_type!(
     /// One item of a limit list: `worker` (every type of the worker) or `worker:Type`.
     Selector,
     selector_ok
-);
-
-text_type!(
-    /// The id of an authenticated session that carries its own limit.
-    SessionId,
-    session_ok
 );
 
 impl EffectName {

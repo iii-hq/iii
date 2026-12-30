@@ -41,6 +41,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use super::error::FxError;
 use super::fixtures::TYPES;
 use super::json::{Json, Obj, dumps, py_str};
+use super::lock;
 use super::run::{Case, Request};
 use super::take::{is_pointer, put};
 use super::target::known_keys;
@@ -785,9 +786,7 @@ impl Shared {
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        lock(&self.state)
     }
 
     /// The run of a new connection, and the signal of its end. None between two
@@ -905,10 +904,6 @@ impl Mocks {
             });
         }
         Ok(mocks)
-    }
-
-    pub fn listeners(&self) -> &[Listener] {
-        &self.listeners
     }
 
     /// With the `mocks` of the run.
@@ -1221,15 +1216,8 @@ async fn serve_tcp(mut stream: TcpStream, run: u64, destination: Destination, sh
 mod tests {
     use std::sync::mpsc;
 
+    use super::super::testing::{json, obj};
     use super::*;
-
-    fn json(text: &str) -> Json {
-        serde_json::from_str(text).expect("JSON")
-    }
-
-    fn obj(text: &str) -> Obj {
-        json(text).as_obj().cloned().expect("an object")
-    }
 
     fn case(mocks: &[&str]) -> Case {
         Case {
@@ -1726,7 +1714,7 @@ mod tests {
 
     fn port(mocks: &Mocks, host: &str) -> u16 {
         mocks
-            .listeners()
+            .listeners
             .iter()
             .find(|l| l.destination.host == host)
             .expect("a listener")
@@ -2167,7 +2155,7 @@ mod tests {
         let mocks = Mocks::start(destinations(&cases).expect("destinations"))
             .await
             .expect("listeners");
-        assert_eq!(mocks.listeners().len(), 2);
+        assert_eq!(mocks.listeners.len(), 2);
         assert!(mocks.forwards().is_empty(), "no run yet");
         mocks.give(&cases[0].mocks);
         assert_eq!(

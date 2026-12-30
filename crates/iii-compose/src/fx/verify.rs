@@ -53,14 +53,6 @@ impl Stale {
             _ => None,
         }
     }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Stale::Refuse => "refuse",
-            Stale::Warn => "warn",
-            Stale::Ignore => "ignore",
-        }
-    }
 }
 
 /// The unified diff from `old` (the file) to `new` (the bytes of the check),
@@ -196,9 +188,11 @@ mod tests {
 
     #[test]
     fn each_name_of_the_key_parses() {
-        for name in Stale::NAMES {
-            assert_eq!(Stale::parse(name).map(Stale::name), Some(name));
-        }
+        let parsed = Stale::NAMES.map(Stale::parse);
+        assert_eq!(
+            parsed,
+            [Stale::Refuse, Stale::Warn, Stale::Ignore].map(Some)
+        );
         assert_eq!(Stale::parse("Refuse"), None);
         assert_eq!(Stale::default(), Stale::Refuse);
     }

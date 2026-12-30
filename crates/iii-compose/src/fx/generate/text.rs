@@ -61,20 +61,57 @@ pub fn workers_of_header(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Whether a generated file cannot have `c` as it is, in a comment or in a
+/// string: it ends a line, or a compiler refuses it. Rust refuses the
+/// characters that change the direction of text; Go refuses a byte order mark.
+fn is_refused(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{2028}' | '\u{2029}' | '\u{feff}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        )
+}
+
+/// A text as a string literal in `quote`, with `escape` for a character that
+/// the file cannot have as it is ([`is_refused`]).
+pub fn string_literal(text: &str, quote: char, escape: impl Fn(char) -> String) -> String {
+    let mut out = String::from(quote);
+    for c in text.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c == '\\' || c == quote => out.extend(['\\', c]),
+            c if is_refused(c) => out.push_str(&escape(c)),
+            c => out.push(c),
+        }
+    }
+    out.push(quote);
+    out
+}
+
+/// The escape of JavaScript, Python and Go: `\u2028`.
+pub fn escape_u4(c: char) -> String {
+    format!("\\u{:04x}", c as u32)
+}
+
+/// The lines of a file, each with its end.
+pub fn joined(lines: &[String]) -> String {
+    let mut text = lines.join("\n");
+    text.push('\n');
+    text
+}
+
+pub fn lines_of(text: &str) -> Vec<String> {
+    text.lines().map(str::to_string).collect()
+}
+
 /// A text of a worker for a line comment of Rust, Python or Go: each
 /// character that ends the comment, or that the compiler refuses in a
-/// comment, is a space. Rust refuses the characters that change the
-/// direction of text; Go refuses a byte order mark.
+/// comment, is a space.
 pub fn comment_text(text: &str) -> String {
     text.chars()
-        .map(|c| {
-            let refused = c.is_control()
-                || matches!(
-                    c,
-                    '\u{2028}' | '\u{2029}' | '\u{feff}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-                );
-            if refused { ' ' } else { c }
-        })
+        .map(|c| if is_refused(c) { ' ' } else { c })
         .collect::<String>()
         .trim_end()
         .to_string()

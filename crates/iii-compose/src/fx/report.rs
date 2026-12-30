@@ -376,15 +376,8 @@ pub fn check_lines(errors: &[String], warnings: &[String]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::testing::obj;
     use super::*;
-
-    fn obj(text: &str) -> Obj {
-        serde_json::from_str::<Json>(text)
-            .expect("JSON")
-            .as_obj()
-            .cloned()
-            .expect("an object")
-    }
 
     #[test]
     fn an_effect_in_one_line_as_the_demo() {

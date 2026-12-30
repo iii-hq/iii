@@ -27,18 +27,12 @@ NAME, EFFECTIVE = CASE['submitted_id'], CASE['effective_id']
 POLICY_SCHEMA = {'request_format': {'type': 'string', 'x-iii-function-ref': True}}
 
 
-def sent(frame):
-    """A shared frame without the key that no SDK sends."""
-    return {k: v for k, v in frame.items() if k != 'bound'}
-
-
 @pytest.mark.parametrize(('model', 'frame'), [
     (RegisterFunctionMessage, CASE['register_a']), (FunctionRegisteredMessage, CASE['accepted_b']),
     (RegistrationRejectedMessage, CASE['rejected_a']), (InvokeFunctionMessage, CASE['deliveries_after_b'][0]['frame']),
     (InvokeFunctionMessage, CASE['ordinary_delivery']),
 ])
 def test_optional_publication_codec(model, frame):
-    frame = sent(frame)
     assert model.model_validate(frame).model_dump(by_alias=True, exclude_none=True) == frame
     bare = {k: v for k, v in frame.items() if k != PUB}
     assert model.model_validate(bare).model_dump(by_alias=True, exclude_none=True) == bare
@@ -52,7 +46,7 @@ def test_prefixed_publications_follow_the_fixture(engine_factory, connect, monke
     seen = []
 
     def publish(label):
-        expected = {**sent(CASE[f'register_{label}']), **POLICY_SCHEMA}
+        expected = {**CASE[f'register_{label}'], **POLICY_SCHEMA}
         with monkeypatch.context() as patch:
             patch.setattr('iii.iii.uuid', SimpleNamespace(uuid4=lambda: UUID(expected[PUB])))
             ref = client.register_function(NAME, lambda _: seen.append(label) or label, **POLICY_SCHEMA)

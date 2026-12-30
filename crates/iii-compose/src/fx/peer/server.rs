@@ -42,7 +42,7 @@ use crate::fx::mocks::{Destination, FunctionMocks, Mocks, Place};
 use crate::fx::refusals::{Act, Did, Refused, RefusedAction, no_token_text};
 use crate::fx::report::Progress;
 use crate::fx::run::{DbSeen, Flow};
-use crate::fx::service;
+use crate::fx::service::server::{LATE, in_use};
 use crate::fx::stack::{CallsReader, RecordedCall, Stack, Traffic, WORKER_UP, set_mocks};
 use crate::fx::vm::{Size, Vm};
 use crate::spawn::INTERFACE_ENV;
@@ -50,8 +50,7 @@ use crate::spawn::INTERFACE_ENV;
 pub const NO_JAIL: &str = "a `peer` of the `fixtures` of cases.json needs a VM: this check runs in \
 a jail. Run the check on a host with KVM or HVF.";
 
-/// The texts of `not_seen`, after the address of the peer: the same in each check.
-const LATE: &str = "was in use while no case ran (a heartbeat, a loop, or work after the answer)";
+/// A text of `not_seen`, after the address of the peer: the same in each check.
 const TOLD: &str = "called the worker in a case where the worker did not use it";
 
 /// A peer is quiet when its engine records nothing for this time.
@@ -237,7 +236,7 @@ impl Peers {
             }
             if traffic != Traffic::default() {
                 let told = (traffic.sent == 0).then_some(TOLD);
-                seen.peers.push(peer.in_use(told));
+                seen.peers.push(in_use(&peer.at, told));
             }
             let calls = std::mem::take(&mut peer.seen);
             self.used_of_run.extend(peer.of_run(&calls));
@@ -257,7 +256,7 @@ impl Peers {
             calls.extend(peer.between(&self.worker).await?);
             self.used_of_run.extend(peer.of_run(&calls));
             if peer.late {
-                late.push(peer.in_use(Some(LATE)));
+                late.push(in_use(&peer.at, [LATE]));
             }
         }
         Ok(late)
@@ -287,7 +286,7 @@ impl Peers {
         self.loud.iter().map(|at| Act {
             did: Did::NotQuiet,
             worker: self.worker.clone(),
-            function_id: shown(at),
+            function_id: at.to_string(),
             during: None,
             after: None,
         })
@@ -309,7 +308,7 @@ impl Peers {
             if peer.calls.is_gone(&peer.name) {
                 out.push(format!(
                     "the peer {} stopped while the cases ran: the cases after that had no other end.",
-                    shown(&peer.at)
+                    peer.at
                 ));
             }
         }
@@ -375,18 +374,6 @@ impl Peer {
             port: self.at.port,
             action: "forwarded".into(),
             count: 1,
-        }
-    }
-
-    /// A peer has no tables: for the grades it is a service.
-    fn in_use(&self, unclear: Option<&str>) -> DbSeen {
-        DbSeen {
-            engine: service::TYPE.into(),
-            host: self.at.host.clone(),
-            port: self.at.port,
-            complete: unclear.is_none(),
-            unexplained: unclear.into_iter().map(String::from).collect(),
-            ..DbSeen::default()
         }
     }
 
@@ -533,13 +520,9 @@ fn env_of(url: String, name: &str, given: &[(String, String)]) -> Vec<(String, S
     env
 }
 
-fn shown(at: &Destination) -> String {
-    format!("{}:{}", at.host, at.port)
-}
-
 /// `error`, of a peer: the log of the check is of another engine.
 fn of_peer(at: &Destination, error: FxError) -> FxError {
-    let of = |message: String| format!("the `peer` fixture {}: {message}", shown(at));
+    let of = |message: String| format!("the `peer` fixture {at}: {message}");
     match error {
         FxError::EngineFailed { message, .. } => FxError::EngineFailed {
             message: of(message),
@@ -571,7 +554,6 @@ fn of_peer(at: &Destination, error: FxError) -> FxError {
 
 /// What the engine of the peer at `at` refused to `worker`.
 fn refusal(at: &Destination, worker: &str, refused: &Refused) -> String {
-    let at = shown(at);
     if refused.action == RefusedAction::Connect {
         return format!("the engine of the peer {at}: {}", no_token_text());
     }

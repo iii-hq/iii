@@ -749,18 +749,14 @@ mod tests {
     use iii_fx_scan::Risk;
     use indexmap::IndexMap;
 
-    use super::super::json::{Json, Obj};
+    use super::super::json::Json;
     use super::super::judge::{Scanned, project_of};
     use super::super::run::{DbSeen, Second};
+    use super::super::testing::obj;
     use super::*;
 
     const A: &str = "w::a";
     const B: &str = "w::b";
-
-    fn obj(text: &str) -> Obj {
-        let json: Json = serde_json::from_str(text).expect("JSON");
-        json.as_obj().expect("an object").clone()
-    }
 
     fn found(line: usize, effect: &str, functions: &[&str]) -> Found {
         Found {

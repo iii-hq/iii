@@ -958,11 +958,8 @@ pub fn public(effect: &Obj) -> Obj {
 
 #[cfg(test)]
 mod tests {
+    use super::super::testing::json;
     use super::*;
-
-    fn json(text: &str) -> Json {
-        serde_json::from_str(text).expect("JSON")
-    }
 
     fn found(effect: &str) -> Found {
         Found {

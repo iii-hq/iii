@@ -43,18 +43,18 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use iii_sdk::RegisterFunction;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::clients::library_path;
-use super::error::FxError;
+use super::error::{FxError, bad};
 use super::json::Json;
 use super::target::{self, read_manifest};
-use super::{Place, place_of, write_new};
+use super::{Place, lock, place_of, write_new};
 use crate::config::{ComposeFile, WorkerSource};
 use crate::daemon::Daemon;
+use crate::remote::schema_for_value;
 use select::{Interface, Selection, shown};
 use text::MARK;
 
@@ -160,14 +160,21 @@ pub trait Writer {
     fn worker_files(&self, interface: &Interface) -> Result<(Vec<File>, Exports), FxError>;
 
     /// The names that the files of a worker that the call keeps give, as the
-    /// files on the disk have them: the call does not make them again.
+    /// files on the disk have them: the call does not make them again. Here:
+    /// the module of each file ([`Self::module_of`]).
     fn kept_exports(
         &self,
-        folder: &Path,
-        worker: &str,
+        _folder: &Path,
+        _worker: &str,
         files: &[String],
-        shown_file: &dyn Fn(&str) -> String,
-    ) -> Result<Exports, FxError>;
+        _shown_file: &dyn Fn(&str) -> String,
+    ) -> Result<Exports, FxError> {
+        let modules = files.iter().filter_map(|file| self.module_of(file));
+        Ok(Exports {
+            calls: modules.map(|module| vec![module]).collect(),
+            types: Vec::new(),
+        })
+    }
 
     /// The first name of the calls of a file that more than one worker can
     /// give: `src/cron.rs` is `cron`. None: a file is of one worker.
@@ -219,10 +226,6 @@ fn writer_of(target: &str) -> Option<Box<dyn Writer>> {
         "go" => Box::new(go::Go),
         _ => return None,
     })
-}
-
-fn bad(message: impl Into<String>) -> FxError {
-    FxError::bad(message)
 }
 
 /// The library of a request: it writes the files of the target, and removes
@@ -968,24 +971,15 @@ static GENERATING: Mutex<()> = Mutex::new(());
 
 /// Registers `fx::generate` on the daemon's engine.
 pub fn register(daemon: &Arc<Daemon>) {
-    let shared = Arc::clone(daemon);
-    let mut registration = RegisterFunction::new_async(move |input: Value| {
-        let daemon = Arc::clone(&shared);
-        let request = super::decode_request::<GenerateRequest>(FUNCTION_ID, input);
-        async move { handle(daemon, request?).await }
-    })
-    .description(DESCRIPTION)
-    .metadata(json!({ "default_timeout_ms": 60_000, "idempotent": true }));
-    if let Some(schema) = crate::remote::schema_for_value::<GenerateRequest>() {
-        registration = registration.request_format(schema);
-    }
-    if let Some(schema) = crate::remote::schema_for_value::<GenerateResult>() {
-        registration = registration.response_format(schema);
-    }
-    daemon
-        .engine()
-        .client()
-        .register_function(FUNCTION_ID, registration);
+    super::register_function(
+        daemon,
+        FUNCTION_ID,
+        DESCRIPTION,
+        json!({ "default_timeout_ms": 60_000, "idempotent": true }),
+        schema_for_value::<GenerateRequest>(),
+        schema_for_value::<GenerateResult>(),
+        handle,
+    );
 }
 
 async fn handle(daemon: Arc<Daemon>, request: GenerateRequest) -> Result<Value, iii_sdk::Error> {
@@ -993,7 +987,7 @@ async fn handle(daemon: Arc<Daemon>, request: GenerateRequest) -> Result<Value, 
         .await
         .map_err(|error| error.to_remote())?;
     let result = tokio::task::spawn_blocking(move || {
-        let _one = GENERATING.lock().unwrap_or_else(|p| p.into_inner());
+        let _one = lock(&GENERATING);
         generate(&request, &place)
     })
     .await

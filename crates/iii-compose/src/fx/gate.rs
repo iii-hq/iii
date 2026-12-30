@@ -43,8 +43,8 @@
 //! passed [`worker_folder`].
 //!
 //! No constructor takes a `String` or a `Vec<u8>`, which can be the text of a host file. One host
-//! file, and not an archive, is [`Checked::payload`]. The [`Sql`] of a fixture is read before its
-//! VM starts, and only [`Checked::sql`] makes one.
+//! file, and not an archive, is [`Checked::fixture`], then [`Payload::fixture`]. The [`Sql`] of a
+//! fixture is read before its VM starts, and only [`Checked::sql`] makes one.
 //!
 //! Known limits: a path dependency of Rust and a local module of Go can be out of the
 //! repository, because the manifest names them as code. A hard link is a file as any other.
@@ -342,13 +342,6 @@ pub struct Checked {
 }
 
 impl Checked {
-    /// The file as one file of a VM.
-    pub fn payload(self) -> io::Result<Payload> {
-        let mut bytes = Vec::new();
-        self.exact().read_to_end(&mut bytes)?;
-        Ok(Payload(Body::Bytes(bytes)))
-    }
-
     /// The file as the SQL of a fixture: UTF-8, with no NUL byte.
     pub fn sql(self) -> Result<Sql, String> {
         let mut bytes = Vec::new();
@@ -1231,7 +1224,7 @@ mod tests {
         assert!(gate.open(&sql).is_err(), "not passed yet");
         gate.pass(&tree.at("w"), &sql).expect("passed");
         let file = gate.open(&sql).expect("open");
-        assert_eq!(file.payload().expect("payload").bytes(), b"SQL");
+        assert_eq!(file.sql().expect("SQL").text(), "SQL");
         gate.pass(&tree.at("w"), &tree.at("w/out.sql"))
             .expect_err("out");
         assert!(gate.open(&tree.at("w/out.sql")).is_err());

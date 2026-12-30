@@ -2039,19 +2039,16 @@ impl ObserverRegistry {
                     describe_streams(&mut payload);
                 }
                 let body = middleware.input(&observer.target, payload, &None);
-                let fx_path = match self.check_fx_middleware(deps, middleware, &body) {
-                    Ok(path) => path,
-                    Err(error) => {
-                        tracing::debug!(observer_id = %observer.id, reason = %error.message, "activation denied by FX policy");
-                        count_failure(observer, failure_reasons::FX_DENIED);
-                        return;
-                    }
-                };
+                if let Err(error) = self.check_fx_middleware(deps, middleware, &body) {
+                    tracing::debug!(observer_id = %observer.id, reason = %error.message, "activation denied by FX policy");
+                    count_failure(observer, failure_reasons::FX_DENIED);
+                    return;
+                }
                 let dispatch = Dispatch::Value {
                     handler: middleware.handler.clone(),
                     body,
                 };
-                (&middleware.key, dispatch, fx_path, None)
+                (&middleware.key, dispatch, None, None)
             }
             (None, Some(encoded)) => {
                 let dispatch = Dispatch::Encoded {
@@ -6092,23 +6089,19 @@ mod tests {
 
     #[test]
     fn raw_fx_projection_refuses_incomplete_shapes_at_its_limit() {
-        let policy = crate::fx::function_policy::FunctionPolicy::compile(
+        let plan = crate::fx::function_policy::ReferencePlan::of_registration(
             "test::target",
-            None,
             Some(&json!({"properties": {
                 "optional": {"type":"string", "x-iii-function-ref":true}
             }})),
-            None,
-            false,
         )
         .unwrap()
         .unwrap();
-        let plan = policy.references.as_ref().unwrap();
         let input = r#"{"unused":[{"x":"ignored"}],"optional":"test::call"}"#;
         for (scan, shape) in [(input.len() - 1, 200), (1024, 128)] {
             let mut budget = super::ProjectionBudget { scan, shape };
             let raw = super::PayloadText::new(Arc::from(input));
-            assert!(raw.fx_shape(&mut budget, plan, 0, true).is_err());
+            assert!(raw.fx_shape(&mut budget, &plan, 0, true).is_err());
         }
         let mut budget = super::ProjectionBudget {
             scan: 1024,
@@ -6116,7 +6109,7 @@ mod tests {
         };
         assert_eq!(
             super::PayloadText::new(Arc::from(input))
-                .fx_shape(&mut budget, plan, 0, true)
+                .fx_shape(&mut budget, &plan, 0, true)
                 .unwrap(),
             json!({"optional":"test::call"})
         );
@@ -6161,7 +6154,8 @@ mod tests {
         // Remove the hosted registration before its remote replacement can claim the id.
         engine.functions.remove(DEFAULT_NAMESPACE, "test::dst");
         let registration = serde_json::from_value(json!({
-            "type":"registerfunction", "id":"test::dst", "bound":"read-only"
+            "type":"registerfunction", "id":"test::dst",
+            "request_format":{"type":"string", "x-iii-function-ref":true}
         }))
         .unwrap();
         let (replacement, mut frames) = test_support::worker(&engine);
@@ -6215,12 +6209,9 @@ mod tests {
             panic!("expected text")
         };
         assert!(raw.index.get().is_none());
-        let policy = crate::fx::function_policy::FunctionPolicy::compile(
+        let plan = crate::fx::function_policy::ReferencePlan::of_registration(
             "test::target",
-            None,
             Some(&json!({"properties":{"n":{"type":"string","x-iii-function-ref":true}}})),
-            None,
-            false,
         )
         .unwrap()
         .unwrap();
@@ -6228,12 +6219,7 @@ mod tests {
             scan: raw.text.len(),
             shape: 256,
         };
-        let shape = raw.fx_shape(
-            &mut projection,
-            policy.references.as_ref().unwrap(),
-            0,
-            true,
-        );
+        let shape = raw.fx_shape(&mut projection, &plan, 0, true);
         assert_eq!(shape.unwrap(), json!({"n":null}));
         assert!(matches!(raw.index.get(), Some(Ok(_))));
         assert!(budget.charge(&kept));

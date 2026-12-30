@@ -14,40 +14,27 @@
 //! language. The tests that call the SDK test engine need
 //! `III_FX_ENGINE_URL` too (`ws://127.0.0.1:49199`).
 
+mod generate_fixture;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use iii_compose::fx::Place;
 use iii_compose::fx::error::FxError;
 use iii_compose::fx::generate::python::sdk_requirement;
 use iii_compose::fx::generate::sdk::{Published, published, tree_version};
 use iii_compose::fx::generate::{GenerateRequest, GenerateResult, Install, generate};
 
-/// The fixture workers, and the language of each one (`None`: a package).
-const WORKERS: [(&str, Option<&str>); 6] = [
-    ("audit", Some("python")),
-    ("http", None),
-    ("notes", Some("rust")),
-    ("orders", Some("typescript")),
-    ("state", Some("rust")),
-    ("stock", Some("go")),
-];
+use generate_fixture::{
+    all, cargo_toml, files, fixtures, go_mod, names, place, project, request, small_project,
+};
 
 const TARGETS: [&str; 3] = ["rust", "python", "go"];
-
-/// The iii-sdk of the Rust workers of the project, and the Go SDK of its Go worker.
-const RUST_SDK: &str = "iii-sdk = \"=0.28.0-alpha.4\"\n";
-const GO_SDK: &str = "v0.28.0-alpha.4";
 
 /// The golden files have this in place of the iii-sdk of the Python library:
 /// the version of this tree, which each release changes. The Rust and Go SDKs
 /// above come from the fixture workers, not from the tree.
 const SDK: &str = "{SDK}";
-
-fn fixtures() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fx")
-}
 
 fn tree() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -61,129 +48,12 @@ fn library(root: &Path, target: &str) -> PathBuf {
     root.join("worker-clients").join(target)
 }
 
-fn cargo_toml(dependency: &str) -> String {
-    format!(
-        "[package]\nname = \"w\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[dependencies]\n{dependency}"
-    )
-}
-
-fn go_mod(version: &str) -> String {
-    format!(
-        "module stock\n\ngo 1.26.0\n\nrequire github.com/iii-hq/iii/sdk/packages/go/iii {version}\n"
-    )
-}
-
-/// A project of the six fixtures: the compose file, and a folder for each
-/// worker with `iii.worker.yaml`, `interface.json`, and the SDK of its language.
-fn project() -> tempfile::TempDir {
-    let root = tempfile::tempdir().expect("a temp folder");
-    let mut compose = String::from("containers:\n");
-    for (name, language) in WORKERS {
-        let folder = match language {
-            Some(language) => {
-                compose.push_str(&format!("  {name}:\n    worker: path://workers/{name}\n"));
-                let folder = root.path().join("workers").join(name);
-                fs::create_dir_all(&folder).expect("folder");
-                fs::write(
-                    folder.join("iii.worker.yaml"),
-                    format!("name: {name}\nlanguage: {language}\n"),
-                )
-                .expect("manifest");
-                match language {
-                    "rust" => fs::write(folder.join("Cargo.toml"), cargo_toml(RUST_SDK)),
-                    "go" => fs::write(folder.join("go.mod"), go_mod(GO_SDK)),
-                    _ => Ok(()),
-                }
-                .expect("the SDK");
-                folder
-            }
-            None => {
-                compose.push_str(&format!(
-                    "  {name}:\n    worker: package://{name}\n    version: 0.23.6\n"
-                ));
-                let folder = root.path().join(".iii/workers").join(name);
-                fs::create_dir_all(&folder).expect("folder");
-                folder
-            }
-        };
-        fs::copy(
-            fixtures().join(name).join("interface.json"),
-            folder.join("interface.json"),
-        )
-        .expect("interface");
-    }
-    fs::write(root.path().join("worker-compose.yaml"), compose).expect("compose");
-    root
-}
-
-/// A project in `root`: each worker, of `language`, with an interface of
-/// these function ids.
-fn small_project(root: &Path, language: &str, workers: &[(&str, &[&str])]) -> PathBuf {
-    let mut compose = String::from("containers:\n");
-    for (name, ids) in workers {
-        compose.push_str(&format!("  {name}:\n    worker: path://workers/{name}\n"));
-        let folder = root.join("workers").join(name);
-        fs::create_dir_all(&folder).expect("folder");
-        fs::write(
-            folder.join("iii.worker.yaml"),
-            format!("name: {name}\nlanguage: {language}\n"),
-        )
-        .expect("manifest");
-        let functions: Vec<serde_json::Value> = ids
-            .iter()
-            .map(|id| serde_json::json!({ "id": id }))
-            .collect();
-        fs::write(
-            folder.join("interface.json"),
-            serde_json::json!({ "functions": functions }).to_string(),
-        )
-        .expect("interface");
-    }
-    fs::write(root.join("worker-compose.yaml"), compose).expect("compose");
-    root.to_path_buf()
-}
-
-fn place(root: &Path) -> Place {
-    Place {
-        compose: Some(root.join("worker-compose.yaml")),
-        working: root.to_path_buf(),
-    }
-}
-
-fn request(target: &str, workers: &[&str]) -> GenerateRequest {
-    GenerateRequest {
-        file: None,
-        target: target.into(),
-        workers: workers.iter().map(|w| w.to_string()).collect(),
-        ..GenerateRequest::default()
-    }
-}
-
 fn run(root: &Path, target: &str, workers: &[&str]) -> GenerateResult {
     generate(&request(target, workers), &place(root)).expect("generated")
 }
 
 fn run_err(root: &Path, target: &str, workers: &[&str]) -> FxError {
     generate(&request(target, workers), &place(root)).expect_err("an error")
-}
-
-/// The files under a folder, by path with `/`, with their text.
-fn files(folder: &Path) -> Vec<(String, String)> {
-    fn walk(folder: &Path, prefix: &str, out: &mut Vec<(String, String)>) {
-        for entry in fs::read_dir(folder).expect("read the folder") {
-            let entry = entry.expect("entry");
-            let name = format!("{prefix}{}", entry.file_name().to_string_lossy());
-            if entry.file_type().expect("type").is_dir() {
-                walk(&entry.path(), &format!("{name}/"), out);
-            } else {
-                out.push((name, fs::read_to_string(entry.path()).expect("read")));
-            }
-        }
-    }
-    let mut out = Vec::new();
-    walk(folder, "", &mut out);
-    out.sort();
-    out
 }
 
 /// The files of a library, with the iii-sdk of the Python library of this
@@ -197,14 +67,6 @@ fn versionless(folder: &Path) -> Vec<(String, String)> {
         .into_iter()
         .map(|(name, text)| (name, text.replace(&from, &to)))
         .collect()
-}
-
-fn names(folder: &Path) -> Vec<String> {
-    files(folder).into_iter().map(|(name, _)| name).collect()
-}
-
-fn all() -> Vec<&'static str> {
-    WORKERS.iter().map(|(name, _)| *name).collect()
 }
 
 #[test]
@@ -290,7 +152,8 @@ fn each_target_names_the_install_of_its_workers() {
 #[test]
 fn a_linked_library_installs_through_its_link_in_each_target() {
     use iii_compose::config::ComposeFile;
-    use iii_compose::fx::clients::{guest_path, guest_place, library_of};
+    use iii_compose::fx::clients::{guest_path_in, guest_place, library_of};
+    use iii_compose::fx::vm::WORK;
     let targets = [
         ("javascript", "typescript", "npm install "),
         ("rust", "rust", "cargo add --path "),
@@ -324,8 +187,11 @@ fn a_linked_library_installs_through_its_link_in_each_target() {
             )
             .expect("interface");
             match language {
-                "rust" => fs::write(folder.join("Cargo.toml"), cargo_toml(RUST_SDK)),
-                "go" => fs::write(folder.join("go.mod"), go_mod(GO_SDK)),
+                "rust" => fs::write(
+                    folder.join("Cargo.toml"),
+                    cargo_toml(generate_fixture::RUST_SDK),
+                ),
+                "go" => fs::write(folder.join("go.mod"), go_mod(generate_fixture::GO_SDK)),
                 _ => Ok(()),
             }
             .expect("the SDK");
@@ -366,7 +232,7 @@ fn a_linked_library_installs_through_its_link_in_each_target() {
             let path = line.expect("an install").command.rsplit(['=', ' ']).next();
             let place = format!("{}/{target}", guest_place(&library, folder));
             assert_eq!(
-                guest_path(path.expect("a path")),
+                guest_path_in(WORK, path.expect("a path")),
                 Some(place),
                 "{target} {name}"
             );

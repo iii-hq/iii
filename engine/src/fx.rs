@@ -55,14 +55,6 @@ impl From<Grade> for EarnedGrade {
     }
 }
 
-impl Grade {
-    /// The grade that counts: this grade, at most `ceiling`. No ceiling
-    /// keeps this grade.
-    pub fn under(self, ceiling: Option<Grade>) -> Grade {
-        ceiling.map_or(self, |ceiling| self.min(ceiling))
-    }
-}
-
 /// The optional `fx` of `engine::workers::register`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -105,7 +97,7 @@ impl WorkerFx {
             .and_then(|name| Name::new(name).ok())
             .map_or_else(|| Name::new(worker_id), Ok)
             .map_err(|error| error.to_string())?;
-        ScopeLimit::new(Origin::Worker(name), tiers.clone())
+        ScopeLimit::new(Origin { worker: name }, tiers.clone())
             .map(Some)
             .map_err(|error| error.to_string())
     }
@@ -366,24 +358,6 @@ mod tests {
             FunctionEffects::parse(&json!({ "list": [], "grade": "self-declared" })).unwrap();
         assert_eq!(effects.grade, Grade::SelfDeclared);
         assert!(FunctionEffects::parse(&json!({ "list": [], "grade": "self_declared" })).is_err());
-    }
-
-    #[test]
-    fn the_grade_that_counts_is_the_lower_of_the_file_and_the_ceiling() {
-        use Grade::*;
-        let cases = [
-            (Confirmed, None, Confirmed),
-            (Confirmed, Some(Confirmed), Confirmed),
-            (Confirmed, Some(SelfDeclared), SelfDeclared),
-            (Declared, Some(SelfDeclared), SelfDeclared),
-            (SelfDeclared, Some(Confirmed), SelfDeclared),
-            (Unknown, Some(Confirmed), Unknown),
-            (Unknown, Some(SelfDeclared), Unknown),
-            (Declared, Some(Unknown), Unknown),
-        ];
-        for (file, ceiling, counts) in cases {
-            assert_eq!(file.under(ceiling), counts, "{file:?} under {ceiling:?}");
-        }
     }
 
     #[test]

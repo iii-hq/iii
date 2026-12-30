@@ -37,10 +37,10 @@ struct Fixture {
 
 impl Fixture {
     async fn new(target_features: &[&str]) -> Self {
-        Self::with_policy(target_features, false).await
+        Self::with_references(target_features, false).await
     }
 
-    async fn with_policy(target_features: &[&str], with_policy: bool) -> Self {
+    async fn with_references(target_features: &[&str], marked: bool) -> Self {
         let engine = Arc::new(Engine::new());
         let (creator, _creator_rx) = test_support::worker(&engine);
         let (host, mut host_rx) = test_support::worker_with(&engine, test_support::CURRENT_SDK);
@@ -66,11 +66,10 @@ impl Fixture {
                 "type": "registerfunction", "id": id,
                 "effects": {"grade": "confirmed", "list": []}
             });
-            if id == TARGET && with_policy {
-                frame["bound"] = json!("read-only");
-                let marked = json!({"type":"string","x-iii-function-ref":true});
+            if id == TARGET && marked {
+                let reference = json!({"type":"string","x-iii-function-ref":true});
                 frame["request_format"] = json!({"type":"object", "required":["input"], "properties": {
-                    "input":{"type":"object","properties":{"cb":marked},"required":["cb"]}
+                    "input":{"type":"object","properties":{"cb":reference},"required":["cb"]}
                 }});
             }
             let msg = serde_json::from_value(frame).unwrap();
@@ -82,10 +81,10 @@ impl Fixture {
             }
         }
         let mut request = test_support::request(OBSERVER, SOURCE, TARGET, None);
-        if with_policy {
+        if marked {
             request.source.capture = Some(vec![crate::protocol::Capture::Input]);
         }
-        request.source.raw_input = !with_policy;
+        request.source.raw_input = !marked;
         engine.observers.observe(&engine, &creator, request).await;
         let ack = tokio::time::timeout(WAIT, async {
             loop {
@@ -264,8 +263,8 @@ fn reply(function_id: &str, invocation_id: Uuid, error: Option<ErrorBody>) -> Me
 }
 
 #[tokio::test]
-async fn bound_observer_uses_projected_and_explicit_inputs() {
-    let mut fixture = Fixture::with_policy(test_support::FX_DELIVERY, true).await;
+async fn marked_references_use_projected_and_explicit_inputs() {
+    let mut fixture = Fixture::with_references(test_support::FX_DELIVERY, true).await;
     fixture.trigger(json!({"cb":"missing::reference"})).await;
     tokio::time::timeout(WAIT, async {
         let observer = fixture.engine.observers.get(OBSERVER).unwrap();

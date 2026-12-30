@@ -27,5 +27,5 @@ pub use error::PolicyError;
 pub use evaluate::{Denial, GradeSource, Reason, evaluate};
 pub use grade::{EarnedGrade, PolicyGrade, run_grade};
 pub use limit::{Grant, Level, Limit, NamedTier};
-pub use names::{Connection, EffectName, FunctionId, Name, Selector, SessionId};
+pub use names::{Connection, EffectName, FunctionId, Name, Selector};
 pub use scope::{Origin, ScopeLimit};

@@ -71,19 +71,26 @@ async fn next(rx: &mut mpsc::Receiver<Outbound>) -> Message {
         .unwrap()
 }
 
-fn registration(key: &str, list: Value, bound_schema: Option<Value>) -> Message {
-    let mut frame =
+fn registration(key: &str, list: Value) -> Message {
+    let frame =
         json!({"type":"registerfunction", "id":key, "effects":{"grade":"confirmed", "list":list}});
-    if let Some(schema) = bound_schema {
-        frame["bound"] = json!("read-only");
-        frame["request_format"] = schema;
-    }
     serde_json::from_value(frame).unwrap()
+}
+
+/// A function without effects, with one marked reference.
+fn marked(key: &str) -> Message {
+    let mut frame = registration(key, json!([]));
+    if let Message::RegisterFunction { request_format, .. } = &mut frame {
+        *request_format = Some(json!({"type":"object", "properties":{
+            "ref":{"type":"string", "x-iii-function-ref":true}
+        }}));
+    }
+    frame
 }
 
 async fn register(engine: &Engine, worker: &WorkerConnection, key: &str, effects: Value) {
     engine
-        .router_msg(worker, &registration(key, effects, None))
+        .router_msg(worker, &registration(key, effects))
         .await
         .unwrap();
 }
@@ -194,6 +201,26 @@ async fn missing_target_is_pending_then_an_allowed_target_delivers() {
     assert_eq!(test_support::next(&mut sink).await["worker_id"], "test");
 }
 
+/// No worker has a tier here: the marked reference alone needs a publication.
+#[tokio::test]
+async fn a_later_target_with_a_marked_reference_and_no_publication_stays_pending() {
+    let engine = Arc::new(Engine::new());
+    let (creator, mut replies) = worker(&engine, "viewer", test_support::CAPTURE_ONLY);
+    let (target, _sink) = worker(&engine, "sink", test_support::CAPTURE_ONLY);
+    register_engine_event_sources(&engine);
+    observe(
+        &engine,
+        &creator,
+        &mut replies,
+        ON_WORKERS_CHANGED,
+        ObserverState::Pending,
+    )
+    .await;
+
+    engine.router_msg(&target, &marked(TARGET)).await.unwrap();
+    assert_fx_pending(&engine);
+}
+
 #[tokio::test]
 async fn a_later_denied_target_stays_pending_until_the_creator_can_call_it() {
     let engine = Arc::new(Engine::new());
@@ -214,11 +241,7 @@ async fn a_later_denied_target_stays_pending_until_the_creator_can_call_it() {
         &engine,
         &target,
         &mut sink,
-        registration(
-            TARGET,
-            json!([{"kind":"write", "name":"sink:events"}]),
-            None,
-        ),
+        registration(TARGET, json!([{"kind":"write", "name":"sink:events"}])),
     )
     .await;
     assert_fx_pending(&engine);
@@ -315,7 +338,7 @@ async fn a_late_transitive_target_dependency_activates_a_pending_observer() {
         &engine,
         &target,
         &mut sink,
-        registration(TARGET, json!([{"kind":"call", "function":MIDDLE}]), None),
+        registration(TARGET, json!([{"kind":"call", "function":MIDDLE}])),
     )
     .await;
     assert_fx_pending(&engine);
@@ -369,7 +392,7 @@ async fn an_engine_function_in_default_activates_a_pending_observer_of_another_n
         &engine,
         &target,
         &mut sink,
-        registration(TARGET, json!([{"kind":"call", "function":HOSTED}]), None),
+        registration(TARGET, json!([{"kind":"call", "function":HOSTED}])),
     )
     .await;
     assert_fx_pending(&engine);
@@ -394,46 +417,6 @@ async fn an_engine_function_in_default_activates_a_pending_observer_of_another_n
 }
 
 #[tokio::test]
-async fn a_target_bound_refreshes_when_a_dependency_arrives_without_any_creator_scope() {
-    const LEAF: &str = "dependency::leaf";
-    let engine = Arc::new(Engine::new());
-    let (creator, mut replies) = worker(&engine, "viewer", test_support::CAPTURE_ONLY);
-    let (target, mut sink) = worker(&engine, "sink", test_support::FX_DELIVERY);
-    let (dependency, _socket) = worker(&engine, "dependency", &[]);
-    register_engine_event_sources(&engine);
-    observe(
-        &engine,
-        &creator,
-        &mut replies,
-        ON_WORKERS_CHANGED,
-        ObserverState::Pending,
-    )
-    .await;
-
-    let publication = test_support::publish_fx(
-        &engine,
-        &target,
-        &mut sink,
-        registration(
-            TARGET,
-            json!([{"kind":"call", "function":LEAF}]),
-            Some(Value::Null),
-        ),
-    )
-    .await;
-    assert!(!engine.worker_registry.has_fx_scope());
-    assert_fx_pending(&engine);
-    next_fx_denial(&mut replies).await;
-
-    register(&engine, &dependency, LEAF, json!([])).await;
-    assert_state(&engine, ObserverState::Active);
-    emit(&engine, ON_WORKERS_CHANGED);
-    assert!(matches!(next(&mut sink).await, Message::InvokeFunction {
-        function_id, fx_context: Some(_), publication_id, ..
-    } if function_id == TARGET && publication_id == Some(publication)));
-}
-
-#[tokio::test]
 async fn raising_only_the_target_workers_ceiling_rechecks_other_workers_observers() {
     let engine = Arc::new(Engine::new());
     let (_creator, mut replies) = observe_missing_target(&engine, None).await;
@@ -449,13 +432,9 @@ async fn raising_only_the_target_workers_ceiling_rechecks_other_workers_observer
         );
     };
     set_ceiling(Grade::Unknown);
-    let publication = test_support::publish_fx(
-        &engine,
-        &target,
-        &mut sink,
-        registration(TARGET, json!([]), None),
-    )
-    .await;
+    let publication =
+        test_support::publish_fx(&engine, &target, &mut sink, registration(TARGET, json!([])))
+            .await;
     assert_fx_pending(&engine);
     next_fx_denial(&mut replies).await;
 
@@ -792,23 +771,18 @@ async fn queued_remote_activation_checks_marked_fields_and_ships_the_original_js
     let (target, mut sink) = worker(&engine, "sink", test_support::FX_DELIVERY);
     let _leaf = test_support::capture(&engine, LEAF);
     register(&engine, &source, SOURCE, json!([])).await;
-    let publication = test_support::publish_fx(
-        &engine,
-        &target,
-        &mut sink,
-        registration(
-            TARGET,
-            json!([]),
-            Some(json!({
-                "type":"object", "required":["cfg"], "properties":{
-                    "cfg":{"type":"object", "required":["cb"], "properties":{
-                        "cb":{"type":"string", "x-iii-function-ref":true}
-                    }}
-                }
-            })),
-        ),
-    )
-    .await;
+    let mut message = registration(TARGET, json!([]));
+    if let Message::RegisterFunction { request_format, .. } = &mut message {
+        *request_format = Some(json!({
+            "type":"object", "required":["cfg"], "properties":{
+                "cfg":{"type":"object", "required":["cb"], "properties":{
+                    "cb":{"type":"string", "x-iii-function-ref":true}
+                }}
+            }
+        }));
+    }
+    let publication = test_support::publish_fx(&engine, &target, &mut sink, message).await;
+    tier(&engine, &creator, json!("all"));
     observe(
         &engine,
         &creator,
@@ -913,10 +887,7 @@ async fn a_missing_ordinary_target_remains_unavailable_when_fx_is_enabled_elsewh
     register(&engine, &source, SOURCE, json!([])).await;
     let _sink = test_support::capture(&engine, TARGET);
     engine
-        .router_msg(
-            &source,
-            &registration("test::unrelated", json!([]), Some(Value::Null)),
-        )
+        .router_msg(&source, &marked("test::unrelated"))
         .await
         .unwrap();
     observe(
@@ -976,7 +947,7 @@ async fn an_observer_of_the_queue_provider_checks_the_function_of_the_job() {
     let (queue, mut jobs) = worker(&engine, "queue", test_support::FX_DELIVERY);
     register(&engine, &source, SOURCE, json!([])).await;
     let effect = |kind: &str, name: &str| json!([{"kind":kind,"name":name}]);
-    let mut each = registration("orders::each", json!([]), None);
+    let mut each = registration("orders::each", json!([]));
     if let Message::RegisterFunction { request_format, .. } = &mut each {
         *request_format = Some(json!({"type":"object","properties":{
             "cb":{"type":"string","x-iii-function-ref":true}
@@ -984,13 +955,13 @@ async fn an_observer_of_the_queue_provider_checks_the_function_of_the_job() {
     }
     for message in [
         each,
-        registration("orders::get", effect("read", "orders:Orders"), None),
-        registration("orders::create", effect("write", "orders:Orders"), None),
+        registration("orders::get", effect("read", "orders:Orders")),
+        registration("orders::create", effect("write", "orders:Orders")),
     ] {
         test_support::publish_fx(&engine, &orders, &mut published, message).await;
     }
     let private = |id: &str| {
-        let mut message = registration(id, json!([]), None);
+        let mut message = registration(id, json!([]));
         if let Message::RegisterFunction { private, .. } = &mut message {
             *private = true;
         }
@@ -1000,7 +971,7 @@ async fn an_observer_of_the_queue_provider_checks_the_function_of_the_job() {
     test_support::publish_fx(&engine, &creator, &mut replies, own).await;
     let hidden = private("producer::private");
     engine.router_msg(&source, &hidden).await.unwrap();
-    let provider = registration(PROVIDER, effect("write", "queue:Jobs"), None);
+    let provider = registration(PROVIDER, effect("write", "queue:Jobs"));
     test_support::publish_fx(&engine, &queue, &mut jobs, provider).await;
     let grants = json!({"read":"all","write":["queue:Jobs"],"connects":"all"});
     tier_effects(&engine, &creator, grants);
@@ -1100,7 +1071,7 @@ async fn an_observer_of_the_queue_provider_checks_the_function_of_the_job() {
     report_input(&engine, &source, &input).await;
     let first = arrives(&mut jobs, &input).await;
     report_input(&engine, &source, &input).await;
-    let writes = registration("orders::get", effect("write", "orders:Orders"), None);
+    let writes = registration("orders::get", effect("write", "orders:Orders"));
     test_support::publish_fx(&engine, &orders, &mut published, writes).await;
     answer(first).await;
     denials += 1;
@@ -1119,15 +1090,18 @@ async fn report_input(engine: &Engine, source: &WorkerConnection, input: &Value)
 }
 
 #[tokio::test]
-async fn a_same_owner_policy_replacement_revokes_then_restores_local_dispatch() {
+async fn a_replacement_with_references_revokes_then_restores_local_dispatch() {
     let engine = Arc::new(Engine::new());
     let mut features = test_support::CURRENT_SDK.to_vec();
     features.push(crate::protocol::FEATURE_FX_PUBLICATION_V1);
     let (owner, mut socket) = worker(&engine, "owner", &features);
     let mut previous = 0;
-    for (bound, expected) in [(false, true), (true, false), (false, true)] {
+    for (mut frame, expected) in [
+        (registration(TARGET, json!([])), true),
+        (marked(TARGET), false),
+        (registration(TARGET, json!([])), true),
+    ] {
         let attempt = Uuid::new_v4();
-        let mut frame = registration(TARGET, json!([]), bound.then_some(Value::Null));
         let Message::RegisterFunction { publication_id, .. } = &mut frame else {
             unreachable!()
         };

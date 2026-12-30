@@ -22,7 +22,7 @@
 //! connect, and needs a login of the setup file.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -35,6 +35,7 @@ use tokio::time::Instant;
 use super::admin::{ADMIN, READER};
 use super::relay::Relay;
 use super::wire::{self, Counts, Session, Start};
+use crate::fx::lock;
 
 /// The most connections of the worker at a time. The server allows more.
 pub const CONNECTIONS_MAX: usize = 50;
@@ -116,12 +117,6 @@ struct Flush {
     held: Vec<u8>,
     refused: bool,
     done: oneshot::Sender<bool>,
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl Proxy {
@@ -498,41 +493,8 @@ impl State {
 
 #[cfg(test)]
 mod tests {
+    use super::super::relay::guest;
     use super::*;
-
-    /// A guest in this process: it answers the relay and joins each connection to `server`.
-    async fn guest(relay: &Relay, server: u16) -> JoinHandle<()> {
-        let (token, host) = (relay.token.clone(), relay.port);
-        let hello = move |id: String| {
-            let token = token.clone();
-            async move {
-                let mut stream = TcpStream::connect(("127.0.0.1", host))
-                    .await
-                    .expect("the relay");
-                stream
-                    .write_all(format!("{token} {id}\n").as_bytes())
-                    .await
-                    .expect("hello");
-                stream
-            }
-        };
-        let control = hello("0".into()).await;
-        tokio::spawn(async move {
-            use tokio::io::AsyncBufReadExt;
-            let mut asks = tokio::io::BufReader::new(control).lines();
-            while let Ok(Some(ask)) = asks.next_line().await {
-                let id = ask.split(' ').next().expect("an id").to_string();
-                assert_eq!(ask, format!("{id} 5432 {WORKER_FROM}"));
-                let mut out = hello(id).await;
-                let mut server = TcpStream::connect(("127.0.0.1", server))
-                    .await
-                    .expect("the server");
-                tokio::spawn(
-                    async move { tokio::io::copy_bidirectional(&mut out, &mut server).await },
-                );
-            }
-        })
-    }
 
     /// Reads one message of either side.
     async fn next(stream: &mut TcpStream) -> (u8, Vec<u8>) {
@@ -555,15 +517,16 @@ mod tests {
     }
 
     /// The proxy before a listener, which is the server.
-    async fn bench() -> (TcpListener, Proxy, JoinHandle<()>) {
+    async fn bench() -> (TcpListener, Proxy) {
         let server = TcpListener::bind(("127.0.0.1", 0)).await.expect("a server");
         let relay = Arc::new(Relay::start().await.expect("the relay"));
-        let guest = guest(&relay, server.local_addr().expect("an address").port()).await;
+        let port = server.local_addr().expect("an address").port();
+        guest(&relay, port, format!("5432 {WORKER_FROM}")).await;
         assert!(relay.up(Duration::from_secs(5)).await);
         let proxy = Proxy::start(relay, 5432, "shop".into())
             .await
             .expect("the proxy");
-        (server, proxy, guest)
+        (server, proxy)
     }
 
     /// The server side of a login.
@@ -583,7 +546,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_session_goes_through_and_the_check_asks_in_between() {
-        let (server, proxy, _guest) = bench().await;
+        let (server, proxy) = bench().await;
         let mut client = TcpStream::connect(("127.0.0.1", proxy.port))
             .await
             .expect("the proxy");
@@ -715,7 +678,7 @@ mod tests {
     /// The server ends a session with a fatal error, and nobody closes first.
     #[tokio::test]
     async fn a_fatal_error_ends_both_sides() {
-        let (server, proxy, _guest) = bench().await;
+        let (server, proxy) = bench().await;
         let mut client = login(proxy.port, "app", "shop").await;
         let mut backend = accepted(&server).await;
         for tag in *b"RKZ" {
@@ -733,7 +696,7 @@ mod tests {
     /// `sqlx` ends a dropped transaction in the background, after the call.
     #[tokio::test]
     async fn a_step_waits_for_the_end_of_a_transaction() {
-        let (server, proxy, _guest) = bench().await;
+        let (server, proxy) = bench().await;
         let mut client = login(proxy.port, "app", "shop").await;
         let mut backend = accepted(&server).await;
         for tag in *b"RKZ" {
@@ -771,7 +734,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_proxy_refuses_with_a_text() {
-        let (_server, proxy, _guest) = bench().await;
+        let (_server, proxy) = bench().await;
         for (user, database, expected) in [
             (
                 ADMIN,
@@ -807,7 +770,7 @@ mod tests {
 
     #[tokio::test]
     async fn one_connection_too_many() {
-        let (server, proxy, _guest) = bench().await;
+        let (server, proxy) = bench().await;
         let mut open = Vec::new();
         for _ in 0..CONNECTIONS_MAX {
             let client = login(proxy.port, "app", "shop").await;

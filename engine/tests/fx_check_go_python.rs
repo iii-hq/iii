@@ -16,16 +16,15 @@
 //! `cargo test -p iii --test fx_check_go_python -- --ignored --nocapture --test-threads 1`
 #![cfg(unix)]
 
-use std::ffi::OsString;
-use std::path::Path;
+mod common;
+
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
 use iii_compose::fx::boundary::SandboxChoice;
 use iii_compose::fx::error::FxError;
-use iii_compose::fx::live::{SANDBOX_HOME_ENV, Settings};
-use iii_compose::fx::report::Progress;
-use iii_compose::fx::{CheckRequest, LiveBench, Place, check_request};
+use iii_compose::fx::{CheckRequest, Place};
 use serde_json::{Value, json};
 
 fn write(root: &Path, path: &str, text: &str) {
@@ -37,31 +36,22 @@ fn write(root: &Path, path: &str, text: &str) {
 /// The check of `worker` in the project `root`.
 fn check(root: &Path, worker: &str, sandbox: SandboxChoice) -> Result<Value, FxError> {
     // The HOME of this process moves: only the first check has the one of the user.
-    static USER_HOME: OnceLock<Option<OsString>> = OnceLock::new();
-    let user = USER_HOME.get_or_init(|| std::env::var_os("HOME")).clone();
+    static USER_HOME: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let user = USER_HOME
+        .get_or_init(|| std::env::var_os("HOME").map(PathBuf::from))
+        .clone();
     // SAFETY: no thread of this binary runs a test now (one test at a time).
-    unsafe {
-        let images = std::env::var_os("III_FX_E2E_HOME").or(user);
-        std::env::set_var(SANDBOX_HOME_ENV, images.expect("a HOME"));
-        std::env::set_var("HOME", root.join("home"));
-    }
-    iii_compose::set_host_version(env!("CARGO_PKG_VERSION"));
+    unsafe { std::env::set_var("HOME", root.join("home")) };
     let place = Place {
         compose: Some(root.join("worker-compose.yaml")),
         working: root.to_path_buf(),
     };
-    let bench = LiveBench(Settings {
-        iii: Some(env!("CARGO_BIN_EXE_iii").into()),
-    });
     let request = CheckRequest {
         path: format!("workers/{worker}"),
         sandbox,
         ..CheckRequest::default()
     };
-    let runtime = tokio::runtime::Runtime::new().expect("a runtime");
-    let progress = Progress::default();
-    let checked = runtime.block_on(check_request(&request, &place, &bench, &progress))?;
-    Ok(serde_json::to_value(&checked).expect("JSON"))
+    common::fx_check::check_in(&place, &request, user)
 }
 
 /// The Go worker `name` in `folder`, with one function, `<name>::value`. `go mod tidy` makes its

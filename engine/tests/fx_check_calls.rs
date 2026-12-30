@@ -15,26 +15,25 @@
 //! `cargo test -p iii --test fx_check_calls -- --ignored --nocapture --test-threads 1`
 #![cfg(unix)]
 
+mod common;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use iii_compose::fx::CheckRequest;
 use iii_compose::fx::call_faults::relay::Relay;
 use iii_compose::fx::call_faults::settle::{LIMITS, Limits, settle};
 use iii_compose::fx::call_faults::{CallError, CallFail, CallWait, Nothing};
 use iii_compose::fx::caller::{Observers, SOURCE};
 use iii_compose::fx::error::FxError;
 use iii_compose::fx::json::Obj;
-use iii_compose::fx::live::{SANDBOX_HOME_ENV, Settings};
 use iii_compose::fx::mocks::FunctionMocks;
 use iii_compose::fx::refusals::{Did, RefusedAction};
-use iii_compose::fx::report::Progress;
 use iii_compose::fx::run::{CallFrom, Case};
 use iii_compose::fx::stack::{
     CallsReader, Host, Options, Proof, RecordedCall, Stack, calls_of, set_mocks,
 };
-use iii_compose::fx::{CheckRequest, LiveBench, Place, check_request};
 use iii_sdk::{
     CallRequest, IIIClient, InitOptions, RegisterFunction, WorkerIdentityMode, register_worker,
 };
@@ -43,21 +42,8 @@ use serde_json::{Value, json};
 const WAIT: Duration = Duration::from_secs(20);
 const TARGET: &str = "orders";
 
-/// The user's HOME, before the first test moved it.
-static USER_HOME: OnceLock<Option<PathBuf>> = OnceLock::new();
-
-/// As in `fx_check_stack.rs`.
 fn private_home() -> Option<PathBuf> {
-    USER_HOME
-        .get_or_init(|| {
-            let user = std::env::var_os("HOME").map(PathBuf::from);
-            let home = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fx-check-calls-home");
-            std::fs::create_dir_all(&home).expect("a private HOME");
-            // SAFETY: no thread of this binary runs a test now (each test is `serial`).
-            unsafe { std::env::set_var("HOME", &home) };
-            user
-        })
-        .clone()
+    common::fx_check::private_home("fx-check-calls")
 }
 
 fn connect(port: u16, name: &str, token: Option<&str>) -> IIIClient {
@@ -795,16 +781,8 @@ fn keeper(root: &Path) -> PathBuf {
 fn copy(root: &Path, name: &str) -> PathBuf {
     let source =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/iii-compose/tests/fx/calls-e2e");
-    let (source, folder) = (source.join(name), root.join(name));
-    std::fs::create_dir_all(folder.join("src")).expect("mkdir");
-    for file in [
-        "package.json",
-        "iii.worker.yaml",
-        "cases.json",
-        "src/worker.ts",
-    ] {
-        std::fs::copy(source.join(file), folder.join(file)).expect(file);
-    }
+    let folder = root.join(name);
+    common::fx_check::copy(&source.join(name), &folder);
     folder
 }
 
@@ -818,32 +796,7 @@ fn change_cases(folder: &Path, change: impl FnOnce(&mut Vec<Value>)) {
 }
 
 fn check(folder: PathBuf) -> Result<Value, FxError> {
-    let home = private_home();
-    let home = std::env::var_os("III_FX_E2E_HOME")
-        .map(PathBuf::from)
-        .or(home);
-    if let Some(home) = home {
-        // SAFETY: no thread of this binary runs a test now (each test is `serial`).
-        unsafe { std::env::set_var(SANDBOX_HOME_ENV, home) };
-    }
-    iii_compose::set_host_version(env!("CARGO_PKG_VERSION"));
-    let place = Place {
-        compose: None,
-        working: folder,
-    };
-    let bench = LiveBench(Settings {
-        iii: Some(env!("CARGO_BIN_EXE_iii").into()),
-    });
-    let request = CheckRequest {
-        path: ".".into(),
-        ..CheckRequest::default()
-    };
-    let runtime = tokio::runtime::Runtime::new().expect("a runtime");
-    let began = Instant::now();
-    let progress = Progress::default();
-    let checked = runtime.block_on(check_request(&request, &place, &bench, &progress));
-    eprintln!("the check took {} ms", began.elapsed().as_millis());
-    checked.map(|checked| serde_json::to_value(&checked).expect("JSON"))
+    common::fx_check::check(folder, CheckRequest::default(), private_home())
 }
 
 /// The grade of each function of a check.

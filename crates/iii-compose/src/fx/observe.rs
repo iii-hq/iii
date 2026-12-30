@@ -20,7 +20,7 @@
 //! its hook has code for an observer that it cannot serve.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use iii_sdk::{
@@ -33,6 +33,7 @@ use uuid::Uuid;
 use super::error::FxError;
 use super::json::{Json, Obj};
 use super::live::SETTLE;
+use super::lock;
 use super::mocks::error_of;
 use super::stack::{CallsReader, RecordedCall, Stack, WORKER_UP};
 
@@ -224,13 +225,13 @@ pub fn take_events(client: &IIIClient) -> Events {
 
 impl Events {
     fn fail(&self, observer: &str, error: EventError) {
-        let mut left = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut left = lock(&self.0);
         left.insert(observer.to_string(), error);
     }
 
     /// The answer to an event of `observer`. It is one of the counted ones.
     fn next(&self, observer: Option<&str>) -> Result<Value, Error> {
-        let mut left = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut left = lock(&self.0);
         let error = observer.and_then(|observer| left.get_mut(observer));
         let Some(error) = error.filter(|error| error.times != Some(0)) else {
             return Ok(Value::Null);
@@ -377,11 +378,8 @@ pub async fn start(
 
 #[cfg(test)]
 mod tests {
+    use super::super::testing::json;
     use super::*;
-
-    fn json(text: &str) -> Json {
-        serde_json::from_str(text).expect("JSON")
-    }
 
     #[test]
     fn an_observer_has_the_fields_of_the_sdk() {
