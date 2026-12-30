@@ -43,7 +43,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use iii_sdk::RegisterFunction;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -52,9 +51,10 @@ use super::clients::library_path;
 use super::error::{FxError, bad};
 use super::json::Json;
 use super::target::{self, read_manifest};
-use super::{Place, place_of, write_new};
+use super::{Place, lock, place_of, write_new};
 use crate::config::{ComposeFile, WorkerSource};
 use crate::daemon::Daemon;
+use crate::remote::schema_for_value;
 use select::{Interface, Selection, shown};
 use text::MARK;
 
@@ -971,24 +971,15 @@ static GENERATING: Mutex<()> = Mutex::new(());
 
 /// Registers `fx::generate` on the daemon's engine.
 pub fn register(daemon: &Arc<Daemon>) {
-    let shared = Arc::clone(daemon);
-    let mut registration = RegisterFunction::new_async(move |input: Value| {
-        let daemon = Arc::clone(&shared);
-        let request = super::decode_request::<GenerateRequest>(FUNCTION_ID, input);
-        async move { handle(daemon, request?).await }
-    })
-    .description(DESCRIPTION)
-    .metadata(json!({ "default_timeout_ms": 60_000, "idempotent": true }));
-    if let Some(schema) = crate::remote::schema_for_value::<GenerateRequest>() {
-        registration = registration.request_format(schema);
-    }
-    if let Some(schema) = crate::remote::schema_for_value::<GenerateResult>() {
-        registration = registration.response_format(schema);
-    }
-    daemon
-        .engine()
-        .client()
-        .register_function(FUNCTION_ID, registration);
+    super::register_function(
+        daemon,
+        FUNCTION_ID,
+        DESCRIPTION,
+        json!({ "default_timeout_ms": 60_000, "idempotent": true }),
+        schema_for_value::<GenerateRequest>(),
+        schema_for_value::<GenerateResult>(),
+        handle,
+    );
 }
 
 async fn handle(daemon: Arc<Daemon>, request: GenerateRequest) -> Result<Value, iii_sdk::Error> {
@@ -996,7 +987,7 @@ async fn handle(daemon: Arc<Daemon>, request: GenerateRequest) -> Result<Value, 
         .await
         .map_err(|error| error.to_remote())?;
     let result = tokio::task::spawn_blocking(move || {
-        let _one = GENERATING.lock().unwrap_or_else(|p| p.into_inner());
+        let _one = lock(&GENERATING);
         generate(&request, &place)
     })
     .await
