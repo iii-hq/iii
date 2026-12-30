@@ -3419,6 +3419,17 @@ impl Daemon {
         let prepared = self.prepare(operation_id, async {
             let package_cache = crate::state::StateStore::package_cache()?;
             let lock = crate::lockfile::prepare_metadata(&mut current, &BTreeSet::new()).await?;
+            // Refused while they still run: only an `up` writes into the file how these start.
+            let unwritten = |key: &&String| {
+                let container = current.containers.get(*key);
+                container.is_some_and(|one| crate::sandbox::migration_due(&current, one))
+            };
+            if let Some(container) = pending.iter().find(unwritten) {
+                return Err(ComposeError::VmScriptsNotWritten {
+                    container: container.clone(),
+                });
+            }
+            crate::sandbox::validate_scripts(&current)?;
             let keep = project.left_alone(&current, &pending).await;
             crate::lifecycle::materialize_packages(path, &package_cache, &lock, &keep).await?;
             lock.write_if_changed()
@@ -8813,6 +8824,45 @@ containers:
                 let packages = crate::registry::read_project_packages(&root).unwrap();
                 let packages = packages.unwrap().containers;
                 assert!(["web", "job"].iter().all(|key| packages.contains_key(*key)));
+            };
+            crate::registry::TEST_REGISTRY
+                .scope(server.uri(), calls)
+                .await;
+            daemon.shutdown().await;
+        };
+        let cache = cache.path().to_path_buf();
+        Box::pin(crate::state::TEST_PACKAGE_CACHE.scope(cache, calls)).await;
+    }
+
+    /// The `scripts` of the bundle `web` leave the file, or its `build` gets one for a VM beside a
+    /// `run` on the host. An update to the version that runs cannot start `web` from either, says
+    /// so, and leaves `web` running.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_update_to_the_same_version_stops_no_worker_that_it_cannot_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let cache = tempfile::tempdir().unwrap();
+        let calls = async {
+            let (server, path, daemon, _) = running_package_project(&root, &["web"]).await;
+            let calls = async {
+                let web = pid_of(&root, "web");
+                let text = std::fs::read_to_string(&path).unwrap();
+                let scripts = &text[..text.find("    scripts:").unwrap()];
+                let mixed =
+                    "    scripts:\n      build: iii call sandbox::build\n      run: sleep 60\n";
+                for (edited, code) in [
+                    (scripts.to_string(), "VM_SCRIPTS_MISSING"),
+                    (format!("{scripts}{mixed}"), "SANDBOX_BUILD_WITHOUT_RUN"),
+                ] {
+                    std::fs::write(&path, edited).unwrap();
+                    let answer = operate(&daemon, &path, "update web", "0.1.0").await;
+                    assert!(
+                        crate::process::is_running(web),
+                        "{code}: the update stopped web"
+                    );
+                    assert_eq!(answer.unwrap_err().code(), code);
+                }
             };
             crate::registry::TEST_REGISTRY
                 .scope(server.uri(), calls)
