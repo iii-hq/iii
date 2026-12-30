@@ -3191,7 +3191,10 @@ pub(crate) mod tests {
                         let function = message["function_id"].as_str().unwrap_or_default();
                         if message["type"] != "invokefunction"
                             || (function.starts_with("engine::workers::")
-                                && function != "engine::workers::list")
+                                && !matches!(
+                                    function,
+                                    "engine::workers::list" | "engine::workers::handover"
+                                ))
                         {
                             continue;
                         }
@@ -3286,6 +3289,7 @@ pub(crate) mod tests {
             sandbox_token: "t",
             empty_env_diagnostics: &diagnostics,
             legacy_vms: &Default::default(),
+            take_over: None,
         };
         let failed = ChildRecord {
             pid: None,
@@ -3294,6 +3298,7 @@ pub(crate) mod tests {
             status: ChildStatus::Failed,
             started_at: 1,
             last_error: Some("container 'vm' was not ready after 60s".into()),
+            update_pending: false,
         };
         for mut records in [
             BTreeMap::from([("vm".to_string(), failed)]),
@@ -3357,6 +3362,7 @@ pub(crate) mod tests {
             sandbox_token: "t",
             empty_env_diagnostics: &diagnostics,
             legacy_vms: &Default::default(),
+            take_over: None,
         };
         for key in ["vm", "plain"] {
             assert!(own_vm_running(&ctx, key).await.is_none());
@@ -3409,6 +3415,7 @@ pub(crate) mod tests {
                 sandbox_token: "project-token",
                 empty_env_diagnostics: &diagnostics,
                 legacy_vms: &Default::default(),
+                take_over: None,
             };
 
             destroy_vm(&ctx, "vm", "sandbox-libkrun", "shop", true).await;
@@ -3966,6 +3973,7 @@ pub(crate) mod tests {
                 sandbox_token: "t",
                 empty_env_diagnostics: &diagnostics,
                 legacy_vms: &Default::default(),
+                take_over: None,
             };
             let began = tokio::time::Instant::now();
             destroy_vm(&ctx, "vm", "sandbox-libkrun", "shop", true).await;
@@ -4052,6 +4060,7 @@ pub(crate) mod tests {
                 sandbox_token: "t",
                 empty_env_diagnostics: &diagnostics,
                 legacy_vms: &Default::default(),
+                take_over: None,
             };
             destroy_vm(&ctx, "vm", "sandbox-libkrun", "shop", prune).await;
             let mut calls = Vec::new();

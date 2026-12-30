@@ -4,6 +4,8 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
+pub mod handover;
+
 use std::{borrow::Cow, collections::VecDeque, net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{
@@ -519,6 +521,12 @@ pub struct Engine {
     /// Woken whenever a worker-name lease is released, for the connections
     /// waiting for a name (`worker_name_conflict: wait`).
     worker_names_released: Arc<tokio::sync::Notify>,
+    /// The worker names being handed to a replacement (`engine::workers::handover`).
+    handovers: Arc<DashMap<(String, String), handover::Handover>>,
+    /// The handovers that moved their name, so that a lost answer can be told apart.
+    completed_handovers: Arc<dashmap::DashSet<String>>,
+    /// The connections a handover replaced: one that reconnects is replaced still.
+    replaced_workers: Arc<std::sync::Mutex<std::collections::VecDeque<Uuid>>>,
     /// Namespace resolution state per WS connection, seeded by
     /// `begin_namespace_resolution` when the connection is accepted and dropped
     /// by `cleanup_worker`. A connection with no entry here (in-process
@@ -596,6 +604,9 @@ impl Engine {
             pause_after_claim: None,
             worker_name_owners: Arc::new(DashMap::new()),
             worker_names_released: Arc::new(tokio::sync::Notify::new()),
+            handovers: Arc::new(DashMap::new()),
+            completed_handovers: Default::default(),
+            replaced_workers: Default::default(),
             namespace_states: Arc::new(DashMap::new()),
             namespace_grace_tasks: Arc::new(DashMap::new()),
             active_scope,
@@ -1428,6 +1439,8 @@ impl Engine {
         if !is_namespaced_registration(msg) {
             return false;
         }
+        // Read before the state is locked: a handover is read the other way round.
+        let replacing = self.replaces_a_worker(worker.id);
         let Some(mut state) = self.namespace_states.get_mut(&worker.id) else {
             return false;
         };
@@ -1435,6 +1448,7 @@ impl Engine {
             NamespaceState::Pending(queue, bytes) => {
                 if worker.handshake_namespace.is_some()
                     || may_not_use_default(worker)
+                    || replacing
                     || waits_for_its_name(worker)
                 {
                     *bytes += serde_json::to_vec(msg).map_or(0, |encoded| encoded.len());
@@ -2626,6 +2640,10 @@ impl Engine {
                     // Release the write guard before awaiting the rejection send.
                     drop(publication_guard);
                     drop(function_ids_guard);
+                    let owner = Uuid::parse_str(&conflict.owner_worker_id)
+                        .ok()
+                        .and_then(|owner| self.worker_registry.get_worker_name(&owner));
+                    worker.note_refused(&conflict.name, Some(owner));
                     // Unlike a worker-name conflict, this costs the worker one
                     // function, not its connection: the rest of its exports are
                     // still valid, so it stays connected and serving them.
@@ -2642,6 +2660,8 @@ impl Engine {
                     .await;
                     return Ok(());
                 }
+
+                worker.note_refused(&reg_id, None);
 
                 #[cfg(test)]
                 if let Some((id, resume)) = &self.pause_after_claim
@@ -2815,6 +2835,14 @@ impl Engine {
                 if prev == worker.id {
                     return Ok(());
                 }
+                // A replaced worker stays one across its connections. Ids are public, so this
+                // is taken on its word: claiming it only costs the claimant its name.
+                if self.was_replaced(&prev) {
+                    worker
+                        .replaced
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    self.remember_replaced(worker.id);
+                }
                 let Some(old) = self.worker_registry.get_worker(&prev) else {
                     // The previous connection is already torn down; its
                     // observers may still be in their grace period, and the
@@ -2866,6 +2894,11 @@ impl Engine {
                 {
                     *owner = worker.id;
                     drop(owner);
+                    if let Some(mut handover) = self.handovers.get_mut(&key)
+                        && handover.holder == prev
+                    {
+                        handover.holder = worker.id;
+                    }
                     *worker.moved_lease.lock().expect("moved lease poisoned") = Some(key);
                 }
                 // Evict FIRST: the old read loop exits at its next poll
@@ -3752,65 +3785,7 @@ impl Engine {
         self.observers
             .connection_closed(worker.id, worker.reattach_token);
 
-        let regular_functions = worker.get_regular_function_ids().await;
-        let external_functions = worker.get_external_function_ids().await;
-
-        tracing::debug!(worker_id = %worker.id, functions = ?regular_functions, "Worker registered functions");
-        for function_id in regular_functions.iter() {
-            if !self.release_function_if_owner(
-                &worker.id,
-                &self.connection_namespace(worker),
-                function_id,
-            ) {
-                tracing::debug!(
-                    worker_id = %worker.id,
-                    function_id = %function_id,
-                    "Skipping function removal — owner changed (another worker registered after)"
-                );
-            }
-        }
-
-        if !external_functions.is_empty() {
-            let http_module = self
-                .service_registry
-                .get_service::<HttpFunctionsWorker>("http_functions");
-            let namespace = self.connection_namespace(worker);
-            for function_id in external_functions.iter() {
-                let owner_key = (namespace.clone(), function_id.clone());
-                // The ownership check and the removal happen under the owner
-                // entry's lock (as `release_function_if_owner`): a racing
-                // `RegisterFunction` claim waits for it, so the new owner's
-                // registration — and its options — is never what goes. Ownership itself is kept through the rest of the
-                // teardown and CAS-released at the end, so a claim landing
-                // after this aborts the remaining steps.
-                if !self.remove_external_function_if_owner(
-                    &worker.id,
-                    &namespace,
-                    function_id,
-                    http_module.as_deref(),
-                ) {
-                    tracing::debug!(
-                        worker_id = %worker.id,
-                        function_id = %function_id,
-                        "Skipping external function removal — owner changed"
-                    );
-                    continue;
-                }
-                if self
-                    .function_owners
-                    .get(&owner_key)
-                    .is_some_and(|r| r.0 == worker.id)
-                {
-                    self.service_registry
-                        .remove_function_from_services(&namespace, function_id);
-                }
-                // CAS-release ownership. A racing claim will have overwritten
-                // the entry with a new owner id; that predicate fails and we
-                // leave their ownership intact.
-                self.function_owners
-                    .remove_if(&owner_key, |_, (owner, _kind)| *owner == worker.id);
-            }
-        }
+        self.release_functions(worker).await;
 
         {
             let mut worker_invocations = worker.invocations.write().await;
@@ -3854,6 +3829,74 @@ impl Engine {
 
         worker.cleanup_done.send_replace(true);
         tracing::debug!(worker_id = %worker.id, "Worker cleaned up");
+    }
+
+    /// Removes the functions `worker` registered and still owns, and returns their ids.
+    async fn release_functions(&self, worker: &WorkerConnection) -> Vec<String> {
+        let mut released = Vec::new();
+        let regular_functions = worker.get_regular_function_ids().await;
+        let external_functions = worker.get_external_function_ids().await;
+
+        tracing::debug!(worker_id = %worker.id, functions = ?regular_functions, "Worker registered functions");
+        for function_id in regular_functions.iter() {
+            if !self.release_function_if_owner(
+                &worker.id,
+                &self.connection_namespace(worker),
+                function_id,
+            ) {
+                tracing::debug!(
+                    worker_id = %worker.id,
+                    function_id = %function_id,
+                    "Skipping function removal — owner changed (another worker registered after)"
+                );
+                continue;
+            }
+            released.push(function_id.clone());
+        }
+
+        if !external_functions.is_empty() {
+            let http_module = self
+                .service_registry
+                .get_service::<HttpFunctionsWorker>("http_functions");
+            let namespace = self.connection_namespace(worker);
+            for function_id in external_functions.iter() {
+                let owner_key = (namespace.clone(), function_id.clone());
+                // The ownership check and the removal happen under the owner
+                // entry's lock (as `release_function_if_owner`): a racing
+                // `RegisterFunction` claim waits for it, so the new owner's
+                // registration — and its options — is never what goes. Ownership itself is kept through the rest of the
+                // teardown and CAS-released at the end, so a claim landing
+                // after this aborts the remaining steps.
+                if !self.remove_external_function_if_owner(
+                    &worker.id,
+                    &namespace,
+                    function_id,
+                    http_module.as_deref(),
+                ) {
+                    tracing::debug!(
+                        worker_id = %worker.id,
+                        function_id = %function_id,
+                        "Skipping external function removal — owner changed"
+                    );
+                    continue;
+                }
+                released.push(function_id.clone());
+                if self
+                    .function_owners
+                    .get(&owner_key)
+                    .is_some_and(|r| r.0 == worker.id)
+                {
+                    self.service_registry
+                        .remove_function_from_services(&namespace, function_id);
+                }
+                // CAS-release ownership. A racing claim will have overwritten
+                // the entry with a new owner id; that predicate fails and we
+                // leave their ownership intact.
+                self.function_owners
+                    .remove_if(&owner_key, |_, (owner, _kind)| *owner == worker.id);
+            }
+        }
+        released
     }
 
     /// Takes the ownership lease on `(namespace, function_id)` for `worker_id`.
@@ -3942,8 +3985,10 @@ impl Engine {
 
     /// [`Self::claim_worker_name`], except that on a listener with
     /// `worker_name_conflict: wait` a held name is waited for: claimed again
-    /// each time a lease is released, until the claim succeeds. The wait ends
-    /// with the conflict when the waiting connection itself goes away first.
+    /// each time a lease is released, until the claim succeeds. So does the
+    /// replacement of an open handover ([`handover`]), on any listener. The
+    /// wait ends with the conflict when the waiting connection itself goes
+    /// away first, or when its handover closes.
     /// Its registrations stay queued meanwhile, since its namespace is not
     /// resolved yet.
     pub(crate) async fn claim_worker_name_or_wait(
@@ -3951,7 +3996,21 @@ impl Engine {
         namespace: &str,
         worker_id: Uuid,
         worker_name: &str,
+        isolation: Option<&str>,
     ) -> Result<(), NamespaceConflict> {
+        let key = (namespace.to_string(), worker_name.to_string());
+        let token = isolation.and_then(|value| value.strip_prefix(handover::REPLACEMENT_PREFIX));
+        let refused = |owner: String| NamespaceConflict {
+            namespace: namespace.to_string(),
+            name: worker_name.to_string(),
+            owner_worker_id: owner,
+        };
+        if let Some(worker) = self.worker_registry.get_worker(&worker_id)
+            && worker.replaced.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(refused(String::new()));
+        }
+        let mut replacing = false;
         let mut logged = false;
         loop {
             // Listening before the claim: a release between the two still
@@ -3959,7 +4018,30 @@ impl Engine {
             let released = self.worker_names_released.notified();
             tokio::pin!(released);
             released.as_mut().enable();
-            let conflict = match self.claim_worker_name(namespace, worker_id, worker_name) {
+            if !replacing
+                && let Some(token) = token
+                && self.awaits_replacement(&key, token)
+            {
+                // Another has its place: it never takes the name by being first to a free one.
+                if !self.joins_handover(&key, worker_id, Some(token)) {
+                    return Err(refused(String::new()));
+                }
+                replacing = true;
+            }
+            // A replacement is given the name by `complete`, and by nothing else. Asked before
+            // the owner is read: `complete` sets the owner before it ends the handover.
+            let open = replacing && self.is_replacement(&key, worker_id);
+            let owner = self.worker_name_owners.get(&key).map(|owner| *owner);
+            let claimed = if !replacing || owner == Some(worker_id) {
+                self.claim_worker_name(namespace, worker_id, worker_name)
+            } else {
+                let conflict = refused(owner.map(|id| id.to_string()).unwrap_or_default());
+                if !open {
+                    return Err(conflict);
+                }
+                Err(conflict)
+            };
+            let conflict = match claimed {
                 Ok(()) => {
                     // A connection whose cleanup began may already have
                     // released its leases: one claimed now would outlive it.
@@ -3974,20 +4056,20 @@ impl Engine {
                     if !tearing_down {
                         return Ok(());
                     }
-                    let key = (namespace.to_string(), worker_name.to_string());
                     self.release_worker_names(worker_id, Some(&key));
-                    return Err(NamespaceConflict {
-                        namespace: key.0,
-                        name: key.1,
-                        owner_worker_id: String::new(),
-                    });
+                    return Err(refused(String::new()));
                 }
                 Err(conflict) => conflict,
             };
             let Some(waiter) = self.worker_registry.get_worker(&worker_id) else {
                 return Err(conflict);
             };
-            if !waits_for_its_name(&waiter) {
+            // Asked first: on a `wait` listener too, a handover with no token has to know
+            // which connection is the replacement.
+            if !replacing
+                && !self.joins_handover(&key, worker_id, None)
+                && !waits_for_its_name(&waiter)
+            {
                 return Err(conflict);
             }
             // The register cancelled the grace timer before it came here. If
@@ -4004,7 +4086,7 @@ impl Engine {
                     holder = %conflict.owner_worker_id,
                     namespace = %namespace,
                     worker_name = %worker_name,
-                    "Worker name held by a live worker; waiting for it to disconnect (worker_name_conflict: wait)"
+                    "Worker name held by a live worker; waiting for it"
                 );
             }
             let mut waiter_done = waiter.cleanup_done.subscribe();
@@ -5042,7 +5124,7 @@ mod tests {
             let (engine, id) = (engine.clone(), worker.id);
             tokio::spawn(async move {
                 engine
-                    .claim_worker_name_or_wait("orders", id, "state")
+                    .claim_worker_name_or_wait("orders", id, "state", None)
                     .await
             })
         };
@@ -5127,7 +5209,7 @@ mod tests {
             let (engine, id) = (engine.clone(), waiter.id);
             tokio::spawn(async move {
                 engine
-                    .claim_worker_name_or_wait("orders", id, "state")
+                    .claim_worker_name_or_wait("orders", id, "state", None)
                     .await
             })
         };

@@ -28,6 +28,22 @@ enum Input {
     Encoded(EncodedJson),
 }
 
+/// One call counted in [`WorkerConnection::calls_queueing`], until dropped.
+struct Queueing<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl<'a> Queueing<'a> {
+    fn new(calls: &'a std::sync::atomic::AtomicUsize) -> Self {
+        calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(calls)
+    }
+}
+
+impl Drop for Queueing<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 impl FunctionHandler for WorkerConnection {
     fn handle_function<'a>(
         &'a self,
@@ -112,6 +128,9 @@ impl WorkerConnection {
                 return stopped();
             }
 
+            // Counted while it waits, until it is tracked below or given up.
+            let queueing = Queueing::new(&self.calls_queueing);
+
             // Reserve before tracking so cancellation while waiting for capacity
             // cannot leave a worker-local ID behind.
             let mut cleanup_done = self.cleanup_done.subscribe();
@@ -147,6 +166,8 @@ impl WorkerConnection {
             if let Some(id) = invocation_id {
                 invocations.insert(id);
             }
+            // Under the same lock: whoever reads both finds the call once.
+            drop(queueing);
             // The caller, depth and activation of this invocation (D9): only a
             // connection that declared `observe.v1` gets the new fields. The
             // engine keeps the depth for what the connection does meanwhile

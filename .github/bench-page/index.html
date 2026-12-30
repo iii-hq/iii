@@ -1,0 +1,256 @@
+<!doctype html>
+<!--
+  https://iii-hq.github.io/iii/dev/bench/, published to gh-pages by .github/workflows/bench-release.yml.
+  data.js           the history of every run (github-action-benchmark)
+  comparisons.json  each release against the stable one before it, on one machine (publish_bench_page.py)
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>iii engine benchmarks</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: light-dark(#fff, #181a1b); --line: light-dark(#e2e2e2, #2c2f31);
+    --fg: light-dark(#4a4a4a, #cfc6b4); --dim: light-dark(#767676, #8f8a80);
+    --link: light-dark(#3273dc, #6fa0c8); --bad: light-dark(#b3261e, #ff8a80);
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 8px; background: var(--bg); color: var(--fg); font: 16px/1.45 system-ui, sans-serif; }
+  a { color: var(--link); }
+  h1 { font-size: 3rem; font-weight: 600; text-align: center; margin: 56px 0 8px; text-wrap: balance; }
+  p { margin: 0; }
+  main > p { text-align: center; color: var(--dim); font-size: 14px; margin: 0 auto 32px; max-width: 80ch; text-wrap: pretty; }
+  .bad { color: var(--bad); font-weight: 600; }
+  .status { margin-top: 12px; } .status ul { margin: 4px 0; padding-left: 20px; }
+  .tools { display: flex; flex-wrap: wrap; gap: 8px 20px; align-items: center; margin-top: 12px; }
+  input[type=search] { width: min(320px, 100%); padding: 6px 10px; font: inherit; color: inherit; background: transparent; border: 1px solid var(--line); border-radius: 4px; }
+  .bench { width: min(1000px, 100%); margin: 0 auto 40px; }
+  .legend { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 4px 8px; font-size: 13px; color: var(--dim); }
+  .legend i { width: 40px; height: 13px; border: 3px solid var(--series); background: color-mix(in srgb, var(--series) 38%, transparent); }
+  .legend strong { color: var(--fg); font-weight: 600; }
+  .plot { position: relative; aspect-ratio: 2; max-height: 500px; width: 100%; }
+  canvas { color: var(--dim); outline-color: var(--line); }
+  canvas:focus-visible { outline: 2px solid var(--link); }
+  details { max-width: 1000px; margin: 48px auto; } summary { cursor: pointer; text-align: center; }
+  details[open] > summary { margin-bottom: 32px; }
+  @media (max-width: 640px) { h1 { font-size: 2rem; } .plot { aspect-ratio: 4 / 3; } }
+</style>
+</head>
+<body>
+<div><strong>Last update:</strong> <span id="updated">loading</span></div>
+<div><strong>Repository:</strong> <a href="https://github.com/iii-hq/iii">https://github.com/iii-hq/iii</a></div>
+<div id="status"></div>
+<div class="tools">
+  <input type="search" id="filter" placeholder="Filter benchmarks" aria-label="Filter benchmarks">
+  <label><input type="checkbox" id="prereleases"> Include release candidates</label>
+</div>
+<main id="main"></main>
+
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.6.4/dist/chart.umd.min.js" integrity="sha384-QNblkbyxBIEDBeWMlGbRmPym07awAt0w3j/IL6gBfgQ85NJYarUUYonyyUpT8zPS" crossorigin="anonymous"></script>
+<script src="data.js"></script>
+<script type="module">
+const TIMINGS = 'iii Engine Benchmarks'
+const RESOURCES = 'iii Engine Benchmarks (CPU and memory)'
+const $ = (id) => document.getElementById(id)
+
+const el = (tag, props = {}, ...children) => {
+  const node = Object.assign(document.createElement(tag), props)
+  node.append(...children)
+  return node
+}
+const median = (values) => {
+  const s = [...values].sort((a, b) => a - b)
+  const mid = s.length >> 1
+  return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2
+}
+const format = (value, unit) => {
+  if (unit !== 'ns/iter') return `${value} ${unit}`
+  for (const [name, size] of [['s', 1e9], ['ms', 1e6], ['µs', 1e3]]) if (value >= size) return `${(value / size).toFixed(2)} ${name}`
+  return `${value} ns`
+}
+const percent = (ratio) => {
+  const p = Math.round((ratio - 1) * 100)
+  return p > 0 ? `+${p}%` : `${p}%`
+}
+
+/** One suite of the history: a series per benchmark, and which of them the latest run still has. */
+function read(suite) {
+  const runs = [...(window.BENCHMARK_DATA?.entries[suite] ?? [])].sort((a, b) => a.date - b.date).map((run) => {
+    const version = /iii\(iii\/v([^)\s]+)\)/.exec(run.commit.message)?.[1]
+    return { ...run, label: version ? `v${version}` : run.commit.id.slice(0, 7), stable: /^\d+\.\d+\.\d+$/.test(version ?? '') }
+  })
+  const series = new Map()
+  for (const run of runs)
+    for (const { name, value, unit } of run.benches) {
+      if (!series.has(name)) series.set(name, { name, unit, points: [] })
+      series.get(name).points.push({ run, value })
+    }
+  const latest = runs.at(-1)
+  const live = new Set(latest?.benches.map((b) => b.name))
+  return { name: suite, latest, live: [...series.values()].filter((s) => live.has(s.name)), archived: [...series.values()].filter((s) => !live.has(s.name)) }
+}
+
+const COLORS = { [TIMINGS]: '#dea584', [RESOURCES]: '#ff5a5a' }
+
+function draw(canvas, { unit, points }, color) {
+  // Canvas needs plain colors, and light-dark() only resolves in a color property.
+  const { color: ink, outlineColor: line } = getComputedStyle(canvas)
+  const axis = (text) => ({ title: { display: true, text, color: ink }, ticks: { color: ink }, grid: { color: line } })
+  const chart = new Chart(canvas, {
+    type: 'line',
+    data: {
+      labels: points.map((p) => p.run.label),
+      datasets: [{ data: points.map((p) => p.value), borderColor: color, backgroundColor: `${color}60`, fill: true, cubicInterpolationMode: 'monotone', borderWidth: 3, pointRadius: 3, pointHoverRadius: 6 }],
+    },
+    options: {
+      animation: false,
+      maintainAspectRatio: false,
+      interaction: { mode: 'index', intersect: false },
+      scales: { x: { ...axis('release or commit'), ticks: { color: ink, maxRotation: 50, minRotation: 50 } }, y: { ...axis(unit), beginAtZero: true } },
+      plugins: {
+        legend: { display: false },
+        tooltip: {
+          displayColors: false,
+          callbacks: {
+            afterTitle: ([item]) => `${points[item.dataIndex].run.commit.id.slice(0, 7)}, ${new Date(points[item.dataIndex].run.date).toISOString().slice(0, 10)}`,
+            label: (item) => format(points[item.dataIndex].value, unit),
+            footer: () => 'Click to open the commit',
+          },
+        },
+      },
+      onClick: (_, [hit]) => hit && window.open(points[hit.index].run.commit.url, '_blank', 'noopener'),
+    },
+  })
+  // The keyboard does what the pointer does: the arrows move along the runs, Enter opens the commit.
+  let selected = points.length - 1
+  const select = (active) => {
+    chart.setActiveElements(active)
+    chart.tooltip.setActiveElements(active, { x: 0, y: 0 })
+    chart.update()
+    canvas.setAttribute('aria-valuenow', selected)
+    canvas.setAttribute('aria-valuetext', `${points[selected].run.label}, ${format(points[selected].value, unit)}`)
+  }
+  canvas.addEventListener('blur', () => select([]))
+  canvas.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') return void window.open(points[selected].run.commit.url, '_blank', 'noopener')
+    const to = { ArrowLeft: selected - 1, ArrowDown: selected - 1, ArrowRight: selected + 1, ArrowUp: selected + 1, Home: 0, End: points.length - 1 }[e.key]
+    if (to === undefined) return
+    e.preventDefault()
+    selected = Math.min(points.length - 1, Math.max(0, to))
+    select([{ datasetIndex: 0, index: selected }])
+  })
+}
+
+// Drawn on the way into view: there are more than 160 charts.
+const pending = new Map()
+const visible = new IntersectionObserver((entries) => {
+  for (const { isIntersecting, target } of entries) {
+    if (!isIntersecting) continue
+    visible.unobserve(target)
+    pending.get(target)()
+    pending.delete(target)
+  }
+}, { rootMargin: '1200px' })
+
+/** A benchmark: its name, latest value and change, over a large chart of every run. */
+function bench(series, suite, change, baseline, prereleases) {
+  // The latest run always shows, a stable release or not.
+  const points = series.points.filter((p, i) => prereleases || p.run.stable || i === series.points.length - 1)
+  const last = points.at(-1)
+  const canvas = el('canvas', { tabIndex: 0 })
+  const aria = { role: 'slider', 'aria-label': `${series.name}, run`, 'aria-valuemin': 0, 'aria-valuemax': points.length - 1, 'aria-valuenow': points.length - 1, 'aria-valuetext': `${last.run.label}, ${format(last.value, series.unit)}` }
+  for (const [name, value] of Object.entries(aria)) canvas.setAttribute(name, value)
+  const legend = el('div', { className: 'legend' }, el('i'), series.name, el('strong', { textContent: format(last.value, series.unit) }))
+  if (change) legend.append(el('span', { className: change.regression ? 'bad' : '', textContent: `${percent(change.ratio)} against ${baseline}` }))
+  const cell = el('div', { className: 'bench' }, legend, el('div', { className: 'plot' }, canvas))
+  cell.style.setProperty('--series', COLORS[suite])
+  if (window.Chart) {
+    pending.set(canvas, () => draw(canvas, { ...series, points }, COLORS[suite]))
+    visible.observe(canvas)
+  } else {
+    canvas.parentElement.replaceWith(el('p', { className: 'legend', textContent: 'Chart.js could not be loaded: no chart, only the latest value.' }))
+  }
+  return cell
+}
+
+const list = (items) => el('ul', {}, ...items.map((text) => el('li', {}, el('code', { textContent: text }))))
+
+function status(comparison, latest, error) {
+  const card = el('div', { className: 'status' })
+  if (error) {
+    card.append(el('strong', { className: 'bad', textContent: 'The comparison with the previous release could not be loaded' }),
+      el('p', { textContent: `comparisons.json: ${error}. ${latest.label} may have regressions that are not shown here.` }))
+    return card
+  }
+  if (!comparison?.benches.length) {
+    card.append(el('strong', { textContent: `${latest.label} was not compared with an earlier release` }),
+      el('p', { textContent: 'The charts below come from different machines: a step in them is not a regression by itself.' }))
+    if (comparison?.problems.length) card.append(list(comparison.problems))
+    return card
+  }
+  const bad = comparison.benches.filter((b) => b.regression)
+  const title = bad.length ? `${bad.length} confirmed regression${bad.length > 1 ? 's' : ''}` : 'No confirmed regression'
+  const { baseline, version, machine, benches, threshold } = comparison
+  card.append(el('strong', { className: bad.length ? 'bad' : '', textContent: `${title} in ${version}` }),
+    el('p', { textContent: `${benches.length} benchmarks compared with ${baseline} on the same machine (${machine.cpu}, ${machine.cores} cores). ` +
+      `A regression is more than ${Math.round((threshold - 1) * 100)}% slower every time it ran.` }))
+  if (bad.length) card.append(list(bad.map((b) => b.name)))
+  if (comparison.problems.length)
+    card.append(el('p', { className: 'bad', style: 'margin-top: 8px', textContent: 'Incomplete run: some benchmarks were not compared.' }), list(comparison.problems))
+  return card
+}
+
+let comparisons = []
+let comparisonsError = null
+try {
+  const response = await fetch('comparisons.json', { cache: 'no-cache' })
+  if (response.ok) comparisons = await response.json()
+  // 404: no release was compared yet.
+  else if (response.status !== 404) comparisonsError = `HTTP ${response.status}`
+} catch (e) {
+  comparisonsError = e.message
+}
+const timings = read(TIMINGS)
+const resources = read(RESOURCES)
+
+function render() {
+  const prereleases = $('prereleases').checked
+  const wanted = $('filter').value.trim().toLowerCase()
+  const match = (s) => s.name.toLowerCase().includes(wanted)
+  const comparison = comparisons.findLast((c) => c.commit === timings.latest.commit.id)
+  const changes = new Map(comparison?.benches.map((b) => [b.name, { regression: b.regression, ratio: median(b.runs.map(([, c]) => c)) / median(b.runs.map(([p]) => p)) }]))
+
+  visible.disconnect()
+  pending.clear()
+  for (const canvas of document.querySelectorAll('canvas')) Chart.getChart(canvas)?.destroy()
+  $('status').replaceChildren(status(comparison, timings.latest, comparisonsError))
+  $('main').replaceChildren(
+    el('h1', { textContent: timings.name }),
+    el('p', { textContent: 'Lower is better. Runs of different machines share a chart: it shows a trend, and the percentage is the comparison.' }),
+    ...timings.live.filter(match).map((s) => bench(s, TIMINGS, changes.get(s.name), comparison?.baseline, prereleases)),
+    el('h1', { textContent: resources.name }),
+    el('p', { textContent: 'Peak memory and the cores each bench binary kept busy. Both depend on the machine.' }),
+    ...resources.live.filter(match).map((s) => bench(s, RESOURCES, null, null, prereleases)),
+  )
+  const archived = [...timings.archived.map((s) => [s, TIMINGS]), ...resources.archived.map((s) => [s, RESOURCES])].filter(([s]) => match(s))
+  if (archived.length) {
+    const box = el('details', {}, el('summary', { textContent: `Archived: ${archived.length} benchmarks that no longer run` }))
+    box.addEventListener('toggle', () => box.open && box.children.length === 1 && box.append(...archived.map(([s, suite]) => bench(s, suite, null, null, true))))
+    $('main').append(box)
+  }
+}
+
+if (timings.latest) {
+  $('updated').textContent = `${new Date(timings.latest.date).toLocaleString()} (${timings.latest.label})`
+  $('prereleases').addEventListener('change', render)
+  $('filter').addEventListener('input', render)
+  matchMedia('(prefers-color-scheme: dark)').addEventListener('change', render)
+  render()
+} else {
+  $('updated').textContent = 'the results could not be loaded (data.js)'
+}
+</script>
+</body>
+</html>
