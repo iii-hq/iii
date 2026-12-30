@@ -1739,11 +1739,16 @@ impl Project {
         target: Option<&str>,
     ) -> edit::Edit {
         let held = self.file.read().await;
+        // A worker with no known declaration that this load adopted from another live compose is
+        // that compose's to restart.
+        let owner = inner.state.owner.as_ref();
+        let theirs = owner.is_some_and(crate::state::Owner::is_another_alive);
         let running = inner
             .children
             .keys()
             .filter(|key| runs(inner, key))
             .map(|key| (key.clone(), started(&inner.state, key).cloned()))
+            .filter(|(_, started)| started.is_some() || !theirs)
             .collect();
         // iii fx: whichever call read the file first, a trust that is gone ends here.
         let outdated_trust = outdated_trust(inner, declared).into_iter().collect();
@@ -3466,6 +3471,68 @@ mod sealed_tests {
         assert_eq!(saved.containers["worker"].status, ChildStatus::Ready);
         child.stop(Duration::from_millis(100)).await;
         owner.stop(Duration::from_millis(100)).await;
+    }
+
+    /// An `up` of the unchanged file by a load that adopted the worker of another live compose
+    /// leaves that worker running. Once that compose is gone, an `up` restarts it.
+    #[tokio::test]
+    async fn an_up_leaves_the_worker_of_another_live_compose_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker-compose.yaml");
+        std::fs::write(
+            &path,
+            "stop_timeout: 100ms\nstartup_timeout: 1s\ncontainers:\n  worker:\n    \
+             worker: path://.\n    scripts: { run: sleep 60 }\n",
+        )
+        .unwrap();
+        let namespace = format!("other-owner-{}", uuid::Uuid::new_v4());
+        let file = ComposeFile::load(&path).unwrap();
+        let store = StateStore::for_project(&namespace, &file.path).unwrap();
+        let spawn = || {
+            let mut command = tokio::process::Command::new("sleep");
+            command.arg("60");
+            crate::process::spawn_supervised(command).unwrap()
+        };
+        let (owner, child) = (spawn(), spawn());
+        let mut state = DaemonState::new(&file.path, "default");
+        state.owner = Some(crate::state::Owner {
+            pid: owner.pid,
+            birth: crate::process::birth_identity(owner.pid),
+        });
+        state.containers.insert(
+            "worker".into(),
+            crate::state::ChildRecord::from_supervised(&child, ChildStatus::Ready),
+        );
+        store.save(&state).unwrap();
+        let url = "ws://127.0.0.1:1/ws";
+        let project = Project::open(
+            &namespace,
+            "default".into(),
+            file.clone(),
+            Arc::new(EngineClient::connect(url, "compose", "other-owner-test")),
+            url.into(),
+        )
+        .await
+        .unwrap();
+        let up = project
+            .up_declared_until_shutdown(
+                file.clone(),
+                None,
+                &Default::default(),
+                Vec::new(),
+                "up".into(),
+                project.shutdown.signal(),
+            )
+            .await
+            .unwrap();
+        let runs = matches!(child.poll(), crate::process::Outcome::Running);
+        owner.stop(Duration::from_millis(100)).await;
+        let outdated = project.outdated(&file).await;
+        project.abandon().await;
+        child.stop(Duration::from_millis(100)).await;
+        assert!(runs, "the up stopped the worker of the live owner: {up:?}");
+        assert!(!up.changed, "{up:?}");
+        assert_eq!(outdated, ["worker"], "after the end of its owner");
     }
 
     /// A load of a project that another live compose owns writes nothing to its state, which
