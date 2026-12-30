@@ -290,7 +290,8 @@ fn each_target_names_the_install_of_its_workers() {
 #[test]
 fn a_linked_library_installs_through_its_link_in_each_target() {
     use iii_compose::config::ComposeFile;
-    use iii_compose::fx::clients::{guest_path, guest_place, library_of};
+    use iii_compose::fx::clients::{guest_path_in, guest_place, library_of};
+    use iii_compose::fx::vm::WORK;
     let targets = [
         ("javascript", "typescript", "npm install "),
         ("rust", "rust", "cargo add --path "),
@@ -366,7 +367,7 @@ fn a_linked_library_installs_through_its_link_in_each_target() {
             let path = line.expect("an install").command.rsplit(['=', ' ']).next();
             let place = format!("{}/{target}", guest_place(&library, folder));
             assert_eq!(
-                guest_path(path.expect("a path")),
+                guest_path_in(WORK, path.expect("a path")),
                 Some(place),
                 "{target} {name}"
             );

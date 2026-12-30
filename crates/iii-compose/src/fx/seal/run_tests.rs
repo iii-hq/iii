@@ -21,6 +21,18 @@ type Answer = Box<dyn Fn(&str, &Value, usize) -> Option<Result<Value, CallError>
 /// How long call `seen` of a name takes; the bool says whether `worker::stop` was called.
 type Delay = Box<dyn Fn(&str, usize, bool) -> Duration + Send + Sync>;
 
+/// [`check_adapter_registered`] with no wait.
+async fn check_adapter(transport: &dyn SealTransport) -> Result<SealLimits, Refusal> {
+    let checked = check_adapter_registered(transport, Duration::ZERO).await;
+    checked.map(|(limits, _)| limits)
+}
+
+/// Whether the adapter did not confirm the last stop.
+fn stop_unconfirmed(run: &SealedRun) -> bool {
+    run.failure()
+        .is_some_and(|failure| failure.code == STOP_UNCONFIRMED)
+}
+
 /// Answers every call as a working adapter and engine would, unless `answer` overrides it;
 /// records each call as `"<suffix or function>"` with its payload. A call slower than its
 /// budget ends as a transient timeout, as on the daemon's connection.
@@ -453,7 +465,7 @@ async fn a_sealed_start_waits_for_an_adapter_that_registers_adapter_info_late() 
     );
     assert_eq!(fake.count("adapter::info"), 4);
     // No wait: the first answer is final.
-    let refusal = check_adapter_named(late().as_ref()).await.unwrap_err();
+    let refusal = check_adapter(late().as_ref()).await.unwrap_err();
     assert_eq!(refusal.code, ADAPTER_UNAVAILABLE);
 }
 
@@ -467,7 +479,7 @@ async fn a_sealed_start_waits_only_a_bounded_time_and_only_for_function_not_foun
         .unwrap_err();
     assert_eq!(
         refusal,
-        check_adapter_named(Fake::with(|_, _, _| refused("function_not_found", false)).as_ref())
+        check_adapter(Fake::with(|_, _, _| refused("function_not_found", false)).as_ref())
             .await
             .unwrap_err()
     );
@@ -1483,7 +1495,7 @@ async fn stop_is_revoke_then_stop_then_final_page() {
         .collect();
     assert_eq!(finals[finals.len() - 2..], [None, Some(json!(true))]);
     assert!(matches!(run.poll(), Outcome::Exited(_)));
-    assert!(!run.stop_unconfirmed());
+    assert!(!stop_unconfirmed(&run));
     // Idempotent.
     run.stop(SealRevokeReason::Stop, Duration::ZERO).await;
     assert_eq!(fake.count(WORKER_STOP), 1);
@@ -1495,7 +1507,7 @@ async fn an_unconfirmed_stop_is_reported() {
         Fake::with(|name, _, _| (name == WORKER_STOP).then(|| refused("S500", false).unwrap()));
     let run = started(&fake).await;
     run.stop(SealRevokeReason::Stop, Duration::ZERO).await;
-    assert!(run.stop_unconfirmed());
+    assert!(stop_unconfirmed(&run));
     assert_eq!(run.failure().unwrap().code, STOP_UNCONFIRMED);
     assert!(matches!(run.poll(), Outcome::Exited(_)));
 }
@@ -2002,7 +2014,7 @@ async fn a_sealed_stop_waits_for_the_adapter_bound_whatever_the_grace() {
     );
     let run = started(&fake).await;
     run.stop(SealRevokeReason::Stop, Duration::ZERO).await;
-    assert!(!run.stop_unconfirmed(), "{:?}", run.failure());
+    assert!(!stop_unconfirmed(&run), "{:?}", run.failure());
     assert_eq!(fake.payloads(WORKER_STOP)[0]["grace_ms"], json!(0));
     let pages = fake.payloads(SEAL_EVENTS);
     assert_eq!(pages.last().unwrap()["final"], json!(true));
@@ -2212,7 +2224,7 @@ async fn a_final_page_the_engine_did_not_take_is_a_failure_not_a_clean_stop() {
         let run = started(&fake).await;
         run.stop(SealRevokeReason::Stop, Duration::ZERO).await;
         assert!(matches!(run.poll(), Outcome::Exited(_)), "{cause}");
-        assert!(!run.stop_unconfirmed(), "{cause}");
+        assert!(!stop_unconfirmed(&run), "{cause}");
         let failure = run
             .failure()
             .unwrap_or_else(|| panic!("{cause}: no failure"));
@@ -2238,7 +2250,7 @@ async fn an_unconfirmed_stop_keeps_the_earlier_permanent_failure_in_its_reason()
     });
     let run = started(&fake).await;
     run.stop(SealRevokeReason::Stop, Duration::ZERO).await;
-    assert!(run.stop_unconfirmed());
+    assert!(stop_unconfirmed(&run));
     let failure = run.failure().expect("a failure");
     assert_eq!(failure.code, STOP_UNCONFIRMED, "{failure:?}");
     assert!(failure.reason.contains(BREACH_NOT_PERSISTED), "{failure:?}");
@@ -2277,7 +2289,7 @@ async fn a_final_page_that_times_out_is_a_failure() {
     );
     let run = started(&fake).await;
     run.stop(SealRevokeReason::Stop, Duration::ZERO).await;
-    assert!(!run.stop_unconfirmed());
+    assert!(!stop_unconfirmed(&run));
     assert_undelivered(&run.failure().expect("a failure"), "no answer");
     assert!(
         fake.payloads(SEAL_EVENTS)

@@ -372,6 +372,7 @@ impl Runs {
     }
 
     /// The runs of a check with one run.
+    #[cfg(test)]
     pub fn of_one(plan: Plan, run: RunResult) -> Runs {
         let one = OneRun {
             plan,

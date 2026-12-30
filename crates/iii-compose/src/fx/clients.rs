@@ -252,12 +252,6 @@ pub fn alias_place_in(home: &str, library: &Library, worker: &Path) -> Option<St
     (alias != place_in(home, library, worker)).then_some(alias)
 }
 
-/// [`alias_place_in`] for a VM of the check: a link there goes to
-/// [`guest_place`], the one read-only copy.
-pub fn guest_alias(library: &Library, worker: &Path) -> Option<String> {
-    alias_place_in(WORK, library, worker)
-}
-
 /// The worker languages whose install is npm, as the JavaScript writer
 /// names them: npm saves the target of a link.
 const NPM_LANGUAGES: [&str; 2] = ["javascript", "typescript"];
@@ -354,12 +348,6 @@ fn not_free(home: &str, alias: &str, place: &str) -> Option<String> {
     } else {
         format!("{alias} is in {system}, a folder of the system")
     })
-}
-
-/// A path relative to the worker as a shell in a VM of the check reads it
-/// from `/work` ([`guest_path_in`]).
-pub fn guest_path(path: &str) -> Option<String> {
-    guest_path_in(WORK, path)
 }
 
 /// A path relative to the worker as a shell in the VM reads it from `home`,
@@ -732,8 +720,10 @@ mod tests {
         assert_eq!(place(&library, "a/b/c"), "/worker-clients");
         assert_eq!(place(&library, "."), "/work/worker-clients");
         // A folder has one place.
-        assert_eq!(guest_alias(&library, &tree.path(".")), None);
-        assert_eq!(guest_alias(&library, &tree.path("workers/state")), None);
+        let alias =
+            |library: &Library, worker: &str| alias_place_in(WORK, library, &tree.path(worker));
+        assert_eq!(alias(&library, "."), None);
+        assert_eq!(alias(&library, "workers/state"), None);
         assert!(holds(
             &library,
             &tree.path("worker-clients/javascript/state.js")
@@ -748,7 +738,7 @@ mod tests {
         assert_eq!(place(&library, "."), "/work/worker-clients");
         assert_eq!(place(&library, "workers/state"), "/worker-clients");
         // The place of the target too, from the same worker folder.
-        let alias = |worker: &str| guest_alias(&library, &tree.path(worker));
+        let alias = |worker: &str| alias(&library, worker);
         assert_eq!(alias(".").as_deref(), Some("/work/shared/clients"));
         assert_eq!(alias("workers/state").as_deref(), Some("/shared/clients"));
         assert_eq!(alias("shared").as_deref(), Some("/work/clients"));
@@ -856,7 +846,7 @@ mod tests {
         // `worker-clients -> ../worker-clients`: the place of the library,
         // where the copy is. No alias.
         let exact = library("/T/worker-clients");
-        assert_eq!(guest_alias(&exact, web), None);
+        assert_eq!(alias_place_in(WORK, &exact, web), None);
         assert_eq!(
             alias_of(&exact, "web", web, Some("typescript")).expect("no error"),
             None

@@ -907,10 +907,6 @@ impl Mocks {
         Ok(mocks)
     }
 
-    pub fn listeners(&self) -> &[Listener] {
-        &self.listeners
-    }
-
     /// With the `mocks` of the run.
     pub fn with_run(mut self, of_run: Vec<Obj>) -> Mocks {
         self.of_run = of_run;
@@ -1726,7 +1722,7 @@ mod tests {
 
     fn port(mocks: &Mocks, host: &str) -> u16 {
         mocks
-            .listeners()
+            .listeners
             .iter()
             .find(|l| l.destination.host == host)
             .expect("a listener")
@@ -2167,7 +2163,7 @@ mod tests {
         let mocks = Mocks::start(destinations(&cases).expect("destinations"))
             .await
             .expect("listeners");
-        assert_eq!(mocks.listeners().len(), 2);
+        assert_eq!(mocks.listeners.len(), 2);
         assert!(mocks.forwards().is_empty(), "no run yet");
         mocks.give(&cases[0].mocks);
         assert_eq!(

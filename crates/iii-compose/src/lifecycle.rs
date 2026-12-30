@@ -405,14 +405,6 @@ impl Child {
         }
     }
 
-    /// The local process; `None` for a sealed run.
-    pub fn pid(&self) -> Option<u32> {
-        match self {
-            Self::Process(process) => Some(process.pid),
-            Self::Sealed(_) => None,
-        }
-    }
-
     /// Why a sealed run ended on its own, or did not stop; `None` for a process.
     pub fn seal_failure(&self) -> Option<crate::fx::seal::checks::Refusal> {
         match self {

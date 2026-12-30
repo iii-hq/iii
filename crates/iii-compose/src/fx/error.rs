@@ -10,8 +10,6 @@
 
 use std::path::{Path, PathBuf};
 
-use serde_json::{Value, json};
-
 use super::build::{BuildError, BuildErrorKind};
 use super::run::RunError;
 
@@ -184,25 +182,6 @@ impl FxError {
         Self::BadRequest(message.into())
     }
 
-    /// What the error carries beside its message, or None.
-    pub fn data(&self) -> Option<Value> {
-        match self {
-            Self::BuildFailed { log, tail, .. } => Some(json!({ "log": log, "tail": tail })),
-            Self::EngineFailed { log, .. } => Some(json!({ "log": log })),
-            Self::WorkerNotUp { tail, refused, .. } => {
-                Some(json!({ "tail": tail, "refused": refused }))
-            }
-            Self::RecordLost { record, count } => Some(json!({ "record": record, "count": count })),
-            Self::Busy { path } => Some(json!({ "path": path })),
-            Self::Cancelled { operation_id } => Some(json!({ "operation_id": operation_id })),
-            Self::BadRequest(_)
-            | Self::NoSandbox(_)
-            | Self::CoverageLost(_)
-            | Self::GenerateFailed(_)
-            | Self::Stale(_) => None,
-        }
-    }
-
     /// The existing fx error wire shape: send the code and message.
     pub fn to_remote(&self) -> iii_sdk::Error {
         iii_sdk::Error::Remote {
@@ -291,7 +270,6 @@ mod tests {
             operation_id: "op-7".into(),
         };
         assert_eq!(error.to_string(), "operation cancelled");
-        assert_eq!(error.data(), Some(json!({ "operation_id": "op-7" })));
     }
 
     #[test]

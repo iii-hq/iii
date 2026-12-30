@@ -547,13 +547,6 @@ impl Member {
             config: self.config.clone(),
         }
     }
-
-    /// The name of the configuration of the worker.
-    pub fn config_name(&self) -> &str {
-        self.environment
-            .get("III_CONFIG_NAME")
-            .map_or(self.name.as_str(), String::as_str)
-    }
 }
 
 fn describe(
@@ -3136,7 +3129,7 @@ containers:
             vec!["state", "http"]
         );
         assert_eq!(target.tool(), Some(Tool::V8));
-        assert_eq!(target.target().config_name(), "orders");
+        assert_eq!(target.target().environment["III_CONFIG_NAME"], "orders");
         // A dependency carries its interface.json, the target does not.
         tree.write("notes/interface.json", "{}")
             .write("orders/interface.json", "{}");
@@ -3198,7 +3191,7 @@ containers:
         )
         .expect("api");
         assert_eq!(target.name, "api");
-        assert_eq!(target.target().config_name(), "api-config");
+        assert_eq!(target.target().environment["III_CONFIG_NAME"], "api-config");
         assert_eq!(
             target.target().environment.keys().collect::<Vec<_>>(),
             vec!["III_CONFIG_NAME", "A", "Z"]

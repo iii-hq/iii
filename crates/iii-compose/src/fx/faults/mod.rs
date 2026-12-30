@@ -290,13 +290,6 @@ impl Which {
     }
 }
 
-impl Fail {
-    /// `the rename of /data/a gives ENOSPC`.
-    pub fn text(&self) -> String {
-        format!("{} gives {}", self.which.text(), self.error)
-    }
-}
-
 impl Faults {
     pub fn is_empty(&self) -> bool {
         !self.has_program() && !self.has_relay()
