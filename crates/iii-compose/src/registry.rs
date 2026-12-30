@@ -964,6 +964,19 @@ pub(crate) fn installed_artifact(
     .then(|| artifact.sha256.to_ascii_lowercase())
 }
 
+/// Whether `one` and `other`, of the same worker, install the same version and archive.
+pub(crate) fn same_release(
+    one: &ResolvedPackage,
+    other: &ResolvedPackage,
+    platform: Platform,
+) -> bool {
+    let digest = |package: &ResolvedPackage| {
+        let artifact = package.artifacts.get(artifact_target(package, platform))?;
+        Some(artifact.sha256.to_ascii_lowercase())
+    };
+    one.version == other.version && digest(one) == digest(other)
+}
+
 /// Reads `.iii/workers/.packages.json` of the project in `compose_dir`; `None` when there is none.
 pub(crate) fn read_project_packages(compose_dir: &Path) -> Result<Option<ProjectPackages>> {
     let path = crate::build_record::workers_root(compose_dir).join(PROJECT_PACKAGES_FILE);
@@ -1175,35 +1188,84 @@ pub(crate) async fn materialize_project_checked(
         if record.containers.get(container).is_some_and(kept) {
             continue;
         }
-        // Out of `.packages.json` before the directory changes: a run stopped before the copy is
-        // in place (a crash, a kill) leaves no entry that would let the next one skip it.
-        let previous = record.containers.remove(container);
-        let invalidated = match previous {
-            Some(_) => write_project_packages(&workers, &record),
-            None => Ok(()),
-        };
-        // On failure the previous directory is still in place, and so is its entry.
-        let copied =
-            match invalidated.and_then(|()| forget_host_build(compose_dir, container, package)) {
-                Ok(()) => {
-                    copy_package(container, resolved, *platform, cache_root, &workers, &guard).await
-                }
-                Err(error) => Err(error),
-            };
-        if let Err(error) = copied {
-            if let Some(previous) = previous {
-                record.containers.insert(container.clone(), previous);
-            }
+        let replaced = replace_package(
+            compose_dir,
+            cache_root,
+            &mut record,
+            (container, resolved, *platform, package),
+            &guard,
+        );
+        if let Err(error) = replaced.await {
             failure = Some(error);
             break;
         }
-        record.containers.insert(container.clone(), package.clone());
     }
     let written = write_project_packages(&workers, &record);
     match failure {
         Some(error) => Err(error),
         None => written,
     }
+}
+
+/// Replaces the directory and the `.packages.json` entry of one container. The caller holds
+/// `guard`, and writes `record` with the new entry.
+async fn replace_package(
+    compose_dir: &Path,
+    cache_root: &Path,
+    record: &mut ProjectPackages,
+    (container, resolved, platform, package): (&str, &ResolvedPackage, Platform, &ProjectPackage),
+    guard: &std::sync::Arc<WorkersLock>,
+) -> Result<()> {
+    let workers = crate::build_record::workers_root(compose_dir);
+    // Out of `.packages.json` before the directory changes: a run stopped before the copy is
+    // in place (a crash, a kill) leaves no entry that would let the next one skip it.
+    let previous = record.containers.remove(container);
+    let invalidated = match previous {
+        Some(_) => write_project_packages(&workers, record),
+        None => Ok(()),
+    };
+    // On failure the previous directory is still in place, and so is its entry.
+    let copied = match invalidated.and_then(|()| forget_host_build(compose_dir, container, package))
+    {
+        Ok(()) => copy_package(container, resolved, platform, cache_root, &workers, guard).await,
+        Err(error) => Err(error),
+    };
+    let entry = match &copied {
+        Ok(()) => Some(package.clone()),
+        Err(_) => previous,
+    };
+    if let Some(entry) = entry {
+        record.containers.insert(container.to_string(), entry);
+    }
+    copied
+}
+
+/// Before `container` starts from `resolved`: brings its directory and its `.packages.json` entry
+/// to that package when they do not hold it, as after an operation that prepared a new version and
+/// did not start it.
+pub(crate) async fn place_package(
+    compose_dir: &Path,
+    cache_root: &Path,
+    container: &str,
+    resolved: &ResolvedPackage,
+    platform: Platform,
+) -> Result<()> {
+    let recorded = read_project_packages(compose_dir).ok().flatten();
+    if !crate::build_record::is_directory_name(container)
+        || installed_artifact(recorded.as_ref(), container, resolved, platform).is_some()
+    {
+        return Ok(());
+    }
+    let workers = crate::build_record::workers_root(compose_dir);
+    std::fs::create_dir_all(&workers).map_err(io_error(&workers))?;
+    let guard = std::sync::Arc::new(lock_project_workers(&workers).await?);
+    crate::build_record::ignore_all(&workers)?;
+    // Read again under the lock: another run can have changed it.
+    let mut record = read_project_packages(compose_dir)?.unwrap_or_default();
+    let package = ProjectPackage::locked(container, resolved, platform)?;
+    let package = (container, resolved, platform, &package);
+    replace_package(compose_dir, cache_root, &mut record, package, &guard).await?;
+    write_project_packages(&workers, &record)
 }
 
 /// Deletes `.iii/build/<container>/build.json` when it records a host build made from `package`,
@@ -5246,6 +5308,42 @@ mod tests {
             names,
             [".gitignore", ".lock", ".packages.json", "queue", "state"],
             "no staging directory is left"
+        );
+    }
+
+    /// A start brings back the package of its declaration, and forgets the build that was in the
+    /// first copy. With that package in place already, it changes nothing.
+    #[tokio::test]
+    async fn a_start_places_the_package_that_it_runs() {
+        let project = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let workers = crate::build_record::workers_root(project.path());
+        let (one, two) = (package_archive("state 1"), package_archive("state 2"));
+        let old = locked(project.path(), cache.path(), &[("state", "1.0.0", &one)]).await;
+        let new = locked(project.path(), cache.path(), &[("state", "1.1.0", &two)]).await;
+        let place = async |lock: &PreparedLock| {
+            let (_, package) = lock.packages().find(|(key, _)| *key == "state").unwrap();
+            let host = Platform::Host;
+            let placed = place_package(project.path(), cache.path(), "state", package, host);
+            placed.await.unwrap();
+        };
+        // Nothing was copied yet.
+        place(&old).await;
+        std::fs::write(workers.join("state/built"), "").unwrap();
+        place(&old).await;
+        assert!(workers.join("state/built").exists(), "copied once more");
+        materialize_project(project.path(), cache.path(), &new)
+            .await
+            .unwrap();
+
+        place(&old).await;
+
+        let data = std::fs::read_to_string(workers.join("state/lib/data.txt")).unwrap();
+        assert_eq!(data, "state 1");
+        assert!(!workers.join("state/built").exists());
+        assert_eq!(
+            recorded(project.path())["containers"]["state"],
+            serde_json::json!({ "name": "state", "version": "1.0.0", "sha256": sha256_of(&one) })
         );
     }
 

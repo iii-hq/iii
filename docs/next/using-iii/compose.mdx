@@ -620,19 +620,25 @@ Other calls that read the file:
   first.
 - A new start of Compose, such as `iii compose --up`, also reads the file.
 - `compose::restart worker=<key>` restarts the worker from the declaration that Compose holds. It
-  does not apply an edit of the file, as `docker compose restart` does not. It reads the file only
-  to check it, to resolve its packages, and to take `fx.trust.authors`, so a removed author counts
-  no more. It fails when the file does not load. Each start reads its `env_file` again.
+  does not apply an edit of the file, as `docker compose restart` does not, also when the edit gives
+  the worker another package version. It reads the file only to check it, to resolve and lock its
+  packages, and to take `fx.trust.authors`, so a removed author counts no more. It fails when the
+  file does not load. Each start reads its `env_file` again.
+- `compose::build` also builds the declaration that Compose holds. Apply the edit first, with
+  `compose::up`: it builds a new package version itself.
 - When `compose::add` or `compose::remove` changes the file, Compose then holds the file as it is
   on disk, with that change. The call starts, restarts, or stops the workers its change touches,
   then starts every declared worker that is not running, from that file. An edit by hand of another
-  running worker does not restart the worker in this call. It applies at that worker's next start,
-  and the next `compose::up` restarts the worker to apply it. A new package version waits for that
-  `compose::up`: until then the worker keeps the package that it runs, with its files in
-  `.iii/workers/`. A worker that an edit by hand took out of the file also keeps running until the
-  next `compose::up`, which removes it. When it is a VM and the call restarts its sandbox adapter,
-  it stops with the adapter, and the answer names it.
-- A `compose::update` that restarts the project reads the file again.
+  running worker waits for the next `compose::up`: until then that worker keeps the declaration that
+  it runs, with its package files in `.iii/workers/`, also when it starts again after a crash. A
+  worker that an edit by hand took out of the file also keeps running until the next `compose::up`,
+  which removes it. When it is a VM and the call restarts its sandbox adapter, it stops with the
+  adapter, and the answer names it.
+- `compose::add` also compares the workers that it names with the file, as `compose::up` does, and
+  restarts one that runs something else, also when the file already has all that the call asks for.
+- A `compose::update` that moves a package restarts the project from the file. One that moves none
+  compares the workers that it updates with the file, and restarts only those that run something
+  else.
 
 ### Updating workers
 

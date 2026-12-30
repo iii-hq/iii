@@ -423,7 +423,8 @@ impl Project {
     /// Cancellation while waiting for the metadata lock leaves disk untouched;
     /// after it is acquired, persistence and attachment have no cancellation point.
     /// The declarations of `rewritten`, the containers the explicit VM mode was just written for
-    /// (spec 7.3) and the adapter it added or updated, are taken whole from `resolved`.
+    /// (spec 7.3) and the adapter it added or updated, are taken whole from `resolved`. Another
+    /// container keeps the version that it holds: a new one comes with a restart.
     pub(crate) async fn commit_prepared_packages(
         &self,
         resolved: &ComposeFile,
@@ -451,7 +452,12 @@ impl Project {
             let Some(source) = resolved.containers.get(key) else {
                 continue;
             };
-            if source.worker == container.worker && source.version == container.version {
+            let platform = crate::vm_binary::platform(source);
+            let same = match (&container.resolved_package, &source.resolved_package) {
+                (Some(held), Some(new)) => crate::registry::same_release(held, new, platform),
+                (held, _) => held.is_none(),
+            };
+            if source.worker == container.worker && source.version == container.version && same {
                 container.resolved_package = source.resolved_package.clone();
             }
         }
@@ -1582,7 +1588,7 @@ impl Project {
             )),
             None => signal,
         };
-        self.keep_packages(&inner, &mut file);
+        self.leave_alone(&inner, &mut file, restart).await;
         let up = UpAfter::Except {
             operation_id: format!("{operation_id}-up"),
             skip: self.keep_undeclared(&mut file, &[]).await,
@@ -1596,34 +1602,90 @@ impl Project {
         (reconciled.restarted, reconciled.up, reconciled.interrupted)
     }
 
-    /// Puts back into `file`, which a `compose::add` or a `compose::remove` makes the held one, the
-    /// declaration that a worker last started from, when the file gives it another package and
-    /// `.iii/workers/` still has that one: a restart by its policy runs what its files are, and the
-    /// next `compose::up` applies the edit.
-    fn keep_packages(&self, inner: &Inner, file: &mut ComposeFile) {
-        let packages = crate::registry::read_project_packages(&file.base_dir);
-        let packages = packages.ok().flatten();
-        let installed = |key: &str, container: &crate::config::Container| {
-            container.resolved_package.as_ref().is_some_and(|package| {
-                let platform = crate::vm_binary::platform(container);
-                crate::registry::installed_artifact(packages.as_ref(), key, package, platform)
-                    .is_some()
-            })
+    /// The running workers that a call which reads `file` and restarts `restart` leaves alone: they
+    /// run something else than `file` says, and nothing of theirs changes before a restart. Their
+    /// files in `.iii/workers/`, their entry in `.packages.json`, and their declaration here stay
+    /// as they are, together. A VM that goes down with a restarted adapter is not one of them.
+    pub(crate) async fn left_alone(
+        &self,
+        file: &ComposeFile,
+        restart: &[String],
+    ) -> std::collections::BTreeSet<String> {
+        let inner = self.inner.lock().await;
+        self.left_alone_locked(&inner, file, restart).await
+    }
+
+    async fn left_alone_locked(
+        &self,
+        inner: &Inner,
+        file: &ComposeFile,
+        restart: &[String],
+    ) -> std::collections::BTreeSet<String> {
+        let vms = self.vms_hosted_by_any(inner, restart).await;
+        let held = self.file.read().await;
+        // One that a 0.26 daemon started has no declaration that can start again.
+        let startable = |key: &String| {
+            let container = held.containers.get(key);
+            !container.is_some_and(|held_one| crate::sandbox::migration_due(&held, held_one))
         };
-        for (key, container) in &mut file.containers {
-            if let Some(ran) = started(&inner.state, key)
-                && matches!(
-                    container.worker,
-                    crate::config::WorkerSource::Package { .. }
-                )
-                && !installed(key, container)
-                && installed(key, ran)
+        let left = |key: &&String| match file.containers.get(*key) {
+            None => true,
+            Some(after) => {
+                let same = started(&inner.state, key).is_some_and(|ran| edit::same(ran, after));
+                !same && !vms.contains(key) && startable(key)
+            }
+        };
+        let running = inner.children.keys().filter(|key| runs(inner, key));
+        let running = running.filter(|key| !restart.contains(key));
+        running.filter(left).cloned().collect()
+    }
+
+    /// Makes `file`, which a call that restarts `restart` read, the one to hold after it: see
+    /// [`Self::left_alone`]. A dependency that left the file leaves those workers too. The engine
+    /// that runs keeps its section.
+    async fn leave_alone(&self, inner: &Inner, file: &mut ComposeFile, restart: &[String]) {
+        let left = self.left_alone_locked(inner, file, restart).await;
+        let held = self.file.read().await;
+        file.engine.clone_from(&held.engine);
+        for key in &left {
+            if let (Some(container), Some(held)) =
+                (file.containers.get_mut(key), held.containers.get(key))
             {
                 let start_after = std::mem::take(&mut container.start_after);
-                *container = ran.clone();
+                *container = held.clone();
                 container.start_after = start_after;
             }
         }
+    }
+
+    /// Holds `file`, for a call that restarts nothing and starts workers that do not run.
+    pub(crate) async fn hold(&self, mut file: ComposeFile) {
+        let inner = self.inner.lock().await;
+        self.leave_alone(&inner, &mut file, &[]).await;
+        self.keep_undeclared(&mut file, &[]).await;
+        *self.file.write().await = file;
+    }
+
+    /// Holds what `file` declares for each of `keys` that runs: its files in `.iii/workers/` are
+    /// the new ones already, and a rebuild that did not finish keeps it from its restart. Its new
+    /// dependencies come with that restart.
+    pub(crate) async fn hold_unbuilt(&self, file: &ComposeFile, keys: &[String]) {
+        let inner = self.inner.lock().await;
+        let mut held = self.file.write().await;
+        for key in keys.iter().filter(|key| runs(&inner, key)) {
+            if let (Some(held), Some(container)) =
+                (held.containers.get_mut(key), file.containers.get(key))
+            {
+                let start_after = std::mem::take(&mut held.start_after);
+                *held = container.clone();
+                held.start_after = start_after;
+            }
+        }
+    }
+
+    /// The containers of the file this project holds.
+    pub(crate) async fn held_keys(&self) -> std::collections::BTreeSet<String> {
+        self.file.read().await.containers.keys().cloned().collect()
     }
 
     /// Puts into `file`, which a `compose::add` or a `compose::remove` of `removed` makes the held
@@ -1662,7 +1724,7 @@ impl Project {
     /// workers whose rebuild failed (`unbuilt`): they keep running too.
     pub(crate) async fn up_declared_until_shutdown(
         &self,
-        declared: ComposeFile,
+        mut declared: ComposeFile,
         target: Option<&str>,
         held_back: &std::collections::BTreeSet<String>,
         unbuilt: Vec<OpResult>,
@@ -1682,6 +1744,8 @@ impl Project {
         let mut inner = shutdown.run(self.inner.lock()).await?;
         let mut edit = self.edit_locked(&inner, &declared, target).await;
         edit.restart.retain(|key| !held_back.contains(key));
+        self.leave_alone(&inner, &mut declared, &edit.touched())
+            .await;
         if edit.is_empty() {
             // Nothing a running worker runs changed: what only the file holds, such as
             // `stop_timeout`, applies from now on, and a worker that does not run starts from it.
@@ -2177,7 +2241,7 @@ impl Project {
         let mut inner = self.inner.lock().await;
         inner.restarts.operator_took_control(None);
         let vms = self.vms_hosted_by_any(&inner, removed).await;
-        self.keep_packages(&inner, &mut file);
+        self.leave_alone(&inner, &mut file, removed).await;
         let skip = self.keep_undeclared(&mut file, removed).await;
         let Inner {
             children,
@@ -3444,6 +3508,28 @@ mod sealed_tests {
             // A shutdown stops only what the held file declares.
             child.stop(Duration::from_millis(100)).await;
         }
+    }
+
+    /// An edit of the `engine:` section does not reach the engine that runs: after a
+    /// `compose::add`, the project still holds the first section, so the next call names the edit.
+    #[tokio::test]
+    async fn an_add_keeps_the_engine_section_of_the_running_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker-compose.yaml");
+        let file = |port: u16| {
+            let text = format!(
+                "engine: {{ url: 'ws://127.0.0.1:{port}/ws', workers: {{}} }}\ncontainers: {{}}\n"
+            );
+            ComposeFile::parse(&text, &path).unwrap()
+        };
+        let namespace = format!("engine-{}", uuid::Uuid::new_v4());
+        let url = "ws://127.0.0.1:1/ws";
+        let engine = Arc::new(EngineClient::connect(url, "compose", "engine-test"));
+        let project = Project::open(&namespace, "default".into(), file(1), engine, url.into());
+        let project = project.await.unwrap();
+        project.reconcile_file(file(2), &[], "add".into()).await;
+        assert_eq!(project.held_engine().await, file(1).engine);
+        project.shutdown().await;
     }
 
     /// iii fx: a load of a project whose recorded owner is another live compose leaves that
@@ -6150,10 +6236,10 @@ mod adapter_restart_tests {
         }
     }
 
-    /// A VM edited before a `compose::add`, whose command then ends: neither its policy nor an `up`
-    /// reattaches to the VM of the first declaration.
+    /// A VM edited before a `compose::add`, whose command then ends: its policy comes back on its
+    /// VM, from the declaration that it ran, and the `up` that applies the edit boots a new one.
     #[tokio::test]
-    async fn a_killed_iii_sandbox_run_of_an_edited_vm_boots_its_vm_anew() {
+    async fn a_killed_iii_sandbox_run_of_an_edited_vm_boots_its_vm_anew_with_the_edit() {
         for policy in ["restart: always", ""] {
             let (dir, project, vm) = own_vm_project(policy).await;
             let up = project.up(None, "up".into()).await;
@@ -6161,15 +6247,28 @@ mod adapter_restart_tests {
             let mut edited = project.held_file().await;
             let own = edited.containers.get_mut("own").unwrap();
             own.environment.insert("LABEL".into(), "v2".into());
-            let (_, up, _) = project.reconcile_file(edited, &[], "add".into()).await;
+            let (_, up, _) = project
+                .reconcile_file(edited.clone(), &[], "add".into())
+                .await;
             assert!(!up.changed, "{up:?}");
 
             let killed = kill_own_vm_command(dir.path(), &project, &vm).await;
-            if policy.is_empty() {
-                let up = project.up(None, "up".into()).await;
-                assert_eq!(up.status, OpStatus::Ok, "{up:?}");
+            if !policy.is_empty() {
+                assert_own_vm_came_back(&project, killed).await;
+                assert_eq!(vm.lock().unwrap().stops.len(), 0);
             }
-
+            let up = project
+                .up_declared_until_shutdown(
+                    edited,
+                    None,
+                    &Default::default(),
+                    Vec::new(),
+                    "up".into(),
+                    project.shutdown.signal(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(up.status, OpStatus::Ok, "{up:?}");
             assert_own_vm_came_back(&project, killed).await;
             assert_eq!(vm.lock().unwrap().stops.len(), 1, "{policy:?}");
             project.shutdown().await;

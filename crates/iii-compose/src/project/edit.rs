@@ -80,6 +80,11 @@ impl Edit {
     pub(crate) fn is_empty(&self) -> bool {
         self.restart.is_empty() && self.removed.is_empty()
     }
+
+    /// Every worker that this edit stops.
+    pub(crate) fn touched(&self) -> Vec<String> {
+        self.restart.iter().chain(&self.removed).cloned().collect()
+    }
 }
 
 /// Whether a worker that started from `started` runs what `after` declares. Every field of the
@@ -106,8 +111,9 @@ pub(crate) fn same(started: &Container, after: &Container) -> bool {
         restart,
         fx,
     } = started;
+    let platform = crate::vm_binary::platform(after);
     let same_version = match (resolved_package, &after.resolved_package) {
-        (Some(ran), Some(locked)) => ran.version == locked.version,
+        (Some(ran), Some(locked)) => crate::registry::same_release(ran, locked, platform),
         _ => *version == after.version,
     };
     *worker == after.worker

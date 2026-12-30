@@ -2034,6 +2034,16 @@ async fn start_one_until_shutdown(
             .into());
     }
     slot.starting();
+    if let Some(resolved) = &container.resolved_package {
+        let file = crate::spawn::canonical_compose_file(&ctx.file.path);
+        wait_or_interrupt!(crate::registry::place_package(
+            file.parent().unwrap_or(std::path::Path::new(".")),
+            ctx.package_cache,
+            key,
+            resolved,
+            crate::vm_binary::platform(container),
+        ))?;
+    }
     if let Some(reason) = crate::build_step::due(&ctx.file.path, key, container).await {
         let detail = reason.describe();
         report::daemon_line(&format!("{key}: {detail}"), false);
