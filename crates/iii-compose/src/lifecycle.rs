@@ -8715,6 +8715,7 @@ mod start_first_tests {
         dir: tempfile::TempDir,
         project: Arc<crate::project::Project>,
         engine: Arc<Faults>,
+        url: String,
         _cleanup: crate::daemon::findings_lifecycle_tests::ProcessCleanup,
     }
 
@@ -8844,7 +8845,7 @@ mod start_first_tests {
                 "shop".into(),
                 file,
                 engine,
-                url,
+                url.clone(),
             )
             .await
             .unwrap();
@@ -8854,6 +8855,7 @@ mod start_first_tests {
                 dir,
                 project,
                 engine: faults,
+                url,
                 _cleanup: cleanup,
             }
         }
@@ -9217,31 +9219,43 @@ mod start_first_tests {
         assert_eq!(outdated, (false, true));
     }
 
-    /// A worker that a take-over started runs what the file of the new copy says.
+    /// A second copy with an edited file takes `api` over from the running one: the worker that it
+    /// started runs that file.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_worker_that_was_taken_over_runs_the_file_of_the_new_copy() {
         let api = Running::up("").await;
         let before = api.project.held_file().await;
-        let down = api.project.down(None, "down".into()).await;
-        assert_eq!(down.status, crate::lifecycle::OpStatus::Ok, "{down:?}");
-        std::fs::remove_file(api.dir.path().join("starts")).unwrap();
-        // As the take-over of the daemon's name does.
-        api.project.engine().mark_handover();
-        let shutdown = crate::shutdown::ShutdownController::default();
-        let up = api
-            .project
-            .take_over_until_shutdown("take".into(), shutdown.signal(), &Default::default())
-            .await
-            .expect("it is not interrupted");
         let path = api.dir.path().join("worker-compose.yaml");
         let text = std::fs::read_to_string(&path).unwrap();
         std::fs::write(&path, text.replace("sleep 60", "sleep 61")).unwrap();
-        let outdated = outdated_for(&api, &before).await;
+        let after = ComposeFile::load(&path).unwrap();
+        let engine = crate::engine::EngineClient::connect(&api.url, "second", "shop");
+        while !engine.is_connected() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        // As the take-over of the daemon's name does.
+        engine.mark_handover();
+        let copy = crate::project::Project::open(
+            &format!("second-copy-{}", uuid::Uuid::new_v4()),
+            "shop".into(),
+            after.clone(),
+            Arc::new(engine),
+            api.url.clone(),
+        )
+        .await
+        .unwrap();
+        let shutdown = crate::shutdown::ShutdownController::default();
+        let up = copy
+            .take_over_until_shutdown("take".into(), shutdown.signal(), &Default::default())
+            .await
+            .expect("it is not interrupted");
+        let outdated = (copy.outdated(&before).await, copy.outdated(&after).await);
+        copy.shutdown().await;
         api.project.shutdown().await;
         assert_eq!(up.status, crate::lifecycle::OpStatus::Ok, "{up:?}");
         let asked = api.engine.asked.load(Ordering::SeqCst);
         assert!(asked, "it did not take the name over");
-        assert_eq!(outdated, (false, true));
+        assert_eq!(outdated, (vec!["api".to_string()], vec![]));
     }
 
     const TIERS: &str = "      order: start-first\n    fx: {tiers: [read-only]}\n";
@@ -9320,7 +9334,9 @@ mod start_first_tests {
     async fn an_update_cancelled_before_it_got_to_a_worker_is_still_pending() {
         let api = Running::up("").await;
         let operations = crate::operation::OperationManager::new(api.project.engine().client());
-        let operation = operations.create_with_id("add".into(), 1).await.unwrap();
+        // An id of its own: operations are found by their prefix, in the whole process.
+        let id = format!("cancelled-{}", uuid::Uuid::new_v4());
+        let operation = operations.create_with_id(id.clone(), 1).await.unwrap();
         operation.cancel();
         let path = api.dir.path().join("worker-compose.yaml");
         let text = std::fs::read_to_string(&path).unwrap();
@@ -9328,7 +9344,7 @@ mod start_first_tests {
         let file = ComposeFile::load(&path).unwrap();
         let (_, _, interrupted) = api
             .project
-            .reconcile_file(file.clone(), &["api".into()], "add".into())
+            .reconcile_file(file.clone(), &["api".into()], id)
             .await;
         let pending = api.project.pending_rebuilds(&file).await;
         api.project.shutdown().await;

@@ -1940,7 +1940,7 @@ impl Daemon {
             );
         };
         self.validate_engine_policy_text(path, &text)?;
-        let declared = crate::ComposeFile::parse(&text, path)?;
+        let declared = crate::ComposeFile::parse_as_loaded(&text, path)?;
         for alias in aliases {
             crate::registry::warn_alias(
                 &alias.container,
@@ -1975,7 +1975,7 @@ impl Daemon {
             .collect::<Vec<_>>();
         let container = requested[0].clone();
 
-        let mut current = crate::ComposeFile::parse(&edited, path)?;
+        let mut current = crate::ComposeFile::parse_as_loaded(&edited, path)?;
         let package_cache = crate::state::StateStore::package_cache()?;
         let mut selected_versions = selected_versions;
         let mut force = selected_versions.keys().cloned().collect();
@@ -2176,7 +2176,7 @@ impl Daemon {
             path: path.to_path_buf(),
             source,
         })?;
-        let mut declared = ComposeFile::parse(&snapshot, path.to_path_buf())?;
+        let mut declared = ComposeFile::parse_as_loaded(&snapshot, path)?;
         crate::lockfile::attach(&mut declared)?;
         let mut plan =
             crate::dependencies::plan(&declared, declarations, &crate::dependencies::Policy::Add)
@@ -2314,7 +2314,7 @@ impl Daemon {
             path: path.to_path_buf(),
             source,
         })?;
-        let compose = crate::ComposeFile::parse(&text, path)?;
+        let compose = crate::ComposeFile::parse_as_loaded(&text, path)?;
         self.engine_policy.validate_project(&compose)?;
         let selection = select_update(path, &text, &compose, workers)?;
         let unchanged = |considered: &[String]| {
@@ -2466,7 +2466,7 @@ impl Daemon {
             }
         }
 
-        let mut current = crate::ComposeFile::parse(&edited, path)
+        let mut current = crate::ComposeFile::parse_as_loaded(&edited, path)
             .map_err(|error| explain_update_cycle(error, compose, path, &resolved_edges))?;
         let mut force = selected_versions.keys().cloned().collect();
         let mut prepared = self
@@ -2594,7 +2594,7 @@ impl Daemon {
             path: path.to_path_buf(),
             source,
         })?;
-        let compose = crate::ComposeFile::parse(&text, path)?;
+        let compose = crate::ComposeFile::parse_as_loaded(&text, path)?;
         self.engine_policy.validate_project(&compose)?;
         let UpdateSelection {
             requested,
@@ -2948,7 +2948,7 @@ impl Daemon {
         })?;
         self.validate_engine_policy_text(path, &text)?;
         let requested = workers.iter().map(String::as_str).collect::<BTreeSet<_>>();
-        let mut before = crate::ComposeFile::parse(&text, path)?;
+        let mut before = crate::ComposeFile::parse_as_loaded(&text, path)?;
         crate::lockfile::attach(&mut before)?;
         // The generated adapter goes once this edit leaves no VM needing it.
         let allow_remove =
@@ -2966,7 +2966,7 @@ impl Daemon {
         let edit_order: Vec<&str> = removal_order.iter().map(String::as_str).collect();
         let mut edited = crate::edit::remove_containers(&text, &edit_order)?;
 
-        let mut current = crate::ComposeFile::parse(&edited, path)?;
+        let mut current = crate::ComposeFile::parse_as_loaded(&edited, path)?;
         self.engine_policy.validate_project(&current)?;
         let namespace = self.project_namespace(&current);
         crate::manifest::validate_offline(&current, &namespace)?;
@@ -9280,6 +9280,15 @@ containers:
         }
     }
 
+    /// The version of `web` in `compose::status`.
+    #[cfg(unix)]
+    async fn shown_version(daemon: &Daemon, path: &Path) -> String {
+        let project = daemon.loaded_project(path).await.unwrap();
+        let status = project.status().await.unwrap();
+        let web = status.into_iter().find(|shown| shown.container == "web");
+        web.unwrap().version.unwrap()
+    }
+
     /// What an operation does with the running `web` that an edit by hand changed.
     #[cfg(unix)]
     #[derive(Clone, Copy, PartialEq)]
@@ -9396,6 +9405,8 @@ containers:
                     .unwrap();
                 let record = record.containers["web"].version.clone();
                 check("the record", record, runs.0.clone());
+                let shown = shown_version(&daemon, &path).await;
+                check("the version in the status", shown, runs.0.clone());
                 let held = daemon
                     .loaded_project(&path)
                     .await
@@ -9504,6 +9515,7 @@ containers:
                     let failed = failed.await.unwrap();
                     assert_eq!(failed["status"], "failed", "{operation}: {failed}");
                     assert_eq!(ran(&root).0, "0.1.0", "{operation}");
+                    assert_eq!(shown_version(&daemon, &path).await, "0.1.0", "{operation}");
                     std::fs::remove_file(root.join("fail-web")).unwrap();
                     for by_hand in ["build web", "restart web"] {
                         let done = operate(&daemon, &path, by_hand, "0.2.0");
@@ -9511,6 +9523,7 @@ containers:
                         assert_eq!(done["status"], "ok", "{operation}, {by_hand}: {done}");
                     }
                     assert_eq!(ran(&root).0, "0.2.0", "{operation}");
+                    assert_eq!(shown_version(&daemon, &path).await, "0.2.0", "{operation}");
                     let up = daemon.up(Some(&path), None, "last".into()).await.unwrap();
                     assert!(!up.changed, "{operation}: {up:?}");
                 };
@@ -9522,6 +9535,81 @@ containers:
             let cache = cache.path().to_path_buf();
             Box::pin(crate::state::TEST_PACKAGE_CACHE.scope(cache, calls)).await;
         }
+    }
+
+    /// An edit of `fx.trust.authors`, then an update of `web` whose rebuild fails: a restart of
+    /// `web` by its policy runs the new package with the trust of the file.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_restart_after_a_failed_rebuild_runs_with_the_trust_of_the_file() {
+        const TRUST: &str = "fx: {trust: {authors: [acme]}}\n";
+        for (before, after, ceiling) in [(TRUST, "", "self-declared"), ("", TRUST, "confirmed")] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().to_path_buf();
+            let cache = tempfile::tempdir().unwrap();
+            let calls = async {
+                let (server, path, daemon, project) =
+                    running_package_project(&root, &["web"]).await;
+                let calls = async {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    std::fs::write(&path, format!("{before}{text}")).unwrap();
+                    let up = operate(&daemon, &path, "up", "0.1.0").await.unwrap();
+                    assert_eq!(up["status"], "ok", "{up}");
+
+                    std::fs::write(&path, format!("{after}{text}")).unwrap();
+                    std::fs::write(root.join("fail-web"), "").unwrap();
+                    let update = operate(&daemon, &path, "update web", "0.2.0");
+                    let update = update.await.unwrap();
+                    assert_eq!(update["status"], "failed", "{update}");
+                    std::fs::remove_file(root.join("fail-web")).unwrap();
+                    let again = project.restart_one("web", "policy".into()).await;
+                    assert_eq!(again.status, OpStatus::Ok, "{again:?}");
+
+                    assert_eq!(ran(&root).0, "0.2.0");
+                    let fx = std::fs::read_to_string(root.join("web/fx.json")).unwrap();
+                    assert!(fx.contains(&format!("\"{ceiling}\"")), "{after:?}: {fx}");
+                };
+                crate::registry::TEST_REGISTRY
+                    .scope(server.uri(), calls)
+                    .await;
+                daemon.shutdown().await;
+            };
+            let cache = cache.path().to_path_buf();
+            Box::pin(crate::state::TEST_PACKAGE_CACHE.scope(cache, calls)).await;
+        }
+    }
+
+    /// A compose file named through a link to its folder: each call reads the same declarations, so
+    /// none restarts a worker that did not change.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_named_through_a_link_restarts_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("project");
+        std::fs::create_dir(&root).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        let path = link.join("worker-compose.yaml");
+        let workers = [("a", "", "a1"), ("y", "", "y1")];
+        std::fs::write(&path, label_project(&root, "", &workers)).unwrap();
+        let daemon = connected_daemon("through-a-link", pid_engine(&root).await).await;
+        let cache = tempfile::tempdir().unwrap();
+        crate::state::TEST_PACKAGE_CACHE
+            .scope(cache.path().to_path_buf(), async {
+                let up = daemon.up(Some(&path), None, "first".into()).await.unwrap();
+                assert_eq!(up.status, OpStatus::Ok, "{up:?}");
+                change_another(&daemon, &path, "add").await;
+                let pids = || ["a", "n"].map(|key| pid_of(&root, key));
+                let before = pids();
+                let add = change_another(&daemon, &path, "add").await;
+                assert!(!add.changed, "{add:?}");
+                change_another(&daemon, &path, "remove").await;
+                let up = daemon.up(Some(&path), None, "last".into()).await.unwrap();
+                assert!(!up.changed, "{up:?}");
+                assert_eq!(pids(), before);
+            })
+            .await;
+        daemon.shutdown().await;
     }
 
     /// A person writes the new worker `n` in the file, and a `compose::add` of it changes nothing

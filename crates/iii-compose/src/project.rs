@@ -1741,19 +1741,21 @@ impl Project {
         *self.file.write().await = file;
     }
 
-    /// Holds what `file` declares for each of `keys` that runs: its files in `.iii/workers/` are
-    /// the new ones already, and a rebuild that did not finish keeps it from its restart. Its new
-    /// dependencies come with that restart.
+    /// Holds what `file` declares for each of `keys` that runs, with the trust of `file`: its files
+    /// in `.iii/workers/` are the new ones already, and a rebuild that did not finish keeps it from
+    /// its restart. Its new dependencies come with that restart.
     pub(crate) async fn hold_unbuilt(&self, file: &ComposeFile, keys: &[String]) {
         let inner = self.inner.lock().await;
         let mut held = self.file.write().await;
+        let ComposeFile { containers, fx, .. } = &mut *held;
         for key in keys.iter().filter(|key| runs(&inner, key)) {
             if let (Some(held), Some(container)) =
-                (held.containers.get_mut(key), file.containers.get(key))
+                (containers.get_mut(key), file.containers.get(key))
             {
                 let start_after = std::mem::take(&mut held.start_after);
                 *held = container.clone();
                 held.start_after = start_after;
+                fx.trusted_authors.clone_from(&file.fx.trusted_authors);
             }
         }
     }
@@ -3274,10 +3276,12 @@ impl Project {
                     (false, Some(status)) => status,
                     (false, None) => ChildStatus::Stopped,
                 };
+                // It can run another version than the held one, as after a build that failed.
+                let ran = started(&inner.state, key).filter(|_| running);
                 ContainerStatus {
                     container: key.clone(),
                     state,
-                    version: container.version_label(),
+                    version: ran.unwrap_or(container).version_label(),
                     requested: container.requested().map(str::to_owned),
                     pid: record.filter(|_| running).and_then(|record| record.pid),
                     owned: inner.children.contains_key(key),
@@ -3409,15 +3413,15 @@ impl Project {
 pub struct ContainerStatus {
     pub container: String,
     pub state: ChildStatus,
-    /// Locked package version, or `local` for a `path://` worker. Absent for
-    /// a package while the lock holds no result for its current selector.
+    /// Locked package version, or `local` for a `path://` worker. A worker that
+    /// runs has the version that it runs. Absent for a package that does not
+    /// run while the lock holds no result for its current selector.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     /// Registry selector of a `package://` worker as the project declares it
     /// in `worker-compose.yaml`: a tag such as `latest`, a semver range, or an
-    /// exact version. `compose::update worker=<name>` resolves it again, and
-    /// `version` is present only while the lock holds a result for this
-    /// selector. Absent for a `path://` worker.
+    /// exact version. `compose::update worker=<name>` resolves it again.
+    /// Absent for a `path://` worker.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub requested: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

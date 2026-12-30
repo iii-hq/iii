@@ -275,9 +275,11 @@ to 10 s.
 expansion: a tag such as `latest`, a semver range, or an exact version. It is the selector that
 `compose::update worker=<name>` resolves again, so the release it selects now is the version that
 call moves to; a release outside it needs `worker=<name>@<selector>`. A `compose::update` without
-`worker` or `workers` resolves `latest` for every package instead. `version` is present only while
-the lock holds a result for that selector, so a worker whose selector changed in the file reports no
-`version` until Compose resolves it. A `path://` worker reports no `requested`.
+`worker` or `workers` resolves `latest` for every package instead. A worker that runs reports the
+`version` that it runs, also while a newer one waits for its restart or its build. For a worker that
+does not run, `version` is present only while the lock holds a result for that selector, so a worker
+whose selector changed in the file reports no `version` until Compose resolves it. A `path://` worker
+reports no `requested`.
 
 The response also carries the platform Compose resolves packages for. `target` is the target triple
 the daemon sends first as `target` to the registry's `POST /resolve`. `targets` lists every triple
