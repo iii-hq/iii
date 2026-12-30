@@ -290,41 +290,13 @@ async fn pass(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncBufReadExt, BufReader};
-
-    /// A guest in this process: it joins each connection of the relay to `server`.
-    async fn guest(relay: &Relay, server: u16) {
-        let (token, host) = (relay.token.clone(), relay.port);
-        let hello = move |id: String| {
-            let token = token.clone();
-            async move {
-                let mut stream = TcpStream::connect(("127.0.0.1", host)).await?;
-                stream
-                    .write_all(format!("{token} {id}\n").as_bytes())
-                    .await?;
-                std::io::Result::Ok(stream)
-            }
-        };
-        let control = hello("0".into()).await.expect("the relay");
-        tokio::spawn(async move {
-            let mut asks = BufReader::new(control).lines();
-            while let Ok(Some(ask)) = asks.next_line().await {
-                let id = ask.split(' ').next().expect("an id").to_string();
-                let mut out = hello(id).await.expect("the relay");
-                let mut server = TcpStream::connect(("127.0.0.1", server))
-                    .await
-                    .expect("the server");
-                tokio::spawn(
-                    async move { tokio::io::copy_bidirectional(&mut out, &mut server).await },
-                );
-            }
-        });
-    }
+    use crate::fx::postgres::relay::guest;
 
     async fn bench() -> (TcpListener, Proxy) {
         let server = TcpListener::bind(("127.0.0.1", 0)).await.expect("a server");
         let relay = Arc::new(Relay::start().await.expect("the relay"));
-        guest(&relay, server.local_addr().expect("an address").port()).await;
+        let port = server.local_addr().expect("an address").port();
+        guest(&relay, port, format!("6379 {FROM}")).await;
         let proxy = Proxy::start(relay, 6379).await.expect("the proxy");
         (server, proxy)
     }
@@ -434,7 +406,8 @@ mod tests {
         let mut client = dial(&proxy).await;
         client.write_all(b"early").await.expect("bytes");
         tokio::time::sleep(Duration::from_millis(50)).await;
-        guest(&relay, server.local_addr().expect("an address").port()).await;
+        let port = server.local_addr().expect("an address").port();
+        guest(&relay, port, format!("6379 {FROM}")).await;
         let (mut backend, _) = server.accept().await.expect("a connection");
         let mut five = [0; 5];
         backend.read_exact(&mut five).await.expect("bytes");

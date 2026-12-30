@@ -177,3 +177,38 @@ async fn hello(mut stream: TcpStream, token: &str) -> Option<(u64, TcpStream)> {
     let _ = stream.set_nodelay(true);
     Some((id.parse().ok()?, stream))
 }
+
+/// A guest in this process, for a test: it answers the relay and joins each
+/// connection to `server`. Each dial of the relay is to `dialed`.
+#[cfg(test)]
+pub(crate) async fn guest(relay: &Relay, server: u16, dialed: String) {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let (token, host) = (relay.token.clone(), relay.port);
+    let hello = move |id: String| {
+        let token = token.clone();
+        async move {
+            let mut stream = TcpStream::connect(("127.0.0.1", host))
+                .await
+                .expect("the relay");
+            stream
+                .write_all(format!("{token} {id}\n").as_bytes())
+                .await
+                .expect("hello");
+            stream
+        }
+    };
+    let control = hello("0".into()).await;
+    tokio::spawn(async move {
+        let mut asks = BufReader::new(control).lines();
+        while let Ok(Some(ask)) = asks.next_line().await {
+            let id = ask.split(' ').next().expect("an id").to_string();
+            assert_eq!(ask, format!("{id} {dialed}"));
+            let mut out = hello(id).await;
+            let mut server = TcpStream::connect(("127.0.0.1", server))
+                .await
+                .expect("the server");
+            tokio::spawn(async move { tokio::io::copy_bidirectional(&mut out, &mut server).await });
+        }
+    });
+}
