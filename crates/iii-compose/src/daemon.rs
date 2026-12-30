@@ -1392,9 +1392,13 @@ impl Daemon {
     }
 
     /// [`Self::check_start`] of the file at `path` with its lock, for the daemon that comes after
-    /// this one: it also takes the `engine:` section as the file has it then.
+    /// this one. That daemon takes an edited `engine:` section, but without one it runs no engine.
     pub(crate) fn check_file(&self, path: &Path) -> Result<()> {
         let mut file = ComposeFile::load(path)?;
+        if file.engine.is_none() {
+            let path = path.to_path_buf();
+            return Err(ComposeError::EngineRestartRequired { path });
+        }
         crate::lockfile::attach(&mut file)?;
         self.check_start(&file)
     }

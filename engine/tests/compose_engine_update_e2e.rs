@@ -848,27 +848,38 @@ async fn an_update_restarts_on_the_new_build_and_keeps_it() {
     assert_eq!(check["workers"][0]["key"], "api", "{check}");
     assert_eq!(check["workers"][0]["status"], "unknown", "{check}");
 
-    // A file that the new build could not start is refused while its project runs, and the check
-    // says so before.
+    // A file that the new build could not start, or that no longer says which engine to run, is
+    // refused while its project runs, and the check says so before.
     let text = std::fs::read_to_string(&link).unwrap();
-    let broken = format!("{text}    env_file: [./gone.env]\n");
-    std::fs::write(&link, broken).unwrap();
     let request = json!({ "version": NEW, "file": link.to_string_lossy() });
-    let check = case.call("compose::engine-check", request.clone()).await;
-    let check = check.unwrap();
-    assert_eq!(check["can_update"], false, "{check}");
-    let reason = check["reason"].as_str().unwrap();
-    assert!(reason.contains("gone.env"), "{check}");
-    let refused = case.call_registered("compose::engine-update", request.clone());
-    let refused = refused
-        .await
-        .expect_err("an update of a file that cannot start");
-    assert!(refused.contains("MISSING_ENV_FILE"), "{refused}");
-    assert!(case.record().is_none(), "no update began");
-    assert_eq!(case.daemon_pid(), pid);
+    let section = text.find("engine:\n").unwrap()..text.find("containers:\n").unwrap();
+    let mut no_engine = text.clone();
+    no_engine.replace_range(section, "");
+    for (edited, says, code) in [
+        (
+            format!("{text}    env_file: [./gone.env]\n"),
+            "gone.env",
+            "MISSING_ENV_FILE",
+        ),
+        (no_engine, "engine section", "ENGINE_RESTART_REQUIRED"),
+    ] {
+        std::fs::write(&link, edited).unwrap();
+        let check = case.call("compose::engine-check", request.clone()).await;
+        let check = check.unwrap();
+        assert_eq!(check["can_update"], false, "{check}");
+        let reason = check["reason"].as_str().unwrap();
+        assert!(reason.contains(says), "{check}");
+        let refused = case
+            .call_registered("compose::engine-update", request.clone())
+            .await
+            .expect_err(code);
+        assert!(refused.contains(code), "{refused}");
+        assert!(case.record().is_none(), "no update began");
+        assert_eq!(case.daemon_pid(), pid);
+    }
 
-    // An `engine:` section that only a restart applies, and a worker that needs the new build, are
-    // no reason to refuse: the update below installs what `api` needs.
+    // An edited `engine:` section is no reason to refuse an update that moves no worker, and a
+    // worker that needs the new build is none either: the update below installs what `api` needs.
     let manifest = format!("name: api\niii_engine_version: \">={NEW}\"\n");
     std::fs::write(case.path("project/iii.worker.yaml"), manifest).unwrap();
     std::fs::write(&link, text.replace("host: 127.0.0.1", "host: localhost")).unwrap();
