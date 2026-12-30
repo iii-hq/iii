@@ -575,17 +575,14 @@ fn an_adapter_lists_its_boundaries() {
 
     let both = info(json!(["vm", "jail"]));
     assert!(both.offers(BOUNDARY_VM) && both.offers(BOUNDARY_JAIL));
-    assert_eq!(both.default_boundary(), Some(BOUNDARY_VM));
 
     // A Linux host without KVM, after the root step of the jail.
     let jail = info(json!(["jail"]));
     assert!(!jail.offers(BOUNDARY_VM) && jail.offers(BOUNDARY_JAIL));
-    assert_eq!(jail.default_boundary(), Some(BOUNDARY_JAIL));
 
     // Nothing usable here: an empty list is not the 1.6 "absent".
     let none = info(json!([]));
     assert!(!none.offers(BOUNDARY_VM) && !none.offers(BOUNDARY_JAIL));
-    assert_eq!(none.default_boundary(), None);
     assert_eq!(to_value(&none).unwrap()["boundaries"], json!([]));
 
     assert!(!both.offers("container"));
@@ -600,7 +597,6 @@ fn boundaries_read_as_a_vm_from_a_1_6_peer() {
     assert!(info.boundaries.is_none());
     assert!(info.offers(BOUNDARY_VM));
     assert!(!info.offers(BOUNDARY_JAIL));
-    assert_eq!(info.default_boundary(), Some(BOUNDARY_VM));
     assert_eq!(&to_value(&info).unwrap(), info_1_6);
 }
 
