@@ -226,7 +226,7 @@ async fn the_last_activation_moves_the_metadata_into_its_envelope() {
     let metadata = call_metadata();
     let original = blob_ptr(&metadata);
     let mut event = Arc::new(completed(Some(Arc::new(metadata))));
-    let envelope = super::project_owned(&observer, &mut event, "a");
+    let envelope = super::project_owned(&observer, &observer.id_for_worker(), &mut event, "a");
     assert_eq!(envelope["metadata"], call_metadata());
     assert_eq!(
         blob_ptr(&envelope["metadata"]),
@@ -256,14 +256,14 @@ async fn a_shared_event_keeps_its_metadata_for_the_other_observers() {
     let metadata = Arc::new(call_metadata());
     let mut event = Arc::new(completed(Some(metadata.clone())));
     let other = event.clone();
-    let first = super::project_owned(&observer, &mut event, "a");
+    let first = super::project_owned(&observer, &observer.id_for_worker(), &mut event, "a");
     assert_eq!(first["metadata"], *metadata);
     assert!(
         Arc::ptr_eq(metadata_of(&other).unwrap(), &metadata),
         "the other observers' event still shares the call's metadata"
     );
     drop(other);
-    let second = super::project_owned(&observer, &mut event, "b");
+    let second = super::project_owned(&observer, &observer.id_for_worker(), &mut event, "b");
     assert_eq!(second, {
         let mut first = first;
         first["activation_id"] = "b".into();
