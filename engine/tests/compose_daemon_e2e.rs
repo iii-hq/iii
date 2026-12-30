@@ -4489,6 +4489,19 @@ async fn started(copy: &ProjectCopy, container: &str) {
     }
 }
 
+/// A call of `function` that takes `ms`, sent once `b` starts its workers: nothing has moved yet,
+/// and the time that `b` needed until then does not count.
+async fn held_call(
+    seen: &Arc<Observed>,
+    b: &ProjectCopy,
+    function: &'static str,
+    ms: u64,
+) -> tokio::task::JoinHandle<Result<Value, String>> {
+    started(b, "api").await;
+    let seen = seen.clone();
+    tokio::spawn(async move { seen.call(function, json!({ "ms": ms })).await })
+}
+
 /// Every one of `functions` is answered by `copy` within the minute.
 async fn answer(seen: &Observed, functions: &[&str], copy: &str, log: &dyn Fn() -> String) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
@@ -4590,13 +4603,9 @@ async fn take_over_leaves_no_worker_unserved_when_the_engine_restarts_while_movi
     let seen = Arc::new(Observed::new(through.port, namespace));
     let mut a = ProjectCopy::start(through.port, namespace, "a", &[]);
     seen.wait_for(&a).await;
-    // `api` hands over only once this call is answered: `web` is still waiting.
-    let held = tokio::spawn({
-        let seen = seen.clone();
-        async move { seen.call("api::who", json!({ "ms": 8_000 })).await }
-    });
-    tokio::time::sleep(Duration::from_millis(500)).await;
     let mut b = ProjectCopy::start(through.port, namespace, "b", &["--take-over"]);
+    // `api` hands over only once this call is answered: `web` is still waiting.
+    let held = held_call(&seen, &b, "api::who", 8_000).await;
     let logs = || format!("--- a\n{}\n--- b\n{}", a.log(), b.log());
     answer(&seen, &["api"], "b", &logs).await;
     through.restart_engine().await;
@@ -4699,13 +4708,9 @@ async fn take_over_that_cannot_move_every_worker_says_so() {
     let seen = Arc::new(Observed::new(port, namespace));
     let mut a = ProjectCopy::start(port, namespace, "a", &[]);
     seen.wait_for(&a).await;
-    let held = tokio::spawn({
-        let seen = seen.clone();
-        async move { seen.call("api::who", json!({ "ms": 8_000 })).await }
-    });
-    tokio::time::sleep(Duration::from_millis(500)).await;
     let mut b =
         ProjectCopy::start_failing(port, namespace, "b", &["--take-over"], "once:web", true);
+    let held = held_call(&seen, &b, "api::who", 8_000).await;
     let logs = || b.log();
     answer(&seen, &["api"], "b", &logs).await;
     kill9(b.starts("web")[0]);
@@ -4765,12 +4770,8 @@ async fn take_over_stops_the_old_worker_when_the_new_one_dies_while_it_drains() 
     let seen = Arc::new(Observed::new(port, namespace));
     let mut a = ProjectCopy::start(port, namespace, "a", &[]);
     seen.wait_for(&a).await;
-    let held = tokio::spawn({
-        let seen = seen.clone();
-        async move { seen.call("api::who", json!({ "ms": 8_000 })).await }
-    });
-    tokio::time::sleep(Duration::from_millis(500)).await;
     let mut b = ProjectCopy::start(port, namespace, "b", &["--take-over"]);
+    let held = held_call(&seen, &b, "api::who", 8_000).await;
     answer(&seen, &["api"], "b", &|| b.log()).await;
     kill9(b.starts("api")[0]);
     assert_eq!(held.await.unwrap(), Ok(json!("a")));
@@ -4792,14 +4793,10 @@ async fn a_replaced_worker_that_exits_takes_nothing_with_it() {
     let seen = Arc::new(Observed::new(port, namespace));
     let mut a = ProjectCopy::start(port, namespace, "a", &[]);
     seen.wait_for(&a).await;
-    // `web` hands over only once this is answered, so `compose` has not moved.
-    let held = tokio::spawn({
-        let seen = seen.clone();
-        async move { seen.call("web::who", json!({ "ms": 9_000 })).await }
-    });
-    tokio::time::sleep(Duration::from_millis(500)).await;
     let flags = ["--take-over", "--leave-running", "api"];
     let mut b = ProjectCopy::start(port, namespace, "b", &flags);
+    // `web` hands over only once this is answered, so `compose` has not moved.
+    let held = held_call(&seen, &b, "web::who", 9_000).await;
     answer(&seen, &["api"], "b", &|| b.log()).await;
     kill9(a.starts("api")[0]);
     tokio::time::sleep(Duration::from_secs(4)).await;
@@ -4942,12 +4939,8 @@ async fn take_over_starts_again_a_worker_that_dies_while_the_old_one_drains() {
     let seen = Arc::new(Observed::new(port, namespace));
     let mut a = ProjectCopy::start(port, namespace, "a", &[]);
     seen.wait_for(&a).await;
-    let held = tokio::spawn({
-        let seen = seen.clone();
-        async move { seen.call("api::who", json!({ "ms": 8_000 })).await }
-    });
-    tokio::time::sleep(Duration::from_millis(500)).await;
     let mut b = ProjectCopy::start(port, namespace, "b", &["--take-over"]);
+    let held = held_call(&seen, &b, "api::who", 8_000).await;
     answer(&seen, &["api"], "b", &|| b.log()).await;
     kill9(b.starts("api")[0]);
     assert_eq!(held.await.unwrap(), Ok(json!("a")));
@@ -5037,12 +5030,8 @@ async fn take_over_stops_asking_for_the_name_it_has() {
     let seen = Arc::new(Observed::new(through.port, namespace));
     let mut a = ProjectCopy::start(through.port, namespace, "a", &[]);
     seen.wait_for(&a).await;
-    let held = tokio::spawn({
-        let seen = seen.clone();
-        async move { seen.call("api::who", json!({ "ms": 8_000 })).await }
-    });
-    tokio::time::sleep(Duration::from_millis(500)).await;
     let mut b = ProjectCopy::start(other.port, namespace, "b", &["--take-over"]);
+    let held = held_call(&seen, &b, "api::who", 8_000).await;
     answer(&seen, &["api"], "b", &|| b.log()).await;
     let restarted = spawn_engine().await;
     through.point_at(9);
@@ -5265,13 +5254,8 @@ async fn take_over_stops_a_worker_before_a_call_on_one_after_it_ends() {
     let seen = Arc::new(Observed::new(port, namespace));
     let mut a = ProjectCopy::start(port, namespace, "a", &[]);
     seen.wait_for(&a).await;
-    let held = tokio::spawn({
-        let seen = seen.clone();
-        async move { seen.call("web::who", json!({ "ms": 9_000 })).await }
-    });
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
     let mut b = ProjectCopy::start(port, namespace, "b", &["--take-over"]);
+    let held = held_call(&seen, &b, "web::who", 9_000).await;
     eventually_dead(a.starts("api")[0]).await;
     assert!(!held.is_finished(), "{}", b.log());
     assert!(alive(a.starts("web")[0]), "{}", a.log());
@@ -5607,12 +5591,9 @@ async fn take_over_retries_a_worker_that_dies_while_others_move() {
     let seen = Arc::new(Observed::new(port, namespace));
     let mut a = ProjectCopy::start(port, namespace, "a", &[]);
     seen.wait_for(&a).await;
-    // `api` hands over only once this call is answered: `web` is still waiting.
-    let held = tokio::spawn({
-        let seen = seen.clone();
-        async move { seen.call("api::who", json!({ "ms": 8_000 })).await }
-    });
     let mut b = ProjectCopy::start(port, namespace, "b", &["--take-over"]);
+    // `api` hands over only once this call is answered: `web` is still waiting.
+    let held = held_call(&seen, &b, "api::who", 8_000).await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     while seen.call("api::who", json!({})).await != Ok(json!("b")) {
         assert!(tokio::time::Instant::now() < deadline, "{}", b.log());
