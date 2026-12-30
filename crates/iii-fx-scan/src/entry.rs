@@ -38,10 +38,9 @@ use crate::tree::{N, text};
 
 /// The calls of the SDK that take the handler, and the ones after them.
 const MAKES: [&str; 2] = ["RegisterFunction::new", "RegisterFunction::new_async"];
-const DESCRIBES: [&str; 12] = [
+const DESCRIBES: [&str; 11] = [
     "args_format",
     "args_format_value",
-    "bound",
     "description",
     "fx",
     "local_dispatch",
