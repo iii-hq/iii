@@ -268,6 +268,10 @@
                   "next/tutorials/linkly/channels",
                   "next/tutorials/linkly/frontend"
                 ]
+              },
+              {
+                "group": "Effects",
+                "pages": ["next/tutorials/effects"]
               }
             ]
           },
