@@ -1103,7 +1103,7 @@ worker.ts:33: orders::summary has no response schema: `Page<Order>` is a generic
 | Key        | Description                                                                                                                                                   |
 | ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `kind`     | `read`, `write`, `delete`, `get`, `post`, `connect`, `call`, or `unknown`.                                                                                    |
-| `name`     | The worker and the type, `state:Entry`, for a kind with a resource or a host.                                                                                 |
+| `name`     | The worker and the type, `state:Entry`, for a kind with a resource or a host. For a host that a variable or a configuration key gives, the worker and that variable or key: `orders:MAIL_URL`. |
 | `function` | The function, for `call` and `unknown`.                                                                                                                       |
 | `place`    | Where the effect is: `table`, `folder`, `file`, `memory`, `env`, `config`, `default`, `host`, `port`.                                                         |
 | `evidence` | On an own item: `seen` (the test saw it), `ran` (its line ran), `in code` (its line did not run, or its key has no place in the check). Not on a `from` item. |
