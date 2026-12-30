@@ -155,6 +155,30 @@ async fn a_late_ack_never_releases_the_replacement_handler() {
     }
 }
 
+/// A function that moves to a new registration refuses no call meanwhile: the call waits, and goes
+/// to the worker after the ACK.
+#[tokio::test(start_paused = true)]
+async fn a_call_waits_for_the_ack_of_its_registration() {
+    let engine = Engine::new();
+    let (worker, mut rx) = peer(&engine, session(&engine, true, false), &[PUB, "observe.v2"]);
+    let writer = tokio::spawn(std::future::pending::<()>());
+    worker.writer.set(writer.abort_handle()).unwrap();
+    let request = fixture("register_a");
+    register(&engine, &worker, &request).await;
+    let ack = frame(&mut rx);
+    outcome(&ack, "functionregistered", &request);
+
+    let handler = engine.functions.get_handler(NS, EFFECTIVE).unwrap();
+    let mut call = handler(None, Value::Null, None, None);
+    assert!(futures::poll!(&mut call).is_pending());
+    assert!(rx.try_recv().is_err(), "nothing before the ACK");
+    feed(&engine, &worker, ack).await;
+    assert!(matches!(call.await, FunctionResult::Deferred));
+    let delivery = frame(&mut rx);
+    assert_eq!(delivery["publication_id"], request["publication_id"]);
+    writer.abort();
+}
+
 #[tokio::test]
 async fn direct_conflict_and_revocation_identify_different_publications() {
     let engine = Engine::new();

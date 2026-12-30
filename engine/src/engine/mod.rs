@@ -590,7 +590,13 @@ pub(crate) struct PublicationReceipt {
     revision: std::sync::OnceLock<u64>,
     policy_bearing: bool,
     ready: std::sync::atomic::AtomicBool,
+    /// Wakes the calls that wait for `ready`.
+    opened: tokio::sync::Notify,
 }
+
+/// How long a call waits for the ACK of the registration it goes to, which is on its way to the
+/// worker by then.
+const ACKNOWLEDGED_WITHIN: Duration = Duration::from_secs(2);
 
 /// The `fx` of a worker's register, with the limits it gives to the calls of the worker.
 pub(crate) type AnnouncedFx = (crate::fx::WorkerFx, Option<iii_fx_policy::ScopeLimit>);
@@ -609,7 +615,25 @@ impl PublicationReceipt {
             revision: std::sync::OnceLock::new(),
             policy_bearing,
             ready: std::sync::atomic::AtomicBool::new(false),
+            opened: tokio::sync::Notify::new(),
         })
+    }
+
+    /// The worker has the ACK: calls that need this registration may go to it.
+    fn open(&self) {
+        self.ready.store(true, std::sync::atomic::Ordering::Release);
+        self.opened.notify_waiters();
+    }
+
+    async fn is_open(&self) {
+        loop {
+            // Before the read, so an `open` in between is not missed.
+            let opened = self.opened.notified();
+            if self.ready.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            opened.await;
+        }
     }
 
     fn pending(receipt: &Option<Arc<Self>>) -> Option<Arc<Self>> {
@@ -621,11 +645,18 @@ impl PublicationReceipt {
 
     // Called inside the invocation future: encoded delivery installs its FX
     // context when polled, not when the future is constructed.
-    fn refusal(&self, invocation_id: Option<Uuid>) -> Option<ErrorBody> {
+    // A function that just moved to this registration refuses no call: the call waits for the ACK.
+    async fn refusal(&self, invocation_id: Option<Uuid>) -> Option<ErrorBody> {
         if self.ready.load(std::sync::atomic::Ordering::Acquire)
             || !(self.policy_bearing
                 || crate::observer::InvocationCtx::current()
                     .is_some_and(|ctx| ctx.needs_publication()))
+        {
+            return None;
+        }
+        if tokio::time::timeout(ACKNOWLEDGED_WITHIN, self.is_open())
+            .await
+            .is_ok()
         {
             return None;
         }
@@ -887,7 +918,9 @@ impl Engine {
                     let handler = handler_arc.clone();
                     let path = handler_function_id.clone();
                     Box::pin(async move {
-                        if let Some(error) = pending.and_then(|r| r.refusal(invocation_id)) {
+                        if let Some(pending) = pending
+                            && let Some(error) = pending.refusal(invocation_id).await
+                        {
                             return FunctionResult::Failure(error);
                         }
                         handler
@@ -904,7 +937,9 @@ impl Engine {
                 let handler = handler_arc.clone();
                 let path = handler_function_id.clone();
                 Box::pin(async move {
-                    if let Some(error) = pending.and_then(|r| r.refusal(invocation_id)) {
+                    if let Some(pending) = pending
+                        && let Some(error) = pending.refusal(invocation_id).await
+                    {
                         return FunctionResult::Failure(error);
                     }
                     handler
@@ -1826,9 +1861,7 @@ impl Engine {
             };
             feed_json(sink, payload).await?;
             if let Some(receipt) = receipt {
-                receipt
-                    .ready
-                    .store(true, std::sync::atomic::Ordering::Release);
+                receipt.open();
             }
             true
         } else {
@@ -4511,9 +4544,7 @@ impl Engine {
                     if worker.writer.get().is_none()
                         && let Some(receipt) = receipt
                     {
-                        receipt
-                            .ready
-                            .store(true, std::sync::atomic::Ordering::Release);
+                        receipt.open();
                     }
                     Ok(())
                 });
