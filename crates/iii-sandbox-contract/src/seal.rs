@@ -13,6 +13,7 @@ use std::num::{NonZeroU16, NonZeroU64};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::seal_control::is_lower_hex;
 use crate::{WorkerBuildRef, WorkerMount, WorkerSource, validate_mounts};
 
 /// A fresh per-start correlation value, not an authorization token or evidence of enforcement.
@@ -26,11 +27,7 @@ impl TryFrom<String> for SealId {
     type Error = &'static str;
 
     fn try_from(value: String) -> Result<Self, Self::Error> {
-        if value.len() == 32
-            && value
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
+        if is_lower_hex(&value, 32) {
             Ok(Self(value))
         } else {
             Err("seal_id must be 32 lowercase hexadecimal digits")
