@@ -82,14 +82,6 @@ def test_payload_reference_is_a_pydantic_string_and_not_a_lifecycle_handle() -> 
         ref.call(1)
 
 
-def test_a_registration_message_refuses_bound_in_each_kind_of_mapping() -> None:
-    message = {"id": "orders::limited", "bound": "read-only"}
-    for data in (message, UserDict(message), MappingProxyType(message)):
-        with pytest.raises(ValueError, match="bound"):
-            RegisterFunctionMessage.model_validate(data)
-    assert RegisterFunctionMessage.model_validate(UserDict({"id": "orders::open"})).id == "orders::open"
-
-
 def test_the_removed_bound_option_is_refused_and_never_dropped(engine_factory, connect) -> None:
     engine = engine_factory(POLICY_FEATURES)
     client = connect(engine)
@@ -101,8 +93,10 @@ def test_the_removed_bound_option_is_refused_and_never_dropped(engine_factory, c
         fn(lambda data: data, function_id=target, **limit)
     with pytest.raises(TypeError, match="bound"):
         fn(function_id=target, **limit)
-    with pytest.raises(ValidationError, match="worker-compose"):
-        RegisterFunctionMessage.model_validate({"id": target, **limit})
+    message = {"id": target, **limit}
+    for data in (message, UserDict(message), MappingProxyType(message)):
+        with pytest.raises(ValidationError, match="worker-compose"):
+            RegisterFunctionMessage.model_validate(data)
     with pytest.raises(ValidationError, match="worker-compose"):
         RegisterFunctionMessage(id=target, **limit)
     settle(client, engine)
