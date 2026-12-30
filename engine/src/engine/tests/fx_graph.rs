@@ -4,7 +4,6 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
-mod dispatch_timing;
 mod enforced;
 mod enqueue_provider;
 mod function_policy;
