@@ -1677,10 +1677,11 @@ impl Project {
         (reconciled.restarted, reconciled.up, reconciled.interrupted)
     }
 
-    /// The running workers that a call which reads `file` and restarts `restart` leaves alone: they
-    /// run something else than `file` says, and nothing of theirs changes before a restart. Their
-    /// files in `.iii/workers/`, their entry in `.packages.json`, and their declaration here stay
-    /// as they are, together. A VM that goes down with a restarted adapter is not one of them.
+    /// The running workers that a call which reads `file` and restarts `restart` leaves alone:
+    /// nothing of theirs changes before a restart. Their files in `.iii/workers/`, their entry in
+    /// `.packages.json`, and their declaration here stay as they are, together. One that runs what
+    /// `file` says is one of them: its files stay also when `.packages.json` lost its entry. A VM
+    /// that goes down with a restarted adapter is not.
     pub(crate) async fn left_alone(
         &self,
         file: &ComposeFile,
@@ -1703,21 +1704,17 @@ impl Project {
             let container = held.containers.get(key);
             !container.is_some_and(|held_one| crate::sandbox::migration_due(&held, held_one))
         };
-        let left = |key: &&String| match file.containers.get(*key) {
-            None => true,
-            Some(after) => {
-                let same = started(&inner.state, key).is_some_and(|ran| edit::same(ran, after));
-                !same && !vms.contains(key) && startable(key)
-            }
+        let left = |key: &&String| {
+            !file.containers.contains_key(*key) || (!vms.contains(key) && startable(key))
         };
         let running = inner.children.keys().filter(|key| runs(inner, key));
         let running = running.filter(|key| !restart.contains(key));
         running.filter(left).cloned().collect()
     }
 
-    /// Makes `file`, which a call that restarts `restart` read, the one to hold after it: see
-    /// [`Self::left_alone`]. A dependency that left the file leaves those workers too. The engine
-    /// that runs keeps its section.
+    /// Makes `file`, which a call that restarts `restart` read, the one to hold after it: those of
+    /// [`Self::left_alone`] that run something else keep their declaration. A dependency that left
+    /// the file leaves those workers too. The engine that runs keeps its section.
     async fn leave_alone(&self, inner: &Inner, file: &mut ComposeFile, restart: &[String]) {
         let left = self.left_alone_locked(inner, file, restart).await;
         let held = self.file.read().await;
@@ -1725,6 +1722,7 @@ impl Project {
         for key in &left {
             if let (Some(container), Some(held)) =
                 (file.containers.get_mut(key), held.containers.get(key))
+                && !started(&inner.state, key).is_some_and(|ran| edit::same(ran, container))
             {
                 let start_after = std::mem::take(&mut container.start_after);
                 *container = held.clone();

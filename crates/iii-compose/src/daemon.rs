@@ -8782,6 +8782,47 @@ containers:
         }
     }
 
+    /// `.packages.json` cannot be read any more. The policy starts `web` again all the same, and no
+    /// later call touches the files of `job`, which runs, until it restarts `job`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_lost_package_record_stops_no_start_and_changes_no_running_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let cache = tempfile::tempdir().unwrap();
+        let calls = async {
+            let (server, path, daemon, project) =
+                running_package_project(&root, &["web", "job"]).await;
+            let calls = async {
+                let (web, job) = (pid_of(&root, "web"), pid_of(&root, "job"));
+                let built = root.join(".iii/workers/job/built");
+                std::fs::write(&built, "").unwrap();
+                std::fs::write(root.join(".iii/workers/.packages.json"), "{").unwrap();
+
+                let again = project.restart_one("web", "policy".into()).await;
+                assert_eq!(again.status, OpStatus::Ok, "{again:?}");
+                assert_ne!(pid_of(&root, "web"), web);
+                for operation in ["add n", "up", "restart web", "update web"] {
+                    let done = operate(&daemon, &path, operation, "0.1.0").await.unwrap();
+                    assert_eq!(done["status"], "ok", "{operation}: {done}");
+                    assert!(built.exists(), "{operation} replaced the files of job");
+                    assert_eq!(pid_of(&root, "job"), job, "{operation}");
+                }
+                let done = operate(&daemon, &path, "restart job", "0.1.0").await;
+                assert_eq!(done.unwrap()["status"], "ok");
+                let packages = crate::registry::read_project_packages(&root).unwrap();
+                let packages = packages.unwrap().containers;
+                assert!(["web", "job"].iter().all(|key| packages.contains_key(*key)));
+            };
+            crate::registry::TEST_REGISTRY
+                .scope(server.uri(), calls)
+                .await;
+            daemon.shutdown().await;
+        };
+        let cache = cache.path().to_path_buf();
+        Box::pin(crate::state::TEST_PACKAGE_CACHE.scope(cache, calls)).await;
+    }
+
     /// An edit of the version of `web`, then a `compose::restart` of `job`, which locks that
     /// version: a `compose::update` of `web` that changes only the selector applies it.
     #[cfg(unix)]

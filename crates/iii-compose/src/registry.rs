@@ -1263,8 +1263,12 @@ pub(crate) async fn place_package(
     std::fs::create_dir_all(&workers).map_err(io_error(&workers))?;
     let guard = std::sync::Arc::new(lock_project_workers(&workers).await?);
     crate::build_record::ignore_all(&workers)?;
-    // Read again under the lock: another run can have changed it.
-    let mut record = read_project_packages(compose_dir)?.unwrap_or_default();
+    // Read again under the lock: another run can have changed it. One that cannot be read counts as
+    // empty, as in `materialize_project`: the worker is down already, and must start.
+    let mut record = read_project_packages(compose_dir)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
     let package = ProjectPackage::locked(container, resolved, platform)?;
     let package = (container, resolved, platform, &package);
     let replaced = replace_package(compose_dir, cache_root, &mut record, package, &guard).await;
@@ -5381,6 +5385,40 @@ mod tests {
         );
         place(&old).await.unwrap();
         assert!(workers.join("state/built").exists(), "copied once more");
+    }
+
+    /// A `.packages.json` that cannot be read stops no start: the start places its package, and
+    /// writes a new record with it. The directory of another worker stays as it is.
+    #[tokio::test]
+    async fn a_start_replaces_a_record_that_cannot_be_read() {
+        for unreadable in ["{", r#"{"schema": "iii-other/9", "containers": {}}"#] {
+            let project = tempfile::tempdir().unwrap();
+            let cache = tempfile::tempdir().unwrap();
+            let workers = crate::build_record::workers_root(project.path());
+            let (state, queue) = (package_archive("state 1"), package_archive("queue 1"));
+            let packages = [("queue", "1.0.0", &queue[..]), ("state", "1.0.0", &state)];
+            let lock = locked(project.path(), cache.path(), &packages).await;
+            materialize_project(project.path(), cache.path(), &lock)
+                .await
+                .unwrap();
+            std::fs::write(workers.join("queue/built"), "").unwrap();
+            std::fs::write(workers.join(PROJECT_PACKAGES_FILE), unreadable).unwrap();
+            assert!(
+                read_project_packages(project.path()).is_err(),
+                "{unreadable}"
+            );
+
+            let (_, package) = lock.packages().find(|(key, _)| *key == "state").unwrap();
+            let host = Platform::Host;
+            let placed = place_package(project.path(), cache.path(), "state", package, host);
+            placed.await.unwrap();
+
+            assert_eq!(
+                recorded(project.path())["containers"],
+                serde_json::json!({ "state": { "name": "state", "version": "1.0.0", "sha256": sha256_of(&state) } })
+            );
+            assert!(workers.join("queue/built").exists(), "{unreadable}");
+        }
     }
 
     /// `state` runs, and a run that was stopped left its directory without an entry: a call that
