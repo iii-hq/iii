@@ -3736,7 +3736,7 @@ impl Daemon {
     async fn note_drops(
         weak: std::sync::Weak<Self>,
         shutdown: crate::shutdown::ShutdownSignal,
-        dropped: Arc<std::sync::atomic::AtomicBool>,
+        drops: Arc<Drops>,
     ) {
         while shutdown
             .clone()
@@ -3745,9 +3745,7 @@ impl Daemon {
             .is_some()
         {
             let Some(daemon) = weak.upgrade() else { return };
-            if !daemon.engine.is_connected() {
-                dropped.store(true, std::sync::atomic::Ordering::SeqCst);
-            }
+            drops.note(daemon.engine.is_connected(), daemon.engine.is_taken_over());
         }
     }
 
@@ -3760,11 +3758,11 @@ impl Daemon {
     fn supervise(daemon: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let weak = Arc::downgrade(daemon);
         let shutdown = daemon.shutdown.signal();
-        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let drops = Arc::new(Drops::default());
         tokio::spawn(Self::note_drops(
             weak.clone(),
             shutdown.clone(),
-            dropped.clone(),
+            drops.clone(),
         ));
         tokio::spawn(async move {
             let mut ticks = 0u32;
@@ -3796,16 +3794,13 @@ impl Daemon {
                 }
 
                 let connected = daemon.engine.is_connected();
+                drops.note(connected, daemon.engine.is_taken_over());
                 // Back on the engine, this daemon and its workers would take the names of the
                 // copy that took it over whenever they asked first.
-                if !connected && daemon.engine.is_taken_over() && !daemon.engine.has_exited() {
+                if drops.once_taken_over() && !daemon.engine.has_exited() {
                     daemon.retire().await;
                 }
-                if !connected {
-                    dropped.store(true, std::sync::atomic::Ordering::SeqCst);
-                }
-                let reconnected =
-                    connected && dropped.swap(false, std::sync::atomic::Ordering::SeqCst);
+                let reconnected = drops.ended(connected);
 
                 let projects: Vec<Arc<Project>> = daemon.loaded().await;
                 for project in projects {
@@ -3826,6 +3821,56 @@ impl Daemon {
                 }
             }
         })
+    }
+}
+
+/// The losses of the engine's connection that supervision has not dealt with yet.
+#[derive(Default)]
+struct Drops {
+    any: std::sync::atomic::AtomicBool,
+    taken_over: std::sync::atomic::AtomicBool,
+}
+
+impl Drops {
+    fn note(&self, connected: bool, taken_over: bool) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if !connected {
+            self.any.store(true, SeqCst);
+            self.taken_over.fetch_or(taken_over, SeqCst);
+        }
+    }
+
+    /// Whether one was after another copy took this daemon over, ended or not.
+    fn once_taken_over(&self) -> bool {
+        self.taken_over.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Whether one ended, said once.
+    fn ended(&self, connected: bool) -> bool {
+        connected && self.any.swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[cfg(test)]
+mod drops_tests {
+    use super::Drops;
+
+    /// A tick can last longer than an outage: what it did not see still counts.
+    #[test]
+    fn a_loss_that_ended_between_two_ticks_is_dealt_with() {
+        let drops = Drops::default();
+        drops.note(true, false);
+        assert!(!drops.ended(true));
+        drops.note(false, false);
+        assert!(!drops.ended(false), "it has not ended");
+        assert!(drops.ended(true));
+        assert!(!drops.ended(true), "said once");
+        // Before the take-over: the workers left here are still this copy's.
+        drops.note(true, true);
+        assert!(!drops.once_taken_over());
+        drops.note(false, true);
+        drops.note(true, true);
+        assert!(drops.once_taken_over());
     }
 }
 
