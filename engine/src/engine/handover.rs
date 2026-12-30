@@ -625,7 +625,9 @@ impl Engine {
     /// many registrations it queued in all.
     fn queued_registrations(&self, worker: &WorkerConnection) -> (HashSet<String>, usize) {
         match self.namespace_states.get(&worker.id).as_deref() {
-            Some(NamespaceState::Pending(queue, _)) => (queued_functions(queue), queue.len()),
+            Some(NamespaceState::Pending(queue, _)) => {
+                (queued_functions(worker, queue), queue.len())
+            }
             _ => Default::default(),
         }
     }
@@ -724,11 +726,14 @@ impl Engine {
     }
 }
 
-fn queued_functions(queue: &VecDeque<Message>) -> HashSet<String> {
+/// By the ids they get once they apply: with the prefix of the connection's session.
+fn queued_functions(worker: &WorkerConnection, queue: &VecDeque<Message>) -> HashSet<String> {
     queue
         .iter()
         .filter_map(|message| match message {
-            Message::RegisterFunction { id, .. } => Some(id.clone()),
+            Message::RegisterFunction { id, .. } => {
+                Some(super::resolve_registration_id(worker, id))
+            }
             _ => None,
         })
         .collect()

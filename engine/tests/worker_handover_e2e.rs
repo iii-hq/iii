@@ -1743,3 +1743,55 @@ async fn a_refused_function_is_listed_until_it_is_served() {
     registered(&t.engine, "default", "shared::run").await;
     assert_eq!(refused().await, Value::Null);
 }
+
+/// A listener where each user is its own principal and registers under a prefix of its own,
+/// and the supervisor on the trusted one.
+async fn users(expose: Value) -> (TestEngine, Client) {
+    let rbac = json!({ "auth_function_id": "test::auth", "expose_functions": expose });
+    let t = spawn_engine_with(ObserversConfig::default(), Some(rbac)).await;
+    let trusted = unrestricted_listener(&t).await;
+    in_process(&t.engine, "test::auth", |input| {
+        let user = &input["query_params"]["user"];
+        let mut answer = json!({ "context": { "user": user } });
+        // Each parameter is a list.
+        if let Some(prefix) = input["query_params"]["prefix"].get(0) {
+            answer["function_registration_prefix"] = prefix.clone();
+        }
+        answer
+    });
+    let supervisor = Client::connect(trusted, "supervisor", true).await;
+    (t, supervisor)
+}
+
+/// `ready` tells a session with limits nothing of a function it may not see: alice registers
+/// only under `alice::`, and learns who serves `secret::run`.
+#[tokio::test]
+async fn ready_says_nothing_of_a_function_the_session_may_not_see() {
+    let expose = json!(["match(\"engine::*\")", "match(\"alice::*\")"]);
+    let (t, mut supervisor) = users(expose).await;
+    supervisor.register_function("secret::run").await;
+    registered(&t.engine, "default", "secret::run").await;
+    const ALICE: &str = "user=alice&prefix=alice";
+    let mut alice = connect_query(&t, "svc", true, ALICE).await;
+    assert!(eventually(|| holds_name(&t, &alice)).await);
+
+    // The control: neither the list nor a registration says that the function is there.
+    let asked = alice.call("engine::functions::list", json!({})).await;
+    let listed = alice.result(asked).await;
+    assert!(listed["result"]["functions"].is_array(), "{listed}");
+    assert!(!listed.to_string().contains("secret::run"), "{listed}");
+    alice.register_function("secret::run").await;
+    registered(&t.engine, "default", "alice::secret::run").await;
+    assert!(!alice.has_seen(|frame| frame["type"] == "registrationrejected"));
+
+    let id = opened(&mut alice, "svc").await;
+    let next = Client::open_query(t.port, "svc", ALICE).await;
+    let mut next = replaces(next, "svc").await;
+    next.register_function("secret::run").await;
+    let asked = json!({ "action": "ready", "handover_id": id, "timeout_ms": 5_000 });
+    let asked = alice.call(HANDOVER, asked).await;
+    let ready = alice.result(asked).await;
+    assert_eq!(ready["result"]["status"], "ready", "{ready}");
+    let contested = &ready["result"]["contested_functions"];
+    assert!(contested.is_null() || contested == &json!([]), "{ready}");
+}
