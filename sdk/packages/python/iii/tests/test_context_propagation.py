@@ -1,5 +1,6 @@
 """Tests for W3C traceparent propagation through _handle_invoke."""
 
+import importlib
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -24,13 +25,13 @@ def otel_setup(monkeypatch):
     yield
     shutdown_otel()
     # Reset all OTel global singletons so tests don't bleed state
-    try:
-        import opentelemetry._logs._internal as _li
-
-        _li._LOGGER_PROVIDER = None
-        _li._LOGGER_PROVIDER_SET_ONCE._done = False
-    except Exception:
-        pass
+    for module in ("opentelemetry.logs._internal", "opentelemetry._logs._internal"):
+        try:
+            _li = importlib.import_module(module)
+            _li._LOGGER_PROVIDER = None
+            _li._LOGGER_PROVIDER_SET_ONCE._done = False
+        except Exception:
+            pass
     try:
         import opentelemetry.trace._internal as _ti
 

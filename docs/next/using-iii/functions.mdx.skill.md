@@ -173,7 +173,7 @@ worker `math` has an `interface.json` and you generated the library from it:
     if err != nil {
         log.Fatal(err)
     }
-    log.Printf("math::add returned %v", result.C)
+    log.Printf("math::add returned %v", result)
     ```
 
   </Tab>
@@ -187,7 +187,8 @@ its result, or for the configured timeout to fire.
 <Tabs>
   <Tab title="CLI">
     ```bash
-    iii call math::add a=2 b=3
+    # the worker above registers in the namespace `orders`
+    iii call math::add a=2 b=3 --namespace orders
     ```
   </Tab>
   <Tab title="Node / TypeScript">

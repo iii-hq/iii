@@ -663,6 +663,12 @@ A change that applies to the whole project and not to one worker is refused befo
 | The project `namespace` | `PROJECT_RESTART_REQUIRED` | Restart the whole project: `iii call compose::restart` |
 | The `engine:` section   | `ENGINE_RESTART_REQUIRED`, or `ENGINE_SECTION_REQUIRES_MANAGED_START` when Compose uses an engine that it did not start | Start Compose again                                    |
 
+While the `engine:` section of the file differs from the one that Compose holds, `compose::status`
+and `compose::validate` also fail with `ENGINE_RESTART_REQUIRED`. `compose::down` still stops the
+workers. On an external engine, a section added to a file that had none gives these calls
+`ENGINE_SECTION_REQUIRES_MANAGED_START`, and with `--engine` or `III_URL` they do not compare a
+section that the file already had.
+
 Other calls that read the file:
 
 - `compose::restart` without a worker stops the project, reads the file again, and starts the
@@ -2585,6 +2591,16 @@ Rebuild after you add a dependency: dependencies come from the build, so edit `p
 worker's other dependency file, then build and restart. When the dependency files or the base image
 changed since the last build, the worker's logs say so and name this command. Compose rebuilds by
 itself when `compose::add` or `compose::update` changes a worker's package.
+
+A [sealed worker](#a-sealed-worker) cannot be built while it runs: `compose::build` fails with
+`S505`. Stop it, build it, and start it again. `compose::down` also stops the workers that depend on
+it, and `compose::up` starts them again:
+
+```bash
+iii call compose::down container=orders
+iii call compose::build worker=orders
+iii call compose::up
+```
 
 ### Reset a VM worker's data
 

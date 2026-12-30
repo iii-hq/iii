@@ -471,9 +471,23 @@ is a `registerFunction` call.
 This is the mechanism that surfaces an existing API gateway, webhook, serverless platform (Lambda,
 Azure Functions, Google Cloud Functions), or third-party API as a regular iii function.
 
-`iii-http-functions` is one worker that uses this mechanism; its
-[Worker Docs](https://workers.iii.dev/workers/iii-http-functions) describe its configuration and
-security controls.
+The engine worker `iii-http-functions` makes the HTTP call. It runs only when the engine starts it.
+Without it, the engine refuses the registration with `HTTP_FUNCTIONS_UNAVAILABLE`. With Compose, add
+it to `worker-compose.yaml`:
+
+```yaml worker-compose.yaml
+engine:
+  workers:
+    iii-http-functions: {}
+```
+
+Then stop Compose and start it again: it does not apply a change of the `engine:` section while it
+runs. These steps apply when Compose starts the engine (`iii compose --up`). For an engine that
+Compose did not start, such as one that `--engine` or `III_URL` names, add `iii-http-functions` to
+the `workers` list of that engine's `config.yaml`, and restart that engine.
+
+For its security settings, see
+[Migrate from HTTP-invoked functions](../upgrading/migrate-from-http-functions).
 
 <Tabs>
   <Tab title="Node / TypeScript">
@@ -525,6 +539,8 @@ security controls.
 
   </Tab>
   <Tab title="Rust">
+    The example also needs `iii-helpers`: `cargo add iii-helpers`.
+
     ```rust
     use iii_helpers::http::{HttpAuthConfig, HttpInvocationConfig, HttpMethod};
     use iii_sdk::{register_worker, InitOptions, RegisterFunction};

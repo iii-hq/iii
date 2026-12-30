@@ -42,8 +42,10 @@ scripts:
 
 `scripts.start` is the command that starts your entrypoint. For example, `node src/index.ts` runs a
 TypeScript entrypoint with Node 22.18 or later, and a Python worker can use `python src/main.py`.
-Install the dependencies of the project before you start it. For a start that watches your files,
-and for the TypeScript that Node cannot run, see
+Node cannot run a `.ts` file that uses `import` when `package.json` has `"type": "commonjs"`, which
+`npm init -y` of npm 11 writes: run `npm pkg set type=module`. Install the dependencies of the
+project before you start it. For a start that watches your files, and for the TypeScript that Node
+cannot run, see
 [Worker manifest / TypeScript workers](./worker-manifest#typescript-workers).
 
 Start the engine in its own terminal:
@@ -193,7 +195,9 @@ Compose sets `III_NAMESPACE` to the namespace of its daemon, so a worker that Co
 need the option. An option wins over the variable: a worker that sets another namespace than the
 daemon's never becomes ready.
 
-With `III_NAMESPACE` set in the worker's environment, these two are equivalent:
+With `III_NAMESPACE` set in the worker's environment, these two are equivalent. Use one of them: the
+engine refuses a second client of one process with the same worker name, with
+`WORKER_NAMESPACE_CONFLICT`.
 
 <Tabs>
   <Tab title="Node / TypeScript">
@@ -203,7 +207,7 @@ With `III_NAMESPACE` set in the worker's environment, these two are equivalent:
     const url = process.env.III_URL ?? "ws://127.0.0.1:49134";
 
     registerWorker(url, { namespace: process.env.III_NAMESPACE });
-    registerWorker(url);
+    // or: registerWorker(url);
     ```
 
   </Tab>
@@ -216,7 +220,7 @@ With `III_NAMESPACE` set in the worker's environment, these two are equivalent:
     url = os.environ.get("III_URL", "ws://127.0.0.1:49134")
 
     register_worker(url, InitOptions(namespace=os.environ.get("III_NAMESPACE")))
-    register_worker(url)
+    # or: register_worker(url)
     ```
 
   </Tab>
@@ -227,16 +231,14 @@ With `III_NAMESPACE` set in the worker's environment, these two are equivalent:
     fn main() {
         let url = "ws://127.0.0.1:49134";
 
-        let explicit = register_worker(
+        let _worker = register_worker(
             url,
             InitOptions {
                 namespace: std::env::var("III_NAMESPACE").ok(),
                 ..Default::default()
             },
         );
-        let from_env = register_worker(url, InitOptions::default());
-
-        drop((explicit, from_env));
+        // or: let _worker = register_worker(url, InitOptions::default());
     }
     ```
 
@@ -256,7 +258,7 @@ With `III_NAMESPACE` set in the worker's environment, these two are equivalent:
 
         // WithNamespace refuses a blank name, so the first form needs III_NAMESPACE set.
         iii.RegisterWorker(url, iii.WithNamespace(os.Getenv("III_NAMESPACE")))
-        iii.RegisterWorker(url)
+        // or: iii.RegisterWorker(url)
     }
     ```
 

@@ -19,6 +19,7 @@ cargo add iii-sdk
 Use `PayloadFunctionRef<I, O>` in a Serde/`JsonSchema` request type. The reference serializes
 as its ID string. `reference.call(input).await` uses the current client and preserves the
 invocation context; `reference.request(input)` lets the caller add the usual request options.
+The SDK uses `schemars` 0.8. Add that version to the worker: `cargo add schemars@0.8`.
 `runtime::FunctionRef` is a registration handle, not a payload reference. A function with a marked
 schema waits for engine support on each connection and does not use local dispatch. See
 [payload function references](./engine-protocol#payload-function-references).

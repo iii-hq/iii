@@ -8,6 +8,9 @@ from typing import Any
 
 log = logging.getLogger("iii.logger")
 
+# The kinds of failure already said; each line falls back to Python logging.
+_emit_failed: set[type[Exception]] = set()
+
 _SEVERITY_MAP = {
     "info": ("INFO", 9),  # SeverityNumber.INFO
     "warn": ("WARN", 13),  # SeverityNumber.WARN
@@ -63,11 +66,13 @@ class Logger:
         if not _is_initialized():
             return False
         try:
-            from opentelemetry import _logs, trace
-            from opentelemetry._logs import LogRecord, SeverityNumber
+            from opentelemetry import trace
 
+            from ._otel_logs import logs_api
+
+            logs = logs_api()
             severity_text, severity_num = _SEVERITY_MAP[level]
-            otel_logger = _logs.get_logger("iii.logger")
+            otel_logger = logs.get_logger("iii.logger")
             attrs: dict[str, Any] = {"service.name": self._service_name}
             if data is not None:
                 attrs["log.data"] = data
@@ -90,20 +95,24 @@ class Logger:
 
             trace_flags = span_ctx.trace_flags if span_ctx.is_valid else trace.TraceFlags(0)
 
-            record = LogRecord(
+            record = logs.LogRecord(
                 timestamp=time.time_ns(),
                 observed_timestamp=time.time_ns(),
                 severity_text=severity_text,
-                severity_number=SeverityNumber(severity_num),
+                severity_number=logs.SeverityNumber(severity_num),
                 body=message,
                 attributes=attrs,
-                trace_id=trace_id,
-                span_id=span_id,
-                trace_flags=trace_flags,
             )
+            # Set after the creation: OpenTelemetry 1.46 takes no ids as arguments.
+            record.trace_id = trace_id
+            record.span_id = span_id
+            record.trace_flags = trace_flags
             otel_logger.emit(record)
             return True
-        except Exception:
+        except Exception as error:
+            if type(error) not in _emit_failed:
+                _emit_failed.add(type(error))
+                log.warning("iii Logger cannot send its lines through OpenTelemetry: %s", error)
             return False
 
     def _emit(self, level: str, message: str, data: Any = None) -> None:

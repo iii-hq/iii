@@ -53,6 +53,9 @@ returns, the observer becomes active and receives the function's calls. Throw to
 instead. A hook that runs past 30 seconds (`observers.owner_ack_timeout_ms`) fails the observer with
 `OWNER_TIMEOUT`; a removed hook that runs past it is only logged.
 
+The samples install a trigger that runs `iii_notify_row_changed()`. For its SQL, see
+[The trigger function](./database#the-trigger-function).
+
 <Tabs>
   <Tab title="Node / TypeScript">
     ```typescript
@@ -1797,6 +1800,8 @@ the worker `http`, where `function_id` gives the id because it has a `-`:
         })
         _ = response
         _ = err
+
+        select {} // keep the process: observers add their routes while it runs
     }
     ```
 
