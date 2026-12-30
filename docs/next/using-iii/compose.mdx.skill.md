@@ -228,7 +228,9 @@ Before you use it:
   when nothing moves: the engine has no way to remove an entry.
 - A second copy that loses the engine for more than 15 s, or is killed with `SIGKILL`, during step 1
   leaves its configuration values in place of the first copy's, in memory only. `compose::restart` of a
-  worker on the first copy writes that copy's values again.
+  worker on the first copy writes that copy's values again. For an entry with
+  [`writers`](./configuration#who-may-write-an-entry), losing the engine for any time during step 1
+  does the same.
 - A worker that runs in a VM cannot run twice. Neither can any worker on an engine without
   `engine::workers::handover`, or behind a listener whose `rbac` does not expose it. Compose says
   what it is waiting for, waits up to `startup_timeout` for the running copy to be stopped, and then

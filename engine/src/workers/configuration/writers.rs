@@ -36,7 +36,8 @@ pub enum WriteCaller {
     /// No invocation context or no caller on it, including EngineTrait::call.
     /// Always a writer.
     Engine,
-    /// A worker connection under the name it registered.
+    /// A worker connection under the name it registered, or the one an open
+    /// handover (`engine::workers::handover`) is about to give it.
     Worker { namespace: String, name: String },
     /// A caller is present but has no connection with a leased name, or the
     /// call came through an observer. Never a writer on a listed entry.
@@ -72,15 +73,26 @@ impl WriteCaller {
         // Read before the name, which is stored first: a registration that
         // finishes in between is seen by its name.
         let pending = engine.registration_pending(&worker_id);
-        let Some(worker) = engine.worker_registry.workers.get(&worker_id) else {
-            return Self::Unnamed;
-        };
-        match &worker.name {
-            Some(name) if crate::workers::engine_fn::leases_worker_name(name) => Self::Worker {
-                namespace: effective_namespace(&worker.namespace).to_string(),
-                name: name.clone(),
+        let registered = engine
+            .worker_registry
+            .workers
+            .get(&worker_id)
+            .map(|worker| {
+                let namespace = effective_namespace(&worker.namespace).to_string();
+                (namespace, worker.name.clone())
+            });
+        match registered {
+            Some((namespace, Some(name)))
+                if crate::workers::engine_fn::leases_worker_name(&name) =>
+            {
+                Self::Worker { namespace, name }
+            }
+            // The replacement of an open handover waits for its name until all
+            // it registers is there, and may have to write before that.
+            Some((_, None)) if pending => match engine.name_to_take(worker_id) {
+                Some((namespace, name)) => Self::Worker { namespace, name },
+                None => Self::Registering,
             },
-            None if pending => Self::Registering,
             _ => Self::Unnamed,
         }
     }

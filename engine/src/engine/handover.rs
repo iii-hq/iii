@@ -275,6 +275,35 @@ impl Engine {
                 .any(|open| open.replacement == Some(worker_id))
     }
 
+    /// The `(namespace, name)` an open handover is about to give `worker_id`,
+    /// or has given it with its registration still being stored. `None` while
+    /// another principal's worker holds the name: completing would not take it
+    /// from that one.
+    pub(crate) fn name_to_take(&self, worker_id: Uuid) -> Option<(String, String)> {
+        let worker = self.worker_registry.get_worker(&worker_id)?;
+        let waits_for = self
+            .handovers
+            .iter()
+            .find(|open| open.replacement == Some(worker_id))
+            .map(|open| open.key().clone());
+        // Asked second: completing sets the owner before it ends the handover.
+        let Some(key) = waits_for else {
+            let key = self
+                .worker_name_owners
+                .iter()
+                .find(|owner| *owner.value() == worker_id)
+                .map(|owner| owner.key().clone())?;
+            // A `Reattach` moved this one: the worker may yet register another name.
+            let moved = worker.moved_lease.lock().expect("moved lease poisoned");
+            return (moved.as_ref() != Some(&key)).then_some(key);
+        };
+        self.live_name_holder(&key)
+            .is_none_or(|holder| {
+                same_principal(holder.session.as_deref(), worker.session.as_deref())
+            })
+            .then_some(key)
+    }
+
     /// Whether handover `id` moved its name, in the last hour.
     pub(crate) fn handover_completed(&self, id: &str) -> bool {
         self.completed_handovers.contains(id)
@@ -640,6 +669,21 @@ pub(crate) fn not_found(id: &str) -> ErrorBody {
 mod tests {
     use super::*;
     use crate::function::FunctionHandler;
+
+    /// The name moves before the replacement's registration is stored: it counts in between too.
+    #[tokio::test]
+    async fn a_name_counts_from_the_moment_it_moves() {
+        let engine = Engine::new();
+        let (queue, _reader) = tokio::sync::mpsc::channel(1);
+        let worker = WorkerConnection::new(queue);
+        engine.worker_registry.register_worker(worker.clone());
+        assert_eq!(engine.name_to_take(worker.id), None);
+        let key = ("default".to_string(), "svc".to_string());
+        assert!(engine.claim_worker_name(&key.0, worker.id, &key.1).is_ok());
+        assert_eq!(engine.name_to_take(worker.id), Some(key.clone()));
+        *worker.moved_lease.lock().unwrap() = Some(key);
+        assert_eq!(engine.name_to_take(worker.id), None);
+    }
 
     /// A call that waits for room in the worker's queue is one the worker still has to answer.
     #[tokio::test]

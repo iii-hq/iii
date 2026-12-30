@@ -163,10 +163,12 @@ While an entry has `writers`, `configuration::register`, `configuration::ensure`
 workers with `NOT_A_WRITER`, naming the entry. The check uses the caller recorded for this
 invocation. A call without a recorded caller counts as an engine call and is always allowed.
 A recorded caller without a leased worker name cannot write a listed entry, even if the list
-includes its CLI name. An entry without `writers` accepts every caller. An empty list allows no worker.
+includes its CLI name. The only exception is a worker that is replacing a running one, described
+below. An entry without `writers` accepts every caller. An empty list allows no worker.
 
 The list is only as strong as the names it relies on. A session can register any free name,
-including a listed one, unless its auth result limits it with
+including a listed one, and can take one over from a running worker of the same principal, unless
+its auth result limits it with
 [`worker_names`](../creating-workers/worker-manager#bind-worker-names-to-a-session). A listener
 without an auth function binds no names. Engine releases and prereleases without support for
 `worker_names` ignore it, and a standalone `rbac-proxy` that authenticates workers must enforce it
@@ -181,6 +183,11 @@ connection that declares no namespace, the engine waits `registration_namespace_
 registration. A write that arrives later but still before the name returns `NOT_A_WRITER`, or
 `INVALID_WRITERS` for `self`. If the session may not use `default`, the wait has no time limit: it
 lasts until the worker registers.
+
+A worker that replaces a running one through `engine::workers::handover` does not wait for the name:
+it writes under the name it is taking over as soon as the engine has its registration. Cancelling
+the handover does not undo what it wrote. Compose uses handovers for `--take-over` and
+`order: start-first`. The replaced worker keeps writing under that name until it disconnects.
 
 The list applies from the moment the store accepts it. If a memory-only override was already
 active, creating the entry with `register` or `ensure` keeps that override. The list governs
