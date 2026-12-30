@@ -1075,7 +1075,8 @@ async fn before_moving(
 }
 
 /// The last look before the first name moves, after everything that can take long: the first
-/// `required` worker of the new copy, held or not, that is no longer alive and ready.
+/// `required` worker of the new copy, held or not, that is no longer alive and ready. iii fx: or
+/// any worker whose running one got other limits since the start looked at them.
 async fn last_look(
     ctx: &LifecycleCtx<'_>,
     children: &Children,
@@ -1104,7 +1105,28 @@ async fn last_look(
             return Some((key.clone(), error));
         }
     }
+    for key in started
+        .iter()
+        .filter(|key| take_over.held.contains_key(*key))
+    {
+        if let Err(error) = check_same_fx(ctx, key).await {
+            return Some((key.clone(), error));
+        }
+    }
     None
+}
+
+/// iii fx: refuses to take over a worker that runs with other limits than the file gives it.
+async fn check_same_fx(ctx: &LifecycleCtx<'_>, key: &str) -> Result<()> {
+    let Some(container) = ctx.file.containers.get(key) else {
+        return Ok(());
+    };
+    if has_other_fx(ctx, container, key).await? {
+        return Err(ComposeError::TakeOverFxChanged {
+            container: key.to_string(),
+        });
+    }
+    Ok(())
 }
 
 /// Gives up on each worker of the new copy that is `not_ready`, and not `required`: its name stays
@@ -3526,6 +3548,10 @@ async fn complete_take_over(
                 &format!("{key}: did not take over, trying again ({attempt}): {error}"),
                 true,
             );
+            if let Err(refused) = check_same_fx(ctx, key).await {
+                error = refused;
+                break;
+            }
             // Nobody left to take it from: an ordinary start.
             let handover = match open_with_token(ctx, key).await {
                 Ok(handover) => Some(handover),
@@ -9331,6 +9357,86 @@ mod start_first_tests {
         );
         assert_eq!(running, [false, true, false], "{up:?}");
         assert!(!name_moved, "{up:?}");
+    }
+
+    /// The running copy gives `api` tiers while the take-over prepares (a build, another
+    /// worker). The second copy, whose file has none, does not take it over without them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_take_over_sees_the_fx_that_a_worker_got_while_it_prepared() {
+        for changes in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join("api")).unwrap();
+            std::fs::write(dir.path().join("api/iii.worker.yaml"), "name: api\n").unwrap();
+            let path = dir.path().join("worker-compose.yaml");
+            std::fs::write(
+                &path,
+                "startup_timeout: 3s\nstop_timeout: 500ms\ncontainers:\n  api:\n    worker: path://./api\n    scripts: { run: 'exec sleep 60' }\n",
+            )
+            .unwrap();
+            let file = ComposeFile::load(&path).unwrap();
+            let moved = Arc::new(AtomicBool::new(false));
+            let (moves, opened) = (moved.clone(), AtomicBool::new(false));
+            let (url, _called) = fake_engine_url(move |function, data| match function {
+                "engine::workers::list" => answered(serde_json::json!({
+                    "workers": [{ "name": "api", "namespace": "shop" }]
+                })),
+                "engine::functions::list" => answered(serde_json::json!({ "functions": [] })),
+                "engine::workers::info" => {
+                    let limited =
+                        changes && opened.load(Ordering::SeqCst) && !moves.load(Ordering::SeqCst);
+                    let tiers = match limited {
+                        true => serde_json::json!([{ "name": "read-only" }]),
+                        false => serde_json::json!([]),
+                    };
+                    answered(serde_json::json!({ "worker": { "fx": {
+                        "ceiling": "confirmed", "tiers": tiers,
+                    } } }))
+                }
+                "engine::workers::handover" => {
+                    match data["action"].as_str() {
+                        Some("open") => opened.store(true, Ordering::SeqCst),
+                        Some("complete") => moves.store(true, Ordering::SeqCst),
+                        _ => {}
+                    }
+                    answered(serde_json::json!({ "handover_id": "one" }))
+                }
+                "compose::list" => answered(serde_json::json!({ "projects": [] })),
+                "configuration::get" => failure("NOT_FOUND"),
+                "configuration::set" => answered(serde_json::json!({})),
+                "configuration::migration-capabilities" => {
+                    answered(serde_json::json!({ "source_priority_archive_revision": 1 }))
+                }
+                "configuration::migrate" => answered(serde_json::json!({ "action": "missing" })),
+                _ => not_found(),
+            })
+            .await;
+            let engine = Arc::new(crate::engine::EngineClient::connect(&url, "t", "shop"));
+            while !engine.is_connected() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            engine.mark_handover();
+            let project = crate::project::Project::open(
+                &format!("take-over-fx-{}", uuid::Uuid::new_v4()),
+                "shop".into(),
+                file,
+                engine,
+                url,
+            )
+            .await
+            .unwrap();
+            let shutdown = crate::shutdown::ShutdownController::default();
+            let up = project
+                .take_over_until_shutdown("take".into(), shutdown.signal(), &Default::default())
+                .await
+                .expect("it is not interrupted");
+            project.shutdown().await;
+            // The control: with the same fx to the end, the name moves.
+            assert_eq!(
+                moved.load(Ordering::SeqCst),
+                !changes,
+                "changes: {changes}: {up:?}"
+            );
+        }
     }
 
     /// An update cancelled before it got to a worker leaves that one for the next.
