@@ -50,6 +50,10 @@ Declare each target once, give it a name, and use it in the effects. The path of
 - `Config`: a key of the worker's configuration, with dots for nested keys, set under
   `config_override` of the same container.
 
+A relative path in a `Folder` or `File` starts at the folder of `worker-compose.yaml`, not the
+worker's folder. Worker code must resolve it from that same folder, which Compose passes in the
+`III_COMPOSE_DIR` environment variable.
+
 <Tabs>
   <Tab title="Node / TypeScript">
     ```typescript
@@ -195,12 +199,13 @@ When `fx::check` resolves a key, it checks `worker-compose.yaml` first, then the
 type, and then the `env` and `config` keys in `cases.json` (the file of test calls described in
 [Check a worker's effects](#check-a-workers-effects)). If it finds no value in any of those three
 places, it cannot determine which folder, file, or host the effect targets. It emits a warning,
-records the place as `null` in `interface.json`, and caps the function's grade at `declared`. To fix
-this, set the value in `worker-compose.yaml`, in the type's default, or in `cases.json`.
+keeps the key in `interface.json` with the folder, file, or host recorded as `null`, and caps the
+function's grade at `declared`. To fix this, set the value in `worker-compose.yaml`, in the declared
+default, or in `cases.json`.
 
 The samples below show only the parts for declaring effects; see
 [Define functions with fn](../how-to/define-functions-with-fn) for the rest of a worker (other
-imports, the `Order` type, and worker startup).
+imports, the `Order` type, and worker startup). The Rust sample uses the `reqwest` crate.
 
 <Tabs>
   <Tab title="Node / TypeScript">
@@ -210,13 +215,13 @@ imports, the `Order` type, and worker startup).
     type Orders = Folder<Env<"ORDERS_DIR", "./data/orders">>;
     type Mail = Host<Env<"MAIL_URL">>;
 
-    async function create(order: Order): Promise<Order> {
-      const folder = process.env.ORDERS_DIR ?? "./data/orders";
+    async function create({ id, total }: Order): Promise<Order> {
+      const folder = resolve(process.env.III_COMPOSE_DIR ?? ".", process.env.ORDERS_DIR ?? "./data/orders");
       const mailUrl = process.env.MAIL_URL!;
       (await mkdir(folder, { recursive: true })) satisfies Fx<Write<Orders>>;
-      (await writeFile(`${folder}/${order.id}.json`, JSON.stringify(order))) satisfies Fx<Write<Orders>>;
-      (await fetch(mailUrl, { method: "POST", body: order.id })) satisfies Fx<Post<Mail>>;
-      return order;
+      (await writeFile(`${folder}/${id}.json`, JSON.stringify({ id, total }))) satisfies Fx<Write<Orders>>;
+      (await fetch(mailUrl, { method: "POST", body: id })) satisfies Fx<Post<Mail>>;
+      return { id, total };
     }
     ```
 
@@ -233,7 +238,7 @@ imports, the `Order` type, and worker startup).
 
     @fn(description="Save one order")
     def create(order: Order) -> Order:
-        folder = Path(os.environ.get("ORDERS_DIR", "./data/orders"))
+        folder = Path(os.environ.get("III_COMPOSE_DIR", "."), os.environ.get("ORDERS_DIR", "./data/orders"))
         fx[Write[Orders]](folder.mkdir(parents=True, exist_ok=True))
         fx[Write[Orders]]((folder / f"{order.id}.json").write_text(order.model_dump_json()))
         req = urllib.request.Request(os.environ["MAIL_URL"], data=order.id.encode())
@@ -261,7 +266,8 @@ imports, the `Order` type, and worker startup).
     #[iii_sdk::function(description = "Save one order")]
     pub async fn create(order: Order) -> Result<Order, Error> {
         fn err(e: impl std::fmt::Display) -> Error { Error::Handler(e.to_string()) }
-        let folder = PathBuf::from(env::var("ORDERS_DIR").unwrap_or_else(|_| "./data/orders".into()));
+        let folder = PathBuf::from(env::var("III_COMPOSE_DIR").unwrap_or(".".into()))
+            .join(env::var("ORDERS_DIR").unwrap_or("./data/orders".into()));
         let mail_url = env::var("MAIL_URL").map_err(err)?;
         let text = serde_json::to_string(&order).map_err(err)?;
         fs::create_dir_all(&folder).fx::<Write<Orders>>().map_err(err)?;
@@ -283,24 +289,20 @@ imports, the `Order` type, and worker startup).
     func (Mail) Address() fx.Address { return fx.Env{Key: "MAIL_URL"} }
 
     func create(ctx context.Context, order Order) (Order, error) {
-    	folder := cmp.Or(os.Getenv("ORDERS_DIR"), "./data/orders")
-    	data, err := json.Marshal(order)
-    	if err != nil {
-    		return Order{}, err
-    	}
-    	err = errors.Join(
+    	folder := filepath.Join(os.Getenv("III_COMPOSE_DIR"), cmp.Or(os.Getenv("ORDERS_DIR"), "./data/orders"))
+    	data, _ := json.Marshal(order)
+    	err := errors.Join(
     		fx.Do[fx.Write[Orders]](os.MkdirAll(folder, 0o755)),
     		fx.Do[fx.Write[Orders]](os.WriteFile(filepath.Join(folder, order.ID+".json"), data, 0o644)),
     	)
-    	if err != nil {
-    		return Order{}, err
+    	if err == nil {
+    		var resp *http.Response
+    		resp, err = fx.Do2[fx.Post[Mail]](http.Post(os.Getenv("MAIL_URL"), "text/plain", strings.NewReader(order.ID)))
+    		if err == nil {
+    			resp.Body.Close()
+    		}
     	}
-    	resp, err := fx.Do2[fx.Post[Mail]](http.Post(os.Getenv("MAIL_URL"), "text/plain", strings.NewReader(order.ID)))
-    	if err != nil {
-    		return Order{}, err
-    	}
-    	resp.Body.Close()
-    	return order, nil
+    	return order, err
     }
     ```
 
@@ -369,8 +371,9 @@ declares it `Idempotent`.
 
 In Python and Rust, a law can only be declared where the function is registered directly, as in the
 samples; a function defined with `@fn` in Python or the `iii_sdk::function` attribute in Rust
-cannot declare a law. In TypeScript and Go, a function defined with `fn` or `iii.Fn` can declare
-one too.
+cannot declare a law. In TypeScript and Go, `fn` and `iii.Fn` can declare one too. In Go, a law on
+`iii.Fn` requires `FunctionID` in its options; without it, `fx::check` reports an ERROR and marks
+every function of the worker `unknown`.
 
 Laws appear in the following places so callers can see, for example, whether a retry is safe:
 
@@ -396,7 +399,14 @@ Create `cases.json` in the worker folder with test calls that exercise every cod
 {
   "env": { "MAIL_URL": "http://mail.example/receipts" },
   "cases": [
-    { "function": "orders::create", "name": "new", "payload": { "id": "o-1", "total": 40 } },
+    {
+      "function": "orders::create",
+      "name": "new",
+      "payload": { "id": "o-1", "total": 40 },
+      "mocks": [
+        { "type": "http", "host": "mail.example", "port": 80, "response": { "status": 202 } }
+      ]
+    },
     { "function": "orders::list", "name": "one order" }
   ]
 }
@@ -475,6 +485,12 @@ code so pull requests show effect changes as a diff.
             "default": "./data/orders"
           },
           "evidence": "seen"
+        },
+        {
+          "kind": "post",
+          "name": "orders:MAIL_URL",
+          "place": { "env": "MAIL_URL", "host": "mail.example", "port": 80 },
+          "evidence": "seen"
         }
       ]
     }
@@ -511,7 +527,8 @@ breach, or a live seal changed it). For all fields of `interface.json`, see
 ## Raise a function's grade and fix check errors
 
 `fx::check` exits with code 0 even when it reports check errors; inspect the report output (or the
-`errors` array in the JSON result) to catch functions marked `unknown` or `declared`.
+`errors` array in the JSON result, printed by `iii call fx::check` only with `--print-result`) to
+catch functions marked `unknown` or `declared`.
 
 Common causes and fixes:
 
@@ -597,7 +614,7 @@ containers:
   reports:
     worker: path://./workers/reports
     fx:
-      tiers: [read-only, orders-writer]
+      tiers: [read-only, orders-writer, mail-sender]
 ```
 
 Each tier specifies:
