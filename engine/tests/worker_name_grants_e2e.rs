@@ -13,19 +13,33 @@
 //! The auth function below reads the upgrade's query string: `name=<n>` (any
 //! number of times) lists the names, `grant=none` returns an empty list,
 //! `grant=null` returns `null`, and no query returns no `worker_names` at all.
+//! `user=<u>` names the principal in the session's `context`.
 
 mod observe_support;
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
+use std::{
+    collections::BTreeSet,
+    sync::{
+        Arc, Mutex, Once,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use iii::protocol::ObserverState;
 use observe_support::{
     Client, Setup, TestEngine, connect, connect_query, eventually, in_process, registered, spawn,
+    unrestricted_listener,
 };
 use serde_json::{Value, json};
+use tracing::{
+    Event, Subscriber,
+    field::{Field, Visit},
+};
+use tracing_subscriber::{
+    Layer,
+    filter::LevelFilter,
+    layer::{Context, SubscriberExt},
+};
 
 fn grants(input: Value) -> Value {
     let query = &input["query_params"];
@@ -43,12 +57,22 @@ fn grants(input: Value) -> Value {
     if let Some(prefix) = query["prefix"][0].as_str() {
         result["function_registration_prefix"] = json!(prefix);
     }
+    if let Some(user) = query["user"][0].as_str() {
+        result["context"] = json!({ "user": user });
+    }
     result
 }
 
 /// An engine whose RBAC listener authenticates with [`grants`], with
 /// `worker_name_conflict` set to `conflict` when given.
 async fn engine(conflict: Option<&str>) -> TestEngine {
+    static LOG: Once = Once::new();
+    LOG.call_once(|| {
+        let log = tracing_subscriber::registry()
+            .with(LevelFilter::WARN)
+            .with(WaitingLog);
+        tracing::subscriber::set_global_default(log).expect("no other log in this process");
+    });
     let t = spawn(Setup {
         rbac: Some(json!({ "auth_function_id": "test::auth" })),
         worker_manager: conflict.map(|conflict| json!({ "worker_name_conflict": conflict })),
@@ -67,17 +91,41 @@ fn name_of(t: &TestEngine, worker: &Client) -> Option<String> {
     t.engine.worker_registry.get_worker_name(&worker.worker_id)
 }
 
-/// Whether `worker`'s register waits for a name another connection holds. The
-/// waiting claim watches its own connection's `cleanup_done`, which nothing
-/// else does for a live connection whose functions nobody calls.
-async fn waits_for_its_name(t: &TestEngine, worker: &Client) -> bool {
-    eventually(|| {
-        t.engine
-            .worker_registry
-            .get_worker(&worker.worker_id)
-            .is_some_and(|connection| connection.cleanup_done.receiver_count() > 0)
-    })
-    .await
+/// The connections the engine logged as waiting for a name.
+static WAITING: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// Keeps in [`WAITING`] what the engine logs when a register starts to wait.
+struct WaitingLog;
+
+impl<S: Subscriber> Layer<S> for WaitingLog {
+    fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
+        #[derive(Default)]
+        struct Line {
+            message: String,
+            worker_id: String,
+        }
+        impl Visit for Line {
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                match field.name() {
+                    "message" => self.message = format!("{value:?}"),
+                    "worker_id" => self.worker_id = format!("{value:?}"),
+                    _ => {}
+                }
+            }
+        }
+        let mut line = Line::default();
+        event.record(&mut line);
+        if line.message.contains("waiting for it") {
+            WAITING.lock().unwrap().insert(line.worker_id);
+        }
+    }
+}
+
+/// Whether `worker`'s register waits for a name another connection holds, as
+/// the engine logs it.
+async fn waits_for_its_name(worker: &Client) -> bool {
+    let id = worker.worker_id.to_string();
+    eventually(|| WAITING.lock().unwrap().contains(&id)).await
 }
 
 /// `engine::workers::register` the way the SDKs send it, declaring `namespace`.
@@ -457,7 +505,7 @@ async fn under_wait_a_listed_name_still_waits_for_its_holder() {
 
     let mut waiter = Client::open_query(t.port, "billing", "name=billing").await;
     waiter.announce(true).await;
-    assert!(waits_for_its_name(&t, &waiter).await, "the waiter waits");
+    assert!(waits_for_its_name(&waiter).await, "the waiter waits");
     assert!(!waiter.has_seen(rejected));
     assert_eq!(name_of(&t, &waiter), None);
 
@@ -476,7 +524,7 @@ async fn a_reattach_leaves_the_name(query: &str) {
     let t = engine(Some("wait")).await;
     let owner = connect_query(&t, "billing", true, "name=billing").await;
     let waiter = Client::connect_with(t.port, "billing", true, None).await;
-    assert!(waits_for_its_name(&t, &waiter).await, "the waiter waits");
+    assert!(waits_for_its_name(&waiter).await, "the waiter waits");
     assert_eq!(name_of(&t, &waiter), None);
 
     let mut back = Client::open_query(t.port, "billing", query).await;
@@ -665,6 +713,64 @@ async fn a_reattach_without_default_or_the_name_disposes_its_observers_on_regist
     assert_eq!(disposed["reason"]["code"], "FORBIDDEN", "{disposed}");
     assert!(eventually(|| state().is_none()).await);
     assert_eq!(name_of(&t, &back).as_deref(), Some("ops"));
+}
+
+/// The replacement in a handover registers the name itself, so its session
+/// needs the grant like any other. Refused, it leaves the holder its name and
+/// its observers, and the handover to one that has the grant.
+#[tokio::test]
+async fn a_replacement_needs_the_grant_for_the_name_it_takes_over() {
+    let (t, _host, billing) = observed_by_billing("name=billing&user=acme").await;
+    let trusted = unrestricted_listener(&t).await;
+    let mut supervisor = Client::connect(trusted, "supervisor", true).await;
+    let observes = |worker: &Client| {
+        let observers = &t.engine.observers;
+        observers.created_by(worker.worker_id) == ["watch"]
+            && observers.get("watch").is_some_and(|o| o.is_active())
+    };
+    let opened = supervisor
+        .call(
+            "engine::workers::handover",
+            json!({ "action": "open", "name": "billing" }),
+        )
+        .await;
+    let opened = supervisor.result(opened).await;
+    let id = opened["result"]["handover_id"].clone();
+    assert!(id.is_string(), "{opened}");
+
+    // Of the holder's principal: only the name keeps it out.
+    let mut other = Client::open_query(t.port, "billing", "name=ops&user=acme").await;
+    other.announce(true).await;
+    assert_eq!(
+        refused(&t, &mut other).await["code"],
+        "WORKER_NAME_FORBIDDEN"
+    );
+    assert_eq!(name_of(&t, &billing).as_deref(), Some("billing"));
+    assert!(observes(&billing));
+
+    let mut next = Client::open_query(t.port, "billing", "name=billing&user=acme").await;
+    next.announce(true).await;
+    next.send(json!({
+        "type": "observe",
+        "id": "watch",
+        "source": { "function_id": "api::orders" },
+        "target": { "function_id": "api::sink" },
+    }))
+    .await;
+    let completed = supervisor
+        .call(
+            "engine::workers::handover",
+            json!({ "action": "complete", "handover_id": id, "timeout_ms": 4_000 }),
+        )
+        .await;
+    let completed = supervisor.result(completed).await;
+    assert_eq!(
+        completed["result"]["worker_id"],
+        next.worker_id.to_string(),
+        "{completed}"
+    );
+    assert_eq!(name_of(&t, &next).as_deref(), Some("billing"));
+    assert!(observes(&next) && !observes(&billing));
 }
 
 /// The list applies in every namespace the session may declare, and the
