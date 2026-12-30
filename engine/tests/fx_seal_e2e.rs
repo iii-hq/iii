@@ -1085,6 +1085,104 @@ async fn a_handover_is_not_renewed_against_a_sealed_run() {
     control.shutdown_async().await;
 }
 
+/// A sealed worker of a project in `default` can serve the function that `--config-function`
+/// names when its host is not connected. `engine::functions::info` says that it is sealed, live
+/// or not, and Compose does not ask it.
+#[tokio::test]
+async fn functions_info_says_whether_a_sealed_worker_serves_the_function() {
+    let engine = SealedEngine::start().await;
+    let control = trusted(&engine.main, "compose");
+    let host = plain(&engine.main, "host", "default");
+    let serves = |worker: &iii_sdk::IIIClient, id: &str| {
+        worker.register_function(
+            id,
+            RegisterFunction::new_async(|_: Value| async move { Ok(json!({})) }),
+        );
+    };
+    serves(&host, "host::other");
+    engine.owner_of("default", "host::other").await;
+    let start = Start::new("default", "vault");
+    start.arm(&control, None).await.unwrap();
+    let vault = guest(&engine.sealed_url(), "vault", "default", &start.token);
+    serves(&vault, "host::config");
+    let run = engine.owner_of("default", "host::config").await;
+
+    let sealed = async |id: &str| {
+        let asked = json!({ "function_id": id, "namespace": "default" });
+        let info = call(&control, "engine::functions::info", asked)
+            .await
+            .unwrap();
+        (info["worker_name"].clone(), info["sealed"].clone())
+    };
+    assert!(engine.engine().live_seal(&run).is_none());
+    assert_eq!(sealed("host::config").await, (json!("vault"), json!(true)));
+    start.ready(&control).await.unwrap();
+    assert!(engine.engine().live_seal(&run).is_some());
+    assert_eq!(sealed("host::config").await, (json!("vault"), json!(true)));
+    assert_eq!(sealed("host::other").await, (json!("host"), json!(false)));
+    assert_eq!(sealed("engine::functions::info").await.1, json!(false));
+
+    start.revoke(&control, "stop").await.unwrap();
+    for sdk in [vault, host, control] {
+        sdk.shutdown_async().await;
+    }
+}
+
+/// Nor is the adapter that hosts a sealed run replaced by a handover: the next one does not know
+/// the run, whose last pages stay with the old one.
+#[tokio::test]
+async fn the_adapter_of_a_live_sealed_run_is_not_handed_over() {
+    let engine = SealedEngine::start().await;
+    let control = trusted(&engine.main, "compose");
+    let connect = || {
+        let adapter = plain(&engine.main, "sandbox-libkrun", "orders");
+        for id in ["adapter::info", "worker::seal-events"] {
+            adapter.register_function(
+                &format!("sandbox-libkrun::{id}"),
+                RegisterFunction::new_async(|_: Value| async move { Ok(json!({})) }),
+            );
+        }
+        adapter
+    };
+    let adapter = connect();
+    engine
+        .owner_of("orders", "sandbox-libkrun::worker::seal-events")
+        .await;
+    let start = Start::new("orders", "orders");
+    start.arm(&control, None).await.unwrap();
+    let sealed = guest(&engine.sealed_url(), "orders", "orders", &start.token);
+    serves_total(&sealed);
+    let run = engine.owner_of("orders", "orders::total").await;
+    start.ready(&control).await.unwrap();
+    assert!(engine.engine().live_seal(&run).is_some());
+
+    let open = json!({"action": "open", "name": "sandbox-libkrun", "namespace": "orders"});
+    let refused = call(&control, HANDOVER, open.clone()).await;
+    let refused = refused.expect_err("opened with a live run");
+    assert_eq!(code(refused), "HANDOVER_SEALED");
+    start.revoke(&control, "stop").await.unwrap();
+    sealed.shutdown_async().await;
+
+    // Once the run ended, it is replaced, but not while another one goes on.
+    let opened = call(&control, HANDOVER, open).await.unwrap();
+    let another = Start::new("orders", "orders");
+    another.arm(&control, None).await.unwrap();
+    let next = connect();
+    let complete = json!({
+        "action": "complete", "handover_id": opened["handover_id"],
+        "timeout_ms": 10_000, "drain_timeout_ms": 0,
+    });
+    let refused = call(&control, HANDOVER, complete.clone()).await;
+    let refused = refused.expect_err("moved with a run that goes on");
+    assert_eq!(code(refused), "HANDOVER_SEALED");
+    another.revoke(&control, "stop").await.unwrap();
+    let moved = call(&control, HANDOVER, complete).await.unwrap();
+    assert_eq!(moved["status"], "completed", "{moved}");
+    for sdk in [adapter, next, control] {
+        sdk.shutdown_async().await;
+    }
+}
+
 /// Who the engine does not take as the operator gets the same answer through a queue, where the
 /// call is one of the queue worker.
 #[tokio::test]

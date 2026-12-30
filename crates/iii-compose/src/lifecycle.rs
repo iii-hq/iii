@@ -1075,7 +1075,8 @@ async fn before_moving(
 }
 
 /// The last look before the first name moves, after everything that can take long: the first
-/// `required` worker of the new copy, held or not, that is no longer alive and ready.
+/// `required` worker of the new copy, held or not, that is no longer alive and ready. iii fx: or
+/// any worker whose running one got other limits since the start looked at them.
 async fn last_look(
     ctx: &LifecycleCtx<'_>,
     children: &Children,
@@ -1104,7 +1105,28 @@ async fn last_look(
             return Some((key.clone(), error));
         }
     }
+    for key in started
+        .iter()
+        .filter(|key| take_over.held.contains_key(*key))
+    {
+        if let Err(error) = check_same_fx(ctx, key).await {
+            return Some((key.clone(), error));
+        }
+    }
     None
+}
+
+/// iii fx: refuses to take over a worker that runs with other limits than the file gives it.
+async fn check_same_fx(ctx: &LifecycleCtx<'_>, key: &str) -> Result<()> {
+    let Some(container) = ctx.file.containers.get(key) else {
+        return Ok(());
+    };
+    if has_other_fx(ctx, container, key).await? {
+        return Err(ComposeError::TakeOverFxChanged {
+            container: key.to_string(),
+        });
+    }
+    Ok(())
 }
 
 /// Gives up on each worker of the new copy that is `not_ready`, and not `required`: its name stays
@@ -1920,7 +1942,7 @@ async fn open_handover(
         "its fx or its trust changed".to_string()
     } else {
         match has_other_fx(ctx, container, key).await {
-            Ok(false) => match open_with_token(ctx, key).await {
+            Ok(false) => match open_with_token(ctx, key, false).await {
                 Ok(handover) => return Some(handover),
                 Err(reason) => reason.to_string(),
             },
@@ -3149,7 +3171,7 @@ async fn await_ready(
         // iii fx: one that must have tiers gets the name only after the engine says that it has
         // them. With an SDK that ignores them, the worker it was to replace goes on.
         if let Beside::Ready(handover) | Beside::Complete(handover) = beside
-            && (matches!(beside, Beside::Ready(_)) || !tiers.is_empty())
+            && (matches!(beside, Beside::Ready(_)) || !tiers.is_empty() || handover.allow_free)
         {
             let wait = container.startup_timeout;
             ctx.engine
@@ -3160,6 +3182,10 @@ async fn await_ready(
             Beside::None => {}
             Beside::Ready(_) => return Ok(()),
             Beside::Complete(handover) => {
+                // iii fx: whoever took the free name while this one started.
+                if handover.allow_free {
+                    check_same_fx(ctx, key).await?;
+                }
                 take_name_over(ctx, key, container, child, handover, operation_id).await?;
             }
         }
@@ -3363,7 +3389,7 @@ async fn start_beside(
                 container: key.to_string(),
             });
         } else {
-            match open_with_token(ctx, key).await {
+            match open_with_token(ctx, key, false).await {
                 Ok(handover) => return Ok(Some(handover)),
                 Err(error) if crate::engine::nobody_holds_it(&error) => return Ok(None),
                 Err(error) if crate::engine::of_another_principal(&error) => {
@@ -3402,19 +3428,21 @@ async fn start_beside(
 }
 
 /// A handover whose replacement says it is one: until it completes, the running worker keeps
-/// the name, gone and back or not.
+/// the name, gone and back or not. `allow_free`: also when nobody has the name now.
 async fn open_with_token(
     ctx: &LifecycleCtx<'_>,
     key: &str,
+    allow_free: bool,
 ) -> std::result::Result<Handover, iii_sdk::Error> {
     let token = uuid::Uuid::new_v4().simple().to_string();
     let id = ctx
         .engine
-        .open_handover_as(ctx.project_namespace, key, &token)
+        .open_handover_as(ctx.project_namespace, key, &token, allow_free)
         .await?;
     Ok(Handover {
         id,
         token,
+        allow_free,
         cancelled: Default::default(),
         completing: Default::default(),
     })
@@ -3559,8 +3587,13 @@ async fn complete_take_over(
                 &format!("{key}: did not take over, trying again ({attempt}): {error}"),
                 true,
             );
-            // Nobody left to take it from: an ordinary start.
-            let handover = match open_with_token(ctx, key).await {
+            if let Err(refused) = check_same_fx(ctx, key).await {
+                error = refused;
+                break;
+            }
+            // The other copy's worker can still come back to a free name, before the new one asks
+            // for it. An engine that opens none for a free name: an ordinary start.
+            let handover = match open_with_token(ctx, key, true).await {
                 Ok(handover) => Some(handover),
                 Err(open) if crate::engine::nobody_holds_it(&open) => None,
                 Err(_) => break,
@@ -4739,6 +4772,16 @@ fn resolve_config_value(
     value
 }
 
+/// iii fx: the workers that the file seals and that can serve a function in `default`.
+fn sealed_in_default<'a>(ctx: &LifecycleCtx<'a>) -> Vec<&'a str> {
+    if ctx.project_namespace != crate::engine::DEFAULT_NAMESPACE {
+        return Vec::new();
+    }
+    let sealed = ctx.file.containers.iter();
+    let sealed = sealed.filter(|(_, container)| container.fx.sealed);
+    sealed.map(|(key, _)| key.as_str()).collect()
+}
+
 /// Resolves the identity and merges package defaults, current values, and overrides.
 /// Injects the execution value into the service without persisting it, while
 /// service failures propagate rather than silently starting with stale defaults.
@@ -4811,7 +4854,10 @@ async fn resolve_config(
     // Omitting an override keeps that value, including after a worker restart.
     let value = match execution_value(value) {
         // A `--config-function` has the last word, so what it answers is what is checked.
-        Some(value) => Some(ctx.engine.last_word(&name, value).await?),
+        Some(value) => {
+            let sealed = sealed_in_default(ctx);
+            Some(ctx.engine.last_word(&name, value, &sealed).await?)
+        }
         None => None,
     };
     if container.fx.sealed
@@ -7293,6 +7339,9 @@ containers:
             let seen = sets.clone();
             let mut parts = SealedParts::with_engine(move |function, _| match function {
                 "configuration::get" => answered(serde_json::json!({ "value": { "port": 1 } })),
+                "engine::functions::info" => answered(serde_json::json!({
+                    "function_id": "host::config", "worker_name": "host", "sealed": false,
+                })),
                 "host::config" => answered(serde_json::json!({ "value": word })),
                 "configuration::set" => {
                     seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -7322,6 +7371,113 @@ containers:
         assert_eq!(resolved.value, Some(yaml("data: /home/op")));
         assert_eq!(resolved.grant_value, Some(yaml("data: /srv/own")));
         assert_eq!(sets, 1);
+    }
+
+    /// A sealed worker that registered the id of the `--config-function` first neither reads nor
+    /// decides the configuration of another worker. What the engine says of it counts, not the
+    /// file, but for an engine that says nothing.
+    #[tokio::test]
+    async fn a_sealed_worker_does_not_answer_as_the_config_function() {
+        use crate::sandbox::tests::{answered, not_found};
+        const API: &str = "containers:\n  api: {worker: path://./api, config_name: api}\n";
+        const VAULT: &str = "  vault: {worker: path://./vault, config_name: vault}\n";
+        const SEALED: &str =
+            "  vault: {worker: path://./vault, config_name: vault, fx: {sealed: true}}\n";
+        let cases = [
+            (
+                "the host serves it",
+                "host",
+                Some(false),
+                "default",
+                SEALED,
+                true,
+            ),
+            (
+                "a sealed worker of the project",
+                "vault",
+                Some(true),
+                "default",
+                SEALED,
+                false,
+            ),
+            (
+                "one of another project",
+                "vault",
+                Some(true),
+                "shop",
+                "",
+                false,
+            ),
+            (
+                "one that the file no longer seals",
+                "vault",
+                Some(true),
+                "default",
+                VAULT,
+                false,
+            ),
+            (
+                "a host with its name",
+                "vault",
+                Some(false),
+                "default",
+                SEALED,
+                true,
+            ),
+            (
+                "an older engine, the host",
+                "host",
+                None,
+                "default",
+                SEALED,
+                true,
+            ),
+            (
+                "an older engine, a sealed worker",
+                "vault",
+                None,
+                "default",
+                SEALED,
+                false,
+            ),
+        ];
+        for (case, server, sealed, namespace, vault, allowed) in cases {
+            let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let seen = asked.clone();
+            let mut parts = SealedParts::with_engine(move |function, _| match function {
+                "engine::functions::info" => {
+                    let mut info = serde_json::json!({
+                        "function_id": "host::config", "namespace": "default",
+                        "worker_name": server,
+                    });
+                    if let Some(sealed) = sealed {
+                        info["sealed"] = sealed.into();
+                    }
+                    answered(info)
+                }
+                "configuration::get" => answered(serde_json::json!({ "value": { "url": "a" } })),
+                "host::config" => {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    answered(serde_json::json!({ "value": { "url": server } }))
+                }
+                "configuration::set" => answered(serde_json::json!({})),
+                _ => not_found(),
+            })
+            .await;
+            parts.engine.use_config_function("host::config".into());
+            parts.file = ComposeFile::parse(
+                &format!("{API}{vault}"),
+                parts.dir.path().join("worker-compose.yaml"),
+            )
+            .unwrap();
+            let container = parts.file.containers["api"].clone();
+            let mut ctx = parts.ctx();
+            ctx.project_namespace = namespace;
+            let resolved = resolve_config(&ctx, &container, "api", None).await;
+            let asked = asked.load(std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(resolved.is_ok(), allowed, "{case}: {:?}", resolved.err());
+            assert_eq!(asked, usize::from(allowed), "{case}: read it");
+        }
     }
 
     /// iii fx: a sealed worker may write its own entry, so the value a grant of its seal may
@@ -9030,6 +9186,111 @@ mod start_first_tests {
         assert!(a.error.is_some(), "{up:?}");
     }
 
+    /// The engine forgets the handover of a worker and by then nobody has its name: the new
+    /// process gets the name by a handover all the same, whoever comes back to it first. Not
+    /// from a worker with other limits (iii fx).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_take_over_tried_again_does_not_race_for_a_free_name() {
+        for limited in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join("api")).unwrap();
+            std::fs::write(dir.path().join("api/iii.worker.yaml"), "name: api\n").unwrap();
+            let path = dir.path().join("worker-compose.yaml");
+            std::fs::write(
+                &path,
+                "startup_timeout: 3s\nstop_timeout: 500ms\ncontainers:\n  api:\n    worker: path://./api\n    scripts: { run: 'exec sleep 60' }\n",
+            )
+            .unwrap();
+            let file = ComposeFile::load(&path).unwrap();
+            // Two opens, and which of them was completed.
+            let opened = Arc::new(Mutex::new(Vec::new()));
+            let completed = Arc::new(Mutex::new(Vec::new()));
+            let (opens, completes) = (opened.clone(), completed.clone());
+            let replaced = AtomicBool::new(false);
+            let (url, _called) = fake_engine_url(move |function, data| match function {
+                "engine::workers::list" => answered(serde_json::json!({
+                    "workers": [{ "name": "api", "namespace": "shop" }]
+                })),
+                "engine::functions::list" => answered(serde_json::json!({ "functions": [] })),
+                // Who comes back to the name does so after the second `open`.
+                "engine::workers::info" => {
+                    let tiers = match limited && replaced.load(Ordering::SeqCst) {
+                        true => serde_json::json!([{ "name": "read-only" }]),
+                        false => serde_json::json!([]),
+                    };
+                    answered(serde_json::json!({ "worker": { "fx": { "tiers": tiers } } }))
+                }
+                "engine::workers::handover" => match data["action"].as_str() {
+                    Some("open") => {
+                        let mut opens = opens.lock().unwrap();
+                        let free = !opens.is_empty();
+                        replaced.store(free, Ordering::SeqCst);
+                        opens.push(data["allow_free"].clone());
+                        match free && data["allow_free"] != true {
+                            true => failure("HANDOVER_NO_HOLDER"),
+                            false => answered(serde_json::json!({
+                                "handover_id": format!("handover {}", opens.len())
+                            })),
+                        }
+                    }
+                    Some("complete") if data["handover_id"] == "handover 1" => {
+                        failure("HANDOVER_NOT_FOUND")
+                    }
+                    Some("complete") => {
+                        completes.lock().unwrap().push(data["handover_id"].clone());
+                        answered(serde_json::json!({ "handover_id": data["handover_id"] }))
+                    }
+                    Some("cancel") => failure("HANDOVER_NOT_FOUND"),
+                    _ => answered(serde_json::json!({})),
+                },
+                "compose::list" => answered(serde_json::json!({ "projects": [] })),
+                "configuration::get" => failure("NOT_FOUND"),
+                "configuration::set" => answered(serde_json::json!({})),
+                "configuration::migration-capabilities" => {
+                    answered(serde_json::json!({ "source_priority_archive_revision": 1 }))
+                }
+                "configuration::migrate" => answered(serde_json::json!({ "action": "missing" })),
+                _ => not_found(),
+            })
+            .await;
+            let engine = Arc::new(crate::engine::EngineClient::connect(&url, "t", "shop"));
+            while !engine.is_connected() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            engine.mark_handover();
+            let project = crate::project::Project::open(
+                &format!("take-over-free-{}", uuid::Uuid::new_v4()),
+                "shop".into(),
+                file,
+                engine,
+                url,
+            )
+            .await
+            .unwrap();
+            let shutdown = crate::shutdown::ShutdownController::default();
+            let up = project
+                .take_over_until_shutdown("take".into(), shutdown.signal(), &Default::default())
+                .await
+                .expect("it is not interrupted");
+            project.shutdown().await;
+            assert_eq!(*opened.lock().unwrap(), [false, true], "{up:?}");
+            let completed = completed.lock().unwrap().clone();
+            let api = up
+                .containers
+                .iter()
+                .find(|result| result.container == "api");
+            let api = api.expect("api has a result");
+            if limited {
+                assert!(completed.is_empty(), "{up:?}");
+                let error = api.error.as_ref().unwrap_or_else(|| panic!("{up:?}"));
+                assert_eq!(error.code, "TAKE_OVER_FX_CHANGED", "{up:?}");
+            } else {
+                assert_eq!(completed, ["handover 2"], "{up:?}");
+                assert_eq!(up.status, crate::lifecycle::OpStatus::Ok, "{up:?}");
+            }
+        }
+    }
+
     /// With nothing started, a handover that cannot be given up is no reason to stop the worker.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_worker_is_not_stopped_when_nothing_was_started_beside_it() {
@@ -9327,6 +9588,86 @@ mod start_first_tests {
         );
         assert_eq!(running, [false, true, false], "{up:?}");
         assert!(!name_moved, "{up:?}");
+    }
+
+    /// The running copy gives `api` tiers while the take-over prepares (a build, another
+    /// worker). The second copy, whose file has none, does not take it over without them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_take_over_sees_the_fx_that_a_worker_got_while_it_prepared() {
+        for changes in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join("api")).unwrap();
+            std::fs::write(dir.path().join("api/iii.worker.yaml"), "name: api\n").unwrap();
+            let path = dir.path().join("worker-compose.yaml");
+            std::fs::write(
+                &path,
+                "startup_timeout: 3s\nstop_timeout: 500ms\ncontainers:\n  api:\n    worker: path://./api\n    scripts: { run: 'exec sleep 60' }\n",
+            )
+            .unwrap();
+            let file = ComposeFile::load(&path).unwrap();
+            let moved = Arc::new(AtomicBool::new(false));
+            let (moves, opened) = (moved.clone(), AtomicBool::new(false));
+            let (url, _called) = fake_engine_url(move |function, data| match function {
+                "engine::workers::list" => answered(serde_json::json!({
+                    "workers": [{ "name": "api", "namespace": "shop" }]
+                })),
+                "engine::functions::list" => answered(serde_json::json!({ "functions": [] })),
+                "engine::workers::info" => {
+                    let limited =
+                        changes && opened.load(Ordering::SeqCst) && !moves.load(Ordering::SeqCst);
+                    let tiers = match limited {
+                        true => serde_json::json!([{ "name": "read-only" }]),
+                        false => serde_json::json!([]),
+                    };
+                    answered(serde_json::json!({ "worker": { "fx": {
+                        "ceiling": "confirmed", "tiers": tiers,
+                    } } }))
+                }
+                "engine::workers::handover" => {
+                    match data["action"].as_str() {
+                        Some("open") => opened.store(true, Ordering::SeqCst),
+                        Some("complete") => moves.store(true, Ordering::SeqCst),
+                        _ => {}
+                    }
+                    answered(serde_json::json!({ "handover_id": "one" }))
+                }
+                "compose::list" => answered(serde_json::json!({ "projects": [] })),
+                "configuration::get" => failure("NOT_FOUND"),
+                "configuration::set" => answered(serde_json::json!({})),
+                "configuration::migration-capabilities" => {
+                    answered(serde_json::json!({ "source_priority_archive_revision": 1 }))
+                }
+                "configuration::migrate" => answered(serde_json::json!({ "action": "missing" })),
+                _ => not_found(),
+            })
+            .await;
+            let engine = Arc::new(crate::engine::EngineClient::connect(&url, "t", "shop"));
+            while !engine.is_connected() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            engine.mark_handover();
+            let project = crate::project::Project::open(
+                &format!("take-over-fx-{}", uuid::Uuid::new_v4()),
+                "shop".into(),
+                file,
+                engine,
+                url,
+            )
+            .await
+            .unwrap();
+            let shutdown = crate::shutdown::ShutdownController::default();
+            let up = project
+                .take_over_until_shutdown("take".into(), shutdown.signal(), &Default::default())
+                .await
+                .expect("it is not interrupted");
+            project.shutdown().await;
+            // The control: with the same fx to the end, the name moves.
+            assert_eq!(
+                moved.load(Ordering::SeqCst),
+                !changes,
+                "changes: {changes}: {up:?}"
+            );
+        }
     }
 
     /// An update cancelled before it got to a worker leaves that one for the next.

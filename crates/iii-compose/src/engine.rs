@@ -39,7 +39,7 @@ const READINESS_POLL_INTERVAL: Duration = Duration::from_millis(200);
 /// into the engine and exist only here, so every call the daemon makes to one
 /// names this namespace. Unqualified, they would look for the engine's
 /// functions in the daemon's own and find nothing.
-const DEFAULT_NAMESPACE: &str = "default";
+pub(crate) const DEFAULT_NAMESPACE: &str = "default";
 
 /// Budget for a single introspection or configuration call.
 const CALL_TIMEOUT_MS: u64 = 10_000;
@@ -715,11 +715,14 @@ impl EngineClient {
 
     /// What a worker about to start is configured with: what the `--config-function` answers for
     /// `value`, or `value` without one. Asked before the write, because a running copy reads the
-    /// same entry and would apply the value without it.
+    /// same entry and would apply the value without it. iii fx: a sealed worker is not asked: it
+    /// may neither read nor decide what another one gets. `sealed` is for an older engine
+    /// ([`Self::sealed_server_of`]).
     pub(crate) async fn last_word(
         &self,
         name: &str,
         value: serde_yaml::Value,
+        sealed: &[&str],
     ) -> Result<serde_yaml::Value> {
         let Some(function) = self.config_function.get() else {
             return Ok(value);
@@ -728,6 +731,16 @@ impl EngineClient {
             name: name.into(),
             message: format!("the --config-function {function} {message}"),
         };
+        let server = self
+            .sealed_server_of(function, sealed)
+            .await
+            .map_err(|err| failed(format!("failed: {err}")))?;
+        if let Some(server) = server {
+            return Err(failed(format!(
+                "is served by '{server}', a sealed worker: the host that runs the project has to \
+                 serve it"
+            )));
+        }
         let value = serde_json::to_value(value).map_err(|err| failed(format!("failed: {err}")))?;
         let mut answer = self
             .client
@@ -749,6 +762,36 @@ impl EngineClient {
             .filter(|value| !value.is_null())
             .ok_or_else(|| failed("answered no `value`".into()))?;
         serde_yaml::to_value(value).map_err(|err| failed(format!("answered: {err}")))
+    }
+
+    /// iii fx: the sealed worker that serves `function` in `default`, or `None` when the one that
+    /// does is not sealed. The engine says so for each project and daemon it has, whatever a file
+    /// says now. One older than `sealed` in `engine::functions::info` does not: then it is a worker
+    /// in `in_file`, the sealed ones that the file of the project has in `default`.
+    async fn sealed_server_of(
+        &self,
+        function: &str,
+        in_file: &[&str],
+    ) -> std::result::Result<Option<String>, String> {
+        let info = self
+            .client
+            .call(
+                CallRequest {
+                    function_id: "engine::functions::info".to_string(),
+                    payload: json!({"function_id": function, "namespace": DEFAULT_NAMESPACE}),
+                    action: None,
+                    timeout_ms: Some(CALL_TIMEOUT_MS),
+                }
+                .namespace(DEFAULT_NAMESPACE),
+            )
+            .await
+            .map_err(|err| err.to_string())?;
+        let Some(server) = info["worker_name"].as_str() else {
+            return Err("the engine did not say who serves it".to_string());
+        };
+        let sealed = info["sealed"].as_bool();
+        let sealed = sealed.unwrap_or_else(|| in_file.contains(&server));
+        Ok(sealed.then(|| server.to_string()))
     }
 
     /// Update active configuration before spawn without touching persistent storage.
@@ -1068,13 +1111,14 @@ impl EngineClient {
     /// Lets a second worker named `container`, the one that says `token`
     /// ([`replacement_isolation`]), start and wait for the name, or why this engine cannot do it:
     /// it is older, it does not let this daemon, or no worker of that name is connected
-    /// ([`nobody_holds_it`]). Opening again with the same token keeps the handover open longer.
-    /// Returns its id.
+    /// ([`nobody_holds_it`]), which `allow_free` lets it be. Opening again with the same token
+    /// keeps the handover open longer. Returns its id.
     pub(crate) async fn open_handover_as(
         &self,
         namespace: &str,
         container: &str,
         token: &str,
+        allow_free: bool,
     ) -> std::result::Result<String, iii_sdk::Error> {
         let answer = self
             .handover(
@@ -1083,6 +1127,7 @@ impl EngineClient {
                     "name": container,
                     "namespace": namespace,
                     "replacement": token,
+                    "allow_free": allow_free,
                     "timeout_ms": u64::try_from(HANDOVER_OPEN_FOR.as_millis()).unwrap_or(u64::MAX),
                 }),
                 Duration::from_millis(CALL_TIMEOUT_MS),
@@ -1567,6 +1612,8 @@ pub(crate) struct Handover {
     pub(crate) token: String,
     /// What giving it up found, once the engine has said.
     pub(crate) cancelled: std::sync::OnceLock<Cancelled>,
+    /// Whether it was opened for a name that can be free: who has the name was not looked at then.
+    pub(crate) allow_free: bool,
     /// Whether the engine was asked to complete it: only that moves the name.
     pub(crate) completing: std::sync::atomic::AtomicBool,
 }

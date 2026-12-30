@@ -73,7 +73,7 @@ use super::{
     owner::{ActiveSet, Needs},
 };
 use crate::{
-    engine::Cause,
+    engine::{Cause, fx_graph::AckWait},
     function::HandlerFn,
     fx::{context::FxPath, function_policy::ReferencePlan},
     invocation::{
@@ -1921,11 +1921,11 @@ impl ObserverRegistry {
             .fx_activation_id
             .clone()
             .unwrap_or_else(|| super::new_uuid().to_string());
-        let mut waited = false;
+        let mut wait = AckWait::default();
         let (handler, encoded_handler, middleware, fx_path) = loop {
-            let unacknowledged = || self.unacknowledged_target(deps, observer, false);
-            if !waited && let Some(acknowledged) = unacknowledged() {
-                waited = true;
+            while let Some(acknowledged) =
+                self.unacknowledged_target(deps, observer, false, &mut wait)
+            {
                 acknowledged.await;
             }
             let Some((handler, encoded_handler)) = deps
@@ -1973,8 +1973,7 @@ impl ObserverRegistry {
                         count_failure(observer, failure_reason(&error));
                         return;
                     }
-                    // The target moved during the check.
-                    if !waited && unacknowledged().is_some() {
+                    if self.target_moved(deps, observer, false, &handler, &mut wait) {
                         continue;
                     }
                     break (handler, encoded_handler, middleware, path);
@@ -2556,38 +2555,59 @@ impl ObserverRegistry {
         parent: Option<FxPath>,
     ) -> Result<Option<Value>, ErrorBody> {
         call.data = unstamped(call.data);
-        if let Some(deps) = self.deps.get()
-            && let Some(observer) = self.get(&call.activation.observer_id)
-            && let Some(acknowledged) =
-                self.unacknowledged_target(deps, &observer, parent.is_some())
-        {
-            acknowledged.await;
-        }
-        let admitted = self
-            .check_observer_call(worker.id, &call)
-            .and_then(|observer| {
-                let depth = call.observe_depth.unwrap_or(0);
-                let observing = observer.observing();
-                let middleware = match self.deps.get() {
-                    Some(deps) => self
-                        .middleware_for(deps, &observer, &observing)
-                        .inspect_err(|error| count_failure(&observer, failure_reason(error)))?,
-                    None => None,
-                };
-                let checked = self
-                    .prepare_fx_observer_call(
-                        &observer, worker.id, parent, &mut call, observing, middleware,
-                    )
-                    .inspect_err(|error| match error.code.as_str() {
-                        "FX_DENIED" => count_failure(&observer, failure_reasons::FX_DENIED),
-                        "function_not_found" => {
-                            count_failure(&observer, failure_reasons::TARGET_UNAVAILABLE)
-                        }
-                        _ => {}
-                    })?;
-                self.admit_observer_call(&observer, depth, call.fire_and_forget)
-                    .map(|slot| (observer, slot, depth, checked))
-            });
+        let limited = parent.is_some();
+        let mut wait = AckWait::default();
+        let checked = loop {
+            while let Some(deps) = self.deps.get()
+                && let Some(observer) = self.get(&call.activation.observer_id)
+                && let Some(acknowledged) =
+                    self.unacknowledged_target(deps, &observer, limited, &mut wait)
+            {
+                acknowledged.await;
+            }
+            let checked = self
+                .check_observer_call(worker.id, &call)
+                .and_then(|observer| {
+                    let depth = call.observe_depth.unwrap_or(0);
+                    let observing = observer.observing();
+                    let middleware = match self.deps.get() {
+                        Some(deps) => self
+                            .middleware_for(deps, &observer, &observing)
+                            .inspect_err(|error| count_failure(&observer, failure_reason(error)))?,
+                        None => None,
+                    };
+                    let checked = self
+                        .prepare_fx_observer_call(
+                            &observer,
+                            worker.id,
+                            parent.clone(),
+                            &mut call,
+                            observing,
+                            middleware,
+                        )
+                        .inspect_err(|error| match error.code.as_str() {
+                            "FX_DENIED" => count_failure(&observer, failure_reasons::FX_DENIED),
+                            "function_not_found" => {
+                                count_failure(&observer, failure_reasons::TARGET_UNAVAILABLE)
+                            }
+                            _ => {}
+                        })?;
+                    Ok((observer, depth, checked))
+                });
+            // A middleware has the payload by now, and gets the call in the place of the target.
+            if let Ok((observer, _, route)) = &checked
+                && route.middleware.is_none()
+                && let Some(deps) = self.deps.get()
+                && self.target_moved(deps, observer, limited, &route.handler, &mut wait)
+            {
+                continue;
+            }
+            break checked;
+        };
+        let admitted = checked.and_then(|(observer, depth, checked)| {
+            self.admit_observer_call(&observer, depth, call.fire_and_forget)
+                .map(|slot| (observer, slot, depth, checked))
+        });
         let (observer, _slot, depth, checked) = match admitted {
             Ok(admitted) => admitted,
             Err(refusal) => {

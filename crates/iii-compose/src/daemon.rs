@@ -1221,7 +1221,7 @@ impl Daemon {
         }
         match self
             .engine
-            .open_handover_as(&self.daemon_namespace, &self.worker_name, &token)
+            .open_handover_as(&self.daemon_namespace, &self.worker_name, &token, false)
             .await
         {
             Ok(renewed) => {
@@ -4417,7 +4417,7 @@ pub(crate) async fn open_own_handover(
         return None;
     }
     let handover = match engine
-        .open_handover_as(namespace, DAEMON_WORKER_NAME, token)
+        .open_handover_as(namespace, DAEMON_WORKER_NAME, token, false)
         .await
     {
         Ok(handover) => Some(handover),

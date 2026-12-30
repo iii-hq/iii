@@ -1743,3 +1743,106 @@ async fn a_refused_function_is_listed_until_it_is_served() {
     registered(&t.engine, "default", "shared::run").await;
     assert_eq!(refused().await, Value::Null);
 }
+
+/// A listener where each user is its own principal and registers under a prefix of its own,
+/// and the supervisor on the trusted one.
+async fn users(expose: Value) -> (TestEngine, Client) {
+    let rbac = json!({ "auth_function_id": "test::auth", "expose_functions": expose });
+    let t = spawn_engine_with(ObserversConfig::default(), Some(rbac)).await;
+    let trusted = unrestricted_listener(&t).await;
+    in_process(&t.engine, "test::auth", |input| {
+        let user = &input["query_params"]["user"];
+        let mut answer = json!({ "context": { "user": user } });
+        // Each parameter is a list.
+        if let Some(prefix) = input["query_params"]["prefix"].get(0) {
+            answer["function_registration_prefix"] = prefix.clone();
+        }
+        answer
+    });
+    let supervisor = Client::connect(trusted, "supervisor", true).await;
+    (t, supervisor)
+}
+
+/// `ready` tells a session with limits nothing of a function it may not see: alice registers
+/// only under `alice::`, and learns who serves `secret::run`.
+#[tokio::test]
+async fn ready_says_nothing_of_a_function_the_session_may_not_see() {
+    let expose = json!(["match(\"engine::*\")", "match(\"alice::*\")"]);
+    let (t, mut supervisor) = users(expose).await;
+    supervisor.register_function("secret::run").await;
+    registered(&t.engine, "default", "secret::run").await;
+    const ALICE: &str = "user=alice&prefix=alice";
+    let mut alice = connect_query(&t, "svc", true, ALICE).await;
+    assert!(eventually(|| holds_name(&t, &alice)).await);
+
+    // The control: neither the list nor a registration says that the function is there.
+    let asked = alice.call("engine::functions::list", json!({})).await;
+    let listed = alice.result(asked).await;
+    assert!(listed["result"]["functions"].is_array(), "{listed}");
+    assert!(!listed.to_string().contains("secret::run"), "{listed}");
+    alice.register_function("secret::run").await;
+    registered(&t.engine, "default", "alice::secret::run").await;
+    assert!(!alice.has_seen(|frame| frame["type"] == "registrationrejected"));
+
+    let id = opened(&mut alice, "svc").await;
+    let next = Client::open_query(t.port, "svc", ALICE).await;
+    let mut next = replaces(next, "svc").await;
+    next.register_function("secret::run").await;
+    let asked = json!({ "action": "ready", "handover_id": id, "timeout_ms": 5_000 });
+    let asked = alice.call(HANDOVER, asked).await;
+    let ready = alice.result(asked).await;
+    assert_eq!(ready["result"]["status"], "ready", "{ready}");
+    let contested = &ready["result"]["contested_functions"];
+    assert!(contested.is_null() || contested == &json!([]), "{ready}");
+}
+
+/// A supervisor whose worker is away opens the handover of the free name. The worker comes back
+/// before the replacement asks for the name, and `complete` moves it all the same.
+#[tokio::test]
+async fn a_handover_of_a_free_name_replaces_whoever_takes_it_first() {
+    let t = engine().await;
+    let mut supervisor = connect(&t, "supervisor", true).await;
+    let refused = open(&mut supervisor, "svc", 60_000).await;
+    assert_eq!(refused["error"]["code"], "HANDOVER_NO_HOLDER", "{refused}");
+    let mut free = async |token: Option<&str>| {
+        let asked = json!({
+            "action": "open", "name": "svc", "replacement": token, "allow_free": true,
+        });
+        let asked = supervisor.call(HANDOVER, asked).await;
+        supervisor.result(asked).await
+    };
+    // Without a token the first newcomer would be the replacement: the old worker, here.
+    let refused = free(None).await;
+    assert_eq!(refused["error"]["code"], "HANDOVER_NO_HOLDER", "{refused}");
+    let answer = free(Some("next")).await;
+    assert!(answer["result"]["worker_id"].is_null(), "{answer}");
+    let id = answer["result"]["handover_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut back = connect(&t, "svc", true).await;
+    assert!(eventually(|| holds_name(&t, &back)).await);
+    back.register_function("svc::run").await;
+    registered(&t.engine, "default", "svc::run").await;
+    let mut next = announce_replacement(t.port, "svc").await;
+    next.register_function("svc::run").await;
+    let completing = complete(&mut supervisor, &id, 0).await;
+    let done = supervisor.result(completing).await["result"].clone();
+    assert_eq!(done["worker_id"], next.worker_id.to_string(), "{done}");
+    assert_eq!(done["previous_worker_id"], back.worker_id.to_string());
+    assert!(holds_name(&t, &next));
+}
+
+/// A session with limits does not keep a free name for a worker of its choice.
+#[tokio::test]
+async fn a_session_with_limits_opens_no_handover_of_a_free_name() {
+    let (t, _supervisor) = users(json!(["match(\"*\")"])).await;
+    let mut alice = connect_query(&t, "alice", true, "user=alice").await;
+    let asked = json!({
+        "action": "open", "name": "svc", "replacement": "next", "allow_free": true,
+    });
+    let asked = alice.call(HANDOVER, asked).await;
+    let answer = alice.result(asked).await;
+    assert_eq!(answer["error"]["code"], "HANDOVER_NO_HOLDER", "{answer}");
+}
