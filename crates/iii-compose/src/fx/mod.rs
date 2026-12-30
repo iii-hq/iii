@@ -113,7 +113,7 @@ pub mod vm;
 use std::collections::HashSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use futures::FutureExt;
 use iii_sdk::{OutputStream, RegisterFunction};
@@ -275,12 +275,17 @@ impl Bench for LiveBench {
 /// The folders that a check runs on now.
 static RUNNING: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
 
+/// The guard of `mutex`, also after a panic of one that held it.
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// One check of a folder at a time: the folder is free again on drop.
 struct Running(PathBuf);
 
 impl Running {
     fn take(folder: &Path) -> Result<Running, FxError> {
-        let mut running = RUNNING.lock().unwrap_or_else(|p| p.into_inner());
+        let mut running = lock(&RUNNING);
         if !running.insert(folder.to_path_buf()) {
             return Err(FxError::Busy {
                 path: folder.to_path_buf(),
@@ -292,10 +297,7 @@ impl Running {
 
 impl Drop for Running {
     fn drop(&mut self) {
-        RUNNING
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&self.0);
+        lock(&RUNNING).remove(&self.0);
     }
 }
 

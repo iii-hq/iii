@@ -26,6 +26,7 @@ use tree_sitter::{Node, Parser};
 use super::build::NOT_SOURCE;
 use super::error::FxError;
 use super::gate::{IGNORED, NO_ROOT, OUT};
+use super::lock;
 use super::source::lexical;
 
 /// The files of the check in the folder of a worker: a walk leaves them out.
@@ -253,7 +254,7 @@ fn rules_in(dir: &Path, root: &Path) -> Option<Arc<Gitignore>> {
     if text.trim().is_empty() {
         return None;
     }
-    let mut known = KNOWN.lock().unwrap_or_else(|error| error.into_inner());
+    let mut known = lock(&KNOWN);
     if let Some((_, rules)) = known.get(dir).filter(|(old, _)| *old == text) {
         return Some(rules.clone());
     }
@@ -276,7 +277,7 @@ fn rules_above(root: &Path, both: &Path) -> Vec<Arc<Gitignore>> {
     let dirs: Vec<&Path> = shared.iter().filter_map(|at| at.parent()).collect();
     let texts: Vec<String> = dirs.iter().map(|dir| ignore_text(dir, root)).collect();
     let key = (root.to_path_buf(), both.to_path_buf());
-    let mut known = KNOWN.lock().unwrap_or_else(|error| error.into_inner());
+    let mut known = lock(&KNOWN);
     if let Some((_, rules)) = known.get(&key).filter(|(old, _)| *old == texts) {
         return rules.clone();
     }
@@ -376,7 +377,7 @@ fn index_of(root: &Path) -> Option<Arc<Index>> {
     let number = 0;
     // Git makes a new file for each change.
     let stamp = (meta.len(), meta.modified().ok(), number);
-    let mut known = KNOWN.lock().unwrap_or_else(|error| error.into_inner());
+    let mut known = lock(&KNOWN);
     if let Some((_, index)) = known.get(&path).filter(|(old, _)| *old == stamp) {
         return Some(index.clone());
     }

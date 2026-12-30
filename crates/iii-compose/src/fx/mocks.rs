@@ -41,6 +41,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use super::error::FxError;
 use super::fixtures::TYPES;
 use super::json::{Json, Obj, dumps, py_str};
+use super::lock;
 use super::run::{Case, Request};
 use super::take::{is_pointer, put};
 use super::target::known_keys;
@@ -785,9 +786,7 @@ impl Shared {
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        lock(&self.state)
     }
 
     /// The run of a new connection, and the signal of its end. None between two

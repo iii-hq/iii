@@ -33,6 +33,7 @@ use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 
 use super::super::error::FxError;
+use super::super::lock;
 use super::super::mocks::Destination;
 use super::frames::{Frame, MESSAGE_MAX};
 use super::{CallError, CallFail, CallWait};
@@ -769,10 +770,6 @@ impl Line<'_> {
         }
         Ok(())
     }
-}
-
-fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
-    of.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// The messages of the engine.

@@ -47,6 +47,7 @@ use super::checks::{
 };
 use super::left_out::notices;
 use super::{CompiledSeal, LeftOut, SealNote};
+use crate::fx::lock;
 use crate::process::Outcome;
 use crate::shutdown::ShutdownSignal;
 
@@ -1063,12 +1064,6 @@ impl Drop for SealedRun {
         }
         // The ask, if any, is left to end within its budget: its warning is not lost.
     }
-}
-
-fn lock<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl Inner {

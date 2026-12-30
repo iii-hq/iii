@@ -22,7 +22,7 @@
 //! connect, and needs a login of the setup file.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -35,6 +35,7 @@ use tokio::time::Instant;
 use super::admin::{ADMIN, READER};
 use super::relay::Relay;
 use super::wire::{self, Counts, Session, Start};
+use crate::fx::lock;
 
 /// The most connections of the worker at a time. The server allows more.
 pub const CONNECTIONS_MAX: usize = 50;
@@ -116,12 +117,6 @@ struct Flush {
     held: Vec<u8>,
     refused: bool,
     done: oneshot::Sender<bool>,
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl Proxy {

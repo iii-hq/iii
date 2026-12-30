@@ -27,6 +27,7 @@ use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 
+use crate::fx::lock;
 use crate::fx::postgres::relay::Relay;
 
 /// The most connections at a time. Each one has some processes in the VM.
@@ -96,9 +97,7 @@ struct Shared {
 
 impl Shared {
     fn traffic(&self) -> MutexGuard<'_, (Traffic, Instant)> {
-        self.traffic
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        lock(&self.traffic)
     }
 
     fn saw(&self, add: impl FnOnce(&mut Traffic)) {

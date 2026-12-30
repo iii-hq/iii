@@ -17,13 +17,15 @@
 //! token goes to the VM in a call of that engine.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
+
+use crate::fx::lock;
 
 /// The guest side.
 pub const SCRIPT: &str = include_str!("relay.sh");
@@ -39,12 +41,6 @@ const HELLO_MAX: usize = 128;
 const GREETING_MAX: usize = 256;
 
 type Waiting = Arc<Mutex<HashMap<u64, oneshot::Sender<TcpStream>>>>;
-
-fn lock(waiting: &Waiting) -> MutexGuard<'_, HashMap<u64, oneshot::Sender<TcpStream>>> {
-    waiting
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
 
 /// The host side. Dropping it closes the listener and the control connection,
 /// which ends the script; a connection that it gave stays open.
