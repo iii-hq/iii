@@ -538,11 +538,8 @@ pub fn py_repr(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::testing::json as parse;
     use super::*;
-
-    fn parse(text: &str) -> Json {
-        serde_json::from_str(text).expect("JSON")
-    }
 
     #[test]
     fn dumps_escapes_as_python() {

@@ -3,65 +3,19 @@
 //! origin. The evaluator intersects the scopes and never lets a scope without a
 //! limit clear an ancestor's restriction: such a scope is simply not in the path.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 
-use serde::Deserialize;
-use serde::ser::{Serialize, SerializeMap, Serializer};
+use serde::{Deserialize, Serialize};
 
 use crate::error::PolicyError;
 use crate::limit::NamedTier;
-use crate::names::{FunctionId, Name, SessionId};
+use crate::names::Name;
 
-/// Where a scope's limit comes from. Written as one key: `{"worker": "support"}`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(try_from = "BTreeMap<String, String>")]
-pub enum Origin {
-    /// A worker, through the tiers of its container.
-    Worker(Name),
-    /// An authenticated session, through the function that authenticated it.
-    Session(SessionId),
-    /// An entry point: one observer of an event source.
-    EntryPoint(FunctionId),
-    /// A bound function: a function that narrows the call.
-    Bound(FunctionId),
-}
-
-impl TryFrom<BTreeMap<String, String>> for Origin {
-    type Error = PolicyError;
-
-    fn try_from(map: BTreeMap<String, String>) -> Result<Self, PolicyError> {
-        if map.len() != 1 {
-            return Err(PolicyError::Malformed(
-                "an origin has exactly one key: worker, session, entry_point or bound".to_owned(),
-            ));
-        }
-        let Some((key, value)) = map.into_iter().next() else {
-            return Err(PolicyError::Malformed("an origin has no key".to_owned()));
-        };
-        match key.as_str() {
-            "worker" => Ok(Origin::Worker(Name::new(&value)?)),
-            "session" => Ok(Origin::Session(SessionId::new(&value)?)),
-            "entry_point" => Ok(Origin::EntryPoint(FunctionId::new(&value)?)),
-            "bound" => Ok(Origin::Bound(FunctionId::new(&value)?)),
-            other => Err(PolicyError::Malformed(format!(
-                "unknown origin key {other:?}"
-            ))),
-        }
-    }
-}
-
-impl Serialize for Origin {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let (key, value) = match self {
-            Origin::Worker(name) => ("worker", name.as_str()),
-            Origin::Session(id) => ("session", id.as_str()),
-            Origin::EntryPoint(id) => ("entry_point", id.as_str()),
-            Origin::Bound(id) => ("bound", id.as_str()),
-        };
-        let mut map = serializer.serialize_map(Some(1))?;
-        map.serialize_entry(key, value)?;
-        map.end()
-    }
+/// The worker whose container gives a scope its tiers. Written `{"worker": "support"}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Origin {
+    pub worker: Name,
 }
 
 #[derive(Debug, Clone, Deserialize)]

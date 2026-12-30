@@ -47,6 +47,7 @@ use super::checks::{
 };
 use super::left_out::notices;
 use super::{CompiledSeal, LeftOut, SealNote};
+use crate::fx::lock;
 use crate::process::Outcome;
 use crate::shutdown::ShutdownSignal;
 
@@ -182,27 +183,15 @@ fn invalid(error: serde_json::Error) -> CallError {
     }
 }
 
-/// Gives the grants one sealed run of the adapter takes. An adapter that does not answer
-/// `adapter::info` (absent, down, or restarting) is [`ADAPTER_UNAVAILABLE`], which a retry can
-/// change; one that answers without `worker.seal` is [`ADAPTER_UNSUPPORTED`].
-pub async fn check_adapter(transport: &dyn SealTransport) -> Result<SealLimits, Refusal> {
-    check_adapter_named(transport)
-        .await
-        .map(|(limits, _)| limits)
-}
-
-/// [`check_adapter`], with the name that the adapter gives itself.
-pub async fn check_adapter_named(
-    transport: &dyn SealTransport,
-) -> Result<(SealLimits, String), Refusal> {
-    check_adapter_registered(transport, Duration::ZERO).await
-}
-
-/// [`check_adapter_named`] for a sealed start. An adapter that is up but has not registered
-/// `adapter::info` yet, which the engine answers `function_not_found`, is asked again for up to
-/// `registering` from the first such answer. The engine answers the same when no adapter runs,
-/// so that refusal comes after the wait too. Every other answer, and one still not found after
-/// the wait, gives what [`check_adapter_named`] gives.
+/// Gives the grants one sealed run of the adapter takes, and the name that the adapter gives
+/// itself. An adapter that does not answer `adapter::info` (absent, down, or restarting) is
+/// [`ADAPTER_UNAVAILABLE`], which a retry can change; one that answers without `worker.seal` is
+/// [`ADAPTER_UNSUPPORTED`].
+///
+/// An adapter that is up but has not registered `adapter::info` yet, which the engine answers
+/// `function_not_found`, is asked again for up to `registering` from the first such answer. The
+/// engine answers the same when no adapter runs, so that refusal comes after the wait too. Every
+/// other answer is final.
 pub async fn check_adapter_registered(
     transport: &dyn SealTransport,
     registering: Duration,
@@ -663,7 +652,6 @@ struct Inner {
     exit: watch::Sender<Option<ExitStatus>>,
     /// The engine connection dropped: arm and ready again before the next page.
     reestablish: AtomicBool,
-    stop_unconfirmed: AtomicBool,
     /// The engine took the revoke of the seal: the run has no boundary any more.
     revoked: AtomicBool,
     /// Why the run failed: it ended on its own (not a stop, not the guest's exit 0), or its
@@ -955,7 +943,6 @@ impl SealedRun {
             }),
             exit,
             reestablish: AtomicBool::new(false),
-            stop_unconfirmed: AtomicBool::new(false),
             revoked: AtomicBool::new(false),
             failure: StdMutex::new(None),
             vm_unavailable: std::sync::OnceLock::new(),
@@ -1035,11 +1022,6 @@ impl SealedRun {
         lock(&self.inner.failure).clone()
     }
 
-    /// Whether the last stop was not confirmed by the adapter.
-    pub fn stop_unconfirmed(&self) -> bool {
-        self.inner.stop_unconfirmed.load(Ordering::SeqCst)
-    }
-
     /// Stops the run: catch-up page, revoke with `reason`, `worker::stop`, final page.
     /// Idempotent; a run that already ended is left as it is. Boxed here, so the stop of a
     /// process child does not hold its frame.
@@ -1082,12 +1064,6 @@ impl Drop for SealedRun {
         }
         // The ask, if any, is left to end within its budget: its warning is not lost.
     }
-}
-
-fn lock<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl Inner {
@@ -1320,7 +1296,6 @@ impl Inner {
                 crate::sandbox::vm_exit(status.exit_code, status.signal)
             }
             _ => {
-                self.stop_unconfirmed.store(true, Ordering::SeqCst);
                 let reason = "the adapter did not confirm the stop of the sealed run; it is not \
                               started again until a start stops it";
                 // The hold is the code; an earlier failure stays in its reason.

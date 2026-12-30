@@ -18,12 +18,14 @@
 //! `cargo test -p iii --test fx_check_stack -- --ignored`.
 #![cfg(unix)]
 
+mod common;
+
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
     process::Command,
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -39,8 +41,8 @@ use iii_compose::fx::{
     run::{CallFrom, Case, Delivered, NO_ANSWER, OwnConnection},
     sealed_calls::{self, EngineCall, Own},
     stack::{
-        ADAPTER_ENV, CLIENT_NAME, CallsReader, NetworkReader, Options, Sandbox, Stack, calls_of,
-        flows_of, set_mocks,
+        CLIENT_NAME, CallsReader, NetworkReader, Options, Sandbox, Stack, calls_of, flows_of,
+        set_mocks,
     },
     take::Answers,
     target::cases_of,
@@ -56,23 +58,8 @@ const WAIT: Duration = Duration::from_secs(20);
 /// The first `sandbox::create` pulls its image.
 const CREATE: Duration = Duration::from_secs(600);
 
-/// The user's HOME, before the first test moved it.
-static USER_HOME: OnceLock<Option<PathBuf>> = OnceLock::new();
-
-/// Each test runs alone (`serial`). The first one moves HOME to the target
-/// folder before any thread of its own, so the `iii ps` markers of the engine
-/// and of the clients stay out of the user's `~/.iii`.
 fn private_home() -> Option<PathBuf> {
-    USER_HOME
-        .get_or_init(|| {
-            let user = std::env::var_os("HOME").map(PathBuf::from);
-            let home = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fx-check-stack-home");
-            std::fs::create_dir_all(&home).expect("a private HOME");
-            // SAFETY: no thread of this binary runs a test now (see above).
-            unsafe { std::env::set_var("HOME", &home) };
-            user
-        })
-        .clone()
+    common::fx_check::private_home("fx-check-stack")
 }
 
 fn runtime() -> tokio::runtime::Runtime {
@@ -1824,7 +1811,12 @@ fn a_cancelled_stack_stops_its_vm() {
     let user_home = private_home();
     let root = tempfile::tempdir().expect("a temp root");
     runtime().block_on(async {
-        let (task, held) = held_stack(root.path(), Some(live_sandbox(user_home)), false).await;
+        let (task, held) = held_stack(
+            root.path(),
+            Some(common::fx_check::adapter(user_home)),
+            false,
+        )
+        .await;
         assert!(
             held.pids.len() >= 3,
             "no VM in the adapter's group: {:?}",
@@ -1834,18 +1826,6 @@ fn a_cancelled_stack_stops_its_vm() {
         let _ = task.await;
         assert!(held.gone().await, "a cancel left {:?}", held.pids);
     });
-}
-
-/// The adapter of `III_FX_SANDBOX_ADAPTER`, with `III_FX_E2E_HOME` as its HOME.
-fn live_sandbox(user_home: Option<PathBuf>) -> Sandbox {
-    let binary = std::env::var_os(ADAPTER_ENV)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| panic!("set {ADAPTER_ENV} to a sandbox-libkrun with network.policy"));
-    let mut sandbox = Sandbox::new(binary);
-    sandbox.home = std::env::var_os("III_FX_E2E_HOME")
-        .map(PathBuf::from)
-        .or(user_home);
-    sandbox
 }
 
 /// The policy of `id` opens the port of the workers, and not the one of the check.
@@ -1884,7 +1864,7 @@ async fn assert_only_the_guest_port(stack: &Stack, id: &str) {
 #[ignore = "starts a jail: needs III_FX_SANDBOX_ADAPTER with iii-jail and iii-door"]
 #[serial_test::serial(fx_check_stack)]
 fn a_jail_on_the_stack_reaches_only_the_port_of_the_workers() {
-    let sandbox = live_sandbox(private_home());
+    let sandbox = common::fx_check::adapter(private_home());
     let root = tempfile::tempdir().expect("a temp root");
     runtime().block_on(async {
         let mut stack = Stack::start(&options(root.path()))
@@ -1920,7 +1900,7 @@ fn a_jail_on_the_stack_reaches_only_the_port_of_the_workers() {
 #[ignore = "boots a microVM: needs /dev/kvm or HVF, and III_FX_SANDBOX_ADAPTER"]
 #[serial_test::serial(fx_check_stack)]
 fn a_vm_on_the_stack_records_its_network() {
-    let sandbox = live_sandbox(private_home());
+    let sandbox = common::fx_check::adapter(private_home());
     let root = tempfile::tempdir().expect("a temp root");
     runtime().block_on(async {
         let mut stack = Stack::start(&options(root.path()))

@@ -5,7 +5,7 @@ use thiserror::Error;
 /// Why a policy value is refused.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum PolicyError {
-    /// A value breaks the rule of its type (name, function id, effect, connection, selector, session).
+    /// A value breaks the rule of its type (name, function id, effect, connection, selector).
     #[error("invalid {what}: {value:?}")]
     Invalid { what: &'static str, value: String },
     /// A name appears twice in one list or one scope.

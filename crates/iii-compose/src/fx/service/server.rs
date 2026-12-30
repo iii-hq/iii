@@ -193,7 +193,7 @@ impl Services {
             service.between();
             service.is_up(stack).await?;
             if service.late {
-                late.push(in_use(&service.at, vec![LATE]));
+                late.push(in_use(&service.at, [LATE]));
             }
         }
         Ok(late)
@@ -226,17 +226,20 @@ impl Services {
 }
 
 /// The texts of `not_seen`, after the address of the service: the same in each check.
-const LATE: &str = "was in use while no case ran (a heartbeat, a loop, or work after the answer)";
+pub(crate) const LATE: &str =
+    "was in use while no case ran (a heartbeat, a loop, or work after the answer)";
 const TOLD: &str = "sent bytes in a case where the worker asked for none";
 const PEER: &str = "was in use by another service in a case";
 
-fn in_use(at: &Destination, unclear: Vec<&str>) -> DbSeen {
+/// `at` was in use. A service has no tables; a peer is a service for the grades.
+pub(crate) fn in_use<'t>(at: &Destination, unclear: impl IntoIterator<Item = &'t str>) -> DbSeen {
+    let unexplained: Vec<String> = unclear.into_iter().map(str::to_string).collect();
     DbSeen {
         engine: TYPE.into(),
         host: at.host.clone(),
         port: at.port,
-        complete: unclear.is_empty(),
-        unexplained: unclear.into_iter().map(str::to_string).collect(),
+        complete: unexplained.is_empty(),
+        unexplained,
         ..DbSeen::default()
     }
 }

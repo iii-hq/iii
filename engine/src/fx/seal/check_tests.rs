@@ -1020,16 +1020,17 @@ async fn a_call_that_the_engine_refuses_is_unrouted() {
         let (orders, _orders_rx) = connect(&engine, "orders").await;
         register_as(&engine, &orders, "orders::on-run", json!({"private": true})).await;
         if policy {
+            let schema = json!({"type": "string", "x-iii-function-ref": true});
             register_as(
                 &engine,
                 &orders,
-                "orders::bound",
-                json!({"bound": "read-only"}),
+                "orders::marked",
+                json!({"request_format": schema}),
             )
             .await;
         }
         assert_eq!(
-            engine.function_has_policy("default", "orders::bound"),
+            engine.function_has_policy("default", "orders::marked"),
             policy
         );
         let mut driver = check_client_frames(&engine).await;

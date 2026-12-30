@@ -4241,28 +4241,11 @@ pub(crate) mod tests {
         .await;
         let dir = tempfile::tempdir().unwrap();
         let file = vm_project(dir.path());
-        let engine = EngineClient::connect(&url, "t", "t");
-        while !engine.is_connected() {
+        let parts = crate::lifecycle::tests::CtxParts::new(dir.path(), &url);
+        while !parts.engine.is_connected() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let (shutdown, post_runs, diagnostics) = Default::default();
-        let logs = crate::logs::LogStore::open(dir.path().join("logs")).unwrap();
-        let ctx = LifecycleCtx {
-            shutdown: &shutdown,
-            file: &file,
-            engine: &engine,
-            post_runs: &post_runs,
-            compose_namespace: "t",
-            project_namespace: "shop",
-            engine_url: &url,
-            package_cache: dir.path(),
-            logs: &logs,
-            state_dir: dir.path(),
-            sandbox_token: "t",
-            empty_env_diagnostics: &diagnostics,
-            legacy_vms: &Default::default(),
-            take_over: None,
-        };
+        let ctx = parts.ctx(&file);
         let (ready, lines) =
             crate::report::capture_daemon_lines(await_adapter_functions(&ctx, key, child)).await;
         (ready, asks.load(Ordering::SeqCst), lines)
@@ -5104,25 +5087,8 @@ pub(crate) mod tests {
                 out.display()
             ),
         );
-        let engine = EngineClient::connect(&url, "t", "t");
-        let (shutdown, post_runs, diagnostics) = Default::default();
-        let logs = crate::logs::LogStore::open(top.path().join("logs")).unwrap();
-        let ctx = LifecycleCtx {
-            shutdown: &shutdown,
-            file: &file,
-            engine: &engine,
-            post_runs: &post_runs,
-            compose_namespace: "t",
-            project_namespace: "shop",
-            engine_url: &url,
-            package_cache: top.path(),
-            logs: &logs,
-            state_dir: top.path(),
-            sandbox_token: "t",
-            empty_env_diagnostics: &diagnostics,
-            legacy_vms: &Default::default(),
-            take_over: None,
-        };
+        let parts = crate::lifecycle::tests::CtxParts::new(top.path(), &url);
+        let ctx = parts.ctx(&file);
         let container = &file.containers["api"];
         let env = crate::lifecycle::container_env(&ctx, "api", container, false).unwrap();
         check_vm_library(&file, "api", &env).unwrap();
@@ -5150,7 +5116,7 @@ pub(crate) mod tests {
         )
         .await;
         assert_eq!(removed.status, crate::lifecycle::OpStatus::Ok);
-        post_runs.shutdown().await;
+        parts.post_runs.shutdown().await;
         assert_eq!(std::fs::read_to_string(&out).unwrap_or_default(), "done\n");
     }
 

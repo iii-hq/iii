@@ -75,9 +75,6 @@ pub enum Access {
 }
 
 impl Access {
-    /// Every access, in order.
-    pub const ALL: [Access; 3] = [Access::Read, Access::Write, Access::Delete];
-
     /// The level that `iii_fx_policy` reads.
     pub fn level(self) -> Level {
         match self {
@@ -313,7 +310,7 @@ mod tests_seal;
 mod view;
 mod wire;
 
-pub use state::{NamespaceGraph, NamespaceGraphs};
+pub use state::NamespaceGraph;
 pub use wire::project_registration;
 
 /// An immutable picture of one namespace.

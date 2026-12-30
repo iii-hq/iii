@@ -27,6 +27,4 @@ export function assertPolicyTypes(ref: PayloadFunctionRef<Input, Output>): void 
   void callFunctionRef(handle, { sku: 'abc' })
   // @ts-expect-error The helper never opts into local dispatch.
   void callFunctionRef(ref, { sku: 'abc' }, { dispatch: 'auto' })
-  // @ts-expect-error A function has no limit of its own.
-  fn(() => true, { function_id: 'prices::invalid', bound: 'read-only' })
 }

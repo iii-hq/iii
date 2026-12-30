@@ -123,17 +123,6 @@ function parseScope(value: Record<string, unknown>, path: string): Omit<FxTier, 
   return scope
 }
 
-/**
- * Refuses `bound`, which only a caller without types can pass: a limit that the
- * author asked for is never dropped in silence.
- */
-export function refuseBound(bound: unknown): void {
-  if (bound === undefined) return
-  throw new Error(
-    'the option `bound` is not supported: `fx.tiers` in worker-compose.yaml limits what the calls of a worker may do',
-  )
-}
-
 // Build fresh tiers and grants as we validate; no caller-owned values are retained.
 function parseTiers(value: unknown, path: string): readonly FxTier[] {
   if (!Array.isArray(value) || value.length === 0) throw new Error(`${path} must be a nonempty array`)

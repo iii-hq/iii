@@ -130,7 +130,7 @@ pub(super) async fn exercise() {
     second.unregister();
     // A round trip on the publisher's own connection comes after the removal.
     call(&host, FX_CHECK, json!({})).await.unwrap();
-    bounded_replacement(&engine, &host, &reader, &spec).await;
+    marked_replacement(&engine, &reader, &spec).await;
 
     // The restricted refusal must not put a frame on the legacy connection.
     // Use the subsequent ordinary round trip as a positive delivery control.
@@ -159,15 +159,20 @@ pub(super) async fn exercise() {
     socket.shutdown().await;
 }
 
-/// The registrations of the fixture have a bound, which no SDK sends: a raw
-/// connection makes them, and answers their calls.
-async fn bounded_replacement(engine: &Engine, host: &IIIClient, reader: &IIIClient, spec: &Value) {
+/// A raw connection makes the registrations of the fixture, and answers their calls.
+async fn marked_replacement(engine: &Engine, reader: &IIIClient, spec: &Value) {
     let id = spec["submitted_id"].as_str().unwrap();
     let (publisher, mut frames) = connect(engine, NS).await;
     enable_fx_delivery(&publisher);
     let payload = json!({"target": WRITE});
+    let registration = |name: &str, schema: Value| {
+        let mut frame = spec[name].clone();
+        frame["effects"] = json!({"list": [], "grade": "declared"});
+        frame["request_format"] = schema;
+        serde_json::from_value(frame).unwrap()
+    };
 
-    let first = bounded(spec["register_a"].clone(), None);
+    let first = registration("register_a", json!({"type": "object"}));
     let a = publish_fx(engine, &publisher, &mut frames, first).await;
     let (admitted, ()) = tokio::join!(
         call(reader, id, payload.clone()),
@@ -177,13 +182,12 @@ async fn bounded_replacement(engine: &Engine, host: &IIIClient, reader: &IIIClie
     let removal = json!({"type": "unregisterfunction", "id": id});
     send(engine, &publisher, removal).await;
 
-    // Only B marks the reference. The input admitted for A must now fail B's
-    // read-only bound, independently of the caller's own tier.
-    let second = bounded(spec["register_b"].clone(), Some(selection_schema()));
+    // Only B marks the reference: the tier of the caller now refuses the input admitted for A.
+    let second = registration("register_b", json!(schemars::schema_for!(Selection)));
     let b = publish_fx(engine, &publisher, &mut frames, second).await;
     assert_ne!(a, b);
-    let denied = denial(call(host, id, payload).await).details.unwrap();
-    assert_eq!(denied["tier_from"], json!({"bound": id}));
+    let denied = denial(call(reader, id, payload).await).details.unwrap();
+    assert_eq!(denied["tier_from"], json!({"worker": "reader"}));
     assert_eq!(
         denied["missing"],
         json!([{"kind":"write", "name":RESOURCE}])
@@ -195,6 +199,13 @@ async fn bounded_replacement(engine: &Engine, host: &IIIClient, reader: &IIIClie
         answer(engine, &publisher, &mut frames, id, b, "B"),
     );
     assert_eq!(read.unwrap(), "B");
+}
+
+async fn send(engine: &Engine, worker: &WorkerConnection, frame: Value) {
+    engine
+        .router_msg(worker, &serde_json::from_value(frame).unwrap())
+        .await
+        .unwrap();
 }
 
 /// Takes the next delivery, which must be of `publication`, and answers `result`.

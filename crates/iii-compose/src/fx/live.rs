@@ -2502,7 +2502,7 @@ impl Driver for Live {
         let mut out = IndexMap::new();
         for function_id in functions {
             let invalid = |why| catalog_error(function_id, why);
-            let (namespace, owner_id) =
+            let namespace =
                 recorded_identity(&self.calls, function_id, &self.target).map_err(invalid)?;
             let reply = stack
                 .call(
@@ -2512,8 +2512,8 @@ impl Driver for Live {
                 )
                 .await;
             let reply = reply.map_err(|error| catalog_error(function_id, &error.to_string()))?;
-            let detail = publication_detail(function_id, namespace, &self.target, owner_id, reply)
-                .map_err(invalid)?;
+            let detail =
+                publication_detail(function_id, namespace, &self.target, reply).map_err(invalid)?;
             out.insert(function_id.clone(), detail);
         }
         Ok(out)
@@ -3528,33 +3528,26 @@ mod tests {
     }
 
     #[test]
-    fn a_bound_comes_only_from_the_exact_public_catalog_detail() {
+    fn the_catalog_detail_must_be_of_the_recorded_publication() {
         let exact = json!({
-            "function_id":"w::f", "namespace":"chosen", "worker_name":"w",
-            "description":"d", "bound_owner_id":"owned", "bound":{"grade":"declared", "effects":{"connects":"all"}}
+            "function_id":"w::f", "namespace":"chosen", "worker_name":"w", "description":"d"
         });
-        let publication = |detail| publication_detail("w::f", "chosen", "w", Some("owned"), detail);
-        let public = publication(exact.clone()).unwrap();
-        assert_eq!(public.get("bound"), Some(&Json::from(&exact["bound"])));
+        let publication = |detail| publication_detail("w::f", "chosen", "w", detail);
         for (field, wrong) in [
             ("function_id", json!("w::g")),
             ("namespace", json!("default")),
             ("worker_name", json!("other")),
             ("private", json!("false")),
-            ("bound", Value::Null),
-            ("bound_owner_id", json!("replacement")),
-            ("bound_owner_id", Value::Null),
         ] {
             let mut detail = exact.clone();
             detail[field] = wrong;
             assert!(publication(detail).is_err(), "accepted invalid {field}");
         }
-        assert!(publication_detail("w::f", "chosen", "w", None, exact.clone()).is_err());
-        let mut private = exact;
+        let mut private = exact.clone();
         private["private"] = json!(true);
-        let private = publication(private).unwrap();
-        assert!(private.get("bound").is_none());
-        assert_eq!(private.get("description"), Some(&Json::from("d")));
+        for detail in [exact, private] {
+            assert_eq!(publication(detail.clone()).unwrap(), Json::from(&detail));
+        }
     }
 
     #[test]

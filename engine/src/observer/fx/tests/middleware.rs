@@ -31,7 +31,7 @@ fn effect(kind: &str, name: &str) -> Value {
 }
 
 fn reads() -> Message {
-    registration(TARGET, effect("read", "orders:Orders"), None)
+    registration(TARGET, effect("read", "orders:Orders"))
 }
 
 async fn refusal(rx: &mut mpsc::Receiver<Outbound>) -> crate::protocol::ErrorBody {
@@ -92,7 +92,7 @@ impl Gate {
             host,
             calls,
         };
-        gate.publish(registration(MIDDLEWARE, effect("write", "auth:Log"), None))
+        gate.publish(registration(MIDDLEWARE, effect("write", "auth:Log")))
             .await;
         gate
     }
@@ -284,24 +284,6 @@ async fn a_target_that_comes_later_does_not_activate_an_observer_with_a_tier() {
     gate.nothing_ran();
 }
 
-/// The limits that start at the target do not go through the middleware either.
-#[tokio::test]
-async fn a_target_with_a_bound_is_refused_with_no_tier() {
-    let schema = json!({"type":"object"});
-    let bounded = || registration(TARGET, json!([]), Some(schema.clone()));
-    let mut gate = Gate::without_target().await;
-    gate.publish(bounded()).await;
-    let refused = gate.observe(ObserverState::Error).await.expect("a reason");
-    assert_eq!(refused.code, "FX_DENIED");
-
-    let mut gate = Gate::new().await;
-    assert!(gate.observe(ObserverState::Active).await.is_none());
-    gate.publish(bounded()).await;
-    gate.pending_for_fx();
-    gate.fire(json!({})).await;
-    gate.nothing_ran();
-}
-
 #[tokio::test]
 async fn with_no_limits_an_observer_goes_through_the_middleware() {
     let mut gate = Gate::new().await;
@@ -355,7 +337,7 @@ async fn a_call_through_the_observer_from_a_worker_with_a_tier_is_refused() {
 async fn the_references_of_the_middleware_are_checked_before_it_runs() {
     let mut gate = Gate::new().await;
     let marked = json!({"type":"string", "x-iii-function-ref":true});
-    let mut middleware = registration(MIDDLEWARE, json!([]), None);
+    let mut middleware = registration(MIDDLEWARE, json!([]));
     if let Message::RegisterFunction { request_format, .. } = &mut middleware {
         *request_format = Some(
             json!({"type":"object", "required":["payload"], "properties":{
@@ -389,7 +371,7 @@ async fn the_references_of_the_middleware_are_checked_before_it_runs() {
 async fn a_private_middleware_does_not_run() {
     let mut gate = Gate::new().await;
     assert!(gate.observe(ObserverState::Active).await.is_none());
-    let mut middleware = registration(MIDDLEWARE, json!([]), None);
+    let mut middleware = registration(MIDDLEWARE, json!([]));
     if let Message::RegisterFunction { private, .. } = &mut middleware {
         *private = true;
     }

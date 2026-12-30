@@ -156,14 +156,6 @@ impl AdapterInfo {
     pub fn seal_mount_limits(&self) -> SealLimits {
         self.seal_limits.unwrap_or(SealLimits::FIRST_RELEASE)
     }
-
-    /// The boundary of a `sandbox::create` without `boundary`; `None` when the host can make none.
-    pub fn default_boundary(&self) -> Option<&str> {
-        match &self.boundaries {
-            Some(listed) => listed.first().map(String::as_str),
-            None => Some(BOUNDARY_VM),
-        }
-    }
 }
 
 /// Reply of `sandbox::adapter::info`, which the router answers itself.

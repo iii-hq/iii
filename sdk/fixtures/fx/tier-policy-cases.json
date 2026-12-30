@@ -65,13 +65,13 @@
       "expect": {"deny": {"function_id": "orders::create", "origin": {"worker": "support"}, "tier": "read-only", "reason": {"kind": "effect", "level": "write", "name": "orders:Orders"}}}
     },
     {
-      "name": "intersection across scopes: the entry point is the first blocking scope",
+      "name": "intersection across scopes: the inner worker is the first blocking scope",
       "path": [
         {"origin": {"worker": "support"}, "tiers": [{"name": "writer", "effects": {"write": "all", "connects": "all"}, "grade": "declared"}]},
-        {"origin": {"entry_point": "http::on-request"}, "tiers": [{"name": "read-only", "effects": {"read": ["orders:Orders"], "connects": "all"}, "grade": "declared"}]}
+        {"origin": {"worker": "gateway"}, "tiers": [{"name": "read-only", "effects": {"read": ["orders:Orders"], "connects": "all"}, "grade": "declared"}]}
       ],
       "call": {"function_id": "orders::create", "read": [], "write": ["orders:Orders"], "delete": [], "connects": [], "io": false, "grade": "declared", "unknown": []},
-      "expect": {"deny": {"function_id": "orders::create", "origin": {"entry_point": "http::on-request"}, "tier": "read-only", "reason": {"kind": "effect", "level": "write", "name": "orders:Orders"}}}
+      "expect": {"deny": {"function_id": "orders::create", "origin": {"worker": "gateway"}, "tier": "read-only", "reason": {"kind": "effect", "level": "write", "name": "orders:Orders"}}}
     },
     {
       "name": "overlap with distinct grades: the lower grade of the applicable tier is used",
@@ -195,7 +195,7 @@
       "name": "an unknown admitted by one scope still needs a grade: unknown never raises it",
       "path": [
         {"origin": {"worker": "support"}, "tiers": [{"name": "lenient", "effects": {"read": "all", "connects": "all"}, "grade": "declared", "unknown": ["legacy::sync"]}]},
-        {"origin": {"bound": "orders::get"}, "tiers": [{"name": "strict", "effects": {"read": "all", "connects": "all"}, "grade": "declared"}]}
+        {"origin": {"worker": "gateway"}, "tiers": [{"name": "strict", "effects": {"read": "all", "connects": "all"}, "grade": "declared"}]}
       ],
       "call": {"function_id": "orders::get", "read": ["orders:Orders"], "write": [], "delete": [], "connects": [], "io": false, "grade": "declared", "unknown": ["legacy::sync"]},
       "expect": {"deny": {"function_id": "orders::get", "origin": {"worker": "support"}, "tier": "lenient", "reason": {"kind": "grade", "required": "declared", "found": "unknown", "source": {"kind": "effect", "level": "read", "name": "orders:Orders"}}}}
@@ -275,7 +275,7 @@
     {"name": "call function id without ::", "target": "call", "input": {"function_id": "orders", "read": [], "write": [], "delete": [], "connects": [], "io": false, "grade": "declared", "unknown": []}},
     {"name": "call with a null effect list", "target": "call", "input": {"function_id": "orders::get", "read": null, "write": [], "delete": [], "connects": [], "io": false, "grade": "declared", "unknown": []}},
     {"name": "call with an unknown key", "target": "call", "input": {"function_id": "orders::get", "read": [], "write": [], "delete": [], "connects": [], "io": false, "grade": "declared", "unknown": [], "tier": "x"}},
-    {"name": "session origin with an empty id", "target": "scope", "input": {"origin": {"session": ""}, "tiers": [{"name": "a", "effects": {"read": "all", "connects": "all"}, "grade": "declared"}]}},
-    {"name": "origin with two kinds", "target": "scope", "input": {"origin": {"worker": "support", "session": "s1"}, "tiers": [{"name": "a", "effects": {"read": "all", "connects": "all"}, "grade": "declared"}]}}
+    {"name": "origin with an empty worker name", "target": "scope", "input": {"origin": {"worker": ""}, "tiers": [{"name": "a", "effects": {"read": "all", "connects": "all"}, "grade": "declared"}]}},
+    {"name": "origin with an unknown key", "target": "scope", "input": {"origin": {"worker": "support", "place": "s1"}, "tiers": [{"name": "a", "effects": {"read": "all", "connects": "all"}, "grade": "declared"}]}}
   ]
 }

@@ -223,11 +223,8 @@ fn lost<'a>(baggage: &'a IndexMap<String, String>, function: &str) -> Option<&'a
 
 #[cfg(test)]
 mod tests {
+    use super::super::testing::json;
     use super::*;
-
-    fn json(text: &str) -> Json {
-        serde_json::from_str(text).expect("JSON")
-    }
 
     fn baggage(text: &str) -> Result<IndexMap<String, String>, String> {
         baggage_of("c", "w::f", Some(&json(text))).map_err(|error| error.to_string())

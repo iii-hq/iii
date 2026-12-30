@@ -19,7 +19,7 @@ on:
       iii_ref:
         description: iii branch, tag or full commit SHA under test
         required: true
-        default: feat/effects
+        default: main
       workers_ref:
         description: iii-hq/workers branch, tag or full commit SHA under test
         required: true
@@ -42,7 +42,7 @@ concurrency:
 env:
   PROOF_DIR: .github/fx-release-proof
   # The refs of a push run, and its `state` version for C15 (empty: C15 gated, the comparison fails).
-  PUSH_III_REF: feat/effects
+  PUSH_III_REF: main
   PUSH_WORKERS_REF: feat/effects
   PUSH_STATE_VERSION: "0.23.6-fx.2"
 

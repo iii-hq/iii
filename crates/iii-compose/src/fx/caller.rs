@@ -14,7 +14,7 @@
 //! ```
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
@@ -32,6 +32,7 @@ use uuid::Uuid;
 
 use super::error::FxError;
 use super::json::Json;
+use super::lock;
 use super::own;
 use super::run::{CallFrom, Case, NO_ANSWER, OwnConnection};
 use super::stack::{CallsReader, Stack};
@@ -72,7 +73,7 @@ impl Observers {
         source.on_observer_added(move |observer: Observer| {
             let into = into.clone();
             async move {
-                let mut into = into.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut into = lock(&into);
                 into.insert(observer.id().to_string(), observer);
                 Ok::<_, ObserveRejection>(())
             }
@@ -116,7 +117,7 @@ impl Observers {
             Ok(Err(error)) => return Err(failed(error.to_string())),
             Err(_) => return Err(failed(format!("no answer in {} s", ACTIVE.as_secs()))),
         }
-        let mut told = self.told.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut told = lock(&self.told);
         let observer = told.remove(handle.id());
         let observer = observer.ok_or_else(|| failed("the engine did not tell it".into()))?;
         Ok(Some(Through { handle, observer }))

@@ -154,12 +154,9 @@ impl io::Write for Room {
 #[cfg(test)]
 mod tests {
     use super::super::take::{Answers, Take, check_payloads};
+    use super::super::testing::json;
     use super::*;
     use serde_json::json;
-
-    fn json(text: &str) -> Json {
-        serde_json::from_str(text).expect("JSON")
-    }
 
     fn case(name: &str, payload: &str, repeat: &[(&str, u64, &str)]) -> Case {
         let repeat = repeat.iter().map(|(text, times, to)| Repeat {

@@ -12,7 +12,7 @@ use std::{
 };
 
 use iii_fx_policy::{
-    EarnedGrade, FunctionId, ScopeLimit,
+    EarnedGrade, FunctionId,
     graph::{Fact, Namespace, NamespaceGraph, Registration, Snapshot, project_registration},
 };
 use serde_json::Value;
@@ -30,8 +30,6 @@ use crate::{
     vm_binary,
 };
 
-use super::bound::Bound;
-
 type Calls = BTreeMap<FunctionId, BTreeSet<FunctionId>>;
 
 struct Definition {
@@ -41,14 +39,9 @@ struct Definition {
 
 pub(super) struct Recorded {
     registration: Registration,
-    pub needs_payload: bool,
-    pub bound: Result<Option<ScopeLimit>, String>,
-}
-
-#[derive(Default)]
-pub(super) struct EntryEvidence<'a> {
-    pub needs_payload: Option<&'a FunctionId>,
-    pub bound_hop: Option<&'a FunctionId>,
+    needs_payload: bool,
+    /// The container of a private function.
+    pub private_to: Option<String>,
 }
 
 pub(super) struct Evidence {
@@ -156,7 +149,8 @@ impl Evidence {
                         None => registration.map(|registration| Recorded {
                             registration,
                             needs_payload: entry.get("request").is_some_and(has_function_ref),
-                            bound: recorded_bound(&entry, &id, key, container),
+                            private_to: (entry.get("private") == Some(&Value::Bool(true)))
+                                .then(|| key.clone()),
                         }),
                     },
                 });
@@ -246,28 +240,24 @@ impl Evidence {
 
     // The graph can grant Unknown facts explicitly. First ensure the entry relies
     // on unambiguous local definitions. Copy provenance is not a real call hop.
+    // The answer is the first function whose payload decides more of the chain.
     pub fn entry_evidence<'a>(
         &'a self,
         start: &'a FunctionId,
-    ) -> Result<EntryEvidence<'a>, String> {
-        let mut evidence = EntryEvidence::default();
+    ) -> Result<Option<&'a FunctionId>, String> {
+        let mut needs_payload = None;
         let mut seen = BTreeSet::new();
-        let mut pending = vec![(start, false)];
-        while let Some((id, is_hop)) = pending.pop() {
+        let mut pending = vec![start];
+        while let Some(id) = pending.pop() {
             let recorded = self.definition(id)?;
-            if is_hop && !matches!(&recorded.bound, Ok(None)) {
-                // Even the root may occur again as a hop via a cycle. The
-                // entry summary is not evidence for evaluation at that hop.
-                evidence.bound_hop.get_or_insert(id);
-            }
             if !seen.insert(id) {
                 continue;
             }
             if recorded.needs_payload {
-                evidence.needs_payload.get_or_insert(id);
+                needs_payload.get_or_insert(id);
             }
             let reg = &recorded.registration;
-            pending.extend(reg.items.calls.iter().rev().map(|id| (id, true)));
+            pending.extend(reg.items.calls.iter().rev());
             for dependency in reg
                 .items
                 .unknown
@@ -283,34 +273,8 @@ impl Evidence {
                 self.definition(dependency)?;
             }
         }
-        Ok(evidence)
+        Ok(needs_payload)
     }
-}
-
-fn recorded_bound(
-    entry: &Value,
-    id: &FunctionId,
-    key: &str,
-    container: &Container,
-) -> Result<Option<ScopeLimit>, String> {
-    match entry.get("private") {
-        Some(Value::Bool(true)) => {
-            return Err(format!(
-                "'{id}' is private; its function bound is unavailable offline"
-            ));
-        }
-        Some(Value::Bool(false)) | None => (),
-        Some(_) => return Err(format!("'{id}' has an invalid private flag")),
-    }
-    entry
-        .get("bound")
-        .map(|bound| {
-            Bound::parse(bound)
-                .map_err(str::to_owned)
-                .and_then(|bound| bound.resolve(id, key, container.fx.tiers()))
-                .map_err(|reason| format!("'{id}' in container '{key}': {reason}"))
-        })
-        .transpose()
 }
 
 // Visit schema positions only, matching the engine's declaration discovery.
@@ -403,6 +367,12 @@ fn project(
         && (earned != EarnedGrade::Unknown || entry.get("effects").is_some_and(|v| !v.is_null()))
     {
         return Err("missing or invalid effects array");
+    }
+    if entry
+        .get("private")
+        .is_some_and(|private| !private.is_boolean())
+    {
+        return Err("'private' is not true or false");
     }
     if let Some(list) = list {
         if list.iter().any(|item| {

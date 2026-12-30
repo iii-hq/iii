@@ -1006,10 +1006,9 @@ async fn delayed_delivery_cannot_retarget_the_prefixed_replacement() {
     let submitted = fixture["submitted_id"].as_str().unwrap();
     let effective = fixture["effective_id"].as_str().unwrap();
     assert_ne!(submitted, effective);
-    // The registrations of the fixture have a bound; one of this SDK has a marked schema.
+    // The registration of a function with a marked schema.
     let registration = |name: &str| {
         let mut frame = fixture[name].clone();
-        assert!(frame.as_object_mut().unwrap().remove("bound").is_some());
         frame["request_format"] = marked();
         frame
     };

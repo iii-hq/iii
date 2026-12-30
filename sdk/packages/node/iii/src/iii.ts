@@ -41,7 +41,7 @@ import {
 } from './errors'
 import { compileFilter, FilterError } from './filter'
 import { forgetDefinitions, registerDefinitions } from './fn'
-import { FX_ENV, type FxOptions, type FxRegistration, parseFxEnv, parseFxOptions, refuseBound } from './fx-env'
+import { FX_ENV, type FxOptions, type FxRegistration, parseFxEnv, parseFxOptions } from './fx-env'
 import {
   DEFAULT_BRIDGE_RECONNECTION_CONFIG,
   DEFAULT_INVOCATION_TIMEOUT_MS,
@@ -699,7 +699,6 @@ class Sdk implements IIIClient {
     // and `observable: true` are the defaults and are not sent.
     const { localDispatch, tracePayloads, private: isPrivate, observable, ...wireOptions } = options ?? {}
     const traceRule = tracePayloadsRule(tracePayloads)
-    refuseBound((options as { bound?: unknown } | undefined)?.bound)
     // iii fx: a schema of the options wins; else the one of `interface.json`.
     const schemas = this.interface.schemas(functionId)
     const registration = {
@@ -735,8 +734,6 @@ class Sdk implements IIIClient {
     )
     // Never accept a wire identity from caller options (including a custom toJSON).
     delete fullMessage.publication_id
-    // On the message as it goes out: `toJSON` of the options can add a key too.
-    refuseBound((fullMessage as { bound?: unknown }).bound)
     const requiresFunctionPolicy = hasPayloadFunctionRef(fullMessage.request_format)
     // The engine refuses a policy on an HTTP invocation; fail here, not in the logs.
     if (!isHandler && requiresFunctionPolicy) {

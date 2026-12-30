@@ -352,11 +352,6 @@ fn failed(message: String) -> FxError {
     FxError::NoSandbox(message)
 }
 
-fn shown(fixture: &Fixture) -> String {
-    let at = &fixture.destination;
-    format!("{}:{}", at.host, at.port)
-}
-
 fn folder(number: usize) -> String {
     format!("/var/lib/iii-fx/{number}")
 }
@@ -427,7 +422,7 @@ async fn run_setup(
     if done.code == Some(4) {
         return Err(FxError::bad(format!(
             "the setup file of {} failed.\n{}",
-            shown(fixture),
+            fixture.destination,
             setup_error(done.stderr.trim(), &fixture.setup)
         )));
     }
@@ -443,7 +438,7 @@ fn not_started(fixture: &Fixture, why: &str) -> FxError {
     };
     failed(format!(
         "the test database {} did not start: {why}",
-        shown(fixture)
+        fixture.destination
     ))
 }
 
@@ -609,7 +604,7 @@ impl Database {
         watched.retain(|name| !HARMLESS.contains(&name.as_str()));
         let proxy = Proxy::start(relay, port, fixture.database.clone())
             .await
-            .map_err(|error| failed(format!("the listener of {}: {error}", shown(fixture))))?;
+            .map_err(|error| failed(format!("the listener of {}: {error}", fixture.destination)))?;
         let mut database = Database {
             fixture: fixture.clone(),
             proxy,
@@ -629,7 +624,7 @@ impl Database {
             blind: BTreeSet::new(),
         };
         database.last = database.snapshot().await.map_err(|none| match none {
-            NoSnapshot::Locked => failed(format!("a table of {} is locked", shown(fixture))),
+            NoSnapshot::Locked => failed(format!("a table of {} is locked", fixture.destination)),
             NoSnapshot::Again(error) => lost(error),
             NoSnapshot::Failed(error) => error,
         })?;
@@ -643,7 +638,7 @@ impl Database {
 
 /// An error of a statement of the check.
 fn lost(fixture: &Fixture, error: Failure) -> FxError {
-    let at = shown(fixture);
+    let at = &fixture.destination;
     match error {
         Failure::Refused { code, .. } if code == "57014" => FxError::bad(format!(
             "the test database {at} is too large: the check reads all of its rows after each call. \
@@ -680,8 +675,7 @@ impl Database {
             return Err(FxError::bad(format!(
                 "a call changed {name} on the test database {}: the check cannot say what the worker does \
                  with them. Make this change in {}.",
-                shown(&self.fixture),
-                self.fixture.setup
+                self.fixture.destination, self.fixture.setup
             )));
         }
         let after = match self.snapshot().await {
@@ -794,7 +788,7 @@ impl Database {
         if snapshot.len() > RELATIONS_MAX {
             return Err(NoSnapshot::Failed(FxError::bad(format!(
                 "the test database {} has more than {RELATIONS_MAX} tables, views and sequences.",
-                shown(fixture)
+                fixture.destination
             ))));
         }
         // Code of the worker can have changed a setting of the reader at the last one.
@@ -849,7 +843,7 @@ impl Database {
                     "the statements of one call wrote more than {} MiB in the log of the test database {}. \
                      The check reads the plan of each statement there: give the case less to do.",
                     LOG_MAX >> 20,
-                    shown(&self.fixture)
+                    self.fixture.destination
                 )));
             }
             let database = &self.fixture.database;
@@ -860,7 +854,7 @@ impl Database {
             if tokio::time::Instant::now() >= until {
                 return Err(failed(format!(
                     "the log of the test database {} stopped: its disk can be full.",
-                    shown(&self.fixture)
+                    self.fixture.destination
                 )));
             }
             if part.is_empty() {

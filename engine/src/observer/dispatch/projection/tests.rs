@@ -5,7 +5,6 @@
 // See LICENSE and PATENTS files for details.
 
 use super::*;
-use crate::fx::function_policy::FunctionPolicy;
 use serde_json::json;
 use std::sync::Arc;
 
@@ -14,10 +13,8 @@ fn plan(path: &[&str]) -> ReferencePlan {
     for &key in path.iter().rev() {
         schema = json!({"properties":{(key):schema}});
     }
-    FunctionPolicy::compile("test::target", None, Some(&schema), None, false)
+    ReferencePlan::of_registration("test::target", Some(&schema))
         .unwrap()
-        .unwrap()
-        .references
         .unwrap()
 }
 

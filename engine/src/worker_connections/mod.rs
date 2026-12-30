@@ -893,19 +893,11 @@ impl WorkerConnection {
             .insert(function_id.to_owned());
     }
 
-    pub async fn remove_function_id(&self, function_id: &str) -> bool {
-        self.function_ids.write().await.remove(function_id)
-    }
-
     pub async fn include_external_function_id(&self, function_id: &str) {
         self.external_function_ids
             .write()
             .await
             .insert(function_id.to_owned());
-    }
-
-    pub async fn remove_external_function_id(&self, function_id: &str) -> bool {
-        self.external_function_ids.write().await.remove(function_id)
     }
 
     pub async fn has_external_function_id(&self, function_id: &str) -> bool {
@@ -1365,10 +1357,6 @@ mod tests {
             worker.get_external_function_ids().await,
             vec!["fn.remote".to_string()]
         );
-
-        assert!(worker.remove_function_id("fn.local").await);
-        assert!(worker.remove_external_function_id("fn.remote").await);
-        assert_eq!(worker.function_count().await, 0);
 
         let invocation_id = Uuid::new_v4();
         worker.add_invocation(invocation_id).await;

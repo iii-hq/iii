@@ -21,7 +21,7 @@ pub fn denial_details(
     path: &[String],
     graph_version: Option<&str>,
 ) -> Map<String, Value> {
-    let origin = origin_label(&denial.origin);
+    let origin = format!("worker {}", denial.origin.worker);
     let (grade_required, found) = match &denial.reason {
         Reason::Grade {
             required, found, ..
@@ -72,17 +72,6 @@ pub fn denial_details(
         | Reason::Grade { .. } => {}
     }
     details
-}
-
-/// The origin as a readable phrase. A session id is not written out: it is
-/// authentication context.
-fn origin_label(origin: &Origin) -> String {
-    match origin {
-        Origin::Worker(name) => format!("worker {name}"),
-        Origin::Session(_) => "the authenticated session".to_owned(),
-        Origin::EntryPoint(id) => format!("entry point {id}"),
-        Origin::Bound(id) => format!("bound function {id}"),
-    }
 }
 
 /// The origin as written in the policy: `{"worker": "support"}`.
@@ -265,7 +254,9 @@ mod tests {
     fn offline_denial_omits_graph_version_but_keeps_connection_details_and_message() {
         let denial = Denial {
             function_id: FunctionId::new("orders::get").unwrap(),
-            origin: Origin::Worker(Name::new("support").unwrap()),
+            origin: Origin {
+                worker: Name::new("support").unwrap(),
+            },
             tier: Name::new("read-only").unwrap(),
             tier_grade: PolicyGrade::Declared,
             reason: Reason::Connection {
@@ -287,7 +278,9 @@ mod tests {
     fn grade_denial(found: EarnedGrade) -> Denial {
         Denial {
             function_id: FunctionId::new("orders::create").unwrap(),
-            origin: Origin::Worker(Name::new("agent").unwrap()),
+            origin: Origin {
+                worker: Name::new("agent").unwrap(),
+            },
             tier: Name::new("enforced").unwrap(),
             tier_grade: PolicyGrade::Enforced,
             reason: Reason::Grade {

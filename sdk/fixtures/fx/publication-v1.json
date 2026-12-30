@@ -4,8 +4,8 @@
   "namespace": "default",
   "submitted_id": "catalog::lookup",
   "effective_id": "tenant::catalog::lookup",
-  "register_a": {"type":"registerfunction","id":"catalog::lookup","bound":"read-only","publication_id":"20000000-0000-4000-8000-000000000001"},
-  "register_b": {"type":"registerfunction","id":"catalog::lookup","bound":"read-only","publication_id":"20000000-0000-4000-8000-000000000002"},
+  "register_a": {"type":"registerfunction","id":"catalog::lookup","publication_id":"20000000-0000-4000-8000-000000000001"},
+  "register_b": {"type":"registerfunction","id":"catalog::lookup","publication_id":"20000000-0000-4000-8000-000000000002"},
   "accepted_b": {"type":"functionregistered","id":"tenant::catalog::lookup","namespace":"default","revision":4,"local_dispatch":false,"observers":[],"publication_id":"20000000-0000-4000-8000-000000000002"},
   "rejected_a": {"type":"registrationrejected","code":"FUNCTION_NAMESPACE_CONFLICT","namespace":"default","function_id":"tenant::catalog::lookup","owner_worker_id":"","publication_id":"20000000-0000-4000-8000-000000000001"},
   "deliveries_after_b": [

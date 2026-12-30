@@ -127,16 +127,9 @@ fn schema_keywords<const N: usize>(keywords: [(&str, Value); N]) -> Schema {
 fn origin_schema(_: &mut SchemaGenerator) -> Schema {
     schema_keywords([
         ("type", json!("object")),
-        ("minProperties", json!(1)),
-        ("maxProperties", json!(1)),
         ("additionalProperties", json!(false)),
-        (
-            "properties",
-            json!({
-                "worker": {"type": "string"}, "session": {"type": "string"},
-                "entry_point": {"type": "string"}, "bound": {"type": "string"}
-            }),
-        ),
+        ("required", json!(["worker"])),
+        ("properties", json!({"worker": {"type": "string"}})),
     ])
 }
 
@@ -259,7 +252,7 @@ impl Engine {
             if let Some(middleware) =
                 self.invoke_middleware(session, namespace, function_id, caller)
             {
-                if self.middleware_refuses_fx_route(namespace, function_id, path) {
+                if path.is_some() {
                     return Err(super::restricted_middleware_refusal());
                 }
                 let handler = self.internal_function_handler(namespace, middleware)?;

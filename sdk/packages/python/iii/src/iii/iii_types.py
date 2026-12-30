@@ -1,6 +1,5 @@
 """III message types."""
 
-from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 from typing import Annotated, Any, ClassVar, Literal
@@ -458,16 +457,6 @@ class RegisterFunctionMessage(BaseModel):
     effects: dict[str, Any] | None = None
     publication_id: _PublicationId | None = Field(default=None, repr=False)
     message_type: MessageType = Field(default=MessageType.REGISTER_FUNCTION, alias="type")
-
-    @model_validator(mode="before")
-    @classmethod
-    def _refuse_bound(cls, data: Any) -> Any:
-        # Pydantic drops an unknown key in silence; a limit must not be.
-        if isinstance(data, Mapping) and "bound" in data:
-            raise ValueError(
-                "`bound` is not supported: `fx.tiers` in worker-compose.yaml limits what the calls of a worker may do"
-            )
-        return data
 
 
 class RegistrationRejectedMessage(_WireModel):

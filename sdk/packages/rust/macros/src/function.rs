@@ -395,7 +395,7 @@ mod tests {
     #[test]
     fn the_errors() {
         let dot = temp_worker("orders.v2");
-        let cases: [(&str, &str, Option<&Path>, &str); 14] = [
+        let cases: [(&str, &str, Option<&Path>, &str); 13] = [
             (
                 "",
                 "fn a(p: Value) -> R { p }",
@@ -425,12 +425,6 @@ mod tests {
                 "fn a(p: V) -> R { p }",
                 None,
                 "takes a string literal",
-            ),
-            (
-                "function_id = \"a::b\", bound = \"read-only\"",
-                "fn a(p: V) -> R { p }",
-                None,
-                "`bound` is not an option of `#[iii_sdk::function]`",
             ),
             (
                 "description = \"a\", description = \"b\"",

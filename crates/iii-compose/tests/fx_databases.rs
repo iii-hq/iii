@@ -9,16 +9,18 @@
 //! (`tests/fx/postgres-e2e`); `attacks.test.mjs` runs that code on a real Postgres. The last ones
 //! are of a `service`, whose worker is in `tests/fx/service-e2e`.
 
+mod fx_fixture;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use fx_fixture::check_all;
 use iii_compose::fx::json::{Json, Obj, dumps};
 use iii_compose::fx::list::Checked;
 use iii_compose::fx::places::Given;
 use iii_compose::fx::report::report;
 use iii_compose::fx::run::{
-    Case, DbSeen, DbTable, Delivered, Flow, Observed, Plan, Read, Recorded, Replay, Started, Step,
-    conclude, one_run,
+    Case, DbSeen, DbTable, Delivered, Flow, Observed, Plan, Read, Recorded, Started, Step,
 };
 use iii_fx_coverage::{FileTotal, Snapshot, Tool};
 use iii_fx_policy::graph::{Namespace, NamespaceGraph, project_registration};
@@ -216,19 +218,11 @@ impl Run {
             true => vec![(self, false)],
             false => vec![(clean, false), (self, true)],
         };
-        futures::executor::block_on(async {
-            let (mut each, mut last) = (Vec::new(), None);
-            for (run, written) in runs {
-                let (of_run, observed) = run.recorded();
-                let mut driver = Replay::new(observed);
-                let one = one_run(&plan(of_run, written), &mut driver).await;
-                each.push(one.expect("the replay"));
-                assert_eq!(driver.left(), 0);
-                last = Some(driver);
-            }
-            let mut driver = last.expect("a run");
-            conclude(each, &mut driver).await.expect("the result")
-        })
+        let runs = runs.into_iter().map(|(run, written)| {
+            let (of_run, observed) = run.recorded();
+            (plan(of_run, written), observed)
+        });
+        futures::executor::block_on(check_all(runs.collect())).expect("the replay")
     }
 
     fn recorded(self) -> (Plan, Observed) {

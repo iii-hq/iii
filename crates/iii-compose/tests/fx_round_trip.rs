@@ -20,13 +20,16 @@
 //! from `binding_names`: a name that the writer and the scan give in two
 //! forms is a failure here.
 
+mod generate_fixture;
+
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::Path;
 
-use iii_compose::fx::Place;
 use iii_compose::fx::generate::{GenerateRequest, generate};
 use iii_compose::fx::target::{load_compose, read_target};
+
+use generate_fixture::{interface, path_worker, place};
 
 /// The workers of a fixture: the container key, whether it is a `path://`
 /// worker (else a package), and its function ids.
@@ -230,14 +233,7 @@ fn project(root: &Path, fixture: &[(&str, bool, &[&str])], target: Option<&str>)
     for (key, path, ids) in fixture {
         let folder = if *path {
             compose.push_str(&format!("  {key}:\n    worker: path://workers/{key}\n"));
-            let folder = root.join("workers").join(key);
-            fs::create_dir_all(&folder).expect("folder");
-            fs::write(
-                folder.join("iii.worker.yaml"),
-                format!("name: {key}\nlanguage: rust\n"),
-            )
-            .expect("manifest");
-            folder
+            path_worker(root, key, "rust")
         } else {
             compose.push_str(&format!(
                 "  {key}:\n    worker: package://{key}\n    version: 0.1.0\n"
@@ -246,15 +242,7 @@ fn project(root: &Path, fixture: &[(&str, bool, &[&str])], target: Option<&str>)
             fs::create_dir_all(&folder).expect("folder");
             folder
         };
-        let functions: Vec<serde_json::Value> = ids
-            .iter()
-            .map(|id| serde_json::json!({ "id": id }))
-            .collect();
-        fs::write(
-            folder.join("interface.json"),
-            serde_json::json!({ "functions": functions }).to_string(),
-        )
-        .expect("interface");
+        interface(&folder, ids);
     }
     if let Some(target) = target {
         compose.push_str("  caller:\n    worker: path://workers/caller\n");
@@ -286,19 +274,8 @@ fn project(root: &Path, fixture: &[(&str, bool, &[&str])], target: Option<&str>)
 }
 
 fn request(fixture: &[(&str, bool, &[&str])], target: &str) -> GenerateRequest {
-    GenerateRequest {
-        file: None,
-        target: target.into(),
-        workers: fixture.iter().map(|(key, _, _)| key.to_string()).collect(),
-        ..GenerateRequest::default()
-    }
-}
-
-fn place(root: &Path) -> Place {
-    Place {
-        compose: Some(root.join("worker-compose.yaml")),
-        working: root.to_path_buf(),
-    }
+    let workers: Vec<&str> = fixture.iter().map(|(key, _, _)| *key).collect();
+    generate_fixture::request(target, &workers)
 }
 
 /// The files of a folder of the library, by name, with their text.

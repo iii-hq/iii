@@ -13,7 +13,6 @@ test-adapters = []
 [dependencies]
 iii-engine-base = { path = "../base" }
 anyhow = "1.0.100"
-bytes = "1"
 console = { workspace = true }
 iii-compose-base = { path = "../../crates/iii-compose-base" }
 iii-helpers = { workspace = true }

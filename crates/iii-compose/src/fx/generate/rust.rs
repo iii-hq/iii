@@ -28,11 +28,14 @@ use super::super::json::Json;
 use super::super::target::split_words;
 use super::calls::{self, Node, first_id};
 use super::select::Interface;
-use super::text::{GENERATED, comment_text, function_doc, header, id_of, names_of, worker_line};
+use super::text::{
+    GENERATED, comment_text, function_doc, header, id_of, joined, lines_of, names_of,
+    string_literal, worker_line,
+};
 use super::typed::{
     Def, DefField, Namer, Shape, folded, is_identifier, literal_kind, type_name, unique,
 };
-use super::{Exports, File, Found, Writer, files_in, found_by_header, shell_word};
+use super::{Exports, File, Found, Writer, bad, files_in, found_by_header, shell_word};
 use crate::config::ComposeFile;
 
 /// The language of [`binding_names`](super::super::target::binding_names).
@@ -68,10 +71,6 @@ pub(crate) const WINDOWS: [&str; 22] = [
     "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
 ];
 
-fn bad(message: impl Into<String>) -> FxError {
-    FxError::bad(message)
-}
-
 /// The Rust writer.
 pub struct Rust;
 
@@ -89,20 +88,6 @@ impl Writer for Rust {
 
     fn worker_files(&self, interface: &Interface) -> Result<(Vec<File>, Exports), FxError> {
         worker_files(interface)
-    }
-
-    fn kept_exports(
-        &self,
-        _folder: &Path,
-        _worker: &str,
-        files: &[String],
-        _shown_file: &dyn Fn(&str) -> String,
-    ) -> Result<Exports, FxError> {
-        let modules = files.iter().filter_map(|file| self.module_of(file));
-        Ok(Exports {
-            calls: modules.map(|module| vec![module]).collect(),
-            types: Vec::new(),
-        })
     }
 
     fn module_of(&self, file: &str) -> Option<String> {
@@ -455,10 +440,6 @@ fn docs(lines: Vec<String>, pad: &str) -> Vec<String> {
         .collect()
 }
 
-fn lines_of(text: &str) -> Vec<String> {
-    text.lines().map(str::to_string).collect()
-}
-
 /// A function signature as `rustfmt` writes it: on one line when it fits;
 /// else one parameter per line; then the `{` on its own line when the last
 /// line does not fit: `rustfmt` counts its indent twice.
@@ -628,24 +609,7 @@ fn field_name(key: &str) -> String {
 /// A text as a Rust string literal. The characters that change the direction
 /// of text are escaped: Rust refuses them in a literal.
 pub(crate) fn rust_string(text: &str) -> String {
-    let mut out = String::from("\"");
-    for c in text.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c.is_control()
-                || matches!(c, '\u{2028}' | '\u{2029}' | '\u{feff}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') =>
-            {
-                out.push_str(&format!("\\u{{{:x}}}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
+    string_literal(text, '"', |c| format!("\\u{{{:x}}}", c as u32))
 }
 
 /// The rules of a type in Rust: two types are one when their shapes are one.
@@ -662,12 +626,6 @@ impl super::schema::Lang for RustLang {
             other => format!("{other:?}").len(),
         }
     }
-}
-
-fn joined(lines: &[String]) -> String {
-    let mut text = lines.join("\n");
-    text.push('\n');
-    text
 }
 
 // ---------------------------------------------------------------------------

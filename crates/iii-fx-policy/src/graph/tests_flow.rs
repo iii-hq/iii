@@ -5,8 +5,8 @@
 // See LICENSE and PATENTS files for details.
 
 //! Second part of the call graph tests: learned edges, copies, ceilings,
-//! disconnects, overlapping workers, engine-hosted functions, namespace isolation
-//! and snapshot versions.
+//! disconnects, overlapping workers, engine-hosted functions and snapshot
+//! versions.
 
 use std::collections::BTreeSet;
 
@@ -28,23 +28,13 @@ fn learn_is_idempotent_and_keeps_the_edge_of_a_refused_call() {
             "pricing:Prices",
         ))
         .unwrap();
-    assert_eq!(
-        graph.learn(&f("orders::create"), &f("pricing::quote")),
-        Ok(true)
-    );
-    assert_eq!(
-        graph.learn(&f("orders::create"), &f("pricing::quote")),
-        Ok(false)
-    );
+    assert!(graph.learn_owned("orders", &f("orders::create"), &f("pricing::quote"), None));
+    assert!(!graph.learn_owned("orders", &f("orders::create"), &f("pricing::quote"), None));
     assert_eq!(
         names(&view(&graph, "orders::create").entry, Access::Read),
         ["pricing:Prices"]
     );
-    assert!(
-        graph
-            .learn(&f("nobody::here"), &f("pricing::quote"))
-            .is_err()
-    );
+    assert!(!graph.learn_owned("orders", &f("nobody::here"), &f("pricing::quote"), None));
     assert_matches_rebuild(&graph);
 }
 
@@ -60,8 +50,8 @@ fn registering_a_caller_drops_its_own_learned_edges_and_no_one_elses() {
             "t:T",
         ))
         .unwrap();
-    graph.learn(&f("x::a"), &f("t::run")).unwrap();
-    graph.learn(&f("y::b"), &f("t::run")).unwrap();
+    assert!(graph.learn_owned("x", &f("x::a"), &f("t::run"), None));
+    assert!(graph.learn_owned("y", &f("y::b"), &f("t::run"), None));
 
     graph.register(reg("x::a", "x", G::Declared)).unwrap();
     assert_eq!(
@@ -113,16 +103,16 @@ fn a_ceiling_changes_without_registering_the_function_again() {
         .unwrap();
     let own_before = view(&graph, "x::run").own.clone();
 
-    graph.set_ceiling(&f("x::run"), G::SelfDeclared).unwrap();
+    assert!(graph.set_owner_ceiling("x", G::SelfDeclared));
     assert_eq!(
         view(&graph, "a::run").entry.effective_grade(),
         G::SelfDeclared
     );
     assert_eq!(view(&graph, "x::run").own, own_before);
 
-    graph.set_ceiling(&f("x::run"), G::Confirmed).unwrap();
+    assert!(graph.set_owner_ceiling("x", G::Confirmed));
     assert_eq!(view(&graph, "a::run").entry.effective_grade(), G::Confirmed);
-    assert!(graph.set_ceiling(&f("nope::run"), G::Confirmed).is_err());
+    assert!(!graph.set_owner_ceiling("nope", G::Confirmed));
     assert_matches_rebuild(&graph);
 }
 
@@ -188,42 +178,6 @@ fn an_engine_hosted_registration_is_ignored_by_its_source_mark() {
 }
 
 #[test]
-fn namespaces_never_see_each_other() {
-    let mut graphs = NamespaceGraphs::default();
-    let shop = ns("shop");
-    let billing = ns("billing");
-    graphs
-        .get_or_create(&shop)
-        .register(calls(reg("a::run", "a", G::Confirmed), &["b::run"]))
-        .unwrap();
-    graphs
-        .get_or_create(&billing)
-        .register(effect(
-            reg("b::run", "b", G::Confirmed),
-            Access::Write,
-            "billing:B",
-        ))
-        .unwrap();
-
-    let shop_a = view(graphs.get(&shop).unwrap(), "a::run");
-    assert_eq!(shop_a.entry.unknown(), [f("b::run")]);
-    assert!(names(&shop_a.entry, Access::Write).is_empty());
-    assert!(
-        graphs
-            .get(&billing)
-            .unwrap()
-            .snapshot()
-            .function(&f("a::run"))
-            .is_none()
-    );
-    assert!(graphs.get(&ns("other")).is_none());
-    assert_eq!(
-        graphs.get(&billing).unwrap().snapshot().namespace(),
-        &billing
-    );
-}
-
-#[test]
 fn snapshots_are_immutable_and_versioned_by_content() {
     let mut first = graph_of("shop");
     first.register(reg("x::run", "x", G::Confirmed)).unwrap();
@@ -237,7 +191,7 @@ fn snapshots_are_immutable_and_versioned_by_content() {
 
     let before = first.snapshot();
     let version_before = before.version().to_owned();
-    first.set_ceiling(&f("y::run"), G::SelfDeclared).unwrap();
+    assert!(first.set_owner_ceiling("y", G::SelfDeclared));
     assert_eq!(
         view(&first, "y::run").entry.effective_grade(),
         G::SelfDeclared
@@ -254,7 +208,7 @@ fn snapshots_are_immutable_and_versioned_by_content() {
         G::Confirmed
     );
 
-    first.set_ceiling(&f("y::run"), G::Confirmed).unwrap();
+    assert!(first.set_owner_ceiling("y", G::Confirmed));
     assert_eq!(first.snapshot().version(), version_before);
 }
 
@@ -280,11 +234,11 @@ fn incremental_views_equal_a_full_rebuild_after_every_kind_of_change() {
         ))
         .unwrap();
     assert_matches_rebuild(&graph);
-    graph.learn(&f("c::run"), &f("a::run")).unwrap();
+    assert!(graph.learn_owned("c", &f("c::run"), &f("a::run"), None));
     assert_matches_rebuild(&graph);
     graph.disconnect(&f("c::run"), "c").unwrap();
     assert_matches_rebuild(&graph);
-    graph.set_ceiling(&f("a::run"), G::SelfDeclared).unwrap();
+    assert!(graph.set_owner_ceiling("a", G::SelfDeclared));
     assert_matches_rebuild(&graph);
     graph.register(reg("c::run", "c2", G::Declared)).unwrap();
     assert_matches_rebuild(&graph);

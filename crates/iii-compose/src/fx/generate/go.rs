@@ -26,10 +26,11 @@ use super::calls;
 use super::schema::{Lang, Schemas, Ty};
 use super::select::Interface;
 use super::text::{
-    GENERATED, comment_text, function_doc, header, id_of, public_functions, worker_line,
+    GENERATED, comment_text, escape_u4, function_doc, header, id_of, joined, public_functions,
+    string_literal, worker_line,
 };
 use super::typed::{Def, DefField, Namer, Shape, is_identifier, literal_kind, type_name, unique};
-use super::{Exports, File, Found, Writer, files_in, found_by_header, shell_word};
+use super::{Exports, File, Found, Writer, bad, files_in, found_by_header, shell_word};
 use crate::config::ComposeFile;
 
 /// The language of [`binding_names`](super::super::target::binding_names).
@@ -76,10 +77,6 @@ const FOLDERS: [&str; 4] = ["internal", "vendor", "testdata", "main"];
 
 /// The names of each package that no call or type can have.
 const FIXED: [&str; 2] = ["Calls", "With"];
-
-fn bad(message: impl Into<String>) -> FxError {
-    FxError::bad(message)
-}
 
 /// The Go writer.
 pub struct Go;
@@ -364,8 +361,7 @@ fn worker_file(interface: &Interface) -> Result<(File, String), FxError> {
         }
     }
     lines.extend(types);
-    let mut text = lines.join("\n");
-    text.push('\n');
+    let text = joined(&lines);
     Ok((
         File {
             name: format!("{worker}/{package}.go"),
@@ -542,24 +538,7 @@ fn field_name(key: &str) -> String {
 /// A text as a Go string literal. Go refuses a byte order mark in a file, a
 /// string included.
 fn go_string(text: &str) -> String {
-    let mut out = String::from("\"");
-    for c in text.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c.is_control()
-                || matches!(c, '\u{2028}' | '\u{2029}' | '\u{feff}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') =>
-            {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
+    string_literal(text, '"', escape_u4)
 }
 
 /// The rules of a type in Go.

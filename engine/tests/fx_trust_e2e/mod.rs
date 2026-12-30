@@ -39,7 +39,6 @@
 //! `cargo test -p iii --test fx_generate_e2e fx_trust_e2e -- --nocapture`
 
 use std::ffi::OsString;
-use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -52,8 +51,8 @@ use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
 
 use super::{
-    CALL, KEEP_ENV, Process, REQUIRED_ENV, UP, build_sdk, collect_ids, copy_tree, free_port, iii,
-    json_of, repository, run, tool_runs, wait_for,
+    Process, REQUIRED_ENV, UP, build_sdk, call, collect_ids, copy_tree, iii, path_with_node,
+    repository, run, run_folder, start_engine, tool_runs, wait_for,
 };
 
 const PACKAGE: &str = "orders";
@@ -313,18 +312,8 @@ struct Trust {
 impl Trust {
     /// Step 1.
     fn new() -> Trust {
-        let folder = tempfile::Builder::new()
-            .prefix("fx-trust-e2e-")
-            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
-            .expect("a folder");
-        let root = folder.path().canonicalize().expect("the run folder");
-        let folder = if std::env::var_os(KEEP_ENV).is_some_and(|value| value == "1") {
-            eprintln!("the run stays in {}", root.display());
-            drop(folder.keep());
-            None
-        } else {
-            Some(folder)
-        };
+        let (root, folder) = run_folder("fx-trust-e2e-");
+        let root = root.canonicalize().expect("the run folder");
 
         // `worker.mjs` imports `iii-sdk`: the package cache and the project
         // folders are below `<root>`, so Node finds the SDK of this tree here.
@@ -344,20 +333,11 @@ impl Trust {
             tls.ca.display()
         );
 
-        let node = run(
-            Command::new("node").args(["-p", "process.execPath"]),
-            "node",
-        );
-        let node = PathBuf::from(String::from_utf8_lossy(&node.stdout).trim());
-        let path = std::env::join_paths(node.parent().map(Path::to_path_buf).into_iter().chain(
-            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
-        ))
-        .expect("PATH");
         let home = root.join("home");
         std::fs::create_dir_all(&home).expect("home");
         let env: Vec<(&'static str, OsString)> = vec![
             ("HOME", home.into_os_string()),
-            ("PATH", path),
+            ("PATH", path_with_node()),
             // The package cache, below `<root>`.
             (
                 "III_COMPOSE_STATE_DIR",
@@ -370,27 +350,7 @@ impl Trust {
         ];
 
         let logs = root.join("logs");
-        let engine_dir = root.join("engine");
-        std::fs::create_dir_all(&logs).expect("logs");
-        std::fs::create_dir_all(&engine_dir).expect("engine folder");
-        let port = free_port();
-        let url = format!("ws://127.0.0.1:{port}");
-        std::fs::write(
-            engine_dir.join("config.yaml"),
-            format!(
-                "workers:\n  - name: iii-worker-manager\n    config:\n      host: 127.0.0.1\n      port: {port}\n"
-            ),
-        )
-        .expect("engine config");
-        let engine_log = logs.join("engine.log");
-        let engine = Process::start(
-            iii(&env).args(["-c", "config.yaml", "--no-update-check"]),
-            &engine_dir,
-            &engine_log,
-        );
-        wait_for("the engine", &engine_log, UP, || {
-            TcpStream::connect(("127.0.0.1", port)).is_ok()
-        });
+        let (engine, url) = start_engine(&root, &logs, &env);
         let daemon_log = logs.join("daemon.log");
         let daemon = Process::start(
             iii(&env).args(["compose", "--engine", &url]),
@@ -417,28 +377,11 @@ impl Trust {
 
     /// `iii call` of `function` with `input`.
     fn call(&self, function: &str, input: &Value) -> Result<Value, String> {
-        let mut command = iii(&self.env);
-        command
-            .args(["call", function, "--engine", &self.url])
-            .args(["--timeout-ms", &CALL.as_millis().to_string()])
-            .args(["--json", &input.to_string()])
-            .current_dir(&self.root)
-            .stdin(Stdio::null());
-        if function.starts_with("compose::") {
-            command.arg("--no-follow");
-        }
-        let output = command
-            .output()
-            .map_err(|error| format!("iii call {function}: {error}"))?;
-        if !output.status.success() {
-            return Err(format!(
-                "iii call {function} {input} ({}):\n{}{}",
-                output.status,
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            ));
-        }
-        Ok(json_of(&output, function))
+        let more: &[&str] = match function.starts_with("compose::") {
+            true => &["--no-follow"],
+            false => &[],
+        };
+        call(&self.env, &self.url, &self.root, function, input, more)
     }
 
     fn must(&self, function: &str, input: &Value) -> Value {

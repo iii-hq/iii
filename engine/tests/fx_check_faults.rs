@@ -17,72 +17,29 @@
 //! `cargo test -p iii --test fx_check_faults -- --ignored --nocapture --test-threads 1 in_a_jail`
 #![cfg(unix)]
 
-use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+mod common;
 
+use std::path::Path;
+
+use iii_compose::fx::CheckRequest;
 use iii_compose::fx::boundary::SandboxChoice;
-use iii_compose::fx::live::{SANDBOX_HOME_ENV, Settings};
-use iii_compose::fx::report::Progress;
-use iii_compose::fx::{CheckRequest, LiveBench, Place, check_request};
 use serde_json::{Value, json};
-
-/// The HOME of the adapter. The one of this process moves: a test writes nothing in the user's.
-fn home() -> Option<PathBuf> {
-    static USER_HOME: OnceLock<Option<PathBuf>> = OnceLock::new();
-    let user = USER_HOME.get_or_init(|| {
-        let user = std::env::var_os("HOME").map(PathBuf::from);
-        let home = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fx-check-faults-home");
-        std::fs::create_dir_all(&home).expect("a private HOME");
-        // SAFETY: no thread of this binary runs a test now (one test at a time).
-        unsafe { std::env::set_var("HOME", &home) };
-        user
-    });
-    let own = std::env::var_os("III_FX_E2E_HOME").map(PathBuf::from);
-    own.or_else(|| user.clone())
-}
-
-fn copy(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).expect("mkdir");
-    for entry in std::fs::read_dir(from).expect("a folder") {
-        let from = entry.expect("an entry").path();
-        let to = to.join(from.file_name().expect("a name"));
-        match from.is_dir() {
-            true => copy(&from, &to),
-            false => drop(std::fs::copy(&from, &to).expect("a copy")),
-        }
-    }
-}
 
 /// The check of a copy of the worker. Its `interface.json` is the one in the tree.
 fn check_worker(name: &str, sandbox: SandboxChoice) -> Value {
-    if let Some(home) = home() {
-        // SAFETY: no thread of this binary runs a test now (one test at a time).
-        unsafe { std::env::set_var(SANDBOX_HOME_ENV, home) };
-    }
-    iii_compose::set_host_version(env!("CARGO_PKG_VERSION"));
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../crates/iii-compose/tests/fx/faults-e2e")
         .join(name);
     let root = tempfile::tempdir().expect("a temp root");
     let folder = root.path().join(name);
-    copy(&source, &folder);
+    common::fx_check::copy(&source, &folder);
     let request = CheckRequest {
-        path: ".".into(),
         sandbox,
         full: true,
         ..CheckRequest::default()
     };
-    let place = Place {
-        compose: None,
-        working: folder.clone(),
-    };
-    let bench = LiveBench(Settings {
-        iii: Some(env!("CARGO_BIN_EXE_iii").into()),
-    });
-    let progress = Progress::default();
-    let runtime = tokio::runtime::Runtime::new().expect("a runtime");
-    let checked = runtime.block_on(check_request(&request, &place, &bench, &progress));
-    let checked = serde_json::to_value(checked.expect("a check")).expect("JSON");
+    let user = common::fx_check::private_home("fx-check-faults");
+    let checked = common::fx_check::check(folder.clone(), request, user).expect("a check");
     let read = |folder: &Path| std::fs::read_to_string(folder.join("interface.json"));
     let written = read(&folder).expect("the interface.json of the check");
     if std::env::var_os("FX_FAULTS_BLESS").is_some() {

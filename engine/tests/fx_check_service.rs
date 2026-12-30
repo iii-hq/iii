@@ -14,21 +14,22 @@
 //! `cargo test -p iii --test fx_check_service -- --ignored --nocapture --test-threads 1`
 #![cfg(unix)]
 
+mod common;
+
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream as StdStream};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::Once;
 use std::time::{Duration, Instant};
 
+use iii_compose::fx::CheckRequest;
 use iii_compose::fx::boundary::{Boundary, SandboxChoice};
 use iii_compose::fx::error::FxError;
 use iii_compose::fx::fixtures::{Fixture, Running, fixtures, images};
 use iii_compose::fx::json::Json;
-use iii_compose::fx::live::{SANDBOX_HOME_ENV, Settings};
 use iii_compose::fx::report::Progress;
 use iii_compose::fx::run::DbSeen;
-use iii_compose::fx::stack::{ADAPTER_ENV, Options, Sandbox, Stack, tail};
-use iii_compose::fx::{CheckRequest, LiveBench, Place, check_request};
+use iii_compose::fx::stack::{Options, Stack, tail};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -39,21 +40,15 @@ const MYSQL: &str = "docker.io/library/mysql:8.4@sha256:40cbe63f35f4ebcf8261d4bf
 const HELLO: &str = "docker.io/library/hello-world:linux@sha256:5e22040d441e5fb3aed38368acbe8486b575d7018df38dbdfbc7311fbb2ef3a9";
 const BUSYBOX: &str = "docker.io/library/busybox:1.37.0-musl@sha256:ab3c17bffe320906cb217e1ef8d840a2c188a4a133b53216f6f10acb6360981d";
 
-/// The HOME of the adapter. The one of this process moves: a test writes nothing in the user's.
+/// The HOME of the user. The one of this process moves: a test writes nothing in the user's.
 fn home() -> Option<PathBuf> {
-    static USER_HOME: OnceLock<Option<PathBuf>> = OnceLock::new();
-    let user = USER_HOME.get_or_init(|| {
-        let user = std::env::var_os("HOME").map(PathBuf::from);
-        let home = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fx-check-service-home");
-        // The one of the last run.
-        let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir_all(&home).expect("a private HOME");
-        // SAFETY: no thread of this binary runs a test now (one test at a time).
-        unsafe { std::env::set_var("HOME", &home) };
-        user
+    static NEW: Once = Once::new();
+    // The one of the last run.
+    NEW.call_once(|| {
+        let last = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fx-check-service-home");
+        let _ = std::fs::remove_dir_all(last);
     });
-    let own = std::env::var_os("III_FX_E2E_HOME").map(PathBuf::from);
-    own.or_else(|| user.clone())
+    common::fx_check::private_home("fx-check-service")
 }
 
 /// Starts a stack with the fixtures that `list` gives for its two ports, and calls `test`. Gives the
@@ -65,11 +60,7 @@ fn with_services<F>(
 where
     F: Future<Output = Option<Running>>,
 {
-    let binary = std::env::var_os(ADAPTER_ENV)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| panic!("set {ADAPTER_ENV} to a sandbox-libkrun with network.policy"));
-    let mut sandbox = Sandbox::new(binary);
-    sandbox.home = home();
+    let mut sandbox = common::fx_check::adapter(home());
     let root = tempfile::tempdir().expect("a temp root");
     let runtime = tokio::runtime::Runtime::new().expect("a runtime");
     runtime.block_on(async {
@@ -341,53 +332,21 @@ fn an_image_that_does_not_serve_is_told() {
 
 /// Each case of a file of `cases/`, or of `cases.json`, on a copy of the worker.
 fn check_worker(name: &str, cases: Option<&str>, sandbox: SandboxChoice) -> Result<Value, FxError> {
-    if let Some(home) = home() {
-        // SAFETY: no thread of this binary runs a test now (one test at a time).
-        unsafe { std::env::set_var(SANDBOX_HOME_ENV, home) };
-    }
-    iii_compose::set_host_version(env!("CARGO_PKG_VERSION"));
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../crates/iii-compose/tests/fx/service-e2e")
         .join(name);
     let root = tempfile::tempdir().expect("a temp root");
     let folder = root.path().join(name);
-    // The check writes interface.json.
-    for part in ["", "cases", "src"] {
-        if !source.join(part).is_dir() {
-            continue;
-        }
-        std::fs::create_dir_all(folder.join(part)).expect("mkdir");
-        for entry in std::fs::read_dir(source.join(part)).expect("the worker") {
-            let from = entry.expect("an entry").path();
-            if from.is_file() {
-                let to = folder.join(part).join(from.file_name().expect("a name"));
-                std::fs::copy(&from, to).expect("a copy");
-            }
-        }
-    }
+    common::fx_check::copy(&source, &folder);
     if let Some(cases) = cases {
         let from = source.join("cases").join(cases);
         std::fs::copy(from, folder.join("cases.json")).expect("a copy");
     }
-    let place = Place {
-        compose: None,
-        working: folder,
-    };
-    let bench = LiveBench(Settings {
-        iii: Some(env!("CARGO_BIN_EXE_iii").into()),
-    });
     let request = CheckRequest {
-        path: ".".into(),
         sandbox,
         ..CheckRequest::default()
     };
-    let runtime = tokio::runtime::Runtime::new().expect("a runtime");
-    let began = Instant::now();
-    let progress = Progress::default();
-    let check = check_request(&request, &place, &bench, &progress);
-    let checked = runtime.block_on(check);
-    eprintln!("the check took {} ms", began.elapsed().as_millis());
-    checked.map(|checked| serde_json::to_value(&checked).expect("JSON"))
+    common::fx_check::check(folder, request, home())
 }
 
 /// The grade of each function with a case, with what is not seen.

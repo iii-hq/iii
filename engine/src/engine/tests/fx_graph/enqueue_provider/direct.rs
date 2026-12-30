@@ -342,66 +342,47 @@ async fn the_data_of_the_job_is_the_input_of_the_function() {
     }
 }
 
-/// `support` calls `helper::run`, and that function calls the provider. Its limits are the tier of
-/// `support`, or the bound of `helper::run` with no tier.
+/// `support` calls `helper::run`, and that function calls the provider under the tier of `support`.
 #[tokio::test]
 async fn a_function_that_was_called_with_limits_passes_them_to_its_job() {
     ensure_default_meter();
-    for tiered in [true, false] {
-        let engine = Engine::new();
-        let (support, _replies) = connect(&engine, NS).await;
-        let (_orders, _delivered) = orders(&engine).await;
-        let limit = json!({"grade":"declared","effects":queues()});
-        let mut helper = if tiered {
-            set_tier(&engine, &support, queues(), json!([]));
-            let (worker, mut inbox) = connect(&engine, NS).await;
-            enable_fx_delivery(&worker);
-            let list = effects(json!([]));
-            let publication = register_fx(&engine, &worker, &mut inbox, "helper::run", list).await;
-            Queue {
-                worker,
-                inbox,
-                publication,
-            }
-        } else {
-            bounded(&engine, limit, "helper::run", effects(json!([]))).await
-        };
-        let mut queue = queue(&engine, jobs()).await;
-        let run = call("helper::run", Some(NS), None);
-        engine.router_msg(&support, &run).await.unwrap();
-        let Message::InvokeFunction {
-            fx_context: reference @ Some(_),
-            ..
-        } = next_protocol_frame(&mut helper.inbox).await
-        else {
-            panic!("expected a restricted delivery")
-        };
-        let child = |target: &str| {
-            let mut child = direct(job(target));
-            if let Message::InvokeFunction { fx_context, .. } = &mut child {
-                *fx_context = reference;
-            }
-            child
-        };
-        engine
-            .router_msg(&helper.worker, &child("orders::get"))
-            .await
-            .unwrap();
-        assert_eq!(arrives(&mut queue).await, json!("orders::get"));
-        let call = child("orders::create");
-        let (worker, replies) = (&helper.worker, &mut helper.inbox);
-        let error = refused(&engine, worker, replies, &mut queue, &call).await;
-        let from = if tiered {
-            json!({"worker":"support"})
-        } else {
-            json!({"bound":"helper::run"})
-        };
-        assert_eq!(error["details"]["tier_from"], from);
-        assert_eq!(
-            error["details"]["path"],
-            json!(["helper::run", "orders::create"])
-        );
-    }
+    let engine = Engine::new();
+    let (support, _replies) = connect(&engine, NS).await;
+    let (_orders, _delivered) = orders(&engine).await;
+    set_tier(&engine, &support, queues(), json!([]));
+    let (helper, mut inbox) = connect(&engine, NS).await;
+    enable_fx_delivery(&helper);
+    let list = effects(json!([]));
+    register_fx(&engine, &helper, &mut inbox, "helper::run", list).await;
+    let mut queue = queue(&engine, jobs()).await;
+    let run = call("helper::run", Some(NS), None);
+    engine.router_msg(&support, &run).await.unwrap();
+    let Message::InvokeFunction {
+        fx_context: reference @ Some(_),
+        ..
+    } = next_protocol_frame(&mut inbox).await
+    else {
+        panic!("expected a restricted delivery")
+    };
+    let child = |target: &str| {
+        let mut child = direct(job(target));
+        if let Message::InvokeFunction { fx_context, .. } = &mut child {
+            *fx_context = reference;
+        }
+        child
+    };
+    engine
+        .router_msg(&helper, &child("orders::get"))
+        .await
+        .unwrap();
+    assert_eq!(arrives(&mut queue).await, json!("orders::get"));
+    let call = child("orders::create");
+    let error = refused(&engine, &helper, &mut inbox, &mut queue, &call).await;
+    assert_eq!(error["details"]["tier_from"], json!({"worker":"support"}));
+    assert_eq!(
+        error["details"]["path"],
+        json!(["helper::run", "orders::create"])
+    );
 }
 
 #[tokio::test]
@@ -411,10 +392,8 @@ async fn a_call_with_no_limits_is_as_before() {
         let engine = Engine::new();
         let (client, _replies) = connect(&engine, NS).await;
         let (_orders, _delivered) = orders(&engine).await;
-        // The bound limits the function when it runs, not the caller that queues it.
         let _host = if policies {
-            let list = effects(json!([]));
-            Some(bounded(&engine, json!("read-only"), "notes::list", list).await)
+            Some(marked(&engine, "notes::list", effects(json!([]))).await)
         } else {
             None
         };

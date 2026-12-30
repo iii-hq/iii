@@ -351,7 +351,7 @@ pub enum Message {
         observable: bool,
         /// What the function does outside its process (iii fx): its entry of
         /// the worker's `interface.json`, `{"list", "grade", "laws"}`.
-        #[serde(flatten, with = "effects_and_no_bound")]
+        #[serde(skip_serializing_if = "Option::is_none")]
         effects: Option<Value>,
     },
     UnregisterFunction {
@@ -1198,47 +1198,8 @@ pub struct RegisterFunctionMessage {
     /// What the function does outside its process (iii fx): its entry of the
     /// worker's `interface.json`, `{"list", "grade", "laws"}`. The SDK fills
     /// it. A malformed value registers the function as `unknown`.
-    #[serde(flatten, with = "effects_and_no_bound")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effects: Option<Value>,
-}
-
-/// The `effects` of a registration. `flatten` also hands it the fields that the
-/// message does not have: a `bound` (a limit of one function) is refused, not
-/// dropped.
-mod effects_and_no_bound {
-    use serde::{Deserialize, Deserializer, Serializer, de::Error, ser::SerializeMap};
-    use serde_json::Value;
-
-    #[derive(Deserialize)]
-    struct Fields {
-        #[serde(default)]
-        effects: Option<Value>,
-        #[serde(default, rename = "bound", deserialize_with = "refuse")]
-        _bound: (),
-    }
-
-    fn refuse<'de, D: Deserializer<'de>>(_: D) -> Result<(), D::Error> {
-        Err(D::Error::custom(
-            "a function registration does not take a `bound`",
-        ))
-    }
-
-    pub(super) fn serialize<S: Serializer>(
-        effects: &Option<Value>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        let mut fields = serializer.serialize_map(None)?;
-        if let Some(effects) = effects {
-            fields.serialize_entry("effects", effects)?;
-        }
-        fields.end()
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Option<Value>, D::Error> {
-        Ok(Fields::deserialize(deserializer)?.effects)
-    }
 }
 
 impl RegisterFunctionMessage {
@@ -1377,44 +1338,6 @@ mod tests {
         assert_eq!(wire["effects"], effects);
         let back: Message = serde_json::from_value(wire).unwrap();
         assert!(matches!(back, Message::RegisterFunction { effects: Some(e), .. } if e == effects));
-    }
-
-    #[test]
-    fn a_registration_with_a_bound_is_refused_on_both_representations() {
-        use serde_json::json;
-
-        for bound in [
-            json!("read-only"),
-            json!({"grade":"declared", "effects":{}}),
-            Value::Null,
-        ] {
-            let frame = json!({
-                "type":"registerfunction", "id":"test::bound", "effects":{"list":[]}, "bound":bound
-            });
-            for error in [
-                serde_json::from_value::<Message>(frame.clone()).unwrap_err(),
-                serde_json::from_str::<Message>(&frame.to_string()).unwrap_err(),
-                serde_json::from_value::<RegisterFunctionMessage>(frame.clone()).unwrap_err(),
-                serde_json::from_str::<RegisterFunctionMessage>(&frame.to_string()).unwrap_err(),
-            ] {
-                assert!(error.to_string().contains("`bound`"), "{error}");
-            }
-        }
-    }
-
-    #[test]
-    fn a_registration_ignores_the_other_unknown_fields() {
-        let frame = r#"{"type":"registerfunction","id":"a::b","effects":null,"later":{"bound":1}}"#;
-        let message = serde_json::from_str::<Message>(frame).unwrap();
-        assert_eq!(
-            serde_json::to_string(&message).unwrap(),
-            r#"{"type":"registerfunction","id":"a::b"}"#
-        );
-        let descriptor = serde_json::from_str::<RegisterFunctionMessage>(frame).unwrap();
-        assert_eq!(
-            serde_json::to_string(&descriptor).unwrap(),
-            r#"{"id":"a::b"}"#
-        );
     }
 
     #[test]
