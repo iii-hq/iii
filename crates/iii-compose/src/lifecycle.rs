@@ -4703,6 +4703,16 @@ fn resolve_config_value(
     value
 }
 
+/// iii fx: the workers that the file seals and that can serve a function in `default`.
+fn sealed_in_default<'a>(ctx: &LifecycleCtx<'a>) -> Vec<&'a str> {
+    if ctx.project_namespace != crate::engine::DEFAULT_NAMESPACE {
+        return Vec::new();
+    }
+    let sealed = ctx.file.containers.iter();
+    let sealed = sealed.filter(|(_, container)| container.fx.sealed);
+    sealed.map(|(key, _)| key.as_str()).collect()
+}
+
 /// Resolves the identity and merges package defaults, current values, and overrides.
 /// Injects the execution value into the service without persisting it, while
 /// service failures propagate rather than silently starting with stale defaults.
@@ -4775,7 +4785,10 @@ async fn resolve_config(
     // Omitting an override keeps that value, including after a worker restart.
     let value = match execution_value(value) {
         // A `--config-function` has the last word, so what it answers is what is checked.
-        Some(value) => Some(ctx.engine.last_word(&name, value).await?),
+        Some(value) => {
+            let sealed = sealed_in_default(ctx);
+            Some(ctx.engine.last_word(&name, value, &sealed).await?)
+        }
         None => None,
     };
     if container.fx.sealed
@@ -7252,6 +7265,9 @@ containers:
             let seen = sets.clone();
             let mut parts = SealedParts::with_engine(move |function, _| match function {
                 "configuration::get" => answered(serde_json::json!({ "value": { "port": 1 } })),
+                "engine::functions::info" => answered(serde_json::json!({
+                    "function_id": "host::config", "worker_name": "host", "sealed": false,
+                })),
                 "host::config" => answered(serde_json::json!({ "value": word })),
                 "configuration::set" => {
                     seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -7281,6 +7297,113 @@ containers:
         assert_eq!(resolved.value, Some(yaml("data: /home/op")));
         assert_eq!(resolved.grant_value, Some(yaml("data: /srv/own")));
         assert_eq!(sets, 1);
+    }
+
+    /// A sealed worker that registered the id of the `--config-function` first neither reads nor
+    /// decides the configuration of another worker. What the engine says of it counts, not the
+    /// file, but for an engine that says nothing.
+    #[tokio::test]
+    async fn a_sealed_worker_does_not_answer_as_the_config_function() {
+        use crate::sandbox::tests::{answered, not_found};
+        const API: &str = "containers:\n  api: {worker: path://./api, config_name: api}\n";
+        const VAULT: &str = "  vault: {worker: path://./vault, config_name: vault}\n";
+        const SEALED: &str =
+            "  vault: {worker: path://./vault, config_name: vault, fx: {sealed: true}}\n";
+        let cases = [
+            (
+                "the host serves it",
+                "host",
+                Some(false),
+                "default",
+                SEALED,
+                true,
+            ),
+            (
+                "a sealed worker of the project",
+                "vault",
+                Some(true),
+                "default",
+                SEALED,
+                false,
+            ),
+            (
+                "one of another project",
+                "vault",
+                Some(true),
+                "shop",
+                "",
+                false,
+            ),
+            (
+                "one that the file no longer seals",
+                "vault",
+                Some(true),
+                "default",
+                VAULT,
+                false,
+            ),
+            (
+                "a host with its name",
+                "vault",
+                Some(false),
+                "default",
+                SEALED,
+                true,
+            ),
+            (
+                "an older engine, the host",
+                "host",
+                None,
+                "default",
+                SEALED,
+                true,
+            ),
+            (
+                "an older engine, a sealed worker",
+                "vault",
+                None,
+                "default",
+                SEALED,
+                false,
+            ),
+        ];
+        for (case, server, sealed, namespace, vault, allowed) in cases {
+            let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let seen = asked.clone();
+            let mut parts = SealedParts::with_engine(move |function, _| match function {
+                "engine::functions::info" => {
+                    let mut info = serde_json::json!({
+                        "function_id": "host::config", "namespace": "default",
+                        "worker_name": server,
+                    });
+                    if let Some(sealed) = sealed {
+                        info["sealed"] = sealed.into();
+                    }
+                    answered(info)
+                }
+                "configuration::get" => answered(serde_json::json!({ "value": { "url": "a" } })),
+                "host::config" => {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    answered(serde_json::json!({ "value": { "url": server } }))
+                }
+                "configuration::set" => answered(serde_json::json!({})),
+                _ => not_found(),
+            })
+            .await;
+            parts.engine.use_config_function("host::config".into());
+            parts.file = ComposeFile::parse(
+                &format!("{API}{vault}"),
+                parts.dir.path().join("worker-compose.yaml"),
+            )
+            .unwrap();
+            let container = parts.file.containers["api"].clone();
+            let mut ctx = parts.ctx();
+            ctx.project_namespace = namespace;
+            let resolved = resolve_config(&ctx, &container, "api", None).await;
+            let asked = asked.load(std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(resolved.is_ok(), allowed, "{case}: {:?}", resolved.err());
+            assert_eq!(asked, usize::from(allowed), "{case}: read it");
+        }
     }
 
     /// iii fx: a sealed worker may write its own entry, so the value a grant of its seal may

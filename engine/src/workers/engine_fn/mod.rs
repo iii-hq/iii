@@ -317,6 +317,10 @@ pub struct FunctionDetail {
     /// `worker.id`; a worker name alone does not identify a publication's owner.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bound_owner_id: Option<String>,
+    /// iii fx: whether the connection that serves the function is one of a sealed run
+    /// (`fx.sealed`), its seal live or not. Always there: an answer without it is of an older
+    /// engine.
+    pub sealed: bool,
     #[serde(flatten)]
     pub observe: FunctionObserveInfo,
 }
@@ -1121,6 +1125,15 @@ impl EngineFunctionsWorker {
         Ok(())
     }
 
+    fn is_served_by_a_sealed_run(&self, namespace: &str, function_id: &str) -> bool {
+        let key = (namespace.to_string(), function_id.to_string());
+        let owner = self.engine.function_owners.get(&key).map(|lease| lease.0);
+        owner
+            .and_then(|owner| self.engine.worker_registry.get_worker(&owner))
+            .and_then(|worker| worker.fx_seal)
+            .is_some_and(|bond| !bond.check)
+    }
+
     fn build_function_detail_indexed(
         &self,
         index: &HashMap<(String, String), String>,
@@ -1165,6 +1178,7 @@ impl EngineFunctionsWorker {
             grade,
             bound,
             bound_owner_id,
+            sealed: self.is_served_by_a_sealed_run(namespace, function_id),
             observe: self.observe_info(namespace, function_id),
         }))
     }

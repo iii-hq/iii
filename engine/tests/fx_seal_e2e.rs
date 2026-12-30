@@ -1085,6 +1085,49 @@ async fn a_handover_is_not_renewed_against_a_sealed_run() {
     control.shutdown_async().await;
 }
 
+/// A sealed worker of a project in `default` can serve the function that `--config-function`
+/// names when its host is not connected. `engine::functions::info` says that it is sealed, live
+/// or not, and Compose does not ask it.
+#[tokio::test]
+async fn functions_info_says_whether_a_sealed_worker_serves_the_function() {
+    let engine = SealedEngine::start().await;
+    let control = trusted(&engine.main, "compose");
+    let host = plain(&engine.main, "host", "default");
+    let serves = |worker: &iii_sdk::IIIClient, id: &str| {
+        worker.register_function(
+            id,
+            RegisterFunction::new_async(|_: Value| async move { Ok(json!({})) }),
+        );
+    };
+    serves(&host, "host::other");
+    engine.owner_of("default", "host::other").await;
+    let mut start = Start::new("default", "vault");
+    start.arm(&control, None).await.unwrap();
+    let vault = guest(&engine.sealed_url(), "vault", "default", &start.token);
+    serves(&vault, "host::config");
+    let run = engine.owner_of("default", "host::config").await;
+
+    let sealed = async |id: &str| {
+        let asked = json!({ "function_id": id, "namespace": "default" });
+        let info = call(&control, "engine::functions::info", asked)
+            .await
+            .unwrap();
+        (info["worker_name"].clone(), info["sealed"].clone())
+    };
+    assert!(engine.engine().live_seal(&run).is_none());
+    assert_eq!(sealed("host::config").await, (json!("vault"), json!(true)));
+    start.ready(&control).await.unwrap();
+    assert!(engine.engine().live_seal(&run).is_some());
+    assert_eq!(sealed("host::config").await, (json!("vault"), json!(true)));
+    assert_eq!(sealed("host::other").await, (json!("host"), json!(false)));
+    assert_eq!(sealed("engine::functions::info").await.1, json!(false));
+
+    start.revoke(&control, "stop").await.unwrap();
+    for sdk in [vault, host, control] {
+        sdk.shutdown_async().await;
+    }
+}
+
 /// Who the engine does not take as the operator gets the same answer through a queue, where the
 /// call is one of the queue worker.
 #[tokio::test]
