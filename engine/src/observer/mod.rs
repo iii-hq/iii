@@ -298,6 +298,18 @@ pub struct ObserverRegistry {
     this: OnceLock<Weak<ObserverRegistry>>,
     runtime: OnceLock<tokio::runtime::Handle>,
     by_id: DashMap<ById, ()>,
+    /// The observers whose worker knows them by another id (see
+    /// [`Observer::id_for_worker`]): that id, and the observer's own.
+    known_as: DashMap<Arc<str>, Arc<str>>,
+    /// The workers taking over from another one, by connection, with the
+    /// connection each replaces (see [`Self::hand_over`]).
+    successors: DashMap<Uuid, Uuid>,
+    /// The connections that were replaced and are still open, with the one
+    /// that replaced each and the functions it hosted then.
+    replaced: DashMap<Uuid, (Uuid, HashSet<FnKey>)>,
+    /// Held while the links of `replaced` are rewritten, so that two
+    /// connections closing at once leave none pointing at either.
+    relinking: std::sync::Mutex<()>,
     /// Each live observer under its observing connection, and under its
     /// target, by identity. An observer is filed in both in the same step
     /// that gives it its id in `by_id`, under its status lock, so whoever
@@ -325,6 +337,8 @@ pub struct ObserverRegistry {
     /// last active observer left stays in the view, found by nobody, until
     /// its shard is next copied. Changed with `routed`, under `rebuild`.
     routed_live: AtomicUsize,
+    /// Set by the first private function that a connection hosts.
+    hosted_privately: std::sync::atomic::AtomicBool,
     /// Serializes rebuilds of `routed`.
     rebuild: lifecycle::Lock<()>,
     /// `engine::on-observers-changed` has active observers: what an observer's
@@ -409,6 +423,10 @@ impl ObserverRegistry {
             this: OnceLock::new(),
             runtime: OnceLock::new(),
             by_id: DashMap::new(),
+            known_as: DashMap::new(),
+            successors: DashMap::new(),
+            replaced: DashMap::new(),
+            relinking: Default::default(),
             by_connection: ByConnection::default(),
             by_function: DashMap::new(),
             by_target: DashMap::new(),
@@ -416,6 +434,7 @@ impl ObserverRegistry {
             sealed_args: Default::default(),
             routed: owner::RoutedShards::new(),
             routed_live: AtomicUsize::new(0),
+            hosted_privately: std::sync::atomic::AtomicBool::new(false),
             rebuild: lifecycle::Lock::new(()),
             observers_changed_watched: std::sync::atomic::AtomicBool::new(false),
             notifiers: ByConnection::default(),
@@ -581,8 +600,13 @@ impl ObserverRegistry {
         self.state_counts.record();
     }
 
+    /// The observer under `id`: its own, or the one its worker knows it by.
     pub fn get(&self, id: &str) -> Option<Arc<Observer>> {
-        self.by_id.get(id).map(|o| o.key().0.clone())
+        if let Some(observer) = self.by_id.get(id) {
+            return Some(observer.key().0.clone());
+        }
+        let own = self.known_as.get(id)?.clone();
+        self.by_id.get(&*own).map(|o| o.key().0.clone())
     }
 
     pub fn observers(&self) -> Vec<Arc<Observer>> {
@@ -606,7 +630,7 @@ impl ObserverRegistry {
         let mut ids: Vec<String> = self
             .by_connection
             .get(&connection)
-            .map(|held| held.iter().map(|held| held.0.id.clone()).collect())
+            .map(|held| held.iter().map(|held| held.0.id_for_worker()).collect())
             .unwrap_or_default();
         ids.sort();
         ids

@@ -153,6 +153,18 @@ impl SealedEngine {
         }
         panic!("{namespace}/{function_id} was never registered");
     }
+
+    /// [`Self::owner_of`], once it is another connection than `before`.
+    pub async fn next_owner_of(&self, namespace: &str, function_id: &str, before: Uuid) -> Uuid {
+        for _ in 0..100 {
+            let owner = self.owner_of(namespace, function_id).await;
+            if owner != before {
+                return owner;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("{namespace}/{function_id} stayed with {before}");
+    }
 }
 
 fn options(name: &str, namespace: Option<&str>, headers: HashMap<String, String>) -> InitOptions {

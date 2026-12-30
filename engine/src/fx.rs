@@ -85,6 +85,12 @@ pub struct WorkerFx {
 }
 
 impl WorkerFx {
+    /// The names of its tiers, in order.
+    pub(crate) fn tier_names(&self) -> Vec<String> {
+        let tiers = self.tiers.iter().flatten();
+        tiers.map(|tier| tier.name().to_string()).collect()
+    }
+
     pub(crate) fn scope(
         &self,
         name: Option<&str>,

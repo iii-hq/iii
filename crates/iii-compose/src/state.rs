@@ -122,6 +122,10 @@ pub struct ChildRecord {
     /// unless another live compose owns it.
     #[serde(skip)]
     pub started: Option<Box<crate::config::Container>>,
+    /// An edit of it did not start, so it runs as it was before: the next add or update starts
+    /// what the file says now.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub update_pending: bool,
 }
 
 /// iii fx: [`ChildRecord::last_sealed_run`], or `None` when the stored value does not read, as
@@ -157,6 +161,7 @@ impl ChildRecord {
             last_sealed_run: None,
             ceiling: None,
             started: None,
+            update_pending: false,
         }
     }
 
@@ -180,6 +185,7 @@ impl ChildRecord {
                 last_sealed_run: Some(run.run().clone()),
                 ceiling: None,
                 started: None,
+                update_pending: false,
             },
         }
     }
@@ -519,6 +525,7 @@ mod reconcile_tests {
             last_sealed_run: None,
             ceiling: None,
             started: None,
+            update_pending: false,
         };
         assert_eq!(reconcile(&never_ran), Reconciliation::Stopped);
         // A restart that failed reuses the stopped record, dead pid and all.
@@ -627,6 +634,7 @@ mod reconcile_tests {
             last_sealed_run: None,
             ceiling: None,
             started: None,
+            update_pending: false,
         };
         let text = serde_json::to_string(&record).unwrap();
         assert_eq!(serde_json::from_str::<ChildRecord>(&text).unwrap(), record);

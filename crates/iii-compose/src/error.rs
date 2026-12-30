@@ -83,6 +83,76 @@ pub enum ComposeError {
     #[error("--frozen requires --up")]
     FrozenRequiresUp,
 
+    #[error("--take-over requires --up")]
+    TakeOverRequiresUp,
+
+    #[error("--leave-running requires --take-over")]
+    LeaveRunningRequiresTakeOver,
+
+    #[error(
+        "--take-over needs an engine neither copy runs: this compose file starts its own \
+         (`engine:`), so pass --engine <URL> or set III_URL to the one the running copy uses"
+    )]
+    TakeOverNeedsEngine,
+
+    #[error(
+        "lost the engine before anything was taken over: what was started for it is stopped, and \
+         the running copy keeps the project"
+    )]
+    TakeOverEngineLost,
+
+    #[error(
+        "{containers} already run in namespace '{namespace}', but no compose daemon of namespace \
+         '{daemon_namespace}' was running to take over{others}: nothing was taken over. `-n` \
+         names a daemon's namespace and its project's together, so a take-over needs the running \
+         daemon to answer in '{namespace}': stop the running copy, then start this one"
+    )]
+    TakeOverNoDaemon {
+        containers: String,
+        namespace: String,
+        daemon_namespace: String,
+        others: String,
+    },
+
+    #[error(
+        "function '{function}' is served by worker '{from}' in the running copy and by '{to}' in \
+         this one, and a take-over moves a worker's functions with its name only: nothing was \
+         taken over. Stop the running copy, then start this one"
+    )]
+    FunctionChangesWorker {
+        function: String,
+        from: String,
+        to: String,
+    },
+
+    #[error(
+        "nothing was taken over: the running copy did not say what it runs (compose::list), so \
+         there is no telling which functions change worker: {message}"
+    )]
+    TakeOverUnchecked { message: String },
+
+    #[error(
+        "container '{container}': the engine does not let this copy replace the worker that \
+         runs: {message}. Give both copies the same credentials, or stop the running copy and \
+         start this one without --take-over"
+    )]
+    TakeOverForbidden { container: String, message: String },
+
+    /// iii fx: with a replacement that fails, or with `--leave-running`, the running worker would
+    /// go on with its own.
+    #[error(
+        "container '{container}': the worker that runs has other fx.tiers or another trust than \
+         this file gives it. Make the change in the running copy first, or stop that copy and \
+         start this one without --take-over"
+    )]
+    TakeOverFxChanged { container: String },
+
+    #[error(
+        "the take-over is incomplete: {containers} did not move to this copy, so check them \
+         before you stop the other one"
+    )]
+    TakeOverIncomplete { containers: String },
+
     #[error("`iii compose build` cannot be combined with daemon options")]
     BuildConflictsWithServeOptions,
 
@@ -675,6 +745,12 @@ pub enum ComposeError {
     ReadinessTimeout { container: String, seconds: u64 },
 
     #[error(
+        "the engine closed the replacement of container '{container}' before it took over: restart \
+         it again"
+    )]
+    HandoverNotOpen { container: String },
+
+    #[error(
         "container '{container}' never registered, but worker '{registered_as}' appeared in \
          '{namespace}' while it was starting: a worker that names itself ignores \
          III_WORKER_NAME, so the container has to carry that same name"
@@ -961,6 +1037,16 @@ impl ComposeError {
             Self::InvalidManagedEngineUrl => "INVALID_MANAGED_ENGINE_URL",
             Self::FileRequiresUp => "FILE_REQUIRES_UP",
             Self::FrozenRequiresUp => "FROZEN_REQUIRES_UP",
+            Self::TakeOverRequiresUp => "TAKE_OVER_REQUIRES_UP",
+            Self::LeaveRunningRequiresTakeOver => "LEAVE_RUNNING_REQUIRES_TAKE_OVER",
+            Self::TakeOverNeedsEngine => "TAKE_OVER_NEEDS_ENGINE",
+            Self::TakeOverEngineLost => "TAKE_OVER_ENGINE_LOST",
+            Self::TakeOverUnchecked { .. } => "TAKE_OVER_UNCHECKED",
+            Self::TakeOverForbidden { .. } => "TAKE_OVER_FORBIDDEN",
+            Self::TakeOverFxChanged { .. } => "TAKE_OVER_FX_CHANGED",
+            Self::TakeOverNoDaemon { .. } => "TAKE_OVER_NO_DAEMON",
+            Self::FunctionChangesWorker { .. } => "FUNCTION_CHANGES_WORKER",
+            Self::TakeOverIncomplete { .. } => "TAKE_OVER_INCOMPLETE",
             Self::BuildConflictsWithServeOptions => "BUILD_CONFLICTS_WITH_SERVE_OPTIONS",
             Self::EngineSectionRequiresManagedStart { .. } => {
                 "ENGINE_SECTION_REQUIRES_MANAGED_START"
@@ -1041,6 +1127,7 @@ impl ComposeError {
             Self::EngineReadinessTimeout { .. } => "ENGINE_STARTUP_TIMEOUT",
             Self::FunctionsInWrongNamespace { .. } => "FUNCTIONS_IN_WRONG_NAMESPACE",
             Self::ReadinessTimeout { .. } => "STARTUP_TIMEOUT",
+            Self::HandoverNotOpen { .. } => "HANDOVER_NOT_OPEN",
             Self::WorkerIgnoredNamespace { .. } => "WORKER_IGNORED_NAMESPACE",
             Self::FxTiersNotApplied { .. } => crate::fx::trust::TIERS_NOT_APPLIED,
             Self::WorkerNameMismatch { .. } => "WORKER_NAME_MISMATCH",

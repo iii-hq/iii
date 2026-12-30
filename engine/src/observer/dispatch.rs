@@ -1508,13 +1508,16 @@ impl ObserverRegistry {
         }
     }
 
-    /// Whether `connection` hosts `(namespace, function_id)` now.
+    /// Whether `connection` hosts `(namespace, function_id)` now, or did when
+    /// the worker that hosts it now replaced it: it answers for the calls it
+    /// was running then ([`Self::hand_over`]).
     fn hosts(&self, connection: Uuid, namespace: &str, function_id: &str) -> bool {
-        self.deps.get().is_some_and(|deps| {
+        let owner = self.deps.get().and_then(|deps| {
             deps.function_owners
                 .get(&(namespace, function_id) as &dyn crate::function::FunctionKey)
-                .is_some_and(|owner| owner.0 == connection)
-        })
+                .map(|owner| owner.0)
+        });
+        owner.is_some_and(|owner| self.calls_its_own(connection, owner, namespace, function_id))
     }
 
     /// The observers a host's match hook named for a call of `(namespace,
@@ -1777,28 +1780,45 @@ impl ObserverRegistry {
             && Self::checks_activations(deps, observer)
         {
             let (namespace, target) = &*observer.target;
-            let Some((handler, encoded)) = deps.functions.get_handlers(namespace, target) else {
-                count_failure(observer, failure_reasons::TARGET_UNAVAILABLE);
-                return false;
-            };
-            let observing = observer.observing();
-            let through_middleware = Self::through_middleware(
-                deps,
-                &observer.target,
-                &handler,
-                (observing.connection, observing.session.as_deref()),
-            );
-            if let Err(error) = self.check_fx_activation(
-                deps,
-                observer,
-                &completed.source,
-                &handler,
-                through_middleware,
-                &mut |plan| {
-                    let id = fx_activation_id.get_or_insert_with(|| super::new_uuid().to_string());
-                    project_fx(observer, completed, id, encoded.is_some(), plan)
-                },
-            ) {
+            loop {
+                let Some((handler, encoded)) = deps.functions.get_handlers(namespace, target)
+                else {
+                    count_failure(observer, failure_reasons::TARGET_UNAVAILABLE);
+                    return false;
+                };
+                let observing = observer.observing();
+                let through_middleware = Self::through_middleware(
+                    deps,
+                    &observer.target,
+                    &handler,
+                    (observing.connection, observing.session.as_deref()),
+                );
+                let Err(error) = self.check_fx_activation(
+                    deps,
+                    observer,
+                    &completed.source,
+                    &handler,
+                    through_middleware,
+                    &mut |plan| {
+                        let id =
+                            fx_activation_id.get_or_insert_with(|| super::new_uuid().to_string());
+                        let observer_id = observer.id_for_worker();
+                        project_fx(
+                            observer,
+                            &observer_id,
+                            completed,
+                            id,
+                            encoded.is_some(),
+                            plan,
+                        )
+                    },
+                ) else {
+                    break;
+                };
+                // Registered again since the lookup: the new one decides.
+                if deps.functions.moved_from(namespace, target, &handler) {
+                    continue;
+                }
                 tracing::debug!(observer_id = %observer.id, reason = %error.message, "activation denied by FX policy");
                 count_failure(observer, failure_reasons::FX_DENIED);
                 return false;
@@ -1893,48 +1913,84 @@ impl ObserverRegistry {
             return;
         };
         let (target_namespace, target_function) = &*observer.target;
-        let Some((handler, encoded_handler)) = deps
-            .functions
-            .get_handlers(target_namespace, target_function)
-        else {
-            count_failure(observer, failure_reasons::TARGET_UNAVAILABLE);
-            return;
-        };
         // One read: a `Reattach` between two would pair one connection with another's session.
         let observing = observer.observing();
-        let middleware = match self.middleware_for(deps, observer, &observing) {
-            Ok(middleware) => middleware,
-            Err(error) => {
-                count_failure(observer, failure_reason(&error));
-                return;
-            }
-        };
+        // Read once: the worker may take the observer over under another id.
+        let observer_id = observer.id_for_worker();
         let activation_id = pending
             .fx_activation_id
             .clone()
             .unwrap_or_else(|| super::new_uuid().to_string());
-        let fx_path = match self.check_fx_activation(
-            deps,
-            observer,
-            &pending.event.source,
-            &handler,
-            middleware.is_some(),
-            &mut |plan| {
-                project_fx(
-                    observer,
-                    &pending.event,
-                    &activation_id,
-                    encoded_handler.is_some(),
-                    plan,
-                )
-            },
-        ) {
-            Ok(path) => path,
-            Err(error) => {
-                tracing::debug!(observer_id = %observer.id, reason = %error.message, "activation denied by FX policy");
-                count_failure(observer, failure_reasons::FX_DENIED);
-                return;
+        let mut waited = false;
+        let (handler, encoded_handler, middleware, fx_path) = loop {
+            let unacknowledged = || self.unacknowledged_target(deps, observer, false);
+            if !waited && let Some(acknowledged) = unacknowledged() {
+                waited = true;
+                acknowledged.await;
             }
+            let Some((handler, encoded_handler)) = deps
+                .functions
+                .get_handlers(target_namespace, target_function)
+            else {
+                count_failure(observer, failure_reasons::TARGET_UNAVAILABLE);
+                return;
+            };
+            let middleware = match self.middleware_for(deps, observer, &observing) {
+                Ok(middleware) => middleware,
+                Err(error) => {
+                    count_failure(observer, failure_reason(&error));
+                    return;
+                }
+            };
+            let error = match self.check_fx_activation(
+                deps,
+                observer,
+                &pending.event.source,
+                &handler,
+                middleware.is_some(),
+                &mut |plan| {
+                    project_fx(
+                        observer,
+                        &observer_id,
+                        &pending.event,
+                        &activation_id,
+                        encoded_handler.is_some(),
+                        plan,
+                    )
+                },
+            ) {
+                Ok(path) => {
+                    // As in `RouteCheck::enter`: the check is for the handler that is there after.
+                    let refused = self.route(target_namespace, target_function, None).err();
+                    if self.any_hosted_privately()
+                        && deps
+                            .functions
+                            .moved_from(target_namespace, target_function, &handler)
+                    {
+                        continue;
+                    }
+                    if let Some(error) = refused {
+                        count_failure(observer, failure_reason(&error));
+                        return;
+                    }
+                    // The target moved during the check.
+                    if !waited && unacknowledged().is_some() {
+                        continue;
+                    }
+                    break (handler, encoded_handler, middleware, path);
+                }
+                Err(error) => error,
+            };
+            // Registered again since the lookup: the new one decides, and gets the event.
+            if deps
+                .functions
+                .moved_from(target_namespace, target_function, &handler)
+            {
+                continue;
+            }
+            tracing::debug!(observer_id = %observer.id, reason = %error.message, "activation denied by FX policy");
+            count_failure(observer, failure_reasons::FX_DENIED);
+            return;
         };
         // Nothing gets the activation of a target that is private by now.
         let routed = |refused: Option<&ErrorBody>| {
@@ -1979,7 +2035,7 @@ impl ObserverRegistry {
         // is the last holder.
         let (called, dispatch, fx_path, session) = match (&middleware, encoded_handler) {
             (Some(middleware), _) => {
-                let mut payload = project_owned(observer, &mut event, &activation_id);
+                let mut payload = project_owned(observer, &observer_id, &mut event, &activation_id);
                 if observer.deliver == Deliver::Payload {
                     describe_streams(&mut payload);
                 }
@@ -2002,7 +2058,7 @@ impl ObserverRegistry {
                 let dispatch = Dispatch::Encoded {
                     handler: encoded,
                     registration: handler,
-                    body: project_encoded(observer, &event, &activation_id),
+                    body: project_encoded(observer, &observer_id, &event, &activation_id),
                 };
                 let session = observing.session.clone();
                 (&*observer.target, dispatch, fx_path, session)
@@ -2010,7 +2066,7 @@ impl ObserverRegistry {
             (None, None) => {
                 let dispatch = Dispatch::Value {
                     handler,
-                    body: project_owned(observer, &mut event, &activation_id),
+                    body: project_owned(observer, &observer_id, &mut event, &activation_id),
                 };
                 let session = observing.session.clone();
                 (&*observer.target, dispatch, fx_path, session)
@@ -2031,7 +2087,7 @@ impl ObserverRegistry {
             },
             event.depth.saturating_add(1),
             Activation {
-                observer_id: observer.id.clone(),
+                observer_id,
                 activation_id: Some(activation_id),
             },
         );
@@ -2301,13 +2357,13 @@ impl ObserverRegistry {
                 .into_iter()
                 .filter(|id| seen.insert(id.clone()))
                 .collect();
-            if self.owner_of(&key).map(|owner| owner.connection) != Some(connection) {
+            if !self.hosts(connection, &key.0, &key.1) {
                 self.drop_matched(&key, &matched, observe_codes::REPORTER_NOT_OWNER);
                 continue;
             }
             // The protocol authenticates the reporting socket. Match it to FX
-            // publication evidence as well: an owner handoff cannot relabel this event.
-            let source = self.current_source(&key).for_worker(connection);
+            // publication evidence as well: another worker's function cannot relabel this event.
+            let source = self.source_run_by(&key, connection);
             let parsed = Uuid::parse_str(&invocation_id).ok();
             let routed = parsed.is_some_and(|id| {
                 answered.contains(&id)
@@ -2500,6 +2556,13 @@ impl ObserverRegistry {
         parent: Option<FxPath>,
     ) -> Result<Option<Value>, ErrorBody> {
         call.data = unstamped(call.data);
+        if let Some(deps) = self.deps.get()
+            && let Some(observer) = self.get(&call.activation.observer_id)
+            && let Some(acknowledged) =
+                self.unacknowledged_target(deps, &observer, parent.is_some())
+        {
+            acknowledged.await;
+        }
         let admitted = self
             .check_observer_call(worker.id, &call)
             .and_then(|observer| {
@@ -2547,12 +2610,6 @@ impl ObserverRegistry {
             .await
     }
 
-    /// Whether `connection` hosts the function that `observer` observes.
-    fn hosts_source(&self, connection: Uuid, observer: &Observer) -> bool {
-        self.owner_of(&observer.function)
-            .is_some_and(|owner| owner.connection == connection)
-    }
-
     /// The checks before policy: the observer exists, `worker` hosts its
     /// function and it is active. A refused fire-and-forget call counts a
     /// drop under the refusal's code: in the observer's counters, or, for
@@ -2579,7 +2636,7 @@ impl ObserverRegistry {
                 format!("no observer `{observer_id}`"),
             );
         };
-        if !self.hosts_source(worker, &observer) {
+        if !self.hosts(worker, &observer.function.0, &observer.function.1) {
             return refuse(
                 Some(&observer),
                 observe_codes::NOT_FUNCTION_OWNER,
@@ -2735,7 +2792,7 @@ impl ObserverRegistry {
             call.caller,
             depth.saturating_add(1),
             Activation {
-                observer_id: observer.id.clone(),
+                observer_id: observer.id_for_worker(),
                 activation_id: Some(Uuid::new_v4().to_string()),
             },
         );
@@ -3225,7 +3282,13 @@ impl Payload {
 /// stays whole.
 #[cfg(test)]
 fn project(observer: &Observer, completed: &Completed, activation_id: &str) -> Value {
-    payload(observer, completed, activation_id, None)
+    payload(
+        observer,
+        &observer.id_for_worker(),
+        completed,
+        activation_id,
+        None,
+    )
 }
 
 /// The target's first argument for the activation holding `completed`.
@@ -3235,11 +3298,12 @@ fn project(observer: &Observer, completed: &Completed, activation_id: &str) -> V
 /// field.
 fn project_owned(
     observer: &Observer,
+    observer_id: &str,
     completed: &mut Arc<Completed>,
     activation_id: &str,
 ) -> Value {
     let taken = Arc::get_mut(completed).map(Taken::from);
-    payload(observer, completed, activation_id, taken)
+    payload(observer, observer_id, completed, activation_id, taken)
 }
 
 /// The payload (the top-level fields plus what the observer captures that
@@ -3250,12 +3314,14 @@ fn project_owned(
 /// v0.25 did.
 fn payload(
     observer: &Observer,
+    observer_id: &str,
     completed: &Completed,
     activation_id: &str,
     mut taken: Option<Taken>,
 ) -> Value {
     build_payload(
         observer,
+        observer_id,
         completed,
         activation_id,
         |part| match &mut taken {
@@ -3267,6 +3333,7 @@ fn payload(
 
 fn build_payload(
     observer: &Observer,
+    observer_id: &str,
     completed: &Completed,
     activation_id: &str,
     mut part: impl FnMut(Part) -> Option<Value>,
@@ -3278,6 +3345,7 @@ fn build_payload(
     }
     build_envelope(
         observer,
+        observer_id,
         completed,
         activation_id,
         |_| true,
@@ -3287,6 +3355,7 @@ fn build_payload(
 
 fn build_envelope(
     observer: &Observer,
+    observer_id: &str,
     completed: &Completed,
     activation_id: &str,
     include: impl Fn(&str) -> bool,
@@ -3299,7 +3368,7 @@ fn build_envelope(
             envelope.insert(key.into(), value());
         }
     };
-    field("observer_id", &|| observer.id.clone().into());
+    field("observer_id", &|| observer_id.into());
     field("activation_id", &|| activation_id.into());
     field("function_id", &|| completed.function.1.clone().into());
     field("namespace", &|| completed.function.0.clone().into());
@@ -3343,6 +3412,7 @@ fn build_envelope(
 /// checks; neither the projected values nor a policy decision are retained.
 fn project_fx(
     observer: &Observer,
+    observer_id: &str,
     event: &Completed,
     id: &str,
     encoded: bool,
@@ -3356,7 +3426,7 @@ fn project_fx(
     // envelope field before cloning it (in particular a reported invocation ID).
     if matches!(observer.deliver, Deliver::Payload) {
         for (key, len) in [
-            ("observer_id", observer.id.len()),
+            ("observer_id", observer_id.len()),
             ("activation_id", id.len()),
             ("function_id", event.function.1.len()),
             ("namespace", event.function.0.len()),
@@ -3387,6 +3457,7 @@ fn project_fx(
         Deliver::Output => part(Part::Output, plan, 0).unwrap_or(Value::Null),
         Deliver::Payload => build_envelope(
             observer,
+            observer_id,
             event,
             id,
             |key| plan.property(key).is_some(),
@@ -3452,7 +3523,12 @@ type EncodedReader = fn(&Completed) -> Option<Arc<str>>;
 /// [`payload`] as JSON text, for a target a worker connection hosts: the
 /// same value, with the event's payloads encoded once and shared by its
 /// activations instead of copied into each.
-fn project_encoded(observer: &Observer, completed: &Completed, activation_id: &str) -> EncodedJson {
+fn project_encoded(
+    observer: &Observer,
+    observer_id: &str,
+    completed: &Completed,
+    activation_id: &str,
+) -> EncodedJson {
     let shipped = |text: Option<Arc<str>>| match text {
         Some(text) => EncodedJson::shared(text),
         None => EncodedJson::of(&Value::Null),
@@ -3464,7 +3540,7 @@ fn project_encoded(observer: &Observer, completed: &Completed, activation_id: &s
     }
     let capture = observer.capture;
     let mut envelope = ObjectWriter::new();
-    envelope.field("observer_id", &observer.id);
+    envelope.field("observer_id", &observer_id);
     envelope.field("activation_id", &activation_id);
     envelope.field("function_id", &completed.function.1);
     envelope.field("namespace", &completed.function.0);
@@ -5425,6 +5501,7 @@ mod tests {
                     function_available: true,
                     target_available: true,
                     owner_acked: true,
+                    ack_kept: false,
                     returning: false,
                     announced: None,
                     rejected_by_owner: false,
@@ -5530,7 +5607,12 @@ mod tests {
                 for capture in [CaptureSet::DEFAULT, every, none] {
                     let observer = observer(deliver, capture);
                     let mut text = String::new();
-                    let encoded = super::project_encoded(&observer, completed, "a-1");
+                    let encoded = super::project_encoded(
+                        &observer,
+                        &observer.id_for_worker(),
+                        completed,
+                        "a-1",
+                    );
                     encoded.write_to(&mut text);
                     assert_eq!(text.len(), encoded.len());
                     assert_eq!(
@@ -6312,7 +6394,8 @@ mod tests {
 
         for event in [&echoed, &plain] {
             let mut sent = String::new();
-            super::project_encoded(&observer, event, "a-1").write_to(&mut sent);
+            super::project_encoded(&observer, &observer.id_for_worker(), event, "a-1")
+                .write_to(&mut sent);
             assert_eq!(
                 serde_json::from_str::<Value>(&sent).unwrap(),
                 super::project(&observer, event, "a-1")

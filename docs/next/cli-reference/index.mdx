@@ -218,6 +218,9 @@ iii compose <COMMAND>
 | `-n, --namespace <NS>` | Namespace this daemon answers `compose::*` in and applies to every project it loads. Several daemons attach to one engine; this is what tells them apart |
 | `--up` | Serve with one project brought up first, starting its declared engine unless `--engine` or `III_URL` selects an existing one |
 | `--frozen` | Require the selected compose file's lock to match and use only its exact package resolutions. Missing cache artifacts are downloaded from the URLs in the lock |
+| `--take-over` | Start beside a running copy of this project on the same engine (another directory, machine or pod) and take its workers over without a gap. Nothing moves until every required one is ready. Once names are moving there is no way back. The running copy is asked to stop what was replaced. With nothing running, a plain `--up` |
+| `--leave-running <CONTAINER>` | With `--take-over`: replace this container but do not stop it in the running copy, which goes on running it until that copy is stopped. For one that something outside still sends requests to. May be repeated |
+| `--config-function <FUNCTION_ID>` | Call this function (in the `default` namespace) with `{id, value}` before writing a worker's configuration, and write the `value` it answers. For a host that runs the project and sets some of it itself, such as the address a worker listens on |
 | `-f, --file <PATH>` | The compose file. Only valid with `--up`. Defaults to `./worker-compose.yaml`, the same fallback `compose::up` uses when a call names no file |
 
 #### `iii compose build`

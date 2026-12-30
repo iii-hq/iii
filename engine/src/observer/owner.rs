@@ -950,6 +950,28 @@ impl ObserverRegistry {
     /// sees them, and after the registration claimed the function, so a
     /// private function's host is known.
     pub fn set_options(&self, namespace: &str, function_id: &str, options: FunctionOptions) {
+        let private = options.private;
+        self.announce_options(namespace, function_id, options);
+        if !private {
+            self.open_callers(namespace, function_id);
+        }
+    }
+
+    /// Anyone may call the function from now on. Called once its public
+    /// registration is the one a call finds.
+    pub(crate) fn open_callers(&self, namespace: &str, function_id: &str) {
+        self.set_callers(&(namespace.to_string(), function_id.to_string()), false);
+    }
+
+    /// [`Self::set_options`], but a private function that gets public stays
+    /// closed until [`Self::open_callers`]: a call still finds the handler
+    /// that the registration replaces.
+    pub(crate) fn announce_options(
+        &self,
+        namespace: &str,
+        function_id: &str,
+        options: FunctionOptions,
+    ) {
         let key = (namespace.to_string(), function_id.to_string());
         let private = options.private;
         let plan = options
@@ -973,7 +995,9 @@ impl ObserverRegistry {
                 *entry.args_plan.write() = plan.map(Arc::new);
             });
         }
-        self.set_callers(&key, private);
+        if private {
+            self.set_callers(&key, true);
+        }
     }
 
     /// The options `(namespace, function_id)` is registered with now.
@@ -1033,7 +1057,10 @@ impl ObserverRegistry {
                 .get()
                 .and_then(|deps| deps.function_owners.get(key).map(|owner| owner.0))
             {
-                Some(host) => Callers::Host(host),
+                Some(host) => {
+                    self.hosted_privately.store(true, Ordering::Release);
+                    Callers::Host(host)
+                }
                 None => Callers::Nobody,
             }
         } else {
@@ -1157,10 +1184,20 @@ impl ObserverRegistry {
         };
         match routed.callers {
             Callers::Anyone => {}
-            Callers::Host(host) if Some(host) == caller => {}
+            Callers::Host(host)
+                if caller.is_some_and(|caller| {
+                    self.calls_its_own(caller, host, namespace, function_id)
+                }) => {}
             Callers::Host(_) | Callers::Nobody => return Err(private_refusal(function_id)),
         }
         Ok(routed.active.load_full())
+    }
+
+    /// Whether a connection hosted a private function, now or before: until
+    /// then no handler is one that others may not call.
+    #[inline]
+    pub(crate) fn any_hosted_privately(&self) -> bool {
+        self.hosted_privately.load(Ordering::Acquire)
     }
 
     /// Whether `connection` hosts `(namespace, function_id)` as a private
@@ -1175,7 +1212,12 @@ impl ObserverRegistry {
                 .routed
                 .load(key)
                 .get(key)
-                .is_some_and(|routed| routed.callers == Callers::Host(connection))
+                .is_some_and(|routed| match routed.callers {
+                    Callers::Host(host) => {
+                        self.calls_its_own(connection, host, namespace, function_id)
+                    }
+                    Callers::Anyone | Callers::Nobody => false,
+                })
     }
 
     /// `FORBIDDEN` when `target` is private: only its host invokes it, so
@@ -1646,6 +1688,12 @@ impl ObserverRegistry {
             // Only a registration reads `function_owners`: a release calls
             // this while holding the function's shard.
             let acked = registered && self.acked_by_default(&key);
+            // The worker that replaces the function's host acks its observers
+            // too, and they stay active meanwhile.
+            let handed_over = registered
+                && self
+                    .owner_of(&key)
+                    .is_some_and(|owner| self.successors.contains_key(&owner.connection));
             {
                 let mut sync = entry.sync.write();
                 sync.announced_to = None;
@@ -1664,8 +1712,9 @@ impl ObserverRegistry {
                 }
                 // The function's set is rebuilt once for all of them below.
                 let update = |flags: &mut super::lifecycle::Flags| {
+                    let kept = handed_over && flags.function_available && flags.owner_acked;
                     flags.function_available = registered;
-                    flags.owner_acked = acked;
+                    flags.owner_acked = acked || kept;
                     flags.announced = None;
                     flags.rejected_by_owner = false;
                 };
@@ -1965,8 +2014,9 @@ impl ObserverRegistry {
                     })
                 })
                 .collect();
+            let keeping_acks = self.successors.contains_key(&worker.id);
             for observer in &observers {
-                self.announce(observer, worker.id, revision);
+                self.announce(observer, worker.id, revision, keeping_acks);
             }
             // Late feature catch-up can race a same-owner replacement. Do
             // not sample permission before taking the announcement lock,
@@ -2020,12 +2070,21 @@ impl ObserverRegistry {
 
     /// Records that `owner` is being told about `observer` at `revision` (the
     /// caller holds the function's `sync` and sends the message): the
-    /// observer waits for the ack of this announcement.
-    fn announce(self: &Arc<Self>, observer: &Arc<Observer>, owner: Uuid, revision: u64) {
+    /// observer waits for the ack of this announcement. With `keeping_ack`,
+    /// one that the owner before acked is active meanwhile, until the ack
+    /// times out as any other does.
+    fn announce(
+        self: &Arc<Self>,
+        observer: &Arc<Observer>,
+        owner: Uuid,
+        revision: u64,
+        keeping_ack: bool,
+    ) {
         let generation = self.announcements.fetch_add(1, Ordering::Relaxed) + 1;
         // Nothing to dispose here: clearing the ack only gates `active`.
         self.update(observer, |flags| {
-            flags.owner_acked = false;
+            flags.owner_acked &= keeping_ack;
+            flags.ack_kept = flags.owner_acked;
             flags.returning = false;
             flags.rejected_by_owner = false;
             flags.announced = Some(Announcement {
@@ -2071,6 +2130,7 @@ impl ObserverRegistry {
             None => self.update(&observer, |flags| {
                 if answers(flags) && flags.failed.is_none() {
                     flags.owner_acked = true;
+                    flags.ack_kept = false;
                     applied = true;
                 }
             }),
@@ -2081,7 +2141,7 @@ impl ObserverRegistry {
                         // An owner that rejects an observer it never acked did
                         // not add it, so it hears no `observerremoved`; a late
                         // rejection of an acked one does.
-                        flags.rejected_by_owner = !flags.owner_acked;
+                        flags.rejected_by_owner = !flags.owner_acked || flags.ack_kept;
                         flags.failed = Some(Arc::new(error));
                         applied = true;
                     }
@@ -2282,7 +2342,7 @@ impl ObserverRegistry {
     ) {
         sync.revision += 1;
         let revision = sync.revision;
-        self.announce(observer, owner, revision);
+        self.announce(observer, owner, revision, false);
         self.notify(
             owner,
             Message::ObserverAdded {
@@ -2405,7 +2465,7 @@ impl ObserverRegistry {
             flags
                 .announced
                 .is_some_and(|announced| announced.generation == generation)
-                && !flags.owner_acked
+                && flags.awaits_ack()
                 && flags.failed.is_none()
                 && flags.disposed.is_none()
         };
@@ -2802,6 +2862,24 @@ mod tests {
         assert_eq!(needs(&engine), read.union(delivered));
     }
 
+    /// The end of a connection's observing leaves alone an observer that its
+    /// replacement took over after the list of them was read.
+    #[tokio::test]
+    async fn only_the_worker_observing_now_suspends_an_observer() {
+        use super::super::events::test_support;
+        let engine = std::sync::Arc::new(crate::engine::Engine::new());
+        let _source = test_support::capture(&engine, "test::src");
+        let _target = test_support::capture(&engine, "test::dst");
+        let _socket = test_support::observe(&engine, "obs", "test::src", "test::dst", None).await;
+        let registry = engine.observers.clone();
+        let observer = registry.get("obs").unwrap();
+
+        assert!(registry.suspend(&observer, Uuid::new_v4()).is_none());
+        assert!(observer.flags().observing_connected);
+        registry.suspend(&observer, observer.observing_connection());
+        assert!(!observer.flags().observing_connected);
+    }
+
     /// An ack timeout fires for the announcement it was armed for only: a
     /// re-announcement in between makes the first one's timer a no-op.
     #[tokio::test]
@@ -2816,9 +2894,9 @@ mod tests {
         let owner = Uuid::new_v4();
         let generation = |o: &Observer| o.flags().announced.unwrap().generation;
 
-        registry.announce(&observer, owner, 1);
+        registry.announce(&observer, owner, 1, false);
         let first = generation(&observer);
-        registry.announce(&observer, owner, 2);
+        registry.announce(&observer, owner, 2, false);
         let second = generation(&observer);
         assert_ne!(first, second);
 

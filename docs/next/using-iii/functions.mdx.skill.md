@@ -504,6 +504,7 @@ response schemas are in the
 | `engine::workers::list`      | List every connected worker with its metrics. Pass `{ worker_id: "<uuid>" }` to look one up.                                                                       |
 | `engine::channels::create`   | Allocate a pipe and return its writer and reader refs. The SDK calls it for each [stream](../creating-workers/streaming) in a call, and for `iii.pipe()`.          |
 | `engine::workers::register`  | Publish the calling worker's metadata (runtime, version, OS, PID, optional `namespace`, optional `description`). The SDK calls this automatically on connect.      |
+| `engine::workers::handover`  | Replace a connected worker with one started beside it, without a gap. Compose calls it for [`order: start-first`](./compose#restarting-a-worker-without-a-gap).    |
 | `engine::observers::list`    | List observers. Pass `{ function_id, namespace, worker }` to narrow the list. See [Inspect observers](./observers#inspect-observers).                              |
 | `engine::observers::get`     | Read one observer by `{ id }`.                                                                                                                                     |
 | `engine::observers::dispose` | Remove an observer by `{ id }`. Only its observing worker, or a caller without RBAC restrictions, may do it.                                                       |

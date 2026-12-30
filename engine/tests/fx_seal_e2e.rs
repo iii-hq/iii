@@ -978,6 +978,113 @@ async fn a_breach_is_listed_survives_a_restart_and_the_operator_clears_it() {
     control.shutdown_async().await;
 }
 
+const HANDOVER: &str = "engine::workers::handover";
+
+fn serves_total(sdk: &iii_sdk::IIIClient) {
+    sdk.register_function(
+        "orders::total",
+        RegisterFunction::new_async(|_: Value| async move { Ok(json!(42)) }),
+    );
+}
+
+/// A sealed run ends before another worker has its name, and never takes over from a worker that
+/// is connected. A breach is of the name: the worker that takes it over has the breach too.
+#[tokio::test]
+async fn a_sealed_run_has_no_part_in_a_handover_and_its_breach_stays() {
+    use iii_fx_policy::EarnedGrade;
+
+    let engine = SealedEngine::start().await;
+    let control = trusted(&engine.main, "compose");
+    let mut start = Start::new("orders", "orders");
+    start.arm(&control, None).await.unwrap();
+    let sealed = guest(&engine.sealed_url(), "orders", "orders", &start.token);
+    serves_total(&sealed);
+    let run = engine.owner_of("orders", "orders::total").await;
+    start.ready(&control).await.unwrap();
+    let open = json!({"action": "open", "name": "orders", "namespace": "orders"});
+    let refused = call(&control, HANDOVER, open.clone()).await.unwrap_err();
+    assert_eq!(code(refused), "HANDOVER_SEALED");
+    assert!(engine.engine().live_seal(&run).is_some());
+    start
+        .page(&control, &[("203.0.113.9", 443)], 0, false)
+        .await
+        .unwrap();
+    start.revoke(&control, "stop").await.unwrap();
+    sealed.shutdown_async().await;
+
+    let running = plain(&engine.main, "orders", "orders");
+    serves_total(&running);
+    let old = engine.next_owner_of("orders", "orders::total", run).await;
+    let handover = call(&control, HANDOVER, open).await.unwrap();
+    assert_eq!(handover["worker_id"], old.to_string());
+
+    // The first newcomer under the name is a sealed run: not the replacement.
+    let start = Start::new("orders", "orders");
+    start.arm(&control, None).await.unwrap();
+    let sealed = guest(&engine.sealed_url(), "orders", "orders", &start.token);
+    serves_total(&sealed);
+    let mut complete = json!({
+        "action": "complete", "handover_id": handover["handover_id"],
+        "timeout_ms": 500, "drain_timeout_ms": 0,
+    });
+    let nobody = call(&control, HANDOVER, complete.clone()).await;
+    assert_eq!(code(nobody.unwrap_err()), "HANDOVER_TIMEOUT");
+    sealed.shutdown_async().await;
+    start.revoke(&control, "stop").await.unwrap();
+
+    let next = plain(&engine.main, "orders", "orders");
+    serves_total(&next);
+    complete["timeout_ms"] = json!(4_000);
+    let done = call(&control, HANDOVER, complete).await.unwrap();
+    assert_eq!(done["previous_worker_id"], old.to_string());
+    let new = engine.next_owner_of("orders", "orders::total", old).await;
+    assert_eq!(done["worker_id"], new.to_string());
+    let ceiling = || engine.engine().effective_ceiling(&new);
+    assert_eq!(ceiling(), EarnedGrade::Unknown);
+    let clear = json!({"namespace": "orders", "worker": "orders"});
+    call(&control, "engine::fx::clear-breach", clear)
+        .await
+        .unwrap();
+    assert_eq!(ceiling(), EarnedGrade::Confirmed);
+    for sdk in [running, next, control] {
+        sdk.shutdown_async().await;
+    }
+}
+
+/// A supervisor renews a handover with its token. When a sealed run got the name meanwhile, that
+/// is refused as a first `open` is, and the name does not move.
+#[tokio::test]
+async fn a_handover_is_not_renewed_against_a_sealed_run() {
+    let engine = SealedEngine::start().await;
+    let control = trusted(&engine.main, "compose");
+    let running = plain(&engine.main, "orders", "orders");
+    serves_total(&running);
+    let old = engine.owner_of("orders", "orders::total").await;
+    let open = json!({
+        "action": "open", "name": "orders", "namespace": "orders", "replacement": "next",
+    });
+    let handover = call(&control, HANDOVER, open.clone()).await.unwrap();
+    running.shutdown_async().await;
+
+    let start = Start::new("orders", "orders");
+    start.arm(&control, None).await.unwrap();
+    let sealed = guest(&engine.sealed_url(), "orders", "orders", &start.token);
+    serves_total(&sealed);
+    let run = engine.next_owner_of("orders", "orders::total", old).await;
+    start.ready(&control).await.unwrap();
+    let refused = call(&control, HANDOVER, open).await.unwrap_err();
+    assert_eq!(code(refused), "HANDOVER_SEALED");
+    let complete = json!({
+        "action": "complete", "handover_id": handover["handover_id"],
+        "timeout_ms": 300, "drain_timeout_ms": 0,
+    });
+    assert!(call(&control, HANDOVER, complete).await.is_err());
+    assert!(engine.engine().live_seal(&run).is_some());
+    start.revoke(&control, "stop").await.unwrap();
+    sealed.shutdown_async().await;
+    control.shutdown_async().await;
+}
+
 /// Who the engine does not take as the operator gets the same answer through a queue, where the
 /// call is one of the queue worker.
 #[tokio::test]

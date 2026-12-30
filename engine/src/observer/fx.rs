@@ -226,6 +226,21 @@ impl ObserverRegistry {
             })
     }
 
+    /// The source of a call that `producer` ran: the function's host, or the worker that it
+    /// replaced, which still ends its calls. Both have the same worker name, and a tier opens a
+    /// source by that name.
+    pub(super) fn source_run_by(&self, source: &FnKey, producer: Uuid) -> SourceProvenance {
+        let current = self.current_source(source);
+        match &current {
+            SourceProvenance::Worker(host)
+                if self.calls_its_own(producer, host.owner, &source.0, &source.1) =>
+            {
+                current
+            }
+            _ => SourceProvenance::Unknown,
+        }
+    }
+
     pub(super) fn check_fx_creation(
         &self,
         worker: &WorkerConnection,
@@ -511,6 +526,20 @@ impl ObserverRegistry {
             .ok_or_else(creator_gone)
     }
 
+    /// [`FxGraphs::unacknowledged`] of the target of `observer`.
+    ///
+    /// [`FxGraphs::unacknowledged`]: crate::engine::fx_graph::FxGraphs::unacknowledged
+    pub(super) fn unacknowledged_target(
+        &self,
+        deps: &Deps,
+        observer: &Observer,
+        limited: bool,
+    ) -> Option<futures::future::BoxFuture<'static, ()>> {
+        let limited = limited || !matches!(self.fx_observer_scope(deps, observer), Ok(None));
+        let (namespace, function_id) = &*observer.target;
+        deps.fx.unacknowledged(namespace, function_id, limited)
+    }
+
     fn route_check<'a>(&'a self, deps: &'a Deps, observer: &Observer) -> RouteCheck<'a> {
         RouteCheck {
             functions: &deps.functions,
@@ -617,7 +646,7 @@ impl ObserverRegistry {
         })?;
         // Pin the exact handler before reading the sticky policy bit. A new
         // policy registration must never be selected after an unchecked fast path.
-        let handler = deps
+        let mut handler = deps
             .functions
             .get_handler(&target.0, &target.1)
             .ok_or_else(|| target_not_found(target))?;
@@ -634,8 +663,7 @@ impl ObserverRegistry {
         }
         let scope = self.fx_observer_scope(deps, observer)?;
         if let Some(scope) = &scope {
-            self.current_source(&observer.function)
-                .for_worker(producer)
+            self.source_run_by(&observer.function, producer)
                 .check_read(&observer.function, scope)?;
         }
         let path = FxPath::with_worker(parent, scope.as_deref());
@@ -652,6 +680,8 @@ impl ObserverRegistry {
                 middleware: Some((middleware, input)),
             });
         }
+        let check = self.route_check(deps, observer);
+        check.enter(&target.0, &target.1, &mut handler)?;
         if path.is_none() && !deps.fx.has_policy() {
             return Ok(CheckedObserverRoute {
                 handler,
@@ -660,12 +690,10 @@ impl ObserverRegistry {
                 middleware: None,
             });
         }
-        let check = self.route_check(deps, observer);
-        self.route(&target.0, &target.1, check.caller)?;
-        let path = check.call(
+        let path = check.call_current(
             &target.0,
             &target.1,
-            &handler,
+            &mut handler,
             path.as_ref(),
             RouteInput::Payload(&call.data),
         )?;

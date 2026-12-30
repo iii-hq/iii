@@ -9,6 +9,7 @@ mod enforced;
 mod enqueue_provider;
 mod function_policy;
 mod fx_check;
+mod handover;
 mod mixed_tiers;
 mod restricted_context;
 mod sdk_interop;

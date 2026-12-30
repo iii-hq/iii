@@ -374,6 +374,15 @@ pub struct WorkerSummary {
     pub active_invocations: usize,
     pub isolation: Option<String>,
     pub ip_address: Option<String>,
+    /// A handover gave its name to another worker: it stays only to be stopped.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replaced: bool,
+    /// A handover moved its name to it from another worker.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub took_over: bool,
+    /// Functions it registered and was refused, because another worker serves them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub refused_functions: Vec<ContestedFunction>,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -486,6 +495,117 @@ where
     D: serde::Deserializer<'de>,
 {
     Value::deserialize(deserializer).map(Some)
+}
+
+/// How long a handover waits for its replacement, by default.
+const HANDOVER_TIMEOUT_MS: u64 = 60_000;
+/// How long the previous worker may take to answer the calls it is running, by default.
+const HANDOVER_DRAIN_MS: u64 = 10_000;
+
+fn default_handover_timeout_ms() -> u64 {
+    HANDOVER_TIMEOUT_MS
+}
+
+fn default_handover_drain_ms() -> u64 {
+    HANDOVER_DRAIN_MS
+}
+
+/// The steps of replacing a connected worker with one started beside it.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(tag = "action", rename_all = "lowercase")]
+pub enum WorkerHandoverInput {
+    /// Before the replacement starts: the next worker that registers `name` waits for it instead
+    /// of being refused.
+    Open {
+        /// The worker to replace. It must be connected.
+        name: String,
+        /// Its namespace. Absent means `default`.
+        #[serde(default)]
+        namespace: Option<String>,
+        /// A token of the caller's choosing: the replacement is then the worker that registers
+        /// with `isolation` `handover:<token>` (`III_ISOLATION` in its environment), and no
+        /// other takes the name, even free. Without one it is the first newcomer.
+        #[serde(default)]
+        replacement: Option<String>,
+        /// How long the handover stays open, in milliseconds.
+        #[serde(default = "default_handover_timeout_ms")]
+        timeout_ms: u64,
+    },
+    /// Once it has started: waits until it has queued all it registers, and moves nothing.
+    Ready {
+        /// The id `open` answered.
+        handover_id: String,
+        /// How long to wait for the replacement, in milliseconds.
+        #[serde(default = "default_handover_timeout_ms")]
+        timeout_ms: u64,
+    },
+    /// Once it has started: waits for its registrations, moves the name, the functions and the
+    /// observers to it, and answers when the previous worker finished the calls it was running.
+    Complete {
+        /// The id `open` answered.
+        handover_id: String,
+        /// How long to wait for the replacement, in milliseconds. Past it, nothing moves.
+        #[serde(default = "default_handover_timeout_ms")]
+        timeout_ms: u64,
+        /// How long the previous worker may take to finish, in milliseconds.
+        #[serde(default = "default_handover_drain_ms")]
+        drain_timeout_ms: u64,
+    },
+    /// Gives up: the worker keeps its name, and a waiting replacement is refused it. One that
+    /// completed answers `completed`: nothing is left to give up.
+    Cancel {
+        /// The id `open` answered.
+        handover_id: String,
+    },
+}
+
+#[derive(Debug, Clone, Default, Serialize, JsonSchema)]
+pub struct WorkerHandoverResult {
+    pub handover_id: String,
+    /// `open`, `ready`, `completed` or `cancelled`.
+    pub status: String,
+    /// Connection id of the worker that held the name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_worker_id: Option<String>,
+    /// Connection id of the worker that holds it now; after `ready`, of the one that will.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_id: Option<String>,
+    /// Calls the previous worker had not answered when `drain_timeout_ms` ended.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unfinished_calls: Option<usize>,
+    /// After `complete`: functions the previous worker served and the new one had not registered
+    /// when it took over. No worker serves them until one registers them. Not given when there
+    /// are none, or when the previous worker had disconnected.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub functions_left_out: Vec<String>,
+    /// After `ready`: the functions the replacement registers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub functions: Vec<String>,
+    /// After `ready`: functions the replacement registers that a third worker serves. It would
+    /// be refused them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contested_functions: Vec<ContestedFunction>,
+    /// After `ready`: the names of the tiers (`fx.tiers`) the replacement registered with.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fx_tiers: Vec<String>,
+}
+
+/// A function a worker may not take, because another serves it.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct ContestedFunction {
+    pub function_id: String,
+    /// The worker that serves it, when it has a name.
+    pub worker_name: Option<String>,
+}
+
+fn contested(functions: Vec<(String, Option<String>)>) -> Vec<ContestedFunction> {
+    functions
+        .into_iter()
+        .map(|(function_id, worker_name)| ContestedFunction {
+            function_id,
+            worker_name,
+        })
+        .collect()
 }
 
 // ── Worker ──────────────────────────────────────────────────────────────
@@ -842,6 +962,14 @@ impl EngineFunctionsWorker {
                 active_invocations,
                 isolation: w.isolation.clone(),
                 ip_address,
+                replaced: w.replaced.load(std::sync::atomic::Ordering::SeqCst),
+                took_over: w.took_over.load(std::sync::atomic::Ordering::SeqCst),
+                refused_functions: contested(
+                    w.refused_functions
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone(),
+                ),
             });
         }
 
@@ -869,6 +997,9 @@ impl EngineFunctionsWorker {
                 active_invocations: 0,
                 isolation: Some("in-process".to_string()),
                 ip_address: None,
+                replaced: false,
+                took_over: false,
+                refused_functions: Vec::new(),
             });
         }
 
@@ -1152,6 +1283,12 @@ impl EngineFunctionsWorker {
                 found.retain(of_check);
                 found.sort_by_key(|w| (w.connected_at, w.id));
             } else {
+                // A replaced worker stays connected until its last calls end: the worker is the
+                // one that has the name.
+                let holder = self.engine.worker_name_holder(&worker_namespace, name);
+                if let Some(at) = found.iter().position(|w| Some(w.id) == holder) {
+                    found.swap(0, at);
+                }
                 found.truncate(1);
             }
             let mut functions = std::collections::BTreeSet::new();
@@ -1748,6 +1885,7 @@ impl EngineFunctionsWorker {
     pub async fn workers_list(
         &self,
         input: WorkersListInput,
+        session: Option<Arc<Session>>,
     ) -> FunctionResult<WorkersListResult, ErrorBody> {
         let mut workers = self.list_worker_summaries(None).await;
 
@@ -1763,6 +1901,16 @@ impl EngineFunctionsWorker {
             && !search.is_empty()
         {
             workers.retain(|w| Self::matches_search(search, &[w.name.as_deref().unwrap_or("")]));
+        }
+
+        // Function ids: a session reads here only those `engine::functions::list` shows it.
+        if let Some(session) = &session {
+            for worker in &mut workers {
+                let namespace = &worker.namespace;
+                worker.refused_functions.retain(|refused| {
+                    self.session_allows_function(session, namespace, &refused.function_id)
+                });
+            }
         }
 
         FunctionResult::Success(WorkersListResult { workers })
@@ -1796,9 +1944,8 @@ impl EngineFunctionsWorker {
     )]
     pub async fn register_worker(
         &self,
-        input: RegisterWorkerInput,
+        mut input: RegisterWorkerInput,
     ) -> FunctionResult<RegisterWorkerResult, ErrorBody> {
-        let mut input = input;
         let worker_id = input.worker_id.clone();
         let worker_name = input.name.clone().and_then(sanitize_worker_text);
 
@@ -1839,7 +1986,7 @@ impl EngineFunctionsWorker {
                 Ok::<_, String>((fx, scope))
             })
             .transpose();
-        let fx = match fx {
+        let mut fx = match fx {
             Ok(fx) => fx,
             Err(reason) => {
                 // The reason can quote the worker's own keys and values.
@@ -1982,7 +2129,13 @@ impl EngineFunctionsWorker {
             && let Ok(uuid) = uuid::Uuid::parse_str(&worker_id)
             && let Err(conflict) = self
                 .engine
-                .claim_worker_name_or_wait(&namespace, uuid, worker_name)
+                .claim_worker_name_or_wait(
+                    &namespace,
+                    uuid,
+                    worker_name,
+                    input.isolation.as_deref(),
+                    &mut fx,
+                )
                 .await
         {
             // Fatal, unlike a function-id conflict: reject and close. Return
@@ -2003,6 +2156,13 @@ impl EngineFunctionsWorker {
         }
         if check_worker.is_some() {
             input.name = check_worker;
+        }
+        // The token in a replacement's `isolation` was for the claim: it is not listed, where
+        // people read `docker` or `libkrun`.
+        if input.isolation.as_deref().is_some_and(|isolation| {
+            isolation.starts_with(crate::engine::handover::REPLACEMENT_PREFIX)
+        }) {
+            input.isolation = None;
         }
         let features_fixed = self.register_worker_metadata(input).await;
 
@@ -2058,6 +2218,124 @@ impl EngineFunctionsWorker {
         );
 
         FunctionResult::Success(RegisterWorkerResult { success: true })
+    }
+
+    #[function(
+        id = "engine::workers::handover",
+        description = "Replace a connected worker with one started beside it, without a gap: open, start the replacement, complete. `ready` waits for the replacement and moves nothing."
+    )]
+    pub async fn worker_handover(
+        &self,
+        input: WorkerHandoverInput,
+        session: Option<Arc<Session>>,
+    ) -> FunctionResult<WorkerHandoverResult, ErrorBody> {
+        let millis = std::time::Duration::from_millis;
+        // The rule of `engine::workers::register`.
+        let granted = |namespace: &str| match &session {
+            Some(session) if !session.may_declare(namespace) => Err(ErrorBody::new(
+                "FORBIDDEN",
+                format!("this connection has no grant in namespace '{namespace}'"),
+            )),
+            _ => Ok(()),
+        };
+        if let WorkerHandoverInput::Ready { handover_id, .. }
+        | WorkerHandoverInput::Complete { handover_id, .. }
+        | WorkerHandoverInput::Cancel { handover_id } = &input
+            && let Some(namespace) = self.engine.handover_namespace(handover_id)
+            && let Err(refused) = granted(&namespace).and_then(|()| {
+                let by = session.as_deref();
+                self.engine.check_handover_principal(handover_id, by)
+            })
+        {
+            return FunctionResult::Failure(refused);
+        }
+        let result = match input {
+            WorkerHandoverInput::Open {
+                name,
+                namespace,
+                replacement,
+                timeout_ms,
+            } => {
+                if crate::protocol::is_blank_namespace(&namespace) {
+                    return FunctionResult::Failure(ErrorBody::new(
+                        crate::protocol::INVALID_NAMESPACE,
+                        "namespace is empty: give it a name, or omit the field to use 'default'",
+                    ));
+                }
+                let namespace = crate::protocol::effective_namespace(&namespace);
+                if let Err(refused) = granted(namespace) {
+                    return FunctionResult::Failure(refused);
+                }
+                self.engine
+                    .open_handover(
+                        namespace,
+                        &name,
+                        replacement.as_deref(),
+                        millis(timeout_ms),
+                        session.as_deref(),
+                    )
+                    .map(|(handover_id, holder)| WorkerHandoverResult {
+                        handover_id,
+                        status: "open".into(),
+                        worker_id: Some(holder.to_string()),
+                        ..Default::default()
+                    })
+            }
+            WorkerHandoverInput::Ready {
+                handover_id,
+                timeout_ms,
+            } => self
+                .engine
+                .handover_ready(&handover_id, millis(timeout_ms))
+                .await
+                .map(|(replacement, functions)| WorkerHandoverResult {
+                    functions,
+                    contested_functions: contested(self.engine.contested_functions(&handover_id)),
+                    fx_tiers: self.engine.worker_tier_names(&replacement),
+                    handover_id,
+                    status: "ready".into(),
+                    worker_id: Some(replacement.to_string()),
+                    ..Default::default()
+                }),
+            WorkerHandoverInput::Complete {
+                handover_id,
+                timeout_ms,
+                drain_timeout_ms,
+            } => self
+                .engine
+                .complete_handover(&handover_id, millis(timeout_ms), millis(drain_timeout_ms))
+                .await
+                .map(|moved| WorkerHandoverResult {
+                    handover_id,
+                    status: "completed".into(),
+                    previous_worker_id: Some(moved.previous.to_string()),
+                    worker_id: Some(moved.current.to_string()),
+                    unfinished_calls: Some(moved.unfinished),
+                    functions_left_out: moved.left_out,
+                    ..Default::default()
+                }),
+            WorkerHandoverInput::Cancel { handover_id } => {
+                if self.engine.close_handover(&handover_id) {
+                    Ok(WorkerHandoverResult {
+                        handover_id,
+                        status: "cancelled".into(),
+                        ..Default::default()
+                    })
+                } else if self.engine.handover_completed(&handover_id) {
+                    Ok(WorkerHandoverResult {
+                        handover_id,
+                        status: "completed".into(),
+                        ..Default::default()
+                    })
+                } else {
+                    Err(crate::engine::handover::not_found(&handover_id))
+                }
+            }
+        };
+        match result {
+            Ok(result) => FunctionResult::Success(result),
+            Err(error) => FunctionResult::Failure(error),
+        }
     }
 
     #[function(
@@ -2715,13 +2993,8 @@ mod tests {
         );
     }
 
-    /// A connection scoped to `orders`, with one function waiting for its
-    /// namespace.
-    async fn scoped_connection(
-        engine: &Arc<Engine>,
-    ) -> crate::worker_connections::WorkerConnection {
-        let (tx, _rx) = tokio::sync::mpsc::channel(8);
-        let session = Session {
+    fn scoped_session(engine: &Arc<Engine>) -> Session {
+        Session {
             engine: engine.clone(),
             config: Arc::new(crate::workers::worker::WorkerManagerConfig::default()),
             ip_address: "127.0.0.1".to_string(),
@@ -2733,7 +3006,16 @@ mod tests {
             context: serde_json::json!({}),
             function_registration_prefix: None,
             fx_seal: None,
-        };
+        }
+    }
+
+    /// A connection scoped to `orders`, with one function waiting for its
+    /// namespace.
+    async fn scoped_connection(
+        engine: &Arc<Engine>,
+    ) -> crate::worker_connections::WorkerConnection {
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let session = scoped_session(engine);
         let worker = crate::worker_connections::WorkerConnection::with_session(tx, session);
         engine.worker_registry.register_worker(worker.clone());
         engine.begin_namespace_resolution(&worker);
@@ -2759,6 +3041,47 @@ mod tests {
             .await
             .expect("buffer register");
         worker
+    }
+
+    /// A session reads the functions a worker was refused by the rule of
+    /// `engine::functions::list`.
+    #[tokio::test]
+    async fn workers_list_shows_a_session_only_the_refused_functions_it_may_see() {
+        let (engine, module) = setup_engine_and_module();
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let refused = crate::worker_connections::WorkerConnection::new(tx);
+        for function in ["orders::open", "vault::secret"] {
+            refused.note_refused(function, Some(Some("vault".to_string())));
+        }
+        let id = refused.id;
+        engine.worker_registry.register_worker(refused);
+        engine.worker_registry.update_worker_metadata(
+            &id,
+            "node".to_string(),
+            None,
+            Some("orders".to_string()),
+            None,
+            None,
+            None,
+            Some(1),
+            None,
+            None,
+        );
+        let mut session = scoped_session(&engine);
+        session.forbidden_functions = vec!["vault::secret".to_string()];
+        let listed = async |session: Option<Session>| {
+            let answer = module
+                .workers_list(WorkersListInput::default(), session.map(Arc::new))
+                .await;
+            let FunctionResult::Success(list) = answer else {
+                panic!("expected success");
+            };
+            let refused = &list.workers[0].refused_functions;
+            let ids = refused.iter().map(|refused| refused.function_id.clone());
+            ids.collect::<Vec<_>>()
+        };
+        assert_eq!(listed(None).await, ["orders::open", "vault::secret"]);
+        assert_eq!(listed(Some(session)).await, ["orders::open"]);
     }
 
     /// Whatever brings the announce here, a scoped connection gets no
@@ -3061,6 +3384,9 @@ mod tests {
             active_invocations: 0,
             isolation: None,
             ip_address: None,
+            replaced: false,
+            took_over: false,
+            refused_functions: Vec::new(),
         };
         let json = serde_json::to_value(&summary).expect("serialize");
         assert!(json.get("description").is_some());
@@ -4368,7 +4694,7 @@ mod tests {
             internal: false,
         });
 
-        let all = module.workers_list(WorkersListInput::default()).await;
+        let all = module.workers_list(WorkersListInput::default(), None).await;
         match all {
             FunctionResult::Success(result) => {
                 assert_eq!(result.workers.len(), 2);
@@ -4377,10 +4703,13 @@ mod tests {
         }
 
         let by_search = module
-            .workers_list(WorkersListInput {
-                search: Some("queue".to_string()),
-                ..Default::default()
-            })
+            .workers_list(
+                WorkersListInput {
+                    search: Some("queue".to_string()),
+                    ..Default::default()
+                },
+                None,
+            )
             .await;
         match by_search {
             FunctionResult::Success(result) => {
@@ -4391,10 +4720,13 @@ mod tests {
         }
 
         let by_runtime = module
-            .workers_list(WorkersListInput {
-                runtime: Some("engine".to_string()),
-                ..Default::default()
-            })
+            .workers_list(
+                WorkersListInput {
+                    runtime: Some("engine".to_string()),
+                    ..Default::default()
+                },
+                None,
+            )
             .await;
         match by_runtime {
             FunctionResult::Success(result) => {
@@ -4420,7 +4752,7 @@ mod tests {
             internal: false,
         });
 
-        match module.workers_list(WorkersListInput::default()).await {
+        match module.workers_list(WorkersListInput::default(), None).await {
             FunctionResult::Success(result) => {
                 let worker = result
                     .workers
@@ -4595,10 +4927,13 @@ mod tests {
         }
 
         let result = module
-            .workers_list(WorkersListInput {
-                search: Some("named".to_string()),
-                ..Default::default()
-            })
+            .workers_list(
+                WorkersListInput {
+                    search: Some("named".to_string()),
+                    ..Default::default()
+                },
+                None,
+            )
             .await;
         match result {
             FunctionResult::Success(result) => {

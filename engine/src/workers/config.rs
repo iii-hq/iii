@@ -772,6 +772,13 @@ impl EngineBuilder {
                 );
                 remove_runtime_worker_after_start_failure(engine.as_ref(), rw);
             }
+            // A stop while a worker started, as in the wait for a busy address: no other one starts.
+            if *global_shutdown_rx.borrow() {
+                tracing::warn!("Shutting down engine and destroying workers");
+                let destroyed = destroy_running_workers(engine.clone(), &running).await;
+                tracing::warn!("Engine shutdown complete");
+                return destroyed;
+            }
         }
 
         // A built-in worker seeds its value into the configuration store during
@@ -2251,6 +2258,69 @@ modules:
         );
 
         builder.destroy().await.expect("destroy engine");
+    }
+
+    #[tokio::test]
+    async fn a_stop_while_a_worker_starts_ends_the_engine_and_starts_no_other() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use async_trait::async_trait;
+
+        static STARTED: AtomicUsize = AtomicUsize::new(0);
+        static DESTROYED: AtomicUsize = AtomicUsize::new(0);
+
+        struct StopsWorker;
+
+        #[async_trait]
+        impl Worker for StopsWorker {
+            fn name(&self) -> &'static str {
+                "StopsWorker"
+            }
+
+            async fn create(
+                _engine: Arc<Engine>,
+                _config: Option<Value>,
+            ) -> anyhow::Result<Box<dyn Worker>> {
+                Ok(Box::new(StopsWorker))
+            }
+
+            async fn initialize(&self) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            async fn start_background_tasks(
+                &self,
+                _shutdown_rx: tokio::sync::watch::Receiver<bool>,
+                shutdown_tx: tokio::sync::watch::Sender<bool>,
+            ) -> anyhow::Result<()> {
+                STARTED.fetch_add(1, Ordering::SeqCst);
+                shutdown_tx.send(true)?;
+                Ok(())
+            }
+
+            async fn destroy(&self) -> anyhow::Result<()> {
+                DESTROYED.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let (config_entry, _config_dir) = isolated_config_entry();
+        let builder = EngineBuilder::new()
+            .add_worker("configuration", Some(config_entry))
+            .register_worker::<StopsWorker>("test::StopsFirst")
+            .register_worker::<StopsWorker>("test::StopsSecond")
+            .add_worker("test::StopsFirst", None)
+            .add_worker("test::StopsSecond", None)
+            .build()
+            .await
+            .expect("build engine");
+        tokio::time::timeout(std::time::Duration::from_secs(10), builder.serve())
+            .await
+            .expect("the engine ends")
+            .expect("a stop is no error");
+
+        assert_eq!(STARTED.load(Ordering::SeqCst), 1);
+        assert_eq!(DESTROYED.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

@@ -3788,7 +3788,9 @@ pub(crate) mod tests {
                             || (function.starts_with("engine::workers::")
                                 && !matches!(
                                     function,
-                                    "engine::workers::list" | "engine::workers::info"
+                                    "engine::workers::list"
+                                        | "engine::workers::info"
+                                        | "engine::workers::handover"
                                 ))
                         {
                             continue;
@@ -3884,6 +3886,7 @@ pub(crate) mod tests {
             sandbox_token: "t",
             empty_env_diagnostics: &diagnostics,
             legacy_vms: &Default::default(),
+            take_over: None,
         };
         let failed = ChildRecord {
             pid: None,
@@ -3896,6 +3899,7 @@ pub(crate) mod tests {
             last_sealed_run: None,
             ceiling: None,
             started: None,
+            update_pending: false,
         };
         for mut records in [
             BTreeMap::from([("vm".to_string(), failed)]),
@@ -3959,6 +3963,7 @@ pub(crate) mod tests {
             sandbox_token: "t",
             empty_env_diagnostics: &diagnostics,
             legacy_vms: &Default::default(),
+            take_over: None,
         };
         for key in ["vm", "plain"] {
             assert!(own_vm_running(&ctx, key).await.is_none());
@@ -4011,6 +4016,7 @@ pub(crate) mod tests {
                 sandbox_token: "project-token",
                 empty_env_diagnostics: &diagnostics,
                 legacy_vms: &Default::default(),
+                take_over: None,
             };
 
             destroy_vm(&ctx, "vm", "sandbox-libkrun", "shop", true).await;
@@ -4172,6 +4178,7 @@ pub(crate) mod tests {
             sandbox_token: "t",
             empty_env_diagnostics: &diagnostics,
             legacy_vms: &Default::default(),
+            take_over: None,
         };
         let (ready, lines) =
             crate::report::capture_daemon_lines(await_adapter_functions(&ctx, key, child)).await;
@@ -4757,6 +4764,7 @@ pub(crate) mod tests {
                 sandbox_token: "t",
                 empty_env_diagnostics: &diagnostics,
                 legacy_vms: &Default::default(),
+                take_over: None,
             };
             let began = tokio::time::Instant::now();
             destroy_vm(&ctx, "vm", "sandbox-libkrun", "shop", true).await;
@@ -4847,6 +4855,7 @@ pub(crate) mod tests {
                 sandbox_token: "t",
                 empty_env_diagnostics: &diagnostics,
                 legacy_vms: &Default::default(),
+                take_over: None,
             };
             destroy_vm(&ctx, "vm", "sandbox-libkrun", "shop", prune).await;
             let mut calls = Vec::new();
@@ -5029,6 +5038,7 @@ pub(crate) mod tests {
             sandbox_token: "t",
             empty_env_diagnostics: &diagnostics,
             legacy_vms: &Default::default(),
+            take_over: None,
         };
         let container = &file.containers["api"];
         let env = crate::lifecycle::container_env(&ctx, "api", container, false).unwrap();
