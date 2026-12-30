@@ -620,6 +620,17 @@ messages. A topic with no waiting messages reports `depth: 0`. The `queue` worke
 `subscriber_count` and `consumer_count` as 0, so do not use them to count consumers. A topic that no
 observer subscribes to does not register, so there is nothing to inspect.
 
+`depth` adds up the queues that the topic sends to. An observer with no `group` has its own queue,
+keyed by its observer id. Without the `id` observe option, a restart of its worker makes a new id,
+and thus a new queue:
+
+- For `subscriber_retention_ms` (30 s by default) after the old observer goes away, the topic also
+  sends to the old queue, and `depth` counts the messages that wait there.
+- After that time, the topic does not send to the old queue, and `depth` does not count it. The
+  messages in it stay stored.
+
+Observers with the same `group` share one queue, and a restart does not make a new one.
+
 List every topic:
 
 ```bash
@@ -790,13 +801,22 @@ iii call -n dev engine::queue::dlq_messages topic=emails
   {
     "id": "0b9c…",
     "payload": { "to": "a@b.com", "subject": "hi" },
-    "error": "function call failed",
-    "failed_at": 1718900000,
+    "error": "remote error (invocation_failed): forced failure",
+    "failed_at": 1718900003011,
     "retries": 3,
-    "size_bytes": 64
+    "size_bytes": 31,
+    "sent_at": 1718900000000,
+    "tries": [
+      { "at": 1718900000001, "error": "remote error (invocation_failed): forced failure", "took_ms": 2 },
+      { "at": 1718900001004, "error": "remote error (invocation_failed): forced failure", "took_ms": 1 },
+      { "at": 1718900003011, "error": "remote error (invocation_failed): forced failure", "took_ms": 1 }
+    ]
   }
 ]
 ```
+
+The times are in milliseconds. The text after `invocation_failed` is the error of the handler, as its SDK writes
+it.
 
 ### Redriving dead-lettered messages
 

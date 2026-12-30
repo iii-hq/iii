@@ -182,8 +182,9 @@ The Quickstart calls Functions in four ways:
    so a request to that route runs `http::add_two_numbers`, which calls `math::add_two_numbers`. The
    value `http::add_two_numbers` returns is the HTTP response. `math::add_two_numbers` and
    `math::add` see a payload, like every other call.
-1. `math::add` calls `state::get` and `state::set` through the generated library `worker-clients`.
-   The library sends the same call as `worker.call()`.
+1. `math::add` calls `state::get` and `state::set` from its own code, after you add the `state`
+   Worker. Code makes such a call with `worker.call()`, or through the generated library
+   `worker-clients`, which sends the same call.
 
 Function IDs are stable across worker restarts. When `math-worker` stops and restarts, callers do
 not need to know: they keep invoking `math::add`, and the Engine routes the calls to whichever

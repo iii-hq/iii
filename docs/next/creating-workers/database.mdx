@@ -30,6 +30,29 @@ gives it as `function_id`.
 
 To observe this function from another worker, see [Observers](../using-iii/observers).
 
+### The trigger function
+
+Each trigger that the example installs runs the PostgreSQL function `iii_notify_row_changed()`.
+The function sends each changed row on the channel `iii_row_changed`, and the worker listens on
+that channel. Create it one time in the database, before the first observer:
+
+```sql
+CREATE OR REPLACE FUNCTION iii_notify_row_changed() RETURNS trigger AS $$
+BEGIN
+  PERFORM pg_notify('iii_row_changed', json_build_object(
+    'db', 'primary',
+    'table', TG_TABLE_NAME,
+    'op', lower(TG_OP),
+    'row', to_jsonb(COALESCE(NEW, OLD))
+  )::text);
+  RETURN NULL;
+END
+$$ LANGUAGE plpgsql;
+```
+
+`'primary'` is the name of the connection in the worker. PostgreSQL accepts a payload of less than
+8000 bytes in a notification. For a larger row, the change fails.
+
 <Tabs>
   <Tab title="Node / TypeScript">
     ```typescript
@@ -659,12 +682,17 @@ To observe this function from another worker, see [Observers](../using-iii/obser
             },
         ))
 
-        // each notification of the database becomes a call, when an observer wants it
-        if _, err := primary.Exec(ctx, "LISTEN iii_row_changed"); err != nil {
+        // each notification of the database becomes a call, when an observer wants it.
+        // The listener has its own connection: a pgx.Conn does one thing at a time.
+        listener, err := pgx.Connect(ctx, os.Getenv("PRIMARY_DATABASE_URL"))
+        if err != nil {
+            log.Fatal(err)
+        }
+        if _, err := listener.Exec(ctx, "LISTEN iii_row_changed"); err != nil {
             log.Fatal(err)
         }
         for {
-            notification, err := primary.WaitForNotification(ctx)
+            notification, err := listener.WaitForNotification(ctx)
             if err != nil {
                 log.Fatal(err)
             }
