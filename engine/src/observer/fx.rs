@@ -226,6 +226,21 @@ impl ObserverRegistry {
             })
     }
 
+    /// The source of a call that `producer` ran: the function's host, or the worker that it
+    /// replaced, which still ends its calls. Both have the same worker name, and a tier opens a
+    /// source by that name.
+    pub(super) fn source_run_by(&self, source: &FnKey, producer: Uuid) -> SourceProvenance {
+        let current = self.current_source(source);
+        match &current {
+            SourceProvenance::Worker(host)
+                if self.calls_its_own(producer, host.owner, &source.0, &source.1) =>
+            {
+                current
+            }
+            _ => SourceProvenance::Unknown,
+        }
+    }
+
     pub(super) fn check_fx_creation(
         &self,
         worker: &WorkerConnection,
@@ -634,8 +649,7 @@ impl ObserverRegistry {
         }
         let scope = self.fx_observer_scope(deps, observer)?;
         if let Some(scope) = &scope {
-            self.current_source(&observer.function)
-                .for_worker(producer)
+            self.source_run_by(&observer.function, producer)
                 .check_read(&observer.function, scope)?;
         }
         let path = FxPath::with_worker(parent, scope.as_deref());

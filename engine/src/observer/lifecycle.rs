@@ -2006,6 +2006,9 @@ impl ObserverRegistry {
                 warnings: observer.warnings.clone(),
             },
         );
+        drop(status);
+        // The limits of the new connection decide from here.
+        self.refresh_pending_fx_observer(observer, |_| true);
         true
     }
 

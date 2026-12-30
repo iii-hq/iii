@@ -2337,8 +2337,8 @@ impl ObserverRegistry {
                 continue;
             }
             // The protocol authenticates the reporting socket. Match it to FX
-            // publication evidence as well: an owner handoff cannot relabel this event.
-            let source = self.current_source(&key).for_worker(connection);
+            // publication evidence as well: another worker's function cannot relabel this event.
+            let source = self.source_run_by(&key, connection);
             let parsed = Uuid::parse_str(&invocation_id).ok();
             let routed = parsed.is_some_and(|id| {
                 answered.contains(&id)

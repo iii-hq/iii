@@ -1202,10 +1202,21 @@ struct Draining {
 }
 
 async fn draining(private: bool) -> Draining {
+    draining_watched_by(private, json!({})).await
+}
+
+/// [`draining`], with `more` in what the watcher says of itself.
+async fn draining_watched_by(private: bool, mut more: Value) -> Draining {
     let t = engine().await;
     let mut supervisor = connect(&t, "supervisor", true).await;
-    let mut watcher = connect(&t, "watcher", true).await;
-    watcher.register_function("watcher::on").await;
+    more["features"] = json!(TAKES_LIMITS);
+    let watcher = Client::open(t.port, "watcher").await;
+    let mut watcher = announces(watcher, "watcher", more).await;
+    watcher
+        .register_function_with(json!({
+            "type": "registerfunction", "id": "watcher::on", "publication_id": Uuid::new_v4(),
+        }))
+        .await;
     let tick = json!({ "type": "registerfunction", "id": "svc::tick", "private": private });
     let mut old = connect(&t, "svc", true).await;
     old.register_function("svc::run").await;
@@ -1414,3 +1425,58 @@ async fn a_replaced_worker_is_not_described_in_place_of_its_replacement() {
     }
 }
 
+/// An observer that the tiers of the old worker refused goes by the tiers of the replacement as
+/// soon as that one has it.
+#[tokio::test]
+async fn an_observer_that_changes_hands_goes_by_the_new_tiers() {
+    let t = engine().await;
+    let mut supervisor = connect(&t, "supervisor", true).await;
+    let mut source = connect(&t, "source", true).await;
+    source.register_function("source::event").await;
+    registered(&t.engine, "default", "source::event").await;
+    let observe = |id: &str| json!({ "type": "observe", "id": id, "source": { "function_id": "source::event" }, "target": { "function_id": "other::write" } });
+
+    let old = Client::open(t.port, "svc").await;
+    let mut old = announces(old, "svc", json!({ "fx": reads(false) })).await;
+    old.register_function("svc::run").await;
+    assert_eq!(old.observe(observe(OLD)).await["state"], "pending");
+    let mut other = connect(&t, "other", true).await;
+    other.register_function("other::write").await;
+    old.expect("the refusal of the tiers", |f| {
+        f["type"] == "observerstatechanged" && f["reason"]["code"] == "FX_DENIED"
+    })
+    .await;
+
+    let id = opened_for_next(&mut supervisor).await;
+    let mut next = announce_replacement(t.port, "svc").await;
+    next.register_function("svc::run").await;
+    next.send(observe(NEXT)).await;
+    let completing = complete(&mut supervisor, &id, 0).await;
+    let done = supervisor.result(completing).await;
+    assert_eq!(done["result"]["status"], "completed", "{done}");
+    let observers = &t.engine.observers;
+    let active = || observers.get(OLD).is_some_and(|o| o.is_active());
+    assert!(eventually(active).await, "the replacement has no limits");
+}
+
+/// A worker with tiers gets what a replaced worker still reports, and what it calls through its
+/// observer: the worker of that name is the one that the tiers let it read.
+#[tokio::test]
+async fn an_observer_with_tiers_hears_a_replaced_worker_to_its_end() {
+    let mut d = draining_watched_by(false, json!({ "fx": reads(true) })).await;
+    let active = || {
+        let observer = d.t.engine.observers.get("ticks");
+        observer.is_some_and(|observer| observer.is_active())
+    };
+    assert!(eventually(active).await);
+    d.old.send(ticked(1)).await;
+    let event = d.watcher.invoked("watcher::on").await;
+    assert_eq!(event["data"]["input"]["n"], 1, "{event}");
+
+    let through = json!({ "activation": { "observer_id": "ticks" } });
+    let call = d.old.call_with("watcher::on", json!({}), through).await;
+    let served = d.watcher.invoked("watcher::on").await;
+    d.watcher.reply(&served, json!({ "ok": true })).await;
+    let answer = d.old.result(call).await;
+    assert_eq!(answer["result"]["ok"], true, "{answer}");
+}
