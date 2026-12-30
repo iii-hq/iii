@@ -24,14 +24,14 @@ pub(crate) struct Edit {
 
 impl Edit {
     /// The edit to `declared` of a project that holds `held`. `running` has each running worker
-    /// with the declaration it started from, whatever a file read since says of it.
-    /// `outdated_trust` names those that started with another grade ceiling than `declared` gives
-    /// them.
+    /// with the declaration it started from, whatever a file read since says of it. One with no
+    /// known declaration restarts, as it can run an older one. `outdated_trust` names those that
+    /// started with another grade ceiling than `declared` gives them.
     pub(crate) fn of(
         held: &ComposeFile,
         declared: &ComposeFile,
         outdated_trust: &BTreeSet<String>,
-        running: &BTreeMap<String, Container>,
+        running: &BTreeMap<String, Option<Container>>,
     ) -> Self {
         let order = declared
             .start_order()
@@ -40,7 +40,9 @@ impl Edit {
             .into_iter()
             .filter(|key| {
                 running.get(key).is_some_and(|started| {
-                    outdated_trust.contains(key) || !same(started, &declared.containers[key])
+                    let after = &declared.containers[key];
+                    let same = started.as_ref().is_some_and(|started| same(started, after));
+                    outdated_trust.contains(key) || !same
                 })
             })
             .collect();
@@ -136,8 +138,9 @@ mod tests {
     }
 
     /// Every worker of `file` runs, as it declares them.
-    fn all(file: &ComposeFile) -> BTreeMap<String, Container> {
-        file.containers.clone().into_iter().collect()
+    fn all(file: &ComposeFile) -> BTreeMap<String, Option<Container>> {
+        let containers = file.containers.clone().into_iter();
+        containers.map(|(key, ran)| (key, Some(ran))).collect()
     }
 
     const HELD: &str = "containers:
@@ -155,6 +158,14 @@ mod tests {
             &all(&file(HELD)),
         );
         assert!(edit.is_empty(), "{edit:?}");
+    }
+
+    #[test]
+    fn a_running_worker_with_no_known_declaration_restarts() {
+        let mut running = all(&file(HELD));
+        running.insert("api".into(), None);
+        let edit = Edit::of(&file(HELD), &file(HELD), &BTreeSet::new(), &running);
+        assert_eq!(edit.restart, ["api"]);
     }
 
     #[test]
@@ -274,7 +285,7 @@ mod tests {
     fn a_worker_restarts_until_it_runs_what_the_file_says() {
         // Held already, but `web` still runs what it started from.
         let mut running = all(&file(HELD));
-        let web = running.get_mut("web").unwrap();
+        let web = running.get_mut("web").unwrap().as_mut().unwrap();
         web.environment.insert("LABEL".into(), "v0".into());
         let trusted = BTreeSet::new();
         let edit = Edit::of(&file(HELD), &file(HELD), &trusted, &running);

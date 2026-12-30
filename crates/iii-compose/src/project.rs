@@ -1275,12 +1275,6 @@ impl Project {
                                 Tone::Plain,
                             );
                             inner.children.insert(key.clone(), child.into());
-                            // The nearest that is known: its own is gone with the project that
-                            // started it.
-                            let held = self.file.read().await.containers.get(&key).cloned();
-                            if let Some(entry) = inner.state.containers.get_mut(&key) {
-                                entry.started = held.map(Box::new);
-                            }
                         }
                         // `reconcile` verified the identity a moment ago, so this
                         // means the process exited in between. Record it as gone
@@ -1749,7 +1743,7 @@ impl Project {
             .children
             .keys()
             .filter(|key| runs(inner, key))
-            .filter_map(|key| Some((key.clone(), started(&inner.state, key)?.clone())))
+            .map(|key| (key.clone(), started(&inner.state, key).cloned()))
             .collect();
         // iii fx: whichever call read the file first, a trust that is gone ends here.
         let outdated_trust = outdated_trust(inner, declared).into_iter().collect();
@@ -2368,7 +2362,7 @@ fn outdated_trust(inner: &Inner, file: &ComposeFile) -> Vec<String> {
         .collect()
 }
 
-/// The declaration that running container `key` started from.
+/// The declaration that running container `key` started from. `None` for an adopted one.
 fn started<'a>(state: &'a DaemonState, key: &str) -> Option<&'a crate::config::Container> {
     state.containers.get(key)?.started.as_deref()
 }
@@ -2449,7 +2443,9 @@ impl Project {
             .into_iter()
             .filter(|vm| {
                 inner.children.contains_key(vm)
-                    && started(&inner.state, vm).is_some_and(crate::sandbox::runs_in_vm)
+                    && started(&inner.state, vm)
+                        .or(file.containers.get(vm))
+                        .is_some_and(crate::sandbox::runs_in_vm)
             })
             .collect()
     }
@@ -3355,51 +3351,62 @@ mod sealed_tests {
             .expect("the unsealed child still runs");
     }
 
-    /// An edit after a load that adopted a surviving child: the child runs the declaration of that
-    /// load, also once a `compose::add` holds the edit.
+    /// iii fx: `worker` runs without tiers, and a load adopts it. The file gives it tiers before
+    /// that load, or has no entry for it then and one with tiers after: an `up` restarts it.
     #[tokio::test]
-    async fn an_adopted_child_runs_what_the_file_said_when_it_was_adopted() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("worker-compose.yaml");
-        let entry = "stop_timeout: 100ms\ncontainers:\n  worker:\n    worker: path://.\n    scripts: { run: sleep 60 }\n";
-        std::fs::write(&path, entry).unwrap();
-        let namespace = format!("adoption-{}", uuid::Uuid::new_v4());
-        let open = || async {
-            let url = "ws://127.0.0.1:1/ws";
-            Project::open(
-                &namespace,
-                "default".into(),
-                ComposeFile::load(&path).unwrap(),
-                Arc::new(EngineClient::connect(url, "compose", "adoption-test")),
-                url.into(),
-            )
-            .await
-            .unwrap()
-        };
-        let first = open().await;
-        let mut command = tokio::process::Command::new("sleep");
-        command.arg("60");
-        let child = crate::process::spawn_supervised(command).unwrap();
-        {
-            let mut inner = first.inner.lock().await;
-            let record = crate::state::ChildRecord::from_supervised(&child, ChildStatus::Ready);
-            inner.state.containers.insert("worker".into(), record);
-            first.store.save(&inner.state).unwrap();
-        }
-        let second = open().await;
-        assert_eq!(
-            second.running().await.into_iter().collect::<Vec<_>>(),
-            ["worker"]
-        );
+    async fn an_up_restarts_an_adopted_worker_that_the_file_gives_tiers() {
+        for gone_at_load in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("worker-compose.yaml");
+            let entry = "stop_timeout: 100ms\ncontainers:\n  worker: {worker: path://., scripts: {run: sleep 60}}\n";
+            std::fs::write(&path, entry).unwrap();
+            let namespace = format!("adoption-{}", uuid::Uuid::new_v4());
+            let open = || async {
+                let url = "ws://127.0.0.1:1/ws";
+                Project::open(
+                    &namespace,
+                    "default".into(),
+                    ComposeFile::load(&path).unwrap(),
+                    Arc::new(EngineClient::connect(url, "compose", "adoption-test")),
+                    url.into(),
+                )
+                .await
+                .unwrap()
+            };
+            let first = open().await;
+            let mut command = tokio::process::Command::new("sleep");
+            command.arg("60");
+            let child = crate::process::spawn_supervised(command).unwrap();
+            {
+                let mut record =
+                    crate::state::ChildRecord::from_supervised(&child, ChildStatus::Ready);
+                let declared = first.held_file().await.containers["worker"].clone();
+                record.started = Some(Box::new(declared));
+                let mut inner = first.inner.lock().await;
+                inner.state.containers.insert("worker".into(), record);
+                first.store.save(&inner.state).unwrap();
+            }
+            let tiers = entry.replace("sleep 60}", "sleep 60}, fx: {tiers: [read-only]}");
+            let at_load = if gone_at_load {
+                "containers:\n  other: {worker: path://.}\n"
+            } else {
+                &tiers
+            };
+            std::fs::write(&path, at_load).unwrap();
+            let second = open().await;
+            assert!(second.running().await.contains("worker"), "not adopted");
 
-        std::fs::write(&path, entry.replace("sleep 60", "sleep 61")).unwrap();
-        let edited = ComposeFile::load(&path).unwrap();
-        *second.file.write().await = edited.clone();
-        assert_eq!(second.outdated(&edited).await, ["worker"]);
-        second.shutdown().await;
-        tokio::time::timeout(Duration::from_secs(5), child.wait())
-            .await
-            .expect("the adopted child still runs");
+            std::fs::write(&path, &tiers).unwrap();
+            let edited = ComposeFile::load(&path).unwrap();
+            assert_eq!(
+                second.outdated(&edited).await,
+                ["worker"],
+                "entry gone at the load: {gone_at_load}"
+            );
+            second.shutdown().await;
+            // A shutdown stops only what the held file declares.
+            child.stop(Duration::from_millis(100)).await;
+        }
     }
 
     /// iii fx: a load of a project whose recorded owner is another live compose leaves that

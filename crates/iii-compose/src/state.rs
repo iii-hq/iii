@@ -118,7 +118,7 @@ pub struct ChildRecord {
     pub ceiling: Option<String>,
     /// The declaration, with its locked package, that the child started from: what `compose::up`
     /// compares with the file. In memory only, as it can hold secrets of `environment`. `None` for
-    /// a child that never became ready; of an adopted one, what the file said at that time.
+    /// a child that never became ready, and for an adopted one, which `compose::up` restarts.
     #[serde(skip)]
     pub started: Option<Box<crate::config::Container>>,
 }

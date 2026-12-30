@@ -8310,6 +8310,31 @@ containers:
         daemon.shutdown().await;
     }
 
+    /// A `compose::restart` of the project loads it again. The next `compose::up` of the same file
+    /// restarts nothing.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn up_after_a_restart_of_the_project_restarts_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("worker-compose.yaml");
+        let workers = [("a", "", "a1"), ("b", "", "b1")];
+        std::fs::write(&path, label_project(&root, "", &workers)).unwrap();
+        let daemon = connected_daemon("up-restart-up", pid_engine(&root).await).await;
+        let up = daemon.up(Some(&path), None, "first".into()).await.unwrap();
+        assert_eq!(up.status, OpStatus::Ok, "{up:?}");
+        let first = pid_of(&root, "a");
+        let restart = daemon.restart_project(&path, None, "restart").await;
+        let (_, restarted) = restart.unwrap();
+        assert_eq!(restarted.status, OpStatus::Ok, "{restarted:?}");
+        let (a, b) = (pid_of(&root, "a"), pid_of(&root, "b"));
+        assert_ne!(a, first);
+        let up = daemon.up(Some(&path), None, "again".into()).await.unwrap();
+        assert!(!up.changed, "{up:?}");
+        assert_eq!((pid_of(&root, "a"), pid_of(&root, "b")), (a, b));
+        daemon.shutdown().await;
+    }
+
     /// A new version of `web` by hand, then a `compose::add` of another worker: the add leaves
     /// `web` running, and the next `compose::up` starts the new version, once.
     #[cfg(unix)]
