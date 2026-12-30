@@ -43,8 +43,8 @@
 //! passed [`worker_folder`].
 //!
 //! No constructor takes a `String` or a `Vec<u8>`, which can be the text of a host file. One host
-//! file, and not an archive, is [`Checked::payload`]. The [`Sql`] of a fixture is read before its
-//! VM starts, and only [`Checked::sql`] makes one.
+//! file, and not an archive, is [`Checked::fixture`], then [`Payload::fixture`]. The [`Sql`] of a
+//! fixture is read before its VM starts, and only [`Checked::sql`] makes one.
 //!
 //! Known limits: a path dependency of Rust and a local module of Go can be out of the
 //! repository, because the manifest names them as code. A hard link is a file as any other.

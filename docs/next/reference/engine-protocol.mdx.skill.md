@@ -1865,9 +1865,9 @@ them runs under a live seal. The inspector reads files and never reports `enforc
 does not read the breach table: for a breached worker it can still report `allowed` or
 `requires-seal`, while the engine counts that worker's functions as `unknown`. Missing, ambiguous, malformed, or stale evidence
 does not become an allow. A recorded `unknown` grade is evaluated normally if evidence is present.
-Where a decision needs the actual payload, the inspector reports `unknown` unless it can already
-prove a static refusal. It also reports `unknown` for a call to a private function of another
-container: only the worker of that function can call it. An offline allow does not establish live
+Where a decision needs the actual payload, or the target is a private function of another
+container, the inspector reports `unknown` unless it can already prove a static refusal. Only the
+worker of a private function can call it. An offline allow does not establish live
 route availability, permissions, or upstream scopes.
 Neither inspector replaces [`fx::check`](./fx-check), which runs a worker's cases and produces
 its `interface.json`.
