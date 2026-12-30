@@ -1921,7 +1921,13 @@ impl ObserverRegistry {
             .fx_activation_id
             .clone()
             .unwrap_or_else(|| super::new_uuid().to_string());
+        let mut waited = false;
         let (handler, encoded_handler, middleware, fx_path) = loop {
+            let unacknowledged = || self.unacknowledged_target(deps, observer, false);
+            if !waited && let Some(acknowledged) = unacknowledged() {
+                waited = true;
+                acknowledged.await;
+            }
             let Some((handler, encoded_handler)) = deps
                 .functions
                 .get_handlers(target_namespace, target_function)
@@ -1966,6 +1972,10 @@ impl ObserverRegistry {
                     if let Some(error) = refused {
                         count_failure(observer, failure_reason(&error));
                         return;
+                    }
+                    // The target moved during the check.
+                    if !waited && unacknowledged().is_some() {
+                        continue;
                     }
                     break (handler, encoded_handler, middleware, path);
                 }
@@ -2546,6 +2556,13 @@ impl ObserverRegistry {
         parent: Option<FxPath>,
     ) -> Result<Option<Value>, ErrorBody> {
         call.data = unstamped(call.data);
+        if let Some(deps) = self.deps.get()
+            && let Some(observer) = self.get(&call.activation.observer_id)
+            && let Some(acknowledged) =
+                self.unacknowledged_target(deps, &observer, parent.is_some())
+        {
+            acknowledged.await;
+        }
         let admitted = self
             .check_observer_call(worker.id, &call)
             .and_then(|observer| {

@@ -228,3 +228,57 @@ async fn a_private_function_opens_with_its_new_handler() {
     engine.observers.open_callers(NS, GET);
     assert!(!refused());
 }
+
+/// A function that moves to a new registration refuses no call meanwhile: the call waits for the
+/// ACK, and its limits are checked after that. A breach recorded in the wait stops it.
+#[tokio::test]
+async fn a_call_waits_for_the_ack_and_is_checked_after_it() {
+    for breached in [false, true] {
+        ensure_default_meter();
+        let engine = Arc::new(Engine::new());
+        let (support, mut replies) = connect(&engine, NS).await;
+        limit(&engine, &support);
+        let (tx, mut host_rx) = mpsc::channel(32);
+        let mut host = WorkerConnection::new(tx);
+        host.name = Some("orders".into());
+        host.namespace = Some(NS.into());
+        engine.worker_registry.register_worker(host.clone());
+        engine.begin_namespace_resolution(&host);
+        engine.resolve_connection_namespace(&host, NS).await;
+        enable_fx_delivery(&host);
+        let writer = tokio::spawn(std::future::pending::<()>());
+        host.writer.set(writer.abort_handle()).unwrap();
+        register_fx(&engine, &host, &mut host_rx, GET, reads()).await;
+        let key = (NS.to_string(), GET.to_string());
+        let receipt = engine.publication_ids.get(&key).unwrap().clone();
+
+        engine
+            .router_msg(&support, &call(GET, Some(NS), None))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(host_rx.try_recv().is_err(), "nothing before the ACK");
+        assert!(replies.try_recv().is_err(), "it waits");
+        if breached {
+            let page = crate::fx::seal::breach::PageBreach {
+                packages: Vec::new(),
+                events: Vec::new(),
+                dropped: 1,
+            };
+            let _ = engine.fx_breach_intake(NS, "orders", &page);
+            assert!(engine.fx_seal.is_breached(NS, "orders"));
+        }
+        receipt.open();
+        tokio::select! {
+            frame = next_protocol_frame(&mut host_rx) => {
+                assert!(!breached, "it ran after the breach: {frame:?}");
+                assert!(matches!(frame, Message::InvokeFunction { .. }), "{frame:?}");
+            }
+            frame = next_protocol_frame(&mut replies) => {
+                let refused = matches!(frame, Message::InvocationResult { error: Some(_), .. });
+                assert!(breached && refused, "{frame:?}");
+            }
+        }
+        writer.abort();
+    }
+}

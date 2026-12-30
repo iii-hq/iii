@@ -594,10 +594,6 @@ pub(crate) struct PublicationReceipt {
     opened: tokio::sync::Notify,
 }
 
-/// How long a call waits for the ACK of the registration it goes to, which is on its way to the
-/// worker by then.
-const ACKNOWLEDGED_WITHIN: Duration = Duration::from_secs(2);
-
 /// The `fx` of a worker's register, with the limits it gives to the calls of the worker.
 pub(crate) type AnnouncedFx = (crate::fx::WorkerFx, Option<iii_fx_policy::ScopeLimit>);
 
@@ -645,18 +641,12 @@ impl PublicationReceipt {
 
     // Called inside the invocation future: encoded delivery installs its FX
     // context when polled, not when the future is constructed.
-    // A function that just moved to this registration refuses no call: the call waits for the ACK.
-    async fn refusal(&self, invocation_id: Option<Uuid>) -> Option<ErrorBody> {
+    // The wait for the ACK is before the check of the call: `FxGraphs::unacknowledged`.
+    fn refusal(&self, invocation_id: Option<Uuid>) -> Option<ErrorBody> {
         if self.ready.load(std::sync::atomic::Ordering::Acquire)
             || !(self.policy_bearing
                 || crate::observer::InvocationCtx::current()
                     .is_some_and(|ctx| ctx.needs_publication()))
-        {
-            return None;
-        }
-        if tokio::time::timeout(ACKNOWLEDGED_WITHIN, self.is_open())
-            .await
-            .is_ok()
         {
             return None;
         }
@@ -939,7 +929,7 @@ impl Engine {
                     let path = handler_function_id.clone();
                     Box::pin(async move {
                         if let Some(pending) = pending
-                            && let Some(error) = pending.refusal(invocation_id).await
+                            && let Some(error) = pending.refusal(invocation_id)
                         {
                             return FunctionResult::Failure(error);
                         }
@@ -958,7 +948,7 @@ impl Engine {
                 let path = handler_function_id.clone();
                 Box::pin(async move {
                     if let Some(pending) = pending
-                        && let Some(error) = pending.refusal(invocation_id).await
+                        && let Some(error) = pending.refusal(invocation_id)
                     {
                         return FunctionResult::Failure(error);
                     }
@@ -999,6 +989,7 @@ impl Engine {
         let calls = Arc::new(calls_record::CallRecord::default());
         let function_owners = Arc::new(DashMap::new());
         let fx_graphs = Arc::new(fx_graph::FxGraphs::new(&functions));
+        let publication_ids = fx_graphs.receipts();
         observers.attach(
             functions.clone(),
             worker_registry.clone(),
@@ -1085,7 +1076,7 @@ impl Engine {
             function_owners,
             fx_graphs,
             publication_gates: Arc::default(),
-            publication_ids: Arc::default(),
+            publication_ids,
             publication_revision: Arc::default(),
             #[cfg(test)]
             pause_prepared_http: None,
@@ -2322,18 +2313,32 @@ impl Engine {
                     pause.hold(function_id).await;
                 }
                 let check = self.route_check(Some(worker.id), worker.session.as_deref());
-                if let Err(error) = check.enter(resolved_namespace, function_id, &mut function) {
-                    if error.code == crate::protocol::FORBIDDEN {
-                        self.record_unrouted(
-                            worker,
-                            invocation_id,
-                            resolved_namespace,
-                            function_id,
-                        );
+                let unacknowledged = || {
+                    let limited = fx_path.is_some();
+                    self.fx_graphs
+                        .unacknowledged(resolved_namespace, function_id, limited)
+                };
+                let mut waited = false;
+                let fx_path = loop {
+                    if !waited && let Some(acknowledged) = unacknowledged() {
+                        waited = true;
+                        acknowledged.await;
                     }
-                    return Ok(Err(error));
-                }
-                let fx_path = if fx_path.is_some() || self.fx_graphs.has_policy() {
+                    if let Err(error) = check.enter(resolved_namespace, function_id, &mut function)
+                    {
+                        if error.code == crate::protocol::FORBIDDEN {
+                            self.record_unrouted(
+                                worker,
+                                invocation_id,
+                                resolved_namespace,
+                                function_id,
+                            );
+                        }
+                        return Ok(Err(error));
+                    }
+                    if fx_path.is_none() && !self.fx_graphs.has_policy() {
+                        break None;
+                    }
                     let checked = check.call_current(
                         resolved_namespace,
                         function_id,
@@ -2342,11 +2347,11 @@ impl Engine {
                         fx_graph::RouteInput::Payload(&body),
                     );
                     match checked {
-                        Ok(path) => path,
+                        // The function moved during the check.
+                        Ok(_) if !waited && unacknowledged().is_some() => {}
+                        Ok(path) => break path,
                         Err(error) => return Ok(Err(error)),
                     }
-                } else {
-                    None
                 };
                 if !crate::workers::telemetry::is_iii_builtin_function_id(function_id) {
                     crate::workers::telemetry::collector::mark_user_function_invoked();
@@ -3505,6 +3510,15 @@ impl Engine {
                         // needed by its consumer.
                         if ns != DEFAULT_NAMESPACE {
                             enqueue_input["namespace"] = Value::from(ns);
+                        }
+                        if fx_path.is_some()
+                            && let Some(acknowledged) = self.fx_graphs.unacknowledged(
+                                ns,
+                                ENQUEUE_PROVIDER_FUNCTION_ID,
+                                true,
+                            )
+                        {
+                            acknowledged.await;
                         }
                         // With a path: the provider that was checked and the
                         // context of its call, or that nobody has it. The task
@@ -4924,6 +4938,16 @@ impl Engine {
     ) -> Result<Option<Value>, ErrorBody> {
         let made = |_: Option<&ErrorBody>| self.record_made(&cause, namespace, function_id);
         let function = found.inspect_err(|error| made(Some(error)))?;
+        if function.1.is_none() {
+            let limited = crate::observer::InvocationCtx::current()
+                .is_some_and(|ctx| ctx.needs_publication());
+            if let Some(acknowledged) =
+                self.fx_graphs
+                    .unacknowledged(namespace, function_id, limited)
+            {
+                acknowledged.await;
+            }
+        }
         self.call_handler_with_metadata(
             namespace,
             function_id.to_owned(),

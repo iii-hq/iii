@@ -76,7 +76,13 @@ pub(crate) struct FxGraphs {
     engine_hosted: Mutex<EngineHosted>,
     // The last generation that `spread_engine_hosted` gave to every graph.
     spread: AtomicU64,
+    // The current registration of each function that gets an ACK.
+    receipts: Arc<DashMap<(String, String), Arc<super::PublicationReceipt>>>,
 }
+
+/// How long a call waits for the ACK of the registration it goes to, which is on its way to the
+/// worker by then.
+const ACKNOWLEDGED_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The ids that the engine hosts in `default`, by generation. A generation
 /// orders the copies of concurrent changes: a graph never takes an older one.
@@ -410,6 +416,35 @@ impl FxGraphs {
     }
 
     /// Used to withhold SDK-local dispatch, mocks and unchecked enqueue admission.
+    pub(super) fn receipts(
+        &self,
+    ) -> Arc<DashMap<(String, String), Arc<super::PublicationReceipt>>> {
+        self.receipts.clone()
+    }
+
+    /// What to wait for before the check of a call, when only an acknowledged registration may get
+    /// it: the call is `limited`, or the function has a policy. The check comes after the wait, so
+    /// it holds when the call goes out. Bounded: a call that still has no ACK then is refused.
+    pub(crate) fn unacknowledged(
+        &self,
+        namespace: &str,
+        function_id: &str,
+        limited: bool,
+    ) -> Option<futures::future::BoxFuture<'static, ()>> {
+        if !limited && !self.has_policy() {
+            return None;
+        }
+        let key = (namespace.to_string(), function_id.to_string());
+        let receipt = self.receipts.get(&key)?.clone();
+        if !limited && !receipt.policy_bearing {
+            return None;
+        }
+        let receipt = super::PublicationReceipt::pending(&Some(receipt))?;
+        Some(Box::pin(async move {
+            let _ = tokio::time::timeout(ACKNOWLEDGED_WITHIN, receipt.is_open()).await;
+        }))
+    }
+
     pub(super) fn policy_bearing(&self, namespace: &str, function_id: &str) -> bool {
         self.classify_policy(namespace, function_id, |_| true)
     }
