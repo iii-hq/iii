@@ -1787,7 +1787,7 @@ dependencies = [
 
 [[package]]
 name = "iii"
-version = "0.28.2"
+version = "0.29.0-rc.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1847,7 +1847,7 @@ dependencies = [
 
 [[package]]
 name = "iii-cli"
-version = "0.28.2"
+version = "0.29.0-rc.3"
 dependencies = [
  "anyhow",
  "axum",
@@ -1959,7 +1959,7 @@ dependencies = [
 
 [[package]]
 name = "iii-compose-base"
-version = "0.28.2"
+version = "0.29.0-rc.3"
 dependencies = [
  "dirs",
  "serde",
@@ -1972,7 +1972,7 @@ dependencies = [
 
 [[package]]
 name = "iii-engine"
-version = "0.28.2"
+version = "0.29.0-rc.3"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2036,7 +2036,7 @@ dependencies = [
 
 [[package]]
 name = "iii-engine-base"
-version = "0.28.2"
+version = "0.29.0-rc.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2073,7 +2073,7 @@ dependencies = [
 
 [[package]]
 name = "iii-engine-observability"
-version = "0.28.2"
+version = "0.29.0-rc.3"
 dependencies = [
  "anyhow",
  "console 0.15.11",
@@ -2116,7 +2116,7 @@ dependencies = [
 
 [[package]]
 name = "iii-filter"
-version = "0.28.2"
+version = "0.29.0-rc.3"
 dependencies = [
  "criterion",
  "serde",
@@ -2125,7 +2125,7 @@ dependencies = [
 
 [[package]]
 name = "iii-fx-coverage"
-version = "0.28.2"
+version = "0.29.0-rc.3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2141,7 +2141,7 @@ dependencies = [
 
 [[package]]
 name = "iii-fx-policy"
-version = "0.28.2"
+version = "0.29.0-rc.3"
 dependencies = [
  "hex",
  "serde",
@@ -2152,7 +2152,7 @@ dependencies = [
 
 [[package]]
 name = "iii-fx-scan"
-version = "0.28.2"
+version = "0.29.0-rc.3"
 dependencies = [
  "anyhow",
  "icu_normalizer",
@@ -2172,7 +2172,7 @@ dependencies = [
 
 [[package]]
 name = "iii-helpers"
-version = "0.28.2"
+version = "0.29.0-rc.3"
 dependencies = [
  "futures-util",
  "opentelemetry",
@@ -2193,7 +2193,7 @@ dependencies = [
 
 [[package]]
 name = "iii-observability"
-version = "0.28.2"
+version = "0.29.0-rc.3"
 dependencies = [
  "iii-helpers",
 ]
@@ -2223,7 +2223,7 @@ dependencies = [
 
 [[package]]
 name = "iii-sandbox-contract"
-version = "0.28.2"
+version = "0.29.0-rc.3"
 dependencies = [
  "hex",
  "hmac 0.12.1",
@@ -2237,7 +2237,7 @@ dependencies = [
 
 [[package]]
 name = "iii-sdk"
-version = "0.28.2"
+version = "0.29.0-rc.3"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -2269,7 +2269,7 @@ dependencies = [
 
 [[package]]
 name = "iii-sdk-macros"
-version = "0.28.2"
+version = "0.29.0-rc.3"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3986,7 +3986,7 @@ dependencies = [
 
 [[package]]
 name = "scaffolder-core"
-version = "0.28.2"
+version = "0.29.0-rc.3"
 dependencies = [
  "anyhow",
  "cliclack",
