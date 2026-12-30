@@ -142,75 +142,6 @@ fn previews_known_calls_with_live_refusal_fields_and_valid_schemas() {
     assert!(!validator.is_valid(&json!({"worker":"support"})));
 }
 
-#[test]
-fn source_and_root_bounds_intersect_using_their_own_assigned_tiers() {
-    let project = Project::new(
-        "\
-fx:
-  tiers:
-    source-reader: {grade: declared, effects: {read: all, connects: all}}
-    source-writer: {grade: declared, effects: {write: all, connects: all}}
-    target-reader: {grade: declared, effects: {read: all, connects: all}}
-containers:
-  support: {worker: path://./support, fx: {tiers: [source-reader, source-writer]}}
-  orders: {worker: path://./orders, fx: {tiers: [target-reader]}}
-",
-    );
-    let mut limited = caller(
-        "help::limited",
-        &["orders::named-read", "orders::plain-write"],
-    );
-    limited["bound"] = json!("source-reader");
-    limited["request"] = json!({"type":"string", "x-iii-function-ref":true});
-    let open = caller(
-        "help::open",
-        &[
-            "orders::inline-floor",
-            "orders::named-read",
-            "orders::named-write",
-            "orders::plain-write",
-        ],
-    );
-    project.interface("support", json!([limited, open]));
-    let record = |id, kind| function(id, "declared", json!([effect(kind, "orders:Table")]));
-    let mut inline = record("orders::inline-floor", "read");
-    inline["bound"] = json!({"grade":"confirmed", "effects":{"read":"all", "connects":"all"}});
-    let mut read = record("orders::named-read", "read");
-    read["bound"] = json!("target-reader");
-    let mut write = record("orders::named-write", "write");
-    write["bound"] = json!("target-reader");
-    project.interface(
-        "orders",
-        json!([inline, read, write, record("orders::plain-write", "write")]),
-    );
-    let result = project.inspect(Some("support"));
-    let sources = &result["workers"][0]["sources"];
-    let limited = &sources[0]["calls"];
-    assert_eq!(sources[0]["source"], "help::limited");
-    assert_eq!(
-        limited[0],
-        json!({"function_id":"orders::named-read", "status":"allowed"})
-    );
-    assert_eq!(limited[1]["function_id"], "orders::plain-write");
-    assert_eq!(limited[1]["status"], "denied");
-    assert_eq!(
-        limited[1]["error"]["details"]["tier_from"],
-        json!({"bound":"help::limited"})
-    );
-    let open = &sources[1]["calls"];
-    assert_eq!(open[0]["status"], "denied");
-    assert_eq!(open[0]["error"]["details"]["grade_required"], "confirmed");
-    assert_eq!(open[1]["status"], "allowed");
-    assert_eq!(
-        open[2]["error"]["details"]["tier_from"],
-        json!({"bound":"orders::named-write"})
-    );
-    assert_eq!(
-        open[3],
-        json!({"function_id":"orders::plain-write", "status":"allowed"})
-    );
-}
-
 fn caller(id: &str, targets: &[&str]) -> Value {
     function(
         id,
@@ -220,133 +151,52 @@ fn caller(id: &str, targets: &[&str]) -> Value {
 }
 
 #[test]
-fn unresolved_private_or_malformed_bounds_and_marked_payloads_are_not_permission() {
-    let project = Project::new(
-        "\
-fx: {tiers: {only-source: {grade: declared, effects: {connects: all}}}}
-containers:
-  support: {worker: path://./support, fx: {tiers: [only-source]}}
-  orders: {worker: path://./orders}
-",
+fn a_private_function_of_another_container_and_a_marked_payload_are_not_permission() {
+    let project = Project::new(PROJECT);
+    let targets = [
+        "help::inner",
+        "orders::bridge",
+        "orders::payload",
+        "orders::plain",
+        "orders::private",
+    ];
+    let mut inner = function("help::inner", "confirmed", json!([]));
+    inner["private"] = json!(true);
+    let mut hidden = caller("help::hidden", &["orders::plain"]);
+    hidden["private"] = json!(true);
+    project.interface(
+        "support",
+        json!([caller("help::open", &targets), hidden, inner]),
     );
-    let open = caller(
-        "help::open",
-        &[
-            "orders::legacy",
-            "orders::no-grade",
-            "orders::not-assigned",
-            "orders::null",
-            "orders::payload",
-            "orders::private",
-        ],
-    );
-    let mut unresolved = caller("help::unresolved", &["orders::legacy"]);
-    unresolved["bound"] = json!("absent");
-    project.interface("support", json!([open, unresolved]));
     project.interface(
         "orders",
         json!([
-            {"id":"orders::legacy", "grade":"confirmed", "effects":[]},
-            {"id":"orders::no-grade", "grade":"confirmed", "effects":[], "bound":{"effects":{}}},
-            {"id":"orders::not-assigned", "grade":"confirmed", "effects":[], "bound":"only-source"},
-            {"id":"orders::null", "grade":"confirmed", "effects":[], "bound":null},
-            {"id":"orders::payload", "grade":"confirmed", "effects":[], "bound":"read-only",
+            function("orders::bridge", "confirmed", json!([call("orders::private")])),
+            function("orders::plain", "confirmed", json!([])),
+            {"id":"orders::payload", "grade":"confirmed", "effects":[],
                 "request":{"type":"string", "x-iii-function-ref":true}},
             {"id":"orders::private", "grade":"confirmed", "effects":[], "private":true},
         ]),
     );
     let result = project.inspect(Some("support"));
     let sources = &result["workers"][0]["sources"];
-    let open = sources[0]["calls"].as_array().unwrap();
-    assert_eq!(
-        open[0],
-        json!({"function_id":"orders::legacy", "status":"allowed"})
-    );
-    assert_eq!(open.len(), 6);
-    for (decision, (id, reason)) in open[1..].iter().zip([
-        ("orders::no-grade", "invalid function bound"),
-        ("orders::not-assigned", "not assigned to container 'orders'"),
-        ("orders::null", "invalid function bound"),
-        ("orders::payload", "needs actual payload"),
-        (
-            "orders::private",
-            "is private; its function bound is unavailable",
-        ),
+    assert_eq!(sources[0]["source"], "help::hidden");
+    assert_eq!(sources[0]["calls"][0]["status"], "allowed");
+    let open = sources[1]["calls"].as_array().unwrap();
+    assert_eq!(open.len(), targets.len());
+    for ((decision, id), reason) in open.iter().zip(targets).zip([
+        None,
+        None,
+        Some("needs actual payload"),
+        None,
+        Some("is private; only its own worker can call it"),
     ]) {
         assert_eq!(decision["function_id"], id);
-        assert_eq!(decision["status"], "unknown", "{decision}");
-        assert!(
-            decision["reason"].as_str().unwrap().contains(reason),
-            "{decision}"
-        );
+        let status = reason.map_or("allowed", |_| "unknown");
+        assert_eq!(decision["status"], status, "{decision}");
+        let text = decision["reason"].as_str().unwrap_or_default();
+        assert!(text.contains(reason.unwrap_or_default()), "{decision}");
     }
-    let unresolved = &sources[1]["calls"][0];
-    assert_eq!(unresolved["status"], "unknown");
-    assert!(
-        unresolved["reason"]
-            .as_str()
-            .unwrap()
-            .contains("not assigned to container 'support'")
-    );
-}
-
-#[test]
-fn deeper_bounds_need_exact_hop_context_unless_a_static_refusal_already_stands() {
-    let project = Project::new(PROJECT);
-    let source = caller(
-        "help::handle",
-        &[
-            "orders::bridge",
-            "orders::copied",
-            "orders::cycle",
-            "orders::denied",
-            "orders::leaf",
-        ],
-    );
-    project.interface("support", json!([source]));
-    let entry = |id, effects| function(id, "confirmed", effects);
-    let mut cycle = entry("orders::cycle", json!([call("orders::cycle")]));
-    cycle["bound"] = json!("read-only");
-    let mut leaf = entry("orders::leaf", json!([effect("read", "orders:Table")]));
-    leaf["bound"] = json!("read-only");
-    project.interface(
-        "orders",
-        json!([
-            entry("orders::bridge", json!([call("orders::leaf")])),
-            entry("orders::copied", json!([{
-                "kind":"call", "function":"orders::leaf", "from":{"function":"orders::bridge", "grade":"confirmed"}
-            }])),
-            cycle,
-            entry("orders::denied", json!([call("orders::leaf"), effect("write", "orders:Table")])),
-            leaf,
-        ]),
-    );
-    let result = project.inspect(Some("support"));
-    let calls = result["workers"][0]["sources"][0]["calls"]
-        .as_array()
-        .unwrap();
-    assert_eq!(calls.len(), 5);
-    for (decision, (id, expected)) in calls.iter().zip([
-        ("orders::bridge", "unknown"),
-        ("orders::copied", "allowed"),
-        ("orders::cycle", "unknown"),
-        ("orders::denied", "denied"),
-        ("orders::leaf", "allowed"),
-    ]) {
-        assert_eq!(decision["function_id"], id);
-        assert_eq!(decision["status"], expected, "{decision}");
-    }
-    for (index, id) in [(0, "orders::leaf"), (2, "orders::cycle")] {
-        let reason = calls[index]["reason"].as_str().unwrap();
-        assert!(
-            reason.contains(id) && reason.contains("exact hop context"),
-            "{reason}"
-        );
-    }
-    assert_eq!(
-        calls[3]["error"]["details"]["tier_from"],
-        json!({"worker":"support"})
-    );
 }
 
 #[test]
@@ -495,21 +345,11 @@ containers:
 
     let mut marked = root;
     marked["request"] = json!({"type": "string", "x-iii-function-ref": true});
-    project.interface("orders", json!([marked.clone(), reference.clone()]));
+    project.interface("orders", json!([marked, reference]));
     let result = project.inspect(Some("support"));
     assert_eq!(
         result["workers"][0]["sources"][0]["calls"][0]["status"],
         "unknown"
-    );
-
-    marked["bound"] = json!("read-only");
-    project.interface("orders", json!([marked, reference]));
-    let result = project.inspect(Some("support"));
-    let decision = &result["workers"][0]["sources"][0]["calls"][0];
-    assert_eq!(decision["status"], "denied");
-    assert_eq!(
-        decision["error"]["details"]["tier_from"],
-        json!({"bound":"orders::get"})
     );
 }
 
@@ -854,7 +694,7 @@ containers:
         "orders",
         json!({
             "source": {"gone.py": "sha256:old"},
-            "functions": [{"id": "orders::get", "grade": "confirmed", "effects": [], "bound": "read-only",
+            "functions": [{"id": "orders::get", "grade": "confirmed", "effects": [],
                 "request": {"type": "string", "x-iii-function-ref": true}}]
         }),
     );
