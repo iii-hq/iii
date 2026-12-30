@@ -20,7 +20,6 @@ use iii_fx_policy::{
     Denial, FunctionId, GradeSource, Name, Origin, Reason, ScopeLimit, denial_details,
     graph::{Namespace, SummaryMode},
 };
-use iii_sdk::RegisterFunction;
 use serde_json::{Value, json};
 
 use super::{Place, error::FxError, place_of, target, trust};
@@ -264,24 +263,15 @@ fn denial_can_depend_on_payload(denial: &Denial, scopes: &[ScopeLimit]) -> bool 
 
 /// Register the read-only inspector with the Compose daemon.
 pub fn register(daemon: &Arc<Daemon>) {
-    let shared = Arc::clone(daemon);
-    let mut registration = RegisterFunction::new_async(move |input: Value| {
-        let daemon = Arc::clone(&shared);
-        let request = super::decode_request::<TiersRequest>(FUNCTION_ID, input);
-        async move { handle(daemon, request?).await }
-    })
-    .description(DESCRIPTION)
-    .metadata(json!({"idempotent": true, "default_timeout_ms": 60_000}));
-    if let Some(schema) = schema_for_value::<TiersRequest>() {
-        registration = registration.request_format(schema);
-    }
-    if let Some(schema) = schema_for_value::<TiersResult>() {
-        registration = registration.response_format(schema);
-    }
-    daemon
-        .engine()
-        .client()
-        .register_function(FUNCTION_ID, registration);
+    super::register_function(
+        daemon,
+        FUNCTION_ID,
+        DESCRIPTION,
+        json!({ "default_timeout_ms": 60_000, "idempotent": true }),
+        schema_for_value::<TiersRequest>(),
+        schema_for_value::<TiersResult>(),
+        handle,
+    );
 }
 
 async fn handle(daemon: Arc<Daemon>, request: TiersRequest) -> Result<Value, iii_sdk::Error> {

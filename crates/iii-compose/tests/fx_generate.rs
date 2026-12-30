@@ -12,29 +12,18 @@
 //! `tsc` and `node` on the library is ignored: it needs the node tooling of
 //! the repository (`pnpm install`).
 
+mod generate_fixture;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use iii_compose::fx::Place;
 use iii_compose::fx::error::FxError;
 use iii_compose::fx::generate::{GenerateRequest, GenerateResult, Install, generate};
 
-/// The fixture workers, and the language of each one (`None`: a package).
-const WORKERS: [(&str, Option<&str>); 6] = [
-    ("audit", Some("python")),
-    ("http", None),
-    ("notes", Some("rust")),
-    ("orders", Some("typescript")),
-    ("state", Some("rust")),
-    ("stock", Some("go")),
-];
+use generate_fixture::{WORKERS, all, files, fixtures, names, place, project, small_project};
 
 const LIBRARY: &str = "worker-clients/javascript";
-
-fn fixtures() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fx")
-}
 
 fn golden() -> PathBuf {
     fixtures().join("generate/javascript")
@@ -57,57 +46,8 @@ fn compose_text(workers: &[&str]) -> String {
     text
 }
 
-/// A project: the compose file, a folder with `iii.worker.yaml` and
-/// `interface.json` for each path worker, and the package folder of `http`.
-fn project() -> tempfile::TempDir {
-    let root = tempfile::tempdir().expect("a temp folder");
-    let names: Vec<&str> = WORKERS.iter().map(|(name, _)| *name).collect();
-    fs::write(
-        root.path().join("worker-compose.yaml"),
-        compose_text(&names),
-    )
-    .expect("compose");
-    for (name, language) in WORKERS {
-        let folder = match language {
-            Some(language) => {
-                let folder = root.path().join("workers").join(name);
-                fs::create_dir_all(&folder).expect("folder");
-                fs::write(
-                    folder.join("iii.worker.yaml"),
-                    format!("name: {name}\nlanguage: {language}\n"),
-                )
-                .expect("manifest");
-                folder
-            }
-            None => {
-                let folder = root.path().join(".iii/workers").join(name);
-                fs::create_dir_all(&folder).expect("folder");
-                folder
-            }
-        };
-        fs::copy(
-            fixtures().join(name).join("interface.json"),
-            folder.join("interface.json"),
-        )
-        .expect("interface");
-    }
-    root
-}
-
-fn place(root: &Path) -> Place {
-    Place {
-        compose: Some(root.join("worker-compose.yaml")),
-        working: root.to_path_buf(),
-    }
-}
-
 fn request(workers: &[&str]) -> GenerateRequest {
-    GenerateRequest {
-        file: None,
-        target: "javascript".into(),
-        workers: workers.iter().map(|w| w.to_string()).collect(),
-        ..GenerateRequest::default()
-    }
+    generate_fixture::request("javascript", workers)
 }
 
 fn verify(root: &Path, workers: &[&str]) -> Result<GenerateResult, FxError> {
@@ -126,30 +66,8 @@ fn run_err(root: &Path, workers: &[&str]) -> FxError {
     generate(&request(workers), &place(root)).expect_err("an error")
 }
 
-/// The files of a folder, by name, with their text.
-fn files(folder: &Path) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = fs::read_dir(folder)
-        .expect("read the folder")
-        .map(|entry| {
-            let entry = entry.expect("entry");
-            let name = entry.file_name().to_string_lossy().into_owned();
-            (name, fs::read_to_string(entry.path()).expect("read"))
-        })
-        .collect();
-    out.sort();
-    out
-}
-
-fn names(folder: &Path) -> Vec<String> {
-    files(folder).into_iter().map(|(name, _)| name).collect()
-}
-
 fn text(root: &Path, file: &str) -> String {
     fs::read_to_string(root.join(LIBRARY).join(file)).expect("read")
-}
-
-fn all() -> Vec<&'static str> {
-    WORKERS.iter().map(|(name, _)| *name).collect()
 }
 
 #[test]
@@ -611,34 +529,6 @@ fn a_file_of_a_person_in_the_library_stays() {
     assert!(!root.path().join(LIBRARY).join("notes.js").exists());
 }
 
-/// A project of `path://` TypeScript workers in `root/<base>`: each worker
-/// with an interface of these function ids.
-fn small_project(root: &Path, base: &str, workers: &[(&str, &[&str])]) -> PathBuf {
-    let project = root.join(base);
-    let mut compose = String::from("containers:\n");
-    for (name, ids) in workers {
-        compose.push_str(&format!("  {name}:\n    worker: path://workers/{name}\n"));
-        let folder = project.join("workers").join(name);
-        fs::create_dir_all(&folder).expect("folder");
-        fs::write(
-            folder.join("iii.worker.yaml"),
-            format!("name: {name}\nlanguage: typescript\n"),
-        )
-        .expect("manifest");
-        let functions: Vec<serde_json::Value> = ids
-            .iter()
-            .map(|id| serde_json::json!({ "id": id }))
-            .collect();
-        fs::write(
-            folder.join("interface.json"),
-            serde_json::json!({ "functions": functions }).to_string(),
-        )
-        .expect("interface");
-    }
-    fs::write(project.join("worker-compose.yaml"), compose).expect("compose");
-    project
-}
-
 #[test]
 fn a_kept_worker_file_counts_in_the_check_of_the_export_names() {
     // One call of both; a call of one that is a group of the other.
@@ -648,7 +538,11 @@ fn a_kept_worker_file_counts_in_the_check_of_the_export_names() {
         (["orders::item", "orders::item::save"], "orders.item"),
     ] {
         let root = tempfile::tempdir().expect("a temp folder");
-        let project = small_project(root.path(), ".", &[("a", &ids[..1]), ("b", &ids[1..])]);
+        let project = small_project(
+            root.path(),
+            "typescript",
+            &[("a", &ids[..1]), ("b", &ids[1..])],
+        );
         run(&project, &["a"]);
         let before = files(&project.join(LIBRARY));
         let expected = format!("`a` and `b` both give `{name}`: the index exports one name once.");
@@ -673,7 +567,7 @@ fn two_workers_with_calls_below_one_name_give_one_object() {
         ("state", &["state::get", "cron::state::get"]),
         ("web", &["web::fetch"]),
     ];
-    let project = small_project(root.path(), ".", &ids);
+    let project = small_project(root.path(), "typescript", &ids);
     // Each worker keeps its files as they are alone; the index joins the name.
     run(&project, &["state", "web"]);
     let alone = text(&project, "state.js");
@@ -703,7 +597,7 @@ fn a_kept_type_name_out_of_ascii_counts_as_in_one_call() {
     let workers: [(&str, &[&str]); 2] = [("a", &["Shop::café"]), ("b", &["shop::café"])];
     let expected = "`a` and `b` both give `ShopCaféInput`: the index exports one name once.";
     let root = tempfile::tempdir().expect("a temp folder");
-    let project = small_project(root.path(), ".", &workers);
+    let project = small_project(root.path(), "typescript", &workers);
     assert_eq!(run_err(&project, &["a", "b"]).to_string(), expected);
     // `a` first, then `b` alone: the type names of `a` come from its file.
     run(&project, &["a"]);
@@ -738,7 +632,11 @@ fn an_empty_library_gives_the_same_installs_again() {
 #[test]
 fn a_kept_worker_needs_both_of_its_files() {
     let root = tempfile::tempdir().expect("a temp folder");
-    let project = small_project(root.path(), ".", &[("a", &["a::get"]), ("b", &["b::get"])]);
+    let project = small_project(
+        root.path(),
+        "typescript",
+        &[("a", &["a::get"]), ("b", &["b::get"])],
+    );
     let library = project.join(LIBRARY);
     let message = |file: &str, problem: &str| {
         format!(
@@ -872,7 +770,11 @@ fn a_worker_with_only_its_types_file_is_in_the_library() {
 #[test]
 fn an_install_path_with_a_space_is_one_word() {
     let root = tempfile::tempdir().expect("a temp folder");
-    let project = small_project(root.path(), "my project", &[("web", &["web::get"])]);
+    let project = small_project(
+        &root.path().join("my project"),
+        "typescript",
+        &[("web", &["web::get"])],
+    );
     // The worker is out of the project folder: the path to the library has the space.
     fs::rename(project.join("workers/web"), root.path().join("web")).expect("move");
     fs::write(
@@ -913,7 +815,7 @@ fn a_schema_that_expands_too_far_writes_nothing() {
     definitions.insert("D16".into(), serde_json::json!({ "type": "string" }));
     let schema = serde_json::json!({ "$ref": "#/definitions/D0", "definitions": definitions });
     let root = tempfile::tempdir().expect("a temp folder");
-    let project = small_project(root.path(), ".", &[("big", &["big::get"])]);
+    let project = small_project(root.path(), "typescript", &[("big", &["big::get"])]);
     let interface = serde_json::json!({ "functions": [{ "id": "big::get", "request": schema }] });
     fs::write(
         project.join("workers/big/interface.json"),

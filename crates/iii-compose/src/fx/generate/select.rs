@@ -29,6 +29,7 @@ use super::super::json::{Json, Obj};
 use super::super::list::repeated_id;
 use super::super::source::{relative, source_of};
 use super::super::target::INTERFACE_FILE;
+use super::bad;
 use crate::config::{ComposeFile, Container, WorkerSource};
 
 /// The files of the library that are not of one worker.
@@ -60,10 +61,6 @@ pub struct Selection {
     /// The workers whose files leave: their container left the compose file.
     pub remove: Vec<String>,
     pub warnings: Vec<String>,
-}
-
-fn bad(message: impl Into<String>) -> FxError {
-    FxError::bad(message)
 }
 
 /// The selection of a call. `existing`: the workers that have files in the

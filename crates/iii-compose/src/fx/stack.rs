@@ -60,6 +60,7 @@ use super::error::FxError;
 use super::gate::Token;
 use super::json::Json;
 use super::judge::host_of;
+use super::lock;
 use super::mocks::{FunctionMocks, Place};
 use super::observe::EVENTS;
 use super::refusals::{Act, Did, Refusals, Refused, Stranger, Taken};
@@ -237,9 +238,7 @@ pub struct Vms(Arc<Mutex<Vec<String>>>);
 
 impl Vms {
     fn lock(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
-        self.0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        lock(&self.0)
     }
 
     pub fn add(&self, sandbox_id: &str) {
@@ -481,19 +480,13 @@ impl Stack {
         self.call(SEAL_ARM, request, SHORT)
             .await
             .map_err(|error| failed(error.to_string()))?;
-        self.tokens
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(token);
+        lock(&self.tokens).push(token);
         Ok(())
     }
 
     /// `text` with no token of the check: a worker can print its environment.
     pub fn hide(&self, mut text: String) -> String {
-        let tokens = self
-            .tokens
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let tokens = lock(&self.tokens);
         let own = [self.seal.secret()]
             .into_iter()
             .chain(self.seal.check_token());
@@ -832,12 +825,6 @@ fn terminate(process: &Supervised) {
 
 #[cfg(not(unix))]
 fn terminate(_process: &Supervised) {}
-
-fn lock(parts: &Mutex<Parts>) -> std::sync::MutexGuard<'_, Parts> {
-    parts
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
 
 fn remove_dir(dir: &Path) {
     let _ = std::fs::remove_dir_all(dir);

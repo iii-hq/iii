@@ -105,6 +105,8 @@ pub mod stack;
 pub mod start;
 pub mod take;
 pub mod target;
+#[cfg(test)]
+mod testing;
 pub mod tiers;
 pub mod trust;
 pub mod verify;
@@ -113,7 +115,7 @@ pub mod vm;
 use std::collections::HashSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use futures::FutureExt;
 use iii_sdk::{OutputStream, RegisterFunction};
@@ -275,12 +277,17 @@ impl Bench for LiveBench {
 /// The folders that a check runs on now.
 static RUNNING: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
 
+/// The guard of `mutex`, also after a panic of one that held it.
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// One check of a folder at a time: the folder is free again on drop.
 struct Running(PathBuf);
 
 impl Running {
     fn take(folder: &Path) -> Result<Running, FxError> {
-        let mut running = RUNNING.lock().unwrap_or_else(|p| p.into_inner());
+        let mut running = lock(&RUNNING);
         if !running.insert(folder.to_path_buf()) {
             return Err(FxError::Busy {
                 path: folder.to_path_buf(),
@@ -292,10 +299,7 @@ impl Running {
 
 impl Drop for Running {
     fn drop(&mut self) {
-        RUNNING
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&self.0);
+        lock(&RUNNING).remove(&self.0);
     }
 }
 
@@ -605,32 +609,52 @@ pub fn register(daemon: &Arc<Daemon>) {
 
 /// [`register`] with another [`Bench`], for a test.
 pub fn register_with<B: Bench + Clone>(daemon: &Arc<Daemon>, bench: B) {
+    use crate::remote::{schema_for_value, with_progress};
+    register_function(
+        daemon,
+        FUNCTION_ID,
+        DESCRIPTION,
+        json!({ "default_timeout_ms": TIMEOUT_MS, "idempotent": false }),
+        with_progress(schema_for_value::<CheckRequest>()),
+        schema_for_value::<CheckResult>(),
+        move |daemon, request| handle(daemon, request, bench.clone()),
+    );
+}
+
+/// Registers an `fx::*` function on the daemon's engine. `handle` gets the decoded request.
+fn register_function<Q, F>(
+    daemon: &Arc<Daemon>,
+    id: &'static str,
+    description: &str,
+    metadata: Value,
+    request: Option<Value>,
+    response: Option<Value>,
+    handle: impl Fn(Arc<Daemon>, Q) -> F + Clone + Send + Sync + 'static,
+) where
+    Q: serde::de::DeserializeOwned + Send + 'static,
+    F: Future<Output = Result<Value, iii_sdk::Error>> + Send + 'static,
+{
     let shared = Arc::clone(daemon);
     let mut registration = RegisterFunction::new_async(move |input: Value| {
         let daemon = Arc::clone(&shared);
-        let request = decode_request::<CheckRequest>(FUNCTION_ID, input);
-        let bench = bench.clone();
-        async move { handle(daemon, request?, bench).await }
+        let request = decode_request::<Q>(id, input);
+        let handle = handle.clone();
+        async move { handle(daemon, request?).await }
     })
-    .description(DESCRIPTION)
-    .metadata(json!({ "default_timeout_ms": TIMEOUT_MS, "idempotent": false }));
-    if let Some(schema) =
-        crate::remote::with_progress(crate::remote::schema_for_value::<CheckRequest>())
-    {
+    .description(description)
+    .metadata(metadata);
+    if let Some(schema) = request {
         registration = registration.request_format(schema);
     }
-    if let Some(schema) = crate::remote::schema_for_value::<CheckResult>() {
+    if let Some(schema) = response {
         registration = registration.response_format(schema);
     }
-    daemon
-        .engine()
-        .client()
-        .register_function(FUNCTION_ID, registration);
+    daemon.engine().client().register_function(id, registration);
 }
 
 /// The payload of a call to an `fx::*` function as its request, without the engine's caller
 /// field (see [`crate::request`]). A request that does not decode is `FX_BAD_REQUEST`.
-pub(crate) fn decode_request<T: serde::de::DeserializeOwned>(
+fn decode_request<T: serde::de::DeserializeOwned>(
     function_id: &str,
     input: Value,
 ) -> Result<T, iii_sdk::Error> {

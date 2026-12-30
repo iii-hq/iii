@@ -3211,15 +3211,8 @@ pub async fn conclude<D: Driver>(each: Vec<OneRun>, driver: &mut D) -> Result<Ch
 #[cfg(test)]
 mod tests {
     use super::super::observe::EVENTS;
+    use super::super::testing::obj;
     use super::*;
-
-    fn obj(text: &str) -> Obj {
-        serde_json::from_str::<Json>(text)
-            .expect("JSON")
-            .as_obj()
-            .cloned()
-            .expect("an object")
-    }
 
     /// The plan keeps the schemas of the target's types, and not the ones of
     /// another worker of the run.

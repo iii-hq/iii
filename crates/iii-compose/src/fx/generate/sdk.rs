@@ -37,6 +37,7 @@ use regex::Regex;
 use super::super::error::FxError;
 use super::super::source::{read_toml, relative, workspace_root};
 use super::super::target::read_manifest;
+use super::bad;
 use crate::config::{ComposeFile, WorkerSource};
 
 /// The Rust SDK of this tree: its version is the version of iii.
@@ -58,10 +59,6 @@ static GO_VERSION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$")
         .expect("a valid regex")
 });
-
-fn bad(message: impl Into<String>) -> FxError {
-    FxError::bad(message)
-}
 
 /// The version of the SDK of this iii: the version of the Rust SDK of its tree.
 pub fn tree_version() -> String {
@@ -93,28 +90,20 @@ pub enum Published {
 
 /// The first release, or release candidate, that has the current client. An
 /// earlier version that is not an alpha counts as one without it.
-const FIRST_RELEASE: Option<&str> = Some("0.29.0-rc.1");
+const FIRST_RELEASE: &str = "0.29.0-rc.1";
 
 /// The first alpha that has it.
 const FIRST_ALPHA: &str = "0.27.1-alpha.2";
 
 /// Which published SDKs have the current client, for the SDK of `version`.
 pub fn published(version: &str) -> Published {
-    published_since(version, FIRST_RELEASE)
-}
-
-/// [`published`], with the first release that has the current client.
-pub(super) fn published_since(version: &str, release: Option<&str>) -> Published {
     let parse = |version: &str| semver::Version::parse(version).ok();
     let Some(version) = parse(version) else {
         return Published::Nowhere;
     };
     if version.pre.starts_with("alpha") && Some(&version) >= parse(FIRST_ALPHA).as_ref() {
         Published::Only
-    } else if release
-        .and_then(parse)
-        .is_some_and(|first| version >= first)
-    {
+    } else if Some(&version) >= parse(FIRST_RELEASE).as_ref() {
         Published::From
     } else {
         Published::Nowhere
@@ -220,7 +209,7 @@ pub fn rust_requirement(
     };
     let requirement = exact_table(worker.unwrap_or_else(|| version_table(&ours)));
     if let Some(version) = registry_version(&requirement)
-        && !has_client(&version, FIRST_RELEASE)
+        && !has_client(&version)
     {
         warnings.push(no_client(
             &format!("{taken} `{version}`"),
@@ -251,16 +240,17 @@ fn registry_version(requirement: &toml::Table) -> Option<String> {
 
 /// Whether each version that a requirement of Cargo takes has the current
 /// client: it is one alpha (`=0.28.0-alpha.4`), or it has a lower bound that is
-/// `release` or higher.
-fn has_client(requirement: &str, release: Option<&str>) -> bool {
+/// [`FIRST_RELEASE`] or higher.
+fn has_client(requirement: &str) -> bool {
     let parsed = semver::VersionReq::parse(requirement).unwrap_or_default();
-    parsed.comparators.iter().any(|bound| {
-        match published_since(&version_of(bound).to_string(), release) {
+    parsed
+        .comparators
+        .iter()
+        .any(|bound| match published(&version_of(bound).to_string()) {
             Published::Only => bound.op == semver::Op::Exact,
             Published::From => !matches!(bound.op, semver::Op::Less | semver::Op::LessEq),
             Published::Nowhere => false,
-        }
-    })
+        })
 }
 
 /// The version of a bound: `>=0.28` is 0.28.0.
@@ -414,7 +404,7 @@ fn node_warnings_at(compose: &ComposeFile, tree: &str) -> Vec<String> {
             let Some(range) = package["dependencies"]["iii-sdk"].as_str() else {
                 continue;
             };
-            if !npm_has_client(range, FIRST_RELEASE) {
+            if !npm_has_client(range) {
                 let taken = format!("`{worker}` takes iii-sdk `{range}`");
                 out.push(no_client(&taken, "JavaScript", &ours, tree));
             }
@@ -427,14 +417,14 @@ fn node_warnings_at(compose: &ComposeFile, tree: &str) -> Vec<String> {
 /// space is an "and", and `||` an "or". A folder, a URL, `workspace:*`,
 /// `catalog:`, an alias (`npm:`) and the tag `alpha` count as yes: they do not
 /// say a version, or say it in another place or form.
-fn npm_has_client(range: &str, release: Option<&str>) -> bool {
+fn npm_has_client(range: &str) -> bool {
     range.contains([':', '/'])
         || range.trim() == "alpha"
         || range.split("||").all(|part| {
             let part = part.split_whitespace().collect::<Vec<_>>().join(", ");
             match semver::Version::parse(part.trim_start_matches(['=', 'v'])) {
-                Ok(version) => published_since(&version.to_string(), release) != Published::Nowhere,
-                Err(_) => has_client(&part, release),
+                Ok(version) => published(&version.to_string()) != Published::Nowhere,
+                Err(_) => has_client(&part),
             }
         })
 }
@@ -564,12 +554,9 @@ mod tests {
     fn a_published_sdk_has_the_current_client_or_not() {
         // An alpha has it, and says nothing of the versions after it.
         for alpha in ["0.28.0-alpha.4", "0.27.1-alpha.2", "0.28.1-alpha.1"] {
-            for release in [None, Some("0.29.0-rc.1")] {
-                assert_eq!(published_since(alpha, release), Published::Only, "{alpha}");
-            }
+            assert_eq!(published(alpha), Published::Only, "{alpha}");
         }
-        // Each other version is one without it, until a release says that it has it.
-        for (version, after) in [
+        for (version, is_published) in [
             ("0.27.1-alpha.1", Published::Nowhere),
             ("0.28.1", Published::Nowhere),
             ("0.28.2", Published::Nowhere),
@@ -577,12 +564,8 @@ mod tests {
             ("0.29.0", Published::From),
             ("1.0.0", Published::From),
         ] {
-            assert_eq!(published_since(version, None), Published::Nowhere);
-            assert_eq!(published_since(version, Some("0.29.0-rc.1")), after);
+            assert_eq!(published(version), is_published, "{version}");
         }
-        assert_eq!(published("0.28.2"), Published::Nowhere);
-        assert_eq!(published("0.29.0-rc.1"), Published::From);
-        assert_eq!(published("0.29.0"), Published::From);
     }
 
     #[test]
@@ -615,7 +598,7 @@ mod tests {
         ] {
             assert_eq!(exact_alpha(same), same);
         }
-        assert!(has_client("=0.28.0-alpha.4", None));
+        assert!(has_client("=0.28.0-alpha.4"));
         // Each of these takes 0.28.1, or can.
         for range in [
             "~0.28.0-alpha.4",
@@ -627,12 +610,10 @@ mod tests {
             "*",
             "not one",
         ] {
-            assert!(!has_client(range, None), "{range}");
-            assert!(!has_client(range, Some("0.29.0")), "{range}");
+            assert!(!has_client(range), "{range}");
         }
         for range in ["0.29", "=0.29.0", ">=0.29.1, <0.31", "~0.30", "1"] {
-            assert!(!has_client(range, None), "{range}");
-            assert!(has_client(range, Some("0.29.0")), "{range}");
+            assert!(has_client(range), "{range}");
         }
     }
 
@@ -664,7 +645,6 @@ mod tests {
 
     #[test]
     fn a_range_of_npm_that_takes_a_stable_with_no_current_client_is_known() {
-        let first = Some("0.29.0");
         // npm installs 0.28.1 for each of these, or can.
         for range in [
             "^0.28.0-alpha.4",
@@ -677,8 +657,7 @@ mod tests {
             "*",
             "",
         ] {
-            assert!(!npm_has_client(range, None), "{range}");
-            assert!(!npm_has_client(range, first), "{range}");
+            assert!(!npm_has_client(range), "{range}");
         }
         for range in [
             "0.28.0-alpha.4",
@@ -690,11 +669,10 @@ mod tests {
             "npm:iii-sdk@^0.28.0",
             "github:iii-hq/iii",
         ] {
-            assert!(npm_has_client(range, None), "{range}");
+            assert!(npm_has_client(range), "{range}");
         }
         for range in ["^0.29.0", ">=0.29.0 <0.31.0", "0.29.0 || ^0.30.0"] {
-            assert!(!npm_has_client(range, None), "{range}");
-            assert!(npm_has_client(range, first), "{range}");
+            assert!(npm_has_client(range), "{range}");
         }
     }
 

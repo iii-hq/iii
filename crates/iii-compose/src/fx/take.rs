@@ -320,11 +320,8 @@ pub(super) fn put(payload: &mut Value, to: &str, value: Value) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::testing::json;
     use super::*;
-
-    fn json(text: &str) -> Json {
-        serde_json::from_str(text).expect("JSON")
-    }
 
     fn case(function: &str, name: &str, payload: &str, take: &[(&str, &str, &str)]) -> Case {
         let take = take.iter().map(|(case, from, to)| Take {

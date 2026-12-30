@@ -86,14 +86,6 @@ impl Arch {
         }
     }
 
-    /// The Rust target.
-    pub fn triple(self) -> &'static str {
-        match self {
-            Arch::X86_64 => "x86_64-unknown-linux-gnu",
-            Arch::Aarch64 => "aarch64-unknown-linux-gnu",
-        }
-    }
-
     /// The `GOARCH`.
     pub fn goarch(self) -> &'static str {
         match self {
