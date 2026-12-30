@@ -225,36 +225,74 @@ mod tests {
         assert!(records.answer(second, "watch").is_none());
     }
 
+    /// Puts `records`, which holds `held` answers, one past its limit with
+    /// distinct ids of one connection, which it returns. They expire before
+    /// `until`, `0` first of all.
+    fn overfill(records: &Tombstones, held: usize, until: Instant) -> Uuid {
+        let connection = Uuid::new_v4();
+        let reason = Arc::new(ErrorBody::new(observe_codes::EXPIRED, "expired"));
+        let first = until - Duration::from_secs(30);
+        for n in 0..=(MAX_TOMBSTONES - held) as u64 {
+            records.remember(
+                connection,
+                Arc::from(n.to_string()),
+                reason.clone(),
+                first + Duration::from_micros(n),
+                false,
+            );
+        }
+        connection
+    }
+
+    /// Past the limit, an answer for an id that another connection has one
+    /// for too goes first, the earliest of them. Which ids those are follows
+    /// what is remembered again, removed and moved by a `Reattach`.
     #[test]
-    fn shared_deadlines_follow_replacement_removal_and_reattach() {
-        let records = Tombstones::default();
-        let first = Uuid::new_v4();
-        let second = Uuid::new_v4();
+    fn a_shared_id_gives_way_first_as_its_answers_change() {
+        let [first, second, back] = [(); 3].map(|()| Uuid::new_v4());
         let reason = Arc::new(ErrorBody::new(observe_codes::EXPIRED, "expired"));
         let until = Instant::now() + Duration::from_secs(60);
-        let later = until + Duration::from_secs(1);
-        let id: Arc<str> = Arc::from("watch");
-        records.remember(first, id.clone(), reason.clone(), until, false);
-        records.remember(second, id.clone(), reason.clone(), later, false);
-        records.remember(
-            first,
-            id.clone(),
-            reason.clone(),
-            later + Duration::from_secs(1),
-            false,
+        let after = |seconds| until + Duration::from_secs(seconds);
+        let remember = |records: &Tombstones, connection, until| {
+            records.remember(connection, Arc::from("watch"), reason.clone(), until, false);
+        };
+        let shared = || {
+            let records = Tombstones::default();
+            remember(&records, first, until);
+            remember(&records, second, after(1));
+            records
+        };
+
+        let records = shared();
+        let others = overfill(&records, 2, until);
+        assert!(records.answer(first, "watch").is_none(), "the earliest");
+        assert!(records.answer(second, "watch").is_some());
+        assert!(records.answer(others, "0").is_some());
+
+        let records = shared();
+        remember(&records, first, after(2));
+        let others = overfill(&records, 2, until);
+        assert!(
+            records.answer(second, "watch").is_none(),
+            "now the earliest"
         );
-        assert_eq!(
-            lock(&records.retention).shared.first(),
-            Some(&(later, second, id.clone()))
-        );
-        records.remove(second, &id);
-        assert!(lock(&records.retention).shared.is_empty());
-        records.remember(second, id.clone(), reason, until, false);
+        assert!(records.answer(first, "watch").is_some());
+        assert!(records.answer(others, "0").is_some());
+
+        // No longer shared: the earliest of all goes instead.
+        let records = shared();
+        records.remove(second, "watch");
+        let others = overfill(&records, 1, until);
+        assert!(records.answer(first, "watch").is_some());
+        assert!(records.answer(others, "0").is_none());
+
+        let records = shared();
         assert_eq!(records.take(first).len(), 1);
-        assert!(lock(&records.retention).shared.is_empty());
-        assert_eq!(records.take(second).len(), 1);
-        let retention = lock(&records.retention);
-        assert!(retention.owners.is_empty() && retention.expiry.is_empty());
+        remember(&records, back, after(2));
+        let others = overfill(&records, 2, until);
+        assert!(records.answer(second, "watch").is_none());
+        assert!(records.answer(back, "watch").is_some());
+        assert!(records.answer(others, "0").is_some());
     }
 
     #[test]

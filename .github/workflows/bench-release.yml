@@ -1,10 +1,20 @@
 name: Benchmark Release
 
+# Release tags get here through bench-release-tag.yml, which calls this file at main: the runner group
+# of BENCH_RUNNER only accepts bench-release.yml@refs/heads/main, and a workflow that a tag starts
+# runs at the tag. The github context is the caller's, so the release that is measured is the tag.
 on:
-  push:
-    tags:
-      - 'iii/v*'
+  workflow_call:
+    secrets:
+      SLACK_BOT_TOKEN:
+        required: false
+      SLACK_CHANNEL_ID:
+        required: false
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to measure, such as iii/v0.29.0-rc.1. Empty measures the branch this runs on'
+        required: false
 
 permissions:
   contents: write
@@ -16,13 +26,49 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   III_TELEMETRY_ENABLED: "false"
+  # What is measured: the tag asked for, or the tag or branch that started the run.
+  MEASURED_REF: ${{ inputs.tag || github.ref_name }}
+  # The committed UI assets are enough here; engine/build.rs rebuilds them on a runner that has pnpm.
+  SKIP_UI_BUILD: "1"
 
 jobs:
   benchmark:
     name: Run Benchmarks
-    runs-on: ubuntu-latest
+    # The BENCH_RUNNER repository variable names another machine, without a commit. Give it one of
+    # its own per job: this job has a write token. The published history steps when it changes; the
+    # comparison with the previous release does not, both versions run here.
+    # A manual run of another branch stays on GitHub's: the runner group would never start it.
+    runs-on: ${{ (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main') && vars.BENCH_RUNNER || 'ubuntu-latest' }}
+    # Two builds and two runs take about 1h30; confirming many slower benchmarks can add as much.
+    timeout-minutes: 300
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || '' }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      # The release is only what is measured. The scripts and the page come from where this workflow
+      # does, so a tag cut from an older branch neither misses their fixes nor publishes its old page.
+      - name: Check out the benchmark tooling
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then REV="$GITHUB_SHA"; else REV=origin/main; fi
+          git worktree add --detach "$RUNNER_TEMP/tooling" "$REV"
+          echo "TOOLING=$RUNNER_TEMP/tooling/.github/scripts" >> "$GITHUB_ENV"
+          echo "MEASURED_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+
+      # ubuntu-latest has them all; another runner may not.
+      - name: Install missing tools
+        run: |
+          MISSING=()
+          command -v cc >/dev/null || MISSING+=(build-essential)
+          command -v python3 >/dev/null || MISSING+=(python3)
+          command -v gh >/dev/null || MISSING+=(gh)
+          [[ -x /usr/bin/time ]] || MISSING+=(time)
+          if [[ ${#MISSING[@]} -gt 0 ]]; then
+            sudo apt-get update
+            sudo apt-get install -y "${MISSING[@]}"
+          fi
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -50,23 +96,43 @@ jobs:
           RUNNER
           chmod +x "$RUNNER_TEMP/bench-runner.sh"
 
-      - name: Run benchmarks
-        id: bench
-        run: |
-          HOST="$(rustc -vV | sed -n 's/^host: //p')"
-          RUNNER_VAR="CARGO_TARGET_$(echo "$HOST" | tr 'a-z-' 'A-Z_')_RUNNER"
-          env "$RUNNER_VAR=$RUNNER_TEMP/bench-runner.sh" cargo bench -p iii --bench '*' -- --output-format bencher 2>&1 | tee bench-output.txt
-
       - name: Extract version from tag
         id: meta
         run: |
-          if [[ "$GITHUB_REF_NAME" == iii/v* ]]; then
-            VERSION="${GITHUB_REF_NAME#iii/v}"
+          if [[ "$MEASURED_REF" == iii/v* ]]; then
+            VERSION="${MEASURED_REF#iii/v}"
           else
             VERSION="manual-$(date +%Y%m%d-%H%M%S)"
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
+      - name: Check out the previous stable release
+        id: baseline
+        run: |
+          TAG="$(python3 "$TOOLING/bench_release.py" baseline "$MEASURED_REF")"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          if [[ -n "$TAG" ]]; then
+            git worktree add --detach "$RUNNER_TEMP/baseline" "refs/tags/$TAG"
+          fi
+
+      # Measures the previous stable release and this one side by side, and runs again what got
+      # slower: see the script. bench-output.txt has the numbers of this release only.
+      - name: Run benchmarks
+        id: bench
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          BASELINE: ${{ steps.baseline.outputs.tag }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          HOST="$(rustc -vV | sed -n 's/^host: //p')"
+          RUNNER_VAR="CARGO_TARGET_$(echo "$HOST" | tr 'a-z-' 'A-Z_')_RUNNER"
+          ARGS=(--version "v$VERSION" --scratch "$RUNNER_TEMP/bench-confirm" --run-url "$RUN_URL")
+          if [[ -n "$BASELINE" ]]; then
+            ARGS+=(--baseline "$BASELINE" --baseline-dir "$RUNNER_TEMP/baseline")
+          fi
+          env "$RUNNER_VAR=$RUNNER_TEMP/bench-runner.sh" python3 "$TOOLING/bench_release.py" run "${ARGS[@]}"
+
+      # The history compares runs of different machines, so neither of the two stores alerts.
       - name: Store benchmark result
         uses: benchmark-action/github-action-benchmark@v1
         with:
@@ -77,10 +143,8 @@ jobs:
           benchmark-data-dir-path: dev/bench
           github-token: ${{ secrets.GITHUB_TOKEN }}
           auto-push: true
-          alert-threshold: '120%'
-          comment-on-alert: true
-          summary-always: true
-          alert-comment-cc-users: '@iii-hq/engine'
+          ref: ${{ env.MEASURED_SHA }}
+          comment-on-alert: false
 
       # iii.dev/benchmarks reads the history above when it builds.
       - name: Rebuild iii.dev/benchmarks
@@ -124,24 +188,69 @@ jobs:
           benchmark-data-dir-path: dev/bench
           github-token: ${{ secrets.GITHUB_TOKEN }}
           auto-push: true
-          alert-threshold: '150%'
-          comment-on-alert: true
-          summary-always: true
-          alert-comment-cc-users: '@iii-hq/engine'
+          ref: ${{ env.MEASURED_SHA }}
+          comment-on-alert: false
+
+      # The two stores above own data.js; the page and comparisons.json next to it come from here.
+      - name: Publish the page and the comparison
+        if: ${{ !cancelled() && steps.bench.outcome == 'success' }}
+        run: |
+          PAGES="$RUNNER_TEMP/gh-pages"
+          for ATTEMPT in 1 2 3; do
+            git fetch origin gh-pages
+            git worktree remove --force "$PAGES" 2>/dev/null || true
+            git worktree add --detach "$PAGES" FETCH_HEAD
+            python3 "$TOOLING/publish_bench_page.py" --report bench-compare.json --commit "$MEASURED_SHA" --site "$PAGES/dev/bench"
+            git -C "$PAGES" add dev/bench
+            if git -C "$PAGES" diff --cached --quiet; then echo "nothing changed"; exit 0; fi
+            git -C "$PAGES" -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit -m "publish the benchmark page and comparison for $MEASURED_REF"
+            # Another workflow may have pushed to gh-pages in between: start again from its tip.
+            if git -C "$PAGES" push origin HEAD:gh-pages; then exit 0; fi
+            echo "::warning::push to gh-pages failed (attempt $ATTEMPT)"
+          done
+          exit 1
+
+      - name: Comment on the commit when a regression is confirmed
+        if: ${{ !cancelled() && steps.bench.outputs.regressions != '' && steps.bench.outputs.regressions != '0' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api "repos/$GITHUB_REPOSITORY/commits/$MEASURED_SHA/comments" -F body=@bench-comment.md --silent
 
       - name: Upload raw criterion data
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: criterion-data-${{ steps.meta.outputs.version }}
-          path: target/criterion/
+          path: |
+            target/criterion/
+            bench-compare.json
           retention-days: 90
+
+      # After everything is published: what was measured is kept, and the run is not a success.
+      - name: Fail an incomplete run
+        if: ${{ !cancelled() && steps.bench.outputs.problems != '' && steps.bench.outputs.problems != '0' }}
+        run: |
+          echo "::error::${{ steps.bench.outputs.problems }} problem(s) while measuring, listed in the run summary"
+          exit 1
 
       - name: Generate benchmark summary
         if: always()
         id: summary
         run: |
           VERSION="${{ steps.meta.outputs.version }}"
+          BASELINE="${{ steps.baseline.outputs.tag }}"
+          REGRESSIONS="${{ steps.bench.outputs.regressions }}"
+          COMPARED="${{ steps.bench.outputs.compared }}"
+          PROBLEMS="${{ steps.bench.outputs.problems }}"
           BENCH_COUNT=$(grep -c "^test " bench-output.txt 2>/dev/null || echo "0")
+          COMPARISON="not compared with an earlier release"
+          if [[ -n "$BASELINE" && "${COMPARED:-0}" != "0" ]]; then
+            COMPARISON="${REGRESSIONS} confirmed regressions against ${BASELINE#iii/}"
+          fi
+          if [[ "${PROBLEMS:-0}" != "0" ]]; then
+            COMPARISON="${COMPARISON}, incomplete run (${PROBLEMS} problems)"
+          fi
           if [[ "${{ job.status }}" == "success" ]]; then
             STATUS_ICON=":large_green_circle:"
           else
@@ -154,7 +263,7 @@ jobs:
             echo "body<<EOFSLACK"
             printf '%s %s\n%s\n%s' \
               "${STATUS_ICON}" "*Benchmark Results* — iii v${VERSION}" \
-              "${BENCH_COUNT} benchmarks collected" \
+              "${BENCH_COUNT} benchmarks collected, ${COMPARISON}" \
               "<${PAGES_URL}|View historical charts> | <${WORKFLOW_URL}|View workflow>"
             echo ""
             echo "EOFSLACK"

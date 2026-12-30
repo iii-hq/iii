@@ -371,6 +371,10 @@ Reattaching the previous connection leaves the replacement unaffected.
 If the new session may hold the previous name, its observers keep that name even when the worker
 registers under another name on the list.
 
+A replacement started for a handover (`engine::workers::handover`) registers the name like any other
+worker, so its session needs the grant too. Without it, the replacement is refused and the running
+worker keeps the name.
+
 `engine::workers::register` claims the name of the calling connection. The engine refuses it as
 an `Observe` target and rejects an `InvokeFunction` that requests the `enqueue` action for it
 with `FORBIDDEN`.

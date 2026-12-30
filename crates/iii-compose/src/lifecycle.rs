@@ -20,7 +20,7 @@
 //!    drops those edges, then only the deleted container stops.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     time::{Duration, Instant},
 };
 
@@ -28,10 +28,10 @@ use futures::StreamExt;
 use serde::Serialize;
 
 use crate::{
-    config::{ComposeFile, Container, RestartPolicy},
+    config::{ComposeFile, Container, RestartOrder, RestartPolicy},
     configuration::merge,
     dag,
-    engine::EngineClient,
+    engine::{Cancelled, EngineClient, Handover, PeerCopy, Replacement},
     error::{ComposeError, Result},
     hooks,
     logs::LogStore,
@@ -223,6 +223,9 @@ pub struct LifecycleCtx<'a> {
     /// The VMs a 0.26 daemon left running, by container: each is stopped when its container
     /// next starts (spec 7.3, step 2).
     pub(crate) legacy_vms: &'a std::sync::Mutex<BTreeMap<String, crate::state::VmRecord>>,
+    /// `--up --take-over`: the workers another copy of this project runs are replaced, all of
+    /// them or none. Holds the containers `--leave-running` names.
+    pub(crate) take_over: Option<&'a BTreeSet<String>>,
 }
 
 impl LifecycleCtx<'_> {
@@ -260,6 +263,58 @@ struct RetryRecovery {
     attempt: u32,
     total_attempts: u32,
     elapsed: Duration,
+}
+
+/// A start beside the process that holds the container's name, under an open handover.
+#[derive(Clone, Copy)]
+enum Beside<'a> {
+    None,
+    /// Ready is having taken the name over.
+    Complete(&'a Handover),
+    /// Ready is having registered all it will, still waiting for the name.
+    Ready(&'a Handover),
+}
+
+/// What a `--take-over` has to move, and to put back when it gives up.
+#[derive(Default)]
+struct TakeOver {
+    /// Containers started beside the worker that holds their name, with the handover's id.
+    held: BTreeMap<String, Handover>,
+    /// Each container's configuration as the running copy had it: the two share the entries.
+    configured: BTreeMap<String, Option<(String, serde_yaml::Value)>>,
+    /// The running copy when this one began, if it said.
+    peers: Option<PeerCopy>,
+    /// It was asked then, and gave no answer.
+    silent: bool,
+}
+
+impl TakeOver {
+    async fn read(ctx: &LifecycleCtx<'_>, order: &[String]) -> Result<Self> {
+        let mut configured = BTreeMap::new();
+        for key in order {
+            configured.insert(key.clone(), active_config(ctx, key).await?);
+        }
+        Ok(Self {
+            held: BTreeMap::new(),
+            configured,
+            peers: None,
+            silent: false,
+        })
+    }
+
+    /// Ends every handover, so nothing of the other copy moves.
+    async fn cancel(&self, ctx: &LifecycleCtx<'_>) {
+        for handover in self.held.values() {
+            ctx.engine.cancel_handover(&handover.id).await;
+        }
+    }
+
+    /// Puts back the configuration the other copy had for `key`.
+    async fn restore(&self, ctx: &LifecycleCtx<'_>, key: &str) {
+        let configured = self.configured.get(key).cloned().flatten();
+        // A failure is said on the console.
+        let _ = restore_config(ctx, key, configured).await;
+    }
 }
 
 enum StartFailure {
@@ -389,6 +444,55 @@ async fn up_scoped(
     // operation. Named so the closing line reports the partial project.
     let mut not_required_failures = Vec::new();
     let max_parallel_workers = crate::parallelism::max_parallel_workers();
+    let take_over = if ctx.take_over.is_some() {
+        TakeOver::read(ctx, &order).await
+    } else {
+        Ok(TakeOver::default())
+    };
+    let mut take_over = match take_over {
+        Ok(take_over) => take_over,
+        // Nothing has started: what could not be read could not be put back.
+        Err(error) => {
+            report::daemon_line(&format!("{}: {error}", error.code()), true);
+            report::summary_failed("up", error.code(), began.elapsed());
+            return Some(OpResult {
+                operation_id,
+                status: OpStatus::Failed,
+                changed: false,
+                containers: results,
+                primary_error: Some(OpError::from(&error)),
+            });
+        }
+    };
+    if ctx.take_over.is_some() && ctx.engine.holds_handover() {
+        match ctx.engine.peer_copy(ctx.project_namespace, ctx.file).await {
+            Ok(peers) => take_over.peers = Some(peers),
+            Err(unanswered) => take_over.silent = unanswered.silent,
+        }
+    }
+    // No handover of the daemon's name, and no other has been opened yet: there is no daemon
+    // here to take over, so nothing of the project should be running.
+    if ctx.take_over.is_some()
+        && !ctx.engine.holds_handover()
+        && let Some(error) = without_daemon(ctx, &order).await
+    {
+        report::daemon_line(&format!("{}: {error}", error.code()), true);
+        report::summary_failed("up", error.code(), began.elapsed());
+        return Some(OpResult {
+            operation_id,
+            status: OpStatus::Failed,
+            changed: false,
+            containers: results,
+            primary_error: Some(OpError::from(&error)),
+        });
+    }
+    // While nothing has moved, losing the engine ends the take-over, once a handover is open
+    // (the daemon watches from the moment it connects).
+    let shutdown = match shutdown {
+        Some(shutdown) if ctx.take_over.is_some() => Some(shutdown.or(ctx.engine.lost_signal())),
+        None if ctx.take_over.is_some() => Some(ctx.engine.lost_signal()),
+        shutdown => shutdown,
+    };
 
     // Everything this operation will touch, drawn before any of it moves, so an
     // operator sees the shape rather than a line at a time.
@@ -419,11 +523,12 @@ async fn up_scoped(
                 children,
                 records,
                 &started,
+                &take_over,
                 &mut results,
                 &operation_id,
             )
             .await;
-            return None;
+            return engine_lost(ctx, operation_id, results, began);
         }
 
         let mut starting: Vec<String> = Vec::new();
@@ -458,9 +563,15 @@ async fn up_scoped(
             let start_operation_id = operation_id.clone();
             async move {
                 let began = Instant::now();
-                let outcome =
-                    start_one_with_retries(ctx, &key, shutdown, Some(&start_operation_id)).await;
-                (key, began.elapsed(), outcome)
+                let (outcome, handover) = if ctx.take_over.is_some() {
+                    start_beside(ctx, &key, shutdown, &start_operation_id).await
+                } else {
+                    let operation = Some(start_operation_id.as_str());
+                    let outcome =
+                        start_one_with_retries(ctx, &key, shutdown, operation, Beside::None);
+                    (outcome.await, None)
+                };
+                (key, began.elapsed(), outcome, handover)
             }
         }))
         .buffer_unordered(max_parallel_workers);
@@ -469,8 +580,36 @@ async fn up_scoped(
         // the already-launched wave before rollback so no child is orphaned.
         let mut failure: Option<(String, ComposeError)> = None;
         let mut interrupted = false;
-        while let Some((key, took, outcome)) = outcomes.next().await {
+        // What is up already does not wait for the rest of the wave to be stopped.
+        let mut killed = ctx.take_over.is_none();
+        loop {
+            let next = tokio::select! {
+                biased;
+                () = lost(ctx.engine), if !killed => {
+                    for key in &started {
+                        if let Some(child) = children.get(key) {
+                            child.stop(std::time::Duration::ZERO).await;
+                        }
+                    }
+                    killed = true;
+                    continue;
+                }
+                next = outcomes.next() => next,
+            };
+            let Some((key, took, outcome, handover)) = next else {
+                break;
+            };
             let key = &key;
+            let beside = handover.is_some();
+            if let Some(handover) = handover {
+                if matches!(outcome, StartAttempt::Failed(_)) {
+                    // Its name stays where it is, whatever becomes of the others.
+                    ctx.engine.cancel_handover(&handover.id).await;
+                    take_over.restore(ctx, key).await;
+                } else {
+                    take_over.held.insert(key.clone(), handover);
+                }
+            }
             match outcome {
                 StartAttempt::Ready {
                     record,
@@ -484,16 +623,24 @@ async fn up_scoped(
                             recovery.total_attempts,
                             recovery.elapsed,
                         );
+                    } else if beside {
+                        report::starting(key, "ready to take over");
                     } else {
                         report::ready(key, took);
+                    }
+                    if ctx.engine.is_lost() {
+                        child.stop(std::time::Duration::ZERO).await;
                     }
                     records.insert(key.clone(), record);
                     children.insert(key.clone(), *child);
                     started.push(key.clone());
                     if let Some(operation) = crate::operation::active(&operation_id) {
-                        operation
-                            .emit(Some(key), "ready", "registered with engine")
-                            .await;
+                        let detail = if beside {
+                            "ready to take over"
+                        } else {
+                            "registered with engine"
+                        };
+                        operation.emit(Some(key), "ready", detail).await;
                         operation.completed_one().await;
                     }
                     results.push(ContainerResult {
@@ -544,11 +691,12 @@ async fn up_scoped(
                 children,
                 records,
                 &started,
+                &take_over,
                 &mut results,
                 &operation_id,
             )
             .await;
-            return None;
+            return engine_lost(ctx, operation_id, results, began);
         }
 
         if let Some((_, error)) = failure {
@@ -558,6 +706,7 @@ async fn up_scoped(
                 children,
                 records,
                 &started,
+                &take_over,
                 &mut results,
                 &operation_id,
             )
@@ -572,6 +721,72 @@ async fn up_scoped(
             });
         }
     }
+
+    // The project as the running copy names it: its own compose file.
+    let mut peer_file = None;
+    if ctx.take_over.is_some() {
+        // On the heap: this function's own state is near what a test thread's stack holds.
+        let verdict = Box::pin(before_moving(
+            ctx,
+            children,
+            records,
+            &started,
+            &mut take_over,
+            &mut results,
+            &mut peer_file,
+            &mut not_required_failures,
+            shutdown.clone(),
+            &operation_id,
+        ))
+        .await;
+        // The watch ends here, past the last look: nothing drops the connection from now on.
+        ctx.engine.disarm_watch();
+        let lost =
+            ctx.engine.is_lost() || (ctx.engine.holds_handover() && !ctx.engine.is_connected());
+        if lost {
+            ctx.engine.drop_lost().await;
+        }
+        // Lost or asked to stop, whatever the checks said.
+        let stop = lost || shutdown.as_ref().is_some_and(|signal| signal.requested());
+        let verdict = verdict.filter(|_| !stop);
+        if !matches!(verdict, Some(None)) {
+            if let Some(Some((key, error))) = &verdict {
+                report::failed(key, error.code(), &error.to_string());
+                if let Some(result) = results.iter_mut().find(|result| &result.container == key) {
+                    result.error = Some(OpError::from(error));
+                }
+            }
+            report::plan_done();
+            rollback(
+                ctx,
+                children,
+                records,
+                &started,
+                &take_over,
+                &mut results,
+                &operation_id,
+            )
+            .await;
+            let Some(Some((_, error))) = verdict else {
+                return engine_lost(ctx, operation_id, results, began);
+            };
+            report::summary_failed("up", error.code(), began.elapsed());
+            return Some(OpResult {
+                operation_id,
+                status: OpStatus::Failed,
+                changed: !started.is_empty(),
+                containers: results,
+                primary_error: Some(OpError::from(&error)),
+            });
+        }
+    }
+
+    let left = if take_over.held.is_empty() {
+        Vec::new()
+    } else {
+        let (results, retire) = (&mut results, Retire::new(ctx, peer_file));
+        complete_take_over(ctx, children, records, &order, &take_over, results, retire).await
+    };
 
     // Declaration order, whatever order they finished in: the JSON is a
     // contract, and a caller diffing two runs should not see the machine's
@@ -588,13 +803,373 @@ async fn up_scoped(
     if !not_required_failures.is_empty() {
         report::not_required_failed(&not_required_failures);
     }
-    report::summary_ok("up", changed, results.len(), began.elapsed());
+    let incomplete = (!left.is_empty()).then(|| ComposeError::TakeOverIncomplete {
+        containers: left.join(", "),
+    });
+    match &incomplete {
+        Some(error) => {
+            report::daemon_line(&format!("{}: {error}", error.code()), true);
+            report::summary_failed("up", error.code(), began.elapsed());
+        }
+        None => report::summary_ok("up", changed, results.len(), began.elapsed()),
+    }
     Some(OpResult {
         operation_id,
-        status: OpStatus::Ok,
+        status: if incomplete.is_some() {
+            OpStatus::Failed
+        } else {
+            OpStatus::Ok
+        },
         changed: changed > 0,
         containers: results,
-        primary_error: None,
+        primary_error: incomplete.as_ref().map(OpError::from),
+    })
+}
+
+/// All of a take-over between the new workers' start and the first name to move: compares the two
+/// copies, gives up on the workers that are not `required` and not ready, and takes one last look
+/// at the rest. Answers why nothing may move, if anything; `None` when `shutdown` cut it short.
+#[allow(clippy::too_many_arguments)]
+async fn before_moving(
+    ctx: &LifecycleCtx<'_>,
+    children: &mut Children,
+    records: &mut BTreeMap<String, ChildRecord>,
+    started: &[String],
+    take_over: &mut TakeOver,
+    results: &mut [ContainerResult],
+    peer_file: &mut Option<String>,
+    not_required_failures: &mut Vec<String>,
+    shutdown: Option<crate::shutdown::ShutdownSignal>,
+    operation_id: &str,
+) -> Option<Option<(String, ComposeError)>> {
+    let mut not_ready = Vec::new();
+    let conflicts = conflicts(ctx, children, started, take_over, peer_file, &mut not_ready);
+    let conflict = match shutdown.clone() {
+        Some(signal) => signal.run(conflicts).await?,
+        None => conflicts.await,
+    };
+    if conflict.is_some() {
+        return Some(conflict);
+    }
+    if !not_ready.is_empty() {
+        not_required_failures.extend(not_ready.iter().map(|(key, _)| key.clone()));
+        leave_with_the_running_copy(
+            ctx,
+            children,
+            records,
+            take_over,
+            results,
+            not_ready,
+            operation_id,
+        )
+        .await;
+    }
+    if !ctx.engine.holds_handover() {
+        return Some(None);
+    }
+    let look = last_look(ctx, children, started, take_over);
+    match shutdown {
+        Some(signal) => signal.run(look).await,
+        None => Some(look.await),
+    }
+}
+
+/// The last look before the first name moves, after everything that can take long: the first
+/// `required` worker of the new copy, held or not, that is no longer alive and ready.
+async fn last_look(
+    ctx: &LifecycleCtx<'_>,
+    children: &Children,
+    started: &[String],
+    take_over: &TakeOver,
+) -> Option<(String, ComposeError)> {
+    for key in started.iter().filter(|key| is_required(ctx.file, key)) {
+        let Some(child) = children.get(key) else {
+            continue;
+        };
+        let (wait, logs) = (ctx.file.stop_timeout, ctx.logs.dir());
+        let ready = match take_over.held.get(key) {
+            Some(handover) => ctx
+                .engine
+                .handover_ready(&handover.id, key, child, wait, logs)
+                .await
+                .map(drop),
+            None => {
+                ctx.engine
+                    .still_ready(ctx.project_namespace, key, child, wait, logs)
+                    .await
+            }
+        };
+        if let Err(error) = ready {
+            return Some((key.clone(), error));
+        }
+    }
+    None
+}
+
+/// Gives up on each worker of the new copy that is `not_ready`, and not `required`: its name stays
+/// where it is, as that of one that never got ready does.
+async fn leave_with_the_running_copy(
+    ctx: &LifecycleCtx<'_>,
+    children: &mut Children,
+    records: &mut BTreeMap<String, ChildRecord>,
+    take_over: &mut TakeOver,
+    results: &mut [ContainerResult],
+    not_ready: Vec<(String, ComposeError)>,
+    operation_id: &str,
+) {
+    for (key, error) in not_ready {
+        stop_one(ctx, children, records, &key).await;
+        if let Some(handover) = take_over.held.remove(&key) {
+            ctx.engine.cancel_handover(&handover.id).await;
+        }
+        take_over.restore(ctx, &key).await;
+        report::failed(
+            &key,
+            error.code(),
+            &strip_container_prefix(&error.to_string(), &key),
+        );
+        record_start_failure(ctx, records, &key, &error);
+        emit(operation_id, &key, "failed", &error.to_string()).await;
+        if let Some(result) = results.iter_mut().find(|result| result.container == key) {
+            result.state = ChildStatus::Failed;
+            result.changed = false;
+            result.error = Some(OpError::from(&error));
+        }
+    }
+}
+
+/// Why a take-over with no daemon to take over cannot go on: workers of the project are running.
+async fn without_daemon(ctx: &LifecycleCtx<'_>, order: &[String]) -> Option<ComposeError> {
+    let mut running = Vec::new();
+    for key in order {
+        if ctx
+            .engine
+            .is_registered(ctx.project_namespace, key)
+            .await
+            .unwrap_or(false)
+        {
+            running.push(key.as_str());
+        }
+    }
+    if running.is_empty() {
+        return None;
+    }
+    let mut daemons = ctx
+        .engine
+        .registered_namespaces(crate::daemon::DAEMON_WORKER_NAME)
+        .await
+        .unwrap_or_default();
+    daemons.retain(|namespace| namespace != ctx.compose_namespace);
+    Some(ComposeError::TakeOverNoDaemon {
+        containers: running.join(", "),
+        namespace: ctx.project_namespace.to_string(),
+        daemon_namespace: ctx.compose_namespace.to_string(),
+        others: match daemons.is_empty() {
+            true => String::new(),
+            false => format!(" (compose daemons answer in: {})", daemons.join(", ")),
+        },
+    })
+}
+
+/// Returns when the watch has found the engine lost.
+async fn lost(engine: &EngineClient) {
+    let mut signal = engine.lost_signal();
+    signal.wait().await;
+}
+
+/// How long the running copy is away before it counts as stopped.
+const RUNNING_COPY_AWAY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long a rollback waits for an engine that is away.
+const ROLLBACK_WAITS: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// How long a worker started under a new name is given to have its registrations answered.
+const REGISTRATIONS_SETTLE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Why nothing may move: a `required` worker of the new copy that is no longer ready, or the first
+/// function one registers that another worker of the running copy serves, since a name is what
+/// moves and such a function would be left with neither. The others that are not ready, whatever
+/// the reason, go to `not_ready`: moving a name to one would leave it unserved.
+async fn conflicts(
+    ctx: &LifecycleCtx<'_>,
+    children: &Children,
+    started: &[String],
+    take_over: &TakeOver,
+    peer_file: &mut Option<String>,
+    not_ready: &mut Vec<(String, ComposeError)>,
+) -> Option<(String, ComposeError)> {
+    // Nothing to take over, nothing to compare with.
+    if !ctx.engine.holds_handover() {
+        return None;
+    }
+    let peers = match peers(ctx, started, take_over).await {
+        Ok(peers) => {
+            *peer_file = peers.file;
+            peers.containers
+        }
+        Err(error) => {
+            let key = started.first()?.clone();
+            let error = ComposeError::TakeOverUnchecked {
+                message: error.to_string(),
+            };
+            return Some((key, error));
+        }
+    };
+    if started.iter().any(|key| !take_over.held.contains_key(key)) {
+        tokio::time::sleep(REGISTRATIONS_SETTLE).await;
+    }
+    // What each worker was refused, and what each replacement registers.
+    let mut ready = BTreeMap::new();
+    for key in started {
+        let replacement = match (take_over.held.get(key), children.get(key)) {
+            (Some(handover), Some(child)) => {
+                let ready = ctx.engine.handover_ready(
+                    &handover.id,
+                    key,
+                    child,
+                    ctx.file.stop_timeout,
+                    ctx.logs.dir(),
+                );
+                match ready.await {
+                    Ok(replacement) => replacement,
+                    // It was ready, and died or lost its connection since: nothing has moved yet,
+                    // so nothing does.
+                    Err(error) if is_required(ctx.file, key) => {
+                        return Some((key.clone(), error));
+                    }
+                    Err(error) => {
+                        not_ready.push((key.clone(), error));
+                        Replacement::default()
+                    }
+                }
+            }
+            _ => Replacement {
+                contested: ctx
+                    .engine
+                    .refused_functions(ctx.project_namespace, key)
+                    .await,
+                ..Default::default()
+            },
+        };
+        ready.insert(key, replacement);
+    }
+    for key in started {
+        // What the running copy's worker was refused too.
+        let already = match take_over.held.contains_key(key) {
+            true => {
+                ctx.engine
+                    .refused_functions(ctx.project_namespace, key)
+                    .await
+            }
+            false => Vec::new(),
+        };
+        let elsewhere = ready[key].contested.iter().find_map(|(function, owner)| {
+            let owner = owner
+                .as_ref()
+                .filter(|owner| *owner != key && peers.contains(owner))?;
+            // It changes nothing while the worker that serves it goes on registering it.
+            if already.iter().any(|(refused, _)| refused == function)
+                && ready
+                    .get(owner)
+                    .is_some_and(|owner| owner.functions.contains(function))
+            {
+                return None;
+            }
+            Some((function.clone(), owner.clone()))
+        });
+        if let Some((function, from)) = elsewhere {
+            let error = ComposeError::FunctionChangesWorker {
+                function,
+                from,
+                to: key.clone(),
+            };
+            return Some((key.clone(), error));
+        }
+    }
+    None
+}
+
+/// The running copy. One that stopped meanwhile, as a worker that cannot be handed over asks for,
+/// no longer says: then as it was when this copy began. It counts as stopped once it has been away
+/// for longer than a reconnect takes, and is given its workers' time to stop.
+async fn peers(
+    ctx: &LifecycleCtx<'_>,
+    started: &[String],
+    take_over: &TakeOver,
+) -> Result<PeerCopy> {
+    let deadline = Instant::now() + ctx.file.stop_timeout + RUNNING_COPY_AWAY;
+    let mut away_since = None;
+    loop {
+        let error = match ctx.engine.peer_copy(ctx.project_namespace, ctx.file).await {
+            Ok(peers) => return Ok(peers),
+            // Silent all along: a lost machine keeps its names for a minute and answers nothing in
+            // it, and whoever started this copy can wait for the names instead.
+            Err(unanswered) if unanswered.silent && take_over.silent => {
+                return Err(*unanswered.error);
+            }
+            Err(unanswered) => *unanswered.error,
+        };
+        if running_copy_left(ctx, started, take_over).await {
+            let since = *away_since.get_or_insert_with(Instant::now);
+            if let Some(peers) = &take_over.peers
+                && since.elapsed() >= RUNNING_COPY_AWAY
+            {
+                return Ok(peers.clone());
+            }
+        } else {
+            away_since = None;
+        }
+        // One that is away by then is given the time to count as stopped.
+        if Instant::now() >= deadline && (away_since.is_none() || take_over.peers.is_none()) {
+            return Err(error);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+}
+
+/// Whether the copy being taken over is gone: no daemon answers for it, and none of its workers is
+/// there. One that was killed leaves its workers behind.
+async fn running_copy_left(
+    ctx: &LifecycleCtx<'_>,
+    started: &[String],
+    take_over: &TakeOver,
+) -> bool {
+    let gone = async |namespace: &str, name: &str| {
+        matches!(ctx.engine.is_registered(namespace, name).await, Ok(false))
+    };
+    if !gone(ctx.compose_namespace, crate::daemon::DAEMON_WORKER_NAME).await {
+        return false;
+    }
+    // A name this copy found free is its own worker's.
+    let its = take_over.peers.iter().flat_map(|copy| &copy.containers);
+    for key in its.filter(|key| take_over.held.contains_key(*key) || !started.contains(key)) {
+        if !gone(ctx.project_namespace, key).await {
+            return false;
+        }
+    }
+    true
+}
+
+/// What an `up` whose start was cut short comes to: cancelled, or, in a take-over that lost the
+/// engine, failed.
+fn engine_lost(
+    ctx: &LifecycleCtx<'_>,
+    operation_id: String,
+    results: Vec<ContainerResult>,
+    began: Instant,
+) -> Option<OpResult> {
+    if !ctx.engine.is_lost() {
+        return None;
+    }
+    let error = ComposeError::TakeOverEngineLost;
+    report::daemon_line(&format!("{}: {error}", error.code()), true);
+    report::summary_failed("up", error.code(), began.elapsed());
+    Some(OpResult {
+        operation_id,
+        status: OpStatus::Failed,
+        changed: false,
+        containers: results,
+        primary_error: Some(OpError::from(&error)),
     })
 }
 
@@ -631,6 +1206,7 @@ fn record_start_failure(
             status: ChildStatus::Failed,
             started_at: crate::state::now_unix(),
             last_error: None,
+            update_pending: false,
         });
     record.status = ChildStatus::Failed;
     record.last_error = Some(error.to_string());
@@ -805,6 +1381,30 @@ async fn restart_one_scoped(
     } else {
         report::plan_labeled(&[(key.to_string(), 0)], &version_labels(ctx.file, [key]));
     }
+    if retry.is_none()
+        && let Some(handover) = open_handover(ctx, children, key).await
+    {
+        let shutdown = match shutdown.clone().filter(|_| cancel_replacement) {
+            Some(signal) => signal.or(ctx.shutdown.signal()),
+            None => ctx.shutdown.signal(),
+        };
+        match replace_running(
+            ctx,
+            children,
+            records,
+            key,
+            &operation_id,
+            &handover,
+            shutdown,
+            began,
+        )
+        .await
+        {
+            Replaced::Done(result) => return Some(result),
+            Replaced::Interrupted => return None,
+            Replaced::Lost => {}
+        }
+    }
     emit(&operation_id, key, "stopping", "stopping").await;
     let stopped = stop_one(ctx, children, records, key).await;
 
@@ -845,8 +1445,14 @@ async fn restart_one_scoped(
     let started = Instant::now();
     // Public individual restarts finish their replacement. Preparation's explicit signal
     // instead drains the replacement, as daemon shutdown does, without dropping ownership.
-    let outcome =
-        start_one_attempt(ctx, key, Some(replacement_shutdown), Some(&operation_id)).await;
+    let outcome = start_one_attempt(
+        ctx,
+        key,
+        Some(replacement_shutdown),
+        Some(&operation_id),
+        Beside::None,
+    )
+    .await;
     let took = started.elapsed();
 
     let result = match outcome {
@@ -927,6 +1533,195 @@ async fn restart_one_scoped(
         changed: true,
         containers: vec![result],
         primary_error: None,
+    })
+}
+
+/// What starting a replacement beside a running container came to.
+enum Replaced {
+    /// It took over, or did not start and the running one was left as it was.
+    Done(OpResult),
+    /// The daemon is shutting down.
+    Interrupted,
+    /// It took the name and then failed. The container is to be stopped and started as any other.
+    Lost,
+}
+
+/// Opens the handover of a container that restarts `start-first`. `None` when it restarts by
+/// stopping first: it asked for that, it is not running, or it cannot run twice, which is said.
+async fn open_handover(ctx: &LifecycleCtx<'_>, children: &Children, key: &str) -> Option<Handover> {
+    let container = ctx.file.containers.get(key)?;
+    if container.restart.order != RestartOrder::StartFirst || !is_running(children, key) {
+        return None;
+    }
+    let refused = if crate::sandbox::runs_in_vm(container) {
+        "it runs in a VM".to_string()
+    } else {
+        match open_with_token(ctx, key).await {
+            Ok(handover) => return Some(handover),
+            Err(reason) => reason.to_string(),
+        }
+    };
+    report::daemon_line(
+        &format!("{key}: cannot start before it stops, stopping it first: {refused}"),
+        false,
+    );
+    None
+}
+
+/// Starts the replacement of a running container beside it, and stops the running one once the
+/// replacement has its name and the calls it was running are answered.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The restart's state, borrowed apart so the two processes can be held at once"
+)]
+async fn replace_running(
+    ctx: &LifecycleCtx<'_>,
+    children: &mut Children,
+    records: &mut BTreeMap<String, ChildRecord>,
+    key: &str,
+    operation_id: &str,
+    handover: &Handover,
+    shutdown: crate::shutdown::ShutdownSignal,
+    began: Instant,
+) -> Replaced {
+    report::starting(key, "starting beside the running worker");
+    emit(
+        operation_id,
+        key,
+        "starting",
+        "starting beside the running worker",
+    )
+    .await;
+    let started = Instant::now();
+    let configured = match active_config(ctx, key).await {
+        Ok(configured) => configured,
+        // What cannot be read cannot be put back: nothing is started beside the running worker,
+        // which stays whatever becomes of the handover.
+        Err(error) => {
+            handover.cancel(ctx.engine).await;
+            let message = format!("{error}; {key} keeps running as it was");
+            return kept_running(records, key, operation_id, &error, message, began).await;
+        }
+    };
+    let outcome = start_one_attempt(
+        ctx,
+        key,
+        Some(shutdown),
+        Some(operation_id),
+        Beside::Complete(handover),
+    );
+    match outcome.await {
+        StartAttempt::Ready { record, child, .. } => {
+            let took = started.elapsed();
+            // Nothing is routed to it any more: it only has to exit.
+            stop_one(ctx, children, records, key).await;
+            report::ready(key, took);
+            emit(operation_id, key, "ready", "registered with engine").await;
+            records.insert(key.to_string(), record);
+            children.insert(key.to_string(), *child);
+            report::plan_done();
+            report::summary_ok("restart", 1, 1, began.elapsed());
+            Replaced::Done(OpResult {
+                operation_id: operation_id.to_string(),
+                status: OpStatus::Ok,
+                changed: true,
+                containers: vec![ContainerResult {
+                    container: key.to_string(),
+                    state: ChildStatus::Ready,
+                    changed: true,
+                    error: None,
+                }],
+                primary_error: None,
+            })
+        }
+        StartAttempt::Failed(error) => {
+            // An engine that restarted knows no handover, and may have given the free name to the
+            // replacement: the running worker is then refused it, for good.
+            let refused = matches!(error, ComposeError::HandoverNotOpen { .. })
+                && !comes_back(ctx, key).await;
+            if refused || handover.may_have_moved(ctx.engine).await {
+                report::daemon_line(
+                    &format!(
+                        "{key}: the replacement failed after it may have taken over, starting again: {error}"
+                    ),
+                    false,
+                );
+                return Replaced::Lost;
+            }
+            let message = match restore_config(ctx, key, configured).await {
+                Ok(()) => format!("{error}; {key} keeps running as it was"),
+                Err(restore) => format!(
+                    "{error}; {key} keeps running, with the configuration its replacement got: {restore}"
+                ),
+            };
+            kept_running(records, key, operation_id, &error, message, began).await
+        }
+        StartAttempt::Interrupted => {
+            if handover.may_have_moved(ctx.engine).await {
+                // The name went with the replacement, which is stopped: this one serves nothing.
+                stop_one(ctx, children, records, key).await;
+            } else {
+                // Said on the console: nobody waits for this restart's answer.
+                let _ = restore_config(ctx, key, configured).await;
+                if let Some(record) = records.get_mut(key) {
+                    record.update_pending = true;
+                }
+            }
+            report::plan_done();
+            Replaced::Interrupted
+        }
+    }
+}
+
+/// Whether `key`'s worker is registered once its replacement is gone, or within a few seconds.
+async fn comes_back(ctx: &LifecycleCtx<'_>, key: &str) -> bool {
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        // First for the engine to see the replacement leave.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        if let Ok(true) = ctx.engine.is_registered(ctx.project_namespace, key).await {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+    }
+}
+
+/// The result of a restart whose replacement did not take over.
+async fn kept_running(
+    records: &mut BTreeMap<String, ChildRecord>,
+    key: &str,
+    operation_id: &str,
+    error: &ComposeError,
+    message: String,
+    began: Instant,
+) -> Replaced {
+    report::failed(key, error.code(), &strip_container_prefix(&message, key));
+    emit(operation_id, key, "failed", &message).await;
+    if let Some(record) = records.get_mut(key) {
+        record.last_error = Some(message.clone());
+        record.update_pending = true;
+    }
+    report::plan_done();
+    report::summary_failed("restart", error.code(), began.elapsed());
+    // Failed even when the container is not required: that says the project can do without
+    // it, and here what was asked for did not happen while it kept running.
+    let error = OpError {
+        message,
+        ..OpError::from(error)
+    };
+    Replaced::Done(OpResult {
+        operation_id: operation_id.to_string(),
+        status: OpStatus::Failed,
+        changed: false,
+        containers: vec![ContainerResult {
+            container: key.to_string(),
+            state: ChildStatus::Ready,
+            changed: false,
+            error: Some(error.clone()),
+        }],
+        primary_error: Some(error),
     })
 }
 
@@ -1081,11 +1876,12 @@ pub async fn down(
     children: &mut Children,
     records: &mut BTreeMap<String, ChildRecord>,
     target: Option<&str>,
+    alone: bool,
     operation_id: String,
 ) -> OpResult {
     report::in_project_scope(
         &ctx.file.path,
-        down_scoped(ctx, children, records, target, operation_id),
+        down_scoped(ctx, children, records, target, alone, operation_id),
     )
     .await
 }
@@ -1095,6 +1891,7 @@ async fn down_scoped(
     children: &mut Children,
     records: &mut BTreeMap<String, ChildRecord>,
     target: Option<&str>,
+    alone: bool,
     operation_id: String,
 ) -> OpResult {
     let began = Instant::now();
@@ -1109,11 +1906,15 @@ async fn down_scoped(
     // Both branches must end up dependents-first: nothing may stop while
     // something that depends on it is still running.
     match target {
-        // A single target takes its local dependents with it.
+        // A single target takes its local dependents with it, unless it goes `alone`.
         // `transitive_dependents` returns them in stop order, so the target
         // goes last and the list needs no reversing.
         Some(target) => {
-            let mut with_dependents = dag::transitive_dependents(ctx.file, target);
+            let mut with_dependents = if alone {
+                Vec::new()
+            } else {
+                dag::transitive_dependents(ctx.file, target)
+            };
             with_dependents.push(target.to_string());
             order = with_dependents;
         }
@@ -1186,6 +1987,7 @@ async fn start_one_with_retries(
     key: &str,
     mut shutdown: Option<crate::shutdown::ShutdownSignal>,
     operation_id: Option<&str>,
+    beside: Beside<'_>,
 ) -> StartAttempt {
     let restart_config = ctx
         .file
@@ -1193,7 +1995,8 @@ async fn start_one_with_retries(
         .get(key)
         .map(|container| container.restart.clone())
         .unwrap_or_default();
-    let mut error = match start_one_attempt(ctx, key, shutdown.clone(), operation_id).await {
+    let first = start_one_attempt(ctx, key, shutdown.clone(), operation_id, beside).await;
+    let mut error = match first {
         StartAttempt::Failed(error) if retries_start_failure(restart_config.condition, &error) => {
             error
         }
@@ -1216,7 +2019,7 @@ async fn start_one_with_retries(
         }
 
         let began = Instant::now();
-        match start_one_attempt(ctx, key, shutdown.clone(), operation_id).await {
+        match start_one_attempt(ctx, key, shutdown.clone(), operation_id, beside).await {
             StartAttempt::Ready {
                 record,
                 child,
@@ -1299,8 +2102,9 @@ async fn start_one_attempt(
     key: &str,
     shutdown: Option<crate::shutdown::ShutdownSignal>,
     operation_id: Option<&str>,
+    beside: Beside<'_>,
 ) -> StartAttempt {
-    match start_one_until_shutdown(ctx, key, shutdown, operation_id).await {
+    match start_one_until_shutdown(ctx, key, shutdown, operation_id, beside).await {
         Ok((record, child)) => StartAttempt::Ready {
             record,
             child: Box::new(child),
@@ -1311,11 +2115,14 @@ async fn start_one_attempt(
     }
 }
 
+/// With a handover open (`beside`) the container's running process is to be replaced by this one:
+/// the name is then expected to be held.
 async fn start_one_until_shutdown(
     ctx: &LifecycleCtx<'_>,
     key: &str,
     mut shutdown: Option<crate::shutdown::ShutdownSignal>,
     operation_id: Option<&str>,
+    beside: Beside<'_>,
 ) -> std::result::Result<(ChildRecord, Child), StartFailure> {
     macro_rules! wait_or_interrupt {
         ($future:expr) => {{
@@ -1360,7 +2167,8 @@ async fn start_one_until_shutdown(
     // Refuse instead, and say who is holding the name. The guest of a VM that
     // outlived its `iii call sandbox::start` is no stranger: the command started below
     // reattaches to it, and that registration is the readiness it is after.
-    if wait_or_interrupt!(ctx.engine.is_registered(ctx.project_namespace, key))?
+    if matches!(beside, Beside::None)
+        && wait_or_interrupt!(ctx.engine.is_registered(ctx.project_namespace, key))?
         && wait_or_interrupt!(crate::sandbox::own_vm_running(ctx, key)).is_none()
     {
         return Err(ComposeError::ContainerNameTaken {
@@ -1540,7 +2348,18 @@ async fn start_one_until_shutdown(
         })?;
     }
 
-    let plan = spawn_plan(&spawn_ctx);
+    // What it runs with, not what it is built with: it says which handover it is for.
+    let mut run_env = user_env.clone();
+    if let Beside::Ready(handover) | Beside::Complete(handover) = beside {
+        run_env.insert(
+            "III_ISOLATION".to_string(),
+            crate::engine::replacement_isolation(&handover.token),
+        );
+    }
+    let plan = spawn_plan(&SpawnCtx {
+        user_env: &run_env,
+        ..spawn_ctx
+    });
     let Some(command) = plan.command() else {
         return Err(ComposeError::SpawnFailed {
             container: key.to_string(),
@@ -1566,24 +2385,62 @@ async fn start_one_until_shutdown(
             .await;
     }
 
-    let readiness = if let Some(signal) = shutdown.as_mut() {
-        tokio::select! {
-            biased;
-            _ = signal.wait() => {
-                stop_attempt(ctx, &child).await;
-                fire_post_run(ctx, &spawn_ctx, container).await;
-                return Err(StartFailure::Interrupted);
+    let ready = async {
+        match beside {
+            Beside::Ready(handover) => {
+                let wait = container.startup_timeout;
+                return ctx
+                    .engine
+                    .handover_ready(&handover.id, key, &child, wait, ctx.logs.dir())
+                    .await
+                    .map(drop);
             }
-            readiness = ctx.engine.wait_until_ready(
-                ctx.project_namespace,
-                key,
-                &child,
-                container.startup_timeout,
-                &baseline,
-                ctx.logs.dir(),
-            ) => readiness,
+            Beside::Complete(handover) => {
+                handover
+                    .completing
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                let completed = ctx
+                    .engine
+                    .complete_handover(
+                        &handover.id,
+                        key,
+                        Some(&child),
+                        container.startup_timeout,
+                        ctx.file.stop_timeout,
+                        ctx.logs.dir(),
+                    )
+                    .await;
+                match completed {
+                    Ok(moved) => report_handed_over(key, moved, operation_id).await,
+                    // The engine may have moved the name all the same, and its answer been lost:
+                    // this process is the worker then, and stopping it would leave none.
+                    Err(error) => {
+                        let found = handover.cancel(ctx.engine).await;
+                        // Not open for `complete` and not known to have moved: it moved nothing.
+                        if found == Cancelled::NotFound
+                            && matches!(error, ComposeError::HandoverNotOpen { .. })
+                        {
+                            let _ = handover.cancelled.set(Cancelled::NothingMoved);
+                        }
+                        if found != Cancelled::Moved
+                            || matches!(child.poll(), crate::process::Outcome::Exited(_))
+                        {
+                            return Err(error);
+                        }
+                        ctx.engine
+                            .note_replacement(ctx.project_namespace, key)
+                            .await;
+                        report::daemon_line(
+                            &format!(
+                                "{key}: took over, though completing the handover answered: {error}"
+                            ),
+                            false,
+                        );
+                    }
+                }
+            }
+            Beside::None => {}
         }
-    } else {
         ctx.engine
             .wait_until_ready(
                 ctx.project_namespace,
@@ -1594,6 +2451,19 @@ async fn start_one_until_shutdown(
                 ctx.logs.dir(),
             )
             .await
+    };
+    let readiness = if let Some(signal) = shutdown.as_mut() {
+        tokio::select! {
+            biased;
+            _ = signal.wait() => {
+                stop_attempt(ctx, &child).await;
+                fire_post_run(ctx, &spawn_ctx, container).await;
+                return Err(StartFailure::Interrupted);
+            }
+            readiness = ready => readiness,
+        }
+    } else {
+        ready.await
     };
 
     if let Err(error) = readiness {
@@ -1608,9 +2478,352 @@ async fn start_one_until_shutdown(
     Ok((record, child))
 }
 
+async fn report_handed_over(
+    key: &str,
+    left: crate::engine::HandedOver,
+    operation_id: Option<&str>,
+) {
+    if left.unfinished_calls > 0 {
+        report::daemon_line(
+            &format!(
+                "{key}: calls still running when its stop_timeout ended: {}",
+                left.unfinished_calls
+            ),
+            false,
+        );
+    }
+    if !left.functions_left_out.is_empty() {
+        let message = format!(
+            "the new process took over without registering {}, which the one it replaced served",
+            left.functions_left_out.join(", ")
+        );
+        report::daemon_line(&format!("{key}: {message}"), true);
+        if let Some(operation) = operation_id.and_then(crate::operation::active) {
+            operation.emit(Some(key), "registering", &message).await;
+        }
+    }
+}
+
+/// Starts a container beside the copy of this project that runs it, if one does: under a
+/// handover, so it takes nothing yet, and returns the handover's id. A name nobody holds is
+/// started as usual. One that is held and cannot be handed over is waited for.
+async fn start_beside(
+    ctx: &LifecycleCtx<'_>,
+    key: &str,
+    mut shutdown: Option<crate::shutdown::ShutdownSignal>,
+    operation_id: &str,
+) -> (StartAttempt, Option<Handover>) {
+    let held = async {
+        let container = ctx.file.containers.get(key)?;
+        let registered = async || {
+            ctx.engine
+                .is_registered(ctx.project_namespace, key)
+                .await
+                .unwrap_or(false)
+        };
+        if !registered().await {
+            return None;
+        }
+        let refused = if crate::sandbox::runs_in_vm(container) {
+            "it runs in a VM".to_string()
+        } else {
+            match open_with_token(ctx, key).await {
+                Ok(handover) => return Some(handover),
+                Err(error) if crate::engine::nobody_holds_it(&error) => return None,
+                Err(error) => error.to_string(),
+            }
+        };
+        let waiting = format!("waiting for the worker that holds its name to stop: {refused}");
+        report::daemon_line(&format!("{key}: {waiting}"), false);
+        emit(operation_id, key, "starting", &waiting).await;
+        // Past it, the start refuses the name.
+        let deadline = Instant::now() + container.startup_timeout;
+        while registered().await && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        None
+    };
+    let handover = match shutdown.as_mut() {
+        Some(signal) => match signal.run(held).await {
+            Some(handover) => handover,
+            None => return (StartAttempt::Interrupted, None),
+        },
+        None => held.await,
+    };
+    let beside = handover.as_ref().map_or(Beside::None, Beside::Ready);
+    let outcome = start_one_with_retries(ctx, key, shutdown, Some(operation_id), beside).await;
+    (outcome, handover)
+}
+
+/// A handover whose replacement says it is one: until it completes, the running worker keeps
+/// the name, gone and back or not.
+async fn open_with_token(
+    ctx: &LifecycleCtx<'_>,
+    key: &str,
+) -> std::result::Result<Handover, iii_sdk::Error> {
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    let id = ctx
+        .engine
+        .open_handover_as(ctx.project_namespace, key, &token)
+        .await?;
+    Ok(Handover {
+        id,
+        token,
+        cancelled: Default::default(),
+        completing: Default::default(),
+    })
+}
+
+/// How many more times one worker's take-over is tried once others have moved.
+const TAKE_OVER_RETRIES: u32 = 2;
+
+/// Stops, in the copy being taken over, what was taken from it: a replaced worker would go on
+/// firing its schedules. That copy still answers `compose::*`, the last name to move.
+struct Retire {
+    client: std::sync::Arc<EngineClient>,
+    /// The project as that copy names it: its own compose file.
+    file: Option<String>,
+    stops: tokio::task::JoinSet<(String, Result<()>)>,
+}
+
+impl Retire {
+    fn new(ctx: &LifecycleCtx<'_>, file: Option<String>) -> Self {
+        // A connection of its own: this daemon answers some of `compose::*` itself by now.
+        let name = format!("compose-take-over:{}", uuid::Uuid::new_v4().simple());
+        let client = EngineClient::connect(ctx.engine_url, &name, ctx.compose_namespace);
+        Self {
+            client: std::sync::Arc::new(client),
+            file,
+            stops: tokio::task::JoinSet::new(),
+        }
+    }
+
+    /// `key` has moved: stops it there, alone, without waiting for it.
+    fn moved(&mut self, ctx: &LifecycleCtx<'_>, key: &str) {
+        if ctx.take_over.is_some_and(|leave| leave.contains(key)) {
+            return;
+        }
+        let within = ctx
+            .file
+            .stop_timeout
+            .saturating_add(std::time::Duration::from_secs(30));
+        let (client, file, key) = (self.client.clone(), self.file.clone(), key.to_string());
+        self.stops.spawn(async move {
+            let stopped = client.stop_peer_container(&key, file, within).await;
+            (key, stopped)
+        });
+    }
+
+    async fn finish(mut self) {
+        while let Some(joined) = self.stops.join_next().await {
+            if let Ok((key, Err(error))) = joined {
+                report::daemon_line(
+                    &format!(
+                        "{key}: the copy that ran it did not stop it, and goes on until that copy \
+                         is stopped: {error}"
+                    ),
+                    true,
+                );
+            }
+        }
+        self.client.shutdown().await;
+    }
+}
+
+/// Moves each name taken over to the process started for it, dependencies first. Past the first
+/// there is no way back, so it goes to the end whatever fails or asks to stop. Returns the
+/// containers the other copy still runs.
+async fn complete_take_over(
+    ctx: &LifecycleCtx<'_>,
+    children: &mut Children,
+    records: &mut BTreeMap<String, ChildRecord>,
+    order: &[String],
+    take_over: &TakeOver,
+    results: &mut [ContainerResult],
+    mut retire: Retire,
+) -> Vec<String> {
+    let mut left = Vec::new();
+    // An engine that restarts forgets the handovers and never answers the call in flight, and
+    // whoever asks first gets each name.
+    let mut dropped = false;
+    for key in order {
+        let (Some(handover), Some(child), Some(container)) = (
+            take_over.held.get(key),
+            children.get(key),
+            ctx.file.containers.get(key),
+        ) else {
+            continue;
+        };
+        let moved = ctx
+            .engine
+            .complete_handover(
+                &handover.id,
+                key,
+                Some(child),
+                container.startup_timeout,
+                ctx.file.stop_timeout,
+                ctx.logs.dir(),
+            )
+            .await;
+        let mut error = match moved {
+            Ok(moved) => {
+                if moved.from_a_holder {
+                    ctx.engine.mark_took_over();
+                }
+                report_handed_over(key, moved, None).await;
+                report::starting(key, "took over");
+                retire.moved(ctx, key);
+                continue;
+            }
+            Err(error) => error,
+        };
+        match ctx.engine.cancel_handover(&handover.id).await {
+            // Whatever became of the process, the old one is not coming back to this name.
+            Cancelled::Moved => {
+                ctx.engine.mark_took_over();
+                ctx.engine
+                    .note_replacement(ctx.project_namespace, key)
+                    .await;
+                let within = ctx.file.stop_timeout;
+                ctx.engine
+                    .wait_for_replaced(ctx.project_namespace, key, within)
+                    .await;
+                retire.moved(ctx, key);
+                if matches!(child.poll(), Outcome::Running | Outcome::Unknown) {
+                    continue;
+                }
+            }
+            Cancelled::NothingMoved if ctx.engine.fatal_error().is_none() => {}
+            Cancelled::NotFound if ctx.engine.fatal_error().is_none() => dropped = true,
+            // The name may be this process's, so it stays.
+            _ => {
+                report::daemon_line(&format!("{key}: may not have taken over: {error}"), true);
+                if let Some(result) = results.iter_mut().find(|result| &result.container == key) {
+                    result.state = ChildStatus::Failed;
+                    result.error = Some(OpError::from(&error));
+                }
+                left.push(key.clone());
+                continue;
+            }
+        }
+        stop_one(ctx, children, records, key).await;
+        let mut moved = false;
+        for attempt in 1..=TAKE_OVER_RETRIES {
+            report::daemon_line(
+                &format!("{key}: did not take over, trying again ({attempt}): {error}"),
+                true,
+            );
+            // Nobody left to take it from: an ordinary start.
+            let handover = match open_with_token(ctx, key).await {
+                Ok(handover) => Some(handover),
+                Err(open) if crate::engine::nobody_holds_it(&open) => None,
+                Err(_) => break,
+            };
+            let beside = handover.as_ref().map_or(Beside::None, Beside::Complete);
+            match start_one_attempt(ctx, key, None, None, beside).await {
+                StartAttempt::Ready { record, child, .. } => {
+                    records.insert(key.clone(), record);
+                    children.insert(key.clone(), *child);
+                    if handover.is_some() {
+                        ctx.engine.mark_took_over();
+                    }
+                    report::starting(key, "took over");
+                    moved = true;
+                    break;
+                }
+                StartAttempt::Failed(next) => {
+                    if let Some(handover) = handover {
+                        ctx.engine.cancel_handover(&handover.id).await;
+                    }
+                    error = next;
+                }
+                StartAttempt::Interrupted => break,
+            }
+        }
+        if moved {
+            retire.moved(ctx, key);
+            continue;
+        }
+        left.push(key.clone());
+        take_over.restore(ctx, key).await;
+        report::daemon_line(
+            &format!("{key}: did not take over, so do not stop the other copy yet: {error}"),
+            true,
+        );
+        record_start_failure(ctx, records, key, &error);
+        if let Some(result) = results.iter_mut().find(|result| &result.container == key) {
+            result.state = ChildStatus::Failed;
+            result.changed = false;
+            result.error = Some(OpError::from(&error));
+        }
+    }
+    if dropped {
+        // A process that lost the race for its name stays without one.
+        for key in order {
+            if !take_over.held.contains_key(key) || left.contains(key) {
+                continue;
+            }
+            if held_again(ctx, key).await {
+                continue;
+            }
+            report::daemon_line(
+                &format!("{key}: nothing holds its name, starting it again"),
+                true,
+            );
+            stop_one(ctx, children, records, key).await;
+            match start_one_attempt(ctx, key, None, None, Beside::None).await {
+                StartAttempt::Ready { record, child, .. } => {
+                    records.insert(key.clone(), record);
+                    children.insert(key.clone(), *child);
+                }
+                StartAttempt::Failed(error) => {
+                    record_start_failure(ctx, records, key, &error);
+                    if let Some(result) = results.iter_mut().find(|result| &result.container == key)
+                    {
+                        result.state = ChildStatus::Failed;
+                        result.changed = false;
+                        result.error = Some(OpError::from(&error));
+                    }
+                    left.push(key.clone());
+                }
+                StartAttempt::Interrupted => {}
+            }
+        }
+    }
+    retire.finish().await;
+    left
+}
+
+/// Whether anyone registers `key` within the few seconds a worker takes to come back.
+async fn held_again(ctx: &LifecycleCtx<'_>, key: &str) -> bool {
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if ctx
+            .engine
+            .is_registered(ctx.project_namespace, key)
+            .await
+            .unwrap_or(true)
+        {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    false
+}
+
 /// Stops a child whose start did not finish.
 async fn stop_attempt(ctx: &LifecycleCtx<'_>, child: &Child) {
-    child.stop(ctx.file.stop_timeout).await;
+    child.stop(grace(ctx)).await;
+}
+
+/// The `stop_timeout`, or nothing for what a take-over that lost the engine started: it must not
+/// come back to it.
+fn grace(ctx: &LifecycleCtx<'_>) -> std::time::Duration {
+    if ctx.engine.is_lost() {
+        std::time::Duration::ZERO
+    } else {
+        ctx.file.stop_timeout
+    }
 }
 
 async fn stop_one(
@@ -1622,7 +2835,7 @@ async fn stop_one(
     let Some(child) = children.remove(key) else {
         return false;
     };
-    child.stop(ctx.file.stop_timeout).await;
+    child.stop(grace(ctx)).await;
 
     // post_run fires after the exit is confirmed, on every path out. Any step
     // that cannot be rebuilt (a container that vanished from the file, an
@@ -1830,12 +3043,15 @@ async fn emit(operation_id: &str, key: &str, phase: &str, detail: &str) {
     }
 }
 
-/// Undoes one failed `up`: stops what this operation started, in reverse.
+/// Undoes one failed `up`: stops what this operation started, in reverse. Under `--take-over`
+/// the handovers are cancelled once nothing waits on them and the configuration put back last,
+/// so the other copy never moved.
 async fn rollback(
     ctx: &LifecycleCtx<'_>,
     children: &mut Children,
     records: &mut BTreeMap<String, ChildRecord>,
     started: &[String],
+    take_over: &TakeOver,
     results: &mut [ContainerResult],
     operation_id: &str,
 ) {
@@ -1848,6 +3064,46 @@ async fn rollback(
             result.changed = false;
         }
     }
+    // A connection of its own when this daemon's was dropped.
+    let helper = ctx.engine.is_lost().then(|| {
+        let name = format!("compose-take-over:{}", uuid::Uuid::new_v4().simple());
+        EngineClient::connect(ctx.engine_url, &name, ctx.compose_namespace)
+    });
+    let ctx = &LifecycleCtx {
+        engine: helper.as_ref().unwrap_or(ctx.engine),
+        ..*ctx
+    };
+    // Waited for once, and not by each call.
+    if !take_over.configured.is_empty() && !engine_answers(ctx.engine).await {
+        report::daemon_line(
+            "the engine does not answer: if it still runs, the workers' configuration is what this copy \
+             wrote until `compose::restart` in the other one",
+            true,
+        );
+        if let Some(helper) = helper {
+            helper.shutdown().await;
+        }
+        return;
+    }
+    take_over.cancel(ctx).await;
+    for key in take_over.configured.keys() {
+        take_over.restore(ctx, key).await;
+    }
+    if let Some(helper) = helper {
+        helper.shutdown().await;
+    }
+}
+
+/// Whether `engine` is connected, or is within [`ROLLBACK_WAITS`].
+async fn engine_answers(engine: &EngineClient) -> bool {
+    let deadline = Instant::now() + ROLLBACK_WAITS;
+    while !engine.is_connected() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    true
 }
 
 /// The configuration identity is always delivered, even before first registration.
@@ -1919,9 +3175,48 @@ async fn resolve_config(
     // GET supplies the current active value, not a forced reload from disk.
     // Omitting an override keeps that value, including after a worker restart.
     if let Some(value) = execution_value(value) {
+        let value = ctx.engine.last_word(&name, value).await?;
         ctx.engine.set_config(&name, value).await?;
     }
     Ok(ResolvedConfig { name })
+}
+
+/// The configuration a running container has, as its id and value. `None` when it has none.
+async fn active_config(
+    ctx: &LifecycleCtx<'_>,
+    key: &str,
+) -> Result<Option<(String, serde_yaml::Value)>> {
+    let Some(container) = ctx.file.containers.get(key) else {
+        return Ok(None);
+    };
+    let name = container.resolved_config_name(ctx.project_namespace, key)?;
+    let value = ctx.engine.fetch_config(&name).await?;
+    Ok(value.map(|value| (name, value)))
+}
+
+/// Puts back the configuration a running container had, which its replacement was started with
+/// another of: the two share one entry, and a worker that applies changes live has seen it. As it
+/// was read: a `--config-function` had its word on it then, and may answer for the replacement now.
+async fn restore_config(
+    ctx: &LifecycleCtx<'_>,
+    key: &str,
+    configured: Option<(String, serde_yaml::Value)>,
+) -> Result<()> {
+    let Some((name, value)) = configured else {
+        return Ok(());
+    };
+    let restored = match ctx.engine.fetch_config(&name).await {
+        Ok(Some(now)) if now == value => return Ok(()),
+        Ok(_) => ctx.engine.set_config(&name, value).await,
+        Err(error) => Err(error),
+    };
+    if let Err(error) = &restored {
+        report::daemon_line(
+            &format!("{key}: its configuration is the one its replacement got: {error}"),
+            true,
+        );
+    }
+    restored
 }
 
 /// What to inject as the execution value. A null delivers nothing: the active
@@ -2559,5 +3854,480 @@ mod findings_package_hook_tests {
         );
         assert_eq!(run, expected, "{lines}");
         assert_eq!(value("post_run"), Some(run), "hook output:\n{lines}");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod start_first_tests {
+    use crate::ComposeFile;
+    use crate::sandbox::tests::{answered, fake_engine_url, not_found};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    /// What the fake engine does wrong.
+    #[derive(Default)]
+    struct Faults {
+        /// Fails the next read of a configuration.
+        unreadable: AtomicBool,
+        /// `api` has a configuration.
+        configured: AtomicBool,
+        /// The answer to `complete`, which also makes the next read fail when `unreadable_after`.
+        complete: Mutex<Option<serde_json::Value>>,
+        unreadable_after: AtomicBool,
+        /// Holds that answer back while set; `asked` once it does.
+        slow: AtomicBool,
+        asked: AtomicBool,
+        /// The first process does not get its name back.
+        refuses_first: AtomicBool,
+        /// The answer to `cancel`.
+        cancel: Mutex<Option<serde_json::Value>>,
+    }
+
+    fn failure(code: &str) -> serde_json::Value {
+        serde_json::json!({ "error": { "code": code, "message": "no" } })
+    }
+
+    /// A `start-first` worker `api`, up on a fake engine.
+    struct Running {
+        dir: tempfile::TempDir,
+        project: Arc<crate::project::Project>,
+        engine: Arc<Faults>,
+        _cleanup: crate::daemon::findings_lifecycle_tests::ProcessCleanup,
+    }
+
+    impl Running {
+        /// `scripts` are more lines of its `scripts`.
+        async fn up(scripts: &str) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join("workers/api")).unwrap();
+            std::fs::write(
+                dir.path().join("workers/api/iii.worker.yaml"),
+                "name: api\n",
+            )
+            .unwrap();
+            std::fs::write(dir.path().join("workers/api/buildable"), "").unwrap();
+            let path = dir.path().join("worker-compose.yaml");
+            let starts = dir.path().join("starts");
+            std::fs::write(
+                &path,
+                format!(
+                    "startup_timeout: 3s\nstop_timeout: 500ms\ncontainers:\n  api:\n    worker: path://./workers/api\n    restart:\n      condition: on-failure\n      order: start-first\n    scripts:\n      run: 'echo $$$$ >> {}; exec sleep 60'\n{scripts}",
+                    starts.display()
+                ),
+            )
+            .unwrap();
+            let cleanup =
+                crate::daemon::findings_lifecycle_tests::ProcessCleanup(vec![starts.clone()]);
+            let file = ComposeFile::load(&path).unwrap();
+
+            let faults = Arc::new(Faults::default());
+            let wrong = faults.clone();
+            let replacing = starts.clone();
+            let (url, _called) = fake_engine_url(move |function, data| match function {
+                "engine::workers::list" => {
+                    let alive = std::fs::read_to_string(&starts).ok().is_some_and(|pids| {
+                        let refused = usize::from(wrong.refuses_first.load(Ordering::SeqCst));
+                        let pids = pids.lines().skip(refused);
+                        let mut pids = pids.filter_map(|pid| pid.parse::<u32>().ok());
+                        pids.any(crate::process::is_running)
+                    });
+                    let workers: Vec<serde_json::Value> = alive
+                        .then(|| serde_json::json!({ "name": "api", "namespace": "shop" }))
+                        .into_iter()
+                        .collect();
+                    answered(serde_json::json!({ "workers": workers }))
+                }
+                "engine::functions::list" => answered(serde_json::json!({ "functions": [] })),
+                "engine::workers::handover" => {
+                    let fault = match data["action"].as_str() {
+                        Some("complete") => {
+                            // The wait must not keep the runtime's timers from the test.
+                            tokio::task::block_in_place(|| {
+                                let wait =
+                                    || std::thread::sleep(std::time::Duration::from_millis(5));
+                                // A replacement that registered has run: its script's line is
+                                // there.
+                                let ran =
+                                    || std::fs::read_to_string(&replacing).unwrap_or_default();
+                                while ran().lines().count() < 2 {
+                                    wait();
+                                }
+                                wrong.asked.store(true, Ordering::SeqCst);
+                                while wrong.slow.load(Ordering::SeqCst) {
+                                    wait();
+                                }
+                            });
+                            if wrong.unreadable_after.load(Ordering::SeqCst) {
+                                wrong.unreadable.store(true, Ordering::SeqCst);
+                            }
+                            wrong.complete.lock().unwrap().clone()
+                        }
+                        Some("cancel") => wrong.cancel.lock().unwrap().clone(),
+                        _ => None,
+                    };
+                    fault.unwrap_or_else(|| answered(serde_json::json!({ "handover_id": "one" })))
+                }
+                "configuration::get" if wrong.unreadable.swap(false, Ordering::SeqCst) => {
+                    failure("TIMEOUT")
+                }
+                "configuration::get" if wrong.configured.load(Ordering::SeqCst) => {
+                    answered(serde_json::json!({ "value": { "mode": "old" } }))
+                }
+                "configuration::get" => failure("NOT_FOUND"),
+                "configuration::set" => answered(serde_json::json!({})),
+                "configuration::migration-capabilities" => {
+                    answered(serde_json::json!({ "source_priority_archive_revision": 1 }))
+                }
+                "configuration::migrate" => answered(serde_json::json!({ "action": "missing" })),
+                _ => not_found(),
+            })
+            .await;
+            let engine = Arc::new(crate::engine::EngineClient::connect(&url, "t", "shop"));
+            while !engine.is_connected() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            let project = crate::project::Project::open(
+                &format!("start-first-{}", uuid::Uuid::new_v4()),
+                "shop".into(),
+                file,
+                engine,
+                url,
+            )
+            .await
+            .unwrap();
+            let up = project.up(None, "up".into()).await;
+            assert_eq!(up.status, crate::lifecycle::OpStatus::Ok, "{up:?}");
+            Self {
+                dir,
+                project,
+                engine: faults,
+                _cleanup: cleanup,
+            }
+        }
+
+        /// Restarts `api`, and answers the result and how many processes it has had.
+        async fn restart(self) -> (crate::lifecycle::OpResult, usize) {
+            let restart = self.project.restart_one("api", "restart".into()).await;
+            self.project.shutdown().await;
+            let started = std::fs::read_to_string(self.dir.path().join("starts")).unwrap();
+            (restart, started.lines().count())
+        }
+
+        /// Restarts `api`, which fails before a replacement runs, and answers why.
+        async fn failed_restart(self) -> crate::lifecycle::OpError {
+            let (restart, started) = self.restart().await;
+            let error = restart
+                .primary_error
+                .clone()
+                .unwrap_or_else(|| panic!("{restart:?}"));
+            assert!(
+                error.message.ends_with("api keeps running as it was"),
+                "{error:?}"
+            );
+            assert_eq!(started, 1, "no replacement started");
+            error
+        }
+    }
+
+    /// A configuration that cannot be read is not one that is not there: nothing could be put
+    /// back, so no replacement starts, even if the next read would work.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_replacement_does_not_start_when_the_configuration_cannot_be_read() {
+        let api = Running::up("").await;
+        api.engine.unreadable.store(true, Ordering::SeqCst);
+        assert_eq!(api.failed_restart().await.code, "CONFIG_FETCH_FAILED");
+    }
+
+    /// A take-over that cannot read the running copy's configuration starts nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_take_over_does_not_start_when_a_configuration_cannot_be_read() {
+        let api = Running::up("").await;
+        let down = api.project.down(None, "down".into()).await;
+        assert_eq!(down.status, crate::lifecycle::OpStatus::Ok, "{down:?}");
+        std::fs::remove_file(api.dir.path().join("starts")).unwrap();
+        api.engine.unreadable.store(true, Ordering::SeqCst);
+        let shutdown = crate::shutdown::ShutdownController::default();
+        let up = api
+            .project
+            .take_over_until_shutdown("take".into(), shutdown.signal(), &Default::default())
+            .await
+            .expect("it is not interrupted");
+        let error = up.primary_error.clone().unwrap_or_else(|| panic!("{up:?}"));
+        api.project.shutdown().await;
+        assert_eq!(error.code, "CONFIG_FETCH_FAILED", "{error:?}");
+        assert!(!api.dir.path().join("starts").exists(), "nothing started");
+    }
+
+    /// A name the engine lost while the others moved, whose worker then does not start again, is
+    /// a failed container as any other left behind.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_worker_that_cannot_be_started_again_after_a_take_over_is_reported_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        for key in ["a", "b"] {
+            std::fs::create_dir_all(dir.path().join("workers").join(key)).unwrap();
+            std::fs::write(
+                dir.path().join(format!("workers/{key}/iii.worker.yaml")),
+                format!("name: {key}\n"),
+            )
+            .unwrap();
+        }
+        let path = dir.path().join("worker-compose.yaml");
+        let started = dir.path().join("started");
+        // `a` runs once: started again, it exits.
+        std::fs::write(
+            &path,
+            format!(
+                "startup_timeout: 3s\nstop_timeout: 500ms\ncontainers:\n  a:\n    worker: path://./workers/a\n    scripts:\n      run: 'test ! -e {once} && touch {once} && exec sleep 60'\n  b:\n    worker: path://./workers/b\n    start_after: [a]\n    scripts:\n      run: 'exec sleep 60'\n",
+                once = started.display()
+            ),
+        )
+        .unwrap();
+        let file = ComposeFile::load(&path).unwrap();
+
+        // `a` moves; `b`'s handover is forgotten, and by then nobody holds `a`.
+        let forgotten = Arc::new(AtomicBool::new(false));
+        let lost = forgotten.clone();
+        let completed = std::sync::atomic::AtomicUsize::new(0);
+        let (url, _called) = fake_engine_url(move |function, data| match function {
+            "engine::workers::list" => {
+                let names: &[&str] = match lost.load(Ordering::SeqCst) {
+                    true => &["b"],
+                    false => &["a", "b"],
+                };
+                let workers: Vec<_> = names
+                    .iter()
+                    .map(|name| serde_json::json!({ "name": name, "namespace": "shop" }))
+                    .collect();
+                answered(serde_json::json!({ "workers": workers }))
+            }
+            "engine::functions::list" => answered(serde_json::json!({ "functions": [] })),
+            "engine::workers::handover" => match data["action"].as_str() {
+                Some("complete") if completed.fetch_add(1, Ordering::SeqCst) == 1 => {
+                    lost.store(true, Ordering::SeqCst);
+                    failure("HANDOVER_NOT_FOUND")
+                }
+                Some("cancel") => failure("HANDOVER_NOT_FOUND"),
+                _ => answered(serde_json::json!({ "handover_id": "one" })),
+            },
+            "compose::list" => answered(serde_json::json!({ "projects": [] })),
+            "configuration::get" => failure("NOT_FOUND"),
+            "configuration::set" => answered(serde_json::json!({})),
+            "configuration::migration-capabilities" => {
+                answered(serde_json::json!({ "source_priority_archive_revision": 1 }))
+            }
+            "configuration::migrate" => answered(serde_json::json!({ "action": "missing" })),
+            _ => not_found(),
+        })
+        .await;
+        let engine = Arc::new(crate::engine::EngineClient::connect(&url, "t", "shop"));
+        while !engine.is_connected() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        // As the take-over of the daemon's name does.
+        engine.mark_handover();
+        let project = crate::project::Project::open(
+            &format!("take-over-again-{}", uuid::Uuid::new_v4()),
+            "shop".into(),
+            file,
+            engine,
+            url,
+        )
+        .await
+        .unwrap();
+        let shutdown = crate::shutdown::ShutdownController::default();
+        let up = project
+            .take_over_until_shutdown("take".into(), shutdown.signal(), &Default::default())
+            .await
+            .expect("it is not interrupted");
+        project.shutdown().await;
+        let a = up.containers.iter().find(|result| result.container == "a");
+        let a = a.expect("a has a result");
+        assert_eq!(a.state, crate::state::ChildStatus::Failed, "{up:?}");
+        assert!(a.error.is_some(), "{up:?}");
+    }
+
+    /// With nothing started, a handover that cannot be given up is no reason to stop the worker.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_worker_is_not_stopped_when_nothing_was_started_beside_it() {
+        let api = Running::up("").await;
+        api.engine.unreadable.store(true, Ordering::SeqCst);
+        *api.engine.cancel.lock().unwrap() = Some(failure("TIMEOUT"));
+        assert_eq!(api.failed_restart().await.code, "CONFIG_FETCH_FAILED");
+    }
+
+    /// The engine moved the name and its answer was lost: the replacement is the worker.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_replacement_that_took_over_unanswered_is_kept() {
+        let api = Running::up("").await;
+        *api.engine.complete.lock().unwrap() = Some(failure("TIMEOUT"));
+        *api.engine.cancel.lock().unwrap() =
+            Some(answered(serde_json::json!({ "status": "completed" })));
+        let (restart, started) = api.restart().await;
+        assert_eq!(
+            restart.status,
+            crate::lifecycle::OpStatus::Ok,
+            "{restart:?}"
+        );
+        assert_eq!(started, 2, "the replacement, not one more after it");
+    }
+
+    /// What the new process did not register, and so nobody serves, is named.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn functions_a_replacement_left_out_are_said() {
+        let api = Running::up("").await;
+        *api.engine.complete.lock().unwrap() = Some(answered(serde_json::json!({
+            "status": "completed",
+            "unfinished_calls": 0,
+            "functions_left_out": ["api::late", "api::old"],
+        })));
+        let ((restart, _), lines) = crate::report::capture_daemon_lines(api.restart()).await;
+        assert_eq!(restart.status, crate::lifecycle::OpStatus::Ok);
+        assert!(
+            lines.iter().any(|line| line.starts_with("api: ")
+                && line.contains("without registering api::late, api::old")),
+            "{lines:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_configuration_that_cannot_be_put_back_is_said() {
+        let api = Running::up("").await;
+        api.engine.configured.store(true, Ordering::SeqCst);
+        api.engine.unreadable_after.store(true, Ordering::SeqCst);
+        *api.engine.complete.lock().unwrap() = Some(failure("HANDOVER_TIMEOUT"));
+        let (restart, _) = api.restart().await;
+        let error = restart.primary_error.expect("it failed");
+        assert!(
+            error
+                .message
+                .contains("with the configuration its replacement got"),
+            "{error:?}"
+        );
+    }
+
+    /// A replacement whose first build fails says why, as a start that stops first does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_replacement_whose_build_fails_keeps_the_cause() {
+        let api = Running::up("      build: test -f buildable\n").await;
+        // No record of a build: it is its first one again, and this time it fails.
+        let path = api.dir.path().join("worker-compose.yaml");
+        std::fs::remove_dir_all(crate::build_step::build_dir(&path, "api")).unwrap();
+        std::fs::remove_file(api.dir.path().join("workers/api/buildable")).unwrap();
+        let error = api.failed_restart().await;
+        assert_eq!(error.code, "BUILD_FAILED", "{error:?}");
+        assert_eq!(error.cause.expect("the build's own error").code, "EXIT_1");
+    }
+
+    /// No process was started beside the worker, so nothing can have taken its name: it stays,
+    /// also when the engine forgot the handover or does not answer.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_build_never_stops_the_running_worker() {
+        for code in ["HANDOVER_NOT_FOUND", "TIMEOUT"] {
+            let api = Running::up("      build: test -f buildable\n").await;
+            let path = api.dir.path().join("worker-compose.yaml");
+            std::fs::remove_dir_all(crate::build_step::build_dir(&path, "api")).unwrap();
+            std::fs::remove_file(api.dir.path().join("workers/api/buildable")).unwrap();
+            *api.engine.cancel.lock().unwrap() = Some(failure(code));
+            assert_eq!(api.failed_restart().await.code, "BUILD_FAILED", "{code}");
+        }
+    }
+
+    /// A restart asked for by itself changes nothing that an update has to finish later.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_restart_is_not_an_unfinished_update() {
+        let api = Running::up("").await;
+        *api.engine.complete.lock().unwrap() = Some(failure("HANDOVER_TIMEOUT"));
+        let restart = api.project.restart_one("api", "restart".into()).await;
+        let file = ComposeFile::load(api.dir.path().join("worker-compose.yaml")).unwrap();
+        let pending = api.project.pending_rebuilds(&file).await;
+        let status = api.project.status().await.unwrap();
+        api.project.shutdown().await;
+        assert_eq!(restart.status, crate::lifecycle::OpStatus::Failed);
+        assert!(pending.is_empty(), "{pending:?}");
+        assert!(status[0].last_error.is_some(), "the failure is shown");
+    }
+
+    /// The engine no longer had the handover open, so it moved nothing: the worker stays.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_handover_that_was_no_longer_open_never_stops_the_running_worker() {
+        let api = Running::up("").await;
+        *api.engine.complete.lock().unwrap() = Some(failure("HANDOVER_NOT_FOUND"));
+        *api.engine.cancel.lock().unwrap() = Some(failure("HANDOVER_NOT_FOUND"));
+        let (restart, _) = api.restart().await;
+        let error = restart.primary_error.expect("the restart failed");
+        assert_eq!(error.code, "HANDOVER_NOT_OPEN", "{error:?}");
+        assert!(
+            error.message.ends_with("api keeps running as it was"),
+            "{error:?}"
+        );
+    }
+
+    /// The engine restarted and gave the free name to the replacement, so it refuses it to the
+    /// running worker: that one is started again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_worker_refused_its_name_after_an_engine_restart_is_started_again() {
+        let api = Running::up("").await;
+        *api.engine.complete.lock().unwrap() = Some(failure("HANDOVER_NOT_FOUND"));
+        *api.engine.cancel.lock().unwrap() = Some(failure("HANDOVER_NOT_FOUND"));
+        api.engine.refuses_first.store(true, Ordering::SeqCst);
+        let (restart, started) = api.restart().await;
+        assert_eq!(
+            restart.status,
+            crate::lifecycle::OpStatus::Ok,
+            "{restart:?}"
+        );
+        assert_eq!(started, 3, "the replacement, and the worker again");
+    }
+
+    /// An update cancelled before it got to a worker leaves that one for the next.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_update_cancelled_before_it_got_to_a_worker_is_still_pending() {
+        let api = Running::up("").await;
+        let operations = crate::operation::OperationManager::new(api.project.engine().client());
+        let operation = operations.create_with_id("add".into(), 1).await.unwrap();
+        operation.cancel();
+        let path = api.dir.path().join("worker-compose.yaml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, text.replace("sleep 60", "sleep 61")).unwrap();
+        let file = ComposeFile::load(&path).unwrap();
+        let (_, _, interrupted) = api
+            .project
+            .reconcile_file(file.clone(), &["api".into()], "add".into())
+            .await;
+        let pending = api.project.pending_rebuilds(&file).await;
+        api.project.shutdown().await;
+        assert!(interrupted);
+        assert_eq!(pending, ["api"]);
+    }
+
+    /// The part of a start that applies an edit, interrupted before the replacement took over: the
+    /// next add or update finishes it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_interrupted_update_is_still_pending() {
+        let api = Running::up("").await;
+        api.engine.slow.store(true, Ordering::SeqCst);
+        let controller = crate::shutdown::ShutdownController::default();
+        let restart = tokio::spawn({
+            let (project, signal) = (api.project.clone(), controller.signal());
+            async move {
+                project
+                    .restart_one_until_shutdown("api", "update".into(), signal)
+                    .await
+            }
+        });
+        while !api.engine.asked.load(Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        controller.cancel();
+        // The fake answers one call at a time: the interrupted restart gets to give up first.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        api.engine.slow.store(false, Ordering::SeqCst);
+        restart.await.unwrap();
+        let file = ComposeFile::load(api.dir.path().join("worker-compose.yaml")).unwrap();
+        let pending = api.project.pending_rebuilds(&file).await;
+        api.project.shutdown().await;
+        assert_eq!(pending, ["api"]);
     }
 }
