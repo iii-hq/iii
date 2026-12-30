@@ -492,16 +492,24 @@ async fn a_call_looks_again_when_its_function_moved() {
     let (host, mut host_rx, writer) = connect_slow(&engine).await;
     register_fx(&engine, &host, &mut host_rx, GET, reads()).await;
     receipt(&engine, GET).open();
-    let found = engine.functions.get_handler(NS, GET).unwrap();
+    let current = || engine.functions.get_handler(NS, GET).unwrap();
     let mut wait = crate::engine::fx_graph::AckWait::default();
-    let mut moved = |limited| engine.fx_graphs.moved(NS, GET, limited, &found, &mut wait);
-    assert!(!moved(true), "still there");
+    let mut moved = |limited, found: &Arc<crate::function::HandlerFn>| {
+        let graphs = &engine.fx_graphs;
+        graphs.moved(NS, GET, limited, found, &mut wait)
+    };
+    let found = current();
+    assert!(!moved(true, &found), "still there");
     register_fx(&engine, &host, &mut host_rx, GET, reads()).await;
-    assert!(moved(true), "it waits for its ACK");
+    assert!(moved(true, &current()), "it waits for its ACK");
     receipt(&engine, GET).open();
-    assert!(moved(true), "another is there");
-    assert!(!moved(false), "a call without limits goes to what it found");
+    assert!(!moved(true, &current()), "it has its ACK");
+    assert!(moved(true, &found), "another is there");
+    assert!(
+        !moved(false, &found),
+        "without limits it goes to what it found"
+    );
     tokio::time::advance(Duration::from_secs(5)).await;
-    assert!(!moved(true), "past the wait");
+    assert!(!moved(true, &found), "past the wait");
     writer.abort();
 }
