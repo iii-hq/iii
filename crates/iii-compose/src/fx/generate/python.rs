@@ -838,10 +838,8 @@ mod tests {
 
     #[test]
     fn the_package_takes_no_iii_sdk_without_the_current_client() {
-        use super::super::sdk::published_since;
         let dependencies = |version: &str| {
-            let published = published_since(version, Some("0.29.0-rc.1"));
-            let text = manifest(sdk_requirement(version, published).as_deref());
+            let text = manifest(sdk_requirement(version, published(version)).as_deref());
             let table: toml::Table = text.parse().expect("toml");
             table["project"]["dependencies"].to_string()
         };
