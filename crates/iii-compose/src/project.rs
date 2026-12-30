@@ -227,8 +227,11 @@ struct Inner {
 
 /// The `up` that [`Project::reconcile_locked`] runs after its restarts.
 enum UpAfter<'a> {
-    /// Of every declared worker except those an unconfirmed sealed stop holds.
-    Except { operation_id: String },
+    /// Of every declared worker except those an unconfirmed sealed stop holds, and `kept`.
+    Except {
+        operation_id: String,
+        kept: Vec<String>,
+    },
     /// Of `target` and what it depends on, or of every declared worker, as a `compose::up` of
     /// them: without a worker whose restart failed, nor one that an unconfirmed sealed stop of
     /// this edit holds. A VM this edit stopped for its adapter starts whatever `target` is, and
@@ -398,15 +401,17 @@ impl Project {
     /// (spec 7.3) and the adapter it added or updated, are taken whole from `resolved`. One that
     /// `written`, the file before that rewrite, already declared in another way than this project
     /// holds is an edit that nothing applied yet: it stays marked for the next `up`, which finds
-    /// no difference any more. A worker the edit seals never keeps running unsealed that way. No
-    /// edit is a file that only lost what an earlier rewrite added: rewritten again, it is the
-    /// declaration held.
+    /// no difference any more. A worker the edit seals never keeps running unsealed that way. So
+    /// does `updated_adapter`, the adapter among them, when it runs another declaration or
+    /// version, until its restart. No edit is a file that only lost what an earlier rewrite added:
+    /// rewritten again, it is the declaration held.
     pub(crate) async fn commit_prepared_packages(
         &self,
         written: &ComposeFile,
         resolved: &ComposeFile,
         prepared: &crate::lockfile::PreparedLock,
         rewritten: &[String],
+        updated_adapter: Option<&str>,
     ) -> Result<()> {
         // Before the file, as every other holder of both takes them.
         let inner = if rewritten.is_empty() {
@@ -417,17 +422,15 @@ impl Project {
         let mut current = self.file.write().await;
         let edited: Vec<String> = rewritten
             .iter()
-            .filter(
-                |key| match (current.containers.get(*key), written.containers.get(*key)) {
-                    (Some(held), Some(now)) => {
-                        !edit::same(&current, held, written, now)
-                            && resolved.containers.get(*key).is_some_and(|rewritten| {
-                                !edit::same(&current, held, resolved, rewritten)
-                            })
-                    }
-                    _ => false,
-                },
-            )
+            .filter(|key| inner.as_ref().is_some_and(|inner| runs(inner, key)))
+            .filter(|key| {
+                let differs = |file: &ComposeFile| {
+                    let held = current.containers.get(*key);
+                    held.zip(file.containers.get(*key))
+                        .is_some_and(|(held, now)| !edit::same(&current, held, file, now))
+                };
+                differs(resolved) && (updated_adapter == Some(key.as_str()) || differs(written))
+            })
             .cloned()
             .collect();
         // Built aside and swapped in, so a dependency cycle leaves both the lock and
@@ -470,12 +473,18 @@ impl Project {
     /// file and the lock but restarts nothing, so nothing re-reads the file.
     /// Without this the held declaration keeps the selector the update
     /// replaced, and `compose::status` reports it until the next restart.
-    /// Only a declaration whose source did not change is refreshed.
+    /// Only a declaration whose source did not change is refreshed, and only at
+    /// the version this project holds: with another one, it is an edit that the
+    /// next `compose::up` applies.
     pub(crate) async fn adopt_updated_selectors<'a>(
         &self,
         updated: &ComposeFile,
         keys: impl IntoIterator<Item = &'a String>,
     ) {
+        let version = |container: &crate::config::Container| {
+            let package = container.resolved_package.as_ref();
+            package.map(|package| package.version.clone())
+        };
         let mut current = self.file.write().await;
         for key in keys {
             let (Some(container), Some(source)) =
@@ -483,7 +492,7 @@ impl Project {
             else {
                 continue;
             };
-            if source.worker == container.worker {
+            if source.worker == container.worker && version(source) == version(container) {
                 container.version = source.version.clone();
                 container.resolved_package = source.resolved_package.clone();
             }
@@ -904,6 +913,7 @@ impl Project {
                 None,
             )
             .await;
+        applied(&mut inner, key, &result);
         let ready = result
             .containers
             .iter()
@@ -1574,6 +1584,20 @@ impl Project {
         restart: &[String],
         operation_id: String,
     ) -> (Vec<OpResult>, OpResult, bool) {
+        let written = file.clone();
+        self.reconcile_added(&written, file, restart, operation_id)
+            .await
+    }
+
+    /// [`Self::reconcile_file`] of `file`, which `compose::add` made of `written`, the file on
+    /// disk before it.
+    pub(crate) async fn reconcile_added(
+        &self,
+        written: &ComposeFile,
+        mut file: ComposeFile,
+        restart: &[String],
+        operation_id: String,
+    ) -> (Vec<OpResult>, OpResult, bool) {
         let mut inner = self.inner.lock().await;
         inner.restarts.operator_took_control(None);
         let operation = crate::operation::active(&operation_id);
@@ -1584,22 +1608,58 @@ impl Project {
             )),
             None => signal,
         };
+        let kept = self
+            .keep_edits(&mut inner, written, &mut file, restart)
+            .await;
         let up = UpAfter::Except {
             operation_id: format!("{operation_id}-up"),
+            kept,
         };
         let reconciled =
             Box::pin(self.reconcile_locked(&mut inner, file, restart, up, &operation_id, shutdown))
                 .await;
-        for key in restart {
-            if !reconciled.unreached.contains(key) {
-                inner.unapplied.remove(key);
-            }
-        }
         inner.unapplied.extend(reconciled.unreached);
         let snapshot = inner.state.clone();
         drop(inner);
         let _ = self.store.save(&snapshot);
         (reconciled.restarted, reconciled.up, reconciled.interrupted)
+    }
+
+    /// Keeps for the next `compose::up` what a person edited in `written`, the file on disk before
+    /// a call that changes only `own` and makes this project hold `file`. A running worker with
+    /// another declaration is marked, but not a VM that ends with an adapter of `own`: it boots
+    /// from `file`. A worker with no entry stays in `file`, so that `up` removes it. Those are
+    /// returned: the call must not start them.
+    async fn keep_edits(
+        &self,
+        inner: &mut Inner,
+        written: &ComposeFile,
+        file: &mut ComposeFile,
+        own: &[String],
+    ) -> Vec<String> {
+        let (by_hand, _) = self.edit_locked(inner, written, None).await;
+        let (edit::Edit { restart, removed }, _) = self.edit_locked(inner, file, None).await;
+        let rebooted = self.vms_hosted_by_any(inner, own).await;
+        // Every other worker runs what `file` declares, or starts from it.
+        inner.unapplied = restart
+            .into_iter()
+            .filter(|key| !own.contains(key))
+            .filter(|key| by_hand.restart.contains(key) || by_hand.removed.contains(key))
+            .filter(|key| !rebooted.contains(key) || !crate::sandbox::runs_own_vm(file, key))
+            .collect();
+        let kept: Vec<String> = removed
+            .into_iter()
+            .filter(|key| !own.contains(key))
+            .collect();
+        let held = self.file.read().await;
+        for key in &kept {
+            let mut container = held.containers[key].clone();
+            container
+                .start_after
+                .retain(|need| file.containers.contains_key(need) || kept.contains(need));
+            file.containers.insert(key.clone(), container);
+        }
+        kept
     }
 
     /// `compose::up` of the project as `declared`, the compose file read again: the edit since
@@ -2044,14 +2104,14 @@ impl Project {
             restarted.push(result);
         }
         let up = match after {
-            UpAfter::Except { operation_id } if interrupted => {
+            UpAfter::Except { operation_id, .. } if interrupted => {
                 lifecycle::cancelled_op(operation_id)
             }
             UpAfter::Skipping { operation_id, .. } if interrupted => {
                 lifecycle::cancelled_op(operation_id)
             }
-            UpAfter::Except { operation_id } => {
-                let held = fresh.union(&earlier).cloned().collect();
+            UpAfter::Except { operation_id, kept } => {
+                let held = fresh.union(&earlier).cloned().chain(kept).collect();
                 let result = lifecycle::up_except_until_shutdown(
                     &ctx,
                     children,
@@ -2131,10 +2191,12 @@ impl Project {
     /// Removed workers are stopped against the old declaration so their cleanup
     /// hooks and environments are still available. The validated new declaration
     /// then replaces the held file, and normal idempotent `up` starts only
-    /// anything that was already missing.
+    /// anything that was already missing. `written` is the file on disk before
+    /// the removals.
     pub async fn reconcile_removals(
         &self,
-        file: ComposeFile,
+        written: &ComposeFile,
+        mut file: ComposeFile,
         removed: &[String],
         operation_id: String,
         prune: bool,
@@ -2200,6 +2262,12 @@ impl Project {
             stopped
         };
 
+        let kept = self
+            .keep_edits(&mut inner, written, &mut file, removed)
+            .await;
+        let Inner {
+            children, state, ..
+        } = &mut *inner;
         {
             let mut current = self.file.write().await;
             *current = file;
@@ -2222,10 +2290,11 @@ impl Project {
         };
         // iii fx: as in `reconcile_file`, no new run of a worker whose sealed stop was not
         // confirmed, nor of what starts after it.
-        let held = lifecycle::held_by_unconfirmed_stops(
+        let mut held = lifecycle::held_by_unconfirmed_stops(
             &file,
             stopped.iter().flat_map(|result| &result.containers),
         );
+        held.extend(kept);
         let up_operation_id = format!("{operation_id}-up");
         let up = lifecycle::up_except_until_shutdown(
             &ctx,
@@ -2286,13 +2355,6 @@ impl Project {
         for vm in &vms {
             inner.restarts.operator_took_control(Some(vm));
         }
-        // One that starts from the declaration this project holds: no `compose::up` restarts it
-        // again. One that a cancel left as it was keeps its mark.
-        let applied = |inner: &mut Inner, key: &str, result: &OpResult| {
-            if result.changed || !runs(inner, key) {
-                inner.unapplied.remove(key);
-            }
-        };
         let mut result = self
             .restart_one_locked(
                 &mut inner,
@@ -2370,6 +2432,14 @@ fn outdated_trust(inner: &Inner, file: &ComposeFile) -> Vec<String> {
         })
         .map(|(key, _)| key.clone())
         .collect()
+}
+
+/// Takes the mark of `key`, which a restart started from the declaration this project holds: no
+/// `compose::up` restarts it again. One that a cancel left as it was keeps its mark.
+fn applied(inner: &mut Inner, key: &str, result: &OpResult) {
+    if result.changed || !runs(inner, key) {
+        inner.unapplied.remove(key);
+    }
 }
 
 /// Whether container `key` has a process that has not exited.
@@ -2538,6 +2608,12 @@ impl Project {
             legacy_vms: &self.legacy_vms,
         };
         lifecycle::stop_held(&ctx, children, &mut state.containers, key, operation_id).await
+    }
+
+    /// Whether container `key` runs from another declaration than the one this project holds.
+    pub(crate) async fn runs_unapplied(&self, key: &str) -> bool {
+        let inner = self.inner.lock().await;
+        inner.unapplied.contains(key) && runs(&inner, key)
     }
 
     /// Whether container `key` runs here now.
@@ -4549,6 +4625,50 @@ mod sealed_tests {
         );
     }
 
+    /// iii fx: an edit of a sealed worker, one that keeps the seal and one that takes it away, then
+    /// a `compose::add` of another worker: the add leaves the live run alone, and the next
+    /// `compose::up` revokes it as reconfigured.
+    #[tokio::test]
+    async fn an_up_ends_the_run_of_a_sealed_worker_edited_before_an_add() {
+        use crate::fx::seal::run::tests::{Fake, revoke_reasons};
+        for edited in [
+            "fx: {sealed: true}, environment: {LABEL: v2}",
+            "scripts: {run: exit 3}, restart: 'no'",
+        ] {
+            let api = Fake::new();
+            let (dir, project) = sealed_project_with("", "", &api).await;
+            let path = dir.path().join("worker-compose.yaml");
+            let text = format!(
+                "stop_timeout: 100ms\ncontainers:\n  api: {{worker: path://./api, {edited}}}\n"
+            );
+            std::fs::write(&path, text).unwrap();
+            let declared = ComposeFile::load(&path).unwrap();
+            let (_, up, _) = project
+                .reconcile_file(declared.clone(), &[], "add".into())
+                .await;
+            assert_eq!(up.status, OpStatus::Ok, "{up:?}");
+            assert_eq!(api.count(iii_sandbox_contract::WORKER_STOP), 0, "{edited}");
+
+            project
+                .up_declared_until_shutdown(
+                    declared,
+                    None,
+                    &Default::default(),
+                    Vec::new(),
+                    "up".into(),
+                    project.shutdown.signal(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                revoke_reasons(&api),
+                [serde_json::json!("reconfigure")],
+                "{edited}"
+            );
+            assert!(!project.inner.lock().await.children.contains_key("api"));
+        }
+    }
+
     /// iii fx: a reconnect keeps any error of its stop that no retry changes, such as final
     /// evidence the engine did not take: the generic reconnect error does not replace it.
     #[tokio::test]
@@ -5400,6 +5520,39 @@ mod adapter_restart_tests {
         fixture.project.shutdown().await;
     }
 
+    /// A VM edited before a `compose::add` that restarts its adapter: the VM ends with the adapter
+    /// and boots from the edited file, so the next `compose::up` does not restart it.
+    #[tokio::test]
+    async fn an_add_that_restarts_the_adapter_applies_the_edit_of_its_vm() {
+        let fixture = fixture("").await;
+        let path = fixture.dir.path().join("worker-compose.yaml");
+        let text = std::fs::read_to_string(&path).unwrap().replace(
+            "vm: {worker: path://./vm, start_after: [sb], ",
+            "vm: {worker: path://./vm, start_after: [sb], startup_timeout: 6s, ",
+        );
+        std::fs::write(&path, text).unwrap();
+        fixture
+            .project
+            .reconcile_file(fixture.file(), &["sb".into()], "add".into())
+            .await;
+        assert_eq!(fixture.started(), ["vm", "web"]);
+        let up = fixture
+            .project
+            .up_declared_until_shutdown(
+                fixture.file(),
+                None,
+                &Default::default(),
+                Vec::new(),
+                "up".into(),
+                fixture.project.shutdown.signal(),
+            )
+            .await
+            .unwrap();
+        assert!(!up.changed, "{up:?}");
+        assert_eq!(fixture.started(), ["vm", "web"], "a VM restarted");
+        fixture.project.shutdown().await;
+    }
+
     /// F5: a `compose::up` of the adapter whose declaration changed restarts it, and boots its
     /// VMs again on it, though they start after it. The worker that did not change keeps running.
     #[tokio::test]
@@ -5473,7 +5626,13 @@ mod adapter_restart_tests {
 
         let (stopped, _up) = fixture
             .project
-            .reconcile_removals(fixture.file(), &["sb".into()], "remove".into(), false)
+            .reconcile_removals(
+                &fixture.file(),
+                fixture.file(),
+                &["sb".into()],
+                "remove".into(),
+                false,
+            )
             .await;
 
         assert!(
@@ -5559,7 +5718,13 @@ mod adapter_restart_tests {
 
         let (stopped, up) = fixture
             .project
-            .reconcile_removals(fixture.file(), &["sb".into()], "remove".into(), false)
+            .reconcile_removals(
+                &fixture.file(),
+                fixture.file(),
+                &["sb".into()],
+                "remove".into(),
+                false,
+            )
             .await;
         fixture.supervise().await;
 
@@ -6533,7 +6698,7 @@ mod adapter_restart_tests {
             )
             .unwrap();
             let (removed, _) = project
-                .reconcile_removals(next, &["own".into()], "remove".into(), prune)
+                .reconcile_removals(&next.clone(), next, &["own".into()], "remove".into(), prune)
                 .await;
             assert_eq!(removed[0].status, OpStatus::Ok, "{removed:?}");
             let expected: Vec<(String, Option<bool>)> = if prune {
@@ -6613,7 +6778,7 @@ mod adapter_restart_tests {
         )
         .unwrap();
         let (removed, _) = project
-            .reconcile_removals(next, &["own".into()], "remove".into(), true)
+            .reconcile_removals(&next.clone(), next, &["own".into()], "remove".into(), true)
             .await;
 
         assert_eq!(removed[0].status, OpStatus::Ok, "{removed:?}");

@@ -368,6 +368,40 @@ async fn an_up_that_gives_tiers_to_an_old_sdk_worker_stops_it() {
     fixture.project.shutdown().await;
 }
 
+/// An edit that gives tiers to a running worker, then a `compose::add` of another one: the add
+/// leaves the worker alone, and the next `compose::up` starts it with the tiers.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_up_gives_the_tiers_of_an_edit_made_before_an_add() {
+    let fixture = Fixture::new(Sdk::Fx, "", "", false).await;
+    let up = fixture.project.up(None, "up".into()).await;
+    assert_eq!(up.status, OpStatus::Ok, "{up:?}");
+
+    let declared = fixture.edit("fx: {tiers: [read-only]}");
+    let add = fixture
+        .project
+        .reconcile_file(declared.clone(), &[], "add".into());
+    let (_, up, _) = add.await;
+    assert_eq!(up.status, OpStatus::Ok, "{up:?}");
+    assert_eq!(fixture.starts(), 1, "the add restarted api");
+    let up = fixture
+        .project
+        .up_declared_until_shutdown(
+            declared,
+            None,
+            &Default::default(),
+            Vec::new(),
+            "up-edit".into(),
+            fixture.project.shutdown.signal(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up.status, OpStatus::Ok, "{up:?}");
+    assert_eq!(fixture.starts(), 2, "the edit was lost");
+    let fx = std::fs::read_to_string(fixture.dir.path().join("fx.json")).unwrap();
+    assert!(fx.contains("read-only"), "{fx}");
+    fixture.project.shutdown().await;
+}
+
 /// A supervisor restart checks too: a worker that ran with its tiers, crashed, and starts again
 /// on an SDK before iii fx is stopped, and no further `restart: always` attempt follows.
 /// `compose::status` shows `failed` once, never a clean `stopped` first.

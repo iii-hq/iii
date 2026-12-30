@@ -611,9 +611,9 @@ Other calls that read the file:
 - When `compose::add` or `compose::remove` changes the file, Compose then holds the file as it is
   on disk, with that change. The call starts, restarts, or stops the workers its change touches,
   then starts every declared worker that is not running, from that file. An edit by hand of another
-  running worker applies at that worker's next start: as Compose then holds the edited declaration,
-  `compose::up` does not restart the worker, unless `fx.trust.authors`, or an author that
-  `compose::update` recorded in the lock, gives it another ceiling.
+  running worker does not restart the worker in this call. It applies at that worker's next start,
+  and the next `compose::up` restarts the worker to apply it. A worker that an edit by hand took out
+  of the file also keeps running until the next `compose::up`, which removes it.
 - A `compose::update` that restarts the project reads the file again.
 
 ### Updating workers
