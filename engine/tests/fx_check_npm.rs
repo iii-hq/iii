@@ -15,15 +15,14 @@
 //! `cargo test -p iii --test fx_check_npm -- --ignored --nocapture --test-threads 1`
 #![cfg(unix)]
 
-use std::ffi::OsString;
-use std::path::Path;
+mod common;
+
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
 use iii_compose::fx::boundary::SandboxChoice;
-use iii_compose::fx::live::{SANDBOX_HOME_ENV, Settings};
-use iii_compose::fx::report::Progress;
-use iii_compose::fx::{CheckRequest, LiveBench, Place, check_request};
+use iii_compose::fx::{CheckRequest, Place};
 use serde_json::{Value, json};
 
 /// Each worker of the run: its name, its folder and its install.
@@ -39,7 +38,7 @@ fn write(path: &Path, text: &str) {
 }
 
 /// A project with [`WORKERS`], where `worker-clients` is the folder `library` or a link to it.
-fn project(root: &Path, library: &str, home: &OsString) {
+fn project(root: &Path, library: &str, home: &Path) {
     write(
         &root.join(library).join("javascript/package.json"),
         r#"{ "name": "worker-clients", "version": "0.0.0", "type": "module", "main": "./index.js" }"#,
@@ -110,36 +109,27 @@ fn check(library: &str) {
     let root = root.join("apps/shop");
     std::fs::create_dir_all(&root).expect("mkdir");
     // The HOME of this process moves: only the first check has the one of the user.
-    static USER_HOME: OnceLock<Option<OsString>> = OnceLock::new();
-    let user = USER_HOME.get_or_init(|| std::env::var_os("HOME")).clone();
+    static USER_HOME: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let user = USER_HOME
+        .get_or_init(|| std::env::var_os("HOME").map(PathBuf::from))
+        .clone();
     project(&root, library, user.as_ref().expect("a HOME"));
     let locks = || WORKERS.map(|(_, at, _)| std::fs::read(root.join(at).join("package-lock.json")));
     let before = locks().map(|lock| lock.expect("a lock"));
     // SAFETY: no thread of this binary runs a test now (one test at a time).
-    unsafe {
-        let images = std::env::var_os("III_FX_E2E_HOME").or(user);
-        std::env::set_var(SANDBOX_HOME_ENV, images.expect("a HOME"));
-        std::env::set_var("HOME", root.join("home"));
-    }
-    iii_compose::set_host_version(env!("CARGO_PKG_VERSION"));
+    unsafe { std::env::set_var("HOME", root.join("home")) };
     let place = Place {
         compose: Some(root.join("worker-compose.yaml")),
         working: root.clone(),
     };
-    let bench = LiveBench(Settings {
-        iii: Some(env!("CARGO_BIN_EXE_iii").into()),
-    });
     let request = CheckRequest {
         path: "workers/orders".into(),
         sandbox: SandboxChoice::Vm,
         ..CheckRequest::default()
     };
-    let runtime = tokio::runtime::Runtime::new().expect("a runtime");
-    let progress = Progress::default();
-    let checked = runtime.block_on(check_request(&request, &place, &bench, &progress));
+    let checked = common::fx_check::check_in(&place, &request, user);
     let checked = checked.unwrap_or_else(|error| panic!("{}: {error}", error.code()));
     // A worker registers its function only when npm installed the library.
-    let checked = serde_json::to_value(&checked).expect("JSON");
     assert_eq!(checked["functions"][0]["id"], "orders::library");
     assert_eq!(checked["errors"], json!([]), "{checked:#}");
     let after = locks().map(|lock| lock.expect("a lock"));

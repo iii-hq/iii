@@ -17,43 +17,30 @@
 //! `cargo test -p iii --test fx_check_postgres -- --ignored --nocapture --test-threads 1`
 #![cfg(unix)]
 
+mod common;
+
 use std::error::Error;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, TryStreamExt};
+use iii_compose::fx::CheckRequest;
 use iii_compose::fx::boundary::Boundary;
 use iii_compose::fx::error::FxError;
 use iii_compose::fx::fixtures::{self, read_files, run_in};
 use iii_compose::fx::gate::Sql;
-use iii_compose::fx::live::{SANDBOX_HOME_ENV, Settings};
 use iii_compose::fx::mocks::Destination;
 use iii_compose::fx::postgres::Fixture;
 use iii_compose::fx::postgres::server::{Databases, IMAGE, IMAGE_KEY};
 use iii_compose::fx::report::Progress;
 use iii_compose::fx::run::DbSeen;
-use iii_compose::fx::stack::{ADAPTER_ENV, Options, Sandbox, Stack};
-use iii_compose::fx::{CheckRequest, LiveBench, Place, check_request};
+use iii_compose::fx::stack::{Options, Stack};
 use tokio_postgres::types::private::BytesMut;
 use tokio_postgres::types::{IsNull, ToSql, Type, to_sql_checked};
 use tokio_postgres::{Client, NoTls};
 
-/// The user's HOME, before the first test moved it.
-static USER_HOME: OnceLock<Option<PathBuf>> = OnceLock::new();
-
-/// As in `fx_check_builder.rs`.
 fn private_home() -> Option<PathBuf> {
-    USER_HOME
-        .get_or_init(|| {
-            let user = std::env::var_os("HOME").map(PathBuf::from);
-            let home = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fx-check-postgres-home");
-            std::fs::create_dir_all(&home).expect("a private HOME");
-            // SAFETY: no thread of this binary runs a test now (one test at a time).
-            unsafe { std::env::set_var("HOME", &home) };
-            user
-        })
-        .clone()
+    common::fx_check::private_home("fx-check-postgres")
 }
 
 const SHOP: &str = r#"
@@ -156,14 +143,7 @@ fn with_databases<F>(
 ) where
     F: Future<Output = Option<Databases>>,
 {
-    let home = private_home();
-    let binary = std::env::var_os(ADAPTER_ENV)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| panic!("set {ADAPTER_ENV} to a sandbox-libkrun with network.policy"));
-    let mut sandbox = Sandbox::new(binary);
-    sandbox.home = std::env::var_os("III_FX_E2E_HOME")
-        .map(PathBuf::from)
-        .or(home);
+    let mut sandbox = common::fx_check::adapter(private_home());
     sandbox.custom_images = [(IMAGE_KEY.to_string(), IMAGE.to_string())].into();
     let root = tempfile::tempdir().expect("a temp root");
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -1696,54 +1676,14 @@ fn a_worker_that_fills_the_vm_stops_the_check_with_the_reason() {
 
 /// The answer of `fx::check` for the worker `name` of `crates/iii-compose/tests/fx/postgres-e2e`.
 fn check_worker(name: &str) -> serde_json::Value {
-    let home = private_home();
-    let home = std::env::var_os("III_FX_E2E_HOME")
-        .map(PathBuf::from)
-        .or(home);
-    if let Some(home) = home {
-        // SAFETY: no thread of this binary runs a test now (one test at a time).
-        unsafe { std::env::set_var(SANDBOX_HOME_ENV, home) };
-    }
-    iii_compose::set_host_version(env!("CARGO_PKG_VERSION"));
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../crates/iii-compose/tests/fx/postgres-e2e")
         .join(name);
     let root = tempfile::tempdir().expect("a temp root");
     let folder = root.path().join(name);
-    // The check writes interface.json.
-    for part in ["", "cases", "src"] {
-        std::fs::create_dir_all(folder.join(part)).expect("mkdir");
-        for entry in std::fs::read_dir(source.join(part)).expect("the worker") {
-            let from = entry.expect("an entry").path();
-            if from.is_file() {
-                let to = from.file_name().expect("a name");
-                std::fs::copy(&from, folder.join(part).join(to)).expect("a copy");
-            }
-        }
-    }
-    let place = Place {
-        compose: None,
-        working: folder,
-    };
-    let bench = LiveBench(Settings {
-        iii: Some(env!("CARGO_BIN_EXE_iii").into()),
-    });
-    let request = CheckRequest {
-        path: ".".into(),
-        ..CheckRequest::default()
-    };
-    let runtime = tokio::runtime::Runtime::new().expect("a runtime");
-    let began = Instant::now();
-    let checked = runtime
-        .block_on(check_request(
-            &request,
-            &place,
-            &bench,
-            &Progress::default(),
-        ))
-        .unwrap_or_else(|error| panic!("{}: {error}", error.code()));
-    eprintln!("the check took {} ms", began.elapsed().as_millis());
-    serde_json::to_value(&checked).expect("JSON")
+    common::fx_check::copy(&source, &folder);
+    common::fx_check::check(folder, CheckRequest::default(), private_home())
+        .unwrap_or_else(|error| panic!("{}: {error}", error.code()))
 }
 
 /// The id, the grade and what is not seen of each function.
