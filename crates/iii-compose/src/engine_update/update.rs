@@ -139,6 +139,8 @@ pub(crate) async fn accept(
         supervision: management.supervision,
         _mutations: mutations,
     };
+    // The restart stops the project, and neither binary could start this file again.
+    daemon.check_file(&accepted.owner)?;
     let rows = workers_on(&accepted.owner, &accepted.to).await?;
     accepted.incompatible = rows
         .iter()

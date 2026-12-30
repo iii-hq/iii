@@ -1806,6 +1806,14 @@ impl Project {
         crate::daemon::removal_order(&held, &ending).unwrap_or_default()
     }
 
+    /// Refuses a restart of `key` whose declaration here cannot start any more, before it stops.
+    pub(crate) async fn check_held(&self, key: &str) -> Result<()> {
+        match self.file.read().await.containers.get(key) {
+            Some(container) => crate::manifest::check_start(key, container),
+            None => Ok(()),
+        }
+    }
+
     /// The containers of the file this project holds.
     pub(crate) async fn held_keys(&self) -> std::collections::BTreeSet<String> {
         self.file.read().await.containers.keys().cloned().collect()

@@ -1386,16 +1386,34 @@ impl Daemon {
         }
     }
 
+    /// Refuses a file that no start accepts, for a call that stops workers and starts them again.
+    fn check_start(&self, file: &ComposeFile) -> Result<()> {
+        crate::manifest::validate_offline(file, &self.project_namespace(file)).map(drop)
+    }
+
+    /// [`Self::check_start`] of the file at `path` with its lock, as another daemon would read it.
+    pub(crate) fn check_file(&self, path: &Path) -> Result<()> {
+        let mut file = ComposeFile::load(path)?;
+        self.engine_policy.validate_project(&file)?;
+        crate::lockfile::attach(&mut file)?;
+        self.check_start(&file)
+    }
+
     async fn prepare_start_project_scoped(
         &self,
         file: &Path,
         frozen: bool,
         takes: Takes<'_>,
     ) -> Result<(PreparedProject, Option<String>)> {
-        let text = std::fs::read_to_string(file).map_err(|source| ComposeError::Io {
-            path: file.to_path_buf(),
-            source,
-        })?;
+        let plan = self.plan_start(file, frozen, takes).await?;
+        self.place_start(file, plan, takes).await
+    }
+
+    /// All of a start that can be refused: the file is checked, its packages are resolved and in
+    /// the cache. Nothing of the project changes yet.
+    async fn plan_start(&self, file: &Path, frozen: bool, takes: Takes<'_>) -> Result<StartPlan> {
+        let read = StartPlan::read(file)?;
+        let text = &read.0;
         let mut compose = ComposeFile::load(file)?;
         self.engine_policy.validate_project(&compose)?;
         let namespace = self.project_namespace(&compose);
@@ -1482,6 +1500,32 @@ impl Daemon {
             .await?
         };
         crate::sandbox::validate_scripts(&compose)?;
+        Ok(StartPlan {
+            read,
+            edited,
+            compose,
+            prepared,
+            rewritten,
+            updated_adapter,
+        })
+    }
+
+    /// Puts the packages of `plan` in place, and writes the file and the lock that it changed.
+    async fn place_start(
+        &self,
+        file: &Path,
+        plan: StartPlan,
+        takes: Takes<'_>,
+    ) -> Result<(PreparedProject, Option<String>)> {
+        let StartPlan {
+            read: (text, _),
+            edited,
+            compose,
+            prepared,
+            rewritten,
+            updated_adapter,
+        } = plan;
+        let package_cache = crate::state::StateStore::package_cache()?;
         let mut keep = match (takes, self.opened_project(file).await) {
             (_, None) => BTreeSet::new(),
             (Takes::Nothing, Some(project)) => project.held_keys().await,
@@ -2098,6 +2142,9 @@ impl Daemon {
             if (changed || outdated.contains(key)) && !restart.contains(key) {
                 restart.push(key.clone());
             }
+        }
+        if !restart.is_empty() {
+            self.check_start(&current)?;
         }
         // A VM ends with its adapter: one whose adapter restarts here cannot stay on its old build.
         let cascaded = match &opened {
@@ -2775,6 +2822,8 @@ impl Daemon {
         }
 
         self.prepare(&operation_id, std::future::ready(())).await?;
+        // While the file is as it was: the project, or the daemon, restarts below.
+        self.check_start(&current)?;
         if let Some(stage) = stage {
             // The engine update writes and restarts these, and reports how that
             // ends; here they are only prepared. Every row this update opened
@@ -2881,7 +2930,8 @@ impl Daemon {
         // picked up once the project is dropped and re-read — and dropping it
         // while its other children run would leave them supervised by nothing.
         // `compose::restart worker=` is the surgical one; this is the safe one.
-        let (down, up) = self.restart_project(path, None, &operation_id).await?;
+        let plan = self.plan_restart(path, &operation_id).await?;
+        let (down, up) = self.restart_project(path, plan, &operation_id).await?;
         finish_updated_workers(
             path,
             &operation_id,
@@ -3080,6 +3130,7 @@ impl Daemon {
                     &self.cancellation(&operation_id),
                 )
                 .await?;
+            project.check_held(key).await?;
             // iii fx: an author that left `fx.trust.authors` counts no more from this start on.
             project.adopt_trusted_authors(&declared, key).await;
             let operation = crate::operation::active(&operation_id);
@@ -3103,7 +3154,8 @@ impl Daemon {
                 self.lock_mutation(path, "compose::restart", &operation_id),
             )
             .await?;
-        let (down, up) = self.restart_project(path, None, &operation_id).await?;
+        let plan = self.plan_restart(path, &operation_id).await?;
+        let (down, up) = self.restart_project(path, plan, &operation_id).await?;
         Ok(MutationOutcome::from_operations(
             up.status,
             down.changed || up.changed,
@@ -3112,6 +3164,14 @@ impl Daemon {
             None,
             [&down, &up].into_iter(),
         ))
+    }
+
+    /// What [`Self::restart_project`] starts, made while everything still runs: a file that cannot
+    /// start, or a package that cannot be fetched, stops nothing.
+    async fn plan_restart(&self, path: &Path, operation_id: &str) -> Result<StartPlan> {
+        let plan = Box::pin(self.plan_start(path, false, Takes::Nothing));
+        self.prepare(operation_id, crate::report::in_project_scope(path, plan))
+            .await?
     }
 
     /// The two halves of a restart, with the project re-read between them.
@@ -3125,7 +3185,7 @@ impl Daemon {
     async fn restart_project(
         &self,
         path: &Path,
-        container: Option<&str>,
+        plan: StartPlan,
         operation_id: &str,
     ) -> Result<(OpResult, OpResult)> {
         let gate = self.build_gate(path).await;
@@ -3135,19 +3195,28 @@ impl Daemon {
         let (_, entry) = self.mutation_lock(path).await;
         let _restarting = entry.restart.write().await;
         let project = self.project(path).await?;
-        let down = project
-            .down(container, format!("{operation_id}-down"))
-            .await;
+        let down = project.down(None, format!("{operation_id}-down")).await;
         self.forget(path).await;
         // Once down has completed, operation cancellation must not strand the
         // project. Finish its replacement, but still honor process shutdown.
-        let project = self
-            .prepare_start_project(path, false, &self.shutdown.signal())
-            .await?;
+        let shutdown = self.shutdown.signal();
+        let project = if StartPlan::read(path).is_ok_and(|now| now == plan.read) {
+            let placed = Box::pin(self.place_start(path, plan, Takes::Nothing));
+            let placed = shutdown.run(crate::report::in_project_scope(path, placed));
+            let placed = placed
+                .await
+                .ok_or_else(|| ComposeError::OperationCancelled {
+                    operation_id: "prepare-start".to_string(),
+                })??;
+            placed.0.0
+        } else {
+            // A person changed the file or the lock meanwhile.
+            self.prepare_start_project(path, false, &shutdown).await?
+        };
         // iii fx: a worker whose sealed stop `down` did not confirm, and what starts after it, stay
         // stopped.
         let up = project
-            .up_after_down(container, &down, format!("{operation_id}-up"))
+            .up_after_down(None, &down, format!("{operation_id}-up"))
             .await;
         Ok((down, up))
     }
@@ -3433,7 +3502,7 @@ impl Daemon {
                     container: container.clone(),
                 });
             }
-            crate::sandbox::validate_scripts(&current)?;
+            self.check_start(&current)?;
             let keep = project.left_alone(&current, &pending).await;
             crate::lifecycle::materialize_packages(path, &package_cache, &lock, &keep).await?;
             lock.write_if_changed()?;
@@ -4531,6 +4600,29 @@ type PreparingUp<'a> =
 /// The project, the file as declared on disk, resolved, and its lock.
 type PreparedProject = (Arc<Project>, ComposeFile, crate::lockfile::PreparedLock);
 
+/// What [`Daemon::plan_start`] made ready.
+struct StartPlan {
+    /// The compose file and its lock, as read.
+    read: (String, Option<Vec<u8>>),
+    edited: String,
+    compose: ComposeFile,
+    prepared: crate::lockfile::PreparedLock,
+    /// Declarations the held project takes whole: what the explicit VM mode rewrote.
+    rewritten: Vec<String>,
+    updated_adapter: Option<String>,
+}
+
+impl StartPlan {
+    fn read(file: &Path) -> Result<(String, Option<Vec<u8>>)> {
+        let text = std::fs::read_to_string(file).map_err(|source| ComposeError::Io {
+            path: file.to_path_buf(),
+            source,
+        })?;
+        let lock = crate::lockfile::lock_path(&canonical_compose_file(file));
+        Ok((text, std::fs::read(lock).ok()))
+    }
+}
+
 /// What a call takes from the file on disk for the workers that the project holds already. The rest
 /// keeps its declaration and its files in `.iii/workers/`: see [`Project::left_alone`].
 #[derive(Clone, Copy)]
@@ -5009,7 +5101,8 @@ mod tests {
         // Call the committed restart phase directly: admission already passed,
         // and cancellation must not stop the up half once down begins.
         operation.cancel();
-        let mut restart = Box::pin(daemon.restart_project(&path, None, operation.id()));
+        let plan = daemon.plan_start(&path, false, Takes::Nothing).await;
+        let mut restart = Box::pin(daemon.restart_project(&path, plan.unwrap(), operation.id()));
         let polled = futures::poll!(restart.as_mut());
         assert!(
             polled.is_pending(),
@@ -9011,9 +9104,119 @@ containers:
         }
     }
 
-    /// `job` started after `z`, and `z` after `y`. A person takes the edge of `job`, or `job`, out of
-    /// the file, then an update of `web` takes `y` and `z` out. Its retry leaves both to the next
-    /// `compose::up`, as `job` still runs what needs them.
+    /// An edit by hand that no start accepts: each call that restarts workers refuses the file
+    /// while they still run, and before it writes anything.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn no_call_stops_a_worker_for_a_file_that_cannot_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let cache = tempfile::tempdir().unwrap();
+        let calls = async {
+            let (server, path, daemon, _) = running_package_project(&root, &["web", "job"]).await;
+            let calls = async {
+                let lock_path = crate::lockfile::lock_path(&path);
+                let pids = ["web", "job"].map(|key| pid_of(&root, key));
+                let text = std::fs::read_to_string(&path).unwrap();
+                let lock = std::fs::read(&lock_path).unwrap();
+                let job = text.find("  job:\n").unwrap();
+                let scripts = job + text[job..].find("    scripts:").unwrap();
+                let mixed =
+                    "    scripts:\n      build: iii call sandbox::build\n      run: sleep 60\n";
+                let mixed = format!("{}{mixed}", &text[..scripts]);
+                let gone = |key: &str| {
+                    let entry = format!("  {key}:\n");
+                    text.replace(&entry, &format!("{entry}    env_file: [./gone.env]\n"))
+                };
+                let newer = text[job..].replace("0.1.0", "9.9.9");
+                let newer = format!("{}{newer}", &text[..job]);
+                for (operation, version, edited, code) in [
+                    ("restart", "", &mixed, "SANDBOX_BUILD_WITHOUT_RUN"),
+                    ("restart", "", &gone("job"), "MISSING_ENV_FILE"),
+                    ("restart", "", &newer, "PACKAGE_DOWNLOAD_FAILED"),
+                    ("update web", "0.2.0", &mixed, "SANDBOX_BUILD_WITHOUT_RUN"),
+                    ("update web", "0.2.0", &gone("job"), "MISSING_ENV_FILE"),
+                    ("update web", "0.1.0", &gone("web"), "MISSING_ENV_FILE"),
+                    ("add web", "0.2.0", &gone("web"), "MISSING_ENV_FILE"),
+                    ("add web", "0.1.0", &gone("web"), "MISSING_ENV_FILE"),
+                ] {
+                    let call = format!("{operation} {version}, {code}");
+                    std::fs::write(&path, edited).unwrap();
+                    let answer = operate(&daemon, &path, operation, version).await;
+                    assert!(
+                        pids.iter().all(|pid| crate::process::is_running(*pid)),
+                        "{call}"
+                    );
+                    assert_eq!(answer.expect_err(&call).code(), code, "{call}");
+                    assert_eq!(&std::fs::read_to_string(&path).unwrap(), edited, "{call}");
+                    assert_eq!(std::fs::read(&lock_path).unwrap(), lock, "{call}");
+                    let packages = crate::registry::read_project_packages(&root).unwrap();
+                    assert_eq!(
+                        packages.unwrap().containers["web"].version,
+                        "0.1.0",
+                        "{call}"
+                    );
+                }
+
+                // `restart web` starts the declaration that ran, which a later edit can break too.
+                let named = |name: &str| gone("web").replace("gone", name);
+                std::fs::write(root.join("one.env"), "").unwrap();
+                std::fs::write(&path, named("one")).unwrap();
+                let up = operate(&daemon, &path, "up", "").await.unwrap();
+                assert_eq!(up["status"], "ok", "{up}");
+                let web = pid_of(&root, "web");
+                std::fs::rename(root.join("one.env"), root.join("two.env")).unwrap();
+                std::fs::write(&path, named("two")).unwrap();
+                let answer = operate(&daemon, &path, "restart web", "").await;
+                assert!(crate::process::is_running(web), "restart web stopped it");
+                assert_eq!(answer.unwrap_err().code(), "MISSING_ENV_FILE");
+                for operation in ["up", "restart"] {
+                    let done = operate(&daemon, &path, operation, "").await.unwrap();
+                    assert_eq!(done["status"], "ok", "{operation}: {done}");
+                }
+                assert!(!crate::process::is_running(web));
+            };
+            crate::registry::TEST_REGISTRY
+                .scope(server.uri(), calls)
+                .await;
+            daemon.shutdown().await;
+        };
+        let cache = cache.path().to_path_buf();
+        Box::pin(crate::state::TEST_PACKAGE_CACHE.scope(cache, calls)).await;
+    }
+
+    /// The file names another version while a restart of the project stops its workers: that
+    /// version is resolved, locked and started.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_restart_of_the_project_starts_a_file_that_changed_while_it_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let cache = tempfile::tempdir().unwrap();
+        let calls = async {
+            let (server, path, daemon, _) = running_package_project(&root, &["web"]).await;
+            let calls = async {
+                let plan = daemon.plan_restart(&path, "restart").await.unwrap();
+                edit_text(&path, "0.1.0", "0.2.0");
+                let restart = Box::pin(daemon.restart_project(&path, plan, "restart"));
+                let (_, restarted) = restart.await.unwrap();
+                assert_eq!(restarted.status, OpStatus::Ok, "{restarted:?}");
+                assert_eq!(ran(&root).0, "0.2.0");
+                let lock = std::fs::read_to_string(crate::lockfile::lock_path(&path)).unwrap();
+                assert!(lock.contains("0.2.0"), "{lock}");
+            };
+            crate::registry::TEST_REGISTRY
+                .scope(server.uri(), calls)
+                .await;
+            daemon.shutdown().await;
+        };
+        let cache = cache.path().to_path_buf();
+        Box::pin(crate::state::TEST_PACKAGE_CACHE.scope(cache, calls)).await;
+    }
+
+    /// `job` started after `z`, and `z` after `y`. A person takes the edge of `job`, or `job`, out
+    /// of the file, then an update of `web` takes `y` and `z` out. Its retry leaves both to the
+    /// next `compose::up`, as `job` still runs what needs them.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_retried_update_leaves_what_a_running_worker_started_after() {
@@ -9163,7 +9366,8 @@ containers:
         let up = daemon.up(Some(&path), None, "first".into()).await.unwrap();
         assert_eq!(up.status, OpStatus::Ok, "{up:?}");
         let first = pid_of(&root, "a");
-        let restart = daemon.restart_project(&path, None, "restart").await;
+        let plan = daemon.plan_restart(&path, "restart").await.unwrap();
+        let restart = daemon.restart_project(&path, plan, "restart").await;
         let (_, restarted) = restart.unwrap();
         assert_eq!(restarted.status, OpStatus::Ok, "{restarted:?}");
         let (a, b) = (pid_of(&root, "a"), pid_of(&root, "b"));

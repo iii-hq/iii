@@ -848,6 +848,20 @@ async fn an_update_restarts_on_the_new_build_and_keeps_it() {
     assert_eq!(check["workers"][0]["key"], "api", "{check}");
     assert_eq!(check["workers"][0]["status"], "unknown", "{check}");
 
+    // A file that neither binary could start again is refused while its project runs.
+    let text = std::fs::read_to_string(&link).unwrap();
+    let broken = format!("{text}    env_file: [./gone.env]\n");
+    std::fs::write(&link, broken).unwrap();
+    let request = json!({ "version": NEW, "file": link.to_string_lossy() });
+    let refused = case.call_registered("compose::engine-update", request);
+    let refused = refused
+        .await
+        .expect_err("an update of a file that cannot start");
+    assert!(refused.contains("MISSING_ENV_FILE"), "{refused}");
+    assert!(case.record().is_none(), "no update began");
+    assert_eq!(case.daemon_pid(), pid);
+    std::fs::write(&link, text).unwrap();
+
     let operation_id = format!("compose:engine-update-{}", uuid::Uuid::new_v4());
     // Held in its download until another client tried a change.
     std::fs::write(case.path("release/hold"), "").unwrap();
