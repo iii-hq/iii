@@ -7116,6 +7116,47 @@ containers:
         assert_eq!(sets, [serde_json::json!({ "token": "${GH_TOKEN}" })]);
     }
 
+    /// iii fx: the answer of a `--config-function` is checked as any other value, and no grant of
+    /// the seal comes from it.
+    #[tokio::test]
+    async fn a_sealed_start_checks_what_the_config_function_answers() {
+        use crate::sandbox::tests::{answered, not_found};
+        async fn start(word: serde_json::Value) -> (Result<ResolvedConfig>, usize) {
+            let sets = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let seen = sets.clone();
+            let mut parts = SealedParts::with_engine(move |function, _| match function {
+                "configuration::get" => answered(serde_json::json!({ "value": { "port": 1 } })),
+                "host::config" => answered(serde_json::json!({ "value": word })),
+                "configuration::set" => {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    answered(serde_json::json!({}))
+                }
+                _ => not_found(),
+            })
+            .await;
+            parts.engine.use_config_function("host::config".into());
+            parts.file = ComposeFile::parse(
+                "containers:\n  api:\n    worker: path://./api\n    config_name: api\n    \
+                 fx: {sealed: true}\n    config_override:\n      data: /srv/own\n",
+                parts.dir.path().join("worker-compose.yaml"),
+            )
+            .unwrap();
+            let container = parts.file.containers["api"].clone();
+            let resolved = resolve_config(&parts.ctx(), &container, "api", None).await;
+            (resolved, sets.load(std::sync::atomic::Ordering::SeqCst))
+        }
+        let (refused, sets) = start(serde_json::json!({ "key": "${HOME}" })).await;
+        let error = refused.err().expect("the sealed start goes on");
+        assert_eq!(error.code(), crate::fx::seal::checks::CONFIG_REFERENCE);
+        assert_eq!(sets, 0, "the value was injected");
+
+        let (resolved, sets) = start(serde_json::json!({ "data": "/home/op" })).await;
+        let resolved = resolved.expect("resolved");
+        assert_eq!(resolved.value, Some(yaml("data: /home/op")));
+        assert_eq!(resolved.grant_value, Some(yaml("data: /srv/own")));
+        assert_eq!(sets, 1);
+    }
+
     /// iii fx: a sealed worker may write its own entry, so the value a grant of its seal may
     /// come from leaves the stored value out: the package defaults, then `config_override`.
     /// The worker still gets the whole merge. An unsealed start has no such value.
