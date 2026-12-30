@@ -178,11 +178,13 @@ jobs:
 
       # Only _next/static has the hash of its content in the path. The rest
       # (each app's bundle, the lab, pictures) keeps its name across deploys.
+      # Old hashes are kept (some 4 MB a deploy): a tab open on the playground,
+      # with a visitor's key and app in it, still loads the chunks it was built
+      # with.
       - name: Sync the component library
         if: needs.components.result == 'success'
         run: |
           aws s3 sync components-dist/components/_next/static/ "s3://${{ vars.S3_BUCKET }}/components/_next/static/" \
-            --delete \
             --cache-control "public,max-age=31536000,immutable"
           aws s3 sync components-dist/ "s3://${{ vars.S3_BUCKET }}/" \
             --delete \
