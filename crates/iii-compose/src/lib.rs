@@ -591,6 +591,7 @@ async fn serve_project(
     );
     if take_over {
         shares_an_engine(&engine_mode)?;
+        initial_file.as_ref().map_or(Ok(()), seals_no_worker)?;
     }
     let engine_url = match &engine_mode {
         EngineMode::Managed { url } | EngineMode::External { url } => url.clone(),
@@ -815,6 +816,22 @@ fn shares_an_engine(mode: &EngineMode) -> Result<()> {
         EngineMode::Managed { .. } => Err(ComposeError::TakeOverNeedsEngine),
         EngineMode::External { .. } => Ok(()),
     }
+}
+
+/// iii fx: a sealed worker runs only on the engine its Compose manages, so no copy of it can take
+/// over on one that neither copy runs. Said here, before the running worker is asked to stop.
+fn seals_no_worker(file: &ComposeFile) -> Result<()> {
+    let sealed = file.containers.iter().find(|(_, it)| it.fx.sealed);
+    sealed.map_or(Ok(()), |(key, _)| {
+        Err(ComposeError::SealRefused {
+            container: key.clone(),
+            code: fx::seal::checks::NEEDS_MANAGED_ENGINE,
+            reason: "a sealed worker runs only on the engine that Compose starts, and \
+                     --take-over needs an engine that neither copy runs: stop the running copy, \
+                     then start this one without --take-over"
+                .to_string(),
+        })
+    })
 }
 
 fn load_invocation_file(file: &std::path::Path, required: bool) -> Result<Option<ComposeFile>> {
@@ -1546,6 +1563,26 @@ mod tests {
         let error = super::shares_an_engine(&mode(None)).unwrap_err();
         assert_eq!(error.code(), "TAKE_OVER_NEEDS_ENGINE");
         super::shares_an_engine(&mode(Some("ws://127.0.0.1:1"))).unwrap();
+    }
+
+    /// iii fx: refused before anything starts or waits for a name.
+    #[tokio::test]
+    async fn take_over_refuses_a_file_with_a_sealed_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker-compose.yaml");
+        std::fs::write(
+            &path,
+            "containers:\n  api: {worker: package://api, version: next}\n  vault:\n    worker: package://vault\n    version: next\n    scripts: {run: iii call sandbox::start}\n    fx: {sealed: true}\n",
+        )
+        .unwrap();
+        // No engine answers there: a start would wait for it.
+        let url = Some("ws://127.0.0.1:1".to_string());
+        let start =
+            super::serve_project(url, None, path, true, false, true, vec![], None, None, None);
+        let refused = tokio::time::timeout(std::time::Duration::from_secs(5), start).await;
+        let error = refused.expect("it does not wait").unwrap_err();
+        assert_eq!(error.code(), "FX_SEAL_NEEDS_MANAGED_ENGINE");
+        assert!(error.to_string().contains("vault"), "{error}");
     }
 
     #[tokio::test]

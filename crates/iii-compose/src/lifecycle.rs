@@ -1900,7 +1900,7 @@ async fn open_handover(ctx: &LifecycleCtx<'_>, children: &Children, key: &str) -
         return None;
     }
     let refused = if crate::sandbox::runs_in_vm(container) {
-        "it runs in a VM".to_string()
+        "it runs in a VM or a jail".to_string()
     } else {
         match open_with_token(ctx, key).await {
             Ok(handover) => return Some(handover),
@@ -3297,7 +3297,7 @@ async fn start_beside(
             return None;
         }
         let refused = if crate::sandbox::runs_in_vm(container) {
-            "it runs in a VM".to_string()
+            "it runs in a VM or a jail".to_string()
         } else {
             match open_with_token(ctx, key).await {
                 Ok(handover) => return Some(handover),

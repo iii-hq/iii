@@ -224,6 +224,9 @@ Before you use it:
   and nothing moves. A worker started by a take-over lists no `isolation` of its own.
 - The first copy stops what was replaced if it loses the engine after it was taken over. It does not
   connect again, so what it still runs is no longer restarted.
+- A sealed worker (`fx.sealed`) runs only on the engine that its Compose starts, so a file that has
+  one is refused before anything starts (`FX_SEAL_NEEDS_MANAGED_ENGINE`). When only the running copy
+  seals a worker, its name does not move while that run lives.
 - The [`fx.tiers`](#worker-tiers) and the trust of each worker are those of the second copy's file. A
   name moves only to a worker that the engine holds the tiers of: one whose SDK ignores `fx.tiers`
   fails with `FX_TIERS_NOT_APPLIED` in step 1.
