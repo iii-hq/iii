@@ -491,6 +491,14 @@ impl Engine {
             && !self.is_connection_tearing_down(worker_id)
     }
 
+    /// The connection that has the worker name `name` in `namespace` and registered with it.
+    pub(crate) fn worker_name_holder(&self, namespace: &str, name: &str) -> Option<Uuid> {
+        let key = (namespace.to_string(), name.to_string());
+        let holder = self.live_name_holder(&key)?.id;
+        let named = self.worker_registry.get_worker_name(&holder);
+        (named.as_deref() == Some(name)).then_some(holder)
+    }
+
     /// The live connection that holds the name `key`.
     fn live_name_holder(&self, key: &(String, String)) -> Option<WorkerConnection> {
         let holder = *self.worker_name_owners.get(key)?;

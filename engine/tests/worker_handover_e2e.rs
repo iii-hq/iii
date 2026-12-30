@@ -1338,3 +1338,32 @@ async fn a_waiting_replacement_is_held_to_its_tiers() {
     assert!(!holds_name(&t, &next));
 }
 
+/// A replaced worker stays connected while it ends its calls. Who asks for the worker by its name
+/// gets the one that has the name: Compose reads there if the new process took its tiers.
+#[tokio::test]
+async fn a_replaced_worker_is_not_described_in_place_of_its_replacement() {
+    let t = engine().await;
+    let mut supervisor = connect(&t, "supervisor", true).await;
+    let mut first = connect(&t, "svc", true).await;
+    first.register_function("svc::run").await;
+    registered(&t.engine, "default", "svc::run").await;
+    let mut connected = vec![first];
+    for _ in 0..5 {
+        let id = opened(&mut supervisor, "svc").await;
+        let next = replacement(&t, &["svc::run"]).await;
+        let completing = complete(&mut supervisor, &id, 0).await;
+        let done = supervisor.result(completing).await;
+        assert_eq!(done["result"]["status"], "completed", "{done}");
+        let info = supervisor
+            .call("engine::workers::info", json!({ "name": "svc" }))
+            .await;
+        let info = supervisor.result(info).await;
+        assert_eq!(
+            info["result"]["worker"]["id"],
+            next.worker_id.to_string(),
+            "{info}"
+        );
+        connected.push(next);
+    }
+}
+

@@ -1226,6 +1226,12 @@ impl EngineFunctionsWorker {
                 found.retain(of_check);
                 found.sort_by_key(|w| (w.connected_at, w.id));
             } else {
+                // A replaced worker stays connected until its last calls end: the worker is the
+                // one that has the name.
+                let holder = self.engine.worker_name_holder(&worker_namespace, name);
+                if let Some(at) = found.iter().position(|w| Some(w.id) == holder) {
+                    found.swap(0, at);
+                }
                 found.truncate(1);
             }
             let mut functions = std::collections::BTreeSet::new();
