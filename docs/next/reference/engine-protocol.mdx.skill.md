@@ -1735,7 +1735,7 @@ coverage for an available target. An absent or still-publishing endpoint can sta
 denial refuses creation. If a pending observer's endpoint becomes available but does not pass FX, it
 stays pending with an `FX_DENIED` reason until the endpoint or creator policy changes. Before
 queueing and again before delivery, the engine checks the creator's current limit against the target
-and the worker that actually produced the event, not a later owner of the same source function. The
+and the worker that produced the event, not a later owner of the same source function. The
 target contributes no effects to the source function's graph. Worker middleware and legacy executors
 that cannot preserve a restricted delivery are refused; unrestricted calls remain compatible.
 
@@ -1796,7 +1796,7 @@ Browser does not advertise these FX capabilities.
 ### Inspect calls without running them
 
 `engine::fx::check` takes `{ "calls": [{ "function_id": "orders::get" }] }`. Each request entry
-can specify an exact `namespace`; otherwise it uses `default`, just like an ordinary routed call.
+can specify an exact `namespace`; otherwise it uses `default`, like an ordinary routed call.
 Omit `calls` or pass `[]` to see only the current scopes. Each request accepts up to 256 calls;
 split larger lists into smaller batches. Pass the actual `payload` to check marked function
 references. A preview cannot allow an unresolved required reference, even without a worker tier.
