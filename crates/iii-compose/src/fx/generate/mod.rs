@@ -49,7 +49,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::clients::library_path;
-use super::error::FxError;
+use super::error::{FxError, bad};
 use super::json::Json;
 use super::target::{self, read_manifest};
 use super::{Place, place_of, write_new};
@@ -226,10 +226,6 @@ fn writer_of(target: &str) -> Option<Box<dyn Writer>> {
         "go" => Box::new(go::Go),
         _ => return None,
     })
-}
-
-fn bad(message: impl Into<String>) -> FxError {
-    FxError::bad(message)
 }
 
 /// The library of a request: it writes the files of the target, and removes

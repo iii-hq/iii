@@ -49,7 +49,7 @@ use sha2::{Digest, Sha256};
 
 use super::build::source_files;
 use super::clients::generated_package;
-use super::error::FxError;
+use super::error::{FxError, bad};
 use super::fixtures;
 use super::gate::{Gate, of_the_host, read_text};
 use super::includes::{Included, Refused, git_ignores, included, output, project_rule};
@@ -108,10 +108,6 @@ const CONFIG_FILES: [&str; 4] = [
     "rust-toolchain",
     "rust-toolchain.toml",
 ];
-
-fn bad(message: impl Into<String>) -> FxError {
-    FxError::bad(message)
-}
 
 pub(super) fn digest(bytes: &[u8]) -> String {
     format!("sha256:{}", hex::encode(Sha256::digest(bytes)))

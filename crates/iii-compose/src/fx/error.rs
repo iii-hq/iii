@@ -193,6 +193,11 @@ impl FxError {
     }
 }
 
+/// [`FxError::bad`], with a short name for the modules that refuse much.
+pub(super) fn bad(message: impl Into<String>) -> FxError {
+    FxError::bad(message)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -28,7 +28,7 @@ use regex::Regex;
 
 use super::clients::{self, Library};
 use super::dependents;
-use super::error::FxError;
+use super::error::{FxError, bad};
 use super::faults::Faults;
 use super::fixtures::{self, Fixture};
 use super::gate::{self, read_text};
@@ -100,10 +100,6 @@ const PYTHON_KEYWORDS: [&str; 35] = [
     "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while",
     "with", "yield",
 ];
-
-fn bad(message: impl Into<String>) -> FxError {
-    FxError::bad(message)
-}
 
 // ---------------------------------------------------------------------------
 // The folder and the manifest
