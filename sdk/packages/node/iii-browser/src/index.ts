@@ -49,10 +49,12 @@ export type {
   Observed,
   ObserveReason,
   Observer,
+  ObserverAgent,
   ObserverHandle,
   ObserverOptions,
   ObserverState,
   ObserveSource,
+  ObservingWorker,
   RemovedHook,
   Target,
 } from './observe-types'

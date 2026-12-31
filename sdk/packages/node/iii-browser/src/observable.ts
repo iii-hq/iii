@@ -19,6 +19,8 @@ import type {
   MatchKeys,
   ObserveReason,
   Observer,
+  ObserverAgent,
+  ObservingWorker,
   RemovedHook,
 } from './observe-types'
 import { observerFires } from './observe-wire'
@@ -76,7 +78,15 @@ function sameJson(a: unknown, b: unknown): boolean {
   return JSON.stringify(a) === JSON.stringify(b)
 }
 
-/** Whether `obs` is served with the view `info` announces: its filters, target, capture and the outcomes that fire it. */
+/** Whether two agent marks are the same: no agent on either side, or the same id (or none) on both. */
+function sameAgent(a: ObserverAgent | undefined, b: ObserverAgent | undefined): boolean {
+  return (a === undefined) === (b === undefined) && a?.id === b?.id
+}
+
+/**
+ * Whether `obs` is served with the view `info` announces: its filters, target,
+ * capture, the outcomes that fire it and the worker that observes.
+ */
 function sameView(obs: ObserverImpl, info: ObserverInfoWire): boolean {
   const fires = observerFires(info)
   return (
@@ -84,7 +94,8 @@ function sameView(obs: ObserverImpl, info: ObserverInfoWire): boolean {
     obs.firesOnSuccess === fires.onSuccess &&
     obs.firesOnError === fires.onError &&
     sameJson(obs.capture, info.capture) &&
-    sameJson(obs.filters, info.filters)
+    sameJson(obs.filters, info.filters) &&
+    sameJson(obs.worker, info.worker)
   )
 }
 
@@ -172,6 +183,8 @@ export class ObserverImpl implements Observer {
   filters: Filter
   target: string
   capture: Capture[]
+  worker?: ObservingWorker
+  readonly agent?: ObserverAgent
   /** @internal */
   filter: CompiledFilter
   /**
@@ -215,6 +228,8 @@ export class ObserverImpl implements Observer {
     this.filters = info.filters
     this.target = info.target
     this.capture = info.capture as Capture[]
+    this.worker = info.worker
+    this.agent = info.agent
     this.filter = filter
     this.revision = revision
     this.setFires(info)
@@ -232,6 +247,7 @@ export class ObserverImpl implements Observer {
     this.filter = filter
     this.target = info.target
     this.capture = info.capture as Capture[]
+    this.worker = info.worker
     this.setFires(info)
   }
 
@@ -273,6 +289,8 @@ export class ObserverImpl implements Observer {
       filters: this.filters,
       target: this.target,
       capture: this.capture,
+      worker: this.worker,
+      agent: this.agent,
     }
   }
 }
@@ -458,7 +476,7 @@ export class FunctionObservers {
       if (this.disposed || this.releases !== releases || this.releasedEpoch !== undefined) return
       const held = this.known.get(msg.observer.id)
       if (held && this.reack(held, msg.observer, msg.revision, msg.namespace, false)) return
-      // New, with other args, or rejected late: a fresh observer (the one held is removed first).
+      // New, with other args or another agent, or rejected late: a fresh observer (the one held is removed first).
       if (held) await this.remove(held.id)
       await this.add(msg.observer, msg.revision, msg.namespace)
     })
@@ -655,7 +673,7 @@ export class FunctionObservers {
     for (const info of list) {
       const held = this.known.get(info.id)
       if (held && this.reack(held, info, revision, namespace, true)) continue
-      // New, or with other args: removed, then added as a new observer.
+      // New, or with other args or another agent: removed, then added as a new observer.
       if (held) await this.remove(info.id)
       await this.add(info, revision, namespace)
     }
@@ -663,14 +681,14 @@ export class FunctionObservers {
 
   /**
    * Acks again, at `revision` and without running any hook, an observer this
-   * SDK holds that the engine announced again (decision 44): one with the
-   * same args, served from now on with the filters, target and capture
-   * it was announced with (its keys computed again when they changed), or,
-   * when `listed` by `functionregistered`, one rejected late, whose rejection
-   * is sent again. `false` for an observer to add as a new one after removing
-   * the one held: other args, a late rejection announced by `observeradded`,
-   * or a view this SDK cannot serve (filters that do not compile, keys that
-   * throw).
+   * SDK holds that the engine announced again (decisions 44 and 64): one with
+   * the same args and agent, served from now on with the filters, target,
+   * capture and worker it was announced with (its keys computed again when
+   * they changed), or, when `listed` by `functionregistered`, one rejected
+   * late, whose rejection is sent again. `false` for an observer to add as a
+   * new one after removing the one held: other args, another agent, a late
+   * rejection announced by `observeradded`, or a view this SDK cannot serve
+   * (filters that do not compile, keys that throw).
    */
   private reack(
     held: ObserverImpl,
@@ -685,7 +703,7 @@ export class FunctionObservers {
       this.ack(info, revision, namespace, held.rejection)
       return true
     }
-    if (!sameJson(held.args, info.args)) return false
+    if (!sameJson(held.args, info.args) || !sameAgent(held.agent, info.agent)) return false
     if (!sameView(held, info)) {
       let filter = held.filter
       if (!sameJson(held.filters, info.filters)) {

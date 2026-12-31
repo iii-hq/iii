@@ -505,6 +505,71 @@ describe('onObserverAdded / onObserverRemoved', () => {
     ])
   })
 
+  it('an observer says who observes and for which agent; an older engine says neither, and unknown fields are ignored', async () => {
+    const { sdk, socket } = worker()
+    const seen: Observer[] = []
+    sdk
+      .registerFunction('who::f', (input: unknown) => input)
+      .onObserverAdded((obs) => {
+        seen.push(obs)
+      })
+    socket.open()
+    const who = { worker_id: 'w-1', worker_name: 'harness', namespace: 'batch' }
+    socket.deliver(
+      functionRegistered('who::f', [
+        { ...observerInfo('new', 't::a'), worker: { ...who, later: 1 }, agent: { id: 's-1', later: 1 }, later: 1 },
+        observerInfo('older', 't::a'),
+      ]),
+    )
+    await settle()
+    expect(seen.map((obs) => [obs.id, obs.worker, obs.agent])).toEqual([
+      ['new', who, { id: 's-1' }],
+      ['older', undefined, undefined],
+    ])
+    expect(JSON.parse(JSON.stringify(seen[0]))).toMatchObject({ worker: who, agent: { id: 's-1' } })
+  })
+
+  it('a held observer announced with another agent is removed, then added; with another worker alone, no hook runs (decision 64)', async () => {
+    const { sdk, socket } = worker()
+    const events: string[] = []
+    const ref = sdk
+      .registerFunction('ag::f', (input: unknown) => input)
+      .onObserverAdded((obs) => {
+        events.push(`add ${JSON.stringify(obs.agent)}`)
+      })
+      .onObserverRemoved((obs) => {
+        events.push(`remove ${JSON.stringify(obs.agent)}`)
+      })
+    socket.open()
+    const view = (worker_id: string, agent?: { id?: string }) => ({
+      ...observerInfo('a', 't::a'),
+      worker: { worker_id, namespace: 'default' },
+      ...(agent ? { agent } : {}),
+    })
+    socket.deliver(functionRegistered('ag::f', [view('w-1', { id: 's-1' })], { revision: 1 }))
+    await settle()
+    expect(events.splice(0)).toEqual(['add {"id":"s-1"}'])
+
+    for (const [revision, worker_id, agent, ran] of [
+      [2, 'w-2', { id: 's-1' }, []],
+      [3, 'w-2', { id: 's-2' }, ['remove {"id":"s-1"}', 'add {"id":"s-2"}']],
+      [4, 'w-2', {}, ['remove {"id":"s-2"}', 'add {}']],
+      [5, 'w-3', {}, []],
+      [6, 'w-3', undefined, ['remove {}', 'add undefined']],
+      [7, 'w-3', {}, ['remove undefined', 'add {}']],
+    ] as const) {
+      // `functionregistered` and `observeradded` alike.
+      if (revision % 2 === 0) socket.deliver(functionRegistered('ag::f', [view(worker_id, agent)], { revision }))
+      else socket.deliver(observerAdded('ag::f', revision, view(worker_id, agent)))
+      await settle()
+      expect(events.splice(0)).toEqual(ran)
+      expect(ref.observers()).toMatchObject([{ worker: { worker_id } }])
+      expect(ref.observers()[0].agent).toEqual(agent)
+      expect(acks(socket)).toHaveLength(revision)
+      expect(acks(socket)[revision - 1]).toMatchObject({ id: 'a', revision })
+    }
+  })
+
   it('on a function matched by keys, a held observer served a changed view is filed under its new keys', async () => {
     const { sdk, socket } = worker()
     const added = vi.fn()

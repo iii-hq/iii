@@ -1144,7 +1144,7 @@ class Sdk implements IIIClient {
    *   `args`, `filters`, and `capture` (what the payload carries, and with it
    *   which outcomes fire the target).
    * @param target - The function to invoke (registered first; until then the observer is `pending`).
-   * @param options - Policy and metadata: `id`, `max_fires`, `expires_in_ms`, `max_in_flight`, `metadata`.
+   * @param options - Policy and metadata: `id`, `max_fires`, `expires_in_ms`, `max_in_flight`, `metadata`, `agent`.
    *
    * @example
    * ```typescript

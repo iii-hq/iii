@@ -227,7 +227,7 @@ export interface ISdk {
    *
    * @param source - What is observed: a function id, or `function_id`, `args` (read by the worker that hosts the function), `filters`, `capture`.
    * @param target - The function to invoke.
-   * @param options - `id`, `max_fires`, `expires_in_ms`, `max_in_flight`, `metadata`.
+   * @param options - `id`, `max_fires`, `expires_in_ms`, `max_in_flight`, `metadata`, `agent`.
    *
    * @example
    * ```typescript

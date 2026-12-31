@@ -148,6 +148,11 @@ export function decodeObserverInfo(v: unknown): ObserverInfoWire {
   // `fires_on`, never `fires` (the activation count elsewhere: decision 61).
   if (Array.isArray(raw.fires_on)) info.fires_on = raw.fires_on.filter((f): f is string => typeof f === 'string')
   if (typeof raw.on === 'string') info.on = raw.on
+  if (isRecord(raw.worker)) {
+    info.worker = { worker_id: String(raw.worker.worker_id ?? ''), namespace: String(raw.worker.namespace ?? '') }
+    if (typeof raw.worker.worker_name === 'string') info.worker.worker_name = raw.worker.worker_name
+  }
+  if (isRecord(raw.agent)) info.agent = typeof raw.agent.id === 'string' ? { id: raw.agent.id } : {}
   return info
 }
 
@@ -304,6 +309,7 @@ export function buildObserveMessage(
     max_fires: options?.max_fires,
     expires_in_ms: options?.expires_in_ms,
     max_in_flight: options?.max_in_flight,
+    agent: options?.agent,
   })
 }
 
