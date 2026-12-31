@@ -305,10 +305,22 @@ describe('call — namespace targeting', () => {
   })
 })
 
+type RejectionVector = {
+  name: string
+  frame: { owner_worker_id: string }
+  fatal: boolean
+  refusal: string | null
+}
+const REJECTIONS: RejectionVector[] = JSON.parse(
+  fs.readFileSync(path.resolve(__dirname, '../../../../fixtures/protocol/registration-rejected/vectors.json'), 'utf8'),
+).cases
+
 describe('registrationrejected — code decides severity', () => {
   type RejectableSdk = {
     call: (req: { function_id: string; payload: unknown; timeoutMs?: number }) => Promise<unknown>
     onMessage: (data: string) => void
+    logError: (message: string, error?: unknown) => void
+    getFatalError: () => Error | undefined
     isShuttingDown: boolean
     connectionState: string
   }
@@ -341,6 +353,49 @@ describe('registrationrejected — code decides severity', () => {
       sdk.call({ function_id: 'orders::get', payload: {}, action: { type: 'void' } } as never),
     ).rejects.toThrow(/WORKER_NAMESPACE_CONFLICT/)
     expect(Date.now() - started).toBeLessThan(1000)
+  })
+
+  it.each([
+    ['WORKER_NAME_FORBIDDEN', 'use this worker name'],
+    ['NAMESPACE_FORBIDDEN', 'use this namespace'],
+    ['FORBIDDEN', 'register a worker'],
+  ])('%s says what the session may not do and names no owner', async (code, refusal) => {
+    const sdk = registerWorker('ws://127.0.0.1:0') as unknown as RejectableSdk
+    const errors = vi.spyOn(sdk, 'logError').mockImplementation(() => undefined)
+    const pending = sdk.call({ function_id: 'orders::get', payload: {}, timeoutMs: 5000 })
+
+    sdk.onMessage(
+      JSON.stringify({
+        type: 'registrationrejected',
+        code,
+        namespace: 'orders',
+        worker_name: 'w1',
+        owner_worker_id: '',
+      }),
+    )
+
+    await expect(pending).rejects.toThrow(
+      `${code}: registration rejected for worker "w1" in namespace "orders": this session may not ${refusal}`,
+    )
+    expect(sdk.connectionState).toBe('failed')
+    const logged = errors.mock.calls.map((call) => call.join(' ')).join('\n')
+    expect(logged).toContain(`this session may not ${refusal}`)
+    expect(logged).not.toMatch(/unknown code|owned by/)
+  })
+
+  // The vectors every SDK runs (`sdk/fixtures/protocol/registration-rejected`).
+  it.each(REJECTIONS)('vector: $name', ({ frame, fatal, refusal }) => {
+    const sdk = registerWorker('ws://127.0.0.1:0') as unknown as RejectableSdk
+    vi.spyOn(sdk, 'logError').mockImplementation(() => undefined)
+    sdk.onMessage(JSON.stringify(frame))
+
+    const message = sdk.getFatalError()?.message
+    expect(message !== undefined).toBe(fatal)
+    expect(sdk.isShuttingDown).toBe(fatal)
+    if (message === undefined) return
+    expect(message.includes('owned by')).toBe(frame.owner_worker_id !== '')
+    expect(message.includes('this session may not')).toBe(refusal !== null)
+    expect(message).toContain(refusal === null ? frame.owner_worker_id : `this session may not ${refusal}`)
   })
 
   it('FUNCTION_NAMESPACE_CONFLICT is non-fatal: worker keeps serving, no shutdown, no reconnect disable', async () => {
