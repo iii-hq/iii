@@ -429,6 +429,8 @@ type ObserveMessage struct {
 	MaxFires    *uint64              `json:"max_fires,omitempty"`
 	ExpiresInMs *uint64              `json:"expires_in_ms,omitempty"`
 	MaxInFlight *uint64              `json:"max_in_flight,omitempty"`
+	// Agent says that an agent is behind the observer, as this worker declares it.
+	Agent *ObserverAgent `json:"agent,omitempty"`
 }
 
 // ObserveMessageSource is what an observer observes. Capture is omitted when nil and
@@ -544,8 +546,8 @@ type ObserverRemovedMessage struct {
 	ID         string `json:"id"`
 }
 
-// ObserverInfo is an observer as the host sees it: never its metadata, policy or the
-// observing worker. Filters are in normal form.
+// ObserverInfo is an observer as the host sees it: never its metadata or policy.
+// Filters are in normal form.
 type ObserverInfo struct {
 	ID      string          `json:"id"`
 	Args    json.RawMessage `json:"args,omitempty"`
@@ -558,6 +560,10 @@ type ObserverInfo struct {
 	// On is the legacy on of an engine without observe.capture (absent: success;
 	// "error"; "complete"), read only when FiresOn is nil. Deprecated.
 	On json.RawMessage `json:"on,omitempty"`
+	// Worker is who observes; nil from an older engine, which cannot say.
+	Worker *ObservingWorker `json:"worker,omitempty"`
+	// Agent is the agent behind the observer, when its observing worker declares one.
+	Agent *ObserverAgent `json:"agent,omitempty"`
 }
 
 // ObserveResultMessage is the engine's reply to an observe (also on a replay).

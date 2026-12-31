@@ -1400,6 +1400,71 @@ func TestAReplayWithTheSameArgsRunsNoHook(t *testing.T) {
 	}
 }
 
+// A held observer announced with another agent, one more or one less is removed and then
+// added, so its added hook decides again. Another worker alone runs no hook and keeps the
+// pointer a host indexes it by (decision 64).
+func TestAHeldObserverWithAnotherAgentIsAddedAgain(t *testing.T) {
+	view := func(workerID string, agent *ObserverAgent) ObserverInfo {
+		info := observerInfo("a", "t::a", `{"kind":"a"}`, "")
+		info.Worker = &ObservingWorker{WorkerID: workerID, WorkerName: "harness", Namespace: "default"}
+		info.Agent = agent
+		return info
+	}
+	agentOf := func(obs *Observer) string {
+		if obs.Agent == nil {
+			return "none"
+		}
+		return fmt.Sprintf("%q", obs.Agent.ID)
+	}
+	fe := newFakeEngine(t)
+	fe.setObservers("ag::fn", 1, view("w-1", &ObserverAgent{ID: "s-1"}))
+	c := fe.newClient()
+	var l hookLog
+	c.OnObserverAddedFor("ag::fn", func(_ context.Context, obs *Observer) error {
+		l.event("add " + obs.Worker.WorkerID + " " + agentOf(obs))
+		return nil
+	})
+	c.OnObserverRemovedFor("ag::fn", func(_ context.Context, obs *Observer) {
+		l.event("remove " + obs.Worker.WorkerID + " " + agentOf(obs))
+	})
+	fe.connect(c)
+	registerHost(t, c, "ag::fn", echoHandler)
+	fe.waitAck("ag::fn", "a", 1)
+
+	want := []string{`add w-1 "s-1"`}
+	for i, step := range []struct {
+		worker string
+		agent  *ObserverAgent
+		ran    []string
+	}{
+		{"w-2", &ObserverAgent{ID: "s-1"}, nil},
+		{"w-2", &ObserverAgent{ID: "s-2"}, []string{`remove w-1 "s-1"`, `add w-2 "s-2"`}},
+		{"w-2", &ObserverAgent{}, []string{`remove w-2 "s-2"`, `add w-2 ""`}},
+		{"w-3", &ObserverAgent{}, nil},
+		{"w-3", nil, []string{`remove w-2 ""`, `add w-3 none`}},
+		{"w-3", &ObserverAgent{}, []string{`remove w-3 none`, `add w-3 ""`}},
+	} {
+		held := c.Observers("ag::fn")[0]
+		revision := uint64(i + 2)
+		if i%2 == 0 { // functionregistered and observeradded alike
+			fe.setObservers("ag::fn", revision, view(step.worker, step.agent))
+			fe.reconnect(c)
+		} else {
+			fe.send(&ObserverAddedMessage{FunctionID: "ag::fn", Namespace: "default", Revision: revision, Observer: view(step.worker, step.agent)})
+		}
+		if a := fe.waitAck("ag::fn", "a", revision); a.Error != nil {
+			t.Fatalf("ack %d: %+v", revision, a.Error)
+		}
+		want = append(want, step.ran...)
+		if events := l.eventList(); !slices.Equal(events, want) {
+			t.Fatalf("revision %d: hooks %q, want %q", revision, events, want)
+		}
+		if same := c.Observers("ag::fn")[0] == held; same != (step.ran == nil) {
+			t.Errorf("revision %d: same pointer %v", revision, same)
+		}
+	}
+}
+
 // On a function matched by keys, an observer served a changed view is filed under the
 // keys of that view, in place of the ones it had, and no hook runs.
 func TestAReplayedViewIsFiledUnderItsKeys(t *testing.T) {
