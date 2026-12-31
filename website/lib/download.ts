@@ -4,7 +4,7 @@
  *
  * Rules: a phone or tablet never sees a desktop option (the CLI or the Mac app); a desktop always sees the phone apps
  * too. Detection only chooses which option shows first, and the visitor can always pick another (remembered in
- * localStorage). Windows and Linux get the CLI, with the install command for their shell.
+ * localStorage). Every desktop opens on the CLI with the curl command, whatever its system: the apps are in alpha.
  */
 
 /** The native apps, each with a download link. */
@@ -24,8 +24,6 @@ export type Detection = {
   mobile: boolean
   /** The option shown when the visitor has not picked one. */
   suggested: Platform
-  /** The install command shown first under the CLI: PowerShell on Windows, curl everywhere else. */
-  cli: CliVariant
 }
 
 export const platformNames: Record<Platform, string> = {
@@ -47,8 +45,8 @@ export const downloads = {
     name: 'iPhone',
     title: 'iii Mobile for iPhone',
     href: 'https://testflight.apple.com/join/cPHh97ns',
-    action: 'Join the TestFlight beta',
-    detail: 'In beta on Apple’s TestFlight.',
+    action: 'Join on TestFlight',
+    detail: 'On Apple’s TestFlight.',
   },
   android: {
     name: 'Android',
@@ -88,9 +86,8 @@ export function detectDevice(ua: string, maxTouchPoints: number, uaMobile: boole
   else if (/Windows/.test(ua)) os = 'windows'
   else if (/Linux|X11/.test(ua)) os = 'linux'
   const mobile = os === 'ios' || os === 'ipados' || os === 'android' || uaMobile || /Mobi/.test(ua)
-  const suggested: Platform = os === 'android' ? 'android' : mobile ? 'ios' : os === 'mac' ? 'mac' : 'cli'
-  const cli: CliVariant = os === 'windows' ? 'powershell' : 'curl'
-  return { os: os, mobile: mobile, suggested: suggested, cli: cli }
+  const suggested: Platform = os === 'android' ? 'android' : mobile ? 'ios' : 'cli'
+  return { os: os, mobile: mobile, suggested: suggested }
 }
 
 /** Whether `pick` may be shown on this device (the CLI and the Mac app never are on a phone or tablet). */
@@ -115,5 +112,5 @@ var r=document.currentScript&&document.currentScript.parentElement;if(!r)return;
 var n=navigator,d=(${detectDevice.toString()})(n.userAgent||"",n.maxTouchPoints||0,!!(n.userAgentData&&n.userAgentData.mobile));
 var p=d.suggested;try{var s=localStorage.getItem(${JSON.stringify(PICK_KEY)});if((${allowedOn.toString()})(s,d.mobile))p=s}catch(e){}
 r.setAttribute("data-dl-os",d.os);r.setAttribute("data-dl-device",d.mobile?"mobile":"desktop");
-r.setAttribute("data-dl-pick",p);r.setAttribute("data-dl-cli",d.cli);
+r.setAttribute("data-dl-pick",p);
 }catch(e){}})()`

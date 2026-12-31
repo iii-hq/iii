@@ -27,7 +27,7 @@ export async function Hero() {
               className="group inline-flex h-8 items-center gap-2 rounded-full border bg-faint pr-3 pl-1 text-[13px] text-foreground/80 transition-colors hover:border-line-strong hover:text-foreground focus-visible:outline-2 focus-visible:outline-foreground focus-visible:outline-offset-2"
             >
               <span className="rounded-full bg-foreground px-2 py-0.5 font-medium text-[11px] text-background">
-                New
+                Alpha
               </span>
               The iii app is here
               <ArrowRightIcon
@@ -58,8 +58,8 @@ export async function Hero() {
               <span className="text-foreground">{hero.subtitle}</span> {hero.copy}
             </p>
           </Reveal>
-          {/* The hero's one call to action: a tab per way to get iii (CLI first), set to what this device runs:
-              the CLI's install command on Windows and Linux, the app on a Mac, the store on a phone. */}
+          {/* The hero's one call to action: a tab per way to get iii (CLI first), opening on the CLI's
+              curl command on every desktop and on the store on a phone. The apps are in alpha. */}
           <Reveal delay={0.15} className="mt-8 flex w-full max-w-[680px] sm:mt-9">
             <DownloadRoot className="w-full">
               {/* biome-ignore lint/correctness/useUniqueElementIds: One switcher per page; it prefixes its tab and panel ids. */}

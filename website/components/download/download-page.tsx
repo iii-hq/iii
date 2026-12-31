@@ -4,7 +4,10 @@ import type { CliTab } from './cli-tabs'
 import styles from './download.module.css'
 import { DownloadPanel, DownloadRoot } from './download-panel'
 
-/** /download: a short header, then the same switcher as the landing hero, set to what this device can run. */
+/**
+ * /download: a short header, then the same switcher as the landing hero, which opens on the CLI on a desktop and on the
+ * phone's own app on a phone.
+ */
 export function DownloadPage({ cli }: { cli: CliTab[] }) {
   return (
     <DownloadRoot>

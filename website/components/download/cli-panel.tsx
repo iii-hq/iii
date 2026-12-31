@@ -2,11 +2,11 @@
 
 import { ArrowRightIcon } from 'lucide-react'
 import { AnimatePresence, motion } from 'motion/react'
-import { type CSSProperties, useEffect, useRef, useState } from 'react'
+import { type CSSProperties, useRef, useState } from 'react'
 
 import { IconCopy, IconTerminal, IconTickSquare } from '@/components/icons/iconly'
 import { detectInstallCommandType, trackDownloadClicked, trackInstallCommandCopy } from '@/lib/analytics'
-import { type CliVariant, detectDevice } from '@/lib/download'
+import type { CliVariant } from '@/lib/download'
 import type { CodeLine, CodeToken } from '@/lib/highlight'
 import { links } from '@/lib/site'
 import { cn } from '@/lib/utils'
@@ -31,23 +31,14 @@ function toWords(tokens: CodeLine): CodeToken[][] {
 const rootOf = (el: HTMLElement | null) => el?.closest<HTMLElement>('[data-dl-root]') ?? null
 
 /**
- * The CLI option: one terminal. Its header picks the system (Windows preselected on Windows, macOS & Linux elsewhere)
- * and copies; the command sits below, and one muted line under the terminal says what it does. Which command shows is CSS, from the root's data-dl-cli, so the first frame is
- * already right; this component owns that attribute after mount.
+ * The CLI option: one terminal. Its header picks the system (macOS & Linux, the curl command, is preselected on every
+ * desktop) and copies; the command sits below, and one muted line under the terminal says what it does. Which command
+ * shows is CSS, from the root's data-dl-cli: the server renders curl, and this component changes it on a pick.
  */
 export function CliPanel({ tabs, location }: { tabs: CliTab[]; location: string }) {
   const ref = useRef<HTMLDivElement>(null)
   const [variant, setVariant] = useState<CliVariant>('curl')
   const [copied, setCopied] = useState(false)
-
-  useEffect(() => {
-    const root = rootOf(ref.current)
-    if (!root) return
-    // Detect again rather than trust the attribute: after a client-side navigation the inline script never ran.
-    const detected = detectDevice(navigator.userAgent, navigator.maxTouchPoints ?? 0, false).cli
-    root.dataset.dlCli = detected
-    setVariant(detected)
-  }, [])
 
   const pick = (next: CliVariant) => {
     const root = rootOf(ref.current)

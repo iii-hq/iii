@@ -39,8 +39,9 @@ function readRoot(root: HTMLElement): State {
 
 /**
  * A segmented control, one segment per way to get iii (CLI, Mac, iPhone, Android), above the picked one's panel. It
- * opens on what this device runs; what shows is decided by CSS from the root's data attributes (set before first
- * paint), so this component only moves the pick, remembers it and keeps ARIA in step. `id` prefixes the tab and panel ids.
+ * opens on the CLI on a desktop and on the device's own app on a phone or tablet. What shows is decided by CSS from the
+ * root's data attributes (set before first paint), so this component only moves the pick, remembers it and keeps ARIA
+ * in step. `id` prefixes the tab and panel ids.
  */
 export function DownloadSwitcher({ id, children }: { id: string; children: ReactNode }) {
   const ref = useRef<HTMLDivElement>(null)

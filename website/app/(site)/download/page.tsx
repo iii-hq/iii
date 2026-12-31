@@ -8,9 +8,9 @@ import { SiteHeader } from '@/components/site/site-header'
 import { pageMetadata } from '@/lib/seo'
 
 export const metadata: Metadata = pageMetadata({
-  title: 'Download iii: the CLI, and the app for Mac, iPhone and Android',
+  title: 'Download iii: the CLI, and the alpha apps for Mac, iPhone and Android',
   description:
-    'Install the iii CLI with one command, or get the app: a universal macOS build for Apple silicon and Intel, the iPhone beta on TestFlight, and iii Mobile on Google Play.',
+    'Install the iii CLI with one command, or try the apps in alpha: a universal macOS build for Apple silicon and Intel, and iii Mobile on TestFlight and Google Play.',
   path: '/download',
 })
 

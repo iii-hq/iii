@@ -15,6 +15,7 @@ import { DOWNLOAD_CLICKED } from '@/lib/analytics'
 import { downloads, type Platform } from '@/lib/download'
 import { askAbout, links } from '@/lib/site'
 import { cn } from '@/lib/utils'
+import { AlphaTag } from './alpha-tag'
 import { Logo } from './logo'
 import { TrackedLink } from './tracked-link'
 
@@ -26,6 +27,8 @@ type Item = {
   external?: boolean
   /** A way to get iii: tracked as download_clicked from the footer. */
   platform?: Platform
+  /** Tagged Alpha after the label. */
+  alpha?: boolean
 }
 
 const rowClass =
@@ -54,9 +57,16 @@ export function Footer({ container }: { container?: string } = {}) {
       title: 'Download',
       items: [
         { label: 'CLI', href: links.install, icon: IconTerminal, platform: 'cli' },
-        { label: 'macOS', href: downloads.mac.href, icon: IconApple, platform: 'mac' },
-        { label: 'iOS', href: downloads.ios.href, icon: IconApple, external: true, platform: 'ios' },
-        { label: 'Android', href: downloads.android.href, icon: IconAndroid, external: true, platform: 'android' },
+        { label: 'macOS', href: downloads.mac.href, icon: IconApple, platform: 'mac', alpha: true },
+        { label: 'iOS', href: downloads.ios.href, icon: IconApple, external: true, platform: 'ios', alpha: true },
+        {
+          label: 'Android',
+          href: downloads.android.href,
+          icon: IconAndroid,
+          external: true,
+          platform: 'android',
+          alpha: true,
+        },
       ],
     },
     {
@@ -77,7 +87,7 @@ export function Footer({ container }: { container?: string } = {}) {
   return (
     <footer className="border-t">
       <div className={cn(container ?? 'mx-auto max-w-[1240px] px-5 sm:px-6 md:px-5', 'pt-14 md:pt-16')}>
-        <div className="grid gap-12 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)] lg:gap-20">
+        <div className="grid gap-12 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.8fr)] lg:gap-12 xl:grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)] xl:gap-20">
           <div className="flex flex-col">
             <a
               href="#hero"
@@ -94,7 +104,11 @@ export function Footer({ container }: { container?: string } = {}) {
             </p>
           </div>
 
-          <nav aria-label="Footer" className="grid grid-cols-2 gap-x-8 gap-y-10 sm:grid-cols-4">
+          {/* Columns take their content's width, so a label with an Alpha tag is not cut off in a narrow one. */}
+          <nav
+            aria-label="Footer"
+            className="grid grid-cols-[auto_auto] gap-x-4 gap-y-10 sm:grid-cols-[repeat(4,auto)] sm:gap-x-6 xl:gap-x-8"
+          >
             {columns.map((column) => (
               <div key={column.title} className="min-w-0">
                 <h3 className="mb-3 font-medium font-sans text-[12px] text-muted-foreground uppercase tracking-[0.08em]">
@@ -148,6 +162,7 @@ function FooterLink({ item }: { item: Item }) {
         <item.icon className="size-4 shrink-0 text-muted-foreground transition-colors group-hover/link:text-foreground" />
       ) : null}
       <span className="truncate">{item.label}</span>
+      {item.alpha ? <AlphaTag className="-ml-1" /> : null}
       {item.external ? (
         <ArrowUpRightIcon
           aria-hidden
