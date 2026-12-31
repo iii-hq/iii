@@ -4,8 +4,7 @@
 //! `["success", "error"]`), and a host that did not declare
 //! `observe.capture` (a 0.25 host, and an rc host that declared `observe.v2`
 //! only) also gets the legacy `on` it decides the outcomes that fire from.
-//! Every view also says which worker observes, and relays the agent that
-//! worker declares (decision 64).
+//! Every view also says which worker observes (decision 64).
 
 mod observe_support;
 
@@ -257,18 +256,13 @@ async fn the_observer_listing_names_the_outcomes_each_observer_fires_on() {
     }
 }
 
-/// `observe` of `orders::create` under `id`, with `agent` when it is not
-/// `null`.
-fn observe_orders(id: &str, agent: Value) -> Value {
-    let mut frame = json!({
+/// `observe` of `orders::create` under `id`.
+fn observe_orders(id: &str) -> Value {
+    json!({
         "id": id,
         "source": { "function_id": "orders::create" },
         "target": { "function_id": "sink::orders" },
-    });
-    if !agent.is_null() {
-        frame["agent"] = agent;
-    }
-    frame
+    })
 }
 
 /// A worker `name` hosting `sink::orders` in `default`.
@@ -284,12 +278,11 @@ async fn info(client: &mut Client, function_id: &str, input: Value) -> Value {
     client.result(call).await["result"].clone()
 }
 
-/// The host learns who observes: the engine stamps the worker, and relays
-/// the agent the worker declares as it is, `{}` included. It hears the same
-/// from `functionregistered`, and `engine::observers::list` and `get` say
-/// it too (decision 64).
+/// The host learns who observes: the engine stamps the worker. It hears the
+/// same from `functionregistered`, and `engine::observers::list` and `get`
+/// say it too (decision 64).
 #[tokio::test]
-async fn the_host_learns_the_observing_worker_and_the_agent_it_declares() {
+async fn the_host_learns_the_observing_worker() {
     let t = spawn_engine(ObserversConfig::default()).await;
     let (mut orders, _) = orders_host(&t, "orders", CAPTURE_HOST).await;
     let mut harness = sink(&t, "harness").await;
@@ -307,24 +300,16 @@ async fn the_host_learns_the_observing_worker_and_the_agent_it_declares() {
     let in_batch =
         json!({ "worker_id": jobs.worker_id, "worker_name": "jobs", "namespace": "batch" });
     let mut announced = Vec::new();
-    for (id, agent, worker) in [
-        ("obs-named", json!({ "id": "session-1" }), &in_default),
-        ("obs-unnamed", json!({}), &in_default),
-        ("obs-none", Value::Null, &in_default),
-        ("obs-batch", Value::Null, &in_batch),
+    for (id, observing, worker) in [
+        ("obs-default", &mut harness, in_default),
+        ("obs-batch", &mut jobs, in_batch),
     ] {
-        let observing = if worker == &in_batch {
-            &mut jobs
-        } else {
-            &mut harness
-        };
         assert_eq!(
-            observing.observe(observe_orders(id, agent.clone())).await["state"],
+            observing.observe(observe_orders(id)).await["state"],
             "pending"
         );
         let view = added(&mut orders, id).await["observer"].clone();
-        assert_eq!(view["worker"], *worker, "{view}");
-        assert_eq!(view.get("agent"), Some(&agent).filter(|a| !a.is_null()));
+        assert_eq!(view["worker"], worker, "{view}");
         announced.push(view);
     }
 
@@ -338,7 +323,6 @@ async fn the_host_learns_the_observing_worker_and_the_agent_it_declares() {
             .unwrap_or_else(|| panic!("{id} listed: {listed}"));
         for info in [&one, in_list] {
             assert_eq!(info["worker"], view["worker"], "{info}");
-            assert_eq!(info.get("agent"), view.get("agent"), "{info}");
         }
     }
 
@@ -348,47 +332,12 @@ async fn the_host_learns_the_observing_worker_and_the_agent_it_declares() {
     assert_eq!(registered["observers"], json!(announced));
 }
 
-/// The agent is part of what a replay must repeat: another one, one more or
-/// one less is another observer under the id.
-#[tokio::test]
-async fn a_replay_with_another_agent_is_a_conflict() {
-    let t = spawn_engine(ObserversConfig::default()).await;
-    let (_orders, _) = orders_host(&t, "orders", CAPTURE_HOST).await;
-    let mut harness = sink(&t, "harness").await;
-    for (id, agent, others) in [
-        (
-            "obs-agent",
-            json!({ "id": "session-1" }),
-            [json!({ "id": "session-2" }), json!({}), Value::Null],
-        ),
-        (
-            "obs-none",
-            Value::Null,
-            [json!({ "id": "session-1" }), json!({}), json!({ "id": "" })],
-        ),
-    ] {
-        for _ in 0..2 {
-            let answer = harness.observe(observe_orders(id, agent.clone())).await;
-            assert_eq!(answer["state"], "pending", "{id}: {answer}");
-        }
-        for other in others {
-            let answer = harness.observe(observe_orders(id, other.clone())).await;
-            assert_eq!(
-                answer["error"]["code"], "OBSERVER_ID_CONFLICT",
-                "{id} replayed with {other}: {answer}"
-            );
-        }
-    }
-}
-
-/// The worker `harness` observes `orders::create` as `obs`, for an agent, and
-/// leaves once the observer is active: the view `orders` had of it, and what
-/// `harness` presents to come back.
+/// The worker `harness` observes `orders::create` as `obs`, and leaves once
+/// the observer is active: the view `orders` had of it, and what `harness`
+/// presents to come back.
 async fn observed_then_left(t: &TestEngine, orders: &mut Client) -> (Value, (Uuid, String)) {
     let mut harness = sink(t, "harness").await;
-    harness
-        .observe(observe_orders("obs", json!({ "id": "session-1" })))
-        .await;
+    harness.observe(observe_orders("obs")).await;
     let first = added(orders, "obs").await;
     ack(orders, "orders::create", "obs", &first["revision"]).await;
     harness.state_becomes("obs", "active").await;
@@ -401,9 +350,9 @@ async fn observed_then_left(t: &TestEngine, orders: &mut Client) -> (Value, (Uui
 }
 
 /// An observer whose worker comes back is announced again with that worker's
-/// new connection id, and with the agent it had.
+/// new connection id, and is otherwise the same.
 #[tokio::test]
-async fn a_reattach_announces_the_new_worker_id_and_the_same_agent() {
+async fn a_reattach_announces_the_new_worker_id() {
     let t = spawn_engine(ObserversConfig::default()).await;
     let (mut orders, _) = orders_host(&t, "orders", CAPTURE_HOST).await;
     let (first, previous) = observed_then_left(&t, &mut orders).await;
@@ -502,7 +451,7 @@ async fn a_registration_after_observe_names_the_worker() {
     let t = spawn_with_a_short_grace().await;
     let mut jobs = Client::open(t.port, "jobs").await;
     jobs.register_function("sink::orders").await;
-    let answer = jobs.observe(observe_orders("obs", Value::Null)).await;
+    let answer = jobs.observe(observe_orders("obs")).await;
     assert_eq!(answer["state"], "pending", "{answer}");
     let get = json!({ "id": "obs" });
     let one = info(&mut jobs, "engine::observers::get", get.clone()).await;
@@ -517,53 +466,4 @@ async fn a_registration_after_observe_names_the_worker() {
     assert_eq!(one["worker"], worker, "{one}");
     let (_orders, registered) = orders_host(&t, "orders", CAPTURE_HOST).await;
     assert_eq!(registered["observers"][0]["worker"], worker, "{registered}");
-}
-
-/// An empty `agent.id` is no `id`: `{ "id": "" }` and `{}` are the same mark,
-/// stored, relayed and replayed as `{}`.
-#[tokio::test]
-async fn an_empty_agent_id_counts_as_none() {
-    let t = spawn_engine(ObserversConfig::default()).await;
-    let (mut orders, _) = orders_host(&t, "orders", CAPTURE_HOST).await;
-    let mut harness = sink(&t, "harness").await;
-    for (id, first, replay) in [
-        ("obs-empty", json!({ "id": "" }), json!({})),
-        ("obs-none", json!({}), json!({ "id": "" })),
-    ] {
-        harness.observe(observe_orders(id, first)).await;
-        let view = added(&mut orders, id).await["observer"].clone();
-        assert_eq!(view["agent"], json!({}), "{view}");
-        let one = info(&mut harness, "engine::observers::get", json!({ "id": id })).await;
-        assert_eq!(one["agent"], json!({}), "{one}");
-        let answer = harness.observe(observe_orders(id, replay)).await;
-        assert_eq!(answer["state"], "pending", "{answer}");
-    }
-}
-
-/// An `agent` that is not an object, or whose `id` is not a string or is
-/// longer than an observer id may be, is refused, and nothing is stored.
-#[tokio::test]
-async fn a_malformed_or_overlong_agent_is_refused() {
-    let t = spawn_engine(ObserversConfig::default()).await;
-    let (_orders, _) = orders_host(&t, "orders", CAPTURE_HOST).await;
-    let mut harness = sink(&t, "harness").await;
-    for agent in [
-        json!("session-1"),
-        json!(true),
-        json!([]),
-        json!(["session-1"]),
-        json!({ "id": 7 }),
-        json!({ "id": "x".repeat(129) }),
-        // Bytes, not characters.
-        json!({ "id": "é".repeat(65) }),
-    ] {
-        let answer = harness.observe(observe_orders("obs", agent.clone())).await;
-        assert_eq!(answer["state"], "error", "{agent}: {answer}");
-        assert_eq!(answer["error"]["code"], "INVALID_ARGS", "{agent}: {answer}");
-    }
-    assert!(t.engine.observers.is_empty());
-
-    let longest = json!({ "id": "x".repeat(128) });
-    let answer = harness.observe(observe_orders("obs", longest)).await;
-    assert_eq!(answer["state"], "pending", "{answer}");
 }

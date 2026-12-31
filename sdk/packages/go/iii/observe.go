@@ -153,7 +153,6 @@ func (c *Client) Observe(source Source, target string, opts ...ObserverOptions) 
 	if o.MaxInFlight > 0 {
 		msg.MaxInFlight = &o.MaxInFlight
 	}
-	msg.Agent = o.Agent
 	frame, err := prepareJSON(msg)
 	if err != nil {
 		return nil, err

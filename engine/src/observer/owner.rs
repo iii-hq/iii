@@ -2669,7 +2669,6 @@ pub(crate) fn view(observer: &Observer, host: HostView) -> ObserverView {
             worker_name: observing.worker_name.as_deref().map(str::to_string),
             namespace: observing.namespace.to_string(),
         }),
-        agent: observer.agent.clone(),
     }
 }
 

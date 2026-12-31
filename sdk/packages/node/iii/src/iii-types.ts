@@ -1,5 +1,5 @@
 import type { HttpInvocationConfig } from '@iii-dev/helpers/http'
-import type { Observer, ObserverAgent, ObservingWorker } from './observe-types'
+import type { Observer, ObservingWorker } from './observe-types'
 
 /**
  * Any JSON value: the TypeScript equivalent of the engine's arbitrary-JSON
@@ -131,8 +131,6 @@ export type ObserveMessage = {
   max_fires?: number
   expires_in_ms?: number
   max_in_flight?: number
-  /** An agent is behind the observer, as this worker declares it. */
-  agent?: ObserverAgent
 }
 
 export type UnobserveMessage = {
@@ -177,8 +175,6 @@ export type ObserverInfoWire = {
   on?: string
   /** Who observes; absent from an older engine, which cannot say. */
   worker?: ObservingWorker
-  /** The agent behind the observer, when its observing worker declares one. */
-  agent?: ObserverAgent
 }
 
 export type FunctionRegisteredMessage = {

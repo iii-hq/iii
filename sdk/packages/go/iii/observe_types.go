@@ -105,16 +105,8 @@ type ObservingWorker struct {
 	Namespace string `json:"namespace"`
 }
 
-// ObserverAgent is the agent behind an observer, as the observing worker (the one that
-// runs the agent) declares it; the engine relays it.
-type ObserverAgent struct {
-	// ID is the observing worker's own id for the agent (a session id, for example), at
-	// most 128 bytes. "" says that there is an agent, without naming it.
-	ID string `json:"id,omitempty"`
-}
-
-// ObserverOptions are the observer's own settings: its id, policy, metadata and agent. A
-// zero field is unset.
+// ObserverOptions are the observer's own settings: its id, policy and metadata. A zero
+// field is unset.
 type ObserverOptions struct {
 	// ID defaults to a random UUID, stable across replays.
 	ID string
@@ -127,10 +119,6 @@ type ObserverOptions struct {
 	// Metadata is delivered as the metadata sidecar of every activation (a JSON
 	// object).
 	Metadata json.RawMessage
-	// Agent, when set, says that an agent this worker runs is behind the observer. The
-	// worker that hosts the function reads it as [Observer].Agent and may refuse the
-	// observer; an engine older than the mark drops it.
-	Agent *ObserverAgent
 	// TargetNamespace is the namespace of the target function; it defaults to this
 	// worker's.
 	TargetNamespace string

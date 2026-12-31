@@ -331,20 +331,17 @@ func (c *Client) Observe(source Source, target string, opts ...ObserverOptions) 
     <ParamField body="ID" type="string">
       ID defaults to a random UUID, stable across replays.
     </ParamField>
-    <ParamField body="MaxFires" type="uint64">
+    <ParamField body="MaxFires" type="uint64" required>
       MaxFires disposes the observer after this many activations.
     </ParamField>
-    <ParamField body="ExpiresIn" type="time.Duration">
+    <ParamField body="ExpiresIn" type="time.Duration" required>
       ExpiresIn disposes the observer after this long (millisecond precision).
     </ParamField>
-    <ParamField body="MaxInFlight" type="uint64">
+    <ParamField body="MaxInFlight" type="uint64" required>
       MaxInFlight bounds the observer's concurrent activations.
     </ParamField>
     <ParamField body="Metadata" type="json.RawMessage">
       Metadata is delivered as the metadata sidecar of every activation (a JSON object).
-    </ParamField>
-    <ParamField body="Agent" type="*ObserverAgent">
-      Agent, when set, says that an agent this worker runs is behind the observer. The worker that hosts the function reads it as `Observer`.Agent and may refuse the observer; an engine older than the mark drops it.
     </ParamField>
     <ParamField body="TargetNamespace" type="string">
       TargetNamespace is the namespace of the target function; it defaults to this worker's.
@@ -607,20 +604,17 @@ func (c *Client) ObserveFunction(functionID, target string, opts ...ObserverOpti
     <ParamField body="ID" type="string">
       ID defaults to a random UUID, stable across replays.
     </ParamField>
-    <ParamField body="MaxFires" type="uint64">
+    <ParamField body="MaxFires" type="uint64" required>
       MaxFires disposes the observer after this many activations.
     </ParamField>
-    <ParamField body="ExpiresIn" type="time.Duration">
+    <ParamField body="ExpiresIn" type="time.Duration" required>
       ExpiresIn disposes the observer after this long (millisecond precision).
     </ParamField>
-    <ParamField body="MaxInFlight" type="uint64">
+    <ParamField body="MaxInFlight" type="uint64" required>
       MaxInFlight bounds the observer's concurrent activations.
     </ParamField>
     <ParamField body="Metadata" type="json.RawMessage">
       Metadata is delivered as the metadata sidecar of every activation (a JSON object).
-    </ParamField>
-    <ParamField body="Agent" type="*ObserverAgent">
-      Agent, when set, says that an agent this worker runs is behind the observer. The worker that hosts the function reads it as `Observer`.Agent and may refuse the observer; an engine older than the mark drops it.
     </ParamField>
     <ParamField body="TargetNamespace" type="string">
       TargetNamespace is the namespace of the target function; it defaults to this worker's.
@@ -1480,9 +1474,6 @@ func MatchFunc(predicate func(obs *Observer, call *Call) bool) *MatchHook
     <ParamField body="Worker" type="*ObservingWorker">
       Worker is the worker that observes: its WorkerID is stamped by the engine, its WorkerName is what that worker calls itself. nil from an engine that cannot say. It is as of the announcement this \*Observer was made from: a new connection of the same worker makes no new \*Observer, so WorkerID can be an earlier connection's.
     </ParamField>
-    <ParamField body="Agent" type="*ObserverAgent">
-      Agent is the agent behind the observer, as the observing worker declares it. nil when it declares none, which does not mean that a person observes.
-    </ParamField>
     <ParamField body="Accepted" type="func(ctx context.Context) error" required>
       Accepted waits until the SDK has acked the observer as accepted, and returns nil. A call made after that reaches an active observer, since the engine handles a connection's frames in order: a host sends a new observer its initial state this way, with a call of its own function whose metadata is \{"for_observer": &lt;obs.ID&gt;\}. The function's `MatchHook` gives that call to this observer alone, and iii delivers it like every call. It returns an \*`ObserveRejectionError` when the observer is rejected first (code OBSERVER_NOT_ACTIVE when it is removed, or its function released, first), and ctx's error when ctx is done first. Once accepted, it returns nil at once.
     </ParamField>
@@ -1554,9 +1545,6 @@ func MatchKeys(observerKeys func(obs *Observer) []string, callKeys func(call *Ca
     </ParamField>
     <ParamField body="Worker" type="*ObservingWorker">
       Worker is the worker that observes: its WorkerID is stamped by the engine, its WorkerName is what that worker calls itself. nil from an engine that cannot say. It is as of the announcement this \*Observer was made from: a new connection of the same worker makes no new \*Observer, so WorkerID can be an earlier connection's.
-    </ParamField>
-    <ParamField body="Agent" type="*ObserverAgent">
-      Agent is the agent behind the observer, as the observing worker declares it. nil when it declares none, which does not mean that a person observes.
     </ParamField>
     <ParamField body="Accepted" type="func(ctx context.Context) error" required>
       Accepted waits until the SDK has acked the observer as accepted, and returns nil. A call made after that reaches an active observer, since the engine handles a connection's frames in order: a host sends a new observer its initial state this way, with a call of its own function whose metadata is \{"for_observer": &lt;obs.ID&gt;\}. The function's `MatchHook` gives that call to this observer alone, and iii delivers it like every call. It returns an \*`ObserveRejectionError` when the observer is rejected first (code OBSERVER_NOT_ACTIVE when it is removed, or its function released, first), and ctx's error when ctx is done first. Once accepted, it returns nil at once.
@@ -2397,7 +2385,7 @@ Sentinel errors for the two failure modes that carry no payload. Compare with er
 
 Package iii is a Go SDK for the iii worker protocol.
 
-[`Activation`](#activation) · [`AddedHook`](#addedhook) · [`Args`](#args) · [`Call`](#call) · [`CallAction`](#callaction) · [`CallRequest`](#callrequest) · [`Caller`](#caller) · [`Capture`](#capture) · [`ChannelDirection`](#channeldirection) · [`ConnectionState`](#connectionstate) · [`DecodedMessage`](#decodedmessage) · [`DeliverHook`](#deliverhook) · [`Dispatch`](#dispatch) · [`DroppedReports`](#droppedreports) · [`ErrorBody`](#errorbody) · [`Filters`](#filters) · [`FnDef`](#fndef) · [`FrameType`](#frametype) · [`FunctionOptions`](#functionoptions) · [`FunctionRef`](#functionref) · [`FunctionRegisteredMessage`](#functionregisteredmessage) · [`Handler`](#handler) · [`InputStream`](#inputstream) · [`Invocation`](#invocation) · [`InvocationError`](#invocationerror) · [`InvocationResultMessage`](#invocationresultmessage) · [`InvocationsObservedMessage`](#invocationsobservedmessage) · [`InvokeFunctionMessage`](#invokefunctionmessage) · [`LocalFunctionStats`](#localfunctionstats) · [`LocalInvocationStatsMessage`](#localinvocationstatsmessage) · [`MatchHook`](#matchhook) · [`MessageType`](#messagetype) · [`MiddlewareFunctionInput`](#middlewarefunctioninput) · [`ObserveMessage`](#observemessage) · [`ObserveMessageSource`](#observemessagesource) · [`ObserveMessageTarget`](#observemessagetarget) · [`ObserveReason`](#observereason) · [`ObserveRejectionError`](#observerejectionerror) · [`ObserveResultMessage`](#observeresultmessage) · [`Observed`](#observed) · [`ObservedItem`](#observeditem) · [`Observer`](#observer) · [`ObserverAckMessage`](#observerackmessage) · [`ObserverAddedMessage`](#observeraddedmessage) · [`ObserverAgent`](#observeragent) · [`ObserverHandle`](#observerhandle) · [`ObserverInfo`](#observerinfo) · [`ObserverOptions`](#observeroptions) · [`ObserverRemovedMessage`](#observerremovedmessage) · [`ObserverState`](#observerstate) · [`ObserverStateChangedMessage`](#observerstatechangedmessage) · [`ObservingWorker`](#observingworker) · [`Op`](#op) · [`Option`](#option) · [`OtelConfig`](#otelconfig) · [`OutputStream`](#outputstream) · [`PingMessage`](#pingmessage) · [`PongMessage`](#pongmessage) · [`ReattachMessage`](#reattachmessage) · [`ReconnectConfig`](#reconnectconfig) · [`RegisterFunctionMessage`](#registerfunctionmessage) · [`RegisterFunctionOptions`](#registerfunctionoptions) · [`RegisterServiceMessage`](#registerservicemessage) · [`RegistrationRejectedError`](#registrationrejectederror) · [`RegistrationRejectedMessage`](#registrationrejectedmessage) · [`RemovedHook`](#removedhook) · [`Source`](#source) · [`StreamChannelRef`](#streamchannelref) · [`StreamFrame`](#streamframe) · [`StreamInfo`](#streaminfo) · [`TelemetryOptions`](#telemetryoptions) · [`TypedHandler`](#typedhandler) · [`UnobserveMessage`](#unobservemessage) · [`UnregisterFunctionMessage`](#unregisterfunctionmessage) · [`WorkerRegisteredMessage`](#workerregisteredmessage)
+[`Activation`](#activation) · [`AddedHook`](#addedhook) · [`Args`](#args) · [`Call`](#call) · [`CallAction`](#callaction) · [`CallRequest`](#callrequest) · [`Caller`](#caller) · [`Capture`](#capture) · [`ChannelDirection`](#channeldirection) · [`ConnectionState`](#connectionstate) · [`DecodedMessage`](#decodedmessage) · [`DeliverHook`](#deliverhook) · [`Dispatch`](#dispatch) · [`DroppedReports`](#droppedreports) · [`ErrorBody`](#errorbody) · [`Filters`](#filters) · [`FnDef`](#fndef) · [`FrameType`](#frametype) · [`FunctionOptions`](#functionoptions) · [`FunctionRef`](#functionref) · [`FunctionRegisteredMessage`](#functionregisteredmessage) · [`Handler`](#handler) · [`InputStream`](#inputstream) · [`Invocation`](#invocation) · [`InvocationError`](#invocationerror) · [`InvocationResultMessage`](#invocationresultmessage) · [`InvocationsObservedMessage`](#invocationsobservedmessage) · [`InvokeFunctionMessage`](#invokefunctionmessage) · [`LocalFunctionStats`](#localfunctionstats) · [`LocalInvocationStatsMessage`](#localinvocationstatsmessage) · [`MatchHook`](#matchhook) · [`MessageType`](#messagetype) · [`MiddlewareFunctionInput`](#middlewarefunctioninput) · [`ObserveMessage`](#observemessage) · [`ObserveMessageSource`](#observemessagesource) · [`ObserveMessageTarget`](#observemessagetarget) · [`ObserveReason`](#observereason) · [`ObserveRejectionError`](#observerejectionerror) · [`ObserveResultMessage`](#observeresultmessage) · [`Observed`](#observed) · [`ObservedItem`](#observeditem) · [`Observer`](#observer) · [`ObserverAckMessage`](#observerackmessage) · [`ObserverAddedMessage`](#observeraddedmessage) · [`ObserverHandle`](#observerhandle) · [`ObserverInfo`](#observerinfo) · [`ObserverOptions`](#observeroptions) · [`ObserverRemovedMessage`](#observerremovedmessage) · [`ObserverState`](#observerstate) · [`ObserverStateChangedMessage`](#observerstatechangedmessage) · [`ObservingWorker`](#observingworker) · [`Op`](#op) · [`Option`](#option) · [`OtelConfig`](#otelconfig) · [`OutputStream`](#outputstream) · [`PingMessage`](#pingmessage) · [`PongMessage`](#pongmessage) · [`ReattachMessage`](#reattachmessage) · [`ReconnectConfig`](#reconnectconfig) · [`RegisterFunctionMessage`](#registerfunctionmessage) · [`RegisterFunctionOptions`](#registerfunctionoptions) · [`RegisterServiceMessage`](#registerservicemessage) · [`RegistrationRejectedError`](#registrationrejectederror) · [`RegistrationRejectedMessage`](#registrationrejectedmessage) · [`RemovedHook`](#removedhook) · [`Source`](#source) · [`StreamChannelRef`](#streamchannelref) · [`StreamFrame`](#streamframe) · [`StreamInfo`](#streaminfo) · [`TelemetryOptions`](#telemetryoptions) · [`TypedHandler`](#typedhandler) · [`UnobserveMessage`](#unobservemessage) · [`UnregisterFunctionMessage`](#unregisterfunctionmessage) · [`WorkerRegisteredMessage`](#workerregisteredmessage)
 
 #### Activation
 
@@ -2982,7 +2970,6 @@ ObserveMessage creates, or idempotently replays, an observer owned by this conne
 | `MaxFires` | `*uint64` | No | - |
 | `ExpiresInMs` | `*uint64` | No | - |
 | `MaxInFlight` | `*uint64` | No | - |
-| `Agent` | *[`ObserverAgent`](#observeragent) | No | Agent says that an agent is behind the observer, as this worker declares it. |
 
 ---
 
@@ -3101,9 +3088,9 @@ ObservedItem is one reported call. Input, Output, Error and Metadata keep JSON n
 
 #### Observer
 
-Observer is an observer as the worker that hosts the observed function sees it (in its hooks and in `Client.Observers`): its args, filters, target and capture, the worker that observes and the agent behind it. Never its metadata or policy. Its fields are set when it is added; the SDK keeps its own copy of what it reads, so changing them changes nothing but the host's view. The pointer is stable while the engine announces the same view of the observer, so hosts keep it in their own index (expression -&gt; observers, route table).
+Observer is an observer as the worker that hosts the observed function sees it (in its hooks and in `Client.Observers`): its args, filters, target and capture, and the worker that observes. Never its metadata or policy. Its fields are set when it is added; the SDK keeps its own copy of what it reads, so changing them changes nothing but the host's view. The pointer is stable while the engine announces the same view of the observer, so hosts keep it in their own index (expression -&gt; observers, route table).
 
-The engine may announce an observer again with the same args and agent, from the same worker (its name and namespace), and other filters, target or capture (a replay): it stays the same observer and no hook runs. From then on it is served, and listed by `Client.Observers`, as a new \*Observer with that view; Reject and Accepted act on the observer through either pointer, and pointers handed out earlier keep the view they were made with.
+The engine may announce an observer again with the same args, from the same worker (its name and namespace), and other filters, target or capture (a replay): it stays the same observer and no hook runs. From then on it is served, and listed by `Client.Observers`, as a new \*Observer with that view; Reject and Accepted act on the observer through either pointer, and pointers handed out earlier keep the view they were made with.
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
@@ -3114,7 +3101,6 @@ The engine may announce an observer again with the same args and agent, from the
 | `Target` | `string` | Yes | Target is the target function id. |
 | `Capture` | [][`Capture`](#capture) | No | Capture is what the target's payload carries, and the outcomes that fire it. |
 | `Worker` | *[`ObservingWorker`](#observingworker) | No | Worker is the worker that observes: its WorkerID is stamped by the engine, its WorkerName is what that worker calls itself. nil from an engine that cannot say. It is as of the announcement this \*Observer was made from: a new connection of the same worker makes no new \*Observer, so WorkerID can be an earlier connection's. |
-| `Agent` | *[`ObserverAgent`](#observeragent) | No | Agent is the agent behind the observer, as the observing worker declares it. nil when it declares none, which does not mean that a person observes. |
 | `Accepted` | `func(ctx context.Context) error` | Yes | Accepted waits until the SDK has acked the observer as accepted, and returns nil. A call made after that reaches an active observer, since the engine handles a connection's frames in order: a host sends a new observer its initial state this way, with a call of its own function whose metadata is \{"for_observer": &lt;obs.ID&gt;\}. The function's `MatchHook` gives that call to this observer alone, and iii delivers it like every call. It returns an \*`ObserveRejectionError` when the observer is rejected first (code OBSERVER_NOT_ACTIVE when it is removed, or its function released, first), and ctx's error when ctx is done first. Once accepted, it returns nil at once. |
 | `DecodeArgs` | `func(v any) error` | Yes | DecodeArgs unmarshals the observer's args into v (a struct, typically). |
 | `Matches` | func(call *[`Call`](#call)) bool | Yes | Matches reports whether call reaches the observer: it fires on the call's status (its view's fires_on) and its filters match the call. A deliver hook that calls targets itself checks it before calling through the observer; iii's delivery applies it on its own. On a call the SDK hands a hook, the observers share the call's decoded document and its values at the paths of the function's filter index, so each costs its own filter, and an observer costs a comparison when the call fails the condition it is filed under. |
@@ -3149,16 +3135,6 @@ ObserverAddedMessage attaches one observer to a function this connection hosts.
 
 ---
 
-#### ObserverAgent
-
-ObserverAgent is the agent behind an observer, as the observing worker (the one that runs the agent) declares it; the engine relays it.
-
-| Name | Type | Required | Description |
-| --- | --- | --- | --- |
-| `ID` | `string` | No | ID is the observing worker's own id for the agent (a session id, for example), at most 128 bytes. "" says that there is an agent, without naming it. |
-
----
-
 #### ObserverHandle
 
 ObserverHandle is what `Client.Observe` returns: the observing side of one observer. It is kept for replay, with the same id, on every connection until it is disposed. Safe for concurrent use.
@@ -3188,22 +3164,20 @@ ObserverInfo is an observer as the host sees it: never its metadata or policy. F
 | `FiresOn` | `[]string` | No | FiresOn is the outcomes that fire it ("success", "error"), from an engine with observe.capture; nil from an older one, whose observers fire as On says. |
 | `On` | `json.RawMessage` | No | On is the legacy on of an engine without observe.capture (absent: success; "error"; "complete"), read only when FiresOn is nil. Deprecated. |
 | `Worker` | *[`ObservingWorker`](#observingworker) | No | Worker is who observes; nil from an older engine, which cannot say. |
-| `Agent` | *[`ObserverAgent`](#observeragent) | No | Agent is the agent behind the observer, when its observing worker declares one. |
 
 ---
 
 #### ObserverOptions
 
-ObserverOptions are the observer's own settings: its id, policy, metadata and agent. A zero field is unset.
+ObserverOptions are the observer's own settings: its id, policy and metadata. A zero field is unset.
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
 | `ID` | `string` | No | ID defaults to a random UUID, stable across replays. |
-| `MaxFires` | `uint64` | No | MaxFires disposes the observer after this many activations. |
-| `ExpiresIn` | `time.Duration` | No | ExpiresIn disposes the observer after this long (millisecond precision). |
-| `MaxInFlight` | `uint64` | No | MaxInFlight bounds the observer's concurrent activations. |
+| `MaxFires` | `uint64` | Yes | MaxFires disposes the observer after this many activations. |
+| `ExpiresIn` | `time.Duration` | Yes | ExpiresIn disposes the observer after this long (millisecond precision). |
+| `MaxInFlight` | `uint64` | Yes | MaxInFlight bounds the observer's concurrent activations. |
 | `Metadata` | `json.RawMessage` | No | Metadata is delivered as the metadata sidecar of every activation (a JSON object). |
-| `Agent` | *[`ObserverAgent`](#observeragent) | No | Agent, when set, says that an agent this worker runs is behind the observer. The worker that hosts the function reads it as `Observer`.Agent and may refuse the observer; an engine older than the mark drops it. |
 | `TargetNamespace` | `string` | No | TargetNamespace is the namespace of the target function; it defaults to this worker's. |
 
 ---

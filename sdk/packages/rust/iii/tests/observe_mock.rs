@@ -24,9 +24,9 @@ use iii_helpers::observability::OtelConfig;
 use iii_sdk::runtime::{FunctionRef, WorkerMetadata};
 use iii_sdk::{
     AddedHook, Call, CallAction, CallRequest, Capture, Dispatch, Error, IIIClient, InitOptions,
-    Keys, Match, ObserveRejection, Observer, ObserverAgent, ObserverOptions, ObserverState,
-    ObservingWorker, RegisterFunction, RemovedHook, Source, WorkerIdentityMode, current_invocation,
-    register_worker, scope,
+    Keys, Match, ObserveRejection, Observer, ObserverOptions, ObserverState, ObservingWorker,
+    RegisterFunction, RemovedHook, Source, WorkerIdentityMode, current_invocation, register_worker,
+    scope,
 };
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -646,44 +646,6 @@ async fn observe_frames_match_the_fixtures() {
     assert_eq!(minimal.state(), ObserverState::Disposed);
     let err = minimal.ready().await.unwrap_err();
     assert_eq!(err.invocation_error().unwrap().code, "UNOBSERVED");
-    iii.shutdown_async().await;
-}
-
-/// `ObserverOptions::agent` reaches the wire, with an id or without one, and
-/// goes out again with the replay of its observer.
-#[tokio::test]
-async fn the_agent_of_an_observer_is_sent_and_replayed() {
-    let mock = MockEngine::start().await;
-    let iii = worker(&mock, "observer");
-    connected(&mock, &iii, true).await;
-    let named = fixture("observe-agent.json");
-    let named_id = named["id"].as_str().unwrap().to_string();
-    iii.observe_with(
-        Source::function("orders::create").capture([Capture::Output]),
-        "harness::deliver",
-        ObserverOptions::default()
-            .id(&named_id)
-            .metadata(named["metadata"].clone())
-            .agent(ObserverAgent {
-                id: named["agent"]["id"].as_str().map(str::to_string),
-            }),
-    );
-    let unnamed = iii.observe_with(
-        "orders::create",
-        "harness::deliver",
-        ObserverOptions::default().agent(ObserverAgent::default()),
-    );
-    for reconnected in [false, true] {
-        if reconnected {
-            mock.clear();
-            mock.close_active_connection();
-            connected(&mock, &iii, true).await;
-        }
-        let sent = frame(&mock, |m| m["type"] == "observe" && m["id"] == named_id).await;
-        assert_eq!(sent, named, "reconnected: {reconnected}");
-        let sent = frame(&mock, |m| m["type"] == "observe" && m["id"] == unnamed.id()).await;
-        assert_eq!(sent["agent"], json!({}), "reconnected: {reconnected}");
-    }
     iii.shutdown_async().await;
 }
 
@@ -3007,111 +2969,43 @@ async fn a_replay_with_the_same_args_runs_no_hook() {
     iii.shutdown_async().await;
 }
 
-/// The host reads who observes and the agent behind the observer from the
-/// announcement. An older engine sends neither, and what a newer one adds is
-/// ignored.
+/// The host reads who observes from the announcement. An older engine does not
+/// say, and what a newer one adds is ignored.
 #[tokio::test]
-async fn an_observer_says_who_observes_and_for_which_agent() {
+async fn an_observer_says_who_observes() {
     let mock = MockEngine::start().await;
     let iii = worker(&mock, "orders");
     connected(&mock, &iii, true).await;
     let recorder = Recorder::default();
-    set_hooks(&iii, "orders::create", &recorder);
-    hosted(&mock, &iii, "orders::create", echo(), json!([])).await;
+    set_hooks(&iii, "cron::on-tick", &recorder);
+    hosted(&mock, &iii, "cron::on-tick", echo(), json!([])).await;
 
-    let mut announced = fixture("observeradded-agent.json");
+    let mut announced = fixture("observeradded.json");
     let id = announced["observer"]["id"].as_str().unwrap().to_string();
     announced["observer"]["later"] = json!(1);
     announced["observer"]["worker"]["later"] = json!(1);
-    announced["observer"]["agent"]["later"] = json!(1);
     mock.send_to_client(announced);
-    mock.send_to_client(added("orders::create", 5, "older", json!({})));
-    acked_for(&mock, "orders::create", &[(&id, 4), ("older", 5)]).await;
+    mock.send_to_client(added("cron::on-tick", 14, "older", json!({})));
+    acked_for(&mock, "cron::on-tick", &[(&id, 13), ("older", 14)]).await;
 
     let obs = observer(&recorder, &id);
     assert_eq!(
         obs.worker(),
         Some(&ObservingWorker {
-            worker_id: "0a8c6e4b-2d1f-4a3c-8b5e-7f9d1b3c5a2e".into(),
-            worker_name: Some("harness".into()),
+            worker_id: "4d2f8b6a-0c1e-4b7d-9a35-8e6f1c2d3b4a".into(),
+            worker_name: Some("billing".into()),
             namespace: "default".into(),
         })
     );
-    assert_eq!(
-        obs.agent().and_then(|agent| agent.id.as_deref()),
-        Some("s_01hzx4")
-    );
-    let older = observer(&recorder, "older");
-    assert_eq!((older.worker(), older.agent()), (None, None));
-    iii.shutdown_async().await;
-}
-
-/// A held observer announced with another agent, one more or one less is
-/// removed and then added, so its added hook decides again; one announced
-/// with another `worker_id` alone is served with it and runs no hook
-/// (decision 64).
-#[tokio::test]
-async fn a_held_observer_with_another_agent_is_added_again() {
-    let mock = MockEngine::start().await;
-    let iii = worker(&mock, "owner");
-    connected(&mock, &iii, true).await;
-    let recorder = Recorder::default();
-    set_hooks(&iii, "ag::f", &recorder);
-    let announce = |worker: &str, agent: Value| {
-        let mut view = observer_with_args("a", json!({ "kind": "a" }));
-        view["worker"] =
-            json!({ "worker_id": worker, "worker_name": "harness", "namespace": "default" });
-        if !agent.is_null() {
-            view["agent"] = agent;
-        }
-        view
-    };
-    let first = json!([announce("w-1", json!({ "id": "s-1" }))]);
-    let function = hosted(&mock, &iii, "ag::f", echo(), first).await;
-    acked_for(&mock, "ag::f", &[("a", 1)]).await;
-
-    let mut hooks = 1;
-    for (n, (worker, agent, again)) in [
-        ("w-2", json!({ "id": "s-1" }), false),
-        ("w-2", json!({ "id": "s-2" }), true),
-        ("w-2", json!({}), true),
-        ("w-3", json!({}), false),
-        ("w-3", Value::Null, true),
-        ("w-3", json!({}), true),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let revision = n as u64 + 2;
-        let view = announce(worker, agent.clone());
-        // `functionregistered` and `observeradded` alike.
-        if n % 2 == 0 {
-            confirm(&mock, "ag::f", revision, true, json!([view]));
-        } else {
-            mock.send_to_client(json!({
-                "type": "observeradded", "function_id": "ag::f", "namespace": "default",
-                "revision": revision, "observer": view
-            }));
-        }
-        acked_for(&mock, "ag::f", &[("a", revision)]).await;
-        hooks += if again { 2 } else { 0 };
-        let events = recorder.events.lock().unwrap().clone();
-        assert_eq!(events.len(), hooks, "{worker} {agent}: {events:?}");
-        let held = &function.observers()[0];
-        assert_eq!(held.worker().unwrap().worker_id, worker);
-        assert_eq!(
-            held.agent()
-                .map(|agent| serde_json::to_value(agent).unwrap()),
-            Some(agent).filter(|agent| !agent.is_null())
-        );
-    }
+    assert_eq!(observer(&recorder, "older").worker(), None);
     iii.shutdown_async().await;
 }
 
 /// A held observer announced from a worker of another name, or in another
-/// namespace, is removed and then added, so its added hook decides again; an
-/// announcement that does not say who observes (an older engine) runs no hook,
-/// and neither does the one after it (decision 64).
+/// namespace, is removed and then added, so its added hook decides again; one
+/// announced with another `worker_id` alone is served with it and runs no
+/// hook. An announcement that does not say who observes (an older engine) runs
+/// no hook, and neither does the one after it (decision 64).
 #[tokio::test]
 async fn a_held_observer_of_another_worker_is_added_again() {
     let mock = MockEngine::start().await;
@@ -3133,6 +3027,7 @@ async fn a_held_observer_of_another_worker_is_added_again() {
 
     let mut hooks = 1;
     for (n, (worker, again)) in [
+        (named("w-2", "harness", "default"), false),
         (named("w-2", "other", "default"), true),
         (named("w-2", "other", "batch"), true),
         (json!({ "worker_id": "w-2", "namespace": "batch" }), true),

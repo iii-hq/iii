@@ -505,7 +505,7 @@ describe('onObserverAdded / onObserverRemoved', () => {
     ])
   })
 
-  it('an observer says who observes and for which agent; an older engine says neither, and unknown fields are ignored', async () => {
+  it('an observer says who observes; an older engine does not, and unknown fields are ignored', async () => {
     const { sdk, socket } = worker()
     const seen: Observer[] = []
     sdk
@@ -517,60 +517,19 @@ describe('onObserverAdded / onObserverRemoved', () => {
     const who = { worker_id: 'w-1', worker_name: 'harness', namespace: 'batch' }
     socket.deliver(
       functionRegistered('who::f', [
-        { ...observerInfo('new', 't::a'), worker: { ...who, later: 1 }, agent: { id: 's-1', later: 1 }, later: 1 },
+        { ...observerInfo('new', 't::a'), worker: { ...who, later: 1 }, later: 1 },
         observerInfo('older', 't::a'),
       ]),
     )
     await settle()
-    expect(seen.map((obs) => [obs.id, obs.worker, obs.agent])).toEqual([
-      ['new', who, { id: 's-1' }],
-      ['older', undefined, undefined],
+    expect(seen.map((obs) => [obs.id, obs.worker])).toEqual([
+      ['new', who],
+      ['older', undefined],
     ])
-    expect(JSON.parse(JSON.stringify(seen[0]))).toMatchObject({ worker: who, agent: { id: 's-1' } })
+    expect(JSON.parse(JSON.stringify(seen[0]))).toMatchObject({ worker: who })
   })
 
-  it('a held observer announced with another agent is removed, then added; with another worker_id alone, no hook runs (decision 64)', async () => {
-    const { sdk, socket } = worker()
-    const events: string[] = []
-    const ref = sdk
-      .registerFunction('ag::f', (input: unknown) => input)
-      .onObserverAdded((obs) => {
-        events.push(`add ${JSON.stringify(obs.agent)}`)
-      })
-      .onObserverRemoved((obs) => {
-        events.push(`remove ${JSON.stringify(obs.agent)}`)
-      })
-    socket.open()
-    const view = (worker_id: string, agent?: { id?: string }) => ({
-      ...observerInfo('a', 't::a'),
-      worker: { worker_id, worker_name: 'harness', namespace: 'default' },
-      ...(agent ? { agent } : {}),
-    })
-    socket.deliver(functionRegistered('ag::f', [view('w-1', { id: 's-1' })], { revision: 1 }))
-    await settle()
-    expect(events.splice(0)).toEqual(['add {"id":"s-1"}'])
-
-    for (const [revision, worker_id, agent, ran] of [
-      [2, 'w-2', { id: 's-1' }, []],
-      [3, 'w-2', { id: 's-2' }, ['remove {"id":"s-1"}', 'add {"id":"s-2"}']],
-      [4, 'w-2', {}, ['remove {"id":"s-2"}', 'add {}']],
-      [5, 'w-3', {}, []],
-      [6, 'w-3', undefined, ['remove {}', 'add undefined']],
-      [7, 'w-3', {}, ['remove undefined', 'add {}']],
-    ] as const) {
-      // `functionregistered` and `observeradded` alike.
-      if (revision % 2 === 0) socket.deliver(functionRegistered('ag::f', [view(worker_id, agent)], { revision }))
-      else socket.deliver(observerAdded('ag::f', revision, view(worker_id, agent)))
-      await settle()
-      expect(events.splice(0)).toEqual(ran)
-      expect(ref.observers()).toMatchObject([{ worker: { worker_id } }])
-      expect(ref.observers()[0].agent).toEqual(agent)
-      expect(acks(socket)).toHaveLength(revision)
-      expect(acks(socket)[revision - 1]).toMatchObject({ id: 'a', revision })
-    }
-  })
-
-  it('a held observer announced from a worker of another name or namespace is removed, then added; with no worker on either side, no hook runs (decision 64)', async () => {
+  it('a held observer announced from a worker of another name or namespace is removed, then added; with another worker_id alone, or no worker on either side, no hook runs (decision 64)', async () => {
     const { sdk, socket } = worker()
     const events: string[] = []
     const nameOf = (obs: Observer) => `${obs.worker?.namespace}/${obs.worker?.worker_name}`
@@ -597,6 +556,8 @@ describe('onObserverAdded / onObserverRemoved', () => {
       [5, undefined, []],
       [6, harness, []],
       [7, other, ['remove default/harness', 'add default/other']],
+      [8, { ...other, worker_id: 'w-3' }, []],
+      [9, { ...other, worker_id: 'w-4' }, []],
     ] as const) {
       // `functionregistered` and `observeradded` alike.
       if (revision % 2 === 0) socket.deliver(functionRegistered('wk::f', [view(who)], { revision }))
@@ -604,6 +565,7 @@ describe('onObserverAdded / onObserverRemoved', () => {
       await settle()
       expect(events.splice(0)).toEqual(ran)
       expect(ref.observers()[0].worker).toEqual(who)
+      expect(acks(socket)).toHaveLength(revision)
       expect(acks(socket)[revision - 1]).toMatchObject({ id: 'a', revision })
     }
   })

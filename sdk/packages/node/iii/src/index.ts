@@ -45,7 +45,6 @@ export type {
   Observed,
   ObserveReason,
   Observer,
-  ObserverAgent,
   ObserverHandle,
   ObserverOptions,
   ObserverState,

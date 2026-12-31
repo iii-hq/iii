@@ -275,7 +275,6 @@ impl Run {
                         max_fires: None,
                         expires_in_ms: None,
                         max_in_flight: Some(max_in_flight),
-                        agent: None,
                     },
                 )
                 .await;

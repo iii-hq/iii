@@ -107,7 +107,7 @@ fn optional_fields_accept_null() {
                 .unwrap_or_else(|e| panic!("{name}: `{key}: null` failed to decode: {e}"));
         }
         if value.get("observer").is_some() {
-            for key in ["args", "filters", "capture", "worker", "agent"] {
+            for key in ["args", "filters", "capture", "worker"] {
                 let mut nulled = value.clone();
                 nulled["observer"][key] = Value::Null;
                 let Message::ObserverAdded { observer: view, .. } = decode(&nulled) else {
@@ -117,7 +117,6 @@ fn optional_fields_accept_null() {
                     "args" => assert_eq!(view.args, json!({}), "{name}"),
                     "filters" => assert_eq!(view.filters, json!({}), "{name}"),
                     "worker" => assert!(view.worker.is_none(), "{name}"),
-                    "agent" => assert!(view.agent.is_none(), "{name}"),
                     _ => assert_eq!(view.capture, iii_sdk::protocol::default_capture()),
                 }
             }
@@ -281,7 +280,6 @@ fn engine_to_worker_fixtures_carry_their_meaning() {
         observer.worker.unwrap().worker_name.as_deref(),
         Some("billing")
     );
-    assert!(observer.agent.is_none());
 
     let Message::ObserveResult {
         state,

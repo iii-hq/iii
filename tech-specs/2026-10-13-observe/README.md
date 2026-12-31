@@ -585,8 +585,7 @@ from the proposal, the difference is stated.
 4. **What owners see:** `id`, args, the observer's filters (normalized), the
    target function id, `capture`, `on` and `legacy`. Never `deliver`, the
    observer's metadata, policy or connection. (Later releases also show the
-   observing worker and the agent it declares:
-   [observe v2, decision 64](../2026-10-29-observe-v2/decisions.md).)
+   observing worker: [observe v2, decision 64](../2026-10-29-observe-v2/decisions.md).)
 5. **`condition_function_id`.** Not decided in this repo: it belongs to the
    worker migrations (phase 3), which are not shipped. The recommendation
    stands (kept as a deprecated HTTP arg, dropped for cron).

@@ -399,12 +399,9 @@ observe(source: str | ObserveSource | dict[str, Any], target: Target, options: O
 </ParamField>
 
 <ParamField body="options" type="ObserverOptions | dict[str, Any] | None">
-  ``id``, ``max_fires``, ``expires_in_ms``, ``max_in_flight``, ``metadata`` (the activation's metadata sidecar), ``agent`` (an agent is behind the observer).
+  ``id``, ``max_fires``, ``expires_in_ms``, ``max_in_flight``, ``metadata`` (the activation's metadata sidecar).
 
   <Expandable title="`ObserverOptions` fields">
-    <ParamField body="agent" type="ObserverAgent">
-      An agent this worker runs is behind the observer. The worker that hosts the function reads it as ``obs.agent`` and may refuse the observer; an engine older than the mark drops it.
-    </ParamField>
     <ParamField body="expires_in_ms" type="int">
       Disposed after this long.
     </ParamField>
@@ -1231,7 +1228,7 @@ unregister_trigger_type(_args: Any = (), _kwargs: Any = {}) -> NoReturn
 
 ### iii
 
-[`Call`](#call) · [`CallAction`](#callaction) · [`CallActionEnqueue`](#callactionenqueue) · [`CallActionVoid`](#callactionvoid) · [`Caller`](#caller) · [`EnqueueResult`](#enqueueresult) · [`InitOptions`](#initoptions) · [`InputStream`](#inputstream) · [`InvocationContext`](#invocationcontext) · [`MatchKeys`](#matchkeys) · [`MiddlewareFunctionInput`](#middlewarefunctioninput) · [`Observed`](#observed) · [`Observer`](#observer) · [`ObserverAgent`](#observeragent) · [`ObserverHandle`](#observerhandle) · [`ObserverOptions`](#observeroptions) · [`ObserveSource`](#observesource) · [`ObservingWorker`](#observingworker) · [`OutputStream`](#outputstream) · [`Pipe`](#pipe) · [`StreamInfo`](#streaminfo) · [`StreamRequest`](#streamrequest) · [`StreamResponse`](#streamresponse) · [`TelemetryOptions`](#telemetryoptions)
+[`Call`](#call) · [`CallAction`](#callaction) · [`CallActionEnqueue`](#callactionenqueue) · [`CallActionVoid`](#callactionvoid) · [`Caller`](#caller) · [`EnqueueResult`](#enqueueresult) · [`InitOptions`](#initoptions) · [`InputStream`](#inputstream) · [`InvocationContext`](#invocationcontext) · [`MatchKeys`](#matchkeys) · [`MiddlewareFunctionInput`](#middlewarefunctioninput) · [`Observed`](#observed) · [`Observer`](#observer) · [`ObserverHandle`](#observerhandle) · [`ObserverOptions`](#observeroptions) · [`ObserveSource`](#observesource) · [`ObservingWorker`](#observingworker) · [`OutputStream`](#outputstream) · [`Pipe`](#pipe) · [`StreamInfo`](#streaminfo) · [`StreamRequest`](#streamrequest) · [`StreamResponse`](#streamresponse) · [`TelemetryOptions`](#telemetryoptions)
 
 #### Call
 
@@ -1435,8 +1432,8 @@ Fields not captured, or that do not apply, are absent.
 
 An observer as the worker that hosts its function sees it
 (``on_observer_added``, ``observers()``, a deliver hook's ``observers``):
-what was asked for, the worker that observes and the agent behind it.
-Never the observer's metadata or its policy.
+what was asked for and the worker that observes. Never the observer's
+metadata or its policy.
 
 The object stays the same for the observer's whole lifetime, so a worker
 keeps it in its own index (route table, consumers, ...).
@@ -1445,7 +1442,6 @@ keeps it in its own index (route table, consumers, ...).
 | --- | --- | --- | --- |
 | `accepted` | `(timeout: float \| None = None) -> None` | Yes | Blocks until the SDK has acked this observer: a call made afterwards reaches an active observer. Use it to send a new observer its initial state, outside its ``on_observer_added`` (which runs before the ack): a call through it (``\{"observer": obs, "payload": ...\}``), which runs its target alone with the payload as given. Use `accepted_async` in async code. |
 | `accepted_async` | `async () -> None` | Yes | Waits until the SDK has acked this observer (on any event loop). |
-| `agent` | [`ObserverAgent`](#observeragent) \| None | No | The agent behind the observer (`ObserverAgent`), as the observing worker declares it. ``None`` when it declares none, which does not mean that a person observes. |
 | `args` | `dict[str, Any]` | No | The observer's args, validated against ``args_format`` by the engine. |
 | `capture` | `list[str]` | No | What the target's payload carries when iii delivers, and with it the outcomes that fire it (see ``ObserveSource``). |
 | `filters` | `dict[str, Any]` | No | The observer's filters, normalized; iii's delivery and `matches` apply them. |
@@ -1457,18 +1453,6 @@ keeps it in its own index (route table, consumers, ...).
 | `target` | `str` | No | The target function id. |
 | `to_dict` | `() -> dict[str, Any]` | Yes | - |
 | `worker` | [`ObservingWorker`](#observingworker) \| None | No | The worker that observes (`ObservingWorker`): ``worker_id`` is stamped by the engine, ``worker_name`` is what that worker calls itself. ``None`` from an engine that cannot say. |
-
----
-
-#### ObserverAgent
-
-The agent behind an observer, as the observing worker (the one that
-runs the agent) declares it; the engine relays it. ``{}`` says
-that there is one, without naming it.
-
-| Name | Type | Required | Description |
-| --- | --- | --- | --- |
-| `id` | `str` | No | The observing worker's own id for the agent (a session id, for example), at most 128 bytes. An empty one counts as none. |
 
 ---
 
@@ -1498,11 +1482,10 @@ may call the sync API.
 
 #### ObserverOptions
 
-The observer itself: its id, policy, metadata and agent (the third argument of ``iii.observe``).
+The observer itself: its id, policy and metadata (the third argument of ``iii.observe``).
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
-| `agent` | [`ObserverAgent`](#observeragent) | No | An agent this worker runs is behind the observer. The worker that hosts the function reads it as ``obs.agent`` and may refuse the observer; an engine older than the mark drops it. |
 | `expires_in_ms` | `int` | No | Disposed after this long. |
 | `id` | `str` | No | Default: a random UUID, stable across replays. |
 | `max_fires` | `int` | No | Disposed after this many activations. |

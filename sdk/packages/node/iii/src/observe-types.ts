@@ -31,19 +31,6 @@ export interface ObservingWorker {
   namespace: string
 }
 
-/**
- * The agent behind an observer, as the observing worker (the one that runs
- * the agent) declares it; the engine relays it. `{}` says that
- * there is one, without naming it.
- */
-export interface ObserverAgent {
-  /**
-   * The observing worker's own id for the agent (a session id, for example),
-   * at most 128 bytes. An empty one counts as none.
-   */
-  id?: string
-}
-
 /** A state reason or an error: a machine-readable code and a message. */
 export type ObserveReason = { code: string; message: string }
 
@@ -119,7 +106,7 @@ export interface ObserveSource {
   capture?: Capture[]
 }
 
-/** The observer itself: its id, policy, metadata and agent. */
+/** The observer itself: its id, policy and metadata. */
 export interface ObserverOptions {
   /**
    * Default: a random UUID, stable across replays. The handle holds it until
@@ -139,12 +126,6 @@ export interface ObserverOptions {
   max_in_flight?: number
   /** Delivered as the metadata sidecar of every activation. */
   metadata?: Record<string, unknown>
-  /**
-   * An agent this worker runs is behind the observer. The worker that hosts
-   * the function reads it as `obs.agent` and may refuse the observer; an
-   * engine older than the mark drops it.
-   */
-  agent?: ObserverAgent
 }
 
 /** What `iii.observe` returns, synchronously. */
@@ -195,9 +176,9 @@ export interface Call<I = unknown, O = unknown> {
 
 /**
  * An observer as the worker that hosts its function sees it (the hooks,
- * `FunctionRef.observers()`): its args, filters, target and capture, the
- * worker that observes and the agent behind it. The observer's metadata and
- * its policy stay with the engine.
+ * `FunctionRef.observers()`): its args, filters, target and capture, and the
+ * worker that observes. The observer's metadata and its policy stay with the
+ * engine.
  */
 export interface Observer {
   readonly id: string
@@ -216,11 +197,6 @@ export interface Observer {
    * that cannot say.
    */
   readonly worker?: ObservingWorker
-  /**
-   * The agent behind the observer, as the observing worker declares it.
-   * Absent when it declares none, which does not mean that a person observes.
-   */
-  readonly agent?: ObserverAgent
   /**
    * Whether `call` reaches this observer: its `capture` fires on the call's
    * `status` (absent reads as `'success'`) and its filters match the call.

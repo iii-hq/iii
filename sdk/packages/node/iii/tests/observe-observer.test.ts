@@ -154,24 +154,6 @@ describe('iii.observe', () => {
     expect(next.framesOf('observe')[0]).toEqual(socket.framesOf('observe')[0])
   })
 
-  it('sends the agent behind an observer, and sends it again when it replays the observer', async () => {
-    vi.useFakeTimers()
-    const { sdk, socket } = worker()
-    socket.open()
-    sdk.observe('orders::create', 'audit::record', { agent: { id: 'session-1' } })
-    sdk.observe('orders::create', 'audit::record', { agent: {} })
-    sdk.observe('orders::create', 'audit::record')
-    const agents = [{ id: 'session-1' }, {}, undefined]
-    expect(socket.framesOf('observe').map((f) => f.agent)).toEqual(agents)
-
-    socket.drop()
-    await vi.advanceTimersByTimeAsync(50)
-    const next = fake.lastSocket()
-    expect(next).not.toBe(socket)
-    next.open()
-    expect(next.framesOf('observe').map((f) => f.agent)).toEqual(agents)
-  })
-
   it('queues the unobserve of an observer disposed while disconnected', async () => {
     vi.useFakeTimers()
     const { sdk, socket } = worker()

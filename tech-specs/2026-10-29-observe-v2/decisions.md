@@ -153,8 +153,7 @@ differ, this file wins, and the spec is updated to match.
 44. **Re-acks.** As in 0.25: an SDK re-acks every `functionregistered` entry,
     runs `onObserverAdded` only for observers it does not already hold, and
     treats an observer whose `args` changed as removed and then added. So it
-    does one whose `agent`, or whose worker's name or namespace, changed
-    (decision 64).
+    does one whose worker's name or namespace changed (decision 64).
 
 45. **`onObservationMatch`.** Per function. A predicate runs once per active
     observer per call, before filters; a predicate that throws counts as no
@@ -653,19 +652,15 @@ differ, this file wins, and the spec is updated to match.
     `max_fires`, expiry, an admin, `FORBIDDEN` on a `Reattach`) and any
     refusal are unchanged, and so is the wire: the engine's answers are the
     ones decision 56 describes.
-64. **A host sees who observes, and the agent behind the observer.** This
-    supersedes, for the worker and the agent mark only, the 0.25 decision
-    that a function's host never sees the observing connection (0.25
-    decision 4): a host that refuses observers had only the target's id to
-    go by. The observer's metadata, its policy and the target's namespace
-    stay with the engine.
+64. **A host sees which worker observes.** This supersedes, for the worker
+    only, the 0.25 decision that a function's host never sees the observing
+    connection (0.25 decision 4): a host that refuses observers had only the
+    target's id to go by. The observer's metadata, its policy and the
+    target's namespace stay with the engine.
     - **Wire.** Every observer view (`functionregistered`, `observeradded`)
-      carries `worker: { worker_id, worker_name?, namespace }`, and `agent:
-      { id? }` when the observing worker declares one. `observe` carries
-      the same `agent`. `{}` says that there is an agent without naming it.
-      There is no feature flag: an SDK that does not know the fields
-      ignores them, an absent `worker` means an engine that cannot say, and
-      an older engine drops the mark of an `observe` without an error.
+      carries `worker: { worker_id, worker_name?, namespace }`. There is no
+      feature flag: an SDK that does not know the field ignores it, and an
+      absent `worker` means an engine that cannot say.
     - **Attested.** `worker_id` is the engine's own id for the observing
       connection, as of the announcement. A `Reattach` announces the
       observer again with the new one, and with the name and namespace that
@@ -681,34 +676,21 @@ differ, this file wins, and the spec is updated to match.
     - **Declared.** `worker_name` is the name the observing worker gave
       itself: unique among the live workers of its namespace, except for a
       name that starts with `iii-cli:`, which every run of a CLI command
-      shares, and no proof of who it is. `agent` is the word of the worker
-      that runs the agent, and `agent.id` is that worker's own id for it (a
-      session id, for example), at most 128 bytes; an empty one counts as
-      none, so `{ "id": "" }` is `{}`. The engine vouches for neither. No
-      `agent` does not mean that a person observes. An agent that observes
-      over a connection of its own, from a script it runs for example,
-      carries no mark.
-    - **Part of the spec.** The mark is fixed for the observer's life: it
-      survives a `Reattach` and a hand-over, and an `observe` that replays
-      the id with another mark is `OBSERVER_ID_CONFLICT`. An `agent` that is
-      not an object, or an id that is too long, is `INVALID_ARGS`. SDKs send
-      it again with every replay.
-    - **Held observers.** Decision 44 with two more conditions: a held
+      shares, and no proof of who it is.
+    - **Held observers.** Decision 44 with one more condition: a held
       observer counts as removed and then added, so `onObserverAdded`
-      decides again, when it is announced with another `agent` (one more
-      and one less included), or when the held and the announced view both
-      carry a `worker` and its `worker_name` or its `namespace` is another
-      one. The `worker_id` is never compared: every reconnect changes it. A
-      view without `worker` (an older engine) is not compared by worker.
-      When no hook runs, the Node, browser, Python and Rust SDKs list the
-      observer with the announced worker. In Go an `*Observer` keeps the
+      decides again, when the held and the announced view both carry a
+      `worker` and its `worker_name` or its `namespace` is another one. The
+      `worker_id` is never compared: every reconnect changes it. A view
+      without `worker` (an older engine) is not compared by worker. When no
+      hook runs, the Node, browser, Python and Rust SDKs list the observer
+      with the announced worker. In Go an `*Observer` keeps the
       `Worker` it was made with, because hosts index observers by that
       pointer: its `WorkerID` can be an earlier connection's, and it stays
       nil when the engine that announced it could not say who observes.
-    - `engine::observers::list` and `get` return the worker's `namespace`
-      and the `agent`. A sealed worker (iii fx) that hosts a function gets
-      them too, in the view and in the list, which it may already read for
-      its own functions.
+    - `engine::observers::list` and `get` return the worker's `namespace`.
+      A sealed worker (iii fx) that hosts a function gets it too, in the
+      view and in the list, which it may already read for its own functions.
 
 ## CLI and crates
 

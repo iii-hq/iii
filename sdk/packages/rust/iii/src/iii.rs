@@ -7784,7 +7784,6 @@ mod tests {
             max_fires: None,
             expires_in_ms: None,
             max_in_flight: None,
-            agent: None,
         }
     }
 
@@ -9607,7 +9606,6 @@ mod observe_capture_tests {
             max_fires: None,
             expires_in_ms: None,
             max_in_flight: None,
-            agent: None,
         }
     }
 

@@ -1400,75 +1400,10 @@ func TestAReplayWithTheSameArgsRunsNoHook(t *testing.T) {
 	}
 }
 
-// A held observer announced with another agent, one more or one less is removed and then
-// added, so its added hook decides again. Another WorkerID alone runs no hook and keeps
-// the pointer a host indexes it by (decision 64).
-func TestAHeldObserverWithAnotherAgentIsAddedAgain(t *testing.T) {
-	view := func(workerID string, agent *ObserverAgent) ObserverInfo {
-		info := observerInfo("a", "t::a", `{"kind":"a"}`, "")
-		info.Worker = &ObservingWorker{WorkerID: workerID, WorkerName: "harness", Namespace: "default"}
-		info.Agent = agent
-		return info
-	}
-	agentOf := func(obs *Observer) string {
-		if obs.Agent == nil {
-			return "none"
-		}
-		return fmt.Sprintf("%q", obs.Agent.ID)
-	}
-	fe := newFakeEngine(t)
-	fe.setObservers("ag::fn", 1, view("w-1", &ObserverAgent{ID: "s-1"}))
-	c := fe.newClient()
-	var l hookLog
-	c.OnObserverAddedFor("ag::fn", func(_ context.Context, obs *Observer) error {
-		l.event("add " + obs.Worker.WorkerID + " " + agentOf(obs))
-		return nil
-	})
-	c.OnObserverRemovedFor("ag::fn", func(_ context.Context, obs *Observer) {
-		l.event("remove " + obs.Worker.WorkerID + " " + agentOf(obs))
-	})
-	fe.connect(c)
-	registerHost(t, c, "ag::fn", echoHandler)
-	fe.waitAck("ag::fn", "a", 1)
-
-	want := []string{`add w-1 "s-1"`}
-	for i, step := range []struct {
-		worker string
-		agent  *ObserverAgent
-		ran    []string
-	}{
-		{"w-2", &ObserverAgent{ID: "s-1"}, nil},
-		{"w-2", &ObserverAgent{ID: "s-2"}, []string{`remove w-1 "s-1"`, `add w-2 "s-2"`}},
-		{"w-2", &ObserverAgent{}, []string{`remove w-2 "s-2"`, `add w-2 ""`}},
-		{"w-3", &ObserverAgent{}, nil},
-		{"w-3", nil, []string{`remove w-2 ""`, `add w-3 none`}},
-		{"w-3", &ObserverAgent{}, []string{`remove w-3 none`, `add w-3 ""`}},
-	} {
-		held := c.Observers("ag::fn")[0]
-		revision := uint64(i + 2)
-		if i%2 == 0 { // functionregistered and observeradded alike
-			fe.setObservers("ag::fn", revision, view(step.worker, step.agent))
-			fe.reconnect(c)
-		} else {
-			fe.send(&ObserverAddedMessage{FunctionID: "ag::fn", Namespace: "default", Revision: revision, Observer: view(step.worker, step.agent)})
-		}
-		if a := fe.waitAck("ag::fn", "a", revision); a.Error != nil {
-			t.Fatalf("ack %d: %+v", revision, a.Error)
-		}
-		want = append(want, step.ran...)
-		if events := l.eventList(); !slices.Equal(events, want) {
-			t.Fatalf("revision %d: hooks %q, want %q", revision, events, want)
-		}
-		if same := c.Observers("ag::fn")[0] == held; same != (step.ran == nil) {
-			t.Errorf("revision %d: same pointer %v", revision, same)
-		}
-	}
-}
-
 // A held observer announced from a worker of another name, or in another namespace, is
-// removed and then added, so its added hook decides again. An announcement that does not
-// say who observes (an older engine) runs no hook, and neither does the one after it: the
-// observer keeps its pointer (decision 64).
+// removed and then added, so its added hook decides again. Another WorkerID alone runs no
+// hook, and neither does an announcement that does not say who observes (an older engine)
+// or the one after it: the observer keeps its pointer (decision 64).
 func TestAHeldObserverOfAnotherWorkerIsAddedAgain(t *testing.T) {
 	view := func(worker *ObservingWorker) ObserverInfo {
 		info := observerInfo("a", "t::a", `{"kind":"a"}`, "")
@@ -1479,7 +1414,7 @@ func TestAHeldObserverOfAnotherWorkerIsAddedAgain(t *testing.T) {
 		if obs.Worker == nil {
 			return "unknown"
 		}
-		return obs.Worker.Namespace + "/" + obs.Worker.WorkerName
+		return obs.Worker.WorkerID + " " + obs.Worker.Namespace + "/" + obs.Worker.WorkerName
 	}
 	harness := func(id string) *ObservingWorker {
 		return &ObservingWorker{WorkerID: id, WorkerName: "harness", Namespace: "default"}
@@ -1499,17 +1434,19 @@ func TestAHeldObserverOfAnotherWorkerIsAddedAgain(t *testing.T) {
 	registerHost(t, c, "wk::fn", echoHandler)
 	fe.waitAck("wk::fn", "a", 1)
 
-	want := []string{"add default/harness"}
+	want := []string{"add w-1 default/harness"}
 	for i, step := range []struct {
 		worker *ObservingWorker
 		ran    []string
 	}{
-		{&ObservingWorker{WorkerID: "w-2", WorkerName: "other", Namespace: "default"}, []string{"remove default/harness", "add default/other"}},
-		{&ObservingWorker{WorkerID: "w-2", WorkerName: "other", Namespace: "batch"}, []string{"remove default/other", "add batch/other"}},
-		{&ObservingWorker{WorkerID: "w-2", Namespace: "batch"}, []string{"remove batch/other", "add batch/"}},
-		{nil, nil},
+		{harness("w-2"), nil},
 		{harness("w-3"), nil},
-		{&ObservingWorker{WorkerID: "w-3", WorkerName: "other", Namespace: "default"}, []string{"remove batch/", "add default/other"}},
+		{&ObservingWorker{WorkerID: "w-4", WorkerName: "other", Namespace: "default"}, []string{"remove w-1 default/harness", "add w-4 default/other"}},
+		{&ObservingWorker{WorkerID: "w-4", WorkerName: "other", Namespace: "batch"}, []string{"remove w-4 default/other", "add w-4 batch/other"}},
+		{&ObservingWorker{WorkerID: "w-4", Namespace: "batch"}, []string{"remove w-4 batch/other", "add w-4 batch/"}},
+		{nil, nil},
+		{harness("w-5"), nil},
+		{&ObservingWorker{WorkerID: "w-5", WorkerName: "other", Namespace: "default"}, []string{"remove w-4 batch/", "add w-5 default/other"}},
 	} {
 		held := c.Observers("wk::fn")[0]
 		revision := uint64(i + 2)

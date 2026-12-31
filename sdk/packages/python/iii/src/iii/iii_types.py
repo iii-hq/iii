@@ -266,8 +266,6 @@ class ObserveMessage(_WireModel):
     max_fires: int | None = None
     expires_in_ms: int | None = None
     max_in_flight: int | None = None
-    #: An agent is behind the observer, as this worker declares it.
-    agent: dict[str, Any] | None = None
     message_type: MessageType = Field(default=MessageType.OBSERVE, alias="type")
 
 
@@ -296,11 +294,6 @@ class ObserverStateChangedMessage(_WireModel):
     message_type: MessageType = Field(default=MessageType.OBSERVER_STATE_CHANGED, alias="type")
 
 
-def _known_strings(v: Any, *keys: str) -> dict[str, str] | None:
-    """The string fields ``keys`` of an object; ``None`` when ``v`` is not one."""
-    return {k: v[k] for k in keys if isinstance(v.get(k), str)} if isinstance(v, dict) else None
-
-
 class ObserverInfoWire(_WireModel):
     """An observer as the host of its function sees it (``observeradded.observer``,
     ``functionregistered.observers[]``): never its metadata or policy."""
@@ -321,18 +314,12 @@ class ObserverInfoWire(_WireModel):
     on: Any = None
     #: Who observes; ``None`` from an older engine, which cannot say.
     worker: dict[str, Any] | None = None
-    #: The agent behind the observer, when its observing worker declares one.
-    agent: dict[str, Any] | None = None
 
     @field_validator("worker", mode="before")
     @classmethod
     def _worker(cls, v: Any) -> Any:
-        return _known_strings(v, "worker_id", "worker_name", "namespace")
-
-    @field_validator("agent", mode="before")
-    @classmethod
-    def _agent(cls, v: Any) -> Any:
-        return _known_strings(v, "id")
+        keys = ("worker_id", "worker_name", "namespace")
+        return {k: v[k] for k in keys if isinstance(v.get(k), str)} if isinstance(v, dict) else None
 
     @field_validator("fires_on", mode="before")
     @classmethod

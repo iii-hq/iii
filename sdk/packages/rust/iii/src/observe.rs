@@ -61,7 +61,7 @@ use crate::{
     observable::coded_error,
     protocol::{
         Caller, Capture, ErrorBody, InvocationStatus, Message, ObserveSource, ObserveTarget,
-        ObserverAgent, ObserverState, observe_codes,
+        ObserverState, observe_codes,
     },
 };
 
@@ -196,7 +196,7 @@ impl From<&String> for Target {
     }
 }
 
-/// The observer itself: its id, policy, metadata sidecar and agent.
+/// The observer itself: its id, policy and metadata sidecar.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ObserverOptions {
     id: Option<String>,
@@ -204,7 +204,6 @@ pub struct ObserverOptions {
     expires_in_ms: Option<u64>,
     max_in_flight: Option<u32>,
     metadata: Option<Value>,
-    agent: Option<ObserverAgent>,
 }
 
 impl ObserverOptions {
@@ -245,14 +244,6 @@ impl ObserverOptions {
     /// hosts the function never sees it.
     pub fn metadata(mut self, metadata: Value) -> Self {
         self.metadata = Some(metadata);
-        self
-    }
-
-    /// Says that an agent this worker runs is behind the observer. The worker
-    /// that hosts the function reads it as [`Observer::agent`](crate::Observer::agent)
-    /// and may refuse the observer; an engine older than the mark drops it.
-    pub fn agent(mut self, agent: ObserverAgent) -> Self {
-        self.agent = Some(agent);
         self
     }
 }
@@ -820,7 +811,6 @@ impl IIIClient {
             max_fires: options.max_fires,
             expires_in_ms: options.expires_in_ms,
             max_in_flight: options.max_in_flight,
-            agent: options.agent,
         })
     }
 }

@@ -175,7 +175,7 @@ The four trigger messages and `registertriggertype` are removed in phase 6.
   `deliver`. It receives the id, the args (`{}` when none), the observer's
   filters (normalized), the target function id (not its namespace), capture and
   `on` (both always resolved), and `legacy` when the shim made it. (Later
-  releases add the observing worker and the agent it declares:
+  releases add the observing worker:
   [observe v2, decision 64](../2026-10-29-observe-v2/decisions.md).)
 - `revision` is per `(namespace, function_id)` and increases by one on every
   add or remove. An SDK ignores an added/removed message whose revision is not

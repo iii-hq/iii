@@ -51,7 +51,7 @@ use crate::{
     function::HandlerFn,
     protocol::{
         DEFAULT_NAMESPACE, ErrorBody, INVALID_NAMESPACE, Message, ObserveSource, ObserveTarget,
-        ObserverAgent, ObserverState, is_blank_namespace, observe_codes,
+        ObserverState, is_blank_namespace, observe_codes,
     },
     worker_connections::WorkerConnection,
     workers::calls_record::Why,
@@ -61,9 +61,6 @@ use crate::{
 /// Longest observer id accepted. Ids are client-generated UUIDs; the
 /// bound only keeps a misbehaving client from filling memory.
 const MAX_OBSERVER_ID_LEN: usize = 128;
-
-/// Longest `agent.id` accepted, bounded like an observer id.
-const MAX_AGENT_ID_LEN: usize = MAX_OBSERVER_ID_LEN;
 
 /// A decoded `observe` message.
 #[derive(Debug, Clone)]
@@ -75,7 +72,6 @@ pub struct ObserveRequest {
     pub max_fires: Option<u64>,
     pub expires_in_ms: Option<u64>,
     pub max_in_flight: Option<u32>,
-    pub agent: Option<ObserverAgent>,
 }
 
 impl ObserveRequest {
@@ -109,7 +105,6 @@ impl ObserveRequest {
             max_fires: self.max_fires,
             expires_in_ms: self.expires_in_ms,
             max_in_flight: self.max_in_flight.unwrap_or(default_max_in_flight),
-            agent: self.agent.clone(),
         }
     }
 }
@@ -384,14 +379,6 @@ impl ObserverRegistry {
                 ),
             ));
         }
-        if let Some(ObserverAgent { id: Some(agent) }) = &request.agent
-            && agent.len() > MAX_AGENT_ID_LEN
-        {
-            return Err(reject(
-                observe_codes::INVALID_ARGS,
-                format!("`agent.id` is a string of at most {MAX_AGENT_ID_LEN} bytes"),
-            ));
-        }
 
         // The source's capture, before the replay below: a replay that carries
         // an invalid `on` / `deliver` or a capture that fires on nothing is
@@ -489,7 +476,6 @@ impl ObserverRegistry {
             max_fires,
             expires_in_ms,
             max_in_flight,
-            agent,
         } = request;
 
         for (field, value) in [
@@ -792,7 +778,6 @@ impl ObserverRegistry {
                 max_queue: config.max_queue_per_observer,
             },
             warnings,
-            agent,
             observing,
             flags: Flags {
                 observing_connected: true,

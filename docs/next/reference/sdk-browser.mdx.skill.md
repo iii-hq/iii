@@ -277,12 +277,9 @@ observe(source: string | ObserveSource, target: Target, options?: ObserverOption
 </ParamField>
 
 <ParamField body="options" type="ObserverOptions">
-  `id`, `max_fires`, `expires_in_ms`, `max_in_flight`, `metadata`, `agent`.
+  `id`, `max_fires`, `expires_in_ms`, `max_in_flight`, `metadata`.
 
   <Expandable title="`ObserverOptions` fields">
-    <ParamField body="agent" type="ObserverAgent">
-      An agent this worker runs is behind the observer. The worker that hosts the function reads it as `obs.agent` and may refuse the observer; an engine older than the mark drops it.
-    </ParamField>
     <ParamField body="expires_in_ms" type="number">
       The observer is disposed this many milliseconds after it is created (`EXPIRED`). Default: never.
     </ParamField>
@@ -823,7 +820,7 @@ The `iii-browser-sdk` package provides additional entry points:
 
 | Import path | Contents |
 |---|---|
-| `iii-browser-sdk` | `AddedHook`, `ApiRequest`, `ApiResponse`, `AuthInput`, `AuthResult`, `Call`, `CallAction`, `CallRequest`, `Caller`, `CallerInfo`, `Capture`, `DeliverHook`, `EngineFunctions`, `EngineSources`, `EnqueueResult`, `Filter`, `FunctionRef`, `IIIConnectionState`, `IIIReconnectionConfig`, `ISdk`, `InitOptions`, `InputStream`, `InputStreamSource`, `InvocationContext`, `InvocationError`, `InvocationErrorInit`, `Key`, `MatchHook`, `MatchKeys`, `MatchPredicate`, `MessageType`, `MiddlewareFunctionInput`, `ObserveReason`, `ObserveRejection`, `ObserveSource`, `Observed`, `Observer`, `ObserverAgent`, `ObserverHandle`, `ObserverOptions`, `ObserverState`, `ObservingWorker`, `OnFunctionRegistrationInput`, `OnFunctionRegistrationResult`, `OpenEnum`, `OutputStream`, `OutputStreamSink`, `Pipe`, `PipeOptions`, `RegisterFunctionFormat`, `RegisterFunctionInput`, `RegisterFunctionMessage`, `RegisterFunctionOptions`, `RegistrationRejectedError`, `RegistrationRejectedInit`, `RemoteFunctionHandler`, `RemovedHook`, `StreamAbortedError`, `StreamFrame`, `StreamInfo`, `Target`, `registerWorker` |
+| `iii-browser-sdk` | `AddedHook`, `ApiRequest`, `ApiResponse`, `AuthInput`, `AuthResult`, `Call`, `CallAction`, `CallRequest`, `Caller`, `CallerInfo`, `Capture`, `DeliverHook`, `EngineFunctions`, `EngineSources`, `EnqueueResult`, `Filter`, `FunctionRef`, `IIIConnectionState`, `IIIReconnectionConfig`, `ISdk`, `InitOptions`, `InputStream`, `InputStreamSource`, `InvocationContext`, `InvocationError`, `InvocationErrorInit`, `Key`, `MatchHook`, `MatchKeys`, `MatchPredicate`, `MessageType`, `MiddlewareFunctionInput`, `ObserveReason`, `ObserveRejection`, `ObserveSource`, `Observed`, `Observer`, `ObserverHandle`, `ObserverOptions`, `ObserverState`, `ObservingWorker`, `OnFunctionRegistrationInput`, `OnFunctionRegistrationResult`, `OpenEnum`, `OutputStream`, `OutputStreamSink`, `Pipe`, `PipeOptions`, `RegisterFunctionFormat`, `RegisterFunctionInput`, `RegisterFunctionMessage`, `RegisterFunctionOptions`, `RegistrationRejectedError`, `RegistrationRejectedInit`, `RemoteFunctionHandler`, `RemovedHook`, `StreamAbortedError`, `StreamFrame`, `StreamInfo`, `Target`, `registerWorker` |
 | `iii-browser-sdk/protocol` | `ChannelDirection`, `ChannelItem`, `StreamChannelRef`, `extractChannelRefs`, `isChannelRef` |
 | `iii-browser-sdk/state` | `DeleteResult`, `IState`, `StateDeleteInput`, `StateDeleteResult`, `StateEventData`, `StateEventType`, `StateGetInput`, `StateListInput`, `StateSetInput`, `StateSetResult`, `StateUpdateInput`, `StateUpdateResult` |
 | `iii-browser-sdk/stream` | `MergePath`, `UpdateAppend`, `UpdateDecrement`, `UpdateIncrement`, `UpdateMerge`, `UpdateOp`, `UpdateOpError`, `UpdateRemove`, `UpdateSet` |
@@ -832,7 +829,7 @@ The `iii-browser-sdk` package provides additional entry points:
 
 ### iii-browser-sdk
 
-[`AddedHook`](#addedhook) · [`ApiRequest`](#apirequest) · [`ApiResponse`](#apiresponse) · [`AuthInput`](#authinput) · [`AuthResult`](#authresult) · [`Call`](#call) · [`CallAction`](#callaction) · [`Caller`](#caller) · [`CallerInfo`](#callerinfo) · [`CallRequest`](#callrequest) · [`Capture`](#capture) · [`DeliverHook`](#deliverhook) · [`EngineFunctions`](#enginefunctions) · [`EngineSources`](#enginesources) · [`EnqueueResult`](#enqueueresult) · [`Filter`](#filter) · [`FunctionRef`](#functionref) · [`IIIConnectionState`](#iiiconnectionstate) · [`IIIReconnectionConfig`](#iiireconnectionconfig) · [`InitOptions`](#initoptions) · [`InputStream`](#inputstream) · [`InputStreamSource`](#inputstreamsource) · [`InvocationContext`](#invocationcontext) · [`InvocationError`](#invocationerror) · [`InvocationErrorInit`](#invocationerrorinit) · [`Key`](#key) · [`MatchHook`](#matchhook) · [`MatchKeys`](#matchkeys) · [`MatchPredicate`](#matchpredicate) · [`MessageType`](#messagetype) · [`MiddlewareFunctionInput`](#middlewarefunctioninput) · [`Observed`](#observed) · [`Observer`](#observer) · [`ObserverAgent`](#observeragent) · [`ObserveReason`](#observereason) · [`ObserveRejection`](#observerejection) · [`ObserverHandle`](#observerhandle) · [`ObserverOptions`](#observeroptions) · [`ObserverState`](#observerstate) · [`ObserveSource`](#observesource) · [`ObservingWorker`](#observingworker) · [`OnFunctionRegistrationInput`](#onfunctionregistrationinput) · [`OnFunctionRegistrationResult`](#onfunctionregistrationresult) · [`OpenEnum`](#openenum) · [`OutputStream`](#outputstream) · [`OutputStreamSink`](#outputstreamsink) · [`Pipe`](#pipe) · [`PipeOptions`](#pipeoptions) · [`RegisterFunctionFormat`](#registerfunctionformat) · [`RegisterFunctionInput`](#registerfunctioninput) · [`RegisterFunctionMessage`](#registerfunctionmessage) · [`RegisterFunctionOptions`](#registerfunctionoptions) · [`RegistrationRejectedError`](#registrationrejectederror) · [`RegistrationRejectedInit`](#registrationrejectedinit) · [`RemoteFunctionHandler`](#remotefunctionhandler) · [`RemovedHook`](#removedhook) · [`StreamAbortedError`](#streamabortederror) · [`StreamFrame`](#streamframe) · [`StreamInfo`](#streaminfo) · [`Target`](#target)
+[`AddedHook`](#addedhook) · [`ApiRequest`](#apirequest) · [`ApiResponse`](#apiresponse) · [`AuthInput`](#authinput) · [`AuthResult`](#authresult) · [`Call`](#call) · [`CallAction`](#callaction) · [`Caller`](#caller) · [`CallerInfo`](#callerinfo) · [`CallRequest`](#callrequest) · [`Capture`](#capture) · [`DeliverHook`](#deliverhook) · [`EngineFunctions`](#enginefunctions) · [`EngineSources`](#enginesources) · [`EnqueueResult`](#enqueueresult) · [`Filter`](#filter) · [`FunctionRef`](#functionref) · [`IIIConnectionState`](#iiiconnectionstate) · [`IIIReconnectionConfig`](#iiireconnectionconfig) · [`InitOptions`](#initoptions) · [`InputStream`](#inputstream) · [`InputStreamSource`](#inputstreamsource) · [`InvocationContext`](#invocationcontext) · [`InvocationError`](#invocationerror) · [`InvocationErrorInit`](#invocationerrorinit) · [`Key`](#key) · [`MatchHook`](#matchhook) · [`MatchKeys`](#matchkeys) · [`MatchPredicate`](#matchpredicate) · [`MessageType`](#messagetype) · [`MiddlewareFunctionInput`](#middlewarefunctioninput) · [`Observed`](#observed) · [`Observer`](#observer) · [`ObserveReason`](#observereason) · [`ObserveRejection`](#observerejection) · [`ObserverHandle`](#observerhandle) · [`ObserverOptions`](#observeroptions) · [`ObserverState`](#observerstate) · [`ObserveSource`](#observesource) · [`ObservingWorker`](#observingworker) · [`OnFunctionRegistrationInput`](#onfunctionregistrationinput) · [`OnFunctionRegistrationResult`](#onfunctionregistrationresult) · [`OpenEnum`](#openenum) · [`OutputStream`](#outputstream) · [`OutputStreamSink`](#outputstreamsink) · [`Pipe`](#pipe) · [`PipeOptions`](#pipeoptions) · [`RegisterFunctionFormat`](#registerfunctionformat) · [`RegisterFunctionInput`](#registerfunctioninput) · [`RegisterFunctionMessage`](#registerfunctionmessage) · [`RegisterFunctionOptions`](#registerfunctionoptions) · [`RegistrationRejectedError`](#registrationrejectederror) · [`RegistrationRejectedInit`](#registrationrejectedinit) · [`RemoteFunctionHandler`](#remotefunctionhandler) · [`RemovedHook`](#removedhook) · [`StreamAbortedError`](#streamabortederror) · [`StreamFrame`](#streamframe) · [`StreamInfo`](#streaminfo) · [`Target`](#target)
 
 #### AddedHook
 
@@ -1316,13 +1313,12 @@ Fields not captured, or that do not apply, are absent.
 #### Observer
 
 An observer as the worker that hosts its function sees it (the hooks,
-`FunctionRef.observers()`): its args, filters, target and capture, the
-worker that observes and the agent behind it. The observer's metadata and
-its policy stay with the engine.
+`FunctionRef.observers()`): its args, filters, target and capture, and the
+worker that observes. The observer's metadata and its policy stay with the
+engine.
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
-| `agent` | [`ObserverAgent`](#observeragent) | No | The agent behind the observer, as the observing worker declares it.<br />Absent when it declares none, which does not mean that a person observes. |
 | `args` | `Record<string, unknown>` | Yes | The observer's args, validated against the function's `args_format` by the engine. |
 | `capture` | [`Capture`](#capture)[] | Yes | - |
 | `filters` | [`Filter`](#filter) | Yes | The observer's filters, normalized. |
@@ -1333,18 +1329,6 @@ its policy stay with the engine.
 | `accepted` | `() => Promise<void>` | Yes | Resolves once the SDK has acked the observer. A call made after it<br />resolves reaches an active observer, so a provider sends an observer its<br />initial state from here: a call through it<br />(`iii.call({ observer: obs, payload })`), which runs its target alone<br />with the payload as given. Rejects with an<br />ObserveRejection when the observer is rejected first. |
 | `matches` | (call: Partial&lt;[`Call`](#call)&gt;) =&gt; boolean | Yes | Whether `call` reaches this observer: its `capture` fires on the call's<br />`status` (absent reads as `'success'`) and its filters match the call. |
 | `reject` | `(code: string, message: string) => void` | Yes | Late rejection of an active observer (e.g. after a config reload). It<br />stops receiving calls at once, its `onObserverRemoved` hooks run, and it<br />stays rejected across reconnects until the engine adds it again. |
-
----
-
-#### ObserverAgent
-
-The agent behind an observer, as the observing worker (the one that runs
-the agent) declares it; the engine relays it. `{}` says that
-there is one, without naming it.
-
-| Name | Type | Required | Description |
-| --- | --- | --- | --- |
-| `id` | `string` | No | The observing worker's own id for the agent (a session id, for example),<br />at most 128 bytes. An empty one counts as none. |
 
 ---
 
@@ -1389,11 +1373,10 @@ What `iii.observe` returns, synchronously.
 
 #### ObserverOptions
 
-The observer itself: its id, policy, metadata and agent.
+The observer itself: its id, policy and metadata.
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
-| `agent` | [`ObserverAgent`](#observeragent) | No | An agent this worker runs is behind the observer. The worker that hosts<br />the function reads it as `obs.agent` and may refuse the observer; an<br />engine older than the mark drops it. |
 | `expires_in_ms` | `number` | No | The observer is disposed this many milliseconds after it is created (`EXPIRED`). Default: never. |
 | `id` | `string` | No | Default: a random UUID, stable across replays. The handle holds it until<br />it is disposed: an `observe` of an id a handle of this client holds<br />throws an ObserveRejection with code `OBSERVER_ID_CONFLICT` and<br />sends nothing. |
 | `max_fires` | `number` | No | The observer is disposed after this many activations (`MAX_FIRES`). Default: unlimited. |

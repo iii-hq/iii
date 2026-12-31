@@ -175,7 +175,6 @@ mod tests {
             max_fires: None,
             expires_in_ms: None,
             max_in_flight: None,
-            agent: None,
         }
     }
 
@@ -319,7 +318,6 @@ mod tests {
                 "namespace": "default",
             })
         );
-        assert_eq!(view.agent, None);
         let listed = engine
             .observers
             .list_infos(&engine, None, &ListObserversInput::default());
@@ -342,15 +340,9 @@ mod tests {
             include_str!("../../../sdk/fixtures/protocol/observe/observeradded.json");
         const REGISTERED: &str =
             include_str!("../../../sdk/fixtures/protocol/observe/functionregistered.json");
-        const ADDED_AGENT: &str =
-            include_str!("../../../sdk/fixtures/protocol/observe/observeradded-agent.json");
         let added: Value = serde_json::from_str(ADDED).unwrap();
-        let added_agent: Value = serde_json::from_str(ADDED_AGENT).unwrap();
         let registered: Value = serde_json::from_str(REGISTERED).unwrap();
-        let mut fixtures = vec![
-            ("observeradded.json", added["observer"].clone()),
-            ("observeradded-agent.json", added_agent["observer"].clone()),
-        ];
+        let mut fixtures = vec![("observeradded.json", added["observer"].clone())];
         for observer in registered["observers"].as_array().unwrap() {
             fixtures.push(("functionregistered.json", observer.clone()));
         }
@@ -377,7 +369,6 @@ mod tests {
                 drain(&mut rx);
                 let mut request = request("obs", capture.clone());
                 request.source.filters = Some(fixture["filters"].clone());
-                request.agent = serde_json::from_value(fixture["agent"].clone()).unwrap();
                 engine.observers.observe(&engine, &observing, request).await;
                 let view = drain(&mut rx)
                     .into_iter()
@@ -390,7 +381,6 @@ mod tests {
                 let what = format!("{file} [{kind}]: engine {sent} vs fixture {fixture}");
                 assert_eq!(sent["fires_on"], fixture["fires_on"], "{what}");
                 assert_eq!(sent["capture"], fixture["capture"], "{what}");
-                assert_eq!(sent["agent"], fixture["agent"], "{what}");
                 let mut expected = keys(&fixture);
                 if kind == "rc host" && CaptureSet::from_list(&capture).legacy_on().is_some() {
                     expected.push("on".to_string());

@@ -31,8 +31,7 @@ use crate::{
     iii::{IIIClient, IIIInner},
     observer_set::ObserverSet,
     protocol::{
-        Capture, ErrorBody, InvocationStatus, Message, ObserverAgent, ObserverView,
-        ObservingWorker, observe_codes,
+        Capture, ErrorBody, InvocationStatus, Message, ObserverView, ObservingWorker, observe_codes,
     },
     reporter::CaptureMask,
     types::TracePayloads,
@@ -127,17 +126,17 @@ pub(crate) fn capture_mask(capture: &[Capture]) -> CaptureMask {
 }
 
 /// One observer of a function this worker hosts, as its host sees it: its
-/// id, args, filters, target and capture, the worker that observes and the
-/// agent behind it. Never its metadata or policy.
+/// id, args, filters, target and capture, and the worker that observes. Never
+/// its metadata or policy.
 ///
 /// Cheap to clone (an `Arc`), so hooks take it by value and a worker keeps it
 /// in its own index. Two `Observer`s are equal when their ids are.
 ///
-/// The engine may announce an observer again with the same args and agent,
-/// from the same worker (its name and namespace), and other filters, target,
-/// capture or `worker_id`: it stays the same observer and no hook runs.
-/// Handles given out earlier keep the view they were made with, and
-/// [`IIIClient::observers`] returns the announced one.
+/// The engine may announce an observer again with the same args, from the same
+/// worker (its name and namespace), and other filters, target, capture or
+/// `worker_id`: it stays the same observer and no hook runs. Handles given out
+/// earlier keep the view they were made with, and [`IIIClient::observers`]
+/// returns the announced one.
 #[derive(Clone)]
 pub struct Observer {
     inner: Arc<ObserverInner>,
@@ -151,9 +150,9 @@ enum Acceptance {
     Refused(ErrorBody),
 }
 
-/// What the engine announced for an observer. A replay that keeps its args,
-/// its agent and its worker's name and namespace, and changes anything else,
-/// gets a new one, with the same [`ObserverState`].
+/// What the engine announced for an observer. A replay that keeps its args and
+/// its worker's name and namespace, and changes anything else, gets a new one,
+/// with the same [`ObserverState`].
 struct ObserverInner {
     view: ObserverView,
     filter: Filter,
@@ -324,13 +323,6 @@ impl Observer {
     /// `None` from an engine that cannot say.
     pub fn worker(&self) -> Option<&ObservingWorker> {
         self.inner.view.worker.as_ref()
-    }
-
-    /// The agent behind the observer, as the observing worker declares it.
-    /// `None` when it declares none, which does not mean that a person
-    /// observes.
-    pub fn agent(&self) -> Option<&ObserverAgent> {
-        self.inner.view.agent.as_ref()
     }
 
     /// What deliveries ship to the target.
@@ -1398,8 +1390,8 @@ async fn run_hooks(
                     remove_member(&iii, &entry, &mut members, &id).await;
                 }
                 for view in fresh {
-                    // changed args, agent or worker: removed, then added as a
-                    // new observer
+                    // changed args or worker: removed, then added as a new
+                    // observer
                     if members.contains_key(&view.id) {
                         remove_member(&iii, &entry, &mut members, &view.id).await;
                     }
@@ -1431,8 +1423,8 @@ async fn run_hooks(
                     rev,
                     Replay::Added,
                 ) {
-                    // New, with changed args, agent or worker, or rejected
-                    // earlier: a fresh observer.
+                    // New, with changed args or worker, or rejected earlier: a
+                    // fresh observer.
                     if members.contains_key(&observer.id) {
                         remove_member(&iii, &entry, &mut members, &observer.id).await;
                     }

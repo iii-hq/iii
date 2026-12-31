@@ -129,21 +129,6 @@ where
     Option::<T>::deserialize(deserializer).map(Option::unwrap_or_default)
 }
 
-/// Reads `observe.agent`: `null` is absent, an empty `id` is no `id`, and a
-/// value that is not an object fails (serde also reads a struct from an array).
-fn deserialize_agent<'de, D>(deserializer: D) -> Result<Option<ObserverAgent>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let Some(agent) = Option::<serde_json::Map<String, Value>>::deserialize(deserializer)? else {
-        return Ok(None);
-    };
-    let mut agent: ObserverAgent =
-        serde_json::from_value(Value::Object(agent)).map_err(serde::de::Error::custom)?;
-    agent.id = agent.id.filter(|id| !id.is_empty());
-    Ok(Some(agent))
-}
-
 /// Deserialize a present field as `Some(value)` even when the value is `null`.
 /// Pair with `#[serde(default)]` so an absent field still reads as `None`.
 fn deserialize_present<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
@@ -492,15 +477,6 @@ pub enum Message {
         expires_in_ms: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_in_flight: Option<u32>,
-        /// An agent is behind the observer: declared by the observing
-        /// worker, relayed to the function's host. Absent when it declares
-        /// none.
-        #[serde(
-            default,
-            deserialize_with = "deserialize_agent",
-            skip_serializing_if = "Option::is_none"
-        )]
-        agent: Option<ObserverAgent>,
     },
     /// Observing worker → engine: dispose an observer it owns.
     Unobserve {
@@ -919,17 +895,6 @@ pub struct ObservingWorker {
     pub namespace: String,
 }
 
-/// The agent behind an observer, as the observing worker (the one that runs
-/// the agent) declares it. The engine relays it and checks nothing but the
-/// length of `id`. Its absence does not mean that a person observes.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct ObserverAgent {
-    /// The observing worker's own id for the agent (a session id, for
-    /// example), at most 128 bytes. An empty one counts as none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
-}
-
 /// An observer as its function's host sees it (`functionregistered`,
 /// `observeradded`): never its metadata or policy. The engine always sends
 /// `capture` resolved, so the default here only matters when decoding a
@@ -960,9 +925,6 @@ pub struct ObserverView {
     /// which cannot say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker: Option<ObservingWorker>,
-    /// The agent behind the observer, when its observing worker declares one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent: Option<ObserverAgent>,
 }
 
 /// Who made an invocation (README §4.3). Every field is optional on the wire:
@@ -3622,7 +3584,6 @@ mod tests {
             fires_on: vec!["error".to_string()],
             on: None,
             worker: None,
-            agent: None,
         };
         let wire = serde_json::to_value(&view).unwrap();
         assert_eq!(wire["fires_on"], json!(["error"]), "{wire}");

@@ -203,12 +203,8 @@ const OPTIONAL: &[(&str, &str)] = &[
     ("observe", "/max_fires"),
     ("observe", "/expires_in_ms"),
     ("observe", "/max_in_flight"),
-    ("observe-agent", "/agent"),
-    ("observe-agent", "/agent/id"),
     ("observeradded", "/observer/worker"),
     ("observeradded", "/observer/worker/worker_name"),
-    ("observeradded-agent", "/observer/agent"),
-    ("observeradded-agent", "/observer/agent/id"),
     ("observerack", "/namespace"),
     ("observerack-error", "/error"),
     ("invocationsobserved", "/items/0/namespace"),
@@ -330,20 +326,10 @@ fn fixtures_carry_the_documented_variants() {
     assert!(source.args.is_none() && source.filters.is_none() && source.capture.is_none());
     assert!(metadata.is_none());
 
-    // An agent's observer, and the same one as its function's host sees it.
-    let Message::Observe { id, agent, .. } = message("observe-agent") else {
-        panic!("observe-agent");
-    };
-    let Message::ObserverAdded { observer, .. } = message("observeradded-agent") else {
-        panic!("observeradded-agent");
-    };
-    assert!(agent.as_ref().is_some_and(|agent| agent.id.is_some()));
-    assert_eq!((observer.id, observer.agent), (id, agent));
-    assert!(observer.worker.is_some());
     let Message::ObserverAdded { observer, .. } = message("observeradded") else {
         panic!("observeradded");
     };
-    assert!(observer.worker.is_some() && observer.agent.is_none());
+    assert!(observer.worker.is_some());
 
     let Message::ObserveResult {
         state,

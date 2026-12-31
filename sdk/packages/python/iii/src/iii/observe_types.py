@@ -54,19 +54,6 @@ class ObservingWorker(_ObservingWorkerRequired, total=False):
     worker_name: str
 
 
-class ObserverAgent(TypedDict, total=False):
-    """The agent behind an observer, as the observing worker (the one that
-    runs the agent) declares it; the engine relays it. ``{}`` says
-    that there is one, without naming it.
-
-    Attributes:
-        id: The observing worker's own id for the agent (a session id, for
-            example), at most 128 bytes. An empty one counts as none.
-    """
-
-    id: str
-
-
 class ObserveReason(TypedDict):
     """A state reason or an error: a machine-readable code and a message."""
 
@@ -142,7 +129,7 @@ class ObserveSource(_ObserveSourceRequired, total=False):
 
 
 class ObserverOptions(TypedDict, total=False):
-    """The observer itself: its id, policy, metadata and agent (the third argument of ``iii.observe``).
+    """The observer itself: its id, policy and metadata (the third argument of ``iii.observe``).
 
     Attributes:
         id: Default: a random UUID, stable across replays.
@@ -150,9 +137,6 @@ class ObserverOptions(TypedDict, total=False):
         expires_in_ms: Disposed after this long.
         max_in_flight: Activations running at once (the engine queues the rest).
         metadata: Delivered as the metadata sidecar of every activation.
-        agent: An agent this worker runs is behind the observer. The worker
-            that hosts the function reads it as ``obs.agent`` and may refuse
-            the observer; an engine older than the mark drops it.
     """
 
     id: str
@@ -160,7 +144,6 @@ class ObserverOptions(TypedDict, total=False):
     expires_in_ms: int
     max_in_flight: int
     metadata: dict[str, Any]
-    agent: ObserverAgent
 
 
 InputT = TypeVar("InputT")

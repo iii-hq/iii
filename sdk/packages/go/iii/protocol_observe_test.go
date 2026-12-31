@@ -251,20 +251,6 @@ func TestObserveFixturesBuiltBySDK(t *testing.T) {
 		}
 		assertJSONEqual(t, "observe-on-error.json", h.frame, observeFixture(t, "observe-on-error.json"))
 	})
-	t.Run("observe-agent.json", func(t *testing.T) {
-		h, err := c.Observe(Source{
-			FunctionID: "orders::create",
-			Capture:    []Capture{CaptureOutput},
-		}, "harness::deliver", ObserverOptions{
-			ID:       "7a3e9c1d-5b2f-4d8a-9c6e-0f1b2d3a4c5e",
-			Metadata: json.RawMessage(`{"session_id":"s_01hzx4"}`),
-			Agent:    &ObserverAgent{ID: "s_01hzx4"},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		assertJSONEqual(t, "observe-agent.json", h.frame, observeFixture(t, "observe-agent.json"))
-	})
 	t.Run("capture: [] is sent", func(t *testing.T) {
 		h, err := c.Observe(Source{FunctionID: "a::b", Capture: []Capture{}}, "c::d")
 		if err != nil {
@@ -518,11 +504,11 @@ func TestObserveFixturesLenientDecode(t *testing.T) {
 		t.Error("a present non-object filters must be INVALID_FILTER")
 	}
 
-	// an older engine sends neither worker nor agent, null reads as absent, an empty agent
-	// is one, and fields this SDK does not know are ignored
+	// an older engine sends no worker, null reads as absent, and fields this SDK does not
+	// know are ignored
 	dec, err = UnmarshalMessage([]byte(`{"type":"functionregistered","id":"f","namespace":"default","revision":3,"local_dispatch":true,"observers":[
-		{"id":"o1","target":"t::x"},{"id":"o2","target":"t::x","worker":null,"agent":null},
-		{"id":"o3","target":"t::x","later":1,"worker":{"worker_id":"w-1","namespace":"batch","later":1},"agent":{"later":1}}]}`))
+		{"id":"o1","target":"t::x"},{"id":"o2","target":"t::x","worker":null},
+		{"id":"o3","target":"t::x","later":1,"worker":{"worker_id":"w-1","namespace":"batch","later":1}}]}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -531,12 +517,11 @@ func TestObserveFixturesLenientDecode(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if i < 2 && (obs.Worker != nil || obs.Agent != nil) {
-			t.Errorf("%s: worker %+v agent %+v, want neither", obs.ID, obs.Worker, obs.Agent)
+		if i < 2 && obs.Worker != nil {
+			t.Errorf("%s: worker %+v, want none", obs.ID, obs.Worker)
 		}
-		if i == 2 && (obs.Worker == nil || *obs.Worker != (ObservingWorker{WorkerID: "w-1", Namespace: "batch"}) ||
-			obs.Agent == nil || *obs.Agent != (ObserverAgent{})) {
-			t.Errorf("%s: worker %+v agent %+v", obs.ID, obs.Worker, obs.Agent)
+		if i == 2 && (obs.Worker == nil || *obs.Worker != (ObservingWorker{WorkerID: "w-1", Namespace: "batch"})) {
+			t.Errorf("%s: worker %+v", obs.ID, obs.Worker)
 		}
 	}
 

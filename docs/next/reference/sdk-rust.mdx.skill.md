@@ -703,9 +703,6 @@ observe_with(source: impl Into<Source>, target: impl Into<Target>, options: Obse
 <ParamField body="options" type="ObserverOptions" required>
 
   <Expandable title="`ObserverOptions` fields">
-    <ParamField body="agent" type="fn(agent: ObserverAgent) -> Self" required>
-      Says that an agent this worker runs is behind the observer. The worker that hosts the function reads it as `Observer::agent` and may refuse the observer; an engine older than the mark drops it.
-    </ParamField>
     <ParamField body="expires_in" type="fn(expires_in: Duration) -> Self" required>
       Dispose of the observer after this long.
     </ParamField>
@@ -1590,22 +1587,21 @@ dyn-compatible; pass a concrete hook to `IIIClient::on_observer_removed`.
 #### Observer
 
 One observer of a function this worker hosts, as its host sees it: its
-id, args, filters, target and capture, the worker that observes and the
-agent behind it. Never its metadata or policy.
+id, args, filters, target and capture, and the worker that observes. Never
+its metadata or policy.
 
 Cheap to clone (an `Arc`), so hooks take it by value and a worker keeps it
 in its own index. Two `Observer`s are equal when their ids are.
 
-The engine may announce an observer again with the same args and agent,
-from the same worker (its name and namespace), and other filters, target,
-capture or `worker_id`: it stays the same observer and no hook runs.
-Handles given out earlier keep the view they were made with, and
-`IIIClient::observers` returns the announced one.
+The engine may announce an observer again with the same args, from the same
+worker (its name and namespace), and other filters, target, capture or
+`worker_id`: it stays the same observer and no hook runs. Handles given out
+earlier keep the view they were made with, and `IIIClient::observers`
+returns the announced one.
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
 | `accepted` | async fn() -&gt; Result&lt;(), [`Error`](#error)&gt; | Yes | Resolves once the SDK has acked the observer, which makes it active: a call made after this resolves reaches an active observer, since the engine handles a connection's frames in order. A provider sends an observer its initial state this way: a call through it (`CallRequest::observer`), which runs its target alone with the payload as given. Fails with the rejection's code when the observer is rejected first. |
-| `agent` | fn() -&gt; Option&lt;&[`ObserverAgent`](#observeragent)&gt; | Yes | The agent behind the observer, as the observing worker declares it. `None` when it declares none, which does not mean that a person observes. |
 | `args` | fn() -&gt; Result&lt;T, [`ObserveRejection`](#observerejection)&gt; | Yes | The observer's args as `T`. The engine validated them against the function's `args_format`; a mismatch with `T` is `INVALID_ARGS`. |
 | `args_value` | `fn() -> &Value` | Yes | The observer's args as JSON (`{}` when it has none). |
 | `capture` | fn() -&gt; &[[`Capture`](#capture)] | Yes | What deliveries ship to the target. |
@@ -1703,11 +1699,10 @@ connection is up and is replayed with the same id after a reconnect.
 
 #### ObserverOptions
 
-The observer itself: its id, policy, metadata sidecar and agent.
+The observer itself: its id, policy and metadata sidecar.
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
-| `agent` | fn(agent: [`ObserverAgent`](#observeragent)) -&gt; Self | Yes | Says that an agent this worker runs is behind the observer. The worker that hosts the function reads it as `Observer::agent` and may refuse the observer; an engine older than the mark drops it. |
 | `expires_in` | `fn(expires_in: Duration) -> Self` | Yes | Dispose of the observer after this long. |
 | `id` | `fn(id: impl Into<String>) -> Self` | Yes | The observer's id. Default: a random UUID v4, kept across replays. |
 | `max_fires` | `fn(max_fires: u64) -> Self` | Yes | Dispose of the observer after this many activations. |
@@ -1775,7 +1770,7 @@ The right side of an observer: a registered function.
 
 ### iii_sdk::protocol
 
-[`Activation`](#activation) · [`CallAction`](#callaction) · [`Caller`](#caller) · [`CallRequest`](#callrequest) · [`CallRequestWithMetadata`](#callrequestwithmetadata) · [`Capture`](#capture) · [`Dispatch`](#dispatch) · [`DroppedReportStats`](#droppedreportstats) · [`ErrorBody`](#errorbody) · [`FunctionMessage`](#functionmessage) · [`InvocationStatus`](#invocationstatus) · [`LocalFunctionStats`](#localfunctionstats) · [`Message`](#message) · [`ObservedItem`](#observeditem) · [`ObserverAgent`](#observeragent) · [`ObserverState`](#observerstate) · [`ObserverView`](#observerview) · [`ObserveSource`](#observesource) · [`ObserveTarget`](#observetarget) · [`ObservingWorker`](#observingworker) · [`ParentCaller`](#parentcaller) · [`RegisterFunctionMessage`](#registerfunctionmessage)
+[`Activation`](#activation) · [`CallAction`](#callaction) · [`Caller`](#caller) · [`CallRequest`](#callrequest) · [`CallRequestWithMetadata`](#callrequestwithmetadata) · [`Capture`](#capture) · [`Dispatch`](#dispatch) · [`DroppedReportStats`](#droppedreportstats) · [`ErrorBody`](#errorbody) · [`FunctionMessage`](#functionmessage) · [`InvocationStatus`](#invocationstatus) · [`LocalFunctionStats`](#localfunctionstats) · [`Message`](#message) · [`ObservedItem`](#observeditem) · [`ObserverState`](#observerstate) · [`ObserverView`](#observerview) · [`ObserveSource`](#observesource) · [`ObserveTarget`](#observetarget) · [`ObservingWorker`](#observingworker) · [`ParentCaller`](#parentcaller) · [`RegisterFunctionMessage`](#registerfunctionmessage)
 
 #### Activation
 
@@ -1992,7 +1987,7 @@ Per-function counts in `localinvocationstats`.
 | `Reattach` | `{ previous_worker_id: String, reattach_token: Option<String> }` | Yes | Sent to the engine as the first message of a reconnect, before the<br />registration replay: `previous_worker_id` and `reattach_token` are<br />the values the engine assigned via `WorkerRegistered` on the previous<br />connection. The engine retires that connection so the replay lands on<br />a clean slate; the token is required because worker ids alone are<br />publicly discoverable. |
 | `WorkerRegistered` | `{ worker_id: String, reattach_token: Option<String>, features: Vec<String> }` | Yes | - |
 | `RegistrationRejected` | `{ code: String, namespace: String, worker_name: Option<String>, function_id: Option<String>, owner_worker_id: String }` | Yes | Pushed by the engine when it refuses a registration.<br />`WORKER_NAMESPACE_CONFLICT` is fatal (the engine closes the connection;<br />the SDK stops and does not reconnect). A rejection that names a<br />`function_id` (`FUNCTION_NAMESPACE_CONFLICT`,<br />`observe_codes::INVALID_ARGS_FORMAT`, `observe_codes::UNSUPPORTED`)<br />refuses that one function and keeps the connection open. |
-| `Observe` | \{ id: String, source: Box&lt;[`ObserveSource`](#observesource)&gt;, target: [`ObserveTarget`](#observetarget), metadata: Option&lt;Value&gt;, max_fires: Option&lt;u64&gt;, expires_in_ms: Option&lt;u64&gt;, max_in_flight: Option&lt;u32&gt;, agent: Option&lt;[`ObserverAgent`](#observeragent)&gt; \} | Yes | Observing worker → engine: create, or idempotently replay, an observer<br />owned by this connection. |
+| `Observe` | \{ id: String, source: Box&lt;[`ObserveSource`](#observesource)&gt;, target: [`ObserveTarget`](#observetarget), metadata: Option&lt;Value&gt;, max_fires: Option&lt;u64&gt;, expires_in_ms: Option&lt;u64&gt;, max_in_flight: Option&lt;u32&gt; \} | Yes | Observing worker → engine: create, or idempotently replay, an observer<br />owned by this connection. |
 | `Unobserve` | `{ id: String }` | Yes | Observing worker → engine: dispose an observer this connection owns. |
 | `ObserveResult` | \{ id: String, state: [`ObserverState`](#observerstate), error: Option&lt;[`ErrorBody`](#errorbody)&gt;, warnings: Vec&lt;String&gt; \} | Yes | Engine → observing worker: the reply to `observe` (also on replay). |
 | `ObserverStateChanged` | \{ id: String, state: [`ObserverState`](#observerstate), reason: Option&lt;[`ErrorBody`](#errorbody)&gt;, fires: u64 \} | Yes | Engine → observing worker: every lifecycle transition. |
@@ -2034,18 +2029,6 @@ iii's delivery selected for it.
 
 ---
 
-#### ObserverAgent
-
-The agent behind an observer, as the observing worker (the one that runs
-the agent) declares it; the engine relays it.
-`ObserverAgent::default()` says that there is one, without naming it.
-
-| Name | Type | Required | Description |
-| --- | --- | --- | --- |
-| `id` | `Option<String>` | No | The observing worker's own id for the agent (a session id, for<br />example), at most 128 bytes. An empty one counts as none. |
-
----
-
 #### ObserverState
 
 Observer lifecycle states.
@@ -2077,7 +2060,6 @@ An observer as its function's host sees it (`functionregistered`,
 | `fires_on` | Option&lt;Vec&lt;[`InvocationStatus`](#invocationstatus)&gt;&gt; | No | The outcomes that fire it, from an engine with<br />`FEATURE_OBSERVE_CAPTURE`; absent from an older engine, whose<br />observers fire as their legacy `on` says. |
 | `on` | `Option<Value>` | No | The legacy `on` of an engine without `FEATURE_OBSERVE_CAPTURE`<br />(absent: success; `error`; `complete`). Read only when `fires_on` is<br />absent; deprecated. |
 | `worker` | Option&lt;[`ObservingWorker`](#observingworker)&gt; | No | Who observes; absent from an older engine, which cannot say. |
-| `agent` | Option&lt;[`ObserverAgent`](#observeragent)&gt; | No | The agent behind the observer, when its observing worker declares one. |
 | `fires_on` | `fn(success: bool) -> bool` | Yes | Whether a call that ended in success (or not) fires this observer: from `fires_on`, or else from the legacy `on`, never from `capture`. |
 
 ---

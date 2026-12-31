@@ -4507,8 +4507,7 @@ class III:
                 ``{"function_id": ..., "namespace": ...}``. Register it first;
                 until then the observer stays ``pending``.
             options: ``id``, ``max_fires``, ``expires_in_ms``,
-                ``max_in_flight``, ``metadata`` (the activation's metadata sidecar),
-                ``agent`` (an agent is behind the observer).
+                ``max_in_flight``, ``metadata`` (the activation's metadata sidecar).
 
         Raises:
             ObserveRejection: ``INVALID_ARGS``: the source sends ``on`` or ``deliver``,

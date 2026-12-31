@@ -178,19 +178,6 @@ def test_replays_with_the_same_id_after_a_reconnect_and_a_disposed_observer_is_n
     assert raised.value.code == "UNOBSERVED"
 
 
-def test_the_agent_of_an_observer_is_sent_and_sent_again_with_its_replay(engine: FakeEngine, connect: Any) -> None:
-    client = connect(engine)
-    agents: list[dict[str, Any] | None] = [{"id": "session-1"}, {}, None]
-    for agent in agents:
-        client.observe("f::a", "t::a", {} if agent is None else {"agent": agent})
-    engine.wait_for(lambda: len(engine.frames_of("observe")) == 3, what="the observers")
-    assert [f.get("agent") for f in engine.frames_of("observe")] == agents
-    engine.drop()
-    wait_until(lambda: len(engine.connections) == 2, what="the reconnect")
-    engine.wait_for(lambda: len(engine.frames_of("observe", 1)) == 3, what="the replays")
-    assert [f.get("agent") for f in engine.frames_of("observe", 1)] == agents
-
-
 def test_queues_the_unobserve_of_an_observer_disposed_while_disconnected(engine: FakeEngine, connect: Any) -> None:
     client = connect(engine)
     handle = client.observe({"function_id": "f::a"}, "t::a")

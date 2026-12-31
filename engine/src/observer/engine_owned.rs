@@ -174,7 +174,6 @@ impl ObserverRegistry {
                 max_fires: None,
                 expires_in_ms: None,
                 max_in_flight: default_max_in_flight,
-                agent: None,
             };
             if existing.spec_matches(&spec) && existing.state() != ObserverState::Error {
                 return Ok(());
@@ -207,7 +206,6 @@ impl ObserverRegistry {
                 max_queue,
             },
             warnings: Vec::new(),
-            agent: None,
             observing: Observing {
                 connection: ENGINE_CONNECTION,
                 worker_name: Some(engine_names().0.clone()),

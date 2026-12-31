@@ -211,28 +211,6 @@ func TestObserveReplayedAfterReconnectUntilDisposed(t *testing.T) {
 	}
 }
 
-// The agent behind an observer goes out with it, named or not, and again with its replay.
-func TestTheAgentOfAnObserverIsSentAndReplayed(t *testing.T) {
-	fe := newFakeEngine(t)
-	c := fe.client()
-	for _, agent := range []*ObserverAgent{{ID: "session-1"}, {}, nil} {
-		h, err := c.Observe(Source{FunctionID: "orders::create"}, "audit::log", ObserverOptions{Agent: agent})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() {
-			for i, msg := range observeFrames(fe, h.ID()) {
-				if (msg.Agent == nil) != (agent == nil) || agent != nil && *msg.Agent != *agent {
-					t.Errorf("frame %d: agent %+v, want %+v", i, msg.Agent, agent)
-				}
-			}
-		}()
-	}
-	fe.waitFrames(MsgObserve, 3, nil)
-	fe.reconnect(c)
-	fe.waitFrames(MsgObserve, 6, nil)
-}
-
 // An observer disposed while disconnected is unobserved on the next connection (a
 // Reattach would otherwise keep it alive), unless that engine lacks observe.v1.
 func TestObserveDisposedWhileDisconnectedQueuesUnobserve(t *testing.T) {

@@ -48,7 +48,6 @@ from .observe_types import (
     MatchHook,
     MatchKeys,
     MatchPredicate,
-    ObserverAgent,
     ObservingWorker,
     RemovedHook,
 )
@@ -191,7 +190,7 @@ def _same_worker(a: Mapping[str, object] | None, b: Mapping[str, object] | None)
     older engine does not say who observes, and then nothing is compared."""
     if a is None or b is None:
         return True
-    return a.get("worker_name") == b.get("worker_name") and a["namespace"] == b["namespace"]
+    return a.get("worker_name") == b.get("worker_name") and a.get("namespace") == b.get("namespace")
 
 
 def _same_view(obs: Observer, info: ObserverInfoWire) -> bool:
@@ -264,8 +263,8 @@ def as_call(function_id: str, call: CallLike) -> Call[Any, Any]:
 class Observer:
     """An observer as the worker that hosts its function sees it
     (``on_observer_added``, ``observers()``, a deliver hook's ``observers``):
-    what was asked for, the worker that observes and the agent behind it.
-    Never the observer's metadata or its policy.
+    what was asked for and the worker that observes. Never the observer's
+    metadata or its policy.
 
     The object stays the same for the observer's whole lifetime, so a worker
     keeps it in its own index (route table, consumers, ...).
@@ -282,9 +281,6 @@ class Observer:
         worker: The worker that observes (:class:`ObservingWorker`):
             ``worker_id`` is stamped by the engine, ``worker_name`` is what
             that worker calls itself. ``None`` from an engine that cannot say.
-        agent: The agent behind the observer (:class:`ObserverAgent`), as the
-            observing worker declares it. ``None`` when it declares none,
-            which does not mean that a person observes.
     """
 
     def __init__(self, owner: FunctionObservers, info: ObserverInfoWire, filter_: CompiledFilter, revision: int):
@@ -296,7 +292,6 @@ class Observer:
         self.target: str = info.target
         self.capture: list[str] = list(info.capture)
         self.worker: ObservingWorker | None = cast("ObservingWorker | None", info.worker)
-        self.agent: ObserverAgent | None = cast("ObserverAgent | None", info.agent)
         #: The outcomes that fire it, read once from the view (``fires_on``, or the legacy ``on``).
         self._fires_on_success, self._fires_on_error = info.firing()
         #: The outcomes the engine named in the view (``None`` from an engine
@@ -458,7 +453,6 @@ class Observer:
             "capture": self.capture,
             **({} if self.fires_on is None else {"fires_on": self.fires_on}),
             **({} if self.worker is None else {"worker": self.worker}),
-            **({} if self.agent is None else {"agent": self.agent}),
         }
 
     def __repr__(self) -> str:
@@ -783,8 +777,8 @@ class FunctionObservers:
             if held is not None:
                 if self._reack(held, info, revision, namespace, listed=False):
                     return
-                # Other args, another agent, another worker, or rejected late: a fresh
-                # observer, after the one held is removed.
+                # Other args, another worker, or rejected late: a fresh observer,
+                # after the one held is removed.
                 await self._remove(info.id)
             await self._add(info, revision, namespace, releases)
 
@@ -916,24 +910,22 @@ class FunctionObservers:
             if held is not None:
                 if self._reack(held, info, revision, namespace, listed=True):
                     continue
-                # Other args, another agent or another worker: removed, then
-                # added as a new observer.
+                # Other args or another worker: removed, then added as a new observer.
                 await self._remove(info.id)
             await self._add(info, revision, namespace, releases)
 
     def _reack(self, obs: Observer, info: ObserverInfoWire, revision: int, namespace: str, *, listed: bool) -> bool:
         """Acks again, at ``revision`` and without running any hook, an
         observer this SDK holds that the engine announced again (decisions 44
-        and 64): one with the same args, agent and worker (its name and
-        namespace), served from now on with the filters, target, capture and
-        ``worker_id`` it was announced with (filed under its keys again when
-        they changed), or, when ``listed`` by ``functionregistered``, one
-        rejected late, whose rejection is sent again. ``False`` for an
-        observer to add as a new one after removing the one held: other args,
-        another agent, another worker, a late rejection announced by
-        ``observeradded``, or a view this SDK cannot serve (filters that do
-        not compile, keys that raise)."""
-        same = _same_json(obs.args, info.args) and obs.agent == info.agent and _same_worker(obs.worker, info.worker)
+        and 64): one with the same args and worker (its name and namespace),
+        served from now on with the filters, target, capture and ``worker_id``
+        it was announced with (filed under its keys again when they changed),
+        or, when ``listed`` by ``functionregistered``, one rejected late, whose
+        rejection is sent again. ``False`` for an observer to add as a new one
+        after removing the one held: other args, another worker, a late
+        rejection announced by ``observeradded``, or a view this SDK cannot
+        serve (filters that do not compile, keys that raise)."""
+        same = _same_json(obs.args, info.args) and _same_worker(obs.worker, info.worker)
         changed = same and not _same_view(obs, info)
         # Prepared outside the lock: key functions are the worker's code.
         view = self._prepare_view(obs, info) if changed else None

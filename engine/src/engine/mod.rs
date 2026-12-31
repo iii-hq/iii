@@ -4824,7 +4824,6 @@ impl Engine {
                 max_fires,
                 expires_in_ms,
                 max_in_flight,
-                agent,
             } => {
                 tracing::debug!(
                     worker_id = %worker.id,
@@ -4845,7 +4844,6 @@ impl Engine {
                             max_fires: *max_fires,
                             expires_in_ms: *expires_in_ms,
                             max_in_flight: *max_in_flight,
-                            agent: agent.clone(),
                         },
                     )
                     .await;
