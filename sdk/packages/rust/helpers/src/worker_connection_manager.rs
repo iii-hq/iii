@@ -25,6 +25,21 @@ pub struct AuthInput {
 ///
 /// Controls which functions the authenticated worker can invoke and what
 /// context is forwarded to the middleware.
+///
+/// Name the fields you set and take the rest from [`Default`], so that a field
+/// added later does not break the literal:
+///
+/// ```rust
+/// use iii_helpers::worker_connection_manager::AuthResult;
+/// use serde_json::json;
+///
+/// let result = AuthResult {
+///     allow_function_registration: false,
+///     context: json!({ "tenant": "acme" }),
+///     ..Default::default()
+/// };
+/// assert!(result.allowed_functions.is_empty());
+/// ```
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct AuthResult {
     /// Grants scoped to one namespace each: `{ "orders": ["svc::*"] }`. A value
@@ -56,6 +71,18 @@ pub struct AuthResult {
     /// Optional prefix applied to all function IDs registered by this worker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub function_registration_prefix: Option<String>,
+}
+
+impl Default for AuthResult {
+    /// What an auth function that returns `{}` says. It is not a denial: it
+    /// admits the worker with the listener's `expose_functions` and the
+    /// engine's infrastructure functions, and lets it register functions in
+    /// any namespace. To refuse a worker, return an error from the auth
+    /// function.
+    fn default() -> Self {
+        // From the serde defaults, so the two cannot differ.
+        serde_json::from_value(default_context()).expect("every AuthResult field has a default")
+    }
 }
 
 fn default_true() -> bool {
@@ -143,6 +170,10 @@ mod tests {
         assert!(result.allow_function_registration);
         assert_eq!(result.context, Value::Object(Default::default()));
         assert_eq!(result.function_registration_prefix, None);
+        assert_eq!(
+            serde_json::to_value(AuthResult::default()).unwrap(),
+            serde_json::to_value(result).unwrap()
+        );
     }
 
     #[test]
