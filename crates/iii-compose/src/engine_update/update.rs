@@ -47,7 +47,7 @@ pub(crate) struct Accepted {
     /// never verified.
     incompatible: BTreeMap<String, (Option<String>, String)>,
     supervision: record::Supervision,
-    _mutations: Vec<tokio::sync::OwnedMutexGuard<()>>,
+    _mutations: Vec<crate::daemon::MutationGuard>,
 }
 
 impl Drop for Accepted {
