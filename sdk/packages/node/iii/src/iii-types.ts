@@ -87,17 +87,18 @@ export type FiresWire = OpenEnum<'success' | 'error'>
 export type ObserverStateWire = OpenEnum<'pending' | 'active' | 'suspended' | 'error' | 'disposed'>
 
 /**
- * Who started an invocation. Engine → worker: `worker_id` / `worker_name`
- * are stamped by the engine from the calling connection. Worker → engine:
+ * Who started an invocation. Engine → worker: `worker_id` / `worker_name` /
+ * `context` are stamped by the engine from the calling connection. Worker → engine:
  * the SDK sends `function_id`, `invocation_id` and `parent` (the caller of the
  * handler the call was made from, one level only).
  */
 export type CallerWire = {
   worker_id?: string
   worker_name?: string
+  context?: Record<string, unknown>
   function_id?: string
   invocation_id?: string
-  parent?: Omit<CallerWire, 'parent'>
+  parent?: Omit<CallerWire, 'parent' | 'context'>
 }
 
 /** `InvokeFunction.activation`: present on every activation of an observer's target. */

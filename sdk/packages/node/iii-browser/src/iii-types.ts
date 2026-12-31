@@ -84,17 +84,18 @@ export type FiresWire = OpenEnum<'success' | 'error'>
 export type ObserverStateWire = OpenEnum<'pending' | 'active' | 'suspended' | 'error' | 'disposed'>
 
 /**
- * Who started an invocation. Engine → worker: `worker_id` / `worker_name`
- * are stamped by the engine from the calling connection. Worker → engine:
+ * Who started an invocation. Engine → worker: `worker_id` / `worker_name` /
+ * `context` are stamped by the engine from the calling connection. Worker → engine:
  * the SDK sends `function_id`, `invocation_id` and `parent` (the caller of the
  * handler the call was made from, one level only).
  */
 export type CallerWire = {
   worker_id?: string
   worker_name?: string
+  context?: Record<string, unknown>
   function_id?: string
   invocation_id?: string
-  parent?: Omit<CallerWire, 'parent'>
+  parent?: Omit<CallerWire, 'parent' | 'context'>
 }
 
 /** `InvokeFunction.activation`: present on every activation of an observer's target. */
@@ -409,6 +410,14 @@ export type AuthResult = {
   allow_function_registration?: boolean
   /** Arbitrary context forwarded to the middleware function on every invocation. Defaults to `{}` if omitted. */
   context?: Record<string, unknown>
+  /**
+   * What the functions this worker calls see of it, as `caller.context`, for
+   * example `{ session_id: 's-1' }`. The engine stamps it on each call; a
+   * worker cannot set it itself. Every function called and every observer that
+   * captures the caller can read it: put ids in it, never secrets. At most
+   * 4096 bytes as JSON.
+   */
+  caller_context?: Record<string, unknown>
   /** Optional prefix applied to all function IDs registered by this worker. */
   function_registration_prefix?: string
 }

@@ -825,6 +825,38 @@ async fn only_the_same_principal_replaces_a_worker() {
     }
 }
 
+/// Two chats of one user are two principals: what `caller_context` says tells them apart. So one
+/// takes over the other's worker no more than a stranger does.
+#[tokio::test]
+async fn another_client_of_the_same_user_replaces_no_worker() {
+    let rbac = json!({ "auth_function_id": "test::auth", "expose_functions": ["match(\"*\")"] });
+    let t = spawn_engine_with(ObserversConfig::default(), Some(rbac)).await;
+    let trusted = unrestricted_listener(&t).await;
+    in_process(&t.engine, "test::auth", |input| {
+        let query = &input["query_params"];
+        json!({
+            "context": { "user": query["user"] },
+            "caller_context": { "chat": query["chat"] },
+        })
+    });
+    let mut supervisor = Client::connect(trusted, "supervisor", true).await;
+    let one = connect_query(&t, "svc", true, "user=alice&chat=1").await;
+    assert!(eventually(|| holds_name(&t, &one)).await);
+
+    let id = opened(&mut supervisor, "svc").await;
+    let other = Client::open_query(t.port, "svc", "user=alice&chat=2").await;
+    let mut other = replaces(other, "svc").await;
+    other.expect("the refusal", rejected).await;
+    assert!(holds_name(&t, &one));
+
+    let next = Client::open_query(t.port, "svc", "user=alice&chat=1").await;
+    let next = replaces(next, "svc").await;
+    let completing = complete(&mut supervisor, &id, 0).await;
+    let done = supervisor.result(completing).await;
+    assert_eq!(done["result"]["worker_id"], next.worker_id.to_string());
+    assert!(holds_name(&t, &next));
+}
+
 /// The holder leaves once its replacement waits, and another principal takes the free name: the
 /// replacement does not get it.
 #[tokio::test]

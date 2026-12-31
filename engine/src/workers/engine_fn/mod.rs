@@ -2529,6 +2529,7 @@ mod tests {
             forbidden_functions: vec![],
             allow_function_registration: true,
             context: serde_json::json!({}),
+            caller_context: None,
             function_registration_prefix: None,
         };
         let worker = crate::worker_connections::WorkerConnection::with_session(tx, session);

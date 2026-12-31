@@ -666,7 +666,17 @@ Outgoing remote `trigger()` calls add `caller: {function_id, invocation_id, pare
 
 - **Local dispatch survives a disconnect.** Once confirmed, it stays enabled, so
   a worker keeps serving calls to its own functions instead of queueing them
-  behind a dead socket.
+  behind a dead socket. A new connection signs in anew and may not allow it
+  any more, so once the socket is open again a call waits for the function's
+  `functionregistered` there and then goes where that says. It goes to the
+  engine when the function is refused or unregistered, or the engine has no
+  `observe.v1`, and runs in-process when the socket closes again first. The
+  engine says nothing when it does not allow a registration, so 5 s after the
+  connection opened the function's calls go to the engine, until a
+  `functionregistered` arrives after all. A call goes there earlier, for
+  itself alone, after half its timeout. A `void` call returns at once and
+  waits in the background. A call with a stream in its payload does not wait
+  and goes to the engine: a handler's streams are closed when it returns.
 - **The observer set is replaced only by the engine.** On reconnect the
   replayed `RegisterFunction` gets a fresh `functionregistered` with the full
   set, and the SDK diffs it (§4.2): `onObserverRemoved` for what disappeared,

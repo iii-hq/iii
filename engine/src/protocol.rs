@@ -838,13 +838,18 @@ pub struct ObserverView {
 
 /// Who made an invocation (README §4.3). Every field is optional on the wire:
 /// SDKs assert `function_id` / `invocation_id` / `parent`, the engine stamps
-/// `worker_id` / `worker_name` from the connection.
+/// `worker_id` / `worker_name` / `context` from the connection.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Caller {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_name: Option<String>,
+    /// What the auth function said about the calling connection
+    /// (`AuthResult.caller_context`). Never read from the wire: a `context` a
+    /// client sends is dropped here, so a value is always the engine's own.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub context: Option<Arc<Value>>,
     /// The handler the call was made from; absent for top-level calls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub function_id: Option<String>,
@@ -2579,6 +2584,35 @@ mod tests {
             panic!("expected InvocationsObserved");
         };
         assert_eq!(binary, items);
+    }
+
+    /// A `context` is the engine's to say: one on the wire is not read, on the
+    /// caller or on its parent, and never makes the frame invalid.
+    #[test]
+    fn a_caller_context_is_written_and_never_read() {
+        let caller: Caller = serde_json::from_value(json!({
+            "function_id": "billing::close-invoice",
+            "context": { "session_id": "forged" },
+            "parent": { "function_id": "checkout::pay", "context": "forged" }
+        }))
+        .unwrap();
+        assert!(caller.context.is_none());
+        assert_eq!(
+            serde_json::to_value(&caller).unwrap(),
+            json!({
+                "function_id": "billing::close-invoice",
+                "parent": { "function_id": "checkout::pay" }
+            })
+        );
+
+        let stamped = Caller {
+            context: Some(std::sync::Arc::new(json!({ "session_id": "s-1" }))),
+            ..Caller::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&stamped).unwrap(),
+            json!({ "context": { "session_id": "s-1" } })
+        );
     }
 
     #[test]

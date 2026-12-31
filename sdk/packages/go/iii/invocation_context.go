@@ -1,6 +1,7 @@
 package iii
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 )
@@ -73,17 +74,19 @@ func cloneCaller(c *Caller) *Caller {
 		return nil
 	}
 	out := *c
+	out.Context = bytes.Clone(c.Context)
 	out.Parent = cloneCaller(c.Parent)
 	return &out
 }
 
-// stripCaller drops parent (one level only); nil when nothing is left.
+// stripCaller drops parent (one level only) and context, which only the engine may
+// state; nil when nothing is left.
 func stripCaller(c *Caller) *Caller {
 	if c == nil {
 		return nil
 	}
 	out := Caller{WorkerID: c.WorkerID, WorkerName: c.WorkerName, FunctionID: c.FunctionID, InvocationID: c.InvocationID}
-	if out == (Caller{}) {
+	if out.isZero() {
 		return nil
 	}
 	return &out
@@ -97,12 +100,17 @@ func callerFor(inv *invocation) *Caller {
 
 // callerDoc is a caller as a filter reads it (filters.md §1): only the fields it has.
 func callerDoc(c *Caller) map[string]any {
-	m := make(map[string]any, 5)
+	m := make(map[string]any, 6)
 	if c.WorkerID != "" {
 		m["worker_id"] = c.WorkerID
 	}
 	if c.WorkerName != "" {
 		m["worker_name"] = c.WorkerName
+	}
+	if len(c.Context) > 0 {
+		if v, err := decodeJSONValue(c.Context); err == nil {
+			m["context"] = v
+		}
 	}
 	if c.FunctionID != "" {
 		m["function_id"] = c.FunctionID

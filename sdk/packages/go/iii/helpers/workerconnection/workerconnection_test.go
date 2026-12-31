@@ -29,7 +29,7 @@ func TestJSONNamesMatchNode(t *testing.T) {
 		{"AuthInput", AuthInput{}, []string{"headers", "query_params", "ip_address"}},
 		{"AuthResult", AuthResult{}, []string{
 			"namespaces", "allowed_functions", "forbidden_functions", "allow_function_registration", "context",
-			"function_registration_prefix",
+			"caller_context", "function_registration_prefix",
 		}},
 		{"OnFunctionRegistrationInput", OnFunctionRegistrationInput{}, []string{
 			"function_id", "description", "metadata", "namespace", "context", "private", "observable", "args_format",

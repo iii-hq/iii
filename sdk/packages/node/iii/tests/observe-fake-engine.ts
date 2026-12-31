@@ -130,10 +130,10 @@ export function lastSocket(): FakeSocket {
 
 /**
  * Fakes the timers the SDK schedules (linger, stats, timeouts, hook
- * deadlines) and `Date`, but not `setImmediate`, which {@link settle} uses.
+ * deadlines), `Date` and `performance`, but not `setImmediate`, which {@link settle} uses.
  */
 export function fakeClock(): void {
-  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] })
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date', 'performance'] })
 }
 
 /** Advances the fake clock by `ms`, running what comes due and the promise chains it starts. */

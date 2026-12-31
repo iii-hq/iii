@@ -53,6 +53,13 @@ pub struct AuthResult {
     /// invocation.
     #[serde(default = "default_context")]
     pub context: Value,
+    /// What the functions this worker calls see of it, as `caller.context`,
+    /// for example `{ "session_id": "s-1" }`. The engine stamps it on each
+    /// call; a worker cannot set it itself. Every function called and every
+    /// observer that captures the caller can read it: put ids in it, never
+    /// secrets. An object of at most 4096 bytes as JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_context: Option<serde_json::Map<String, Value>>,
     /// Optional prefix applied to all function IDs registered by this worker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub function_registration_prefix: Option<String>,
@@ -142,6 +149,7 @@ mod tests {
         assert_eq!(result.forbidden_functions, Vec::<String>::new());
         assert!(result.allow_function_registration);
         assert_eq!(result.context, Value::Object(Default::default()));
+        assert_eq!(result.caller_context, None);
         assert_eq!(result.function_registration_prefix, None);
     }
 

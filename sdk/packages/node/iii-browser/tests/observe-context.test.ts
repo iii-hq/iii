@@ -790,6 +790,56 @@ describe('after an await, outside any scope', () => {
   })
 })
 
+describe('a call that waits for a new connection belongs to who made it', () => {
+  /** A page back on a new connection that has not confirmed `own::fn` yet; `seen` is what its calls run as. */
+  async function reconnected() {
+    const { sdk, socket } = worker()
+    fake.fakeClock()
+    const seen: Array<InvocationContext | undefined> = []
+    sdk.registerFunction('own::fn', async () => {
+      seen.push(sdk.currentInvocation())
+    })
+    socket.deliver(functionRegistered('own::fn'))
+    socket.drop()
+    await fake.elapse(5_000)
+    const next = fake.lastSocket()
+    expect(next).not.toBe(socket)
+    next.open()
+    return { sdk, next, seen }
+  }
+
+  it('the page made it: an activation running by then lends it nothing', async () => {
+    const { sdk, next, seen } = await reconnected()
+    const call = sdk.call({ function_id: 'own::fn', payload: {} })
+    const release: Array<() => void> = []
+    sdk.registerFunction('act::fn', () => new Promise<void>((resolve) => release.push(resolve)))
+    next.deliver(inbound('act::fn', 'a-1', 3))
+    await settle()
+    next.deliver(functionRegistered('own::fn'))
+    await call
+    expect(seen).toHaveLength(1)
+    expect(seen[0]?.observe_depth).toBe(0)
+    expect(seen[0]?.caller?.function_id).toBeUndefined()
+    release[0]?.()
+  })
+
+  it('an activation made it after an await, and is over by then: it stays the caller', async () => {
+    const { sdk, next, seen } = await reconnected()
+    sdk.registerFunction('act::fn', async () => {
+      await Promise.resolve()
+      await sdk.call({ function_id: 'own::fn', payload: {}, action: CallAction.Void() })
+    })
+    next.deliver(inbound('act::fn', 'a-1', 3))
+    await settle()
+    expect(seen).toHaveLength(0)
+    next.deliver(functionRegistered('own::fn'))
+    await settle()
+    expect(seen).toHaveLength(1)
+    expect(seen[0]?.observe_depth).toBe(3)
+    expect(seen[0]?.caller).toMatchObject({ function_id: 'act::fn', invocation_id: 'a-1' })
+  })
+})
+
 describe('a deliver hook after an await', () => {
   /** `ui::on-command`: its deliver hook awaits `gate`, then calls through the observer its command names. */
   async function commands(gate: () => Promise<void>) {
