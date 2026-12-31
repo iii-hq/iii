@@ -96,6 +96,10 @@ pub struct ChildRecord {
     pub started_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    /// An edit of it did not start, so it runs as it was before: the next add or update starts
+    /// what the file says now.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub update_pending: bool,
 }
 
 /// One boot of a VM container: `instance` names it, so a call about an older
@@ -118,6 +122,7 @@ impl ChildRecord {
             status,
             started_at: now_unix(),
             last_error: None,
+            update_pending: false,
         }
     }
 
@@ -455,6 +460,7 @@ mod reconcile_tests {
             status: ChildStatus::Failed,
             started_at: 1,
             last_error: Some("container 'mailer' was not ready after 2s".into()),
+            update_pending: false,
         };
         assert_eq!(reconcile(&never_ran), Reconciliation::Stopped);
         // A restart that failed reuses the stopped record, dead pid and all.
@@ -507,6 +513,7 @@ mod reconcile_tests {
             status: ChildStatus::Ready,
             started_at: 1,
             last_error: None,
+            update_pending: false,
         };
         let text = serde_json::to_string(&record).unwrap();
         assert_eq!(serde_json::from_str::<ChildRecord>(&text).unwrap(), record);

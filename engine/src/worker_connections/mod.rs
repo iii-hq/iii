@@ -367,6 +367,9 @@ impl WorkerFeatures {
     }
 }
 
+/// `(function, worker that serves it)`, for each function a connection was refused.
+pub type RefusedFunctions = Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>;
+
 #[derive(Clone)]
 pub struct WorkerConnection {
     pub id: Uuid,
@@ -418,6 +421,9 @@ pub struct WorkerConnection {
     /// returning early, so `cleanup_worker` returning always means the
     /// teardown has COMPLETED.
     pub cleanup_claimed: Arc<AtomicBool>,
+    /// Calls on their way to this connection and not in [`Self::invocations`] yet: they wait
+    /// for room in its queue.
+    pub(crate) calls_queueing: Arc<AtomicUsize>,
     /// Flips to true when the connection's teardown has completed.
     /// `subscribe()` + `wait_for(|d| *d)` to await it.
     pub cleanup_done: Arc<watch::Sender<bool>>,
@@ -429,6 +435,12 @@ pub struct WorkerConnection {
     pub reattach_token: Uuid,
     /// Protocol features declared on `engine::workers::register`.
     pub features: Arc<WorkerFeatures>,
+    /// A handover gave this connection's name to another: it stays only to be stopped.
+    pub replaced: Arc<AtomicBool>,
+    /// It has its name because a handover moved it here.
+    pub took_over: Arc<AtomicBool>,
+    /// Functions it registered and the engine refused, with the worker that serves each.
+    pub refused_functions: RefusedFunctions,
     /// The removed message types (`REMOVED_MESSAGES` in the engine) this
     /// connection was warned about, one bit each.
     pub removed_messages_warned: Arc<AtomicU8>,
@@ -503,9 +515,13 @@ impl WorkerConnection {
             writer: Arc::default(),
             has_reader: Arc::new(AtomicBool::new(false)),
             cleanup_claimed: Arc::new(AtomicBool::new(false)),
+            calls_queueing: Arc::default(),
             cleanup_done: Arc::new(watch::channel(false).0),
             reattach_token: Uuid::new_v4(),
             features: Arc::new(WorkerFeatures::default()),
+            replaced: Arc::default(),
+            took_over: Arc::default(),
+            refused_functions: Arc::default(),
             removed_messages_warned: Arc::new(AtomicU8::new(0)),
             removed_messages_pending: Arc::default(),
             inflight_depths: Arc::default(),
@@ -541,6 +557,7 @@ impl WorkerConnection {
             writer: Arc::default(),
             has_reader: Arc::new(AtomicBool::new(false)),
             cleanup_claimed: Arc::new(AtomicBool::new(false)),
+            calls_queueing: Arc::default(),
             cleanup_done: Arc::new(watch::channel(false).0),
             receive_message_limit: Arc::new(AtomicUsize::new(
                 crate::workers::worker::MAX_JSON_FRAME_BYTES,
@@ -549,6 +566,9 @@ impl WorkerConnection {
             receive_sdk_version: Arc::new(StdRwLock::new(None)),
             reattach_token: Uuid::new_v4(),
             features: Arc::new(WorkerFeatures::default()),
+            replaced: Arc::default(),
+            took_over: Arc::default(),
+            refused_functions: Arc::default(),
             removed_messages_warned: Arc::new(AtomicU8::new(0)),
             removed_messages_pending: Arc::default(),
             inflight_depths: Arc::default(),
@@ -556,6 +576,19 @@ impl WorkerConnection {
             pending_reattach: Arc::default(),
             moved_lease: Arc::default(),
             activity: Arc::new(crate::workers::worker::inbound::Activity::new()),
+        }
+    }
+
+    /// Notes that the engine refused this worker `function`, which the worker in `served_by`
+    /// serves, or with `None` that it no longer does.
+    pub(crate) fn note_refused(&self, function: &str, served_by: Option<Option<String>>) {
+        let mut refused = self
+            .refused_functions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        refused.retain(|(name, _)| name != function);
+        if let Some(owner) = served_by {
+            refused.push((function.to_string(), owner));
         }
     }
 
