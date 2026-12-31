@@ -35,6 +35,7 @@ For exact request/response JSON Schemas, call `engine::functions::info { functio
 | `engine::functions::info` | Inspect one function: schemas, owner, `args_format`, `private`, `observable`, and its observer count. |
 | `engine::workers::list` | List workers connected to the engine (WebSocket-connected only). |
 | `engine::workers::info` | Inspect one connected worker's full surface (functions, and the ids of the observers it created). |
+| `engine::identity::prove` | Sign a random `challenge` with the key the engine's id is made from. |
 | `engine::workers::register` | Register worker metadata (called by SDK workers on connect). |
 | `engine::workers::handover` | Replace a connected worker with one started beside it, without a gap: `open`, start the replacement, `complete` (or `cancel`). `ready` waits for the replacement and moves nothing. |
 | `engine::observers::list` | List observers: function, args, filters, target, observing worker, state, reason, fires, and drops by reason. |

@@ -1213,6 +1213,7 @@ mod tests {
             "engine::traces::list",
             "engine::queue::list_topics",
             "engine::health::check",
+            "engine::identity::prove",
             "engine::alerts::list",
         ];
         for id in discovery_ids {

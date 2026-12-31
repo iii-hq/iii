@@ -1,0 +1,10 @@
+{
+  "description": "What engine::identity::prove answers for the example key of RFC 8410, section 10.3. A client builds `signed` itself: the prefix, then the bytes of the challenge.",
+  "prefix": "iii-engine-identity-v1\n",
+  "challenge": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+  "id": "e744c0791320c3285460eddb523f14c88d857ada46b97a5690d88cf978b9191f",
+  "public_key": "Gb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE=",
+  "signature": "O0xVdWacyZRIZpJNGu6mz6dww8nMMUGGvXIHT1TmIT1UjkpZnSjX3rsPCjwAQ+L6jIE1k+7WIz9VJfBvaCVUBA==",
+  "accepted_challenge_bytes": [16, 32, 64],
+  "refused_challenge_bytes": [0, 15, 65]
+}

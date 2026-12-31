@@ -155,6 +155,12 @@ pub struct WorkersListInput {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+pub struct ProveIdentityInput {
+    /// 16 to 64 random bytes in base64, new for every call.
+    pub challenge: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct WorkerInfoInput {
     pub name: String,
     /// Optional target namespace. A worker name is unique only *within* a
@@ -1597,6 +1603,27 @@ impl EngineFunctionsWorker {
         match self.build_worker_detail(&input.name, &namespace).await {
             Some(detail) => FunctionResult::Success(detail),
             None => FunctionResult::Failure(self.worker_not_found(&input.name, &[])),
+        }
+    }
+
+    #[function(
+        id = "engine::identity::prove",
+        description = "Sign a random challenge with the key the engine's id is made from. Shows that whoever answers can reach the engine with that id now, not that the connection ends there."
+    )]
+    pub async fn prove_identity(
+        &self,
+        input: ProveIdentityInput,
+    ) -> FunctionResult<crate::identity::IdentityProof, ErrorBody> {
+        use crate::identity::ProofError;
+        match crate::identity::prove(&input.challenge) {
+            Ok(proof) => FunctionResult::Success(proof),
+            Err(error) => FunctionResult::Failure(ErrorBody::new(
+                match error {
+                    ProofError::NoIdentity => "no_identity",
+                    ProofError::Challenge => "invalid_challenge",
+                },
+                error.to_string(),
+            )),
         }
     }
 

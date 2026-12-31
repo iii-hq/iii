@@ -447,7 +447,7 @@ pending until buffer eviction; they are a dev-store artifact, not exported data.
 | `engine::baggage::set`     | Set a baggage value in the current trace context.                                   |
 | `engine::baggage::get_all` | Get all baggage key-value pairs.                                                    |
 | `engine::sampling::rules`  | List all active sampling rules.                                                     |
-| `engine::health::check`    | Check engine health status. Returns `status`, `components`, `timestamp`, `version`. |
+| `engine::health::check`    | Check engine health status. Returns `status`, `components`, `timestamp`, `version`, and `engine` (`id`, `public_key`): which engine this is. `engine` is left out when the engine has no key it can use; its log says why. |
 | `engine::alerts::list`     | List all configured alert rules and their current state.                            |
 | `engine::alerts::evaluate` | Evaluate all alert rules now.                                                       |
 
