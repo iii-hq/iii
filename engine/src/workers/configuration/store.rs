@@ -12,127 +12,22 @@
 //! back to the adapter; writes update both atomically.
 
 use std::collections::HashMap;
-use std::env;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use jsonschema::Validator;
-use regex::Regex;
-use serde_json::{Map, Value};
+use serde_json::Value;
 use tokio::sync::{Mutex as TokioMutex, RwLock};
 
 use crate::workers::configuration::adapters::{
     AdapterEnsureOutcome, ConfigurationAdapter, EnsureCandidate, EnsureSupport, ExternalChange,
     RegisterKind, RegisterOutcome, SetOutcome,
 };
+pub(crate) use iii_engine_base::env_template::{expand_value, holds_placeholder};
+
 use crate::workers::configuration::structs::{
     ConfigurationEntry, ConfigurationMigrateResult, ConfigurationSchemaView, EnsureAction,
     MigrateAction,
 };
-
-/// Regex matching a single `${VAR}` / `${VAR:default}` reference. The class
-/// `[^}:]+` / `[^}]*` mirrors `EngineConfig::expand_env_vars`
-/// (`engine/src/workers/config.rs`) and the console's `env-template.ts`
-/// parser, so all three readers agree on the grammar.
-static ENV_VAR_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\$\{([^}:]+)(?::([^}]*))?\}").unwrap());
-
-/// Matches a string that is a single whole `${...}` placeholder (optionally
-/// padded by whitespace) and nothing else. Only such "lone" placeholders get
-/// scalar type-coercion after substitution — mirroring how an unquoted YAML
-/// scalar (`port: ${HTTP_PORT:3111}`) used to infer its type back when
-/// `config.yaml` expanded env vars on raw text *before* parsing. Mixed /
-/// embedded templates (surrounding text or multiple placeholders) stay strings.
-static LONE_PLACEHOLDER: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\s*\$\{[^}]*\}\s*$").unwrap());
-
-/// Non-panicking env-var substitution for one string. Mirrors the legacy
-/// worker CLI's `expand_env_vars`: on a missing
-/// var with no default, the var name is recorded in `missing` and the literal
-/// `${VAR}` is left in place so partial output stays usable. The engine-only
-/// `__III_ENGINE_VERSION__` sentinel default is honored (config.rs parity).
-///
-/// Unlike `EngineConfig::expand_env_vars` this NEVER panics — the configuration
-/// worker's read/boot paths must surface a missing var as a loggable error, not
-/// brick the engine.
-fn expand_leaf(s: &str, missing: &mut Vec<String>) -> String {
-    ENV_VAR_RE
-        .replace_all(s, |caps: &regex::Captures| {
-            let var_name = &caps[1];
-            let default_value = caps.get(2).map(|m| m.as_str());
-            match env::var(var_name) {
-                Ok(value) => value,
-                Err(_) => match default_value {
-                    Some("__III_ENGINE_VERSION__") => env!("CARGO_PKG_VERSION").to_string(),
-                    Some(default) => default.to_string(),
-                    None => {
-                        missing.push(var_name.to_string());
-                        caps[0].to_string()
-                    }
-                },
-            }
-        })
-        .to_string()
-}
-
-/// Expand one string leaf, coercing scalar types when the original is a lone
-/// `${...}` placeholder. The substituted text of a lone placeholder is
-/// re-parsed as a YAML 1.2 scalar (`serde_yaml`) so `"8080"`→`8080`,
-/// `"true"`→`true`, while bare words / `007` / `on`/`off` stay strings — the
-/// same type inference unquoted YAML applied to the legacy `config.yaml` reader.
-///
-/// IMPORTANT: keep this coercion in lock-step with the console's
-/// `coerceScalar` in
-/// `workers/console/web/.../schema-form/validate.ts`, or UI and engine will
-/// disagree about which env-driven values are valid.
-fn expand_string(s: &str, missing: &mut Vec<String>) -> Value {
-    let substituted = expand_leaf(s, missing);
-    if LONE_PLACEHOLDER.is_match(s) {
-        let trimmed = substituted.trim();
-        // `${X:}` (empty default) keeps an empty string; YAML would read "" as null.
-        if trimmed.is_empty() {
-            return Value::String(substituted);
-        }
-        if let Ok(parsed) = serde_yaml::from_str::<Value>(trimmed) {
-            return parsed;
-        }
-    }
-    Value::String(substituted)
-}
-
-/// Walk a JSON value, replacing every string leaf with its env-expanded +
-/// type-coerced form (`${VAR:default}` → process env or default). Maps and
-/// arrays are walked recursively; non-string scalars pass through unchanged.
-///
-/// Returns the expanded value plus the list of `${VAR}` references that had no
-/// env value and no default (deduplicated by occurrence order). A non-empty
-/// list means the value cannot be fully evaluated: read/boot callers must log
-/// an ERROR and skip loading rather than handing back a value still carrying
-/// literal `${VAR}` text.
-pub fn expand_value(v: &Value) -> (Value, Vec<String>) {
-    let mut missing: Vec<String> = Vec::new();
-    let expanded = expand_value_inner(v, &mut missing);
-    (expanded, missing)
-}
-
-fn expand_value_inner(v: &Value, missing: &mut Vec<String>) -> Value {
-    match v {
-        Value::String(s) => expand_string(s, missing),
-        Value::Array(items) => Value::Array(
-            items
-                .iter()
-                .map(|i| expand_value_inner(i, missing))
-                .collect(),
-        ),
-        Value::Object(map) => {
-            let mut out: Map<String, Value> = Map::with_capacity(map.len());
-            for (k, val) in map {
-                out.insert(k.clone(), expand_value_inner(val, missing));
-            }
-            Value::Object(out)
-        }
-        other => other.clone(),
-    }
-}
 
 /// Validate `value` against `schema`. Returns a list of human-readable
 /// error strings; an empty list means the value is valid.
@@ -260,6 +155,16 @@ impl ConfigurationStore {
         Ok(())
     }
 
+    /// The persistent entry of `id`. The cache holds what the adapter could
+    /// load, so an id it lacks is absent only if the adapter says so.
+    async fn base_entry(&self, id: &str) -> Result<Option<ConfigurationEntry>, StoreError> {
+        let cached = self.entries.read().await.get(id).cloned();
+        match cached {
+            Some(entry) => Ok(Some(entry)),
+            None => Ok(self.adapter.get(id).await?),
+        }
+    }
+
     /// Refresh schema and metadata, preserving the current value unless an explicit
     /// initial value requests replacement. Serialize storage and cache mutations.
     pub async fn register(
@@ -283,7 +188,7 @@ impl ConfigurationStore {
         // Determine the value being installed and whether to validate it.
         // Existing entries keep their value unless `initial_value` is supplied.
         // New entries default to `Value::Null`.
-        let prior = self.entries.read().await.get(&id).cloned();
+        let prior = self.base_entry(&id).await?;
         let (value, validate) = match (initial_value, prior.as_ref()) {
             // A caller-supplied value is always validated against the schema.
             (Some(v), _) => (v, true),
@@ -389,7 +294,7 @@ impl ConfigurationStore {
     ) -> Result<EnsureOutcome, StoreError> {
         let _write = self.write_lock.lock().await;
 
-        let prior = self.entries.read().await.get(&id).cloned();
+        let prior = self.base_entry(&id).await?;
         let has_stored_value = prior.as_ref().is_some_and(|p| !p.value.is_null());
 
         // Decide the value to install and whether it needs validation.
@@ -492,7 +397,9 @@ impl ConfigurationStore {
     pub async fn set_memory(&self, id: &str, value: Value) -> Result<SetOutcome, StoreError> {
         Self::validate_id(id)?;
         let _write = self.write_lock.lock().await;
-        if let Some(entry) = self.entries.read().await.get(id)
+        // An error here too: over an entry that cannot be read, the value
+        // would hide that, and whatever the entry restricts.
+        if let Some(entry) = self.base_entry(id).await?
             && !entry.schema.is_null()
         {
             let (applied, missing) = expand_value(&value);
@@ -517,6 +424,16 @@ impl ConfigurationStore {
     /// Whether a boot-time schema refresh must avoid notifying base defaults.
     pub async fn is_injected(&self, id: &str) -> bool {
         self.runtime_values.read().await.contains_key(id)
+    }
+
+    /// As [`Self::get_active`], asking the adapter for an id that is not
+    /// cached. An entry it cannot read is an error, not an absent one.
+    pub async fn read_active(&self, id: &str) -> Result<Option<ConfigurationEntry>, StoreError> {
+        match self.get_active(id).await {
+            Some(entry) => Ok(Some(entry)),
+            // Without the write lock: a remote adapter may take long to answer.
+            None => self.base_entry(id).await,
+        }
     }
 
     /// Read the effective value without ever using it as a persistence seed.
@@ -550,8 +467,7 @@ impl ConfigurationStore {
         Self::validate_id(id)?;
         let _write = self.write_lock.lock().await;
 
-        let entry = self.entries.read().await.get(id).cloned();
-        let entry = match entry {
+        let entry = match self.base_entry(id).await? {
             Some(e) => e,
             None => return Err(StoreError::NotRegistered(id.to_string())),
         };
@@ -574,6 +490,10 @@ impl ConfigurationStore {
         // Only a successful explicit save supersedes execution-time injection.
         if let Some(active) = self.runtime_values.write().await.remove(id) {
             outcome.old_value = Some(active);
+        } else {
+            // The adapter's copy can hold a value that `get` never gave: a file edit that the
+            // schema refused, or a newer value of the remote.
+            outcome.old_value = Some(entry.value);
         }
         self.entries
             .write()
@@ -690,12 +610,12 @@ impl ConfigurationStore {
     }
 
     /// Expose schema metadata without returning the entry's potentially sensitive configuration value.
-    pub async fn schema_view(&self, id: &str) -> Option<ConfigurationSchemaView> {
-        self.entries
-            .read()
-            .await
-            .get(id)
-            .map(ConfigurationSchemaView::from)
+    pub async fn schema_view(
+        &self,
+        id: &str,
+    ) -> Result<Option<ConfigurationSchemaView>, StoreError> {
+        let entry = self.base_entry(id).await?;
+        Ok(entry.as_ref().map(ConfigurationSchemaView::from))
     }
 
     /// Reconcile an external change (file edit, remote bridge event) into the
@@ -1117,7 +1037,11 @@ mod tests {
             .await
             .expect("a now-invalid existing value must not block the schema refresh");
 
-        let view = store.schema_view("demo").await.expect("entry exists");
+        let view = store
+            .schema_view("demo")
+            .await
+            .unwrap()
+            .expect("entry exists");
         assert_eq!(
             view.schema, strict,
             "the stored schema must be refreshed to the tightened version"
@@ -1785,9 +1709,12 @@ mod tests {
         async fn register(&self, _entry: ConfigurationEntry) -> anyhow::Result<RegisterOutcome> {
             panic!("delegated ensure must never fall back to register");
         }
-        /// Initialization is not allowed to use unconditional set as an alternative write path.
-        async fn set(&self, _id: &str, _value: Value) -> anyhow::Result<SetOutcome> {
-            unreachable!()
+        /// A remote that held another value than the local mirror.
+        async fn set(&self, id: &str, value: Value) -> anyhow::Result<SetOutcome> {
+            Ok(SetOutcome {
+                entry: mk_entry(id, value),
+                old_value: Some(json!({ "port": 1 })),
+            })
         }
         /// Model an empty local mirror without supplying authority for the remote seed decision.
         async fn get(&self, _id: &str) -> anyhow::Result<Option<ConfigurationEntry>> {
@@ -1817,6 +1744,22 @@ mod tests {
             value,
             metadata: None,
         }
+    }
+
+    /// `set` answers with the value that `get` gave, never with one that only the remote holds.
+    #[tokio::test]
+    async fn a_delegated_set_answers_with_the_value_of_get() {
+        let reply = mk_entry("demo", json!({ "port": 5000 }));
+        let adapter = RecordingDelegatedAdapter::new(reply, EnsureAction::Preserved);
+        let store = ConfigurationStore::new(adapter as Arc<dyn ConfigurationAdapter>);
+        let schema = any_object_schema();
+        store
+            .ensure("demo".into(), "d".into(), "".into(), schema, None, None)
+            .await
+            .unwrap();
+        let written = store.set("demo", json!({ "port": 6000 })).await.unwrap();
+        assert_eq!(written.old_value, Some(json!({ "port": 5000 })));
+        assert_eq!(written.entry.value, json!({ "port": 6000 }));
     }
 
     /// Preserve the remote decision even when the local cache contains a conflicting stale value.
@@ -2258,5 +2201,47 @@ mod tests {
             store.get("demo").await.unwrap().value,
             json!({ "port": 5000 })
         );
+    }
+
+    /// Repaired, and not seen by the watcher yet: the value on disk is the prior
+    /// one, not a missing one.
+    #[tokio::test]
+    async fn a_repaired_file_keeps_its_value_before_the_watcher_sees_it() {
+        const REPAIRED: &str = "id: demo\nname: n\ndescription: d\nvalue:\n  port: 7\n";
+        for ensure in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("demo.yaml");
+            std::fs::write(&path, "port: [7").unwrap();
+            let store = ConfigurationStore::new(fs_adapter(dir.path()).await);
+            store.prime_from_adapter().await.unwrap();
+            let refused = store.set("demo", json!({ "port": 1 })).await;
+            assert!(matches!(refused, Err(StoreError::Adapter(_))));
+
+            std::fs::write(&path, REPAIRED).unwrap();
+            let refused = store.set("demo", json!({ "port": 1 })).await;
+            assert!(matches!(refused, Err(StoreError::SchemaUnavailable(_))));
+            let (id, name, description) = ("demo".into(), "Demo".into(), "d".into());
+            let entry = if ensure {
+                store
+                    .ensure(
+                        id,
+                        name,
+                        description,
+                        any_object_schema(),
+                        Some(json!({ "port": 1 })),
+                        None,
+                    )
+                    .await
+                    .unwrap()
+                    .entry
+            } else {
+                store
+                    .register(id, name, description, any_object_schema(), None, None)
+                    .await
+                    .unwrap()
+                    .entry
+            };
+            assert_eq!(entry.value, json!({ "port": 7 }), "ensure: {ensure}");
+        }
     }
 }

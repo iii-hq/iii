@@ -722,15 +722,17 @@ class InputStream:
     def _abort_now(self, reason: str) -> bool:
         return self._stop(lambda: StreamAbortedError(reason))
 
-    async def _release(self, reason: str = CANCELLED) -> None:
+    async def _release(self, reason: str = CANCELLED, *, open_first: bool = False) -> None:
         """Stop reading (cancel, the handler guard, a pump whose reader left): a
         later read raises :class:`~iii.StreamClosedError` with ``reason``."""
         if self._finished and self._source is None:
             return
         self._cancel_now(reason)
+        if open_first and self._source is None and self._ref is not None and self._binding is not None:
+            self._source = _RefSource(self._ref, self._binding)
         if self._source is not None:
             try:
-                await self._source.close()
+                await self._source.close(open_first=open_first)
             except Exception as error:
                 log.debug("Closing %r failed: %s", self, error)
 
@@ -1493,11 +1495,24 @@ class Outbound:
         the streams were. A failure restores the streams and raises."""
         if not self.needs:
             return
-        results = await asyncio.gather(*(create_pipe() for _ in self.needs), return_exceptions=True)
-        for result in results:
-            if isinstance(result, BaseException):
-                self.restore()
-                raise result
+        allocated: list[StreamChannelRef] = []
+
+        async def allocate() -> tuple[StreamChannelRef, StreamChannelRef]:
+            writer, reader = await create_pipe()
+            allocated.append(writer)
+            return writer, reader
+
+        try:
+            results = await asyncio.gather(*(allocate() for _ in self.needs), return_exceptions=True)
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
+        except BaseException as error:
+            for writer in allocated:
+                channel = ChannelWriter(binding.engine_ws_base, writer, binding.headers)
+                _spawn(channel.abort(_reason(error)))
+            self.restore()
+            raise
         for need, result in zip(self.needs, results):
             assert not isinstance(result, BaseException)
             writer_ref, reader_ref = result
@@ -1596,15 +1611,24 @@ class Outbound:
             _spawn(reader.close())
             await sink._fail(reason)
 
-    async def cancel(self, reason: str) -> None:
+    async def cancel(self, reason: str, *, release_forwarded: bool = False) -> None:
         """The call failed (or was never sent): stop the pumps, abort the sinks (done
         when this returns) and the streams this call was to carry (in the background)."""
+        if release_forwarded:
+            # The envelope did not go out and nobody took over the forwarded ends.
+            piped = {id(stream) for stream, _ in self.sources} | {id(stream) for _, stream in self.sinks}
+            for stream in self.marked:
+                if id(stream) not in piped:
+                    if isinstance(stream, InputStream):
+                        _spawn(stream._release(reason, open_first=True))
+                    else:
+                        _spawn(stream._fail(reason))
         for task in self.sink_tasks + self.source_tasks:
             task.cancel()
         for stream, writer in self.sources:
             _spawn(_abort_source(stream, writer, reason))
         for reader, _ in self.sinks:
-            _spawn(reader.close())
+            _spawn(reader.close(open_first=release_forwarded))
         await asyncio.gather(*(sink._fail(reason) for _, sink in self.sinks), return_exceptions=True)
 
 

@@ -277,3 +277,18 @@ func TestUnmarshalRoundtrip(t *testing.T) {
 		}
 	})
 }
+
+func TestRegisterFunctionSendsEffectsOnlyWhenSet(t *testing.T) {
+	plain, err := json.Marshal(RegisterFunctionMessage{ID: "notes::save"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jsonEqual(t, plain, `{"id":"notes::save"}`)
+
+	effects := `{"list":[{"kind":"write","name":"notes:Notes"}],"grade":"confirmed","laws":["idempotent"]}`
+	withEffects, err := json.Marshal(RegisterFunctionMessage{ID: "notes::save", Effects: json.RawMessage(effects)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jsonEqual(t, withEffects, `{"id":"notes::save","effects":`+effects+`}`)
+}

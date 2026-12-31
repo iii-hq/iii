@@ -105,6 +105,7 @@ function errorBody(v: unknown): ErrorBody | undefined {
   if (!isRecord(v)) return undefined
   const body: ErrorBody = { code: String(v.code ?? ''), message: String(v.message ?? '') }
   if (typeof v.stacktrace === 'string') body.stacktrace = v.stacktrace
+  if (isRecord(v.details)) body.details = v.details
   return body
 }
 

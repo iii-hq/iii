@@ -1,0 +1,45 @@
+{
+  "about": "A ~/ path joins HOME of the container env.",
+  "interface": {
+    "worker": "w",
+    "functions": [
+      {
+        "id": "w::f",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "read",
+            "name": "w:Notes",
+            "place": {
+              "folder": "~/notes"
+            },
+            "evidence": "seen"
+          }
+        ]
+      }
+    ]
+  },
+  "home": "/home/op",
+  "expected": {
+    "seal": {
+      "network": [
+        {
+          "host": "100.96.0.1",
+          "port": 49134
+        }
+      ],
+      "mounts": [
+        {
+          "host_path": "/home/op/notes",
+          "guest_path": "/home/op/notes",
+          "kind": "directory",
+          "read_only": true
+        }
+      ],
+      "digest": "sha256:445f2403faf0d7c7828ca13e894aa6adb704ce2de90e52c5655358c6ae614624",
+      "source": "interface",
+      "notes": []
+    }
+  }
+}

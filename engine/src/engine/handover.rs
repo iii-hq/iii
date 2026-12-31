@@ -44,11 +44,16 @@ use super::{Engine, NamespaceState};
 use crate::{
     protocol::{ErrorBody, Message},
     worker_connections::WorkerConnection,
-    workers::worker::rbac_session::same_principal,
+    workers::worker::rbac_session::{Session, same_principal},
 };
 
 /// The name has no live holder to hand over from.
 pub const HANDOVER_NO_HOLDER: &str = "HANDOVER_NO_HOLDER";
+/// The name is of a sealed run (`fx.sealed`), which ends before another worker has the name.
+pub const HANDOVER_SEALED: &str = "HANDOVER_SEALED";
+
+/// The session of who asks has `rbac`, and the worker is not of its principal.
+pub const HANDOVER_OTHER_PRINCIPAL: &str = "HANDOVER_OTHER_PRINCIPAL";
 /// Another handover of the name is open.
 pub const HANDOVER_IN_PROGRESS: &str = "HANDOVER_IN_PROGRESS";
 /// The handover expired, was cancelled, or never existed.
@@ -57,6 +62,9 @@ pub const HANDOVER_NOT_FOUND: &str = "HANDOVER_NOT_FOUND";
 pub const HANDOVER_TIMEOUT: &str = "HANDOVER_TIMEOUT";
 /// The replacement left after taking the name and before all it registers applied.
 pub const HANDOVER_REPLACEMENT_LOST: &str = "HANDOVER_REPLACEMENT_LOST";
+
+/// The longest that a handover stays open, whatever its `open` asks for.
+const LONGEST: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// What precedes the replacement's token in its `isolation`.
 pub(crate) const REPLACEMENT_PREFIX: &str = "handover:";
@@ -82,13 +90,35 @@ pub(super) struct Handover {
     /// What the replacement says it is, in its `isolation`. With none, it is
     /// the first newcomer, and it takes a name that comes free.
     token: Option<String>,
-    /// The connection being replaced; the worker's new one when it reattaches.
-    pub(super) holder: Uuid,
+    /// The connection being replaced; the worker's new one when it reattaches. `None` while the
+    /// name is free: it is then whoever takes it before the replacement.
+    pub(super) holder: Option<Uuid>,
     /// The connection waiting for the name. The first to ask is the one.
     replacement: Option<Uuid>,
     /// The replacement and how much it had queued when `ready` found it
     /// complete: completing does not wait for it to settle again.
     ready: Option<(Uuid, usize)>,
+    /// Closes it in time. It goes with the handover.
+    _ends: Ends,
+}
+
+/// The task that closes a handover once its time is over.
+struct Ends(tokio::task::AbortHandle);
+
+impl Ends {
+    fn after(time: Duration, engine: Engine, handover: String) -> Self {
+        let closes = iii_compose_base::task::spawn(async move {
+            tokio::time::sleep(time).await;
+            engine.close_handover(&handover);
+        });
+        Self(closes.abort_handle())
+    }
+}
+
+impl Drop for Ends {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// What [`Engine::complete_handover`] did.
@@ -103,33 +133,68 @@ pub(crate) struct HandedOver {
     pub left_out: Vec<String>,
 }
 
+/// Whether `by`, limited by `rbac`, is another principal than `worker`. Without `rbac` it is a
+/// supervisor of every worker.
+fn is_another(by: Option<&Session>, worker: &WorkerConnection) -> bool {
+    by.is_some_and(|by| by.config.rbac.is_some()) && !same_principal(by, worker.session.as_deref())
+}
+
+fn another_principal(name: &str, namespace: &str) -> ErrorBody {
+    ErrorBody::new(
+        HANDOVER_OTHER_PRINCIPAL,
+        format!(
+            "worker '{name}' in namespace '{namespace}' is of another principal than this \
+             connection"
+        ),
+    )
+}
+
 impl Engine {
     /// Lets the connection that says it replaces `(namespace, name)` with
     /// `token` wait for it, for at most `ttl`. Opening again with the same
-    /// token renews the handover, its holder gone or not. Returns the
-    /// handover's id and the holder's.
+    /// token renews the handover, its holder gone or not, and its time. Returns the
+    /// handover's id and the holder's. `by` is the session of who asks. With `allow_free`
+    /// it opens for a name that nobody holds too: only with a token, and not for a session with
+    /// limits, which has no worker there to speak for.
     pub(crate) fn open_handover(
         &self,
         namespace: &str,
         name: &str,
         token: Option<&str>,
         ttl: Duration,
-    ) -> Result<(String, Uuid), ErrorBody> {
+        by: Option<&Session>,
+        allow_free: bool,
+    ) -> Result<(String, Option<Uuid>), ErrorBody> {
         let key = (namespace.to_string(), name.to_string());
-        let holder = self.live_name_holder(&key).map(|holder| holder.id);
+        let holder = self.live_name_holder(&key);
+        if holder.as_ref().is_some_and(|holder| is_another(by, holder)) {
+            return Err(another_principal(name, namespace));
+        }
+        // Asked of who holds the name now, so a renewed handover is refused too.
+        if let Some(holder) = &holder {
+            self.check_no_seal(&key, holder)?;
+        }
+        let holder = holder.map(|holder| holder.id);
         let id = Uuid::new_v4().to_string();
-        let fresh = |holder| Handover {
+        let ends = Ends::after(ttl.min(LONGEST), self.clone(), id.clone());
+        let fresh = |holder, ends| Handover {
             id: id.clone(),
             token: token.map(str::to_string),
             holder,
             replacement: None,
             ready: None,
+            _ends: ends,
         };
-        let no_holder = || {
-            ErrorBody::new(
+        let allow_free =
+            allow_free && token.is_some() && by.is_none_or(|by| by.config.rbac.is_none());
+        let checked = |holder: Option<Uuid>| {
+            if holder.is_some() || allow_free {
+                return Ok(holder);
+            }
+            Err(ErrorBody::new(
                 HANDOVER_NO_HOLDER,
                 format!("no worker named '{name}' is connected in namespace '{namespace}'"),
-            )
+            ))
         };
         let holder = match self.handovers.entry(key.clone()) {
             dashmap::mapref::entry::Entry::Occupied(mut occupied)
@@ -137,6 +202,7 @@ impl Engine {
             {
                 let open = occupied.get_mut();
                 open.id = id.clone();
+                open._ends = ends;
                 open.holder
             }
             // One whose replacement never came, or is gone, was left behind by a supervisor that
@@ -147,8 +213,8 @@ impl Engine {
                     .replacement
                     .is_some_and(|replacement| self.is_live(&replacement)) =>
             {
-                let holder = holder.ok_or_else(no_holder)?;
-                occupied.insert(fresh(holder));
+                let holder = checked(holder)?;
+                occupied.insert(fresh(holder, ends));
                 holder
             }
             dashmap::mapref::entry::Entry::Occupied(_) => {
@@ -158,18 +224,62 @@ impl Engine {
                 ));
             }
             dashmap::mapref::entry::Entry::Vacant(vacant) => {
-                let holder = holder.ok_or_else(no_holder)?;
-                vacant.insert(fresh(holder));
+                let holder = checked(holder)?;
+                vacant.insert(fresh(holder, ends));
                 holder
             }
         };
-        let engine = self.clone();
-        let expiring = id.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(ttl).await;
-            engine.close_handover(&expiring);
-        });
         Ok((id, holder))
+    }
+
+    /// Refuses to replace `holder` when it is a sealed run, or an adapter that may have one. No
+    /// second process shares its seal, and one without the seal is another principal; and another
+    /// adapter knows nothing of the run.
+    fn check_no_seal(
+        &self,
+        (namespace, name): &(String, String),
+        holder: &WorkerConnection,
+    ) -> Result<(), ErrorBody> {
+        let why = if holder.fx_seal.is_some() {
+            "is a sealed run: stop it"
+        } else if self.may_host_sealed_run(holder.id) {
+            "is an adapter, and a sealed run goes on: stop both"
+        } else {
+            return Ok(());
+        };
+        Err(ErrorBody::new(
+            HANDOVER_SEALED,
+            format!(
+                "worker '{name}' in namespace '{namespace}' {why} before its replacement starts"
+            ),
+        ))
+    }
+
+    /// Refuses `by` the open handover `id` between workers of another principal.
+    pub(crate) fn check_handover_principal(
+        &self,
+        id: &str,
+        by: Option<&Session>,
+    ) -> Result<(), ErrorBody> {
+        let Some((key, workers)) = self
+            .handovers
+            .iter()
+            .find(|open| open.id == id)
+            .map(|open| {
+                let workers = [open.holder, open.replacement];
+                (open.key().clone(), workers)
+            })
+        else {
+            return Ok(());
+        };
+        let mut workers = workers
+            .into_iter()
+            .flatten()
+            .filter_map(|worker| self.worker_registry.get_worker(&worker));
+        if workers.any(|worker| is_another(by, &worker)) {
+            return Err(another_principal(&key.1, &key.0));
+        }
+        Ok(())
     }
 
     /// The namespace of handover `id`, while it is open.
@@ -214,7 +324,7 @@ impl Engine {
         let Some(mut handover) = self.handovers.get_mut(key) else {
             return false;
         };
-        let session = |id| {
+        let session = |id: &Uuid| {
             let worker = self.worker_registry.get_worker(id)?;
             Some(worker.session)
         };
@@ -224,7 +334,7 @@ impl Engine {
             .as_deref()
             .is_some_and(|open| Some(open) != token)
             || matches!(
-                (session(&handover.holder), session(&worker_id)),
+                (handover.holder.as_ref().and_then(session), session(&worker_id)),
                 (Some(before), Some(now)) if !same_principal(before.as_deref(), now.as_deref())
             )
         {
@@ -248,19 +358,34 @@ impl Engine {
 
     /// Whether the connection `worker_id` had its name taken by a replacement.
     pub(super) fn was_replaced(&self, worker_id: &Uuid) -> bool {
-        self.replaced().contains(worker_id)
+        self.replaced().iter().any(|(id, _)| id == worker_id)
     }
 
-    /// Ids of replaced connections, the oldest forgotten: nothing says a worker is gone for good.
-    pub(super) fn remember_replaced(&self, worker_id: Uuid) {
+    /// Whether the replaced connection `worker_id` had this reattach token: only who it was sent
+    /// to is that worker again.
+    pub(super) fn is_token_of_replaced(&self, worker_id: &Uuid, token: Option<&str>) -> bool {
+        let of_it = self
+            .replaced()
+            .iter()
+            .find(|(id, _)| id == worker_id)
+            .copied();
+        of_it.is_some_and(|(_, of_it)| token == Some(of_it.to_string().as_str()))
+    }
+
+    /// Ids of replaced connections, each once, with their reattach tokens. The oldest is
+    /// forgotten: nothing says a worker is gone for good.
+    pub(super) fn remember_replaced(&self, worker: &WorkerConnection) {
         let mut replaced = self.replaced();
+        if replaced.iter().any(|(id, _)| *id == worker.id) {
+            return;
+        }
         if replaced.len() >= REPLACED_REMEMBERED {
             replaced.pop_front();
         }
-        replaced.push_back(worker_id);
+        replaced.push_back((worker.id, worker.reattach_token));
     }
 
-    fn replaced(&self) -> std::sync::MutexGuard<'_, VecDeque<Uuid>> {
+    fn replaced(&self) -> std::sync::MutexGuard<'_, VecDeque<(Uuid, Uuid)>> {
         self.replaced_workers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -303,12 +428,20 @@ impl Engine {
             .filter_map(|function| {
                 let key = (namespace.clone(), function.clone());
                 let owner = self.function_owners.get(&key)?.0;
-                (owner != holder && owner != replacement.id && self.is_live(&owner))
+                (Some(owner) != holder && owner != replacement.id && self.is_live(&owner))
                     .then(|| (function, self.worker_registry.get_worker_name(&owner)))
             })
             .collect();
         contested.sort();
         contested
+    }
+
+    /// iii fx: the names of the tiers that connection `worker_id` registered with.
+    pub(crate) fn worker_tier_names(&self, worker_id: &Uuid) -> Vec<String> {
+        self.worker_registry
+            .get_worker(worker_id)
+            .and_then(|worker| Some(worker.fx?.tier_names()))
+            .unwrap_or_default()
     }
 
     /// Waits, within `wait`, until the replacement of handover `id` has queued
@@ -341,6 +474,12 @@ impl Engine {
         drain: Duration,
     ) -> Result<HandedOver, ErrorBody> {
         let (key, replacement) = self.replacement_ready(id, wait).await?;
+        // A run can have started since `open`.
+        if let Some(holder) = self.live_name_holder(&key)
+            && holder.id != replacement.id
+        {
+            self.check_no_seal(&key, &holder)?;
+        }
         let Some(previous) = self.move_name(&key, id, &replacement)? else {
             // It went away on its own: the name is the replacement's.
             self.worker_names_released.notify_waiters();
@@ -361,7 +500,7 @@ impl Engine {
             "Handing the worker name to its replacement"
         );
         previous.replaced.store(true, Ordering::SeqCst);
-        self.remember_replaced(previous.id);
+        self.remember_replaced(&previous);
         replacement.took_over.store(true, Ordering::SeqCst);
         self.worker_names_released.notify_waiters();
         self.registrations_applied(&key, &replacement).await?;
@@ -381,7 +520,7 @@ impl Engine {
 
         let deadline = Instant::now() + drain;
         let unfinished = loop {
-            let unfinished = self.running_on(&previous).await;
+            let unfinished = self.running_on(&previous);
             if unfinished == 0 || Instant::now() >= deadline {
                 break unfinished;
             }
@@ -446,7 +585,7 @@ impl Engine {
         open.remove();
         let (completed, id) = (self.completed_handovers.clone(), id.to_string());
         completed.insert(id.clone());
-        tokio::spawn(async move {
+        iii_compose_base::task::spawn(async move {
             tokio::time::sleep(REMEMBERED_FOR).await;
             completed.remove(&id);
         });
@@ -481,17 +620,17 @@ impl Engine {
             // it was waiting for it or found it so.
             if let Some(holder) = &holder
                 && (replacement == Some(holder.id)
-                    || (untold && replacement.is_none() && holder.id != replaced))
+                    || (untold && replacement.is_none() && Some(holder.id) != replaced))
             {
                 return Ok((key, holder.clone()));
             }
             // The worker went away and came back, or was restarted: that one is the holder now.
             if let Some(holder) = &holder
-                && holder.id != replaced
+                && Some(holder.id) != replaced
                 && let Some(mut open) = self.handovers.get_mut(&key)
                 && open.id == id
             {
-                open.holder = holder.id;
+                open.holder = Some(holder.id);
             }
             if let Some(replacement) =
                 replacement.and_then(|worker| self.worker_registry.get_worker(&worker))
@@ -529,7 +668,9 @@ impl Engine {
     /// many registrations it queued in all.
     fn queued_registrations(&self, worker: &WorkerConnection) -> (HashSet<String>, usize) {
         match self.namespace_states.get(&worker.id).as_deref() {
-            Some(NamespaceState::Pending(queue, _)) => (queued_functions(queue), queue.len()),
+            Some(NamespaceState::Pending(queue, _)) => {
+                (queued_functions(worker, queue), queue.len())
+            }
             _ => Default::default(),
         }
     }
@@ -588,6 +729,14 @@ impl Engine {
             && !self.is_connection_tearing_down(worker_id)
     }
 
+    /// The connection that has the worker name `name` in `namespace` and registered with it.
+    pub(crate) fn worker_name_holder(&self, namespace: &str, name: &str) -> Option<Uuid> {
+        let key = (namespace.to_string(), name.to_string());
+        let holder = self.live_name_holder(&key)?.id;
+        let named = self.worker_registry.get_worker_name(&holder);
+        (named.as_deref() == Some(name)).then_some(holder)
+    }
+
     /// The live connection that holds the name `key`.
     fn live_name_holder(&self, key: &(String, String)) -> Option<WorkerConnection> {
         let holder = *self.worker_name_owners.get(key)?;
@@ -601,13 +750,14 @@ impl Engine {
     /// made itself are in the same set and do not count, those to its own
     /// functions included: one of them may be what asked for this handover,
     /// which would then wait on itself.
-    async fn running_on(&self, worker: &WorkerConnection) -> usize {
+    fn running_on(&self, worker: &WorkerConnection) -> usize {
         // The lock first: a call goes from one count to the other under it.
-        let calls = worker.invocations.read().await;
+        let _calls = worker.invocations.lock();
         let queueing = worker
             .calls_queueing
             .load(std::sync::atomic::Ordering::SeqCst);
-        let sent = calls
+        let sent: Vec<Uuid> = worker.executions.lock().keys().copied().collect();
+        let sent = sent
             .iter()
             .filter(|call| {
                 self.invocations
@@ -619,11 +769,14 @@ impl Engine {
     }
 }
 
-fn queued_functions(queue: &VecDeque<Message>) -> HashSet<String> {
+/// By the ids they get once they apply: with the prefix of the connection's session.
+fn queued_functions(worker: &WorkerConnection, queue: &VecDeque<Message>) -> HashSet<String> {
     queue
         .iter()
         .filter_map(|message| match message {
-            Message::RegisterFunction { id, .. } => Some(id.clone()),
+            Message::RegisterFunction { id, .. } => {
+                Some(super::resolve_registration_id(worker, id))
+            }
             _ => None,
         })
         .collect()
@@ -653,17 +806,13 @@ mod tests {
             sent.await;
         };
         call(worker.clone()).await;
-        assert_eq!(
-            engine.running_on(&worker).await,
-            0,
-            "not one it answers for"
-        );
+        assert_eq!(engine.running_on(&worker), 0, "not one it answers for");
         let waiting = tokio::spawn(call(worker.clone()));
-        while engine.running_on(&worker).await == 0 {
+        while engine.running_on(&worker) == 0 {
             tokio::task::yield_now().await;
         }
         waiting.abort();
         let _ = waiting.await;
-        assert_eq!(engine.running_on(&worker).await, 0, "given up");
+        assert_eq!(engine.running_on(&worker), 0, "given up");
     }
 }

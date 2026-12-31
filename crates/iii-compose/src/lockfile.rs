@@ -67,7 +67,7 @@ struct LockedContainer {
 }
 
 impl LockedContainer {
-    /// The platform whose build this entry installs.
+    /// The platform whose build this entry locks.
     fn platform(&self) -> Platform {
         if self.vm {
             Platform::Vm
@@ -100,6 +100,8 @@ pub struct PreparedLock {
     changed: bool,
     package_changes: BTreeSet<String>,
     install_statuses: BTreeMap<String, crate::registry::InstallStatus>,
+    /// The containers that `--no-vm` takes out of their VM: this host installs its own build.
+    out_of_vm: BTreeSet<String>,
 }
 
 impl PreparedLock {
@@ -180,11 +182,11 @@ impl PreparedLock {
     }
 
     /// The platform whose build container `key` installs: [`Platform::Vm`] for a binary package
-    /// that runs in a VM, else [`Platform::Host`].
+    /// that runs in a VM, on this host too, else [`Platform::Host`].
     pub fn platform(&self, key: &str) -> Platform {
-        self.lock
-            .containers
-            .get(key)
+        let entry = self.lock.containers.get(key);
+        entry
+            .filter(|_| !self.out_of_vm.contains(key))
             .map_or(Platform::Host, LockedContainer::platform)
     }
 
@@ -211,7 +213,7 @@ impl PreparedLock {
 
     fn check_platforms(&self) -> Result<()> {
         for (key, entry) in &self.lock.containers {
-            crate::registry::check_package_platform(key, &entry.resolved, entry.platform())?;
+            crate::registry::check_package_platform(key, &entry.resolved, self.platform(key))?;
         }
         Ok(())
     }
@@ -224,7 +226,7 @@ impl PreparedLock {
             .lock
             .containers
             .iter()
-            .map(|(key, entry)| (key.clone(), entry.resolved.clone(), entry.platform()))
+            .map(|(key, entry)| (key.clone(), entry.resolved.clone(), self.platform(key)))
             .collect::<Vec<_>>();
         let cache_root = cache_root.to_path_buf();
         let mut installs =
@@ -270,7 +272,7 @@ fn attach_entries(lock: &ComposeLock, compose: &mut ComposeFile) {
         };
         let requested = container.version.as_deref().unwrap_or("*");
         let worker = format!("package://{reference}");
-        let platform = crate::vm_binary::platform(container);
+        let platform = crate::vm_binary::platform_in_file(container);
         if let Some(entry) = lock
             .containers
             .get(key)
@@ -353,6 +355,7 @@ pub async fn prepare_frozen(compose: &mut ComposeFile, cache_root: &Path) -> Res
         changed: false,
         package_changes: BTreeSet::new(),
         install_statuses: BTreeMap::new(),
+        out_of_vm: out_of_vm(compose),
     };
     prepared.install(cache_root).await?;
     Ok(prepared)
@@ -398,7 +401,8 @@ fn frozen_lock(compose: &ComposeFile) -> Result<ComposeLock> {
                 ),
             });
         }
-        crate::registry::check_package_platform(key, &entry.resolved, *platform)?;
+        let here = crate::vm_binary::platform(&compose.containers[key]);
+        crate::registry::check_package_platform(key, &entry.resolved, here)?;
     }
     if let Some(extra) = lock
         .containers
@@ -429,7 +433,7 @@ pub(crate) fn concrete_versions(compose: &ComposeFile) -> Result<BTreeMap<String
             };
             let requested = container.version.as_deref().unwrap_or("*");
             let worker = format!("package://{reference}");
-            let platform = crate::vm_binary::platform(container);
+            let platform = crate::vm_binary::platform_in_file(container);
             lock.containers
                 .get(key)
                 .filter(|entry| entry.matches(&worker, requested, platform))
@@ -438,9 +442,10 @@ pub(crate) fn concrete_versions(compose: &ComposeFile) -> Result<BTreeMap<String
         .collect())
 }
 
-/// The version each lock entry holds, whether or not it still matches its declaration.
-pub(crate) fn locked_versions(compose_path: &Path) -> Result<BTreeMap<String, String>> {
-    Ok(load(&lock_path(compose_path))?
+/// The version each entry of the lock of `compose` holds, whether or not it still matches its
+/// declaration.
+pub(crate) fn locked_versions(compose: &ComposeFile) -> Result<BTreeMap<String, String>> {
+    Ok(load(&lock_path(&compose.path))?
         .map(|lock| {
             lock.containers
                 .into_iter()
@@ -450,9 +455,9 @@ pub(crate) fn locked_versions(compose_path: &Path) -> Result<BTreeMap<String, St
         .unwrap_or_default())
 }
 
-/// Returns package graph ownership recorded beside one compose file.
-pub(crate) fn graphs(compose_path: &Path) -> Result<BTreeMap<String, BTreeSet<String>>> {
-    Ok(load(&lock_path(compose_path))?
+/// Returns package graph ownership recorded in the lock of `compose`.
+pub(crate) fn graphs(compose: &ComposeFile) -> Result<BTreeMap<String, BTreeSet<String>>> {
+    Ok(load(&lock_path(&compose.path))?
         .map(|lock| lock.graphs)
         .unwrap_or_default())
 }
@@ -735,25 +740,33 @@ where
         graphs,
     };
     validate(&path, &lock)?;
-    // A lock written for iii cloud (`lock_published`) is not installed here: iii cloud checks its builds.
-    if check_host {
-        for (key, entry) in &lock.containers {
-            crate::registry::check_package_platform(key, &entry.resolved, entry.platform())?;
-        }
-    }
-    attach_entries(&lock, compose);
     let changed = previous.as_ref() != Some(&lock);
-    Ok(PreparedLock {
+    let prepared = PreparedLock {
         path,
         lock,
         existed: previous.is_some(),
         changed,
         package_changes,
         install_statuses: BTreeMap::new(),
-    })
+        out_of_vm: out_of_vm(compose),
+    };
+    // A lock written for iii cloud (`lock_published`) is not installed here: iii cloud checks its builds.
+    if check_host {
+        prepared.check_platforms()?;
+    }
+    attach_entries(&prepared.lock, compose);
+    Ok(prepared)
 }
 
-/// Every `package://` container: its key, reference, selector, and the platform it runs on.
+fn out_of_vm(compose: &ComposeFile) -> BTreeSet<String> {
+    let containers = compose.containers.iter();
+    containers
+        .filter(|(_, container)| container.vm_in_file.is_some())
+        .map(|(key, _)| key.clone())
+        .collect()
+}
+
+/// Every `package://` container: its key, reference, selector, and the platform the file runs it on.
 fn package_declarations(compose: &ComposeFile) -> Vec<(String, String, String, Platform)> {
     compose
         .containers
@@ -763,7 +776,7 @@ fn package_declarations(compose: &ComposeFile) -> Vec<(String, String, String, P
                 key.clone(),
                 reference.clone(),
                 container.version.clone().unwrap_or_else(|| "*".to_string()),
-                crate::vm_binary::platform(container),
+                crate::vm_binary::platform_in_file(container),
             )),
             WorkerSource::Path { .. } => None,
         })
@@ -803,7 +816,9 @@ fn runtime_package_changed_for(
 }
 
 /// The lock sits beside its compose file and replaces only the final extension.
-/// For example, `worker-compose.dev.yaml` uses `worker-compose.dev.lock`.
+/// For example, `worker-compose.dev.yaml` uses `worker-compose.dev.lock`. A file named through a
+/// link has its lock beside the real file: give this the path of a [`ComposeFile`] on disk, or
+/// one from `canonical_compose_file`.
 pub fn lock_path(compose_path: &Path) -> PathBuf {
     compose_path.with_extension("lock")
 }
@@ -917,6 +932,16 @@ fn validate(path: &Path, lock: &ComposeLock) -> Result<()> {
                 "container '{container}' has an unsafe resolved canonical package name"
             )));
         }
+        if entry
+            .resolved
+            .author
+            .as_deref()
+            .is_some_and(|author| !crate::fx::trust::is_author_handle(author))
+        {
+            return Err(invalid(format!(
+                "container '{container}' has an author that is not a registry author handle"
+            )));
+        }
         if !crate::registry::is_path_safe(&entry.resolved.version) {
             return Err(invalid(format!(
                 "container '{container}' has an unsafe resolved version"
@@ -1022,6 +1047,7 @@ mod tests {
                         name: "state".to_string(),
                         alias_of: None,
                         registry: crate::registry::DEFAULT_REGISTRY.to_string(),
+                        author: None,
                         version: "0.22.8".to_string(),
                         kind: "binary".to_string(),
                         artifacts: BTreeMap::from([(
@@ -1233,6 +1259,7 @@ mod tests {
             changed: true,
             package_changes: BTreeSet::new(),
             install_statuses: BTreeMap::new(),
+            out_of_vm: BTreeSet::new(),
         };
         let mut invalid = invalid;
         invalid
@@ -1966,6 +1993,36 @@ mod tests {
         assert_eq!(prepared.package_changes, BTreeSet::from(["vm".to_string()]));
     }
 
+    /// `--no-vm` installs the host's build, and the lock goes on naming the VM's, also after an
+    /// update: a host that runs the VM starts from it.
+    #[tokio::test]
+    async fn without_vms_the_lock_keeps_the_vm_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker-compose.yaml");
+        let force = BTreeSet::from(["vm".to_string()]);
+        let locked = async |no_vm: bool, force: &BTreeSet<String>| {
+            let prepare = async {
+                let mut compose = ComposeFile::parse(PLACED, &path).unwrap();
+                let resolve = |key: String, _, _, _| std::future::ready(Ok(placed_package(&key)));
+                let none = BTreeMap::new();
+                let prepared = prepare_metadata_with_resolver(&mut compose, force, &none, resolve);
+                let prepared = prepared.await.unwrap();
+                prepared.write_if_changed().unwrap();
+                preflight_frozen(&compose).unwrap();
+                assert!(compose.containers["vm"].resolved_package.is_some());
+                prepared
+            };
+            crate::sandbox::TEST_NO_VM.scope(no_vm, prepare).await
+        };
+        assert_eq!(locked(false, &force).await.platform("vm"), Platform::Vm);
+        for force in [&BTreeSet::new(), &force] {
+            let prepared = locked(true, force).await;
+            assert_eq!(prepared.platform("vm"), Platform::Host);
+            assert!(!prepared.changed);
+            assert_eq!(prepared.package_changes, BTreeSet::new());
+        }
+    }
+
     #[test]
     fn only_a_binary_package_locks_a_vm_build() {
         let dir = tempfile::tempdir().unwrap();
@@ -2371,6 +2428,136 @@ mod tests {
         assert_eq!(entry.resolved, package);
         // `up --frozen` and `iii cloud deploy` read it back as the declaration's own lock.
         assert!(frozen_lock(&compose).is_ok());
+    }
+
+    /// iii fx: a lock entry keeps its package's author as a handle, and has no key without one.
+    /// A handle that is not one is refused, as every other untrusted lock field.
+    #[test]
+    fn a_lock_round_trips_with_and_without_an_author() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker-compose.lock");
+        let without = lock();
+        let mut with = lock();
+        with.containers.get_mut("state").unwrap().resolved.author = Some("iii".to_string());
+        for (lock, author_line) in [(without, false), (with, true)] {
+            validate(&path, &lock).unwrap();
+            let text = serde_yaml::to_string(&lock).unwrap();
+            assert_eq!(
+                text.contains("\n      author: iii\n"),
+                author_line,
+                "{text}"
+            );
+            assert_eq!(text.contains("author"), author_line, "{text}");
+            write_atomically(&path, &text).unwrap();
+            assert_eq!(load(&path).unwrap(), Some(lock));
+        }
+        for bad in ["Acme", "", "-iii", "a/b"] {
+            let mut lock = lock();
+            lock.containers.get_mut("state").unwrap().resolved.author = Some(bad.to_string());
+            assert!(
+                matches!(
+                    validate(&path, &lock),
+                    Err(ComposeError::InvalidLock { .. })
+                ),
+                "{bad}"
+            );
+        }
+    }
+
+    /// A lock written before iii fx has no author: it still reads, and `--frozen` still starts
+    /// from it. The author is missing, not out of date: only `compose::update` records it.
+    #[tokio::test]
+    async fn a_lock_without_an_author_still_starts_frozen() {
+        let dir = tempfile::tempdir().unwrap();
+        let compose_path = dir.path().join("worker-compose.yaml");
+        std::fs::write(
+            &compose_path,
+            "containers:\n  state:\n    worker: package://api.workers.iii.dev/state\n    version: next\n",
+        )
+        .unwrap();
+        let before = serde_yaml::to_string(&lock()).unwrap();
+        assert!(!before.contains("author"), "{before}");
+        write_atomically(&lock_path(&compose_path), &before).unwrap();
+        let mut compose = ComposeFile::load(&compose_path).unwrap();
+
+        preflight_frozen(&compose).unwrap();
+        attach(&mut compose).unwrap();
+        let attached = compose.containers["state"]
+            .resolved_package
+            .as_ref()
+            .unwrap();
+        assert_eq!(attached.author, None);
+        assert_eq!(
+            crate::fx::trust::ceiling(&compose.containers["state"], &compose.fx.trusted_authors),
+            crate::fx::trust::Ceiling::SelfDeclared
+        );
+        assert!(crate::fx::trust::unrecorded_author(
+            &compose.containers["state"]
+        ));
+        assert_eq!(
+            std::fs::read_to_string(lock_path(&compose_path)).unwrap(),
+            before
+        );
+    }
+
+    /// The author `/resolve` names reaches the lock written for a package of the default
+    /// registry, and only there: another registry's author is never written.
+    #[tokio::test]
+    async fn a_resolved_author_is_locked_for_the_default_registry_only() {
+        let server = MockServer::start().await;
+        for name in ["state", "tool"] {
+            Mock::given(matchers::method("POST"))
+                .and(matchers::path("/resolve"))
+                .and(matchers::body_partial_json(
+                    serde_json::json!({ "worker": name }),
+                ))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "graph": [{
+                        "name": name, "version": "1.0.0", "type": "binary",
+                        "binaries": { (crate::registry::host_target()): {
+                            "sha256": "a".repeat(64), "url": format!("https://example.test/{name}")
+                        }},
+                        "author": { "handle": "acme", "verified": false },
+                    }]
+                })))
+                .mount(&server)
+                .await;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let compose_path = dir.path().join("worker-compose.yaml");
+        std::fs::write(
+            &compose_path,
+            "containers:\n  state: {worker: package://state, version: 1.0.0}\n  tool: {worker: package://registry.example.test/tool, version: 1.0.0}\n",
+        )
+        .unwrap();
+        let mut compose = ComposeFile::load(&compose_path).unwrap();
+
+        let prepared = crate::registry::TEST_REGISTRY
+            .scope(
+                server.uri(),
+                prepare_metadata(&mut compose, &BTreeSet::new()),
+            )
+            .await
+            .unwrap();
+        prepared.write_if_changed().unwrap();
+
+        let locked = load(&lock_path(&compose_path)).unwrap().unwrap();
+        assert_eq!(
+            locked.containers["state"].resolved.author.as_deref(),
+            Some("acme")
+        );
+        assert_eq!(locked.containers["tool"].resolved.author, None);
+        assert_eq!(
+            compose.containers["state"]
+                .resolved_package
+                .as_ref()
+                .unwrap()
+                .author
+                .as_deref(),
+            Some("acme")
+        );
+        let text = std::fs::read_to_string(lock_path(&compose_path)).unwrap();
+        assert_eq!(text.matches("author: acme").count(), 1, "{text}");
     }
 
     /// The lock iii cloud deploys is not installed here: a binary with no build for this host

@@ -107,6 +107,7 @@ describe('Sdk – reconnect reattach handshake', () => {
       const sock1 = sockets[1]
       expect(sock1).toBeDefined()
       sock1.simulateOpen()
+      sock1.emit('message', JSON.stringify({ type: 'workerregistered', worker_id: 'w-2' }))
 
       const sent1 = sock1.sentMessages()
       const reattachIdx = sent1.findIndex((m) => m.type === 'reattach')

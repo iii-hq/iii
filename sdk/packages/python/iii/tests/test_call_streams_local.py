@@ -240,6 +240,39 @@ def test_local_reports_carry_streams_as_stream_info(engine: FakeEngine, connect:
     assert item["input"] == {"body": {"stream": True, "direction": "read", "id": body.id}}
 
 
+# ── a ref passed on ───────────────────────────────────────────────────────────────
+
+
+def test_a_stream_passed_on_is_marked_before_the_send_and_only_the_callers(engine: FakeEngine, connect: Any) -> None:
+    client = connect(engine)
+    sent: list[Any] = []
+    got: list[Any] = []
+    marked_at_send: list[bool] = []
+
+    async def forward(payload: dict[str, Any]) -> None:
+        sent.append(payload["out"])
+        await client.call_async({"function_id": "st::b", "payload": payload, "action": CallAction.Void()})
+
+    async def receive(payload: dict[str, Any]) -> None:
+        got.append(payload["out"])
+        payload["out"].keep_open()
+
+    def relay(frame: dict[str, Any]) -> list[dict[str, Any]] | None:
+        if frame.get("type") != "invokefunction" or frame.get("function_id") != "st::b":
+            return None
+        marked_at_send.append(sent[0]._transferred)
+        return [invoke("st::b", frame["data"])]
+
+    engine.on_frame = relay
+    client.register_function("st::a", forward)
+    client.register_function("st::b", receive)
+    engine.deliver(invoke("st::a", {"out": _WRITE_REF}))
+    wait_until(lambda: bool(got), what="st::b invoked")
+    assert marked_at_send == [True]
+    assert got[0] is not sent[0] and got[0]._ref == sent[0]._ref
+    assert not got[0]._transferred
+
+
 # ── what is refused before anything is sent ───────────────────────────────────────
 
 

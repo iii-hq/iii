@@ -15,7 +15,6 @@ from collections import defaultdict, deque
 from typing import TYPE_CHECKING, Any, Sequence
 
 if TYPE_CHECKING:
-    from opentelemetry.sdk._logs.export import LogExportResult
     from opentelemetry.sdk.metrics.export import MetricExportResult
     from opentelemetry.sdk.trace.export import SpanExportResult
 
@@ -294,22 +293,29 @@ class EngineSpanExporter:
         return True
 
 
+def _log_export_result() -> Any:
+    """The result type of a log exporter: its old name `LogExportResult` is gone since OpenTelemetry 1.46."""
+    from ._otel_logs import logs_export
+
+    export = logs_export()
+    return getattr(export, "LogRecordExportResult", None) or getattr(export, "LogExportResult")
+
+
 class EngineLogExporter:
     """LogExporter that sends OTLP JSON over the engine WebSocket connection."""
 
     def __init__(self, connection: SharedEngineConnection) -> None:
         self._connection = connection
 
-    def export(self, batch: Sequence[Any]) -> LogExportResult:
-        from opentelemetry.sdk._logs.export import LogExportResult
-
+    def export(self, batch: Sequence[Any]) -> Any:
+        result = _log_export_result()
         try:
             json_bytes = _serialize_logs(batch)
             self._connection.send_threadsafe(b"LOGS", json_bytes)
-            return LogExportResult.SUCCESS
+            return result.SUCCESS
         except Exception:
             log.exception("EngineLogExporter.export failed")
-            return LogExportResult.FAILURE
+            return result.FAILURE
 
     def shutdown(self) -> None:
         pass

@@ -1,0 +1,843 @@
+{
+  "calls": [
+    {
+      "file": "src/boot.rs",
+      "line": 84,
+      "target": "engine::workers::list",
+      "how": "constant",
+      "text": "LIST_WORKERS_FUNCTION_ID.to_string()",
+      "functions": ["start"]
+    },
+    {
+      "file": "src/configuration.rs",
+      "line": 97,
+      "target": null,
+      "how": "not known",
+      "text": "function",
+      "functions": ["start"]
+    },
+    {
+      "file": "src/configuration.rs",
+      "line": 117,
+      "target": "configuration::get",
+      "how": "helper",
+      "text": "\"configuration::get\"",
+      "functions": ["start"]
+    },
+    {
+      "file": "src/configuration.rs",
+      "line": 132,
+      "target": "configuration::set",
+      "how": "helper",
+      "text": "\"configuration::set\"",
+      "functions": ["start"]
+    },
+    {
+      "file": "src/configuration.rs",
+      "line": 199,
+      "target": "configuration::get",
+      "how": "helper",
+      "text": "\"configuration::get\"",
+      "functions": ["start", "state::on-config-change"]
+    },
+    {
+      "file": "src/functions.rs",
+      "line": 817,
+      "target": "engine::workers::list",
+      "how": "fixed text",
+      "text": "\"engine::workers::list\".to_string()",
+      "functions": ["state::claim-namespace"]
+    },
+    {
+      "file": "src/on_changed.rs",
+      "line": 65,
+      "target": "state::on-changed",
+      "how": "constant",
+      "text": "ON_CHANGED_FN.to_string()",
+      "functions": ["state::compare-and-set", "state::delete", "state::set", "state::update"]
+    }
+  ],
+  "types": [
+    {
+      "file": "src/adapters.rs",
+      "line": 731,
+      "lines": [729, 739],
+      "text": "Connect<Redis>",
+      "effect": {
+        "kind": "connect",
+        "config": "adapter.config.redis_url",
+        "default": "redis://localhost:6379"
+      },
+      "why": "",
+      "functions": ["start"]
+    },
+    {
+      "file": "src/configuration.rs",
+      "line": 100,
+      "lines": [95, 102],
+      "text": "Call<ConfigurationRegister>",
+      "effect": {
+        "kind": "call",
+        "function": "configuration::register"
+      },
+      "why": "",
+      "functions": ["start"]
+    },
+    {
+      "file": "src/configuration.rs",
+      "line": 99,
+      "lines": [95, 102],
+      "text": "Call<ConfigurationGet>",
+      "effect": {
+        "kind": "call",
+        "function": "configuration::get"
+      },
+      "why": "",
+      "functions": ["start"]
+    },
+    {
+      "file": "src/configuration.rs",
+      "line": 98,
+      "lines": [95, 102],
+      "text": "Call<ConfigurationEnsure>",
+      "effect": {
+        "kind": "call",
+        "function": "configuration::ensure"
+      },
+      "why": "",
+      "functions": ["start"]
+    },
+    {
+      "file": "src/functions.rs",
+      "line": 291,
+      "lines": [281, 292],
+      "text": "Write<Entry>",
+      "effect": {
+        "kind": "write",
+        "folder": null,
+        "config": "adapter.config.file_path",
+        "default": "data/state"
+      },
+      "why": "",
+      "functions": ["start", "state::claim-namespace"]
+    },
+    {
+      "file": "src/functions.rs",
+      "line": 290,
+      "lines": [281, 292],
+      "text": "Read<Entry>",
+      "effect": {
+        "kind": "read",
+        "folder": null,
+        "config": "adapter.config.file_path",
+        "default": "data/state"
+      },
+      "why": "",
+      "functions": ["start", "state::claim-namespace"]
+    },
+    {
+      "file": "src/functions.rs",
+      "line": 299,
+      "lines": [296, 302],
+      "text": "Write<Entry>",
+      "effect": {
+        "kind": "write",
+        "folder": null,
+        "config": "adapter.config.file_path",
+        "default": "data/state"
+      },
+      "why": "",
+      "functions": ["start", "state::claim-namespace"]
+    },
+    {
+      "file": "src/functions.rs",
+      "line": 434,
+      "lines": [429, 437],
+      "text": "Write<Entry>",
+      "effect": {
+        "kind": "write",
+        "folder": null,
+        "config": "adapter.config.file_path",
+        "default": "data/state"
+      },
+      "why": "",
+      "functions": ["state::set"]
+    },
+    {
+      "file": "src/functions.rs",
+      "line": 433,
+      "lines": [429, 437],
+      "text": "Read<Entry>",
+      "effect": {
+        "kind": "read",
+        "folder": null,
+        "config": "adapter.config.file_path",
+        "default": "data/state"
+      },
+      "why": "",
+      "functions": ["state::set"]
+    },
+    {
+      "file": "src/functions.rs",
+      "line": 477,
+      "lines": [467, 478],
+      "text": "Write<Entry>",
+      "effect": {
+        "kind": "write",
+        "folder": null,
+        "config": "adapter.config.file_path",
+        "default": "data/state"
+      },
+      "why": "",
+      "functions": ["state::compare-and-set"]
+    },
+    {
+      "file": "src/functions.rs",
+      "line": 476,
+      "lines": [467, 478],
+      "text": "Read<Entry>",
+      "effect": {
+        "kind": "read",
+        "folder": null,
+        "config": "adapter.config.file_path",
+        "default": "data/state"
+      },
+      "why": "",
+      "functions": ["state::compare-and-set"]
+    },
+    {
+      "file": "src/functions.rs",
+      "line": 541,
+      "lines": [536, 542],
+      "text": "Write<Entry>",
+      "effect": {
+        "kind": "write",
+        "folder": null,
+        "config": "adapter.config.file_path",
+        "default": "data/state"
+      },
+      "why": "",
+      "functions": ["state::barrier"]
+    },
+    {
+      "file": "src/functions.rs",
+      "line": 540,
+      "lines": [536, 542],
+      "text": "Read<Entry>",
+      "effect": {
+        "kind": "read",
+        "folder": null,
+        "config": "adapter.config.file_path",
+        "default": "data/state"
+      },
+      "why": "",
+      "functions": ["state::barrier"]
+    },
+    {
+      "file": "src/functions.rs",
+      "line": 566,
+      "lines": [561, 568],
+      "text": "Read<Entry>",
+      "effect": {
+        "kind": "read",
+        "folder": null,
+        "config": "adapter.config.file_path",
+        "default": "data/state"
+      },
+      "why": "",
+      "functions": ["state::get"]
+    },
+    {
+      "file": "src/functions.rs",
+      "line": 594,
+      "lines": [590, 599],
+      "text": "Read<Entry>",
+      "effect": {
+        "kind": "read",
+        "folder": null,
+        "config": "adapter.config.file_path",
+        "default": "data/state"
+      },
+      "why": "",
+      "functions": ["state::delete"]
+    },
+    {
+      "file": "src/functions.rs",
+      "line": 604,
+      "lines": [600, 607],
+      "text": "Write<Entry>",
+      "effect": {
+        "kind": "write",
+        "folder": null,
+        "config": "adapter.config.file_path",
+        "default": "data/state"
+      },
+      "why": "",
+      "functions": ["state::delete"]
+    },
+    {
+      "file": "src/functions.rs",
+      "line": 603,
+      "lines": [600, 607],
+      "text": "Delete<Entry>",
+      "effect": {
+        "kind": "delete",
+        "folder": null,
+        "config": "adapter.config.file_path",
+        "default": "data/state"
+      },
+      "why": "",
+      "functions": ["state::delete"]
+    },
+    {
+      "file": "src/functions.rs",
+      "line": 643,
+      "lines": [638, 646],
+      "text": "Write<Entry>",
+      "effect": {
+        "kind": "write",
+        "folder": null,
+        "config": "adapter.config.file_path",
+        "default": "data/state"
+      },
+      "why": "",
+      "functions": ["state::update"]
+    },
+    {
+      "file": "src/functions.rs",
+      "line": 642,
+      "lines": [638, 646],
+      "text": "Read<Entry>",
+      "effect": {
+        "kind": "read",
+        "folder": null,
+        "config": "adapter.config.file_path",
+        "default": "data/state"
+      },
+      "why": "",
+      "functions": ["state::update"]
+    },
+    {
+      "file": "src/functions.rs",
+      "line": 682,
+      "lines": [678, 685],
+      "text": "Read<Entry>",
+      "effect": {
+        "kind": "read",
+        "folder": null,
+        "config": "adapter.config.file_path",
+        "default": "data/state"
+      },
+      "why": "",
+      "functions": ["state::list"]
+    },
+    {
+      "file": "src/functions.rs",
+      "line": 715,
+      "lines": [711, 718],
+      "text": "Read<Entry>",
+      "effect": {
+        "kind": "read",
+        "folder": null,
+        "config": "adapter.config.file_path",
+        "default": "data/state"
+      },
+      "why": "",
+      "functions": ["state::list_keys"]
+    },
+    {
+      "file": "src/functions.rs",
+      "line": 740,
+      "lines": [736, 743],
+      "text": "Read<Entry>",
+      "effect": {
+        "kind": "read",
+        "folder": null,
+        "config": "adapter.config.file_path",
+        "default": "data/state"
+      },
+      "why": "",
+      "functions": ["state::list_groups"]
+    },
+    {
+      "file": "src/functions.rs",
+      "line": 984,
+      "lines": [1, 1710],
+      "text": "Write<Entry>",
+      "effect": {
+        "kind": "write",
+        "folder": null,
+        "config": "adapter.config.file_path",
+        "default": "data/state"
+      },
+      "why": "",
+      "functions": ["state::claim-namespace"]
+    },
+    {
+      "file": "src/functions.rs",
+      "line": 1003,
+      "lines": [999, 1006],
+      "text": "Read<Entry>",
+      "effect": {
+        "kind": "read",
+        "folder": null,
+        "config": "adapter.config.file_path",
+        "default": "data/state"
+      },
+      "why": "",
+      "functions": ["start"]
+    },
+    {
+      "file": "src/functions.rs",
+      "line": 1065,
+      "lines": [1060, 1067],
+      "text": "Read<Entry>",
+      "effect": {
+        "kind": "read",
+        "folder": null,
+        "config": "adapter.config.file_path",
+        "default": "data/state"
+      },
+      "why": "",
+      "functions": ["start", "state::claim-namespace"]
+    },
+    {
+      "file": "src/functions.rs",
+      "line": 1095,
+      "lines": [1091, 1096],
+      "text": "Read<Entry>",
+      "effect": {
+        "kind": "read",
+        "folder": null,
+        "config": "adapter.config.file_path",
+        "default": "data/state"
+      },
+      "why": "",
+      "functions": ["start", "state::claim-namespace"]
+    },
+    {
+      "file": "src/store.rs",
+      "line": 137,
+      "lines": [137, 143],
+      "text": "Read<Entry>",
+      "effect": {
+        "kind": "read",
+        "folder": null,
+        "config": "adapter.config.file_path",
+        "default": "data/state"
+      },
+      "why": "",
+      "functions": ["start"]
+    },
+    {
+      "file": "src/store.rs",
+      "line": 154,
+      "lines": [154, 154],
+      "text": "Write<Entry>",
+      "effect": {
+        "kind": "write",
+        "folder": null,
+        "config": "adapter.config.file_path",
+        "default": "data/state"
+      },
+      "why": "",
+      "functions": ["start", "state::claim-namespace", "state::on-config-change"]
+    },
+    {
+      "file": "src/store.rs",
+      "line": 160,
+      "lines": [160, 160],
+      "text": "Write<Entry>",
+      "effect": {
+        "kind": "write",
+        "folder": null,
+        "config": "adapter.config.file_path",
+        "default": "data/state"
+      },
+      "why": "",
+      "functions": ["start", "state::claim-namespace", "state::on-config-change"]
+    },
+    {
+      "file": "src/store.rs",
+      "line": 162,
+      "lines": [162, 168],
+      "text": "Delete<Entry>",
+      "effect": {
+        "kind": "delete",
+        "folder": null,
+        "config": "adapter.config.file_path",
+        "default": "data/state"
+      },
+      "why": "",
+      "functions": ["start", "state::claim-namespace", "state::on-config-change"]
+    },
+    {
+      "file": "src/store.rs",
+      "line": 187,
+      "lines": [187, 191],
+      "text": "Delete<Entry>",
+      "effect": {
+        "kind": "delete",
+        "folder": null,
+        "config": "adapter.config.file_path",
+        "default": "data/state"
+      },
+      "why": "",
+      "functions": ["start", "state::claim-namespace", "state::on-config-change"]
+    },
+    {
+      "file": "src/store.rs",
+      "line": 267,
+      "lines": [267, 269],
+      "text": "Write<Entry>",
+      "effect": {
+        "kind": "write",
+        "folder": null,
+        "config": "adapter.config.file_path",
+        "default": "data/state"
+      },
+      "why": "",
+      "functions": ["start"]
+    }
+  ],
+  "functions": {
+    "state::barrier": [
+      ["src/adapters.rs", 116, 118],
+      ["src/adapters.rs", 149, 160],
+      ["src/adapters.rs", 828, 841],
+      ["src/adapters.rs", 876, 890],
+      ["src/barrier.rs", 40, 62],
+      ["src/barrier.rs", 66, 71],
+      ["src/barrier.rs", 98, 100],
+      ["src/barrier.rs", 130, 234],
+      ["src/functions.rs", 184, 186],
+      ["src/functions.rs", 188, 190],
+      ["src/functions.rs", 525, 550],
+      ["src/functions.rs", 1216, 1222],
+      ["src/functions.rs", 1263, 1271],
+      ["src/json_budget.rs", 15, 22],
+      ["src/store.rs", 525, 532],
+      ["src/store.rs", 625, 658],
+      ["src/structs.rs", 59, 61],
+      ["src/structs.rs", 65, 67]
+    ],
+    "state::claim-namespace": [
+      ["src/adapters.rs", 29, 35],
+      ["src/adapters.rs", 90, 92],
+      ["src/adapters.rs", 110, 115],
+      ["src/adapters.rs", 116, 118],
+      ["src/adapters.rs", 136, 147],
+      ["src/adapters.rs", 161, 163],
+      ["src/adapters.rs", 174, 176],
+      ["src/adapters.rs", 714, 724],
+      ["src/adapters.rs", 751, 821],
+      ["src/adapters.rs", 843, 874],
+      ["src/adapters.rs", 876, 890],
+      ["src/adapters.rs", 976, 994],
+      ["src/disk_format.rs", 55, 57],
+      ["src/disk_format.rs", 59, 75],
+      ["src/disk_format.rs", 77, 82],
+      ["src/disk_format.rs", 135, 160],
+      ["src/functions.rs", 93, 100],
+      ["src/functions.rs", 109, 161],
+      ["src/functions.rs", 167, 182],
+      ["src/functions.rs", 184, 186],
+      ["src/functions.rs", 188, 190],
+      ["src/functions.rs", 193, 195],
+      ["src/functions.rs", 198, 203],
+      ["src/functions.rs", 206, 212],
+      ["src/functions.rs", 223, 234],
+      ["src/functions.rs", 274, 316],
+      ["src/functions.rs", 382, 389],
+      ["src/functions.rs", 798, 810],
+      ["src/functions.rs", 815, 839],
+      ["src/functions.rs", 849, 927],
+      ["src/functions.rs", 935, 970],
+      ["src/functions.rs", 972, 987],
+      ["src/functions.rs", 1043, 1128],
+      ["src/functions.rs", 1202, 1215],
+      ["src/functions.rs", 1216, 1222],
+      ["src/functions.rs", 1234, 1251],
+      ["src/functions.rs", 1252, 1262],
+      ["src/functions.rs", 1272, 1274],
+      ["src/json_budget.rs", 15, 22],
+      ["src/json_budget.rs", 23, 25],
+      ["src/store.rs", 53, 58],
+      ["src/store.rs", 60, 64],
+      ["src/store.rs", 72, 83],
+      ["src/store.rs", 102, 104],
+      ["src/store.rs", 153, 171],
+      ["src/store.rs", 173, 183],
+      ["src/store.rs", 185, 192],
+      ["src/store.rs", 199, 201],
+      ["src/store.rs", 390, 417],
+      ["src/store.rs", 419, 484],
+      ["src/store.rs", 489, 504],
+      ["src/store.rs", 506, 521],
+      ["src/store.rs", 525, 532],
+      ["src/store.rs", 584, 616],
+      ["src/store.rs", 696, 707],
+      ["src/structs.rs", 59, 61],
+      ["src/structs.rs", 65, 67]
+    ],
+    "state::compare-and-set": [
+      ["src/adapters.rs", 29, 35],
+      ["src/adapters.rs", 116, 118],
+      ["src/adapters.rs", 136, 147],
+      ["src/adapters.rs", 751, 821],
+      ["src/adapters.rs", 876, 890],
+      ["src/functions.rs", 88, 90],
+      ["src/functions.rs", 102, 104],
+      ["src/functions.rs", 184, 186],
+      ["src/functions.rs", 188, 190],
+      ["src/functions.rs", 193, 195],
+      ["src/functions.rs", 214, 221],
+      ["src/functions.rs", 339, 341],
+      ["src/functions.rs", 343, 367],
+      ["src/functions.rs", 355, 363],
+      ["src/functions.rs", 391, 406],
+      ["src/functions.rs", 463, 515],
+      ["src/functions.rs", 1216, 1222],
+      ["src/functions.rs", 1234, 1251],
+      ["src/functions.rs", 1295, 1297],
+      ["src/functions.rs", 1298, 1300],
+      ["src/json_budget.rs", 15, 22],
+      ["src/on_changed.rs", 58, 60],
+      ["src/on_changed.rs", 62, 74],
+      ["src/on_changed.rs", 100, 108],
+      ["src/on_changed.rs", 113, 127],
+      ["src/store.rs", 525, 532],
+      ["src/store.rs", 584, 616],
+      ["src/structs.rs", 59, 61],
+      ["src/structs.rs", 65, 67]
+    ],
+    "state::delete": [
+      ["src/adapters.rs", 116, 118],
+      ["src/adapters.rs", 119, 124],
+      ["src/adapters.rs", 714, 724],
+      ["src/adapters.rs", 876, 890],
+      ["src/adapters.rs", 965, 974],
+      ["src/functions.rs", 88, 90],
+      ["src/functions.rs", 102, 104],
+      ["src/functions.rs", 184, 186],
+      ["src/functions.rs", 188, 190],
+      ["src/functions.rs", 193, 195],
+      ["src/functions.rs", 214, 221],
+      ["src/functions.rs", 339, 341],
+      ["src/functions.rs", 343, 367],
+      ["src/functions.rs", 355, 363],
+      ["src/functions.rs", 382, 389],
+      ["src/functions.rs", 391, 406],
+      ["src/functions.rs", 586, 625],
+      ["src/functions.rs", 1216, 1222],
+      ["src/functions.rs", 1223, 1225],
+      ["src/functions.rs", 1295, 1297],
+      ["src/functions.rs", 1298, 1300],
+      ["src/json_budget.rs", 15, 22],
+      ["src/on_changed.rs", 58, 60],
+      ["src/on_changed.rs", 62, 74],
+      ["src/on_changed.rs", 100, 108],
+      ["src/on_changed.rs", 113, 127],
+      ["src/store.rs", 525, 532],
+      ["src/store.rs", 534, 568],
+      ["src/store.rs", 570, 575],
+      ["src/structs.rs", 59, 61],
+      ["src/structs.rs", 65, 67]
+    ],
+    "state::get": [
+      ["src/adapters.rs", 116, 118],
+      ["src/adapters.rs", 876, 890],
+      ["src/functions.rs", 88, 90],
+      ["src/functions.rs", 184, 186],
+      ["src/functions.rs", 193, 195],
+      ["src/functions.rs", 214, 221],
+      ["src/functions.rs", 382, 389],
+      ["src/functions.rs", 559, 576],
+      ["src/functions.rs", 1216, 1222],
+      ["src/store.rs", 525, 532],
+      ["src/structs.rs", 59, 61]
+    ],
+    "state::list": [
+      ["src/adapters.rs", 116, 118],
+      ["src/adapters.rs", 161, 163],
+      ["src/adapters.rs", 876, 890],
+      ["src/adapters.rs", 976, 994],
+      ["src/functions.rs", 88, 90],
+      ["src/functions.rs", 184, 186],
+      ["src/functions.rs", 193, 195],
+      ["src/functions.rs", 214, 221],
+      ["src/functions.rs", 382, 389],
+      ["src/functions.rs", 674, 696],
+      ["src/functions.rs", 1216, 1222],
+      ["src/functions.rs", 1272, 1274],
+      ["src/store.rs", 525, 532],
+      ["src/store.rs", 696, 707],
+      ["src/structs.rs", 59, 61]
+    ],
+    "state::list_groups": [
+      ["src/adapters.rs", 167, 169],
+      ["src/adapters.rs", 1004, 1040],
+      ["src/functions.rs", 88, 90],
+      ["src/functions.rs", 184, 186],
+      ["src/functions.rs", 193, 195],
+      ["src/functions.rs", 733, 756],
+      ["src/functions.rs", 1278, 1280],
+      ["src/store.rs", 716, 719]
+    ],
+    "state::list_keys": [
+      ["src/adapters.rs", 116, 118],
+      ["src/adapters.rs", 164, 166],
+      ["src/adapters.rs", 876, 890],
+      ["src/adapters.rs", 996, 1002],
+      ["src/functions.rs", 88, 90],
+      ["src/functions.rs", 184, 186],
+      ["src/functions.rs", 193, 195],
+      ["src/functions.rs", 214, 221],
+      ["src/functions.rs", 707, 724],
+      ["src/functions.rs", 1216, 1222],
+      ["src/functions.rs", 1275, 1277],
+      ["src/store.rs", 525, 532],
+      ["src/store.rs", 709, 714],
+      ["src/structs.rs", 59, 61]
+    ],
+    "state::on-changed": [
+      ["src/on_changed.rs", 79, 81],
+      ["src/on_changed.rs", 90, 94]
+    ],
+    "state::on-config-change": [
+      ["src/adapters.rs", 85, 87],
+      ["src/adapters.rs", 90, 92],
+      ["src/adapters.rs", 116, 118],
+      ["src/adapters.rs", 170, 173],
+      ["src/adapters.rs", 174, 176],
+      ["src/adapters.rs", 876, 890],
+      ["src/config.rs", 56, 63],
+      ["src/config.rs", 69, 75],
+      ["src/config.rs", 106, 110],
+      ["src/configuration.rs", 46, 56],
+      ["src/configuration.rs", 151, 153],
+      ["src/configuration.rs", 156, 167],
+      ["src/configuration.rs", 179, 195],
+      ["src/configuration.rs", 198, 211],
+      ["src/configuration.rs", 215, 217],
+      ["src/configuration.rs", 222, 224],
+      ["src/configuration.rs", 243, 253],
+      ["src/configuration.rs", 272, 316],
+      ["src/configuration.rs", 318, 357],
+      ["src/disk_format.rs", 55, 57],
+      ["src/disk_format.rs", 59, 75],
+      ["src/disk_format.rs", 77, 82],
+      ["src/disk_format.rs", 135, 160],
+      ["src/functions.rs", 184, 186],
+      ["src/functions.rs", 188, 190],
+      ["src/functions.rs", 1216, 1222],
+      ["src/functions.rs", 1252, 1262],
+      ["src/json_budget.rs", 15, 22],
+      ["src/json_budget.rs", 23, 25],
+      ["src/store.rs", 53, 58],
+      ["src/store.rs", 60, 64],
+      ["src/store.rs", 72, 83],
+      ["src/store.rs", 102, 104],
+      ["src/store.rs", 153, 171],
+      ["src/store.rs", 173, 183],
+      ["src/store.rs", 185, 192],
+      ["src/store.rs", 199, 201],
+      ["src/store.rs", 306, 328],
+      ["src/store.rs", 335, 350],
+      ["src/store.rs", 352, 381],
+      ["src/store.rs", 390, 417],
+      ["src/store.rs", 419, 484],
+      ["src/store.rs", 489, 504],
+      ["src/store.rs", 525, 532],
+      ["src/structs.rs", 59, 61]
+    ],
+    "state::set": [
+      ["src/adapters.rs", 110, 115],
+      ["src/adapters.rs", 714, 724],
+      ["src/adapters.rs", 843, 874],
+      ["src/functions.rs", 88, 90],
+      ["src/functions.rs", 102, 104],
+      ["src/functions.rs", 184, 186],
+      ["src/functions.rs", 188, 190],
+      ["src/functions.rs", 193, 195],
+      ["src/functions.rs", 214, 221],
+      ["src/functions.rs", 339, 341],
+      ["src/functions.rs", 343, 367],
+      ["src/functions.rs", 355, 363],
+      ["src/functions.rs", 391, 406],
+      ["src/functions.rs", 416, 452],
+      ["src/functions.rs", 1202, 1215],
+      ["src/functions.rs", 1295, 1297],
+      ["src/functions.rs", 1298, 1300],
+      ["src/json_budget.rs", 5, 37],
+      ["src/json_budget.rs", 15, 22],
+      ["src/on_changed.rs", 58, 60],
+      ["src/on_changed.rs", 62, 74],
+      ["src/on_changed.rs", 100, 108],
+      ["src/on_changed.rs", 113, 127],
+      ["src/store.rs", 506, 521],
+      ["src/structs.rs", 65, 67]
+    ],
+    "state::update": [
+      ["src/adapters.rs", 116, 118],
+      ["src/adapters.rs", 125, 135],
+      ["src/adapters.rs", 714, 724],
+      ["src/adapters.rs", 876, 890],
+      ["src/adapters.rs", 892, 963],
+      ["src/functions.rs", 88, 90],
+      ["src/functions.rs", 102, 104],
+      ["src/functions.rs", 184, 186],
+      ["src/functions.rs", 188, 190],
+      ["src/functions.rs", 193, 195],
+      ["src/functions.rs", 214, 221],
+      ["src/functions.rs", 339, 341],
+      ["src/functions.rs", 343, 367],
+      ["src/functions.rs", 355, 363],
+      ["src/functions.rs", 391, 406],
+      ["src/functions.rs", 634, 665],
+      ["src/functions.rs", 1216, 1222],
+      ["src/functions.rs", 1226, 1233],
+      ["src/functions.rs", 1295, 1297],
+      ["src/functions.rs", 1298, 1300],
+      ["src/json_budget.rs", 15, 22],
+      ["src/on_changed.rs", 58, 60],
+      ["src/on_changed.rs", 62, 74],
+      ["src/on_changed.rs", 100, 108],
+      ["src/on_changed.rs", 113, 127],
+      ["src/store.rs", 525, 532],
+      ["src/store.rs", 660, 692],
+      ["src/structs.rs", 59, 61],
+      ["src/structs.rs", 65, 67],
+      ["src/update_ops.rs", 37, 44],
+      ["src/update_ops.rs", 49, 61],
+      ["src/update_ops.rs", 63, 69],
+      ["src/update_ops.rs", 71, 79],
+      ["src/update_ops.rs", 81, 130],
+      ["src/update_ops.rs", 132, 138],
+      ["src/update_ops.rs", 140, 146],
+      ["src/update_ops.rs", 148, 198],
+      ["src/update_ops.rs", 205, 234],
+      ["src/update_ops.rs", 236, 245],
+      ["src/update_ops.rs", 247, 249],
+      ["src/update_ops.rs", 251, 259],
+      ["src/update_ops.rs", 261, 284],
+      ["src/update_ops.rs", 286, 309],
+      ["src/update_ops.rs", 311, 317],
+      ["src/update_ops.rs", 319, 590],
+      ["src/update_ops.rs", 592, 638],
+      ["src/update_ops.rs", 640, 646]
+    ]
+  },
+  "observers": [],
+  "private": ["state::on-changed"],
+  "laws": {
+    "state::claim-namespace": ["idempotent"],
+    "state::compare-and-set": ["idempotent"],
+    "state::delete": ["commutative", "idempotent"],
+    "state::get": ["commutative", "idempotent"],
+    "state::list": ["commutative", "idempotent"],
+    "state::list_groups": ["commutative", "idempotent"],
+    "state::list_keys": ["commutative", "idempotent"],
+    "state::set": ["idempotent"]
+  }
+}

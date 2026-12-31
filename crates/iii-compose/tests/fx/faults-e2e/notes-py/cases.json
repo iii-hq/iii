@@ -1,0 +1,15 @@
+{
+  "cases": [
+    { "function": "notes-py::put", "name": "a note", "payload": { "text": "salt" } },
+    { "function": "notes-py::put", "name": "the disk is full", "payload": { "text": "more" },
+      "fails": [{ "op": "rename", "to": "/work/files/note.json", "error": "ENOSPC" }] },
+    { "function": "notes-py::get", "name": "the note", "payload": {} },
+    { "function": "notes-py::get", "name": "a note of the check", "payload": {},
+      "before": [{ "write_file": { "path": "/work/files/note.json", "content": "{\"text\": \"new\"}" } }] },
+    { "function": "notes-py::get", "name": "the disk is broken", "payload": {},
+      "fails": [{ "op": "read", "path": "/work/files/note.json", "error": "EIO" }] },
+    { "function": "notes-py::size", "name": "in a thread", "payload": {} },
+    { "function": "notes-py::size", "name": "no thread", "payload": {},
+      "fails": [{ "op": "start_thread", "error": "EAGAIN" }] }
+  ]
+}

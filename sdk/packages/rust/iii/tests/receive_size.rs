@@ -1,6 +1,6 @@
 //! Synthetic single-frame receive coverage, not a claim of engine envelope growth.
 mod common;
-use common::mock_engine::{MockEngine, count_type};
+use common::mock_engine::{MockEngine, count_type, legacy_hello};
 use iii_sdk::CallRequest;
 use iii_sdk::{InitOptions, RegisterFunction, register_worker};
 use serde_json::{Value, json};
@@ -12,7 +12,7 @@ const JSON_FRAME_LIMIT_BYTES: usize = 16 * 1024 * 1024;
 #[tokio::test]
 async fn receives_large_invocations_and_results_with_and_without_headers() {
     for headers in [false, true] {
-        let mock = MockEngine::start().await;
+        let mock = MockEngine::start_with_hello(legacy_hello()).await;
         let sdk = register_worker(
             mock.url(),
             InitOptions {

@@ -10,6 +10,7 @@
 
 use std::{
     collections::BTreeMap,
+    fs::{File, TryLockError},
     io::Read,
     path::{Path, PathBuf},
     time::Duration,
@@ -296,6 +297,23 @@ pub(crate) struct ResolvedWorker {
     /// The worker's own default configuration, if it ships one.
     #[serde(default)]
     config: Option<serde_json::Value>,
+    /// iii fx: the handle of the organization that owns the worker, from `author: {handle,
+    /// verified}`. `null`, no key, or any other shape is no author.
+    #[serde(default, deserialize_with = "author_handle")]
+    author: Option<String>,
+}
+
+/// The `handle` of a graph node's `author`. A shape this reader does not know is no author, which
+/// trusts nothing, rather than a failed resolve.
+fn author_handle<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    let author = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(author
+        .as_ref()
+        .and_then(|author| author.get("handle"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -317,6 +335,11 @@ pub struct ResolvedPackage {
         skip_serializing_if = "is_default_registry"
     )]
     pub registry: String,
+    /// iii fx: the handle of the organization that owns the package, as `/resolve` named it.
+    /// Written for [`DEFAULT_REGISTRY`] only, and absent when it named none; a lock written
+    /// before iii fx has none either ([`crate::fx::trust`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
     pub version: String,
     #[serde(rename = "type")]
     pub kind: String,
@@ -799,6 +822,7 @@ fn into_resolved_package(
         name: worker.name,
         alias_of: worker.alias_of,
         registry: registry.to_string(),
+        author: crate::fx::trust::lock_author(registry, worker.author.as_deref()),
         version: worker.version,
         kind: worker.kind,
         artifacts,
@@ -874,6 +898,21 @@ pub async fn install_resolved_on(
     })
 }
 
+/// Where the cache holds the package `resolved`, when it does and the package has a manifest.
+pub(crate) fn cached_package(
+    container: &str,
+    resolved: &ResolvedPackage,
+    platform: Platform,
+    cache_root: &Path,
+) -> Option<PathBuf> {
+    let target = artifact_target(resolved, platform);
+    let artifact = resolved.artifacts.get(target)?;
+    let digest = validated_cache_digest(container, resolved, &artifact.sha256).ok()?;
+    let cache_root = registry_cache_root(cache_root, resolved);
+    let dir = cache_entry(container, &cache_root, resolved, target, &digest).ok()?;
+    dir.join(BUNDLE_MANIFEST).is_file().then_some(dir)
+}
+
 /// `.iii/workers/.packages.json`: which artifact each package directory holds (spec 3.2, 11.2).
 pub(crate) const PROJECT_PACKAGES_FILE: &str = ".packages.json";
 /// The `schema` of the `.packages.json` this version writes and reads.
@@ -920,6 +959,39 @@ impl ProjectPackage {
     }
 }
 
+/// The lowercase sha256 of the artifact `resolved` locks for `platform`, when the installed
+/// receipt of `container` names the same package, version and digest. The one rule by which
+/// an installed package is the locked one.
+pub(crate) fn installed_artifact(
+    packages: Option<&ProjectPackages>,
+    container: &str,
+    resolved: &ResolvedPackage,
+    platform: Platform,
+) -> Option<String> {
+    let entry = packages?.containers.get(container)?;
+    let artifact = resolved
+        .artifacts
+        .get(artifact_target(resolved, platform))?;
+    let digest = entry.sha256.strip_prefix("sha256:")?;
+    (entry.name == package_name(resolved)
+        && entry.version == resolved.version
+        && digest.eq_ignore_ascii_case(&artifact.sha256))
+    .then(|| artifact.sha256.to_ascii_lowercase())
+}
+
+/// Whether `one` and `other`, of the same worker, install the same version and archive.
+pub(crate) fn same_release(
+    one: &ResolvedPackage,
+    other: &ResolvedPackage,
+    platform: Platform,
+) -> bool {
+    let digest = |package: &ResolvedPackage| {
+        let artifact = package.artifacts.get(artifact_target(package, platform))?;
+        Some(artifact.sha256.to_ascii_lowercase())
+    };
+    one.version == other.version && digest(one) == digest(other)
+}
+
 /// Reads `.iii/workers/.packages.json` of the project in `compose_dir`; `None` when there is none.
 pub(crate) fn read_project_packages(compose_dir: &Path) -> Result<Option<ProjectPackages>> {
     let path = crate::build_record::workers_root(compose_dir).join(PROJECT_PACKAGES_FILE);
@@ -939,6 +1011,64 @@ pub(crate) fn read_project_packages(compose_dir: &Path) -> Result<Option<Project
 
 /// The lock file in `.iii/workers/` that one materialization holds at a time.
 const WORKERS_LOCK_FILE: &str = ".lock";
+
+/// A lock held on `.iii/workers/.lock`, released when dropped.
+///
+/// Closing the file is not enough: a child that another thread forks holds a
+/// copy of the descriptor until its exec, and the lock lasts while any copy is
+/// open. Unlocking ends it for every copy, as `fslock::LockFile` does on drop.
+#[derive(Debug)]
+pub(crate) struct WorkersLock(File);
+
+impl Drop for WorkersLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+/// Takes a nonblocking shared lock on the existing project lock file. Only the
+/// materializer may create it. `fslock::LockFile::open` opens writable and creates
+/// missing files, so both project paths use `File`'s locks on the same file.
+pub(crate) fn try_read_project_workers_lock(compose_dir: &Path) -> Result<WorkersLock> {
+    let path = crate::build_record::workers_root(compose_dir).join(WORKERS_LOCK_FILE);
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Do not wait for a peer if a non-regular file occupies the lock path.
+        options.custom_flags(nix::libc::O_NONBLOCK);
+    }
+    let file = options.open(&path).map_err(io_error(&path))?;
+    if !file.metadata().map_err(io_error(&path))?.is_file() {
+        return Err(io_error(&path)(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "project workers lock is not a regular file",
+        )));
+    }
+    file.try_lock_shared()
+        .map_err(|error| io_error(&path)(error.into()))?;
+    Ok(WorkersLock(file))
+}
+
+/// The materializer creates this lock if necessary, then waits for exclusive access.
+async fn lock_project_workers(workers: &Path) -> Result<WorkersLock> {
+    let path = workers.join(WORKERS_LOCK_FILE);
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(io_error(&path))?;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(WorkersLock(file)),
+            Err(TryLockError::WouldBlock) => tokio::time::sleep(Duration::from_millis(50)).await,
+            Err(TryLockError::Error(source)) => return Err(io_error(&path)(source)),
+        }
+    }
+}
 
 /// Makes `.iii/workers/` match the lock: copies missing or changed packages from the cache, removes
 /// the directories of containers no longer locked, rewrites `.iii/workers/.packages.json`.
@@ -969,16 +1099,25 @@ pub async fn materialize_project(
     cache_root: &Path,
     lock: &PreparedLock,
 ) -> Result<()> {
-    materialize_project_checked(compose_dir, cache_root, lock, || Ok(())).await
+    materialize_project_checked(
+        compose_dir,
+        cache_root,
+        lock,
+        &Default::default(),
+        || Ok(()),
+    )
+    .await
 }
 
 /// [`materialize_project`], calling `check` before anything changes, once `.iii/workers/.lock` is
 /// held: `iii compose build` makes sure there that the compose file and the lock it worked from
-/// are still the ones on disk, so a stale build never undoes the daemon's newer copy.
+/// are still the ones on disk, so a stale build never undoes the daemon's newer copy. A directory
+/// of `keep` is neither removed nor replaced, with or without an entry: a worker runs from it.
 pub(crate) async fn materialize_project_checked(
     compose_dir: &Path,
     cache_root: &Path,
     lock: &PreparedLock,
+    keep: &std::collections::BTreeSet<String>,
     check: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     let workers = crate::build_record::workers_root(compose_dir);
@@ -1009,7 +1148,7 @@ pub(crate) async fn materialize_project_checked(
     std::fs::create_dir_all(&workers).map_err(io_error(&workers))?;
     // Shared with every disk job below: a job outlives a dropped future until it next checks
     // its cancellation, and must not meet another run in `.iii/workers/` meanwhile.
-    let guard = std::sync::Arc::new(lock_exclusive(&workers.join(WORKERS_LOCK_FILE)).await?);
+    let guard = std::sync::Arc::new(lock_project_workers(&workers).await?);
     // Before the check: `.iii/workers/.lock` exists now, and must stay ignored even when the check
     // fails.
     crate::build_record::ignore_all(&workers)?;
@@ -1025,7 +1164,9 @@ pub(crate) async fn materialize_project_checked(
         .containers
         .keys()
         .filter(|container| {
-            !wanted.contains_key(*container) && crate::build_record::is_directory_name(container)
+            !wanted.contains_key(*container)
+                && !keep.contains(*container)
+                && crate::build_record::is_directory_name(container)
         })
         .cloned()
         .collect();
@@ -1039,14 +1180,15 @@ pub(crate) async fn materialize_project_checked(
     // A directory that is gone takes its entry with it, so a failure below leaves no entry
     // naming a package that is not on disk.
     let found = previous.containers.len();
+    let in_place = |container: &str| {
+        std::fs::symlink_metadata(workers.join(container)).is_ok_and(|metadata| metadata.is_dir())
+    };
     let mut record = ProjectPackages {
         containers: previous
             .containers
             .into_iter()
             .filter(|(container, _)| {
-                wanted.contains_key(container)
-                    && std::fs::symlink_metadata(workers.join(container))
-                        .is_ok_and(|metadata| metadata.is_dir())
+                (wanted.contains_key(container) || keep.contains(container)) && in_place(container)
             })
             .collect(),
         ..ProjectPackages::default()
@@ -1058,38 +1200,96 @@ pub(crate) async fn materialize_project_checked(
     }
     let mut failure = None;
     for (container, (resolved, platform, package)) in &wanted {
-        if record.containers.get(container) == Some(package) {
+        // One to keep stays also without an entry, as after a run that was stopped.
+        if record.containers.get(container) == Some(package)
+            || (keep.contains(container) && in_place(container))
+        {
             continue;
         }
-        // Out of `.packages.json` before the directory changes: a run stopped before the copy is
-        // in place (a crash, a kill) leaves no entry that would let the next one skip it.
-        let previous = record.containers.remove(container);
-        let invalidated = match previous {
-            Some(_) => write_project_packages(&workers, &record),
-            None => Ok(()),
-        };
-        // On failure the previous directory is still in place, and so is its entry.
-        let copied =
-            match invalidated.and_then(|()| forget_host_build(compose_dir, container, package)) {
-                Ok(()) => {
-                    copy_package(container, resolved, *platform, cache_root, &workers, &guard).await
-                }
-                Err(error) => Err(error),
-            };
-        if let Err(error) = copied {
-            if let Some(previous) = previous {
-                record.containers.insert(container.clone(), previous);
-            }
+        let replaced = replace_package(
+            compose_dir,
+            cache_root,
+            &mut record,
+            (container, resolved, *platform, package),
+            &guard,
+        );
+        if let Err(error) = replaced.await {
             failure = Some(error);
             break;
         }
-        record.containers.insert(container.clone(), package.clone());
     }
     let written = write_project_packages(&workers, &record);
     match failure {
         Some(error) => Err(error),
         None => written,
     }
+}
+
+/// Replaces the directory and the `.packages.json` entry of one container. The caller holds
+/// `guard`, and writes `record` with the new entry.
+async fn replace_package(
+    compose_dir: &Path,
+    cache_root: &Path,
+    record: &mut ProjectPackages,
+    (container, resolved, platform, package): (&str, &ResolvedPackage, Platform, &ProjectPackage),
+    guard: &std::sync::Arc<WorkersLock>,
+) -> Result<()> {
+    let workers = crate::build_record::workers_root(compose_dir);
+    // Out of `.packages.json` before the directory changes: a run stopped before the copy is
+    // in place (a crash, a kill) leaves no entry that would let the next one skip it.
+    let previous = record.containers.remove(container);
+    let invalidated = match previous {
+        Some(_) => write_project_packages(&workers, record),
+        None => Ok(()),
+    };
+    // On failure the previous directory is still in place, and so is its entry.
+    let copied = match invalidated.and_then(|()| forget_host_build(compose_dir, container, package))
+    {
+        Ok(()) => copy_package(container, resolved, platform, cache_root, &workers, guard).await,
+        Err(error) => Err(error),
+    };
+    let entry = match &copied {
+        Ok(()) => Some(package.clone()),
+        Err(_) => previous,
+    };
+    if let Some(entry) = entry {
+        record.containers.insert(container.to_string(), entry);
+    }
+    copied
+}
+
+/// Before `container` starts from `resolved`: brings its directory and its `.packages.json` entry
+/// to that package when they do not hold it, as after an operation that prepared a new version and
+/// did not start it.
+pub(crate) async fn place_package(
+    compose_dir: &Path,
+    cache_root: &Path,
+    container: &str,
+    resolved: &ResolvedPackage,
+    platform: Platform,
+) -> Result<()> {
+    let recorded = read_project_packages(compose_dir).ok().flatten();
+    if !crate::build_record::is_directory_name(container)
+        || installed_artifact(recorded.as_ref(), container, resolved, platform).is_some()
+    {
+        return Ok(());
+    }
+    let workers = crate::build_record::workers_root(compose_dir);
+    std::fs::create_dir_all(&workers).map_err(io_error(&workers))?;
+    let guard = std::sync::Arc::new(lock_project_workers(&workers).await?);
+    crate::build_record::ignore_all(&workers)?;
+    // Read again under the lock: another run can have changed it. One that cannot be read counts as
+    // empty, as in `materialize_project`: the worker is down already, and must start.
+    let mut record = read_project_packages(compose_dir)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let package = ProjectPackage::locked(container, resolved, platform)?;
+    let package = (container, resolved, platform, &package);
+    let replaced = replace_package(compose_dir, cache_root, &mut record, package, &guard).await;
+    // After a failure too: the entry of the directory that stays comes back.
+    let written = write_project_packages(&workers, &record);
+    replaced.and(written)
 }
 
 /// Deletes `.iii/build/<container>/build.json` when it records a host build made from `package`,
@@ -1177,7 +1377,7 @@ async fn copy_package(
     platform: Platform,
     cache_root: &Path,
     workers: &Path,
-    guard: &std::sync::Arc<fslock::LockFile>,
+    guard: &std::sync::Arc<WorkersLock>,
 ) -> Result<()> {
     // Verifies the entry, and downloads it again when it is missing or damaged.
     install_resolved_on(container, resolved, platform, cache_root).await?;
@@ -2779,6 +2979,12 @@ pub(crate) enum BinarySymlinks {
     Skip,
 }
 
+/// The install directory of the package that has `program`.
+pub(crate) fn package_root(program: &Path) -> Option<&Path> {
+    let mut folders = program.ancestors().skip(1);
+    folders.find(|folder| folder.join(INTEGRITY_FILE).is_file())
+}
+
 /// Finds the native executable inside an install directory.
 fn installed_binary(install_dir: &Path) -> Option<PathBuf> {
     package_binary(install_dir, BinarySymlinks::Follow)
@@ -3197,6 +3403,7 @@ mod tests {
             name: "kanban".to_string(),
             alias_of: None,
             registry: DEFAULT_REGISTRY.to_string(),
+            author: None,
             version: "1.0.0".to_string(),
             kind: "binary".to_string(),
             artifacts: BTreeMap::from([(
@@ -4617,6 +4824,7 @@ mod tests {
                 name: container.to_string(),
                 alias_of: None,
                 registry: DEFAULT_REGISTRY.to_string(),
+                author: None,
                 version: version.to_string(),
                 kind: "binary".to_string(),
                 artifacts: BTreeMap::from([(
@@ -4840,6 +5048,7 @@ mod tests {
             name: "tool".to_string(),
             alias_of: None,
             registry: DEFAULT_REGISTRY.to_string(),
+            author: None,
             version: "1.0.0".to_string(),
             kind: "binary".to_string(),
             artifacts: [(host, 'a'), (linux, linux_digest)]
@@ -4876,6 +5085,7 @@ mod tests {
             name: "tool".to_string(),
             alias_of: None,
             registry: DEFAULT_REGISTRY.to_string(),
+            author: None,
             version: "1.0.0".to_string(),
             kind: kind.to_string(),
             artifacts: [host_target(), vm_targets()[0]]
@@ -4938,6 +5148,7 @@ mod tests {
                 name: "tool".to_string(),
                 alias_of: None,
                 registry: DEFAULT_REGISTRY.to_string(),
+                author: None,
                 version: "1.0.0".to_string(),
                 kind: "binary".to_string(),
                 artifacts: artifacts.clone(),
@@ -5122,6 +5333,148 @@ mod tests {
             [".gitignore", ".lock", ".packages.json", "queue", "state"],
             "no staging directory is left"
         );
+    }
+
+    /// A start brings back the package of its declaration, and forgets the build that was in the
+    /// first copy. With that package in place already, it changes nothing.
+    #[tokio::test]
+    async fn a_start_places_the_package_that_it_runs() {
+        let project = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let workers = crate::build_record::workers_root(project.path());
+        let (one, two) = (package_archive("state 1"), package_archive("state 2"));
+        let old = locked(project.path(), cache.path(), &[("state", "1.0.0", &one)]).await;
+        let new = locked(project.path(), cache.path(), &[("state", "1.1.0", &two)]).await;
+        let place = async |lock: &PreparedLock| {
+            let (_, package) = lock.packages().find(|(key, _)| *key == "state").unwrap();
+            let host = Platform::Host;
+            let placed = place_package(project.path(), cache.path(), "state", package, host);
+            placed.await.unwrap();
+        };
+        // Nothing was copied yet.
+        place(&old).await;
+        std::fs::write(workers.join("state/built"), "").unwrap();
+        place(&old).await;
+        assert!(workers.join("state/built").exists(), "copied once more");
+        materialize_project(project.path(), cache.path(), &new)
+            .await
+            .unwrap();
+
+        place(&old).await;
+
+        let data = std::fs::read_to_string(workers.join("state/lib/data.txt")).unwrap();
+        assert_eq!(data, "state 1");
+        assert!(!workers.join("state/built").exists());
+        assert_eq!(
+            recorded(project.path())["containers"]["state"],
+            serde_json::json!({ "name": "state", "version": "1.0.0", "sha256": sha256_of(&one) })
+        );
+    }
+
+    /// The package that a start asks for cannot be fetched: the directory of the previous one stays,
+    /// with its entry, so that a start of the previous one does not copy it again.
+    #[tokio::test]
+    async fn a_start_that_cannot_place_its_package_keeps_the_previous_entry() {
+        let project = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let workers = crate::build_record::workers_root(project.path());
+        let (one, two) = (package_archive("state 1"), package_archive("state 2"));
+        let old = locked(project.path(), cache.path(), &[("state", "1.0.0", &one)]).await;
+        let new = locked(project.path(), cache.path(), &[("state", "1.1.0", &two)]).await;
+        let place = async |lock: &PreparedLock| {
+            let (_, package) = lock.packages().find(|(key, _)| *key == "state").unwrap();
+            let host = Platform::Host;
+            place_package(project.path(), cache.path(), "state", package, host).await
+        };
+        place(&old).await.unwrap();
+        std::fs::write(workers.join("state/built"), "").unwrap();
+        let cached = cache_entry(cache.path(), &new, "state").join("lib/data.txt");
+        std::fs::write(cached, "damaged").unwrap();
+
+        let error = place(&new).await.unwrap_err();
+
+        assert_eq!(error.code(), "PACKAGE_DOWNLOAD_FAILED", "{error}");
+        assert_eq!(
+            recorded(project.path())["containers"]["state"],
+            serde_json::json!({ "name": "state", "version": "1.0.0", "sha256": sha256_of(&one) })
+        );
+        place(&old).await.unwrap();
+        assert!(workers.join("state/built").exists(), "copied once more");
+    }
+
+    /// A `.packages.json` that cannot be read stops no start: the start places its package, and
+    /// writes a new record with it. The directory of another worker stays as it is.
+    #[tokio::test]
+    async fn a_start_replaces_a_record_that_cannot_be_read() {
+        for unreadable in ["{", r#"{"schema": "iii-other/9", "containers": {}}"#] {
+            let project = tempfile::tempdir().unwrap();
+            let cache = tempfile::tempdir().unwrap();
+            let workers = crate::build_record::workers_root(project.path());
+            let (state, queue) = (package_archive("state 1"), package_archive("queue 1"));
+            let packages = [("queue", "1.0.0", &queue[..]), ("state", "1.0.0", &state)];
+            let lock = locked(project.path(), cache.path(), &packages).await;
+            materialize_project(project.path(), cache.path(), &lock)
+                .await
+                .unwrap();
+            std::fs::write(workers.join("queue/built"), "").unwrap();
+            std::fs::write(workers.join(PROJECT_PACKAGES_FILE), unreadable).unwrap();
+            assert!(
+                read_project_packages(project.path()).is_err(),
+                "{unreadable}"
+            );
+
+            let (_, package) = lock.packages().find(|(key, _)| *key == "state").unwrap();
+            let host = Platform::Host;
+            let placed = place_package(project.path(), cache.path(), "state", package, host);
+            placed.await.unwrap();
+
+            assert_eq!(
+                recorded(project.path())["containers"],
+                serde_json::json!({ "state": { "name": "state", "version": "1.0.0", "sha256": sha256_of(&state) } })
+            );
+            assert!(workers.join("queue/built").exists(), "{unreadable}");
+        }
+    }
+
+    /// `state` runs, and a run that was stopped left its directory without an entry: a call that
+    /// keeps `state` does not touch the directory and records no version of it. A directory that is
+    /// gone is made again. The next start of `state` places its package.
+    #[tokio::test]
+    async fn a_directory_to_keep_stays_without_an_entry_too() {
+        let project = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let workers = crate::build_record::workers_root(project.path());
+        let (one, two) = (package_archive("state 1"), package_archive("state 2"));
+        let queue = package_archive("queue 1");
+        let packages = [("queue", "1.0.0", &queue[..]), ("state", "1.0.0", &one)];
+        let old = locked(project.path(), cache.path(), &packages).await;
+        materialize_project(project.path(), cache.path(), &old)
+            .await
+            .unwrap();
+        write_project_packages(&workers, &ProjectPackages::default()).unwrap();
+        std::fs::remove_dir_all(workers.join("queue")).unwrap();
+        let data =
+            |key: &str| std::fs::read_to_string(workers.join(key).join("lib/data.txt")).unwrap();
+
+        let packages = [("queue", "1.0.0", &queue[..]), ("state", "1.1.0", &two)];
+        let new = locked(project.path(), cache.path(), &packages).await;
+        let keep = ["queue", "state"].map(str::to_string).into();
+        materialize_project_checked(project.path(), cache.path(), &new, &keep, || Ok(()))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            (data("state"), data("queue")),
+            ("state 1".into(), "queue 1".into())
+        );
+        let entries = recorded(project.path());
+        assert!(entries["containers"]["state"].is_null(), "{entries}");
+        assert_eq!(entries["containers"]["queue"]["version"], "1.0.0");
+        let (_, package) = new.packages().find(|(key, _)| *key == "state").unwrap();
+        let host = Platform::Host;
+        let placed = place_package(project.path(), cache.path(), "state", package, host);
+        placed.await.unwrap();
+        assert_eq!(data("state"), "state 2");
     }
 
     /// The tree a package update replaced stays aside, whole, for a host process that still runs
@@ -5456,6 +5809,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_workers_lock_ends_with_its_guard_while_a_copy_of_its_descriptor_is_open() {
+        let project = tempfile::tempdir().unwrap();
+        let workers = crate::build_record::workers_root(project.path());
+        std::fs::create_dir_all(&workers).unwrap();
+        let path = workers.join(WORKERS_LOCK_FILE);
+
+        // `try_clone` stands for the copy that a child forked by another thread
+        // holds until its exec.
+        let materializer = lock_project_workers(&workers).await.unwrap();
+        let copy = materializer.0.try_clone().unwrap();
+        drop(materializer);
+        let reader = try_read_project_workers_lock(project.path())
+            .expect("the materializer's lock ends with its guard");
+        let shared_copy = reader.0.try_clone().unwrap();
+        drop(reader);
+        File::open(&path)
+            .unwrap()
+            .try_lock()
+            .expect("a reader's lock ends with its guard");
+        drop((copy, shared_copy));
+    }
+
+    #[tokio::test]
     async fn a_failed_check_in_a_new_project_leaves_workers_ignored() {
         let project = tempfile::tempdir().unwrap();
         let cache = tempfile::tempdir().unwrap();
@@ -5464,11 +5840,17 @@ mod tests {
         let lock = locked(project.path(), cache.path(), &[("state", "1.0.0", &state)]).await;
         assert!(!workers.exists());
 
-        let error = materialize_project_checked(project.path(), cache.path(), &lock, || {
-            Err(ComposeError::BuildPlanStale {
-                path: project.path().join("worker-compose.yaml"),
-            })
-        })
+        let error = materialize_project_checked(
+            project.path(),
+            cache.path(),
+            &lock,
+            &Default::default(),
+            || {
+                Err(ComposeError::BuildPlanStale {
+                    path: project.path().join("worker-compose.yaml"),
+                })
+            },
+        )
         .await
         .unwrap_err();
 
@@ -5671,11 +6053,17 @@ mod tests {
             &[("state", "1.1.0", &updated)],
         )
         .await;
-        let error = materialize_project_checked(project.path(), cache.path(), &lock, || {
-            Err(ComposeError::BuildPlanStale {
-                path: project.path().join("worker-compose.yaml"),
-            })
-        })
+        let error = materialize_project_checked(
+            project.path(),
+            cache.path(),
+            &lock,
+            &Default::default(),
+            || {
+                Err(ComposeError::BuildPlanStale {
+                    path: project.path().join("worker-compose.yaml"),
+                })
+            },
+        )
         .await
         .unwrap_err();
 
@@ -5801,6 +6189,52 @@ mod tests {
         );
         assert!(!project.path().join(".iii/workers").exists());
         assert!(!project.path().join("x").exists());
+    }
+
+    /// iii fx: a graph node's `author` (`{handle, verified}` or `null`) becomes the lock's
+    /// `author`, for the default registry only. Any other shape, or no key, records no author and
+    /// does not fail the resolve: an author trusts, its absence never blocks an install.
+    #[test]
+    fn the_author_of_a_graph_node_reaches_the_lock_of_the_default_registry_only() {
+        let node = |author: Option<serde_json::Value>| -> ResolvedWorker {
+            let mut node = serde_json::json!({
+                "name": "orders", "version": "1.0.0", "type": "bundle",
+                "archive_url": "https://example.test/orders.tar.gz", "sha256": "a".repeat(64),
+            });
+            if let Some(author) = author {
+                node["author"] = author;
+            }
+            serde_json::from_value(node).unwrap()
+        };
+        let author = |registry: &str, author: Option<serde_json::Value>| {
+            selected_package("orders", registry, node(author))
+                .unwrap()
+                .package
+                .author
+        };
+        let acme = serde_json::json!({"handle": "acme", "verified": false});
+        assert_eq!(
+            author(DEFAULT_REGISTRY, Some(acme.clone())),
+            Some("acme".to_string())
+        );
+        assert_eq!(
+            author(
+                DEFAULT_REGISTRY,
+                Some(serde_json::json!({"handle": "iii", "verified": true}))
+            ),
+            Some("iii".to_string())
+        );
+        assert_eq!(author("https://registry.example.test", Some(acme)), None);
+        for odd in [
+            None,
+            Some(serde_json::Value::Null),
+            Some(serde_json::json!("iii")),
+            Some(serde_json::json!({"verified": true})),
+            Some(serde_json::json!({"handle": 7})),
+            Some(serde_json::json!({"handle": "Acme"})),
+        ] {
+            assert_eq!(author(DEFAULT_REGISTRY, odd.clone()), None, "{odd:?}");
+        }
     }
 }
 

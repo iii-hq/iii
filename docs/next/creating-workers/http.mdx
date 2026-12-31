@@ -9,9 +9,18 @@ The `http` worker turns your functions into REST routes exposed as HTTP endpoint
 
 ## Before adding the worker
 
-`compose::add` is served by a running Compose daemon. Keep the engine and a daemon for this project
-running in separate terminals before using any of the commands below. If this project does not have
-a Compose file yet, create `worker-compose.yaml` containing `containers: {}` first.
+The `compose::*` functions are served by a running Compose daemon. Keep the engine and a daemon for
+this project running in separate terminals before using any of the commands below. The daemon needs
+a Compose file that declares at least one worker. If this project does not have a Compose file yet,
+create `worker-compose.yaml` with the `http` worker:
+
+```yaml worker-compose.yaml
+containers:
+  http:
+    worker: package://http
+    version: "latest"
+    config_name: http
+```
 
 ```bash
 # terminal 1
@@ -25,11 +34,18 @@ iii compose --namespace dev --engine ws://127.0.0.1:49134
 and `--engine` connects it to the existing engine. These options are listed in the generated
 [CLI reference](../cli-reference/index#iii-compose).
 
-Run the remaining commands from a third terminal in that same project directory:
+Run the remaining commands from a third terminal in that same project directory. Start the workers
+of the file:
 
 ```bash
-iii call -n dev compose::add worker=http
+iii call -n dev compose::up
 ```
+
+If the project already had a Compose file without the `http` worker, add it with
+`iii call -n dev compose::add worker=http`.
+
+Compose runs each worker in the namespace of the daemon, `dev` here, and sets `III_NAMESPACE`. So
+the clients on this page set no namespace. To run a client outside Compose, set `III_NAMESPACE=dev`.
 
 <Note>
   The http worker's server settings (port, host, CORS, timeouts) are managed at runtime through the
@@ -41,27 +57,30 @@ iii call -n dev compose::add worker=http
 An observer of `http::on-request` with `method` and `path` args is a route. The http worker adds the
 route when the observer is added, and the target's return value is the response.
 
-1. In a worker, register the function you want to expose, then observe `http::on-request` with its
+1. In a worker, define the function you want to expose, then observe `http::on-request` with its
    route. If you do not have a worker yet, follow
-   [Create a new worker](./workers#create-a-new-worker), then edit its source:
+   [Create a new worker](./workers#create-a-new-worker) and use the folder name `orders`. In
+   `iii.worker.yaml`, set `name: orders` and keep the other keys, such as `scripts`. The handler
+   `get` is then the function `orders::get`:
 
 <Tabs>
   <Tab title="Node / TypeScript">
     ```typescript
-    import { registerWorker } from "iii-sdk";
+    import { fn, registerWorker } from "iii-sdk";
+
+    async function get(req: { path_params: { id: string } }) {
+      return {
+        status_code: 200,
+        body: { id: req.path_params.id, status: "shipped" },
+        headers: { "Content-Type": "application/json" },
+      };
+    }
+
+    fn(get);
 
     const url = process.env.III_URL;
     if (!url) throw new Error("III_URL must be set");
-    const worker = registerWorker(url, {
-      workerName: "my-worker",
-      namespace: "orders",
-    });
-
-    worker.registerFunction("orders::get", async (req: { path_params: { id: string } }) => ({
-      status_code: 200,
-      body: { id: req.path_params.id, status: "shipped" },
-      headers: { "Content-Type": "application/json" },
-    }));
+    const worker = registerWorker(url, { workerName: "orders" });
 
     // a request without the tenant header gets 422, and orders::get does not run
     const observer = worker.observe(
@@ -81,15 +100,11 @@ route when the observer is added, and the target's return value is the response.
     ```python
     import os
 
-    from iii import InitOptions, register_worker
-
-    worker = register_worker(
-        os.environ["III_URL"],
-        InitOptions(worker_name="my-worker", namespace="orders"),
-    )
+    from iii import InitOptions, fn, register_worker
 
 
-    def get_order(req: dict) -> dict:
+    @fn
+    def get(req: dict) -> dict:
         return {
             "status_code": 200,
             "body": {"id": req["path_params"]["id"], "status": "shipped"},
@@ -97,7 +112,10 @@ route when the observer is added, and the target's return value is the response.
         }
 
 
-    worker.register_function("orders::get", get_order)
+    worker = register_worker(
+        os.environ["III_URL"],
+        InitOptions(worker_name="orders"),
+    )
 
     # a request without the tenant header gets 422, and orders::get does not run
     observer = worker.observe(
@@ -114,12 +132,15 @@ route when the observer is added, and the target's return value is the response.
 
   </Tab>
   <Tab title="Rust">
+    Add the crates of the example: `cargo add schemars@0.8 serde_json`,
+    `cargo add serde --features derive` and `cargo add tokio --features full`.
+
     ```rust
     use iii_sdk::runtime::WorkerMetadata;
-    use iii_sdk::{Error, InitOptions, RegisterFunction, Source, register_worker};
+    use iii_sdk::{Error, InitOptions, Source, register_worker};
     use schemars::JsonSchema;
     use serde::Deserialize;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     #[derive(Deserialize, JsonSchema)]
     struct GetOrderRequest {
@@ -131,6 +152,15 @@ route when the observer is added, and the target's return value is the response.
         id: String,
     }
 
+    #[iii_sdk::function]
+    fn get(request: GetOrderRequest) -> Result<Value, Error> {
+        Ok(json!({
+            "status_code": 200,
+            "body": { "id": request.path_params.id, "status": "shipped" },
+            "headers": { "Content-Type": "application/json" }
+        }))
+    }
+
     #[tokio::main]
     async fn main() -> Result<(), Error> {
         let url = std::env::var("III_URL").expect("III_URL must be set");
@@ -138,23 +168,11 @@ route when the observer is added, and the target's return value is the response.
             &url,
             InitOptions {
                 metadata: Some(WorkerMetadata {
-                    name: "my-worker".into(),
+                    name: "orders".into(),
                     ..Default::default()
                 }),
-                namespace: Some("orders".into()),
                 ..Default::default()
             },
-        );
-
-        worker.register_function(
-            "orders::get",
-            RegisterFunction::new(|request: GetOrderRequest| {
-                Ok::<_, Error>(json!({
-                    "status_code": 200,
-                    "body": { "id": request.path_params.id, "status": "shipped" },
-                    "headers": { "Content-Type": "application/json" }
-                }))
-            }),
         );
 
         // a request without the tenant header gets 422, and orders::get does not run
@@ -180,22 +198,19 @@ route when the observer is added, and the target's return value is the response.
 
     import (
     	"context"
-    	"encoding/json"
     	"log"
     	"os"
 
     	iii "github.com/iii-hq/iii/sdk/packages/go/iii"
     )
 
-    func getOrder(ctx context.Context, data json.RawMessage) (any, error) {
-    	var req struct {
-    		PathParams struct {
-    			ID string `json:"id"`
-    		} `json:"path_params"`
-    	}
-    	if err := json.Unmarshal(data, &req); err != nil {
-    		return nil, err
-    	}
+    type getOrderRequest struct {
+    	PathParams struct {
+    		ID string `json:"id"`
+    	} `json:"path_params"`
+    }
+
+    func get(_ context.Context, req getOrderRequest) (map[string]any, error) {
     	return map[string]any{
     		"status_code": 200,
     		"body":        map[string]string{"id": req.PathParams.ID, "status": "shipped"},
@@ -203,15 +218,12 @@ route when the observer is added, and the target's return value is the response.
     	}, nil
     }
 
+    var _ = iii.Fn(get)
+
     func main() {
     	client := iii.RegisterWorker(os.Getenv("III_URL"),
-    		iii.WithName("my-worker"),
-    		iii.WithNamespace("orders"),
+    		iii.WithName("orders"),
     	)
-
-    	if _, err := client.RegisterFunction("orders::get", getOrder); err != nil {
-    		log.Fatal(err)
-    	}
 
     	// a request without the tenant header gets 422, and orders::get does not run
     	observer, err := client.Observe(iii.Source{
@@ -241,7 +253,13 @@ route when the observer is added, and the target's return value is the response.
 2. Add the worker to Compose, pointing at its directory:
 
 ```bash
-iii call -n dev compose::add worker=./my-worker
+iii call -n dev compose::add worker=./workers/orders
+```
+
+If the worker is already in the Compose file, restart it so that it runs the new code:
+
+```bash
+iii call -n dev compose::restart worker=orders
 ```
 
 The route is set by the observer's `args`:
@@ -263,6 +281,53 @@ reject gets a `422` response, and the target does not run.
 
 For streaming responses and the other configuration options, see the
 [http worker docs](https://workers.iii.dev/workers/http).
+
+### Middleware and tiers
+
+When your worker has an iii fx tier, the tier must allow the read of the worker `http`, the target,
+and each function in `middleware_function_ids`, with the calls that the function declares. Otherwise
+the route is refused with `FX_DENIED`, and the message says what is missing. The check of a
+middleware needs the first `http` version with the mark `x-iii-function-ref`: see
+[Known limits](../reference/fx-known-limits).
+
+To add a middleware to a tier:
+
+1. Read the effects and the `grade` of the middleware in the namespace of the route:
+
+   ```bash
+   iii call engine::functions::info function_id=auth::check namespace=dev
+   ```
+
+   An effect with the kind `call` names another function. Read the effects of that function too.
+
+2. Add all these effects to a tier of your worker in `worker-compose.yaml`. The `grade` of the tier
+   must not be higher than the one of the middleware. For a middleware that reads the users of
+   `auth`, and a target with no effects:
+
+   ```yaml
+   fx:
+     tiers:
+       routes:
+         grade: confirmed
+         effects: { read: [http, auth:Users], connects: all }
+   containers:
+     orders:
+       worker: path://./workers/orders
+       fx:
+         tiers: [routes]
+   ```
+
+3. Apply the change. Compose restarts the worker with the new tier:
+
+   ```bash
+   iii call -n dev compose::up
+   ```
+
+See [Worker tiers](../reference/engine-protocol#worker-tiers) for the format of a tier.
+
+When a middleware changes and the tier does not allow it, or when it is not registered, the route is
+`pending` and its path is free. When the tier allows it again, the route returns. If another route
+took the path, the route ends with `HTTP_ROUTE_CONFLICT`: observe again when the path is free.
 
 ## Calling the endpoint
 

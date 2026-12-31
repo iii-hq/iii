@@ -326,7 +326,7 @@ where
                         // container's parsed platform; do not interpolate that source again.
                         file.containers
                             .get(&declaration.key)
-                            .map_or(Platform::Host, crate::vm_binary::platform)
+                            .map_or(Platform::Host, crate::vm_binary::platform_in_file)
                     };
                     let selection = selections.get(&node.name).cloned();
                     Ok(Candidate {
@@ -379,7 +379,7 @@ where
                 container.version.clone().unwrap_or_else(|| "*".into()),
                 registry,
                 container.resolved_package.clone(),
-                crate::vm_binary::platform(container),
+                crate::vm_binary::platform_in_file(container),
             ))
         })
         .collect();

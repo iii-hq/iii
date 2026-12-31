@@ -28,7 +28,18 @@ impl MockEngine {
     /// Bind to `127.0.0.1:0` and start accepting WebSocket connections.
     /// Every text/binary frame is decoded as JSON and appended to the
     /// internal buffer, observable via [`MockEngine::received_messages`].
+    /// It says no hello: the SDK registers nothing until the test sends one.
     pub async fn start() -> Self {
+        Self::start_inner(None).await
+    }
+
+    /// Like [`start`](Self::start), but sends `hello` (a `workerregistered`)
+    /// as the first frame of each connection, as the engine does.
+    pub async fn start_with_hello(hello: Value) -> Self {
+        Self::start_inner(Some(hello.to_string())).await
+    }
+
+    async fn start_inner(hello: Option<String>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("failed to bind mock engine");
@@ -58,8 +69,14 @@ impl MockEngine {
                 let mut out_rx = to_client_acc.subscribe();
                 let received = received_acc.clone();
                 let new_message = new_message_acc.clone();
+                let hello = hello.clone();
 
                 tokio::spawn(async move {
+                    if let Some(hello) = hello {
+                        if tx.send(Message::Text(hello.into())).await.is_err() {
+                            return;
+                        }
+                    }
                     loop {
                         tokio::select! {
                             _ = close_rx.recv() => {
@@ -133,8 +150,21 @@ impl MockEngine {
 
     /// Push a frame to every currently connected client (the SDK under
     /// test). Lets tests drive engine→worker flows like `invokefunction`.
-    pub fn send_to_client(&self, frame: Value) {
-        let _ = self.to_client.send(frame.to_string());
+    /// The type comes first, as the engine writes it: the SDK reads such a
+    /// frame's payload without a tree.
+    pub fn send_to_client(&self, mut frame: Value) {
+        let kind = frame.as_object_mut().and_then(|it| it.remove("type"));
+        let rest = frame.to_string();
+        self.send_text_to_client(match kind {
+            Some(kind) if rest == "{}" => format!(r#"{{"type":{kind}}}"#),
+            Some(kind) => format!(r#"{{"type":{kind},{}"#, &rest[1..]),
+            None => rest,
+        });
+    }
+
+    /// Push a frame as it is.
+    pub fn send_text_to_client(&self, frame: String) {
+        let _ = self.to_client.send(frame);
     }
 
     /// Wait until `predicate` returns true on the current message list,
@@ -184,6 +214,12 @@ impl Drop for MockEngine {
     fn drop(&mut self) {
         self.accept_task.abort();
     }
+}
+
+/// The hello of an engine older than 0.25: no `features`. The SDK registers
+/// each function once after it, without `publication_id`.
+pub fn legacy_hello() -> Value {
+    serde_json::json!({ "type": "workerregistered", "worker_id": "mock-worker" })
 }
 
 /// Returns the message `type` field if present and a string.

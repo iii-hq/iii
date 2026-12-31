@@ -57,8 +57,11 @@ at set time, and `${VAR:default}` placeholders are expanded on read.
 
 When the stored address cannot be bound at start, the worker serves on the seed address and keeps
 the stored `auth_function`. When the stored value cannot be used at start (a `${VAR}` without a
-value, or a value that does not fit the schema), the listener answers every client with `503` until
-a usable value is set.
+value, a value that does not fit the schema, a configuration file that cannot be read, or a remote
+engine of the `bridge` adapter that does not answer), the listener answers every client with `503`
+until the value can be used. The worker reads it again every 5 seconds and at each change, and
+applies it, `auth_function` included, without a restart. If you remove the broken file instead,
+restart the engine: the worker starts from its seed again.
 
 Each field applies on its own tier:
 

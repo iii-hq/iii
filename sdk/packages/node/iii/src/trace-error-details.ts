@@ -6,6 +6,17 @@
 import { withSpan } from '@iii-dev/helpers/observability'
 import { isErrorBody } from './errors'
 
+/**
+ * A function's `traceErrorDetails` option; `undefined`: `true`. Any other
+ * value is a `TypeError`: read as `true`, it would record what its author
+ * wants to keep out.
+ */
+export function traceErrorDetailsOption(option: unknown): boolean {
+  if (option === undefined) return true
+  if (typeof option === 'boolean') return option
+  throw new TypeError(`traceErrorDetails must be a boolean, got ${option === null ? 'null' : typeof option}`)
+}
+
 /** The `exception.type` a span records for `error`: its code, else its name. */
 export function errorType(error: unknown): string {
   try {

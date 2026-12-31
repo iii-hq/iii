@@ -1,0 +1,31 @@
+{
+  "resolved": [
+    {
+      "effect": {
+        "kind": "write",
+        "file": "/work/audit.log"
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "write",
+        "file": "/work/audit.log"
+      },
+      "why": ""
+    },
+    {
+      "effect": {
+        "kind": "post",
+        "config": "log_service.url",
+        "host": "logs.audit.example",
+        "port": 443,
+        "test_host": "logs.mock",
+        "test_port": 8080
+      },
+      "why": ""
+    }
+  ],
+  "errors": [],
+  "warnings": []
+}

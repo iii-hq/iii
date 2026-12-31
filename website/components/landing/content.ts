@@ -1,3 +1,5 @@
+import { links } from '@/lib/site'
+
 /**
  * Copy for the landing page (Version A of the A/B test, formerly /a), lifted from "iii.dev - Landing Pages for A/B
  * Test" with the reviewer comments applied. Change words here, not inside the sections.
@@ -11,7 +13,7 @@ export const hero = {
   copy: 'Connect any functions, agents, APIs, models, browsers, infrastructure, and machines into one live, composable system.',
   subtitle: 'The convenience of a platform, without the lock-in.',
   /* Anthony: the hero CTA sends people to the install page, not the quickstart. */
-  cta: { label: 'Get started', href: 'https://iii.dev/docs/install' },
+  cta: { label: 'Get started', href: links.install },
   secondary: { label: 'View GitHub', href: 'https://github.com/iii-hq/iii' },
   updates: 'Release notes and new workers, by email',
   /* The install block replaces the two CTA buttons. Commands and notes come from iii.dev/docs/install.
@@ -58,7 +60,7 @@ export const hero = {
     /* Left side of the CTA row; the card sits on the right. */
     title: 'Install iii in one command.',
     copy: 'The installer sets up the engine and, if you press Enter, the harness too. Then open http://127.0.0.1:3113.',
-    guide: { label: 'Full install guide', href: 'https://iii.dev/docs/install' },
+    guide: { label: 'Full install guide', href: links.install },
   },
   /* The hero trace: one request fanning through six spans. */
   spans: [
@@ -145,7 +147,7 @@ export const proof = {
   solution:
     'A full agent runtime built with iii, inheriting every property above. Discovery is instant because every function is readily queried. Context stays small because every schema is already computed.',
   /* Reviewer: this CTA is the install page, since install brings users into the harness. */
-  cta: { label: 'Explore the Harness', href: 'https://iii.dev/docs/install' },
+  cta: { label: 'Explore the Harness', href: links.install },
 }
 
 export const useCases = {
@@ -376,6 +378,6 @@ export const contributors = {
 export const finalCta = {
   title: 'Make anything callable.',
   copy: 'Start building your iii system.',
-  primary: { label: 'Get started', href: 'https://iii.dev/docs/install' },
+  primary: { label: 'Get started', href: links.install },
   secondary: { label: 'View GitHub', href: 'https://github.com/iii-hq/iii' },
 }

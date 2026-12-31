@@ -154,4 +154,24 @@ and Discord counts need no keys; they are read at build time from public endpoin
 
 Production: merge to `main`; `deploy-website.yml` builds and syncs `dist/` to S3, updates the KeyValueStore route map,
 and invalidates CloudFront. Vercel previews: Root Directory `website`, framework Next.js (set in `vercel.json`),
-"Include source files outside of the Root Directory" enabled so `../tech-specs` is available at build time.
+"Include source files outside of the Root Directory" enabled so `../docs` and `../tech-specs` are available at build
+time. A preview renders the docs of its own branch at `/docs` (unreleased pages are at `/docs/next`), and every rendered
+docs link is a path, so it stays on the preview. In a blog post, write a docs link as `https://iii.dev/docs/...`: the
+render makes it a path, and the post's `.md` twin keeps the full URL. In a docs page, link relative to the file
+(`./install`), so the link stays in its version.
+
+### /components
+
+The native-ui component library lives in iii-hq/workers (`packages/native-ui-docs`) and is part of this site's bucket
+without being part of `dist/`. `deploy-website.yml` builds it from that repository's `main` in a job of its own, and
+uploads `components.html`, `components.txt` and `components/`; the two syncs of `dist/` leave those paths alone. When its
+build fails, the site deploys and the components that are live stay. A change there starts this workflow
+(`native-ui-docs-publish` in its `ci.yml`).
+
+Its pages have this site's analytics, after the same choice (`iii_cookie_consent`). They load `/posthog-consent.js` from
+here and rely on it calling `window.iiiFlushPostHog`; the rest is a copy in that package (`src/lib/analytics.ts`), so a
+new tag or another container has to be put there too.
+
+Its playground holds a visitor's own API key, so `/components/playground*` and `/components/lab/*` have a
+Content-Security-Policy of their own in `infra/terraform/website/cloudfront.tf`. No analytics load there, accepted or
+not: the page notes what happened, and the next page of the library that visitor opens sends it.

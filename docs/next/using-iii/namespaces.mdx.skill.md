@@ -254,7 +254,9 @@ header or query parameter, a name conflict after `registration_namespace_grace_m
 handled as `reject`: the engine has already released the queued registrations in `default`. A late
 announcement of another namespace closes that connection. With an explicit declaration, no timer
 releases registrations: they wait for matching authorized metadata and admission of the worker name.
-A waiting worker queues at most 64 MiB of registrations; past that, the engine closes its connection.
+A waiting worker queues at most 4,096 registrations, and at most 64 MiB of them; past that, the engine
+closes its connection. While the engine registers what it queued, the worker can send 65,536 more, and
+at most 64 MiB of them, with the same result past that.
 
 A supervisor that starts both instances does not need `wait`: with `engine::workers::handover` it
 tells the engine which worker is being replaced, on any listener, and the old one finishes its calls

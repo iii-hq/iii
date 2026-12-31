@@ -20,6 +20,7 @@ use super::{EngineRelease, Management, ReleaseError, current_version, refusal, r
 use crate::{
     config::WorkerSource,
     error::{ComposeError, Result},
+    spawn::canonical_compose_file,
 };
 
 /// The answer of `compose::engine-check`.
@@ -109,10 +110,9 @@ pub(crate) async fn lookup(version: Option<&str>) -> Result<EngineRelease> {
 pub(crate) const LATEST_RELEASE_TTL: Duration = Duration::from_secs(10 * 60);
 
 /// The latest stable release each API base answered, and when. Several apps may check one
-/// engine, each from every device, and GitHub allows an address 60 unauthenticated lookups an
-/// hour: `compose::engine-check` without `version` looks it up at most once per
-/// [`LATEST_RELEASE_TTL`] for all of them, unless a call asks for `fresh`. Only answers are
-/// kept, never a failure.
+/// engine, each from every device: `compose::engine-check` without `version` looks it up at most
+/// once per [`LATEST_RELEASE_TTL`] for all of them, unless a call asks for `fresh`. Only answers
+/// are kept, never a failure.
 #[derive(Default)]
 pub(crate) struct LatestReleases {
     /// Held across a lookup, so callers that arrive meanwhile take its answer.
@@ -176,9 +176,9 @@ pub(crate) async fn owner_for(
         crate::daemon::EnginePolicy::Managed { owner, .. } => owner.clone(),
         _ => daemon.resolve_file(file).await?,
     };
-    let owner = canonical(&owner);
+    let owner = canonical_compose_file(&owner);
     if let Some(file) = file
-        && canonical(file) != owner
+        && canonical_compose_file(file) != owner
     {
         return Err(ComposeError::EngineNotManaged {
             reason: format!(
@@ -190,11 +190,14 @@ pub(crate) async fn owner_for(
     Ok(owner)
 }
 
-/// `path` as `ComposeFile::load` names a project: canonical when it exists, absolute when not.
-pub(crate) fn canonical(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path)
-        .or_else(|_| std::path::absolute(path))
-        .unwrap_or_else(|_| path.to_path_buf())
+/// Refuses a file that the daemon could not start on iii `target`, once the update stopped the
+/// project. A `path://` worker can need that very engine.
+pub(super) async fn startable_on(
+    daemon: &crate::daemon::Daemon,
+    file: &Path,
+    target: &str,
+) -> Result<()> {
+    iii_registry::for_engine_version(target, async { daemon.check_file(file) }).await
 }
 
 /// `compose::engine-check`. A named `version` is always looked up; the latest stable release
@@ -211,8 +214,12 @@ pub(crate) async fn check(
     };
     let current = current_version();
     let management = Management::of(daemon);
+    let mut startable = Ok(());
     let workers = match owner_for(daemon, file).await {
-        Ok(owner) if owner.is_file() => workers_on(&owner, &release.version).await?,
+        Ok(owner) if owner.is_file() => {
+            startable = startable_on(daemon, &owner, &release.version).await;
+            workers_on(&owner, &release.version).await?
+        }
         // Named another file than the engine's: the update would refuse it too.
         Err(error @ ComposeError::EngineNotManaged { .. }) => return Err(error),
         // No compose file here: nothing to say about workers.
@@ -226,13 +233,14 @@ pub(crate) async fn check(
         Some(unmanaged.clone())
     } else if let Some(refused) = refused {
         Some(format!("{refused}."))
-    } else if release.archive.is_none() || release.checksum.is_none() {
+    } else if release.archive.is_none() {
         Some(format!(
-            "iii {} has no build with a checksum for this machine.",
+            "iii {} has no build for this machine.",
             release.version
         ))
     } else {
-        None
+        let refused = startable.err().map(|error| error.to_string());
+        refused.map(|error| format!("{}.", error.trim_end_matches('.')))
     };
     Ok(EngineCheck {
         current,
@@ -595,10 +603,8 @@ mod tests {
                 lookups.fetch_add(1, SeqCst);
                 Ok::<_, ComposeError>(EngineRelease {
                     version: version.to_string(),
-                    prerelease: false,
                     page: String::new(),
                     archive: None,
-                    checksum: None,
                 })
             }
         };
@@ -611,17 +617,17 @@ mod tests {
                     .map(|release| release.version)
             }
         };
-        let github = "https://api.github.com";
+        let registry = "https://api.workers.iii.dev";
         let start = Instant::now();
 
         assert_eq!(
-            latest(github, false, start, "0.28.1").await.unwrap(),
+            latest(registry, false, start, "0.28.1").await.unwrap(),
             "0.28.1"
         );
         // Within ten minutes every caller gets that answer, whatever was published since.
         let later = start + LATEST_RELEASE_TTL - Duration::from_secs(1);
         assert_eq!(
-            latest(github, false, later, "0.28.2").await.unwrap(),
+            latest(registry, false, later, "0.28.2").await.unwrap(),
             "0.28.1"
         );
         assert_eq!(lookups.load(SeqCst), 1);
@@ -633,25 +639,25 @@ mod tests {
         );
         // `fresh` looks it up again, and the callers after it get that answer.
         assert_eq!(
-            latest(github, true, later, "0.28.2").await.unwrap(),
+            latest(registry, true, later, "0.28.2").await.unwrap(),
             "0.28.2"
         );
         assert_eq!(
-            latest(github, false, later, "0.28.3").await.unwrap(),
+            latest(registry, false, later, "0.28.3").await.unwrap(),
             "0.28.2"
         );
         assert_eq!(lookups.load(SeqCst), 3);
         // Ten minutes on, it is looked up again.
         let expired = later + LATEST_RELEASE_TTL;
         assert_eq!(
-            latest(github, false, expired, "0.28.3").await.unwrap(),
+            latest(registry, false, expired, "0.28.3").await.unwrap(),
             "0.28.3"
         );
         assert_eq!(lookups.load(SeqCst), 4);
 
         // A failure is never kept: the answer before it stays, and the next lookup asks again.
         let failed = cache
-            .latest_with(github, true, expired, || async {
+            .latest_with(registry, true, expired, || async {
                 Err(ComposeError::EngineReleaseUnavailable {
                     reason: "offline".to_string(),
                 })
@@ -659,14 +665,14 @@ mod tests {
             .await;
         assert!(failed.is_err());
         assert_eq!(
-            latest(github, false, expired, "0.28.4").await.unwrap(),
+            latest(registry, false, expired, "0.28.4").await.unwrap(),
             "0.28.3"
         );
         let past = expired + LATEST_RELEASE_TTL;
         let empty = LatestReleases::default();
         assert!(
             empty
-                .latest_with(github, false, past, || async {
+                .latest_with(registry, false, past, || async {
                     Err(ComposeError::EngineReleaseUnavailable {
                         reason: "offline".to_string(),
                     })
@@ -676,7 +682,7 @@ mod tests {
         );
         assert_eq!(
             empty
-                .latest_with(github, false, past, look_up("0.28.4"))
+                .latest_with(registry, false, past, look_up("0.28.4"))
                 .await
                 .unwrap()
                 .version,
@@ -701,10 +707,8 @@ mod tests {
                 match version {
                     None | Some("0.28.1") => Ok(EngineRelease {
                         version: "0.28.1".to_string(),
-                        prerelease: false,
                         page: "https://example.invalid/0.28.1".to_string(),
                         archive: None,
-                        checksum: None,
                     }),
                     Some("0.27.0") => Err(ReleaseError::NotFound("gone".to_string())),
                     Some(_) => Err(ReleaseError::Unavailable("offline".to_string())),
@@ -714,19 +718,10 @@ mod tests {
 
         fn download<'a>(
             &'a self,
-            _: &'a release::ReleaseAsset,
+            _: &'a release::ReleaseArchive,
             _: &'a mut (dyn FnMut(u64, Option<u64>) + Send),
         ) -> release::ReleaseFuture<'a, Vec<u8>> {
             Box::pin(async { Err(ReleaseError::Unavailable("not here".to_string())) })
-        }
-
-        fn verify<'a>(
-            &'a self,
-            _: &'a str,
-            _: &'a release::ReleaseAsset,
-            _: &'a [u8],
-        ) -> release::ReleaseFuture<'a, ()> {
-            Box::pin(async { Ok(()) })
         }
 
         fn extract(&self, _: &[u8]) -> std::result::Result<Vec<u8>, ReleaseError> {

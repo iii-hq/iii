@@ -1,3 +1,5 @@
+import type { ErrorBody } from './iii-types'
+
 /**
  * Typed error surfaced when an invocation dispatched over the SDK fails, RBAC
  * rejection (FORBIDDEN), handler-level failure, or a timeout waiting for the
@@ -11,17 +13,13 @@
  * prefix in the message, and `function_id` field together make a rejection
  * self-describing.
  */
-export type InvocationErrorInit = {
-  code: string
-  message: string
-  function_id?: string
-  stacktrace?: string
-}
+export type InvocationErrorInit = ErrorBody & { function_id?: string }
 
 export class InvocationError extends Error {
   public readonly code: string
   public readonly function_id?: string
   public readonly stacktrace?: string
+  declare readonly details?: ErrorBody['details']
 
   constructor(init: InvocationErrorInit) {
     super(`${init.code}: ${init.message}`)
@@ -29,6 +27,7 @@ export class InvocationError extends Error {
     this.code = init.code
     this.function_id = init.function_id
     this.stacktrace = init.stacktrace
+    if (init.details !== undefined) this.details = init.details
   }
 }
 
@@ -93,21 +92,59 @@ export class RegistrationRejectedError extends Error {
 }
 
 /**
+ * The error a handler's failure becomes, the same on the local and the remote
+ * path: an {@link InvocationError} (thrown by the handler, or a call it made
+ * that failed, rethrown) keeps its code, message, stacktrace and details;
+ * anything else is `invocation_failed`. The Go and Rust SDKs do the same. A
+ * code or message that is not a string is not kept, nor details that are not
+ * an object: the engine could not decode the answer.
+ */
+export function handlerErrorBody(error: unknown): ErrorBody {
+  if (error instanceof InvocationError && typeof error.code === 'string' && typeof error.message === 'string') {
+    const prefix = `${error.code}: `
+    return {
+      code: error.code,
+      message: error.message.startsWith(prefix) ? error.message.slice(prefix.length) : error.message,
+      stacktrace: typeof error.stacktrace === 'string' ? error.stacktrace : undefined,
+      ...(isDetails(error.details) ? { details: error.details } : {}),
+    }
+  }
+  const isError = error instanceof Error
+  return {
+    code: 'invocation_failed',
+    message: isError ? error.message : String(error),
+    stacktrace: isError ? error.stack : undefined,
+  }
+}
+
+/** Details the engine can decode: a JSON object. */
+function isDetails(value: unknown): value is NonNullable<ErrorBody['details']> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/**
+ * The error a deliver hook's failure becomes: an {@link ObserveRejection}
+ * keeps its code and message; anything else is a handler failure
+ * ({@link handlerErrorBody}).
+ */
+export function deliverErrorBody(error: unknown): ErrorBody {
+  if (error instanceof ObserveRejection) return { code: error.code, message: error.message }
+  return handlerErrorBody(error)
+}
+
+/**
  * True when `value` looks like the wire `ErrorBody` the engine sends in
  * `InvocationResult.error`: `{ code: string, message: string, stacktrace?: string }`.
  * Used to distinguish an engine rejection (which we wrap in
  * {@link InvocationError}) from a JS `Error` thrown elsewhere.
  */
-export function isErrorBody(value: unknown): value is {
-  code: string
-  message: string
-  stacktrace?: string
-} {
+export function isErrorBody(value: unknown): value is ErrorBody {
   if (typeof value !== 'object' || value === null) return false
-  const v = value as { code?: unknown; message?: unknown; stacktrace?: unknown }
+  const v = value as { code?: unknown; message?: unknown; stacktrace?: unknown; details?: unknown }
   return (
     typeof v.code === 'string' &&
     typeof v.message === 'string' &&
+    (v.details === undefined || (v.details !== null && typeof v.details === 'object' && !Array.isArray(v.details))) &&
     (v.stacktrace === undefined || typeof v.stacktrace === 'string')
   )
 }

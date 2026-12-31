@@ -157,7 +157,7 @@ Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) for setup, co
 
 ```bash
 pnpm install && pnpm build   # JS/TS packages
-cargo build --release        # engine and Rust SDK
+cargo build --profile release-dev   # engine and Rust SDK
 pnpm test && cargo test      # tests
 ```
 

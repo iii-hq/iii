@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::engine::{Engine, EngineTrait};
+use crate::engine::{Cause, Engine, EngineTrait};
 use crate::protocol::{CallAction, ErrorBody};
 use crate::workers::stream::utils::{headers_to_map, query_to_multi_map};
 use crate::workers::worker::WorkerManagerConfig;
@@ -54,6 +54,9 @@ pub struct Session {
     pub allow_function_registration: bool,
     pub context: Value,
     pub function_registration_prefix: Option<String>,
+    /// iii fx: the sealed run of a connection on the sealed listener. Its functions
+    /// are those of [`Engine::sealed_allows`], whatever the grants above say.
+    pub fx_seal: Option<Arc<crate::fx::seal::SealBond>>,
 }
 
 /// Whether two connections are the same principal: both on ports without
@@ -78,6 +81,12 @@ pub(crate) fn same_principal(before: Option<&Session>, now: Option<&Session>) ->
 }
 
 impl Session {
+    /// Whether the limits of this session apply to the jobs that it queues: the queue worker runs
+    /// them on its own connection, which has none of those limits.
+    pub(crate) fn limits_jobs(&self) -> bool {
+        self.fx_seal.is_some() || self.config.rbac.is_some() || !self.forbidden_functions.is_empty()
+    }
+
     /// Whether this session's worker may declare `namespace` as its own.
     pub(crate) fn may_declare(&self, namespace: &str) -> bool {
         self.namespaces.is_empty() || self.namespaces.contains_key(namespace)
@@ -174,7 +183,7 @@ impl Session {
         });
 
         let result = engine
-            .call(&auth_fn_id, auth_input)
+            .call(Cause::unknown(), &auth_fn_id, auth_input)
             .await
             .map_err(|e| ErrorBody::new("AUTH_ERROR", e.message))?;
 
@@ -222,6 +231,7 @@ pub async fn handle_session(
         allow_function_registration: auth.allow_function_registration,
         context: auth.context,
         function_registration_prefix: auth.function_registration_prefix,
+        fx_seal: None,
     })
 }
 

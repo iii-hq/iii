@@ -149,9 +149,9 @@ EOF
 @test "install.sh --help passes environment overrides to sh" {
   run sh "$INSTALL_SH" --help
   [ "$status" -eq 0 ]
-  [[ "$output" == *"curl -fsSL https://iii.dev/install.sh | VERSION=0.11.0 sh"* ]]
-  [[ "$output" == *"curl -fsSL https://iii.dev/install.sh | BIN_DIR=/usr/local/bin sh"* ]]
-  [[ "$output" != *"VERSION=0.11.0 curl"* ]]
+  [[ "$output" == *"curl -fsSL https://iii.dev/registry/install/iii/latest.sh | VERSION=0.28.2 sh"* ]]
+  [[ "$output" == *"curl -fsSL https://iii.dev/registry/install/iii/latest.sh | BIN_DIR=/usr/local/bin sh"* ]]
+  [[ "$output" != *"VERSION=0.28.2 curl"* ]]
   [[ "$output" != *"BIN_DIR=/usr/local/bin curl"* ]]
 }
 

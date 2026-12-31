@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from typing import Any, Optional
 
 import pytest
@@ -335,3 +336,15 @@ def test_pydantic_model_required_list() -> None:
     assert fmt is not None
     assert isinstance(fmt["required"], list)
     assert set(fmt["required"]) == {"street", "city"}
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="PEP 695 type parameters need Python 3.12")
+def test_a_generic_function_resolves_its_type_parameters() -> None:
+    # `def echo[T]` is a syntax error before 3.12: made from source here.
+    namespace: dict[str, Any] = {}
+    source = "from __future__ import annotations\ndef echo[T](data: list[T]) -> list[T]:\n    return data\n"
+    exec(source, namespace)
+    echo = namespace["echo"]
+    array = {"type": "array", "$schema": _JSON_SCHEMA_DRAFT}
+    assert extract_request_format(echo) == array
+    assert extract_response_format(echo) == array

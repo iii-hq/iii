@@ -238,11 +238,41 @@ fn kv_list_benchmark(c: &mut Criterion) {
     });
 }
 
+/// A scope used as a queue: the oldest key is deleted and a new one set, with
+/// `n` waiting.
+fn kv_queue_benchmark(c: &mut Criterion) {
+    let rt = Runtime::new().expect("create tokio runtime");
+    let mut group = c.benchmark_group("kv_store_queue");
+    for n in [100u64, 10_000, 100_000] {
+        let kv = BuiltinKvStore::new(None);
+        rt.block_on(async {
+            for i in 0..n {
+                kv.set("queue".to_string(), i.to_string(), json!(i)).await;
+            }
+        });
+        let mut next = n;
+        group.bench_with_input(BenchmarkId::from_parameter(n), &n, |b, &n| {
+            b.iter(|| {
+                rt.block_on(async {
+                    let oldest = (next - n).to_string();
+                    let deleted = kv.delete("queue".to_string(), oldest).await;
+                    assert!(deleted.old_value.is_some());
+                    kv.set("queue".to_string(), next.to_string(), json!(next))
+                        .await;
+                });
+                next += 1;
+            });
+        });
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     kv_set_get_benchmark,
     kv_update_benchmark,
     kv_contention_benchmark,
     kv_list_benchmark,
+    kv_queue_benchmark,
 );
 criterion_main!(benches);

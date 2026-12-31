@@ -1,0 +1,1 @@
+{ "cases": [{ "function": "lo::measure", "payload": { "text": "salt" } }, { "function": "lo::own-datagram" }] }

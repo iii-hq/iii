@@ -27,8 +27,53 @@ permissions:
   id-token: write
 
 jobs:
+  # iii.dev/components, the native-ui component library: a static export from
+  # iii-hq/workers, whose CI dispatches this workflow when it changes. A job of
+  # its own, so another repository's build never runs with the deploy role in
+  # reach, and so a build that fails there leaves the components that are live
+  # and does not hold this site's deploy.
+  components:
+    name: Build /components (iii-hq/workers)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: iii-hq/workers
+          ref: main
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: pnpm --filter '@iii-dev/native-ui-docs...' install --frozen-lockfile
+
+      - name: Build (components.html, components.txt, components/)
+        run: pnpm --filter '@iii-dev/native-ui-docs' build:static
+        env:
+          NEXT_TELEMETRY_DISABLED: '1'
+          # The examples' smoke runs keep a phone's wall-time deadlines; a
+          # shared runner is slower (the same value as that repository's CI).
+          III_NATIVE_UI_BUDGET_SCALE: '4'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: components
+          path: packages/native-ui-docs/dist/
+          if-no-files-found: error
+          retention-days: 7
+
   deploy:
     name: Deploy to S3 + CloudFront
+    needs: components
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     environment: iii-website-prod
     timeout-minutes: 15
@@ -79,6 +124,13 @@ jobs:
           # Ask panel offers Open in Claude / ChatGPT instead.
           NEXT_PUBLIC_DOCS_AI_URL: ${{ vars.NEXT_PUBLIC_DOCS_AI_URL }}
 
+      - name: Get the component library
+        if: needs.components.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: components
+          path: components-dist
+
       - name: Configure AWS credentials (GitHub OIDC)
         uses: aws-actions/configure-aws-credentials@v4
         with:
@@ -92,6 +144,8 @@ jobs:
       # AGENTS.md), text (robots.txt, llms.txt), and the unhashed
       # posthog-consent.js — must revalidate so new deploys surface right
       # after the CloudFront invalidation.
+      # The component library is not in website/dist/: both syncs leave its
+      # paths alone, or --delete would remove it.
       - name: Sync static assets (long cache, immutable)
         run: |
           aws s3 sync website/dist/ "s3://${{ vars.S3_BUCKET }}/" \
@@ -102,7 +156,9 @@ jobs:
             --exclude "*.json" \
             --exclude "*.md" \
             --exclude "*.txt" \
-            --exclude "posthog-consent.js"
+            --exclude "posthog-consent.js" \
+            --exclude "components/*" \
+            --exclude "components.html"
 
       - name: Sync content files (no cache, must revalidate)
         run: |
@@ -115,7 +171,29 @@ jobs:
             --include "*.json" \
             --include "*.md" \
             --include "*.txt" \
-            --include "posthog-consent.js"
+            --include "posthog-consent.js" \
+            --exclude "components/*" \
+            --exclude "components.html" \
+            --exclude "components.txt"
+
+      # Only _next/static has the hash of its content in the path. The rest
+      # (each app's bundle, the lab, pictures) keeps its name across deploys.
+      # Old hashes are kept (some 4 MB a deploy): a tab open on the playground,
+      # with a visitor's key and app in it, still loads the chunks it was built
+      # with.
+      - name: Sync the component library
+        if: needs.components.result == 'success'
+        run: |
+          aws s3 sync components-dist/components/_next/static/ "s3://${{ vars.S3_BUCKET }}/components/_next/static/" \
+            --cache-control "public,max-age=31536000,immutable"
+          aws s3 sync components-dist/ "s3://${{ vars.S3_BUCKET }}/" \
+            --delete \
+            --cache-control "public,max-age=0,must-revalidate" \
+            --exclude "*" \
+            --include "components/*" \
+            --include "components.html" \
+            --include "components.txt" \
+            --exclude "components/_next/static/*"
 
       # Keep the CloudFront KeyValueStore route map (pretty URL → .html) in sync
       # with the dist/*.html pages we just uploaded. This is what lets a new

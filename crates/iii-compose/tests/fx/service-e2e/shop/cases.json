@@ -1,0 +1,27 @@
+{
+  "env": { "RABBIT_URL": "amqp://rabbit:5672?heartbeat=0" },
+  "fixtures": [
+    {
+      "type": "service",
+      "host": "mysql",
+      "port": 3306,
+      "image": "docker.io/library/mysql:8.4@sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea",
+      "env": { "MYSQL_ROOT_PASSWORD": "test", "MYSQL_DATABASE": "shop" }
+    },
+    {
+      "type": "service",
+      "host": "rabbit",
+      "port": 5672,
+      "image": "docker.io/library/rabbitmq:4.1-alpine@sha256:2a9fb5a6f038b482dda21de3adb25c250db2dcfbfdc489832071cf62309f93d6"
+    }
+  ],
+  "cases": [
+    { "function": "shop::add", "name": "an order", "payload": { "id": "o-1", "item": "salt" } },
+    { "function": "shop::send", "name": "an order", "payload": { "id": "o-1" } },
+    { "function": "shop::take", "name": "the order" },
+    { "function": "shop::price", "name": "two", "payload": { "count": 2 } },
+    { "function": "shop::find", "name": "the order", "payload": { "id": "o-1" } },
+    { "function": "shop::find", "name": "no database", "payload": { "id": "o-1" }, "down": ["mysql:3306"] },
+    { "function": "shop::find", "name": "the same order", "payload": { "id": "o-1" } }
+  ]
+}

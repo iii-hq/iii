@@ -68,11 +68,11 @@ function inbound(functionId: string, invocationId: string, depth: number, extra:
   }
 }
 
-function worker() {
+function worker(features: string[] | 'legacy' = fake.ENGINE_FEATURES) {
   fake.installFakeEngine()
   sdk = registerWorker('ws://context.test', { workerName: 'ui' })
   const socket = fake.lastSocket()
-  socket.open()
+  socket.open(features)
   socket.clear()
   return { sdk, socket }
 }
@@ -80,6 +80,18 @@ function worker() {
 const sent = (socket: fake.FakeSocket, functionId: string) => invokes(socket).find((f) => f.function_id === functionId)
 
 describe('call sends metadata and the trace context', () => {
+  it.each([undefined, TRACEPARENT])('preserves the legacy void frame with traceparent %s', async (traceparent) => {
+    const { sdk, socket } = worker('legacy')
+    sdk.registerFunction('ui::forward', () =>
+      sdk.call({ function_id: 'remote::leaf', payload: undefined, action: CallAction.Void() }),
+    )
+    socket.deliver({ type: 'invokefunction', invocation_id: 'legacy', function_id: 'ui::forward', traceparent })
+    await settle()
+    expect(invokes(socket)).toStrictEqual([
+      { type: 'invokefunction', function_id: 'remote::leaf', action: CallAction.Void(), ...(traceparent && { traceparent }) },
+    ])
+  })
+
   it('sends metadata, traceparent and baggage given on the request, on every action', () => {
     const { sdk, socket } = worker()
     const request = {
@@ -160,22 +172,31 @@ describe('call sends metadata and the trace context', () => {
     sdk.registerFunction('ui::inner', async () => {
       throw new Error('inner failed')
     })
-    sdk.registerFunction('ui::outer', async () => sdk.call({ function_id: 'ui::inner', payload: {} }))
+    let caught: unknown
+    sdk.registerFunction('ui::outer', async () => {
+      try {
+        return await sdk.call({ function_id: 'ui::inner', payload: {} })
+      } catch (error) {
+        caught = error
+        throw error
+      }
+    })
     // remote: the engine invokes ui::outer; its call to ui::inner is not confirmed for local dispatch
     socket.deliver({ type: 'invokefunction', invocation_id: 'outer-1', function_id: 'ui::outer', data: {} })
     await settle()
     const call = sent(socket, 'ui::inner') as Record<string, unknown>
+    const error = { code: 'FORBIDDEN', message: 'inner failed', details: { reason: 'read only' } }
     socket.deliver({
       type: 'invocationresult',
       invocation_id: call.invocation_id,
       function_id: 'ui::inner',
-      error: { code: 'invocation_failed', message: 'inner failed' },
+      error,
     })
     await settle()
-    expect(socket.framesOf('invocationresult')[0]).toMatchObject({
-      invocation_id: 'outer-1',
-      error: { code: 'invocation_failed', message: 'inner failed' },
-    })
+    expect(caught).toStrictEqual(error)
+    const [reply] = socket.framesOf('invocationresult')
+    expect(reply.invocation_id).toBe('outer-1')
+    expect(reply.error).toStrictEqual({ code: 'invocation_failed', message: 'inner failed' })
     // local: both confirmed, the same body comes back
     socket.deliver(functionRegistered('ui::inner'))
     socket.deliver(functionRegistered('ui::outer'))

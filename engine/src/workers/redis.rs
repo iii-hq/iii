@@ -8,7 +8,7 @@ use std::time::Duration;
 
 pub const DEFAULT_REDIS_CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
 
-// Validation bounds mirrored from `engine/src/update_ops.rs`. If you
+// Validation bounds mirrored from `engine/base/src/update_ops.rs`. If you
 // change one side, change both.
 //   MAX_PATH_DEPTH    = 32
 //   MAX_SEGMENT_BYTES = 256
@@ -108,7 +108,7 @@ pub const JSON_UPDATE_SCRIPT: &str = r#"
     end
 
     -- Bracket-notation label for nested-segment paths. Mirrors the Rust
-    -- helper `path_label_segments` in `engine/src/update_ops.rs` so the
+    -- helper `path_label_segments` in `engine/base/src/update_ops.rs` so the
     -- error messages produced by the two adapters match byte-for-byte.
     local function path_label_segments(segments)
         if segments == nil or #segments == 0 then return 'root' end
@@ -213,7 +213,7 @@ pub const JSON_UPDATE_SCRIPT: &str = r#"
 
     -- Walk segments inside `root`, replacing any non-object intermediate
     -- (null, scalar, OR array) with a fresh empty object. Mirrors the
-    -- Rust `walk_or_create` (engine/src/update_ops.rs) which calls
+    -- Rust `walk_or_create` (engine/base/src/update_ops.rs) which calls
     -- `*entry = Value::Object(Map::new())` whenever the intermediate is
     -- not already a `Value::Object(_)`. Without the array branch, Lua
     -- would walk into an existing array intermediate and produce a

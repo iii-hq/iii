@@ -1,0 +1,13 @@
+{
+  "about": "Bytes that are not JSON: line and column only.",
+  "interface_text": "{\"functions\": [\"CANARY",
+  "expected": {
+    "diagnostics": [
+      {
+        "code": "interface_syntax",
+        "line": 1,
+        "column": 22
+      }
+    ]
+  }
+}

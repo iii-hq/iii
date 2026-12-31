@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/google/uuid"
 )
 
 // These tests check RegisterFunctionOptions.TracePayloads and TracePayloadsWhen: a
@@ -272,7 +274,10 @@ func TestTraceErrorDetailsKeepAFunctionsErrorsOffItsSpan(t *testing.T) {
 	registerLocal(t, c, "ted::default", plain)
 	registerLocal(t, c, "ted::on", plain, RegisterFunctionOptions{TraceErrorDetails: new(true)})
 	registerLocal(t, c, "ted::off", plain, off)
-	registerLocal(t, c, "ted::off-code", returns(&InvocationError{Code: "E_BAD", Message: "bad " + secret, Stacktrace: "at " + secret}), off)
+	registerLocal(t, c, "ted::off-code", returns(&InvocationError{
+		Code: "E_BAD", Message: "bad " + secret, Stacktrace: "at " + secret,
+		Details: &map[string]json.RawMessage{"input": json.RawMessage(`"` + secret + `"`)},
+	}), off)
 	registerLocal(t, c, "ted::off-panics", func(context.Context, json.RawMessage) (any, error) { panic("bad " + secret) }, off)
 	registerLocal(t, c, "ted::off-observed", plain, off)
 	addObserver(t, fe, "ted::off-observed", observerInfo("o", "t::o", "", "", CaptureError))
@@ -360,6 +365,27 @@ func (l *level) UnmarshalText(text []byte) error { return fmt.Errorf("unknown le
 
 // The failure of a local call nobody waits for is logged with the error, or with its
 // code alone when the function omits error details.
+// A function that Fn defines takes the option, as it was when Fn got it.
+func TestFnTakesTheTraceErrorDetailsOption(t *testing.T) {
+	isolateFns(t, "")
+	keep := false
+	Fn(func(context.Context, struct{ N int }) (struct{}, error) { return struct{}{}, errors.New("bad hunter2") },
+		RegisterFunctionOptions{FunctionID: "ted::fn", TraceErrorDetails: &keep})
+	keep = true
+	fe, e, c := tracedEngine(t)
+	waitUntil(t, "the registration", func() bool {
+		_, _, local := c.localTarget("ted::fn", "default")
+		return local
+	})
+	if res := routed(t, fe, "ted::fn", `{}`, ""); res.Error == nil || res.Error.Message != "bad hunter2" {
+		t.Errorf("answered %+v", res.Error)
+	}
+	waitPayloads(t, e.oc, "ted::fn", 1)
+	if span := spansNamed(e.oc, "execute ted::fn")[0]; span.Status.Code != 2 || strings.Contains(fmt.Sprintf("%+v", span), "hunter2") {
+		t.Errorf("recorded the error: %+v", span)
+	}
+}
+
 func TestTraceErrorDetailsKeepAnErrorOutOfTheLog(t *testing.T) {
 	logs := captureLog(t)
 	fe := newFakeEngine(t)
@@ -460,5 +486,105 @@ func TestTracePayloadsRule(t *testing.T) {
 	if _, err := RegisterFunctionTyped(c, "tp::typed-both", func(context.Context, struct{}) (struct{}, error) { return struct{}{}, nil },
 		RegisterFunctionOptions{TracePayloads: new(false), TracePayloadsWhen: byDB}); err == nil {
 		t.Error("RegisterFunctionTyped accepted both")
+	}
+}
+
+// Fn takes the same two options: they reach each client of the process, and Fn refuses
+// a definition that sets both. The calls of a function with a marked request schema all
+// go through the engine.
+func TestFnTakesTheTracePayloadsOptions(t *testing.T) {
+	isolateFns(t, "")
+	echo := func(_ context.Context, req json.RawMessage) (json.RawMessage, error) { return req, nil }
+	schema := json.RawMessage(`{"type":"object"}`)
+	opts := func(id string) RegisterFunctionOptions {
+		return RegisterFunctionOptions{FunctionID: id, RequestFormat: schema, ResponseFormat: schema}
+	}
+	off, when := opts("tp::fn-off"), opts("tp::fn-when")
+	keep := false
+	off.TracePayloads = &keep
+	when.TracePayloadsWhen = byDB
+	Fn(echo, off)
+	keep = true // the definition keeps the value that it was given
+	Fn(echo, when)
+	marked := opts("tp::marked")
+	marked.TracePayloadsWhen = byDB
+	marked.RequestFormat = json.RawMessage(`{"type":"object","properties":{"done":{"type":"string","x-iii-function-ref":true}}}`)
+	Fn(echo, marked)
+	both := opts("tp::fn-both")
+	both.TracePayloads, both.TracePayloadsWhen = &keep, byDB
+	if got := fnPanic(func() { Fn(echo, both) }); !strings.Contains(got, "at most one of TracePayloads and TracePayloadsWhen") {
+		t.Fatalf("both set: panic = %q", got)
+	}
+
+	fe := newFakeEngine(t)
+	fe.setFeatures(FeatureObserveV1, FeatureObserveV2, FeatureLocalDispatchV1, featureFXContext, featureFXFunctionPolicy, featureFXPublication)
+	e := newOtelEngine(t, fe.m.handle)
+	c := e.connect(t, WithName("observe-test"), otelOn(OtelConfig{}))
+	for _, id := range []string{"tp::fn-off", "tp::fn-when", "tp::marked"} {
+		waitUntil(t, "mock confirmed "+id, func() bool {
+			f, ok := c.observeByID.Load(id)
+			return ok && f.(*functionObservers).syncedOn(c.currentEpoch())
+		})
+		if _, _, local := c.localTarget(id, "default"); local != (id != "tp::marked") {
+			t.Fatalf("local target for %s = %t", id, local)
+		}
+		for _, data := range []string{`{"db":"public"}`, `{"db":"private"}`} {
+			invocation, reference := uuid.New(), "scoped"
+			fe.sendPublication(&InvokeFunctionMessage{InvocationID: &invocation, FunctionID: id, Data: json.RawMessage(data), FXContext: &reference}, fe.token(id, 1))
+			if res := fe.waitResult(invocation); res.Error != nil || string(res.Result) != data {
+				t.Fatalf("%s answered %s %+v", id, res.Result, res.Error)
+			}
+			if id == "tp::marked" {
+				continue
+			}
+			if out := call(t, c, CallRequest{FunctionID: id, Payload: json.RawMessage(data)}); string(out) != data {
+				t.Fatalf("%s answered %s, want %s", id, out, data)
+			}
+		}
+	}
+	for id, want := range map[string]struct{ calls, recorded int }{"tp::fn-off": {4, 0}, "tp::fn-when": {4, 2}, "tp::marked": {2, 1}} {
+		recorded := 0
+		for _, got := range waitPayloads(t, e.oc, id, want.calls) {
+			if got != (payloadEvents{}) {
+				recorded++
+				if got.input != `{"db":"public"}` || !got.output {
+					t.Errorf("%s: %+v", id, got)
+				}
+			}
+		}
+		if recorded != want.recorded {
+			t.Errorf("%s recorded %d of %d calls, want %d", id, recorded, want.calls, want.recorded)
+		}
+	}
+}
+
+// A function of RegisterHTTPFunction runs no handler here: the options have no effect on
+// it and the engine gets nothing of them. Setting both is refused, as for any function.
+func TestTracePayloadsOnAnHTTPFunction(t *testing.T) {
+	m := newMockEngine(t)
+	c := connectClient(t, m)
+	off := false
+	predicate := func(json.RawMessage) bool {
+		t.Error("the predicate was asked")
+		return true
+	}
+	for id, opts := range map[string]RegisterFunctionOptions{
+		"tp::http":      {},
+		"tp::http-off":  {TracePayloads: &off},
+		"tp::http-when": {TracePayloadsWhen: predicate},
+	} {
+		if _, err := c.RegisterHTTPFunction(id, HTTPInvocationRef{URL: "https://example.com"}, opts); err != nil {
+			t.Fatal(err)
+		}
+		frame := waitFrame(t, m, MsgRegisterFunction, id)
+		for key := range frame {
+			if strings.Contains(strings.ToLower(key), "trace") {
+				t.Errorf("%s: the engine got %q", id, key)
+			}
+		}
+	}
+	both := RegisterFunctionOptions{TracePayloads: &off, TracePayloadsWhen: predicate}
+	if _, err := c.RegisterHTTPFunction("tp::http-both", HTTPInvocationRef{URL: "https://example.com"}, both); err == nil || !strings.Contains(err.Error(), "at most one of TracePayloads and TracePayloadsWhen") {
+		t.Fatalf("both set: error = %v", err)
 	}
 }

@@ -1,0 +1,8 @@
+iii: v1
+name: api
+language: typescript
+manifest: package.json
+description: Requests to an HTTP server that is a service of its cases.
+
+scripts:
+  start: node src/worker.ts

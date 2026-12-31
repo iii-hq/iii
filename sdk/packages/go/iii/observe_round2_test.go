@@ -57,7 +57,7 @@ func TestDisposeDoesNotBlockOnAWedgedWriter(t *testing.T) {
 	c, _ := wedgedClient(t)
 	t.Cleanup(func() { _ = c.Close() })
 	for len(c.outbound) < cap(c.outbound) {
-		c.outbound <- []byte(`{}`)
+		c.outbound <- outboundFrame{data: []byte(`{}`)}
 	}
 	var handles []*ObserverHandle
 	for i := 0; i < 3; i++ {

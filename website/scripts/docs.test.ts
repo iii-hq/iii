@@ -71,6 +71,9 @@ test("links resolve against the source file, as writers see them", () => {
   assert.equal(resolve("/next/reference/filters", "next/quickstart"), "/docs/next/reference/filters")
   assert.equal(resolve("./", "next/understanding-iii/index"), "/docs/next/understanding-iii")
   assert.equal(resolve("https://iii.dev/blog", "next/quickstart"), "https://iii.dev/blog")
+  assert.equal(resolve("https://iii.dev/docs", "next/quickstart"), "/docs")
+  assert.equal(resolve("https://iii.dev/docs/install.md#linux", "next/quickstart"), "/docs/install.md#linux")
+  assert.equal(resolve("https://iii.dev/docs-ai", "next/quickstart"), "https://iii.dev/docs-ai")
   assert.equal(resolve("#local", "next/quickstart"), "#local")
 })
 

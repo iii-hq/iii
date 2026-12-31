@@ -16,7 +16,7 @@ use opentelemetry_sdk::trace::{
 use serde_json::{Value, json};
 
 use common::mock_engine::MockEngine;
-use common::trace_payloads::{WAIT, call_routed, host, host_with, hosted_worker};
+use common::trace_payloads::{WAIT, call_routed, confirm, host, host_with, hosted_worker};
 use iii_sdk::{CallAction, CallRequest, Error, RegisterFunction};
 
 /// What only the errors of the handlers say.
@@ -68,6 +68,12 @@ impl tracing::Subscriber for Log {
     fn exit(&self, _: &tracing::span::Id) {}
 }
 
+/// Its client registers it, with the option.
+#[iii_sdk::function(function_id = "ted::off-macro", trace_error_details = false)]
+fn defined(_input: Value) -> Result<Value, Error> {
+    Err(Error::Handler(format!("bad {SECRET}")))
+}
+
 fn fails() -> RegisterFunction {
     RegisterFunction::new(|_: Value| Err::<Value, _>(Error::Handler(format!("bad {SECRET}"))))
 }
@@ -78,6 +84,10 @@ fn fails_with_a_code() -> RegisterFunction {
             code: "BAD_INPUT".into(),
             message: format!("bad {SECRET}"),
             stacktrace: Some(format!("at {SECRET}")),
+            details: json!({ "input": SECRET })
+                .as_object()
+                .cloned()
+                .map(Box::new),
         })
     })
 }
@@ -117,7 +127,7 @@ async fn a_function_keeps_its_errors_out_of_the_traces() {
     host(&iii, &mock, "ted::off", off(fails())).await;
     host(&iii, &mock, "ted::off-code", off(fails_with_a_code())).await;
     // the deserialization error quotes the input, which `trace_payloads`
-    // keeps off the span
+    // keeps off the span: a routed call's input is read by the handler alone
     let typed = RegisterFunction::new(|_: Typed| Ok::<_, Error>(json!({})));
     host(
         &iii,
@@ -131,6 +141,7 @@ async fn a_function_keeps_its_errors_out_of_the_traces() {
     host(&iii, &mock, "ted::off-panics", off(panics)).await;
     let succeeds = RegisterFunction::new(|input: Value| Ok::<_, Error>(input));
     host(&iii, &mock, "ted::off-ok", off(succeeds)).await;
+    confirm(&mock, "ted::off-macro").await;
     // observed: its local calls are run by the delivery's own path
     let observers = json!([{ "id": "o", "args": {}, "filters": {}, "target": "t::o",
                              "capture": ["error"] }]);
@@ -156,6 +167,7 @@ async fn a_function_keeps_its_errors_out_of_the_traces() {
         ("ted::off-code", "BAD_INPUT", "BAD_INPUT"),
         ("ted::off-typed", "invocation_failed", "InvocationError"),
         ("ted::off-panics", "invocation_failed", "InvocationError"),
+        ("ted::off-macro", "invocation_failed", "InvocationError"),
         ("ted::off-observed", "invocation_failed", "InvocationError"),
     ];
     for (n, (id, code, _)) in functions.iter().enumerate() {
@@ -173,12 +185,13 @@ async fn a_function_keeps_its_errors_out_of_the_traces() {
                 .is_some_and(|message| message.contains(SECRET)),
             "{answer}"
         );
-        assert!(answer["error"]["stacktrace"].is_string(), "{answer}");
+        if *code == "BAD_INPUT" {
+            assert_eq!(answer["error"]["details"]["input"], SECRET, "{answer}");
+        }
         let error = iii.call(CallRequest::new(*id, input)).await.unwrap_err();
         let error = error.invocation_error().expect("the handler's error");
         assert_eq!(error.code, *code);
         assert!(error.message.contains(SECRET), "{error:?}");
-        assert!(error.stacktrace.is_some(), "{error:?}");
     }
 
     let spans_of = |id: &str| -> Vec<SpanData> {

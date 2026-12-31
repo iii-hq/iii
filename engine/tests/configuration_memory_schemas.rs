@@ -148,6 +148,7 @@ async fn validating_configuration_schemas_keeps_little_heap() {
     ] {
         let registered = worker
             .register_fn(ConfigurationRegisterInput {
+                caller_worker_id: None,
                 id: id.into(),
                 name: id.into(),
                 description: "memory".into(),

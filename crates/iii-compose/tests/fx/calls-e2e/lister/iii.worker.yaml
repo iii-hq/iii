@@ -1,0 +1,8 @@
+iii: v1
+name: lister
+language: typescript
+manifest: package.json
+description: A worker that asks the engine who observes a function, for fx::check with a mock of that list.
+
+scripts:
+  start: node src/worker.ts

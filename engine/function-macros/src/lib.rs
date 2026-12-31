@@ -334,6 +334,7 @@ pub fn service(attr: TokenStream, item: TokenStream) -> TokenStream {
                                                 code: "serialization_error".into(),
                                                 message: format!("Failed to serialize result for {}: {}", #id, err.to_string()),
                                                 stacktrace: None,
+                                                details: None,
                                             })
                                         }
                                     }
@@ -377,6 +378,7 @@ pub fn service(attr: TokenStream, item: TokenStream) -> TokenStream {
                                     code: "deserialization_error".into(),
                                     message: format!("Failed to deserialize input for {}: expected an object, got an array", #id),
                                     stacktrace: None,
+                                    details: None,
                                 });
                             }
                         }
@@ -417,6 +419,7 @@ pub fn service(attr: TokenStream, item: TokenStream) -> TokenStream {
                                                 code: "deserialization_error".into(),
                                                 message: format!("Failed to deserialize input for {}: {}", #id, err.to_string()),
                                                 stacktrace: None,
+                                                details: None,
                                             });
                                         }
                                     };
@@ -457,6 +460,7 @@ pub fn service(attr: TokenStream, item: TokenStream) -> TokenStream {
                                                 code: "deserialization_error".into(),
                                                 message: format!("Failed to deserialize input for {}: {}", #id, err.to_string()),
                                                 stacktrace: None,
+                                                details: None,
                                             });
                                         }
                                     };

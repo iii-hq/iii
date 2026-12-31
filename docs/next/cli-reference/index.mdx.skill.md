@@ -64,6 +64,8 @@ When the function's request schema has a stream field named `stdout` or `stderr`
 
 While streams run, the first Ctrl+C or SIGTERM (Ctrl+Break on Windows) asks the function to stop and waits for its answer; a second one exits at once.
 
+A function's error is printed to stderr as JSON, and the call exits with 1. An error with the code `WORKER_EXITED`, which `sandbox::start` gives when its VM ends, exits with the `exit_code` in its `details`, or with 128 plus its `signal` (1 when it has neither).
+
 III_CALL_DEFAULTS holds a JSON object keyed by namespace, each holding entries keyed by function id: the entry of the called function in the namespace the call resolves in (`default` without `-n`) is the base payload, and `--json` and key=value override its keys. A parent process uses it to hand a call fields that must not appear in its arguments.
 
 Alias: `trigger`, `t`
@@ -201,7 +203,7 @@ iii cloud whoami [OPTIONS]
 
 Serve worker-compose projects or prepare their registry packages.
 
-Without `--up`, worker-compose.yaml supplies daemon defaults but no project starts. Projects are then managed through `compose::*` calls. With `--up`, the initial project also starts, together with its declared engine unless `--engine` selects an existing one. `build` downloads packages without starting an engine or worker.
+Without `--up`, worker-compose.yaml supplies daemon defaults but no project starts. Projects are then managed through `compose::*` calls. With `--up`, the initial project also starts, together with its declared engine unless `--engine` or `III_URL` selects an existing one. `build` downloads packages without starting an engine or worker.
 
 ```text
 iii compose [OPTIONS]
@@ -212,11 +214,12 @@ iii compose <COMMAND>
 | ------ | ----------- |
 | `--engine <URL>` | Existing engine WebSocket address. Overrides the compose file and III_URL. The local default is used when none of them supplies a URL |
 | `-n, --namespace <NS>` | Namespace this daemon answers `compose::*` in and applies to every project it loads. Several daemons attach to one engine; this is what tells them apart |
-| `--up` | Serve with one project brought up first, starting its declared engine unless `--engine` selects an existing one |
+| `--up` | Serve with one project brought up first, starting its declared engine unless `--engine` or `III_URL` selects an existing one |
 | `--frozen` | Require the selected compose file's lock to match and use only its exact package resolutions. Missing cache artifacts are downloaded from the URLs in the lock |
 | `--take-over` | Start beside a running copy of this project on the same engine (another directory, machine or pod) and take its workers over without a gap. Nothing moves until every required one is ready. Once names are moving there is no way back. The running copy is asked to stop what was replaced. With nothing running, a plain `--up` |
 | `--leave-running <CONTAINER>` | With `--take-over`: replace this container but do not stop it in the running copy, which goes on running it until that copy is stopped. For one that something outside still sends requests to. May be repeated |
 | `--config-function <FUNCTION_ID>` | Call this function (in the `default` namespace) with `{id, value}` before writing a worker's configuration, and write the `value` it answers. For a host that runs the project and sets some of it itself, such as the address a worker listens on |
+| `--no-vm` | Run the workers the file puts in a VM as processes of this host. For a host that can boot no VM and isolates the whole project itself, such as a container. The file is not changed. A sealed worker still needs its VM |
 | `-f, --file <PATH>` | The compose file. Only valid with `--up`. Defaults to `./worker-compose.yaml`, the same fallback `compose::up` uses when a call names no file |
 
 #### `iii compose build`

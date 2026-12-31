@@ -55,6 +55,27 @@ fn manifest_start_is_used_when_compose_has_no_run() {
     );
 }
 
+/// `fx.stale` is for `fx::check`: the reader of compose does not read it,
+/// and a manifest with it gives what it gave before.
+#[test]
+fn an_fx_group_does_not_change_what_compose_reads() {
+    let tmp = tempfile::tempdir().unwrap();
+    let with_fx = format!("{MANIFEST}fx:\n  stale: warn\n");
+    let file = project(
+        tmp.path(),
+        "namespace: orders\ncontainers:\n  api:\n    worker: path://./workers/api\n",
+        &[("workers/api", Some(&with_fx))],
+    );
+    assert_eq!(
+        start_of(&file, "api").unwrap(),
+        StartSpec::Shell("cargo run --release".to_string())
+    );
+    let read = iii_compose::manifest::read_manifest(&tmp.path().join("workers/api"))
+        .unwrap()
+        .expect("a manifest");
+    assert_eq!(read.name.as_deref(), Some("api"));
+}
+
 #[test]
 fn compose_run_wins_over_the_manifest() {
     let tmp = tempfile::tempdir().unwrap();

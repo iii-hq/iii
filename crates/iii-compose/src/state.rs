@@ -96,10 +96,45 @@ pub struct ChildRecord {
     pub started_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    /// iii fx: the exact boot of the last sealed run that started, at the adapter that runs it,
+    /// until its stop is confirmed. A check that the run ended asks about this boot only. `None`
+    /// for any other child, and in state written before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_run: Option<VmRecord>,
+    /// iii fx: the run of the last sealed start that became ready (its `sealed run ready` line),
+    /// as the adapter's receipt names it, whether the worker then registered or not. Kept after
+    /// the run ends, until another run of the worker becomes ready, for `compose::status`. Unlike
+    /// [`Self::sealed_run`], a confirmed stop does not clear it. A value that no longer reads is
+    /// dropped, so that it never fails the load of the state.
+    #[serde(
+        default,
+        deserialize_with = "lenient_seal_run",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_sealed_run: Option<iii_sandbox_contract::SealRun>,
+    /// iii fx: the ceiling of the grade that the child started with ([`crate::fx::trust`]).
+    /// `None` for a child that never became ready, and in state written before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ceiling: Option<String>,
+    /// The declaration, with its locked package, that the child started from: what `compose::up`
+    /// compares with the file. In memory only, as it can hold secrets of `environment`. `None` for
+    /// a child that never became ready, and for an adopted one: `compose::up` restarts that one,
+    /// unless another live compose owns it.
+    #[serde(skip)]
+    pub started: Option<Box<crate::config::Container>>,
     /// An edit of it did not start, so it runs as it was before: the next add or update starts
     /// what the file says now.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub update_pending: bool,
+}
+
+/// iii fx: [`ChildRecord::last_sealed_run`], or `None` when the stored value does not read, as
+/// after a change of `SealRun`: it is shown only, and the state must still load.
+fn lenient_seal_run<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<iii_sandbox_contract::SealRun>, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| serde_json::from_value(value).ok()))
 }
 
 /// One boot of a VM container: `instance` names it, so a call about an older
@@ -122,6 +157,10 @@ impl ChildRecord {
             status,
             started_at: now_unix(),
             last_error: None,
+            sealed_run: None,
+            last_sealed_run: None,
+            ceiling: None,
+            started: None,
             update_pending: false,
         }
     }
@@ -131,7 +170,24 @@ impl ChildRecord {
     }
 
     pub fn from_child(child: &crate::lifecycle::Child, status: ChildStatus) -> Self {
-        Self::from_supervised(child, status)
+        match child {
+            crate::lifecycle::Child::Process(process) => Self::from_supervised(process, status),
+            // A sealed run has no local process; a new daemon never adopts it. Its boot is the
+            // lifecycle's to add, which knows the adapter.
+            crate::lifecycle::Child::Sealed(run) => Self {
+                pid: None,
+                birth: None,
+                vm: None,
+                status,
+                started_at: now_unix(),
+                last_error: None,
+                sealed_run: None,
+                last_sealed_run: Some(run.run().clone()),
+                ceiling: None,
+                started: None,
+                update_pending: false,
+            },
+        }
     }
 }
 
@@ -185,6 +241,11 @@ impl Owner {
             return self.birth == birth_identity(self.pid);
         }
         crate::process::is_running(self.pid) && self.birth.matches(&birth_identity(self.pid))
+    }
+
+    /// Whether it is a compose process other than this one, and still running.
+    pub fn is_another_alive(&self) -> bool {
+        self.pid != std::process::id() && self.is_alive()
     }
 }
 
@@ -460,6 +521,10 @@ mod reconcile_tests {
             status: ChildStatus::Failed,
             started_at: 1,
             last_error: Some("container 'mailer' was not ready after 2s".into()),
+            sealed_run: None,
+            last_sealed_run: None,
+            ceiling: None,
+            started: None,
             update_pending: false,
         };
         assert_eq!(reconcile(&never_ran), Reconciliation::Stopped);
@@ -499,6 +564,58 @@ mod reconcile_tests {
         assert_eq!(state.sandbox_token, None);
     }
 
+    /// iii fx: the boot of a sealed run is an optional field. A state written before it loads
+    /// without it and writes none back; a record with it round-trips.
+    #[test]
+    fn a_sealed_run_boot_is_optional_in_state_json() {
+        let old = r#"{"compose_path": "/srv/app/worker-compose.yaml", "namespace": "app", "containers": {"api": {"status": "failed", "started_at": 1, "last_error": "FX_SEAL_STOP_UNCONFIRMED: no answer"}}}"#;
+        let state: super::DaemonState = serde_json::from_str(old).unwrap();
+        assert_eq!(state.containers["api"].sealed_run, None);
+        let text = serde_json::to_string(&state).unwrap();
+        assert!(!text.contains("sealed_run"), "{text}");
+
+        let mut state = state;
+        let boot = super::VmRecord {
+            adapter: "sandbox-libkrun".into(),
+            namespace: "app".into(),
+            vm_id: "vm-1".into(),
+            instance: 3,
+        };
+        state.containers.get_mut("api").unwrap().sealed_run = Some(boot.clone());
+        let text = serde_json::to_string(&state).unwrap();
+        let back: super::DaemonState = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, state);
+        assert_eq!(back.containers["api"].sealed_run, Some(boot));
+    }
+
+    /// iii fx: the run of the last sealed start is an optional field. A state written before it
+    /// loads without it and writes none back; a record with it round-trips.
+    #[test]
+    fn the_last_sealed_run_is_optional_in_state_json() {
+        let old = r#"{"compose_path": "/srv/app/worker-compose.yaml", "namespace": "app", "containers": {"api": {"status": "stopped", "started_at": 1}}}"#;
+        let state: super::DaemonState = serde_json::from_str(old).unwrap();
+        assert_eq!(state.containers["api"].last_sealed_run, None);
+        let text = serde_json::to_string(&state).unwrap();
+        assert!(!text.contains("last_sealed_run"), "{text}");
+
+        let mut state = state;
+        let run: iii_sandbox_contract::SealRun = serde_json::from_value(serde_json::json!({
+            "vm_id": "vm-1", "instance": 3, "seal_id": "0123456789abcdef0123456789abcdef",
+        }))
+        .unwrap();
+        state.containers.get_mut("api").unwrap().last_sealed_run = Some(run.clone());
+        let text = serde_json::to_string(&state).unwrap();
+        let back: super::DaemonState = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, state);
+        assert_eq!(back.containers["api"].last_sealed_run, Some(run));
+
+        // A run that no longer reads is dropped; the state still loads.
+        let changed = text.replace("\"seal_id\"", "\"seal\"");
+        let back: super::DaemonState = serde_json::from_str(&changed).unwrap();
+        assert_eq!(back.containers["api"].last_sealed_run, None);
+        assert_eq!(back.containers["api"].status, ChildStatus::Stopped);
+    }
+
     #[test]
     fn a_vm_record_round_trips_and_reconciles_as_gone() {
         let record = ChildRecord {
@@ -513,6 +630,10 @@ mod reconcile_tests {
             status: ChildStatus::Ready,
             started_at: 1,
             last_error: None,
+            sealed_run: None,
+            last_sealed_run: None,
+            ceiling: None,
+            started: None,
             update_pending: false,
         };
         let text = serde_json::to_string(&record).unwrap();

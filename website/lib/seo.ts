@@ -142,8 +142,8 @@ export function siteJsonLd() {
         description:
           'An engine and one open protocol (JSON over WebSocket) built on one primitive, the Function: call it or observe it. Any process, in any language, on any runtime, that speaks the protocol joins as a worker and hosts functions.',
         url: `${site.url}/`,
-        downloadUrl: links.install,
-        softwareHelp: links.docs,
+        downloadUrl: `${site.url}${links.install}`,
+        softwareHelp: `${site.url}${links.docs}`,
         license: 'https://www.elastic.co/licensing/elastic-license',
         programmingLanguage: ['Rust', 'TypeScript', 'Python'],
         offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' },

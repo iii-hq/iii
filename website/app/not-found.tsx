@@ -2,6 +2,7 @@ import type { Metadata } from 'next'
 import Link from 'next/link'
 
 import { icons } from '@/lib/seo'
+import { links } from '@/lib/site'
 
 /* The app-wide share image (app/opengraph-image.png) resolves against this origin. */
 export const metadata: Metadata = {
@@ -40,7 +41,7 @@ export default function NotFound() {
               Home
             </Link>
             <span style={{ color: '#525252' }}> · </span>
-            <a href="https://iii.dev/docs" style={{ color: '#ededed' }}>
+            <a href={links.docs} style={{ color: '#ededed' }}>
               Docs
             </a>
             <span style={{ color: '#525252' }}> · </span>

@@ -1,0 +1,8 @@
+iii: v1
+name: mirror
+language: typescript
+manifest: package.json
+description: A worker that asks a second one of itself on another engine, for fx::check with a peer.
+
+scripts:
+  start: node src/worker.ts

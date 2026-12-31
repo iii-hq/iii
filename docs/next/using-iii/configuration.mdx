@@ -77,6 +77,16 @@ validated against the worker's registered schema and applied through exactly the
 `configuration::set`. An edit that fails validation is rejected with a warning in the engine logs
 and the previous good value stays in effect, so a typo can't take a worker down.
 
+A file that the engine cannot use when it starts (invalid YAML, a missing key, a setting that is not
+indented under `value:`, no read permission) is never replaced with defaults. The engine leaves the
+file as it is and answers `ADAPTER_ERROR` for that entry, with the name of the file. A worker that
+needs the entry gets this error: `iii-stream`, for example, refuses every client.
+
+Repair the file and the entry can be read again without an engine restart. `iii-stream` and
+`iii-observability` apply it at once. Restart any other worker that got the error when it started, so
+that it registers its schema again. To start from the defaults instead, remove the file and restart
+the engine.
+
 ### Use the console
 
 The **Configuration** page of the [console](./ade) (ADE) lists every

@@ -1,3 +1,4 @@
+import importlib
 import asyncio
 import json
 import time
@@ -33,13 +34,13 @@ def reset_otel():
         shutdown_otel()
     except Exception:
         pass
-    try:
-        import opentelemetry._logs._internal as _li
-
-        _li._LOGGER_PROVIDER = None
-        _li._LOGGER_PROVIDER_SET_ONCE._done = False
-    except Exception:
-        pass
+    for module in ("opentelemetry.logs._internal", "opentelemetry._logs._internal"):
+        try:
+            _li = importlib.import_module(module)
+            _li._LOGGER_PROVIDER = None
+            _li._LOGGER_PROVIDER_SET_ONCE._done = False
+        except Exception:
+            pass
     try:
         import opentelemetry.trace._internal as _ti
 
@@ -154,8 +155,8 @@ def test_reconnect_replays_durable_state_once_per_connection(
 
     client._run_on_loop(client._do_connect())
     time.sleep(0.05)
-    # held until the new connection's workerregistered
-    assert [m["id"] for m in sockets[1].sent if m.get("type") == "registerfunction"] == ["demo.fn"]
+    # every registration waits for the new connection's workerregistered
+    assert [m["id"] for m in sockets[1].sent if m.get("type") == "registerfunction"] == []
     _worker_registered(client)
     time.sleep(0.05)
     client.shutdown()

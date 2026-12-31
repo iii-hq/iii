@@ -145,3 +145,27 @@ func TestASupervisorThatGivesUpRemovesTheWorkerMarker(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+func TestAnnounceProcessWritesNothingWithoutAnAbsoluteHome(t *testing.T) {
+	back, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, home := range []string{"", "relative/home"} {
+		cwd := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("USERPROFILE", home) // os.UserHomeDir on Windows
+		if err := os.Chdir(cwd); err != nil {
+			t.Fatal(err)
+		}
+		remove := announceProcess("ws://127.0.0.1:49134", "orders", "")
+		written, err := os.ReadDir(cwd)
+		remove()
+		if chdirErr := os.Chdir(back); chdirErr != nil {
+			t.Fatal(chdirErr)
+		}
+		if err != nil || len(written) != 0 {
+			t.Fatalf("HOME=%q: wrote %v (%v)", home, written, err)
+		}
+	}
+}

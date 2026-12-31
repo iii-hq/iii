@@ -39,7 +39,7 @@ const READINESS_POLL_INTERVAL: Duration = Duration::from_millis(200);
 /// into the engine and exist only here, so every call the daemon makes to one
 /// names this namespace. Unqualified, they would look for the engine's
 /// functions in the daemon's own and find nothing.
-const DEFAULT_NAMESPACE: &str = "default";
+pub(crate) const DEFAULT_NAMESPACE: &str = "default";
 
 /// Budget for a single introspection or configuration call.
 const CALL_TIMEOUT_MS: u64 = 10_000;
@@ -67,6 +67,8 @@ pub struct EngineClient {
     namespace: String,
     /// The managed engine has exited: no call over this bus can be answered.
     exited: std::sync::atomic::AtomicBool,
+    /// iii fx: the seal control of the engine this daemon manages; unset for any other engine.
+    seal_control: std::sync::OnceLock<crate::managed_engine::SealControl>,
     /// What `engine::workers::list` shows as this connection's description, unique so it finds
     /// itself among daemons of one name.
     description: String,
@@ -94,7 +96,7 @@ pub struct EngineClient {
 /// Bounded on both axes — a handful of lines, and each one cut — because this
 /// travels inside an error message that a caller will see on one terminal
 /// line. The whole log stays on disk; `compose::status` says where.
-fn log_tail(log_dir: &std::path::Path, container: &str) -> Option<String> {
+pub(crate) fn log_tail(log_dir: &std::path::Path, container: &str) -> Option<String> {
     const LINES: usize = 5;
     const WIDTH: usize = 200;
 
@@ -131,6 +133,11 @@ pub(crate) fn nobody_holds_it(error: &iii_sdk::Error) -> bool {
     matches!(error, iii_sdk::Error::Remote { code, .. } if code == "HANDOVER_NO_HOLDER")
 }
 
+/// Whether the worker is of another principal than this connection, which never replaces it.
+pub(crate) fn of_another_principal(error: &iii_sdk::Error) -> bool {
+    matches!(error, iii_sdk::Error::Remote { code, .. } if code == "HANDOVER_OTHER_PRINCIPAL")
+}
+
 /// Whether a call failure is the configuration worker reporting an
 /// unregistered id, as opposed to anything that went wrong reaching it.
 ///
@@ -164,6 +171,7 @@ impl EngineClient {
             client: IIIClient::new("ws://127.0.0.1:1/ws"),
             namespace: "status-test".to_string(),
             exited: Default::default(),
+            seal_control: Default::default(),
             description: String::new(),
             successor_since: Default::default(),
             taken: Default::default(),
@@ -219,6 +227,7 @@ impl EngineClient {
             client,
             namespace: namespace.to_string(),
             exited: Default::default(),
+            seal_control: Default::default(),
             description,
             successor_since: Default::default(),
             taken: Default::default(),
@@ -485,6 +494,16 @@ impl EngineClient {
             .map(drop)
     }
 
+    /// iii fx: the seal control of the managed engine, set once before any project starts.
+    pub(crate) fn set_seal_control(&self, control: crate::managed_engine::SealControl) {
+        let _ = self.seal_control.set(control);
+    }
+
+    /// iii fx: `None` when Compose does not manage the engine: no sealed start there.
+    pub(crate) fn seal_control(&self) -> Option<&crate::managed_engine::SealControl> {
+        self.seal_control.get()
+    }
+
     pub fn client(&self) -> &IIIClient {
         &self.client
     }
@@ -535,7 +554,7 @@ impl EngineClient {
             self.handed.clone(),
             self.lost_signal.clone(),
         );
-        let task = tokio::spawn(async move {
+        let task = iii_compose_base::task::spawn(async move {
             let connected = || {
                 matches!(
                     client.get_connection_state(),
@@ -696,11 +715,14 @@ impl EngineClient {
 
     /// What a worker about to start is configured with: what the `--config-function` answers for
     /// `value`, or `value` without one. Asked before the write, because a running copy reads the
-    /// same entry and would apply the value without it.
+    /// same entry and would apply the value without it. iii fx: a sealed worker is not asked: it
+    /// may neither read nor decide what another one gets. `sealed` is for an older engine
+    /// ([`Self::sealed_server_of`]).
     pub(crate) async fn last_word(
         &self,
         name: &str,
         value: serde_yaml::Value,
+        sealed: &[&str],
     ) -> Result<serde_yaml::Value> {
         let Some(function) = self.config_function.get() else {
             return Ok(value);
@@ -709,6 +731,16 @@ impl EngineClient {
             name: name.into(),
             message: format!("the --config-function {function} {message}"),
         };
+        let server = self
+            .sealed_server_of(function, sealed)
+            .await
+            .map_err(|err| failed(format!("failed: {err}")))?;
+        if let Some(server) = server {
+            return Err(failed(format!(
+                "is served by '{server}', a sealed worker: the host that runs the project has to \
+                 serve it"
+            )));
+        }
         let value = serde_json::to_value(value).map_err(|err| failed(format!("failed: {err}")))?;
         let mut answer = self
             .client
@@ -730,6 +762,36 @@ impl EngineClient {
             .filter(|value| !value.is_null())
             .ok_or_else(|| failed("answered no `value`".into()))?;
         serde_yaml::to_value(value).map_err(|err| failed(format!("answered: {err}")))
+    }
+
+    /// iii fx: the sealed worker that serves `function` in `default`, or `None` when the one that
+    /// does is not sealed. The engine says so for each project and daemon it has, whatever a file
+    /// says now. One older than `sealed` in `engine::functions::info` does not: then it is a worker
+    /// in `in_file`, the sealed ones that the file of the project has in `default`.
+    async fn sealed_server_of(
+        &self,
+        function: &str,
+        in_file: &[&str],
+    ) -> std::result::Result<Option<String>, String> {
+        let info = self
+            .client
+            .call(
+                CallRequest {
+                    function_id: "engine::functions::info".to_string(),
+                    payload: json!({"function_id": function, "namespace": DEFAULT_NAMESPACE}),
+                    action: None,
+                    timeout_ms: Some(CALL_TIMEOUT_MS),
+                }
+                .namespace(DEFAULT_NAMESPACE),
+            )
+            .await
+            .map_err(|err| err.to_string())?;
+        let Some(server) = info["worker_name"].as_str() else {
+            return Err("the engine did not say who serves it".to_string());
+        };
+        let sealed = info["sealed"].as_bool();
+        let sealed = sealed.unwrap_or_else(|| in_file.contains(&server));
+        Ok(sealed.then(|| server.to_string()))
     }
 
     /// Update active configuration before spawn without touching persistent storage.
@@ -851,6 +913,11 @@ impl EngineClient {
     /// A child that exits while we wait short-circuits: reporting a readiness
     /// timeout for a process that is already gone sends the operator looking in
     /// the wrong place.
+    ///
+    /// iii fx: `tiers` are the names of its `fx.tiers`. With some, it is ready only once the
+    /// engine holds tiers for it; one that registered without them is
+    /// [`ComposeError::FxTiersNotApplied`].
+    #[allow(clippy::too_many_arguments)]
     pub async fn wait_until_ready(
         &self,
         namespace: &str,
@@ -859,10 +926,13 @@ impl EngineClient {
         timeout: Duration,
         baseline: &ReadinessBaseline,
         log_dir: &std::path::Path,
+        tiers: &[String],
     ) -> Result<()> {
         match tokio::time::timeout(
             timeout,
-            self.wait_until_ready_inner(namespace, container, child, timeout, baseline, log_dir),
+            self.wait_until_ready_inner(
+                namespace, container, child, timeout, baseline, log_dir, tiers,
+            ),
         )
         .await
         {
@@ -874,6 +944,7 @@ impl EngineClient {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn wait_until_ready_inner(
         &self,
         namespace: &str,
@@ -882,6 +953,7 @@ impl EngineClient {
         timeout: Duration,
         baseline: &ReadinessBaseline,
         log_dir: &std::path::Path,
+        tiers: &[String],
     ) -> Result<()> {
         let deadline = tokio::time::Instant::now() + timeout;
         let ReadinessBaseline {
@@ -901,8 +973,25 @@ impl EngineClient {
             }
 
             let namespaces = self.registered_namespaces(container).await?;
+            let here = namespaces.iter().any(|found| found == namespace);
 
-            if namespaces.iter().any(|found| found == namespace) {
+            if here {
+                // iii fx: the SDK sends the `III_FX` tiers in the same registration that names
+                // the worker, and the engine records them before the name, so a worker listed
+                // here without them never had them: its SDK predates iii fx. Asked first, as
+                // the worker runs without them until Compose stops it. No answer is a worker
+                // gone since the list, as on a reconnect: the next poll asks again.
+                let tiers_held = if tiers.is_empty() {
+                    Some(true)
+                } else {
+                    self.holds_tiers(namespace, container).await?
+                };
+                if tiers_held == Some(false) {
+                    return Err(ComposeError::FxTiersNotApplied {
+                        container: container.to_string(),
+                        tiers: tiers.to_vec(),
+                    });
+                }
                 // The worker is where it should be. Its functions are a
                 // separate fact: they travel as their own messages, and the
                 // engine can only file them once it knows the connection's
@@ -923,7 +1012,9 @@ impl EngineClient {
                         expected: namespace.to_string(),
                     });
                 }
-                return Ok(());
+                if tiers_held.is_some() {
+                    return Ok(());
+                }
             }
 
             // A worker built against an SDK older than namespace routing never
@@ -931,7 +1022,7 @@ impl EngineClient {
             // perfectly healthy — just not where this project can see it. Once it
             // shows up there, waiting out the timeout only delays a verdict we
             // already have; it will never register where we are watching.
-            if !stray_before && namespaces.iter().any(|found| found == DEFAULT_NAMESPACE) {
+            if !here && !stray_before && namespaces.iter().any(|found| found == DEFAULT_NAMESPACE) {
                 return Err(ComposeError::WorkerIgnoredNamespace {
                     container: container.to_string(),
                     found_in: DEFAULT_NAMESPACE.to_string(),
@@ -1020,13 +1111,14 @@ impl EngineClient {
     /// Lets a second worker named `container`, the one that says `token`
     /// ([`replacement_isolation`]), start and wait for the name, or why this engine cannot do it:
     /// it is older, it does not let this daemon, or no worker of that name is connected
-    /// ([`nobody_holds_it`]). Opening again with the same token keeps the handover open longer.
-    /// Returns its id.
+    /// ([`nobody_holds_it`]), which `allow_free` lets it be. Opening again with the same token
+    /// keeps the handover open longer. Returns its id.
     pub(crate) async fn open_handover_as(
         &self,
         namespace: &str,
         container: &str,
         token: &str,
+        allow_free: bool,
     ) -> std::result::Result<String, iii_sdk::Error> {
         let answer = self
             .handover(
@@ -1035,6 +1127,7 @@ impl EngineClient {
                     "name": container,
                     "namespace": namespace,
                     "replacement": token,
+                    "allow_free": allow_free,
                     "timeout_ms": u64::try_from(HANDOVER_OPEN_FOR.as_millis()).unwrap_or(u64::MAX),
                 }),
                 Duration::from_millis(CALL_TIMEOUT_MS),
@@ -1051,6 +1144,9 @@ impl EngineClient {
     }
 
     /// Waits, within `wait`, until `child` has registered all it will. Nothing moves.
+    ///
+    /// iii fx: `tiers` are the names of its `fx.tiers`. With some, one that registered without
+    /// tiers is [`ComposeError::FxTiersNotApplied`], as in [`Self::wait_until_ready`].
     pub(crate) async fn handover_ready(
         &self,
         id: &str,
@@ -1058,11 +1154,21 @@ impl EngineClient {
         child: &Child,
         wait: Duration,
         log_dir: &std::path::Path,
+        tiers: &[String],
     ) -> Result<Replacement> {
         let payload = json!({ "action": "ready", "handover_id": id, "timeout_ms": millis(wait) });
         let answer = self
             .wait_for_replacement(payload, container, Some(child), wait, wait, log_dir)
             .await?;
+        let holds_tiers = answer["fx_tiers"]
+            .as_array()
+            .is_some_and(|tiers| !tiers.is_empty());
+        if !tiers.is_empty() && !holds_tiers {
+            return Err(ComposeError::FxTiersNotApplied {
+                container: container.to_string(),
+                tiers: tiers.to_vec(),
+            });
+        }
         Ok(Replacement {
             functions: answer["functions"]
                 .as_array()
@@ -1255,6 +1361,57 @@ impl EngineClient {
             .any(|found| found == namespace))
     }
 
+    /// iii fx: whether the engine holds tiers for the worker named `container` in `namespace`:
+    /// the `fx` its SDK sent when it registered, or the one of its sealed run. `None`: no such
+    /// worker now.
+    async fn holds_tiers(&self, namespace: &str, container: &str) -> Result<Option<bool>> {
+        let info = self.worker_info(namespace, container).await?;
+        Ok(info.as_ref().map(has_tiers))
+    }
+
+    /// iii fx: whether the worker named `container` runs with other `fx.tiers` than `tiers`, or
+    /// with another trust than `ceiling`. An SDK that sends no `fx` says nothing of the trust.
+    pub(crate) async fn runs_with_other_fx(
+        &self,
+        namespace: &str,
+        container: &str,
+        tiers: &[iii_fx_policy::NamedTier],
+        ceiling: &str,
+    ) -> Result<bool> {
+        let Some(info) = self.worker_info(namespace, container).await? else {
+            return Ok(false);
+        };
+        let fx = &info["worker"]["fx"];
+        let held = fx["tiers"].as_array().map_or(&[][..], Vec::as_slice);
+        Ok(json!(held) != json!(tiers)
+            || fx["ceiling"].as_str().is_some_and(|held| held != ceiling))
+    }
+
+    /// What the engine says of the worker named `container` in `namespace`. `None`: no such worker
+    /// now.
+    async fn worker_info(&self, namespace: &str, container: &str) -> Result<Option<Value>> {
+        match self
+            .client
+            .call(
+                CallRequest {
+                    function_id: "engine::workers::info".to_string(),
+                    payload: json!({ "name": container, "namespace": namespace }),
+                    action: None,
+                    timeout_ms: Some(CALL_TIMEOUT_MS),
+                }
+                .namespace(DEFAULT_NAMESPACE),
+            )
+            .await
+        {
+            Ok(response) => Ok(Some(response)),
+            Err(source) if is_not_found(&source) => Ok(None),
+            Err(source) => Err(ComposeError::EngineCallFailed {
+                function: "engine::workers::info".to_string(),
+                message: source.to_string(),
+            }),
+        }
+    }
+
     /// [`Self::is_registered`]; `None` when the engine is away, or goes away before it says.
     pub(crate) async fn is_registered_now(&self, namespace: &str, container: &str) -> Option<bool> {
         tokio::select! {
@@ -1297,6 +1454,25 @@ impl EngineClient {
             .into_iter()
             .filter(|(name, _)| name == container)
             .map(|(_, namespace)| namespace)
+            .collect())
+    }
+
+    /// The ids of `functions` that worker `container` has not registered in `namespace`.
+    pub(crate) async fn unregistered(
+        &self,
+        namespace: &str,
+        container: &str,
+        functions: &[String],
+    ) -> Result<Vec<String>> {
+        let registered = self.functions_of(container).await?;
+        Ok(functions
+            .iter()
+            .filter(|id| {
+                !registered
+                    .iter()
+                    .any(|(found, found_in)| found == *id && found_in == namespace)
+            })
+            .cloned()
             .collect())
     }
 
@@ -1417,6 +1593,13 @@ impl EngineClient {
     }
 }
 
+/// iii fx: whether an `engine::workers::info` answer shows a nonempty `fx.tiers`.
+fn has_tiers(info: &Value) -> bool {
+    info.pointer("/worker/fx/tiers")
+        .and_then(Value::as_array)
+        .is_some_and(|tiers| !tiers.is_empty())
+}
+
 const WATCH_INTERVAL: Duration = Duration::from_millis(20);
 /// How long a call to an engine that was lost waits for it.
 const RECONNECT_WITHIN: Duration = Duration::from_secs(30);
@@ -1429,6 +1612,8 @@ pub(crate) struct Handover {
     pub(crate) token: String,
     /// What giving it up found, once the engine has said.
     pub(crate) cancelled: std::sync::OnceLock<Cancelled>,
+    /// Whether it was opened for a name that can be free: who has the name was not looked at then.
+    pub(crate) allow_free: bool,
     /// Whether the engine was asked to complete it: only that moves the name.
     pub(crate) completing: std::sync::atomic::AtomicBool,
 }
@@ -1754,6 +1939,21 @@ mod tests {
         // where no worker of that name lives are nobody else's.
         let orphaned = functions(&[("state::get", "default")]);
         assert!(first_misplaced(&orphaned, "shop-b", &[], &occupied).is_some());
+    }
+
+    /// iii fx: only a nonempty `fx.tiers` in `engine::workers::info` counts as applied tiers;
+    /// a ceiling alone, or no `fx`, is what an SDK before iii fx leaves.
+    #[test]
+    fn only_a_nonempty_fx_tiers_counts_as_applied() {
+        use serde_json::json;
+        let info = |fx: serde_json::Value| json!({ "worker": { "name": "api", "fx": fx } });
+        assert!(super::has_tiers(&info(json!({
+            "ceiling": "confirmed",
+            "tiers": [{ "name": "read-only" }]
+        }))));
+        assert!(!super::has_tiers(&info(json!({ "ceiling": "confirmed" }))));
+        assert!(!super::has_tiers(&info(json!({ "tiers": [] }))));
+        assert!(!super::has_tiers(&json!({ "worker": { "name": "api" } })));
     }
 
     #[test]

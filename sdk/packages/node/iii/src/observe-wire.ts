@@ -105,6 +105,7 @@ function errorBody(v: unknown): ErrorBody | undefined {
   if (!isRecord(v)) return undefined
   const body: ErrorBody = { code: String(v.code ?? ''), message: String(v.message ?? '') }
   if (typeof v.stacktrace === 'string') body.stacktrace = v.stacktrace
+  if (isRecord(v.details)) body.details = v.details
   return body
 }
 
@@ -210,6 +211,7 @@ export function decodeInvokeFunction(v: Raw): Omit<InvokeFunctionMessage, 'messa
     function_id: String(v.function_id ?? ''),
     data: v.data,
   }
+  if (typeof v.fx_context === 'string') msg.fx_context = v.fx_context
   if (typeof v.invocation_id === 'string') msg.invocation_id = v.invocation_id
   if (typeof v.traceparent === 'string') msg.traceparent = v.traceparent
   if (typeof v.baggage === 'string') msg.baggage = v.baggage
@@ -327,6 +329,7 @@ export function buildObserverAck(ack: {
  * optional field when unset.
  */
 export function buildInvokeFunction(init: {
+  fx_context?: string
   invocation_id?: string
   function_id: string
   data: unknown
@@ -340,6 +343,7 @@ export function buildInvokeFunction(init: {
   activation?: ActivationWire
 }): Record<string, unknown> {
   const msg: Record<string, unknown> = {}
+  if (init.fx_context !== undefined) msg.fx_context = init.fx_context
   if (init.invocation_id !== undefined) msg.invocation_id = init.invocation_id
   msg.function_id = init.function_id
   msg.data = init.data

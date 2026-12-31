@@ -1,0 +1,17 @@
+{
+  "fixtures": [
+    {
+      "type": "service",
+      "host": "api",
+      "port": 80,
+      "image": "docker.io/library/busybox:1.37.0-musl@sha256:ab3c17bffe320906cb217e1ef8d840a2c188a4a133b53216f6f10acb6360981d",
+      "command": ["nc", "-ll", "-p", "80", "-e", "sh", "/srv/answer.sh"],
+      "files": { "/srv/answer.sh": "cases/answer.sh" }
+    }
+  ],
+  "cases": [
+    { "function": "api::get", "payload": {} },
+    { "function": "api::get-that-posts", "payload": {} },
+    { "function": "api::length", "payload": { "text": "salt" } }
+  ]
+}
