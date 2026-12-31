@@ -1,0 +1,4 @@
+.build/
+.swiftpm/
+IIIFFI.xcframework/
+Sources/III/Generated/

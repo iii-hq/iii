@@ -42,6 +42,8 @@ jobs:
     outputs:
       engine: ${{ steps.filter.outputs.engine }}
       benches: ${{ steps.filter.outputs.benches }}
+      sdk_kotlin: ${{ steps.filter.outputs.sdk_kotlin }}
+      sdk_swift: ${{ steps.filter.outputs.sdk_swift }}
     steps:
       - uses: actions/checkout@v4
       - uses: dorny/paths-filter@v3
@@ -57,6 +59,29 @@ jobs:
             benches:
               - 'engine/benches/**'
               - 'engine/Cargo.toml'
+            # Both native SDKs run against the engine built from this checkout.
+            sdk_kotlin:
+              - 'sdk/packages/rust/**'
+              - 'sdk/packages/kotlin/**'
+              - 'crates/**'
+              - 'engine/**'
+              - 'sdk/fixtures/**'
+              - 'scripts/start-iii.sh'
+              - 'scripts/stop-iii.sh'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - '.github/workflows/ci.yml'
+            sdk_swift:
+              - 'sdk/packages/rust/**'
+              - 'sdk/packages/swift/**'
+              - 'crates/**'
+              - 'engine/**'
+              - 'sdk/fixtures/**'
+              - 'scripts/start-iii.sh'
+              - 'scripts/stop-iii.sh'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - '.github/workflows/ci.yml'
 
   # ──────────────────────────────────────────────────────────────
   # Engine Build — critical path, produces iii binary for downstream
@@ -748,6 +773,126 @@ jobs:
           III_URL: ws://localhost:49199
           III_HTTP_URL: http://localhost:3199
         run: go test -tags integration ./tests/...
+
+      - name: Stop III Engine
+        if: always()
+        run: bash scripts/stop-iii.sh /tmp/iii-engine.pid
+
+  sdk-kotlin-ci:
+    name: SDK Kotlin Tests
+    needs: [changes, engine-build]
+    if: github.event_name != 'pull_request' || needs.changes.outputs.sdk_kotlin == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: sdk-ffi-linux
+
+      - name: Lint the Rust core
+        run: |
+          cargo fmt -p iii-sdk-ffi -- --check
+          cargo clippy -p iii-sdk-ffi --all-targets --locked -- -D warnings
+          cargo test -p iii-sdk-ffi --locked
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Build the core for Android and this machine
+        working-directory: sdk/packages/kotlin
+        run: |
+          cargo install cargo-ndk --version 4.1.2 --locked
+          PROFILE=debug ANDROID_ABIS=arm64-v8a scripts/build-android.sh
+
+      - name: Download III binary
+        uses: actions/download-artifact@v4
+        with:
+          name: iii-binary
+
+      - name: Start III Engine
+        run: |
+          chmod +x ./iii
+          bash scripts/start-iii.sh \
+            --config sdk/fixtures/config-test.yaml \
+            --port 49199
+
+      - name: Register over WSS and reject an untrusted certificate
+        run: |
+          python3 sdk/packages/rust/ffi/tests/wss.py 49199 \
+            cargo test --locked --offline -p iii-sdk-ffi --test mobile_tls -- --ignored --exact register_over_wss
+
+      - name: Register with bundled roots alone
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.III_SDK_TEST_WSS_URL != ''
+        env:
+          III_TEST_WSS_URL: ${{ vars.III_SDK_TEST_WSS_URL }}
+        run: |
+          unset SSL_CERT_DIR
+          SSL_CERT_FILE="$(mktemp)"
+          export SSL_CERT_FILE
+          cargo test --locked --offline -p iii-sdk-ffi --test mobile_tls -- --ignored --exact register_over_wss
+
+      - name: Tests (unit and engine)
+        working-directory: sdk/packages/kotlin
+        env:
+          III_URL: ws://localhost:49199
+        run: ./gradlew --console=plain :iii:testDebugUnitTest :iii:assembleRelease -Piii.hostLibDir="$GITHUB_WORKSPACE/target/debug"
+
+      - name: Stop III Engine
+        if: always()
+        run: bash scripts/stop-iii.sh /tmp/iii-engine.pid
+
+  sdk-swift-ci:
+    name: SDK Swift Tests
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.sdk_swift == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim, x86_64-apple-ios
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: sdk-ffi-apple
+
+      - name: Build IIIFFI.xcframework (macOS and iOS)
+        working-directory: sdk/packages/swift
+        run: PROFILE=debug scripts/build-xcframework.sh
+
+      - name: Link for iOS
+        working-directory: sdk/packages/swift
+        run: |
+          xcodebuild build -scheme iii-sdk-Package -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO -quiet
+          xcodebuild build-for-testing -scheme iii-sdk-Package -destination 'generic/platform=iOS Simulator' -quiet
+
+      # The engine-build artifact is for Linux. Build the same revision for macOS.
+      - name: Build and start III Engine
+        run: |
+          cargo build --locked -p iii
+          bash scripts/start-iii.sh \
+            --binary target/debug/iii \
+            --config sdk/fixtures/config-native.yaml \
+            --port 49199
+
+      - name: Tests (unit and engine)
+        working-directory: sdk/packages/swift
+        env:
+          III_URL: ws://127.0.0.1:49199
+        run: swift test
 
       - name: Stop III Engine
         if: always()

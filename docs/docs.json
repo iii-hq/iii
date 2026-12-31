@@ -290,6 +290,8 @@
                   "next/reference/sdk-python",
                   "next/reference/sdk-rust",
                   "next/reference/sdk-go",
+                  "next/reference/sdk-swift",
+                  "next/reference/sdk-kotlin",
                   "next/reference/sdk-browser"
                 ]
               },

@@ -1,6 +1,6 @@
 # AGENTS.md
 
-You are working in the iii monorepo — a backend unification engine built on one primitive, the **Function**, and two operators: **call** and **observe**. Workers host functions. The engine is Rust. SDKs exist for TypeScript (Node and browser), Python, Rust, and Go. All communicate over WebSocket.
+You are working in the iii monorepo — a backend unification engine built on one primitive, the **Function**, and two operators: **call** and **observe**. Workers host functions. The engine is Rust. SDKs exist for TypeScript (Node and browser), Python, Rust, Go, Swift, and Kotlin. All communicate over WebSocket.
 
 ## Commands
 
@@ -64,6 +64,9 @@ sdk/packages/node/iii-browser/   Browser SDK (npm: iii-browser-sdk)
 sdk/packages/python/iii/         Python SDK (PyPI: iii-sdk)
 sdk/packages/rust/iii/           Rust SDK (crates.io: iii-sdk)
 sdk/packages/go/iii/             Go SDK (github.com/iii-hq/iii/sdk/packages/go/iii)
+sdk/packages/rust/ffi/           UniFFI bindings of the Rust SDK, the core of the Swift and Kotlin SDKs
+sdk/packages/swift/              Swift SDK (Swift package III; macOS 14+, iOS 17+)
+sdk/packages/kotlin/             Kotlin SDK (Android library dev.iii:iii-sdk-android; minSdk 26)
 skills/                          8 agent skills (auto-discovered by SkillKit)
 docs/                            Documentation source (MDX), rendered by website/ at /docs
 website/                         iii.dev website
