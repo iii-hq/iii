@@ -51,6 +51,9 @@ class RemoteFunctionData(BaseModel):
     #: Decides from a call's input whether its payloads are recorded on its
     #: ``execute`` span (``None``: every call's); stays on this worker.
     trace_payloads: Callable[[Any], bool] | None = None
+    #: Whether a failed call's error text is recorded on its ``execute`` span
+    #: and logged, or only the error's type; stays on this worker.
+    trace_error_details: bool = True
 
 
 class Invocation(Generic[TOutput]):

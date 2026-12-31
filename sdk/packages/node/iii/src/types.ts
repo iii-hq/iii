@@ -83,6 +83,8 @@ export type RemoteFunctionData = {
   handler?: InternalFunctionHandler
   /** Observers of this function as the engine pushed them, and local dispatch state. */
   observe: FunctionObservers
+  /** Whether a failed call's error text is recorded, or only its type. */
+  traceErrorDetails: boolean
   /** The connection (`epoch`) the registration was sent on; registrations that need `observe.v2` wait for it. */
   sentEpoch?: number
 }
@@ -97,8 +99,8 @@ export type RegisterFunctionInput = Omit<RegisterFunctionMessage, 'message_type'
  * Options of {@link IIIClient.registerFunction}: what describes the function
  * to the engine (description, formats, metadata, `args_format`, `private`,
  * `observable`), and what the SDK does with it (`localDispatch`,
- * `tracePayloads`). What the worker does when the function is observed is set
- * with hooks.
+ * `tracePayloads`, `traceErrorDetails`). What the worker does when the
+ * function is observed is set with hooks.
  */
 export type RegisterFunctionOptions = Omit<RegisterFunctionMessage, 'message_type' | 'id'> & {
   /**
@@ -131,9 +133,9 @@ export type RegisterFunctionOptions = Omit<RegisterFunctionMessage, 'message_typ
    * caller that passes the result on, record what they receive under their
    * own settings (`observable: false` refuses observers). The span itself,
    * its status and a failed call's `exception` event are still recorded, and
-   * an error's message can quote the input. A function registered with an
-   * {@link HttpInvocationConfig} runs no handler here, so this has no effect
-   * on it.
+   * an error's message can quote the input (`traceErrorDetails: false` keeps
+   * it out). A function registered with an {@link HttpInvocationConfig} runs
+   * no handler here, so this has no effect on it.
    *
    * @example
    * ```typescript
@@ -144,6 +146,31 @@ export type RegisterFunctionOptions = Omit<RegisterFunctionMessage, 'message_typ
    * ```
    */
   tracePayloads?: boolean | ((input: unknown) => boolean)
+  /**
+   * `false`: a failed call leaves no error text in the traces, for a function
+   * whose errors can quote a person's own data. The function's own `execute`
+   * span still ends with an error status, but without a message, and its
+   * `exception` event carries the `exception.type` (the error's `code`, else
+   * its `name`) without the message and the stack. The error is also left out
+   * of the `iii.invocation.output` event of the failed call, and of what the
+   * SDK logs when a call nobody waits for fails. Default `true`. Stays on
+   * this worker: it is not sent to the engine.
+   *
+   * The caller gets the whole error either way, and records it under its own
+   * settings, as does an observer that captures it. The input and output are
+   * `tracePayloads`' to decide. A function registered with an
+   * {@link HttpInvocationConfig} runs no handler here, so this has no effect
+   * on it.
+   *
+   * @example
+   * ```typescript
+   * worker.registerFunction('login::verify-code', verifyCode, {
+   *   tracePayloads: false,
+   *   traceErrorDetails: false,
+   * })
+   * ```
+   */
+  traceErrorDetails?: boolean
 }
 
 export interface IIIClient {
@@ -178,7 +205,7 @@ export interface IIIClient {
    *
    * @param functionId - Unique identifier for the function.
    * @param handler - Handler for local execution, or an HTTP invocation config for external functions (Lambda, Cloudflare Workers, etc.).
-   * @param options - Optional {@link RegisterFunctionOptions}: description, request/response formats, metadata, `args_format`, `private`, `observable`, `localDispatch`, `tracePayloads`.
+   * @param options - Optional {@link RegisterFunctionOptions}: description, request/response formats, metadata, `args_format`, `private`, `observable`, `localDispatch`, `tracePayloads`, `traceErrorDetails`.
    * @returns A {@link FunctionRef}: the hook methods with the id filled in, and `unregister()`.
    *
    * @example

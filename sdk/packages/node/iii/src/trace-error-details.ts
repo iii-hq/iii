@@ -1,0 +1,43 @@
+/**
+ * What the traces and the SDK's log keep of a failed call of a function with
+ * `traceErrorDetails: false` ({@link RegisterFunctionOptions}): that it
+ * failed, and the type of its error.
+ */
+import { withSpan } from '@iii-dev/helpers/observability'
+import { isErrorBody } from './errors'
+
+/** The `exception.type` a span records for `error`: its code, else its name. */
+export function errorType(error: unknown): string {
+  // Anything else thrown is a value of the handler's, whose fields can say anything.
+  if (!(error instanceof Error || isErrorBody(error))) return 'Error'
+  const { code, name } = error as { code?: unknown; name?: unknown }
+  return String(code || name || 'Error')
+}
+
+/**
+ * {@link withSpan}, whose span records only the type of what `fn` throws: an
+ * error status without a message, and an `exception` event without message
+ * and stack. The error itself is thrown on.
+ */
+export async function withSpanOfErrorTypes<T>(
+  name: string,
+  options: Parameters<typeof withSpan>[1],
+  fn: () => Promise<T>,
+): Promise<T> {
+  const thrown: unknown[] = []
+  try {
+    return await withSpan(name, options, async () => {
+      try {
+        return await fn()
+      } catch (error) {
+        thrown.push(error)
+        const recorded = new Error('')
+        recorded.name = errorType(error)
+        recorded.stack = undefined
+        throw recorded
+      }
+    })
+  } catch (error) {
+    throw thrown.length > 0 ? thrown[0] : error
+  }
+}

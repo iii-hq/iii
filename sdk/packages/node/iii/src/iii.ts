@@ -149,6 +149,7 @@ import {
   mapStreams,
   wireRef,
 } from './stream-walk'
+import { errorType, withSpanOfErrorTypes } from './trace-error-details'
 import { recordsPayloads, tracePayloadsEnabled, tracePayloadsRule } from './trace-payloads'
 import type {
   FunctionRef,
@@ -614,9 +615,17 @@ class Sdk implements IIIClient {
       throw new Error(`function id already registered: ${functionId}`)
     }
 
-    // `localDispatch` and `tracePayloads` are this SDK's alone; `private: false`
-    // and `observable: true` are the defaults and are not sent.
-    const { localDispatch, tracePayloads, private: isPrivate, observable, ...wireOptions } = options ?? {}
+    // `localDispatch`, `tracePayloads` and `traceErrorDetails` are this SDK's
+    // alone; `private: false` and `observable: true` are the defaults and are
+    // not sent.
+    const {
+      localDispatch,
+      tracePayloads,
+      traceErrorDetails = true,
+      private: isPrivate,
+      observable,
+      ...wireOptions
+    } = options ?? {}
     const registration = {
       ...wireOptions,
       ...(isPrivate === true ? { private: true } : {}),
@@ -645,9 +654,14 @@ class Sdk implements IIIClient {
     const frame = this.prepareJson(this.toWireFormat(MessageType.RegisterFunction, fullMessage))
 
     const observe = new FunctionObservers(functionId, localDispatch !== false, isHandler, this.observeHost)
-    const fn: RemoteFunctionData = { message: fullMessage, observe }
+    const fn: RemoteFunctionData = { message: fullMessage, observe, traceErrorDetails }
     if (isHandler) {
-      fn.handler = this.wrapHandler(functionId, handlerOrInvocation as RemoteFunctionHandler, tracePayloads)
+      fn.handler = this.wrapHandler(
+        functionId,
+        handlerOrInvocation as RemoteFunctionHandler,
+        tracePayloads,
+        traceErrorDetails,
+      )
     }
     this.functions.set(functionId, fn)
     if (this.mayRegister(functionId, fn)) {
@@ -699,14 +713,17 @@ class Sdk implements IIIClient {
    * The user handler wrapped for the SDK: its `execute <fn>` span, the payload
    * events, and `settle`, which runs inside them (the call's delivery). The
    * call's input and output are recorded on the span unless the process or the
-   * function's `tracePayloads` says no.
+   * function's `tracePayloads` says no, and a failed call's error text unless
+   * `traceErrorDetails` is `false`: then only its type is.
    */
   private wrapHandler(
     functionId: string,
     handler: RemoteFunctionHandler,
     tracePayloadsOption: RegisterFunctionOptions['tracePayloads'],
+    traceErrorDetails: boolean,
   ): RemoteFunctionData['handler'] {
     const rule = tracePayloadsRule(tracePayloadsOption)
+    const inSpan = traceErrorDetails ? withSpan : withSpanOfErrorTypes
     return async (input, metadata, traceparent, baggage, settle) => {
       const runHandler = async () => {
         const tracePayloads = recordsPayloads(currentSpanIsRecording(), tracePayloadsEnabled(), rule, input)
@@ -732,7 +749,7 @@ class Sdk implements IIIClient {
           outcome = { ok: true, value: result }
         } catch (err) {
           if (tracePayloads) {
-            const errMsg = err instanceof Error ? err.message : String(err)
+            const errMsg = !traceErrorDetails ? '' : err instanceof Error ? err.message : String(err)
             const { json, truncated } = redactAndTruncate({ error: errMsg }, payloadMaxBytes)
             recordSpanEvent('iii.invocation.output', {
               'iii.payload.json': json,
@@ -758,7 +775,7 @@ class Sdk implements IIIClient {
         // worker's service. `execute` is unique, so the worker handler span
         // reads as a clean internal child (and is collapsible by a single rule).
         return context.with(parentContext, () =>
-          withSpan(`execute ${functionId}`, { kind: SpanKind.INTERNAL }, async () => await runHandler()),
+          inSpan(`execute ${functionId}`, { kind: SpanKind.INTERNAL }, async () => await runHandler()),
         )
       }
 
@@ -1948,7 +1965,7 @@ class Sdk implements IIIClient {
     if (request.action?.type === 'void') {
       done.catch((error) => {
         abortSinks(error)
-        this.logError(`Error invoking function ${function_id}`, error)
+        this.logError(`Error invoking function ${function_id}`, fn.traceErrorDetails ? error : errorType(error))
       })
       return Promise.resolve(undefined as TOutput)
     }
@@ -2756,7 +2773,7 @@ class Sdk implements IIIClient {
           this.discardStreams(result)
         } catch (error) {
           scope.settle({ ok: false, error }, guard)
-          this.logError(`Error invoking function ${function_id}`, error)
+          this.logError(`Error invoking function ${function_id}`, fn.traceErrorDetails ? error : errorType(error))
         }
         return
       }

@@ -133,6 +133,21 @@ callers that pass its result on record what they receive under their own
 settings (`observable(false)` refuses observers), and a failed call's error
 message, which can quote the input, is still recorded.
 
+`trace_error_details(false)` keeps that error text out too. The span of a
+failed call still ends with an error status and an `exception` event with the
+`exception.type`, but without the message and the stacktrace, and what the SDK
+logs of the failure names only the error's code. The caller gets the whole
+error:
+
+```rust
+iii.register_function(
+    "login::verify-code",
+    RegisterFunction::new_async(verify_code)
+        .trace_payloads(false)
+        .trace_error_details(false),
+);
+```
+
 ### Calling Functions
 
 ```rust

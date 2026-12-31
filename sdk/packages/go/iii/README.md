@@ -119,6 +119,19 @@ settings (`Observable: &off` refuses observers), and a failed call's error
 message, which can quote the input, is still recorded. Set one of the two
 options, not both.
 
+`TraceErrorDetails: &off` keeps that error text out too. The span of a failed
+call still ends with an error status and an `exception` event with the
+`exception.type`, but without the message and the stacktrace, and what the SDK
+logs of the failure names only the error's code. The caller gets the whole
+error:
+
+```go
+client.RegisterFunction("login::verify-code", verifyCode, iii.RegisterFunctionOptions{
+	TracePayloads:     &off,
+	TraceErrorDetails: &off,
+})
+```
+
 ### Calling Functions
 
 ```go

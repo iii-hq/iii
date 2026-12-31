@@ -157,12 +157,13 @@ func (c *Client) stopMetricsReporting() {
 // SDK's handler wrapper does: named "execute <function id>" (the engine already emits
 // the spans of the call's routing), kind INTERNAL, a child of the trace context in ctx, with the
 // redacted input and output recorded as iii.invocation.input / iii.invocation.output
-// events unless III_DISABLE_TRACE_PAYLOADS is set or the function's rule (its
+// events unless III_DISABLE_TRACE_PAYLOADS is set or fn's rule (its
 // RegisterFunctionOptions.TracePayloads, nil for none) turns the input down (capped by
 // III_TRACE_PAYLOAD_MAX_BYTES). The returned function ends the span with the call's
-// outcome: OK, or ERROR with an exception event. Without running telemetry both are
-// no-ops and ctx is returned unchanged.
-func (c *Client) startInvocationSpan(ctx context.Context, rule func(json.RawMessage) bool, input json.RawMessage) (context.Context, func(result any, err error)) {
+// outcome: OK, or ERROR with an exception event, which carry the error's text unless
+// fn omits it (RegisterFunctionOptions.TraceErrorDetails). Without running telemetry
+// both are no-ops and ctx is returned unchanged.
+func (c *Client) startInvocationSpan(ctx context.Context, fn registeredFunction, input json.RawMessage) (context.Context, func(result any, err error)) {
 	sys := c.telemetrySystem()
 	if sys == nil {
 		return ctx, func(any, error) {}
@@ -174,7 +175,7 @@ func (c *Client) startInvocationSpan(ctx context.Context, rule func(json.RawMess
 	ctx, span := sys.Tracer().Start(ctx, "execute "+functionID, trace.WithSpanKind(trace.SpanKindInternal))
 
 	// The rule runs only for a call whose payloads would otherwise be recorded.
-	tracePayloads := span.IsRecording() && telemetry.TracePayloadsEnabled() && admits(rule, input)
+	tracePayloads := span.IsRecording() && telemetry.TracePayloadsEnabled() && admits(fn.tracePayloads, input)
 	maxBytes := 0
 	if tracePayloads {
 		maxBytes = telemetry.ResolveMaxBytesFromEnv()
@@ -186,10 +187,14 @@ func (c *Client) startInvocationSpan(ctx context.Context, rule func(json.RawMess
 	}
 
 	return ctx, func(result any, err error) {
+		var message string
+		if err != nil && !fn.omitErrorDetails {
+			message = invocationErrorMessage(err)
+		}
 		if tracePayloads {
 			value := result
 			if err != nil {
-				value = map[string]string{"error": invocationErrorMessage(err)}
+				value = map[string]string{"error": message}
 			}
 			payload, truncated := telemetry.RedactAndTruncate(value, maxBytes)
 			span.AddEvent("iii.invocation.output", trace.WithAttributes(
@@ -199,8 +204,12 @@ func (c *Client) startInvocationSpan(ctx context.Context, rule func(json.RawMess
 			))
 		}
 		if err != nil {
-			span.SetStatus(codes.Error, invocationErrorMessage(err))
-			span.AddEvent("exception", trace.WithAttributes(exceptionAttributes(err)...))
+			attrs := exceptionAttributes(err)
+			if fn.omitErrorDetails {
+				attrs = attrs[:1] // exception.type
+			}
+			span.SetStatus(codes.Error, message)
+			span.AddEvent("exception", trace.WithAttributes(attrs...))
 		} else {
 			span.SetStatus(codes.Ok, "")
 		}
@@ -234,7 +243,7 @@ func invocationErrorMessage(err error) string {
 
 // exceptionAttributes are the OpenTelemetry exception event attributes for err (Node
 // span.recordException; like the Rust SDK an *InvocationError reports its code as the
-// type and carries its stacktrace).
+// type and carries its stacktrace). The exception.type comes first.
 func exceptionAttributes(err error) []attribute.KeyValue {
 	var ie *InvocationError
 	if errors.As(err, &ie) {

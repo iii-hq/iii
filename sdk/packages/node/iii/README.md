@@ -75,6 +75,18 @@ settings (`observable: false` refuses observers), and a failed call's error
 message, which can quote the input, is still recorded. The option stays on the
 worker: it is not sent to the engine.
 
+`traceErrorDetails: false` keeps that error text out too. The span of a failed
+call still ends with an error status and an `exception` event with the
+`exception.type`, but without the message and the stack, and what the SDK logs
+of the failure names only the error's type. The caller gets the whole error:
+
+```javascript
+iii.registerFunction('login::verify-code', verifyCode, {
+  tracePayloads: false,
+  traceErrorDetails: false,
+})
+```
+
 ### Calling Functions
 
 ```javascript

@@ -62,7 +62,7 @@ The handler's return value is what the function's observers observe. Options:
 type hints when omitted), `args_format` (a JSON Schema or Pydantic model of
 the observers' `args`), `private=True` (only this worker may call it; its own
 calls pass the input and result by reference), `observable=False` (nobody may
-observe it), `local_dispatch` and `trace_payloads`.
+observe it), `local_dispatch`, `trace_payloads` and `trace_error_details`.
 
 A function whose input or output is a person's own data can keep it off its
 own `execute` span. By default the SDK records every call's input and output as
@@ -82,6 +82,18 @@ This covers the function's own span. Observers that capture its calls and
 callers that pass its result on record what they receive under their own
 settings (`observable=False` refuses observers), and a failed call's error
 message, which can quote the input, is still recorded.
+
+`trace_error_details=False` keeps that error text out too. The span of a failed
+call still ends with an error status and an `exception` event with the
+`exception.type`, but without the message and the stacktrace, and what the SDK
+logs of the failure names only the error's type. The caller gets the whole
+error:
+
+```python
+iii.register_function(
+    "login::verify-code", verify_code, trace_payloads=False, trace_error_details=False
+)
+```
 
 ### Calling Functions
 
