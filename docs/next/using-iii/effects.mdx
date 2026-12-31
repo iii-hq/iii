@@ -442,12 +442,18 @@ in the grade of the function that needs the data:
 - `unknown`, with an ERROR: some lines did not run, and the function has no effect or call of its
   own, or the worker declares no effect types.
 
-When only some cases of a function fail, the function can still be `confirmed`. One case that
-passes is enough when every line ran and the other conditions for `confirmed` hold. Lines that ran
-in a failed case count as run. This is what lets a case cover error handling, for example a payload
-that the function refuses. `fx::check` usually gives a warning that names the first failed case and
-its error code. A failure cannot be marked as expected, so an intended failure gives the warning
-too. When every case fails, the grade is at most `declared`.
+When only some cases of a function fail, the function can still be `confirmed`. One passing case is
+enough when every line ran and the other conditions for `confirmed` hold. Lines that ran in a failed
+case count as run. This lets a case cover error handling, for example a payload that the function
+refuses. When every case fails, the grade is at most `declared`.
+
+When failed cases are the only thing to report about the function, `fx::check` gives one warning
+that names the first failed case and its error. When the function already has an ERROR or another
+reason for a grade below `confirmed`, the report gives that reason and leaves out the warning on the
+failed case. A case that gets no answer in 30 seconds always gives a warning. `fx::check` cannot
+tell an intended failure from another one, because a case cannot be marked as expected to fail. An
+intended failure follows the same rule. The warning does not lower the grade when another case of
+the function passes, so it needs no fix when the failure is intended.
 
 `fx::check` starts dependency workers listed in `start_after` in `worker-compose.yaml` or
 `dependencies` in `iii.worker.yaml`, plus dependent workers that need the target worker (such as
