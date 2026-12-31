@@ -764,21 +764,17 @@ class Sdk implements IIIClient {
 
       // No SDK tracer. Keep the caller's span as the parent without recording a new one.
       // AsyncLocalStorage also carries it when the app has no OTel context manager.
-      if (traceparent?.length === 55 && traceparent.startsWith('00-')) {
-        const parent = parseTraceParent(traceparent)
-        if (parent) {
-          // The W3C propagator prefixes a zero, so reserved bits can produce three hex digits.
-          const remote = trace.setSpanContext(context.active(), {
-            ...parent,
-            traceFlags: parent.traceFlags & TraceFlags.SAMPLED,
-            isRemote: true,
-          })
-          return context.with(remote, () => {
-            const invocation = currentContext()
-            if (invocation) invocation.traceParent = { header: traceparent, span: trace.getActiveSpan() }
-            return runHandler()
-          })
-        }
+      const parent = traceparent ? parseTraceParent(traceparent) : null
+      if (parent) {
+        // Forward version 00 with only the sampled bit. The W3C propagator writes other bits as three digits.
+        const traceFlags = parent.traceFlags & TraceFlags.SAMPLED
+        const header = `00-${parent.traceId}-${parent.spanId}-0${traceFlags}`
+        const remote = trace.setSpanContext(context.active(), { ...parent, traceFlags, isRemote: true })
+        return context.with(remote, () => {
+          const invocation = currentContext()
+          if (invocation) invocation.traceParent = { header, span: trace.getActiveSpan() }
+          return runHandler()
+        })
       }
 
       const traceId = crypto.randomUUID().replace(/-/g, '')

@@ -99,10 +99,11 @@ A Node app can call `iii.call` inside an active OpenTelemetry span. A
 `traceparent` on each call. Capture it per action before awaiting other work.
 
 By default a Node worker starts an `execute` span under the incoming parent.
-With SDK tracing disabled, the Node SDK carries a valid version `00` parent
-into local handlers and includes it in outgoing calls to the engine, even
-after `await`. An active span injected by the app's propagator takes
-precedence. The fallback forwards only `traceparent`, without baggage.
+With SDK tracing disabled, the Node SDK carries a valid parent into local
+handlers and includes it in outgoing calls to the engine, even after `await`.
+It forwards the parent as version `00` with only the sampled flag. An active
+span injected by the app's propagator takes precedence. The fallback forwards
+only `traceparent`, without baggage.
 
 Downstream continuity depends on the route. If `iii-worker-manager`
 intercepts the call with `middleware_function_id`, the engine invokes the

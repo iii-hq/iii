@@ -1,0 +1,55 @@
+{
+  "description": "What a worker with SDK tracing disabled forwards for an incoming W3C traceparent. null: nothing is forwarded.",
+  "cases": [
+    {
+      "note": "sampled parent",
+      "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+      "forward": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    },
+    {
+      "note": "unsampled parent stays unsampled",
+      "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00",
+      "forward": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00"
+    },
+    {
+      "note": "a later version is continued as version 00",
+      "traceparent": "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+      "forward": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    },
+    {
+      "note": "a later version may have more fields",
+      "traceparent": "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra",
+      "forward": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    },
+    {
+      "note": "version 00 has no more fields",
+      "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra",
+      "forward": null
+    },
+    {
+      "note": "version ff is invalid",
+      "traceparent": "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+      "forward": null
+    },
+    {
+      "note": "uppercase ids are invalid",
+      "traceparent": "00-4BF92F3577B34DA6A3CE929D0E0E4736-00F067AA0BA902B7-01",
+      "forward": null
+    },
+    {
+      "note": "an all-zero trace id is invalid",
+      "traceparent": "00-00000000000000000000000000000000-00f067aa0ba902b7-01",
+      "forward": null
+    },
+    {
+      "note": "an all-zero span id is invalid",
+      "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
+      "forward": null
+    },
+    {
+      "note": "not a traceparent",
+      "traceparent": "private",
+      "forward": null
+    }
+  ]
+}
