@@ -122,6 +122,21 @@ The auth function runs during the WebSocket upgrade, before the client is connec
 request's headers, query parameters, and client IP, and returns the session's permissions. **Throw
 to reject the connection.**
 
+It also receives `connection_id`, the id the connection gets once you admit it. The functions that
+connection calls directly see the same id as `caller.worker_id`, so your auth function can remember it
+and say later whose connection it was. The id is new for each connection, also after a reconnect. A
+middleware (`middleware_function_id`) makes the call itself, so its worker is the caller there:
+return the id in `context` as well if the middleware needs it.
+
+A call can still be handled after its connection closed. Look the id up when the call arrives and keep
+the answer with the work, or keep your record for a while after the connection is gone. Never record a
+new sign-in under an id that was used before.
+
+To learn that a connection is gone, observe `engine::on-workers-changed` for `worker_disconnected`. It
+also comes, without a `worker_connected` before, for a connection the engine refuses for its namespace or
+rights after your auth function admitted it. It doesn't come when your function's answer was too late or
+unusable, so end a record that never became a connection after a while too.
+
 <Note>
   The auth function can grant multiple authorizations so a single function can be used to authorize
   multiple types of workers. In practice this is a balance between authorizing similar workers and

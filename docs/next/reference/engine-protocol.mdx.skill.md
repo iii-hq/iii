@@ -1451,6 +1451,12 @@ lifecycle. Defined in
 | `engine::observers::get`     | Inspect one observer by `id`, in the same shape. An observer the caller may not see fails with `OBSERVER_NOT_FOUND`.                                                                                                                                                                                                                                                                                                                                                                                                          |
 | `engine::observers::dispose` | Dispose an observer by `id`; returns `{ disposed: true }`. Only the observing worker or an unrestricted caller (an in-process engine call, or a connection without an `rbac` section) may dispose it; anyone else gets `FORBIDDEN`.                                                                                                                                                                                                                                                                                           |
 
+`engine::workers::is-connected` takes a `worker_id`, as in `caller.worker_id`, and answers
+`{ connected }`. It also knows the connections `engine::workers::list` leaves out because they told no
+process id, such as browser pages. A closed connection counts until its id leaves the registry;
+`engine::on-workers-changed` says `worker_disconnected` after that. A `worker_id` that is no
+connection's id, such as a worker's name, fails with `INVALID_ARGUMENTS`.
+
 Every row returned by `engine::functions::list`, `engine::functions::info`, `engine::workers::list`,
 and `engine::workers::info` carries a `namespace` field naming the registry key under which the
 entry is registered. It distinguishes two rows that share a `function_id` or a worker `name`.

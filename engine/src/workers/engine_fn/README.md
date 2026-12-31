@@ -35,6 +35,7 @@ For exact request/response JSON Schemas, call `engine::functions::info { functio
 | `engine::functions::info` | Inspect one function: schemas, owner, `args_format`, `private`, `observable`, and its observer count. |
 | `engine::workers::list` | List workers connected to the engine (WebSocket-connected only). |
 | `engine::workers::info` | Inspect one connected worker's full surface (functions, and the ids of the observers it created). |
+| `engine::workers::is-connected` | Whether a connection with this id (`caller.worker_id`) is open, also one that `engine::workers::list` leaves out because it told no process id. A closed one counts until its id leaves the registry. Anything that is no connection's id is refused. |
 | `engine::workers::register` | Register worker metadata (called by SDK workers on connect). |
 | `engine::workers::handover` | Replace a connected worker with one started beside it, without a gap: `open`, start the replacement, `complete` (or `cancel`). `ready` waits for the replacement and moves nothing. |
 | `engine::observers::list` | List observers: function, args, filters, target, observing worker, state, reason, fires, and drops by reason. |
@@ -77,7 +78,7 @@ Owned by `iii-engine-functions`. Each is a private function: only the engine cal
 | Function | Called when |
 |---|---|
 | `engine::on-functions-changed` | Functions are registered or unregistered, driven by the registry itself (no polling); a burst is coalesced over ~100ms into one call. Event: `{ event: "functions_changed", functions: [...] }`. |
-| `engine::on-workers-changed` | A worker connects, disconnects, or updates its metadata through `engine::workers::register`. Event: `{ event, worker_id }`. |
+| `engine::on-workers-changed` | A worker connects, disconnects, or updates its metadata through `engine::workers::register`. A connection the engine refuses for its namespace or rights after its auth function admitted it counts as disconnected too. Event: `{ event, worker_id }`. |
 | `engine::on-observers-changed` | An observer is created (with the state it starts in) or changes state. Event: `{ observer_id, function_id, target, state, reason? }`. |
 
 ## Before you build

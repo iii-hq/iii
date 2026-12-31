@@ -153,6 +153,7 @@ impl Session {
         uri: Uri,
         headers: HeaderMap,
         ip_address: String,
+        connection_id: Option<Uuid>,
     ) -> Result<AuthResult, ErrorBody> {
         let query_params = query_to_multi_map(uri.query());
         let headers = headers_to_map(&headers);
@@ -167,11 +168,14 @@ impl Session {
             });
         };
 
-        let auth_input = json!({
+        let mut auth_input = json!({
             "headers": headers,
             "query_params": query_params,
             "ip_address": ip_address,
         });
+        if let Some(id) = connection_id {
+            auth_input["connection_id"] = json!(id.to_string());
+        }
 
         let result = engine
             .call(&auth_fn_id, auth_input)
@@ -194,12 +198,15 @@ impl Session {
 // Session lifecycle
 // ---------------------------------------------------------------------------
 
+/// `connection_id` is the id the connection gets once it is admitted, `None`
+/// for one that makes no calls (`/otel`).
 pub async fn handle_session(
     addr: SocketAddr,
     engine: Arc<Engine>,
     config: Arc<WorkerManagerConfig>,
     uri: Uri,
     headers: HeaderMap,
+    connection_id: Option<Uuid>,
 ) -> Result<Session, ErrorBody> {
     let ip_address = addr.ip().to_string();
     let auth = Session::authenticate(
@@ -208,6 +215,7 @@ pub async fn handle_session(
         uri,
         headers,
         ip_address.clone(),
+        connection_id,
     )
     .await?;
 
@@ -270,6 +278,7 @@ mod tests {
             "/".parse().unwrap(),
             HeaderMap::new(),
             "127.0.0.1".to_string(),
+            None,
         )
         .await
         .expect("authenticates");

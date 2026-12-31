@@ -3199,29 +3199,40 @@ impl Engine {
                 Ok::<_, anyhow::Error>(Arc::<str>::from(ns))
             })
             .transpose()?;
-        let session =
-            match rbac_session::handle_session(peer, Arc::new(self.clone()), config, uri, headers)
-                .await
-            {
-                Ok(session) => session,
-                Err(err) => {
-                    let error_msg = serde_json::json!({
-                        "type": "error",
-                        "error": { "code": err.code, "message": err.message }
-                    });
-                    let _ = ws_tx
-                        .send(WsMessage::Text(error_msg.to_string().into()))
-                        .await;
-                    let _ = ws_tx.send(WsMessage::Close(None)).await;
-                    return Ok(());
-                }
-            };
+        // Made before the sign-in, so that the auth function can tell later
+        // whose connection a `caller.worker_id` is.
+        let connection_id = Uuid::new_v4();
+        let session = match rbac_session::handle_session(
+            peer,
+            Arc::new(self.clone()),
+            config,
+            uri,
+            headers,
+            Some(connection_id),
+        )
+        .await
+        {
+            Ok(session) => session,
+            Err(err) => {
+                let error_msg = serde_json::json!({
+                    "type": "error",
+                    "error": { "code": err.code, "message": err.message }
+                });
+                let _ = ws_tx
+                    .send(WsMessage::Text(error_msg.to_string().into()))
+                    .await;
+                let _ = ws_tx.send(WsMessage::Close(None)).await;
+                return Ok(());
+            }
+        };
 
         // A reattach can retire the previous socket. Check the new declaration
         // before admitting any frames, using this socket's authenticated session.
         if let Some(ns) = &handshake_namespace
             && let Some(rejected) = self.admission_rejection(&session, Some(ns))
         {
+            // The auth function knows this id and may keep something about it.
+            self.emit_worker_disconnected(&connection_id);
             ws_tx
                 .send(WsMessage::Text(serde_json::to_string(&rejected)?.into()))
                 .await?;
@@ -3230,6 +3241,7 @@ impl Engine {
         }
         let (tx, mut rx) = mpsc::channel::<Outbound>(64);
         let mut worker = WorkerConnection::with_session(tx.clone(), session);
+        worker.id = connection_id;
         worker.handshake_namespace = handshake_namespace;
         worker.activity = ws_rx.activity();
         let writer_worker = worker.clone();
@@ -3702,7 +3714,8 @@ impl Engine {
 
         // Reuse the worker RBAC gate so OTEL traffic can't bypass auth.
         if let Err(err) =
-            rbac_session::handle_session(peer, Arc::new(self.clone()), config, uri, headers).await
+            rbac_session::handle_session(peer, Arc::new(self.clone()), config, uri, headers, None)
+                .await
         {
             let error_msg = serde_json::json!({
                 "type": "error",
@@ -3750,6 +3763,19 @@ impl Engine {
 
         tracing::debug!(peer = %peer, "OTEL connection closed");
         Ok(())
+    }
+
+    fn emit_worker_disconnected(&self, id: &Uuid) {
+        self.observers.emit(
+            DEFAULT_NAMESPACE,
+            crate::observer::events::ON_WORKERS_CHANGED,
+            || {
+                Some(serde_json::json!({
+                    "event": "worker_disconnected",
+                    "worker_id": id.to_string(),
+                }))
+            },
+        );
     }
 
     async fn cleanup_worker(&self, worker: &WorkerConnection) {
@@ -3816,16 +3842,7 @@ impl Engine {
         // worker is gone, so there is nothing to register.
         self.namespace_states.remove(&worker.id);
 
-        self.observers.emit(
-            DEFAULT_NAMESPACE,
-            crate::observer::events::ON_WORKERS_CHANGED,
-            || {
-                Some(serde_json::json!({
-                    "event": "worker_disconnected",
-                    "worker_id": worker.id.to_string(),
-                }))
-            },
-        );
+        self.emit_worker_disconnected(&worker.id);
 
         worker.cleanup_done.send_replace(true);
         tracing::debug!(worker_id = %worker.id, "Worker cleaned up");

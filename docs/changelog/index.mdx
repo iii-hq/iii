@@ -7,6 +7,26 @@ type: "reference"
 
 <Visibility for="humans">
 
+<Update label="Unreleased" description="Next release">
+  ## The auth function knows the connection's id
+
+  An RBAC auth function receives `connection_id`: the id the connection gets once it is admitted, which
+  the functions it calls see as `caller.worker_id`. So the function that signed a connection in can say
+  later whose connection it was. See
+  [Write the auth function](/next/creating-workers/worker-manager#write-the-auth-function).
+
+  `engine::workers::is-connected` answers whether a connection with such an id is open. It also knows
+  the connections `engine::workers::list` leaves out because they told no process id, such as browser
+  pages.
+
+  `engine::on-workers-changed` also says `worker_disconnected` for a connection the engine refuses for its
+  namespace or rights after the auth function admitted it. So whoever keeps something about that
+  connection learns that it never came.
+
+  In Rust, `AuthInput` gains a public field: code that builds one with a struct literal adds
+  `connection_id: None`.
+</Update>
+
 <Update label="0.28.2" description="December 28, 2026">
   ## Security fixes for listeners open to clients you do not trust
 

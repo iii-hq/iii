@@ -170,7 +170,18 @@ pub struct WorkerInfoInput {
     pub namespace: Option<String>,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+pub struct WorkerIsConnectedInput {
+    /// A connection's id, as in `caller.worker_id`.
+    pub worker_id: String,
+}
+
 // ── Outputs ─────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct WorkerIsConnectedOutput {
+    pub connected: bool,
+}
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct FunctionSummary {
@@ -1601,6 +1612,29 @@ impl EngineFunctionsWorker {
     }
 
     #[function(
+        id = "engine::workers::is-connected",
+        description = "Whether a connection with this id (caller.worker_id) is open, also one that engine::workers::list leaves out because it told no process id, such as a browser page. A closed one counts until its id leaves the registry. Anything that is no connection's id is refused."
+    )]
+    pub async fn workers_is_connected(
+        &self,
+        input: WorkerIsConnectedInput,
+    ) -> FunctionResult<WorkerIsConnectedOutput, ErrorBody> {
+        // Not "no": whoever passes a worker's name would take it for closed.
+        let Ok(id) = uuid::Uuid::parse_str(&input.worker_id) else {
+            return FunctionResult::Failure(ErrorBody {
+                code: "INVALID_ARGUMENTS".into(),
+                message: format!(
+                    "worker_id {:?} is not a connection's id; pass one as in caller.worker_id.",
+                    input.worker_id
+                ),
+                stacktrace: None,
+            });
+        };
+        let connected = self.engine.worker_registry.get_worker(&id).is_some();
+        FunctionResult::Success(WorkerIsConnectedOutput { connected })
+    }
+
+    #[function(
         id = "engine::workers::register",
         description = "Register worker metadata"
     )]
@@ -2207,6 +2241,45 @@ mod tests {
 
         let direct = module.list_worker_summaries(Some(&worker_id)).await;
         assert_eq!(direct.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn is_connected_knows_a_connection_the_list_leaves_out() {
+        let (engine, module) = setup_engine_and_module();
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let worker = crate::worker_connections::WorkerConnection::new(tx);
+        let id = worker.id;
+        let connected = async |worker_id: String| {
+            let input = WorkerIsConnectedInput { worker_id };
+            match module.workers_is_connected(input).await {
+                FunctionResult::Success(output) => output.connected,
+                _ => panic!("is-connected failed"),
+            }
+        };
+        assert!(!connected(id.to_string()).await);
+        engine.worker_registry.register_worker(worker);
+        assert!(module.list_worker_summaries(None).await.is_empty());
+        assert!(connected(id.to_string()).await);
+        engine.worker_registry.workers.remove(&id);
+        assert!(!connected(id.to_string()).await);
+    }
+
+    /// A name, as the engine's own workers have for an id, is no closed
+    /// connection.
+    #[tokio::test]
+    async fn is_connected_refuses_what_is_no_connections_id() {
+        let (_engine, module) = setup_engine_and_module();
+        for wrong in ["iii-state", "", "local"] {
+            let input = WorkerIsConnectedInput {
+                worker_id: wrong.to_string(),
+            };
+            match module.workers_is_connected(input).await {
+                FunctionResult::Failure(error) => {
+                    assert_eq!(error.code, "INVALID_ARGUMENTS", "{wrong:?}");
+                }
+                _ => panic!("{wrong:?} was answered"),
+            }
+        }
     }
 
     #[tokio::test]

@@ -19,6 +19,12 @@ pub struct AuthInput {
     pub query_params: HashMap<String, Vec<String>>,
     /// IP address of the connecting client.
     pub ip_address: String,
+    /// The id the connection gets if it is admitted. Functions it calls see it
+    /// as `caller.worker_id`. New for each connection, also after a reconnect.
+    /// `None` for an `/otel` connection, and from an engine that does not send
+    /// it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_id: Option<String>,
 }
 
 /// Return value from the RBAC auth function.

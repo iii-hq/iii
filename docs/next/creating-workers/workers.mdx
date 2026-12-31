@@ -539,7 +539,8 @@ topology changes as they happen, for example to continue work when a worker come
 | `engine::on-observers-changed` | An observer changes state (for example `pending` to `active`, or removed). | `{ observer_id, function_id, target, state, reason? }` |
 
 `event` on `engine::on-workers-changed` is `worker_connected`, `worker_disconnected`, or
-`worker_metadata_updated`.
+`worker_metadata_updated`. `worker_disconnected` also comes for a connection the engine refused for its
+namespace or rights after its auth function admitted it, without a `worker_connected` before.
 
 With `capture: ["input"]`, the target receives the event as the payload's `input`. See
 [Engine-hosted event sources](../using-iii/observers#engine-hosted-event-sources).

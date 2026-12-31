@@ -32,6 +32,10 @@ type AuthInput struct {
 	QueryParams map[string][]string `json:"query_params"`
 	// IPAddress is the IP address of the connecting client.
 	IPAddress string `json:"ip_address"`
+	// ConnectionID is the id the connection gets if it is admitted. Functions it calls see
+	// it as caller.worker_id. It is new for each connection, also after a reconnect, and
+	// empty for an /otel connection or from an engine that does not send it.
+	ConnectionID string `json:"connection_id,omitempty"`
 }
 
 // AuthResult is the value the RBAC auth function returns. It controls which functions
