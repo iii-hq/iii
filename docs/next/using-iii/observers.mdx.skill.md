@@ -804,10 +804,6 @@ The engine does not retry a failed activation. A worker that delivers calls to t
 can retry on its own terms, which its documentation states. The engine counts each dropped call in
 the `iii.observer.dropped.total` metric, by function and reason.
 
-The worker that hosts the observed function receives the connection id, the name, and the namespace
-of the observing worker. For what it reads, see
-[The `Observer` object](../creating-workers/observable-functions#the-observer-object).
-
 ## Observer handle
 
 `observe` returns a handle with the observer's `id` and `state`, and three methods:
@@ -1210,6 +1206,10 @@ iii call engine::observers::list function_id=orders::create
 
 To react to observers as they change, observe
 [`engine::on-observers-changed`](#engine-hosted-event-sources).
+
+The worker that hosts the observed function receives the connection id, the name, and the namespace
+of the observing worker. For what it reads, see
+[The `Observer` object](../creating-workers/observable-functions#the-observer-object).
 
 ## Errors
 
