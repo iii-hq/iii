@@ -76,8 +76,8 @@ caveats:
 | Tier | Fields | Effect |
 |---|---|---|
 | Live | `logs_console_output`, `logs_sampling_ratio`, `logs_enabled` (ingest gate), `enabled` (ingest gate) | Immediate — read per use |
-| Limits | `memory_max_spans`, `logs_max_count`, `metrics_max_count`, `metrics_retention_seconds` | Immediate — enforced on the next insert / 60s sweep |
-| Swap | `sampling_ratio`, `sampling.*`, `alerts`, `collapse_spans`, `level` | Immediate — compiled artifact rebuilt and swapped (alert states of surviving rules keep cooldown/firing continuity) |
+| Limits | `memory_max_spans`, `logs_max_count`, `metrics_max_count`, `metrics_retention_seconds`, `log_storage` limits | Immediate — enforced on the next insert / 60s sweep |
+| Swap | `sampling_ratio`, `sampling.*`, `alerts`, `collapse_spans`, `level`, `log_storage.enabled`, `log_storage.directory` | Immediate — compiled artifact rebuilt and swapped (alert states of surviving rules keep cooldown/firing continuity) |
 | Task rebuild | `logs_exporter`, `logs_batch_size`, `logs_flush_interval_ms`, `logs_retention_seconds`, and `logs_enabled` on a false→true transition | The background task restarts with the new settings. A `logs_enabled` false→true toggle revives the log store and respawns the log subscriber, OTLP logs exporter, and retention task — so `observability::on-log` and OTLP log export reactivate without an engine restart |
 | Restart-only | `exporter`, `endpoint` (trace **and** logs exporters), `service_name`/`service_version`/`service_namespace` (trace resource **and** logs exporter identity), `format`, `metrics_enabled`, `metrics_exporter`, `enabled` (pipeline construction) | Logged as a warning; applied at the next engine start via the persisted entry. `endpoint`/`service_name`/`service_version` are restart-tier for **all** signals so logs and traces always move to the new collector/identity together, never split mid-edit |
 
@@ -120,6 +120,10 @@ engine restart. Memory-backed stores are unaffected.
 | `trace_storage.memory_low_watermark_ratio` | number | Fraction of `memory_max_bytes` the cache shrinks to under pressure (`0.5`–`0.95`). Defaults to `0.75`.                                                                  |
 | `trace_storage.pending_max_age_seconds` | number | Age after which a live (pending) snapshot that never closed is dropped from the hot cache. Defaults to `3600`.                                                            |
 | `trace_storage.max_attribute_bytes` | number | Cap on one attribute value (span, event or link) at ingest. Longer values are cut on a char boundary and end in `…[truncated N bytes]`; a cut `iii.payload.json` also sets `iii.payload.truncated`. `0` disables. Defaults to `65536`. |
+| `log_storage.enabled`       | boolean     | Persist stored logs to SQLite (`logs.sqlite3`). Defaults to `true` for new installations; a configuration without a `log_storage` block keeps logs in memory only. |
+| `log_storage.directory`     | string      | Directory for the archive and its WAL sidecars, used by one engine at a time. Defaults to `./data/observability/logs`. |
+| `log_storage.max_disk_bytes` | number     | Limit for that directory. From 90% on, the oldest logs make room for new ones. Defaults to `1073741824` (1 GiB). Less than 64 MiB counts as 64 MiB, with a warning. It must be another one than that of the traces; if both name the same, a change isn't applied and the log says so. |
+| `log_storage.retention_seconds` | number  | Age limit for archived logs; `0` disables it. Defaults to `2592000` (30 days). |
 
 ### OTLP Transport
 
@@ -362,15 +366,36 @@ with that handler's trace. Each call stores one record (instrumentation scope `i
 | Function              | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `engine::logs::list`  | Query stored log entries. Filters: `start_time`, `end_time`, `trace_id`, `span_id`, `severity_min`, `severity_text`, `service_name` (case-insensitive substring of the record's service name), `attributes` (`[key, value]` pairs, all must match; a key that names no attribute exactly is a path, as in filters, so `log\.data.order_id` reaches into the `log.data` object), `exclude_attributes` (any match leaves the entry out), `after` (only entries with a higher `sequence`, oldest first), `offset`, `limit`. |
-| `engine::logs::clear` | Clear all stored log entries from memory.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `engine::logs::clear` | Clear all stored log entries, in memory and on disk.                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 
-Each `engine::logs::list` answer also reports what the store has dropped since the engine started:
-`evicted` counts the records `logs_max_count` and `logs_retention_seconds` evicted and
-`engine::logs::clear` removed, and `newest_evicted_unix_nano` is the newest `timestamp_unix_nano`
-among them (`null` when none had one). An answer with `start_time * 1_000_000 >
-newest_evicted_unix_nano` lost nothing the store received, whatever order records arrived in; one
-that reaches back to it may be missing records. Records the engine never stored (sampled out, or
-below `level`) are not counted. A restart empties the store and starts both again from zero.
+With `log_storage`, logs live as long as their traces: every record is also written to disk, and a
+list that reaches past what memory holds (`logs_max_count`, `logs_retention_seconds`) is answered
+from there, with the same filters and order. Such an answer holds at most 10,000 records (or
+`logs_max_count`, if that is higher), and `logs_max_count` when you pass no `limit`; `total` says how
+many match. A search by attributes reads every record the other filters leave, so give it a time or a
+trace where you can. When too many such lists run at once, `engine::logs::list` answers
+`observability_busy`: try again.
+
+Nobody waits for the disk. When it can't be written, up to 64 MiB of records wait for it (then
+the oldest go), lists show them together with what is on disk, and `engine::health::check` reports the logs component as
+`degraded` with the reason. When it can't be read either, lists show what memory holds. A record over
+8 MiB, or over a sixteenth of `max_disk_bytes`, isn't kept on disk.
+
+Another `log_storage.directory` is another store, and the old one stays where it is. A new one starts
+with the logs in memory that the old one couldn't write any more, if there are any.
+
+Each `engine::logs::list` answer also reports what the store has dropped since it was created:
+`evicted` counts the records its limits evicted (those of `log_storage`, or without it
+`logs_max_count` and `logs_retention_seconds`) and `engine::logs::clear` removed, and
+`newest_evicted_unix_nano` is the newest `timestamp_unix_nano` among them (`null` when none had
+one). An answer with `start_time * 1_000_000 > newest_evicted_unix_nano` lost nothing the store
+received, whatever order records arrived in; one that reaches back to it may be missing records.
+Records the engine never stored (sampled out, or below `level`) are not counted. Without
+`log_storage` a restart empties the store and starts both again from zero. With it both live on,
+and when the engine before didn't end properly, or `log_storage` was switched off while it ran, they count
+one record more, for what may be missing; `sequence` then skips ahead, so that no number is given out
+twice. If the clock is behind the last write by then, nobody can tell how far, and the store gets a new
+`store_id` as well.
 
 To read on from where you left off, pass `after`. Start at `after` 0, pass no `offset`, keep the
 same filters, and next time pass the `sequence` of the last record of the last answer you processed.
@@ -380,7 +405,7 @@ can be missed, so take the cursor from answers, not events. With `after`, the an
 later records, oldest first, so `limit` pages forward; a `start_time` or `end_time` too large to
 convert is refused (`time_value_overflow`). Keep the answer's `store_id` beside your cursor:
 sequences start at 1 in every store, so a different `store_id` (or one that appears where there was
-none) means a new store; discard that answer and read the new store from `after` 0.
+none) means a new store, as after each restart without `log_storage`; discard that answer and read the new store from `after` 0.
 `newest_evicted_sequence` is the highest `sequence` the store evicted or cleared: when it is above
 the `after` you sent, records you have not read may be gone (with a filter, possibly only records
 you would not have matched). `last_sequence` is the newest number the store has given out: when an

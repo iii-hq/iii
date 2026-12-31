@@ -183,6 +183,10 @@
   gap: 16px;
 }
 
+.obs-focus-grid > :last-child:nth-child(odd) {
+  grid-column: 1 / -1;
+}
+
 .obs-card {
   min-width: 0;
   padding: 20px;

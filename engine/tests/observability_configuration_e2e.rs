@@ -1120,3 +1120,142 @@ async fn legacy_config_without_trace_storage_stays_memory_only() {
     drive_apply(&worker).await;
     assert_eq!(trace_store::status()["archive"], "disabled");
 }
+
+// =============================================================================
+// Log-storage hot-apply (SWAP tier)
+// =============================================================================
+
+struct ResetLogStorage;
+
+impl Drop for ResetLogStorage {
+    fn drop(&mut self) {
+        iii::workers::observability::otel::configure_log_storage(None);
+    }
+}
+
+fn log_record(body: &str) -> iii::workers::observability::otel::StoredLog {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64;
+    serde_json::from_value(json!({
+        "timestamp_unix_nano": now,
+        "observed_timestamp_unix_nano": now,
+        "severity_number": 9,
+        "severity_text": "INFO",
+        "body": body,
+        "attributes": {},
+        "trace_id": null,
+        "span_id": null,
+        "resource": {},
+        "service_name": "log-storage-config-e2e",
+        "sequence": 0,
+    }))
+    .expect("a log record")
+}
+
+/// The archive in the health check, and the bodies `engine::logs::list`
+/// answers for this test's records, newest first.
+async fn stored_logs(worker: &ObservabilityWorker) -> (Value, Vec<String>) {
+    let FunctionResult::Success(health) = worker.health_check(Default::default()).await else {
+        panic!("health_check failed");
+    };
+    let input = serde_json::from_value(json!({
+        "service_name": "log-storage-config-e2e",
+        "limit": 100,
+    }))
+    .unwrap();
+    let FunctionResult::Success(list) = worker.list_logs(input).await else {
+        panic!("list_logs failed");
+    };
+    let bodies = list
+        .logs
+        .iter()
+        .map(|log| log["body"].as_str().unwrap().to_string())
+        .collect();
+    (health.components.logs["details"]["archive"].clone(), bodies)
+}
+
+#[tokio::test]
+#[serial]
+async fn log_storage_hot_apply_and_legacy_config() {
+    use iii::workers::observability::otel;
+
+    let _reset = ResetLogStorage;
+    otel::configure_log_storage(None);
+    let dir = tempfile::tempdir().unwrap();
+    let archive_dir = tempfile::tempdir().unwrap();
+    let harness = build_harness(dir.path()).await;
+    let worker = start_observability_worker(&harness, json!({})).await;
+    let storage = otel::get_log_storage().expect("log storage");
+    storage.clear();
+    let configure = async |value: Value| {
+        set_value(&harness, value).await;
+        drive_apply(&worker).await;
+    };
+    let log_storage = |enabled: bool, max_disk_bytes: u64| {
+        json!({ "logs_max_count": 1, "log_storage": {
+            "enabled": enabled,
+            "directory": archive_dir.path().to_str().unwrap(),
+            "max_disk_bytes": max_disk_bytes,
+        }})
+    };
+
+    // Without the block an unrelated edit creates no archive.
+    configure(json!({ "logs_max_count": 1 })).await;
+    storage.store(log_record("lost"));
+    storage.store(log_record("held"));
+    let (archive, bodies) = stored_logs(&worker).await;
+    assert_eq!(archive["archive"], "disabled");
+    assert_eq!(bodies, ["held"]);
+
+    // Switched on, it takes what memory holds and what comes.
+    configure(log_storage(true, 134_217_728)).await;
+    let store_id = storage.store_id();
+    storage.store(log_record("one"));
+    storage.store(log_record("two"));
+    let (archive, bodies) = stored_logs(&worker).await;
+    assert_eq!(archive["archive"], "healthy");
+    assert_eq!(archive["max_disk_bytes"], 134_217_728);
+    assert_eq!(bodies, ["two", "one", "held"]);
+
+    configure(log_storage(true, 268_435_456)).await;
+    let (archive, bodies) = stored_logs(&worker).await;
+    assert_eq!(archive["max_disk_bytes"], 268_435_456);
+    assert_eq!(bodies.len(), 3);
+
+    // Into the traces' directory, in vain: what is open stays open, and the
+    // corrected change is applied.
+    let _reset_traces = ResetTraceStorage;
+    let _spans = ensure_span_storage();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let place = |name: &str| elsewhere.path().join(name).to_str().unwrap().to_string();
+    let both = |traces: String, logs: String| {
+        json!({
+            "trace_storage": { "enabled": true, "directory": traces },
+            "log_storage": { "enabled": true, "directory": logs },
+        })
+    };
+    let logs = archive_dir.path().to_str().unwrap().to_string();
+    configure(both(place("traces"), logs.clone())).await;
+    let limit = || otel::trace_storage_test_support::status()["max_disk_bytes"].clone();
+    let before = limit();
+    let mut shared = both(place("shared"), place("shared"));
+    shared["trace_storage"]["max_disk_bytes"] = json!(134_217_728);
+    configure(shared).await;
+    assert_eq!(limit(), before, "nothing of it is applied");
+    assert_eq!(stored_logs(&worker).await.1, ["two", "one", "held"]);
+    assert!(!elsewhere.path().join("shared").exists());
+    configure(both(place("shared"), logs)).await;
+    assert!(elsewhere.path().join("shared/traces.sqlite3").exists());
+    assert_eq!(stored_logs(&worker).await.1, ["two", "one", "held"]);
+
+    // Off, and on again: the same store.
+    configure(log_storage(false, 268_435_456)).await;
+    let (archive, bodies) = stored_logs(&worker).await;
+    assert_eq!(archive["archive"], "disabled");
+    assert_eq!(bodies, ["two"]);
+    configure(log_storage(true, 268_435_456)).await;
+    assert_eq!(stored_logs(&worker).await.1, ["two", "one", "held"]);
+    assert_eq!(storage.store_id(), store_id);
+}

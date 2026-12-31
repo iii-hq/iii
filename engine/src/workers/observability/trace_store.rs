@@ -110,7 +110,7 @@ const INTERNAL_SPAN_PREDICATE_SQL: &str = "EXISTS (
 /// pins the WAL makes the checkpoint report busy; the loop then stops and
 /// leaves the remaining free pages for a later call instead of growing the
 /// WAL behind the reader.
-fn reclaim_free_pages(connection: &Connection) -> rusqlite::Result<()> {
+pub(super) fn reclaim_free_pages(connection: &Connection) -> rusqlite::Result<()> {
     let step = format!("PRAGMA incremental_vacuum({RECLAIM_BLOCK_PAGES})");
     loop {
         let free_before: i64 =
@@ -134,7 +134,7 @@ fn reclaim_free_pages(connection: &Connection) -> rusqlite::Result<()> {
 
 /// Copy the WAL into the database and truncate it. Free pages stay in the
 /// file for the next writes.
-fn checkpoint_truncate(connection: &Connection) {
+pub(super) fn checkpoint_truncate(connection: &Connection) {
     let _ = connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
 }
 
@@ -325,6 +325,13 @@ impl TraceDiskStore {
             )
         })?;
         set_private_permissions(&directory, true)?;
+        if directory.join(super::log_store::DATABASE_FILE).exists() {
+            // Each store deletes by the size of its whole directory.
+            return Err(format!(
+                "cannot open trace storage '{}': logs are kept there",
+                directory.display()
+            ));
+        }
 
         let database_path = directory.join("traces.sqlite3");
         let mut connection = Connection::open(&database_path).map_err(|err| {
@@ -3489,7 +3496,7 @@ fn configure_connection(connection: &mut Connection) -> Result<(), String> {
     Ok(())
 }
 
-fn configure_read_connection(connection: &mut Connection) -> Result<(), String> {
+pub(super) fn configure_read_connection(connection: &mut Connection) -> Result<(), String> {
     connection
         .execute_batch("PRAGMA query_only=ON; PRAGMA busy_timeout=1000;")
         .map_err(|err| format!("cannot configure trace read connection: {err}"))
@@ -3536,7 +3543,7 @@ fn set_clean_shutdown(connection: &Connection, clean: bool) -> rusqlite::Result<
     )
 }
 
-fn directory_size(directory: &Path) -> std::io::Result<u64> {
+pub(super) fn directory_size(directory: &Path) -> std::io::Result<u64> {
     let mut total: u64 = 0;
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
@@ -3548,7 +3555,7 @@ fn directory_size(directory: &Path) -> std::io::Result<u64> {
     Ok(total)
 }
 
-fn set_private_permissions(path: &Path, directory: bool) -> Result<(), String> {
+pub(super) fn set_private_permissions(path: &Path, directory: bool) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

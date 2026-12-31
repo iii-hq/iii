@@ -6,6 +6,7 @@
 
 pub mod configuration;
 pub(crate) mod lag;
+mod log_store;
 pub mod logs_layer;
 pub mod metrics;
 pub mod otel;
@@ -251,10 +252,12 @@ pub struct LogsListResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub query: Option<LogsListQuery>,
     pub timestamp: i64,
-    /// Records the store has evicted since the engine started, by
-    /// `logs_max_count` or `logs_retention_seconds`, or removed by
-    /// `engine::logs::clear`. Records it never stored (sampling, `level`)
-    /// are not counted.
+    /// Records the store has evicted since it was created, by its limits
+    /// (`log_storage`, or without it `logs_max_count` and
+    /// `logs_retention_seconds`), or removed by `engine::logs::clear`.
+    /// Records it never stored (sampling, `level`) are not counted. When the
+    /// engine before didn't end properly it counts one more, for what may not
+    /// have reached the disk.
     pub evicted: u64,
     /// The newest `timestamp_unix_nano` among those records. An answer with
     /// `start_time * 1_000_000 > newest_evicted_unix_nano` lost nothing the
@@ -277,8 +280,9 @@ pub struct LogsListResult {
     pub last_sequence: u64,
     /// A random id of the log store. Sequences start at 1 in every store, so
     /// a reader keeps this beside its cursor: a different `store_id` is
-    /// another store (the engine restarted, or the store did not exist
-    /// before), so discard what the answer gave and read it from `after` 0.
+    /// another store (without `log_storage` each engine run has its own; with
+    /// it the store lives on), so discard what the answer gave and read it
+    /// from `after` 0.
     /// Null when there is no log store.
     pub store_id: Option<String>,
 }
@@ -480,7 +484,7 @@ pub struct MetricsListInput {
     pub aggregate_interval: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize, Default, JsonSchema)]
+#[derive(Clone, Serialize, Deserialize, Default, JsonSchema)]
 pub struct LogsListInput {
     /// Start time in Unix timestamp milliseconds
     pub start_time: Option<u64>,
@@ -519,9 +523,32 @@ pub struct LogsListInput {
     pub after: Option<u64>,
     /// Pagination offset (default: 0)
     pub offset: Option<usize>,
-    /// Maximum number of logs to return
+    /// Maximum number of logs to return. From `log_storage` at most 10,000,
+    /// or `logs_max_count` if that is higher, and without a `limit`
+    /// `logs_max_count`; `total` says how many match
     pub limit: Option<usize>,
 }
+
+impl LogsListInput {
+    fn filter(&self) -> otel::LogsFilter<'_> {
+        otel::LogsFilter {
+            trace_id: self.trace_id.as_deref(),
+            span_id: self.span_id.as_deref(),
+            severity_min: self.severity_min,
+            severity_text: self.severity_text.as_deref(),
+            start_time: self.start_time,
+            end_time: self.end_time,
+            service_name: self.service_name.as_deref(),
+            attributes: self.attributes.as_deref(),
+            exclude_attributes: self.exclude_attributes.as_deref(),
+            after: self.after,
+        }
+    }
+}
+
+/// The most records one answer from the log archive holds, unless
+/// `logs_max_count` is higher.
+const ARCHIVED_LOGS_MAX_LIMIT: usize = 10_000;
 
 #[derive(Serialize, Deserialize, Default, JsonSchema)]
 pub struct LogsClearInput {}
@@ -685,6 +712,19 @@ async fn run_limited<T: Send + 'static>(
     // that stopped waiting drops this future, and the permit is released when
     // the query ends, not before.
     run_unlimited(operation, move || (query(), permit)).await
+}
+
+/// [`run_blocking_query`] for the log archive, in a pool of its own: a search
+/// through all logs takes no place from the traces.
+async fn run_log_query<T: Send + 'static>(
+    operation: &'static str,
+    query: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, ErrorBody> {
+    static PERMITS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
+        std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(QUERY_PERMITS)));
+    run_limited(&PERMITS, QUERY_PERMIT_WAIT, operation, query)
+        .await
+        .map(|(value, _permit)| value)
 }
 
 /// Off the executor with no permit: for `traces::clear`, which waits on the
@@ -1569,6 +1609,17 @@ impl ObservabilityWorker {
         .await
         .map_err(|elapsed| anyhow::Error::new(elapsed).context("configuration::get timed out"))??;
 
+        // Not applied, and so not what the next change is compared with either.
+        let mut new = new;
+        if new.storages_share_a_directory() {
+            tracing::error!(
+                "iii-observability: trace_storage and log_storage name the same directory; \
+                 both stay as they are until each has its own"
+            );
+            new.trace_storage = old.trace_storage.clone();
+            new.log_storage = old.log_storage.clone();
+        }
+
         // Apply the engine log level BEFORE publishing the global snapshot, so
         // current_config() never advertises a level we failed to install. On a
         // failed reload we keep the previous level in the published config,
@@ -1678,6 +1729,42 @@ impl ObservabilityWorker {
         // logs are off and the store was never created.
         if otel::logs_enabled(Some(&new)) {
             otel::init_log_storage(new.logs_max_count);
+        }
+        // SWAP tier (log archive), by the same rule as the trace archive: a
+        // `None` block never swaps, and limits change in place.
+        if let Some(log_storage) = &new.log_storage
+            && new.enabled.unwrap_or(true)
+            && (otel::is_log_storage_configured() || old.log_storage != new.log_storage)
+        {
+            // By what is open, not by what changed: an archive that couldn't
+            // be opened, or had no logs to keep yet, gets its next chance.
+            let open = otel::get_log_disk_storage();
+            let fits = match &open {
+                Some(archive) => {
+                    log_storage.enabled
+                        && !archive.is_closed()
+                        && archive.directory() == std::path::Path::new(&log_storage.directory)
+                }
+                None => !log_storage.enabled,
+            };
+            if fits {
+                if let Some(archive) = open {
+                    archive.update_limits(log_storage);
+                }
+            } else if otel::get_log_storage().is_some() {
+                let next = log_storage.clone();
+                // Closing the previous one waits for its writer.
+                tokio::task::spawn_blocking(move || otel::configure_log_storage(Some(next)))
+                    .await
+                    .map_err(|join_error| {
+                        anyhow::anyhow!("log archive reconfigure task panicked: {join_error}")
+                    })?;
+                tracing::info!(
+                    enabled = log_storage.enabled,
+                    directory = %log_storage.directory,
+                    "iii-observability: log archive reconfigured"
+                );
+            }
         }
         // Retune the metric store only when it already exists; never CREATE it
         // here. Unlike init_log_storage, init_metric_storage builds a store when
@@ -3512,22 +3599,20 @@ impl ObservabilityWorker {
         }
         match otel::get_log_storage() {
             Some(storage) => {
-                let page = storage.get_logs_page(
-                    &otel::LogsFilter {
-                        trace_id: input.trace_id.as_deref(),
-                        span_id: input.span_id.as_deref(),
-                        severity_min: input.severity_min,
-                        severity_text: input.severity_text.as_deref(),
-                        start_time: input.start_time,
-                        end_time: input.end_time,
-                        service_name: input.service_name.as_deref(),
-                        attributes: input.attributes.as_deref(),
-                        exclude_attributes: input.exclude_attributes.as_deref(),
-                        after: input.after,
-                    },
-                    input.offset,
-                    input.limit,
-                );
+                let page = match self.archived_logs(&storage, &input).await {
+                    Ok(Some(page)) => page,
+                    Ok(None) => {
+                        let page =
+                            storage.get_logs_page(&input.filter(), input.offset, input.limit);
+                        // Memory may have let go of a record just before it was
+                        // read. If it covers the query still, it did then.
+                        match self.archived_logs(&storage, &input).await {
+                            Ok(archived) => archived.unwrap_or(page),
+                            Err(error) => return FunctionResult::Failure(error),
+                        }
+                    }
+                    Err(error) => return FunctionResult::Failure(error),
+                };
                 FunctionResult::Success(LogsListResult {
                     logs: page
                         .logs
@@ -3581,9 +3666,41 @@ impl ObservabilityWorker {
         }
     }
 
+    /// The archive's answer to `input`, when memory may no longer hold all of
+    /// it. `None` leaves it to memory, also when the archive can't be read:
+    /// the answer then reports what memory has evicted.
+    async fn archived_logs(
+        &self,
+        storage: &otel::InMemoryLogStorage,
+        input: &LogsListInput,
+    ) -> Result<Option<otel::LogsPage>, ErrorBody> {
+        let Some(archive) = storage.archive_for(&input.filter()) else {
+            return Ok(None);
+        };
+        // An answer without a `limit` stays as long as it was when memory was
+        // all there is.
+        let unlimited = self
+            .effective_logs_max_count()
+            .unwrap_or(otel::DEFAULT_MEMORY_MAX_LOGS);
+        let limit = input.limit.map_or(unlimited, |limit| {
+            limit.min(unlimited.max(ARCHIVED_LOGS_MAX_LIMIT))
+        });
+        let input = input.clone();
+        let page = run_log_query("logs::list", move || {
+            otel::LogMatcher::new(&input.filter())
+                .map(|matcher| archive.page(&matcher, input.offset.unwrap_or(0), limit))
+                .transpose()
+        })
+        .await?;
+        Ok(page.unwrap_or_else(|error| {
+            tracing::warn!(%error, "stored logs can't be read; answering from memory");
+            None
+        }))
+    }
+
     #[function(
         id = "engine::logs::clear",
-        description = "Drop every stored OTEL log, returning { success: true }. Succeeds as a no-op when log storage was never initialized (logs_enabled false)."
+        description = "Drop every stored OTEL log, in memory and on disk, returning { success: true }. Succeeds as a no-op when log storage was never initialized (logs_enabled false)."
     )]
     pub async fn clear_logs(
         &self,
@@ -3591,7 +3708,22 @@ impl ObservabilityWorker {
     ) -> FunctionResult<LogsClearResult, ErrorBody> {
         match otel::get_log_storage() {
             Some(storage) => {
-                storage.clear();
+                let (last_sequence, archive) = storage.clear_until_now();
+                if let Some(archive) = archive {
+                    // Waits for the writer thread, as traces::clear does.
+                    let cleared =
+                        run_unlimited("logs::clear", move || archive.clear(last_sequence)).await;
+                    match cleared {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => {
+                            return FunctionResult::Failure(ErrorBody::new(
+                                "log_storage_clear_failed",
+                                format!("could not clear durable log storage: {error}"),
+                            ));
+                        }
+                        Err(error) => return FunctionResult::Failure(error),
+                    }
+                }
                 FunctionResult::Success(LogsClearResult {
                     success: true,
                     message: None,
@@ -3703,11 +3835,23 @@ impl ObservabilityWorker {
             disabled_component()
         };
 
-        // Check logs storage
+        // Check logs storage. As with spans below, a degraded archive shows
+        // on the component and overall.
+        let log_storage_status = otel::log_storage_status();
+        let logs_degraded = log_storage_status.archive == "degraded";
         let logs_component = if let Some(storage) = otel::get_log_storage() {
-            healthy_component(serde_json::json!({
+            let details = serde_json::json!({
                 "stored_logs": storage.len(),
-            }))
+                "archive": log_storage_status,
+            });
+            if logs_degraded {
+                serde_json::json!({
+                    "status": "degraded",
+                    "details": details,
+                })
+            } else {
+                healthy_component(details)
+            }
         } else {
             disabled_component()
         };
@@ -3739,7 +3883,7 @@ impl ObservabilityWorker {
             disabled_component()
         };
 
-        let overall_status = if trace_storage_status.archive == "degraded" {
+        let overall_status = if trace_storage_status.archive == "degraded" || logs_degraded {
             "degraded"
         } else {
             "healthy"
@@ -10446,6 +10590,88 @@ mod tests {
             }
             _ => panic!("expected list_traces success"),
         }
+    }
+
+    /// Detaches the log archive even on panic, for the same reason as below.
+    struct LogArchiveTestGuard;
+
+    impl Drop for LogArchiveTestGuard {
+        fn drop(&mut self) {
+            otel::configure_log_storage(None);
+            otel::init_log_storage(Some(128));
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_logs_outlive_the_memory_limit_with_log_storage() {
+        reset_observability_test_state();
+        let directory = tempfile::tempdir().expect("temp log directory");
+        let _guard = LogArchiveTestGuard;
+        let storage_config = config::LogStorageConfig {
+            directory: directory.path().to_string_lossy().into_owned(),
+            ..config::LogStorageConfig::default()
+        };
+        otel::configure_log_storage(Some(storage_config.clone()));
+        let module = make_test_module(Arc::new(Engine::new()));
+        let storage = otel::get_log_storage().expect("log storage");
+        storage.set_max_logs(1);
+        let now = jiff::Timestamp::now().as_nanosecond() as u64;
+        let log = |body: &str, time| make_log(None, None, "INFO", 9, body, "test", now + time);
+        for (time, body) in ["one", "two", "three"].into_iter().enumerate() {
+            storage.store(log(body, time as u64));
+        }
+
+        let list = |limit| {
+            let module = &module;
+            async move {
+                match module
+                    .list_logs(LogsListInput {
+                        limit,
+                        ..Default::default()
+                    })
+                    .await
+                {
+                    FunctionResult::Success(value) => value,
+                    _ => panic!("expected list_logs success"),
+                }
+            }
+        };
+        let all = list(None).await;
+        assert_eq!((all.total, all.logs.len()), (3, 3));
+        assert_eq!(all.logs[0]["body"], "three");
+        assert_eq!(list(Some(1)).await.logs.len(), 1);
+
+        let health = |module: ObservabilityWorker| async move {
+            match module.health_check(HealthCheckInput {}).await {
+                FunctionResult::Success(value) => value,
+                _ => panic!("expected health_check success"),
+            }
+        };
+        let healthy = health(module.clone()).await;
+        assert_eq!(
+            healthy.components.logs["details"]["archive"]["archive"],
+            "healthy"
+        );
+
+        assert!(matches!(
+            module.clear_logs(LogsClearInput {}).await,
+            FunctionResult::Success(_)
+        ));
+        assert_eq!(list(None).await.total, 0);
+
+        // A directory that can't be used leaves logs in memory, and shows.
+        let file = directory.path().join("a file");
+        std::fs::write(&file, "").unwrap();
+        otel::configure_log_storage(Some(config::LogStorageConfig {
+            directory: file.to_string_lossy().into_owned(),
+            ..storage_config
+        }));
+        storage.store(log("still here", 4));
+        assert_eq!(list(None).await.total, 1);
+        let degraded = health(module.clone()).await;
+        assert_eq!(degraded.status, "degraded");
+        assert_eq!(degraded.components.logs["status"], "degraded");
     }
 
     /// Detaches the test archive even on panic so `#[serial]` neighbors never
