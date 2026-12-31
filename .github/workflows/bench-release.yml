@@ -42,7 +42,7 @@ jobs:
     # Two builds and two runs take about 1h30; confirming many slower benchmarks can add as much.
     timeout-minutes: 300
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || '' }}
           fetch-depth: 0
@@ -219,7 +219,7 @@ jobs:
 
       - name: Upload raw criterion data
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: criterion-data-${{ steps.meta.outputs.version }}
           path: |
@@ -272,7 +272,7 @@ jobs:
       - name: Post to Slack
         if: always()
         continue-on-error: true
-        uses: slackapi/slack-github-action@v2.0.0
+        uses: slackapi/slack-github-action@v4.1.0
         with:
           method: chat.postMessage
           token: ${{ secrets.SLACK_BOT_TOKEN }}
