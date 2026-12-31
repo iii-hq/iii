@@ -360,8 +360,13 @@ def _records_payloads(
 
 
 def _error_type(error: BaseException) -> str:
-    """The ``exception.type`` a span records for ``error``, as
-    ``Span.record_exception`` names it."""
+    """The ``exception.type`` a function with ``trace_error_details=False``
+    records for ``error``: its code when it carries one, else its class as
+    ``Span.record_exception`` names it. Only the SDK's own errors have a code
+    here: the ``code`` of another (``SystemExit``) can hold any text."""
+    if isinstance(error, (InvocationError, ObserveRejection, RegistrationRejectedError)):
+        if isinstance(error.code, str) and error.code:
+            return error.code
     cls = type(error)
     return cls.__qualname__ if cls.__module__ == "builtins" else f"{cls.__module__}.{cls.__qualname__}"
 
@@ -2192,7 +2197,8 @@ class III:
         if error is not None and not isinstance(error, websockets.ConnectionClosed):
             if isinstance(error, _TraceContextError) and error.__cause__ is not None:
                 error = error.__cause__
-            log.error("Error in background task: %s", error if details else _error_type(error))
+            # A local call's error wraps the handler's: the type to name is the handler's.
+            log.error("Error in background task: %s", error if details else _error_type(error.__cause__ or error))
 
     async def _on_sdk_loop(self, coro: Coroutine[Any, Any, TResult]) -> TResult:
         """Awaits a coroutine that must run on the SDK loop from any loop; the
@@ -3005,10 +3011,12 @@ class III:
                 on the function's own ``execute`` span, for a function whose
                 errors can quote a person's own data. That span still
                 ends with an error status, but without a description, and its
-                ``exception`` event carries the ``exception.type`` without the
-                message and the stacktrace. The error is also left out of the
+                ``exception`` event carries the ``exception.type`` (the
+                error's code when it carries one, as an ``InvocationError``
+                does, else its class) without the message and the
+                stacktrace. The error is also left out of the
                 ``iii.invocation.output`` event of the failed call, and of
-                what the SDK logs of the failure: the log names the error's
+                what the SDK logs of the failure: the log names that same
                 type. Default ``True``. The caller gets the whole error either
                 way, and records it under its own settings, as does an
                 observer that captures it. The input and output are

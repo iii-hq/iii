@@ -7,6 +7,7 @@
 mod common;
 
 use std::fmt;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use opentelemetry::trace::Status;
@@ -126,6 +127,12 @@ async fn a_function_keeps_its_errors_out_of_the_traces() {
     host(&iii, &mock, "ted::on", fails().trace_error_details(true)).await;
     host(&iii, &mock, "ted::off", off(fails())).await;
     host(&iii, &mock, "ted::off-code", off(fails_with_a_code())).await;
+    let aborted = RegisterFunction::new(|_: Value| {
+        Err::<Value, _>(Error::StreamAborted {
+            reason: format!("bad {SECRET}"),
+        })
+    });
+    host(&iii, &mock, "ted::off-stream", off(aborted)).await;
     // the deserialization error quotes the input, which `trace_payloads`
     // keeps off the span: a routed call's input is read by the handler alone
     let typed = RegisterFunction::new(|_: Typed| Ok::<_, Error>(json!({})));
@@ -165,6 +172,7 @@ async fn a_function_keeps_its_errors_out_of_the_traces() {
         ("ted::on", "invocation_failed", "InvocationError"),
         ("ted::off", "invocation_failed", "InvocationError"),
         ("ted::off-code", "BAD_INPUT", "BAD_INPUT"),
+        ("ted::off-stream", "STREAM_ABORTED", "STREAM_ABORTED"),
         ("ted::off-typed", "invocation_failed", "InvocationError"),
         ("ted::off-panics", "invocation_failed", "InvocationError"),
         ("ted::off-macro", "invocation_failed", "InvocationError"),
@@ -229,6 +237,65 @@ async fn a_function_keeps_its_errors_out_of_the_traces() {
             assert!(!format!("{span:?}").contains(SECRET), "{id}: {span:?}");
             // the payloads stay `trace_payloads`' to decide
             assert_eq!(output.is_some(), id != "ted::off-typed", "{id}");
+        }
+    }
+
+    // the shared vectors every SDK runs (`sdk/fixtures/trace`)
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../fixtures/trace/error-details.json");
+    let text = std::fs::read_to_string(&path).expect("read the shared vectors");
+    let vectors: Value = serde_json::from_str(&text).expect("parse the shared vectors");
+    let cases = vectors["cases"].as_array().expect("cases");
+    assert!(cases.len() >= 3, "{} cases", cases.len());
+    for (n, case) in cases.iter().enumerate() {
+        let (note, expect) = (&case["note"], &case["expect"]);
+        let id = format!("ted::vector-{n}");
+        let error = case["error"].clone();
+        let coded = RegisterFunction::new(move |_: Value| {
+            Err::<Value, _>(Error::Remote {
+                code: error["code"].as_str().expect("a code").into(),
+                message: error["message"].as_str().expect("a message").into(),
+                stacktrace: None,
+                details: None,
+            })
+        });
+        host(&iii, &mock, &id, off(coded)).await;
+        let invocation_id = format!("33333333-0000-4000-8000-{n:012}");
+        let answer = call_routed(&mock, &invocation_id, &id, json!({})).await;
+        let answer =
+            json!({ "code": answer["error"]["code"], "message": answer["error"]["message"] });
+        assert_eq!(answer, expect["caller"], "{note}");
+        let error = iii.call(CallRequest::new(&id, json!({}))).await;
+        let error = error.unwrap_err().invocation_error().expect("the error");
+        let error = json!({ "code": error.code, "message": error.message });
+        assert_eq!(error, expect["caller"], "{note}");
+
+        let spans = spans_of(&id);
+        assert_eq!(spans.len(), 2, "{note}");
+        for span in &spans {
+            let (failed, description) = match &span.status {
+                Status::Error { description } => (true, description.as_ref()),
+                _ => (false, ""),
+            };
+            let status = json!({ "error": failed, "description": description });
+            assert_eq!(status, expect["status"], "{note}");
+            let recorded: serde_json::Map<String, Value> = exception(span)
+                .into_iter()
+                .map(|(key, value)| (key, value.into()))
+                .collect();
+            assert_eq!(Value::Object(recorded), expect["exception"], "{note}");
+            let output = span
+                .events
+                .iter()
+                .find(|event| event.name == "iii.invocation.output")
+                .expect("an output event");
+            let field = |key: &str| -> Value {
+                let kv = output.attributes.iter().find(|kv| kv.key.as_str() == key);
+                serde_json::from_str(&kv.expect(key).value.to_string()).expect("JSON")
+            };
+            let output =
+                json!({ "json": field("iii.payload.json"), "ok": field("iii.payload.ok") });
+            assert_eq!(output, expect["output"], "{note}");
         }
     }
 

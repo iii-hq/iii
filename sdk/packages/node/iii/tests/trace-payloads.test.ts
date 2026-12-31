@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { runInNewContext } from 'node:vm'
 import { context, propagation, SpanStatusCode, type TextMapPropagator, type Tracer, trace } from '@opentelemetry/api'
 import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks'
@@ -474,6 +476,19 @@ describe('the value of tracePayloads', () => {
   })
 })
 
+/** Shared vectors every SDK runs (`sdk/fixtures/trace`). */
+const ERROR_VECTORS = resolve(__dirname, '../../../../fixtures/trace/error-details.json')
+type ErrorCase = {
+  note: string
+  error: { code: string; message: string }
+  expect: {
+    status: { error: boolean; description: string }
+    exception: Record<string, string>
+    output: { json: unknown; ok: boolean }
+    caller: { code: string; message: string }
+  }
+}
+
 describe('traceErrorDetails', () => {
   /** What only the errors of the handlers say. */
   const SECRET = 'hunter2'
@@ -542,6 +557,34 @@ describe('traceErrorDetails', () => {
     }
   })
 
+  it('records what the shared vectors say with `false`, routed or local', async () => {
+    const { cases } = JSON.parse(readFileSync(ERROR_VECTORS, 'utf8')) as { cases: ErrorCase[] }
+    expect(cases.length).toBeGreaterThanOrEqual(3)
+    worker()
+    for (const [n, { note, error, expect: want }] of cases.entries()) {
+      const id = `ted::vector-${n}`
+      await host(id, { traceErrorDetails: false }, throws(new InvocationError(error)))
+      expect((await routed(id, {})).error, note).toMatchObject(want.caller)
+      const { code, message } = want.caller
+      await expect(local(id, {}), note).rejects.toMatchObject({ code, message: `${code}: ${message}` })
+
+      const spans = spansOf(id)
+      expect(spans, note).toHaveLength(2)
+      for (const span of spans) {
+        expect(span.status.code === SpanStatusCode.ERROR, note).toBe(want.status.error)
+        expect(span.status.message ?? '', note).toBe(want.status.description)
+        const exceptions = span.events.filter((event) => event.name === 'exception')
+        expect(
+          exceptions.map((event) => event.attributes),
+          note,
+        ).toEqual([want.exception])
+        const output = eventOf(span, 'iii.invocation.output')?.attributes
+        expect(JSON.parse(String(output?.['iii.payload.json'])), note).toEqual(want.output.json)
+        expect(output?.['iii.payload.ok'], note).toBe(want.output.ok)
+      }
+    }
+  })
+
   it('names an error whose fields cannot be read `Error`', () => {
     const unreadable = (): never => {
       throw new Error('unreadable')
@@ -587,8 +630,10 @@ describe('traceErrorDetails', () => {
     for (const options of wrong) {
       expect(() => client.registerFunction('ted::wrong', echo, options)).toThrow(refused)
     }
-    await settle()
-    expect(socket.framesOf('registerfunction')).toEqual([])
+    // Frames leave in order: the one after them is the only one.
+    client.registerFunction('ted::right', echo)
+    await vi.waitFor(() => expect(socket.framesOf('registerfunction')).not.toEqual([]))
+    expect(socket.framesOf('registerfunction').map((frame) => frame.id)).toEqual(['ted::right'])
   })
 
   it('applies to the local calls of an observed function, and its observers still get the error', async () => {
@@ -630,12 +675,12 @@ describe('traceErrorDetails', () => {
       await host('ted::void', options, throws(new TypeError(`bad ${SECRET}`)))
       socket.deliver(invokeFunction('ted::void', {}, { invocation_id: undefined }))
       await (sdk as IIIClient).call({ function_id: 'ted::void', payload: {}, action: { type: 'void' } })
-      await settle()
-
-      const lines = logged.mock.calls.map((args) => args.map(String).join(' '))
-      const failures = lines.filter((line) => line.includes('Error invoking function ted::void'))
-      expect(failures).toHaveLength(2)
-      for (const line of failures) expect(line.includes(SECRET)).toBe(quoted)
+      const failures = () => {
+        const lines = logged.mock.calls.map((args) => args.map(String).join(' '))
+        return lines.filter((line) => line.includes('Error invoking function ted::void'))
+      }
+      await vi.waitFor(() => expect(failures()).toHaveLength(2))
+      for (const line of failures()) expect(line.includes(SECRET)).toBe(quoted)
     } finally {
       logged.mockRestore()
     }

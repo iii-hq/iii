@@ -1,0 +1,35 @@
+{
+  "description": "What a function records of a failed call on its own `execute` span when its errors are kept out of its trace: that it failed, and the error's code. The caller still gets the whole error. See README.md. Each case's message quotes text that a person typed, which the span must not hold.",
+  "cases": [
+    {
+      "note": "the code is the type, and the message that quotes a login code stays off the span",
+      "error": { "code": "INVALID_LOGIN_CODE", "message": "481516 is not the code we sent to ana@example.com" },
+      "expect": {
+        "status": { "error": true, "description": "" },
+        "exception": { "exception.type": "INVALID_LOGIN_CODE" },
+        "output": { "json": { "error": "" }, "ok": false },
+        "caller": { "code": "INVALID_LOGIN_CODE", "message": "481516 is not the code we sent to ana@example.com" }
+      }
+    },
+    {
+      "note": "a code in another form is recorded as it is written",
+      "error": { "code": "login::wrong-password", "message": "wrong password: \"correct horse\"\nbattery staple" },
+      "expect": {
+        "status": { "error": true, "description": "" },
+        "exception": { "exception.type": "login::wrong-password" },
+        "output": { "json": { "error": "" }, "ok": false },
+        "caller": { "code": "login::wrong-password", "message": "wrong password: \"correct horse\"\nbattery staple" }
+      }
+    },
+    {
+      "note": "a handler that gives its error the SDK's general code: still the code, not the error's type",
+      "error": { "code": "invocation_failed", "message": "no account for ana@example.com" },
+      "expect": {
+        "status": { "error": true, "description": "" },
+        "exception": { "exception.type": "invocation_failed" },
+        "output": { "json": { "error": "" }, "ok": false },
+        "caller": { "code": "invocation_failed", "message": "no account for ana@example.com" }
+      }
+    }
+  ]
+}

@@ -318,15 +318,24 @@ pub(crate) async fn execute(
                         std::backtrace::Backtrace::force_capture().to_string(),
                     ),
                 };
-                let mut exception = vec![KeyValue::new("exception.type", exc_type)];
                 if trace_error_details {
                     span.set_status(Status::error(exc_message.clone()));
-                    exception.push(KeyValue::new("exception.message", exc_message));
-                    exception.push(KeyValue::new("exception.stacktrace", trace));
+                    span.add_event(
+                        "exception",
+                        vec![
+                            KeyValue::new("exception.type", exc_type),
+                            KeyValue::new("exception.message", exc_message),
+                            KeyValue::new("exception.stacktrace", trace),
+                        ],
+                    );
                 } else {
+                    // With no message to tell a stream error or a timeout by,
+                    // the type is its code, as a `Remote`'s is.
+                    let code = err.code().filter(|code| !code.is_empty());
+                    let exc_type = code.unwrap_or("InvocationError").to_string();
                     span.set_status(Status::error(""));
+                    span.add_event("exception", vec![KeyValue::new("exception.type", exc_type)]);
                 }
-                span.add_event("exception", exception);
             }
         }
     }

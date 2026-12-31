@@ -206,7 +206,7 @@ func (c *Client) startInvocationSpan(ctx context.Context, fn registeredFunction,
 		if err != nil {
 			attrs := exceptionAttributes(err)
 			if fn.omitErrorDetails {
-				attrs = attrs[:1] // exception.type
+				attrs = []attribute.KeyValue{attribute.String("exception.type", errorType(err))}
 			}
 			span.SetStatus(codes.Error, message)
 			span.AddEvent("exception", trace.WithAttributes(attrs...))
@@ -241,9 +241,30 @@ func invocationErrorMessage(err error) string {
 	return err.Error()
 }
 
+// errorType is the exception.type recorded for err by a function that omits error
+// details: the code of an SDK error that carries one, else the error's Go type.
+func errorType(err error) string {
+	var code string
+	var invocation *InvocationError
+	var observe *ObserveRejectionError
+	var registration *RegistrationRejectedError
+	switch {
+	case errors.As(err, &invocation):
+		code = invocation.Code
+	case errors.As(err, &observe):
+		code = observe.Code
+	case errors.As(err, &registration):
+		code = registration.Code
+	}
+	if code == "" {
+		return fmt.Sprintf("%T", err)
+	}
+	return code
+}
+
 // exceptionAttributes are the OpenTelemetry exception event attributes for err (Node
 // span.recordException; like the Rust SDK an *InvocationError reports its code as the
-// type and carries its stacktrace). The exception.type comes first.
+// type and carries its stacktrace).
 func exceptionAttributes(err error) []attribute.KeyValue {
 	var ie *InvocationError
 	if errors.As(err, &ie) {

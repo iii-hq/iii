@@ -447,8 +447,9 @@ def fn(
             per call: it gets the payload as it arrived, before the model of
             the handler's first parameter.
         trace_error_details: ``False``: a failed call leaves only its error's
-            type, and none of its text, on the function's ``execute`` span and
-            in what the SDK logs of the failure.
+            type (its code when it carries one, else its class), and none of
+            its text, on the function's ``execute`` span and in what the SDK
+            logs of the failure.
 
     Returns:
         The handler as it is (``@fn``), or a decorator that returns it

@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -364,6 +367,104 @@ type level string
 func (l *level) UnmarshalText(text []byte) error { return fmt.Errorf("unknown level %q", text) }
 
 // A function that Fn defines takes the option, as it was when Fn got it.
+// errorVectorsPath is sdk/fixtures/trace/error-details.json, relative to this package:
+// the vectors every SDK runs.
+var errorVectorsPath = filepath.Join("..", "..", "..", "fixtures", "trace", "error-details.json")
+
+func TestTraceErrorDetailsVectors(t *testing.T) {
+	raw, err := os.ReadFile(errorVectorsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type coded struct{ Code, Message string }
+	var vectors struct {
+		Cases []struct {
+			Note   string
+			Error  coded
+			Expect struct {
+				Status struct {
+					Error       bool
+					Description string
+				}
+				Exception map[string]any
+				Output    struct {
+					JSON any
+					OK   bool
+				}
+				Caller coded
+			}
+		}
+	}
+	if err := json.Unmarshal(raw, &vectors); err != nil {
+		t.Fatal(err)
+	}
+	if len(vectors.Cases) < 3 {
+		t.Fatalf("found %d cases in %s, expected the full set", len(vectors.Cases), errorVectorsPath)
+	}
+	fe, e, c := tracedEngine(t)
+	for n, tc := range vectors.Cases {
+		t.Run(tc.Note, func(t *testing.T) {
+			id, want := fmt.Sprintf("ted::vector-%d", n), tc.Expect
+			registerLocal(t, c, id, func(context.Context, json.RawMessage) (any, error) {
+				return nil, &InvocationError{Code: tc.Error.Code, Message: tc.Error.Message}
+			}, RegisterFunctionOptions{TraceErrorDetails: new(false)})
+			res := routed(t, fe, id, `{}`, "")
+			if res.Error == nil || (coded{res.Error.Code, res.Error.Message}) != want.Caller {
+				t.Errorf("answered %+v, want %+v", res.Error, want.Caller)
+			}
+			_, err := c.Call(context.Background(), CallRequest{FunctionID: id, Payload: json.RawMessage(`{}`)})
+			var ie *InvocationError
+			if !errors.As(err, &ie) || (coded{ie.Code, ie.Message}) != want.Caller {
+				t.Errorf("failed with %v, want %+v", err, want.Caller)
+			}
+
+			waitPayloads(t, e.oc, id, 2)
+			for _, span := range spansNamed(e.oc, "execute "+id) {
+				if (span.Status.Code == 2) != want.Status.Error || span.Status.Message != want.Status.Description {
+					t.Errorf("status %+v, want %+v", span.Status, want.Status)
+				}
+				var exceptions []map[string]any
+				for _, event := range span.Events {
+					if event.Name == "exception" {
+						attrs := map[string]any{}
+						for _, kv := range event.Attributes {
+							attrs[kv.Key] = attr(event.Attributes, kv.Key)
+						}
+						exceptions = append(exceptions, attrs)
+					}
+				}
+				if !reflect.DeepEqual(exceptions, []map[string]any{want.Exception}) {
+					t.Errorf("exception events %v, want one of %v", exceptions, want.Exception)
+				}
+				out, _ := spanEvent(span, "iii.invocation.output")
+				text, _ := attr(out, "iii.payload.json").(string)
+				var output any
+				if err := json.Unmarshal([]byte(text), &output); err != nil || !reflect.DeepEqual(output, want.Output.JSON) {
+					t.Errorf("output %q, want %v", text, want.Output.JSON)
+				}
+				if attr(out, "iii.payload.ok") != want.Output.OK {
+					t.Errorf("iii.payload.ok %v, want %v", attr(out, "iii.payload.ok"), want.Output.OK)
+				}
+			}
+		})
+	}
+}
+
+func TestErrorTypeIsTheCodeOfAnErrorThatCarriesOne(t *testing.T) {
+	for want, err := range map[string]error{
+		"E_BAD":                     fmt.Errorf("wrapped: %w", &InvocationError{Code: "E_BAD"}),
+		CodeStreamAborted:           streamError(CodeStreamAborted, "gone"),
+		"ROUTE_CONFLICT":            ObserveRejection("ROUTE_CONFLICT", "taken"),
+		"WORKER_NAMESPACE_CONFLICT": &RegistrationRejectedError{Code: "WORKER_NAMESPACE_CONFLICT"},
+		"*iii.InvocationError":      &InvocationError{Message: "no code"},
+		"*errors.errorString":       errors.New("plain"),
+	} {
+		if got := errorType(err); got != want {
+			t.Errorf("errorType(%v) = %q, want %q", err, got, want)
+		}
+	}
+}
+
 func TestFnTakesTheTraceErrorDetailsOption(t *testing.T) {
 	isolateFns(t, "")
 	keep := false

@@ -11,6 +11,7 @@ import gc
 import json
 import logging
 from collections.abc import Callable, Iterator
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -32,9 +33,9 @@ from pydantic import BaseModel
 
 import iii._fn as fn_module
 import iii.invocation_context as invocation_context
-from iii import CallAction, InvocationError, fn
+from iii import CallAction, InvocationError, ObserveRejection, fn
 from iii._interface import INTERFACE_ENV
-from iii.iii import III, _records_payloads
+from iii.iii import III, _error_type, _records_payloads
 from iii.iii_types import HttpInvocationConfig
 
 #: A caller's trace that is not sampled (flags ``00``).
@@ -581,6 +582,9 @@ def test_a_predicate_runs_inside_the_invocation_scope(
 
 # ── error details ────────────────────────────────────────────────────────
 
+#: Shared vectors every SDK runs (sdk/fixtures/trace).
+ERROR_VECTORS = Path(__file__).resolve().parents[4] / "fixtures" / "trace" / "error-details.json"
+
 #: What only the errors of the handlers say.
 SECRET = "hunter2"
 VOID = {"type": "void"}
@@ -652,7 +656,7 @@ def test_a_failed_call_records_its_errors_message_and_stacktrace(
     [
         (fails, "ValueError"),
         (async_fails, "ValueError"),
-        (fails_with_a_code, "iii.errors.InvocationError"),
+        (fails_with_a_code, "BAD_INPUT"),
         (exits, None),
     ],
 )
@@ -683,6 +687,43 @@ def test_false_records_only_the_type_of_a_failed_calls_error(
         [output] = attributes_of(span, "iii.invocation.output")
         assert output["iii.payload.ok"] is False
     assert SECRET not in caplog.text
+
+
+def test_false_records_what_the_shared_vectors_say(
+    engine: FakeEngine, connect: Any, spans: InMemorySpanExporter
+) -> None:
+    cases = json.loads(ERROR_VECTORS.read_text(encoding="utf-8"))["cases"]
+    assert len(cases) >= 3, ERROR_VECTORS
+    client = connect(engine)
+    for n, case in enumerate(cases):
+        note, error, expect = case["note"], case["error"], case["expect"]
+        function_id = f"ted::vector-{n}"
+
+        def handler(data: Any, error: dict[str, str] = error) -> Any:
+            raise InvocationError(**error)
+
+        host(client, engine, function_id, handler, trace_error_details=False)
+        answer = call_routed(engine, function_id, {}, f"vector-{n}")["error"]
+        with pytest.raises(InvocationError) as raised:
+            call_local(client, function_id, {})
+        assert {"code": answer["code"], "message": answer["message"]} == expect["caller"], note
+        assert {"code": raised.value.code, "message": raised.value.message} == expect["caller"], note
+
+        recorded = spans_of(spans, function_id)
+        assert len(recorded) == 2, note
+        for span in recorded:
+            assert (span.status.status_code == trace.StatusCode.ERROR) is expect["status"]["error"], note
+            assert (span.status.description or "") == expect["status"]["description"], note
+            assert attributes_of(span, "exception") == [expect["exception"]], note
+            [output] = attributes_of(span, "iii.invocation.output")
+            assert json.loads(output["iii.payload.json"]) == expect["output"]["json"], note
+            assert output["iii.payload.ok"] is expect["output"]["ok"], note
+
+
+def test_false_names_a_code_only_an_sdk_error_carries() -> None:
+    assert _error_type(ObserveRejection("ROUTE_CONFLICT", SECRET)) == "ROUTE_CONFLICT"
+    assert _error_type(InvocationError(code="", message=SECRET)) == "iii.errors.InvocationError"
+    assert _error_type(SystemExit(SECRET)) == "SystemExit"  # its `code` is the text
 
 
 def test_false_leaves_a_call_that_succeeds_alone_and_stays_off_the_wire(
@@ -757,26 +798,36 @@ def test_false_keeps_an_error_out_of_the_log_once_the_caller_left(
     engine: FakeEngine, connect: Any, spans: InMemorySpanExporter, caplog: pytest.LogCaptureFixture
 ) -> None:
     client = connect(engine)
+    started, callers_left = asyncio.Event(), asyncio.Event()
 
     async def fails_late(data: Any) -> Any:
-        await asyncio.sleep(0.05)
+        started.set()
+        await callers_left.wait()
         raise ValueError(f"bad {SECRET}")
 
     host(client, engine, "ted::late", fails_late, trace_error_details=False)
 
+    def logged() -> list[str]:
+        lines = [record.getMessage() for record in caplog.records]
+        return [line for line in lines if line.startswith("Error in background task")]
+
     async def leave() -> None:
         with pytest.raises(InvocationError, match="timed out"):
             await client.call_async({"function_id": "ted::late", "payload": {}, "timeout_ms": 5})
+        await started.wait()
+        started.clear()
         cancelled = asyncio.ensure_future(client.call_async({"function_id": "ted::late", "payload": {}}))
-        await asyncio.sleep(0.01)
+        await started.wait()
         cancelled.cancel()
-        while len(spans_of(spans, "ted::late")) < 2:
-            await asyncio.sleep(0.01)
-        await asyncio.sleep(0.01)
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled
+        callers_left.set()
+        while len(spans_of(spans, "ted::late")) < 2 or len(logged()) < 2:
+            await asyncio.sleep(0.001)
 
-    asyncio.run(leave())
+    asyncio.run(asyncio.wait_for(leave(), timeout=10))
     gc.collect()  # asyncio logs a failure nobody read when its task is freed
-    assert caplog.text.count("Error in background task: iii.errors.InvocationError") == 2, caplog.text
+    assert logged() == ["Error in background task: ValueError"] * 2
     assert SECRET not in caplog.text
 
 

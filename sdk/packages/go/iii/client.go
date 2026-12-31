@@ -345,10 +345,11 @@ type RegisterFunctionOptions struct {
 	// TraceErrorDetails false leaves no error text of a failed call on the function's own
 	// "execute" span, for a function whose errors can quote a person's own data. That
 	// span still ends with an error status, but without a description, and its exception
-	// event carries the exception.type (the code of an [*InvocationError], else the
-	// error's Go type) without the message and the stacktrace. The error is also left
-	// out of the iii.invocation.output event of the failed call, and of what the SDK
-	// logs when a call nobody waits for fails. nil means true.
+	// event carries the exception.type (the error's code when it carries one, as an
+	// [*InvocationError] does, else its Go type) without the message and the
+	// stacktrace. The error is also left out of the iii.invocation.output event of the
+	// failed call, and of what the SDK logs when a call nobody waits for fails. nil
+	// means true.
 	//
 	// The caller gets the whole error either way, and records it under its own
 	// settings, as does an observer that captures it. The input and output are

@@ -87,10 +87,10 @@ message, which can quote the input, is still recorded.
 
 `trace_error_details=False` keeps that error text out too. The span of a failed
 call still ends with an error status and an `exception` event with the
-`exception.type`, but without the message and the stacktrace, and what the SDK
-logs of the failure names only the error's type. The caller gets the whole
-error, and records it under its own settings, as does an observer that captures
-it:
+`exception.type` (the error's code when it carries one, as an `InvocationError`
+does, else its class), but without the message and the stacktrace, and what the
+SDK logs of the failure names only that type. The caller gets the whole error,
+and records it under its own settings, as does an observer that captures it:
 
 ```python
 iii.register_function(

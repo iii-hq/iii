@@ -2530,8 +2530,9 @@ impl RegisterFunction {
     /// `execute` span, for a function whose errors can quote a person's own
     /// data. That span still ends with an error status, but without a
     /// description, and its `exception` event carries the `exception.type`
-    /// (the code of an [`Error::Remote`]) without the message and the
-    /// stacktrace. The error is also left out of the
+    /// (the error's [`code`](Error::code) when it has one, as an
+    /// [`Error::Remote`] does, else `InvocationError`) without the message
+    /// and the stacktrace. The error is also left out of the
     /// `iii.invocation.output` event of the failed call, and of the warning
     /// the SDK logs when a call nobody waits for fails. Default `true`.
     ///

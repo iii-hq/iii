@@ -109,10 +109,11 @@ type: "reference"
   ```
 
   The span of a failed call still ends with an error status and still has its `exception` event, which
-  then carries only the `exception.type`: no message, no stack trace. What the SDK logs of the failure
-  leaves the text out too, and the caller gets the whole error, as before. The option is
-  `trace_error_details` in Python and Rust, and `TraceErrorDetails` in Go. It covers the function's own
-  span only: a caller that fails with the same error records it under its own settings.
+  then carries only the `exception.type` (the error's code when it carries one, else the name of its
+  type): no message, no stack trace. What the SDK logs of the failure leaves the text out too, and the
+  caller gets the whole error, as before. The option is `trace_error_details` in Python and Rust, and
+  `TraceErrorDetails` in Go. It covers the function's own span only: a caller that fails with the same
+  error records it under its own settings.
 </Update>
 
 <Update label="0.28.2" description="December 28, 2026">
