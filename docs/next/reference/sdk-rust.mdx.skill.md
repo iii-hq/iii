@@ -2037,7 +2037,7 @@ iii's delivery selected for it.
 #### ObserverAgent
 
 The agent behind an observer, as the observing worker (the one that runs
-the agent) declares it; the engine relays it unchanged.
+the agent) declares it; the engine relays it.
 `ObserverAgent::default()` says that there is one, without naming it.
 
 | Name | Type | Required | Description |

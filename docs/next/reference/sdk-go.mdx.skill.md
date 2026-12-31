@@ -3151,7 +3151,7 @@ ObserverAddedMessage attaches one observer to a function this connection hosts.
 
 #### ObserverAgent
 
-ObserverAgent is the agent behind an observer, as the observing worker (the one that runs the agent) declares it; the engine relays it unchanged.
+ObserverAgent is the agent behind an observer, as the observing worker (the one that runs the agent) declares it; the engine relays it.
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |

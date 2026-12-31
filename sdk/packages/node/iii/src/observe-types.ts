@@ -33,7 +33,7 @@ export interface ObservingWorker {
 
 /**
  * The agent behind an observer, as the observing worker (the one that runs
- * the agent) declares it; the engine relays it unchanged. `{}` says that
+ * the agent) declares it; the engine relays it. `{}` says that
  * there is one, without naming it.
  */
 export interface ObserverAgent {

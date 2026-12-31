@@ -56,7 +56,7 @@ class ObservingWorker(_ObservingWorkerRequired, total=False):
 
 class ObserverAgent(TypedDict, total=False):
     """The agent behind an observer, as the observing worker (the one that
-    runs the agent) declares it; the engine relays it unchanged. ``{}`` says
+    runs the agent) declares it; the engine relays it. ``{}`` says
     that there is one, without naming it.
 
     Attributes:

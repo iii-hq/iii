@@ -106,7 +106,7 @@ type ObservingWorker struct {
 }
 
 // ObserverAgent is the agent behind an observer, as the observing worker (the one that
-// runs the agent) declares it; the engine relays it unchanged.
+// runs the agent) declares it; the engine relays it.
 type ObserverAgent struct {
 	// ID is the observing worker's own id for the agent (a session id, for example), at
 	// most 128 bytes. "" says that there is an agent, without naming it.

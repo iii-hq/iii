@@ -831,7 +831,6 @@ impl ObserverRegistry {
             });
         }
 
-        self.name_observers(worker.id, std::slice::from_ref(&observer));
         engine.record_observer(worker, &observer);
         self.catch_up(&observer);
         // A sealed observer: an adapter that registered between the checks above and the
@@ -1071,6 +1070,9 @@ impl ObserverRegistry {
         let Some(unqueued) = published else {
             return false;
         };
+        // A registration handled since the observer was made did not find it
+        // in the index: named here, before its function's host hears of it.
+        self.name_observers(connection, std::slice::from_ref(observer));
         if let Some(event) = unqueued {
             event.evaluate();
         }
