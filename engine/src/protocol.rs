@@ -909,8 +909,8 @@ pub struct ObservingWorker {
     /// an observer the engine owns. The worker that takes an observer over
     /// from the one it replaces is not announced, so the id can go stale.
     pub worker_id: String,
-    /// The name the observing worker declared for itself: unique among the
-    /// live workers of its namespace, no proof of who it is.
+    /// The name the observing worker declared for itself, no proof of who it
+    /// is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_name: Option<String>,
     pub namespace: String,

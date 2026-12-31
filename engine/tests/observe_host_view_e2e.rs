@@ -10,8 +10,9 @@
 mod observe_support;
 
 use iii::observer::ObserversConfig;
-use observe_support::{Client, TestEngine, connect_with, eventually, spawn_engine};
+use observe_support::{Client, Setup, TestEngine, connect_with, eventually, spawn, spawn_engine};
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 /// A host built on a new SDK: it reads `fires_on`.
 const CAPTURE_HOST: &[&str] = &[
@@ -380,31 +381,97 @@ async fn a_replay_with_another_agent_is_a_conflict() {
     }
 }
 
+/// The worker `harness` observes `orders::create` as `obs`, for an agent, and
+/// leaves once the observer is active: the view `orders` had of it, and what
+/// `harness` presents to come back.
+async fn observed_then_left(t: &TestEngine, orders: &mut Client) -> (Value, (Uuid, String)) {
+    let mut harness = sink(t, "harness").await;
+    harness
+        .observe(observe_orders("obs", json!({ "id": "session-1" })))
+        .await;
+    let first = added(orders, "obs").await;
+    ack(orders, "orders::create", "obs", &first["revision"]).await;
+    harness.state_becomes("obs", "active").await;
+    let previous = (harness.worker_id, harness.reattach_token.clone());
+    harness.disconnect().await;
+    orders
+        .expect("observerremoved", |f| f["type"] == "observerremoved")
+        .await;
+    (first["observer"].clone(), previous)
+}
+
 /// An observer whose worker comes back is announced again with that worker's
 /// new connection id, and with the agent it had.
 #[tokio::test]
 async fn a_reattach_announces_the_new_worker_id_and_the_same_agent() {
     let t = spawn_engine(ObserversConfig::default()).await;
     let (mut orders, _) = orders_host(&t, "orders", CAPTURE_HOST).await;
-    let mut harness = sink(&t, "harness").await;
-    let observe = observe_orders("obs", json!({ "id": "session-1" }));
-    harness.observe(observe.clone()).await;
-    let first = added(&mut orders, "obs").await;
-    ack(&mut orders, "orders::create", "obs", &first["revision"]).await;
-    harness.state_becomes("obs", "active").await;
-
-    let previous = (harness.worker_id, harness.reattach_token.clone());
-    harness.disconnect().await;
-    orders
-        .expect("observerremoved", |f| f["type"] == "observerremoved")
-        .await;
+    let (first, previous) = observed_then_left(&t, &mut orders).await;
     let mut back = Client::connect_with(t.port, "harness", true, Some(previous.clone())).await;
     back.register_function("sink::orders").await;
     let again = added(&mut orders, "obs").await;
-    let mut expected = first["observer"].clone();
+    let mut expected = first;
     expected["worker"]["worker_id"] = json!(back.worker_id);
     assert_ne!(previous.0, back.worker_id);
     assert_eq!(again["observer"], expected);
+}
+
+/// A worker that comes back under another name, and in another namespace, is
+/// announced as the worker it is now: another live worker may hold the pair it
+/// left.
+#[tokio::test]
+async fn a_reattach_under_another_name_announces_that_name() {
+    let t = spawn_engine(ObserversConfig::default()).await;
+    let (mut orders, _) = orders_host(&t, "orders", CAPTURE_HOST).await;
+    let (_, previous) = observed_then_left(&t, &mut orders).await;
+    // The target stays in `default`, which the worker leaves.
+    orders.register_function("sink::orders").await;
+    let mut back = Client::open(t.port, "renamed").await;
+    back.send(json!({
+        "type": "reattach",
+        "previous_worker_id": previous.0.to_string(),
+        "reattach_token": previous.1,
+    }))
+    .await;
+    back.send(json!({
+        "type": "invokefunction", "function_id": "engine::workers::register",
+        "data": { "runtime": "test", "name": "renamed", "namespace": "batch", "features": CAPTURE_HOST },
+        "action": { "type": "void" },
+    }))
+    .await;
+    let again = added(&mut orders, "obs").await;
+    let worker =
+        json!({ "worker_id": back.worker_id, "worker_name": "renamed", "namespace": "batch" });
+    assert_eq!(again["observer"]["worker"], worker, "{again}");
+    let one = info(&mut back, "engine::observers::get", json!({ "id": "obs" })).await;
+    assert_eq!(one["worker"], worker, "{one}");
+}
+
+/// A worker that comes back and declares no name before the grace timer fixes
+/// its namespace is announced under the name it had.
+#[tokio::test]
+async fn a_reattach_with_no_name_yet_keeps_the_name_it_had() {
+    let t = spawn(Setup {
+        namespace_grace_ms: Some(200),
+        ..Setup::default()
+    })
+    .await;
+    let (mut orders, _) = orders_host(&t, "orders", CAPTURE_HOST).await;
+    let (_, previous) = observed_then_left(&t, &mut orders).await;
+    let mut back = Client::open(t.port, "harness").await;
+    back.send(json!({
+        "type": "reattach",
+        "previous_worker_id": previous.0.to_string(),
+        "reattach_token": previous.1,
+    }))
+    .await;
+    back.register_function("sink::orders").await;
+    let again = added(&mut orders, "obs").await;
+    assert_eq!(
+        again["observer"]["worker"],
+        json!({ "worker_id": back.worker_id, "worker_name": "harness", "namespace": "default" }),
+        "{again}"
+    );
 }
 
 /// An `agent` that is not an object, or whose `id` is not a string or is

@@ -1500,16 +1500,25 @@ impl ObserverRegistry {
             .remove(&previous)
             .map(|(_, held)| held)
             .unwrap_or_default();
+        // The worker may be back under another name or namespace. One that has
+        // declared no name yet keeps the pair its observers had, which
+        // `left_behind_by` knows it by.
+        let (declared, declared_in) = self.worker_identity(connection);
         let mut admitted = Vec::new();
         for Held(observer) in held {
             let observing = observer.observing();
             if observing.connection != previous {
                 continue;
             }
+            let (worker_name, namespace) = if declared.is_some() {
+                (declared.clone(), declared_in.clone())
+            } else {
+                (observing.worker_name, observing.namespace)
+            };
             observer.set_observing(Observing {
                 connection,
-                worker_name: observing.worker_name,
-                namespace: observing.namespace,
+                worker_name,
+                namespace,
                 session: new_connection.session.clone(),
                 answered: false,
             });
