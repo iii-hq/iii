@@ -1191,7 +1191,7 @@ The engine lists observers through three built-in functions:
 
 | Function                     | Input                                   | Returns                                                                                                                                                                   |
 | ---------------------------- | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `engine::observers::list`    | `{ function_id?, namespace?, worker? }` | `{ observers: [...] }`: id, observed function, args, normalized filters, target, `capture`, `fires_on` (the outcomes that fire the observer: `success`, `error`, or both), observing worker, state, reason, `fires` (the number of activations), drops and activation failures by reason, policy. |
+| `engine::observers::list`    | `{ function_id?, namespace?, worker? }` | `{ observers: [...] }`: id, observed function, args, normalized filters, target, `capture`, `fires_on` (the outcomes that fire the observer: `success`, `error`, or both), observing worker (`worker_id`, `worker_name`, `namespace`), state, reason, `fires` (the number of activations), drops and activation failures by reason, policy. |
 | `engine::observers::get`     | `{ id }`                                | One observer, or `OBSERVER_NOT_FOUND`.                                                                                                                                    |
 | `engine::observers::dispose` | `{ id }`                                | Disposes an observer. Only the observing worker, or a caller without RBAC restrictions, may do it.                                                                        |
 
@@ -1206,6 +1206,10 @@ iii call engine::observers::list function_id=orders::create
 
 To react to observers as they change, observe
 [`engine::on-observers-changed`](#engine-hosted-event-sources).
+
+The worker that hosts the observed function receives the connection id, the name, and the namespace
+of the observing worker. For what it reads, see
+[The `Observer` object](../creating-workers/observable-functions#the-observer-object).
 
 ## Errors
 
@@ -1423,6 +1427,7 @@ To change or deny observers in the RBAC configuration, see
   every routed call, whichever SDK hosts the function, and the hosting SDK reports its own local
   calls.
 - Workers on SDKs older than 0.25 cannot observe.
+- An engine older than 0.29 tells the hosting worker nothing about who observes.
 - `on` and `deliver` in an observer's source are deprecated. A 0.26 engine translates them to their
   0.25 behavior and logs a warning, and an observer from a worker on a 0.25 SDK or a 0.26 release
   candidate SDK always gets the 0.25 semantics. Replace them with `capture`: see

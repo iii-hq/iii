@@ -203,6 +203,8 @@ const OPTIONAL: &[(&str, &str)] = &[
     ("observe", "/max_fires"),
     ("observe", "/expires_in_ms"),
     ("observe", "/max_in_flight"),
+    ("observeradded", "/observer/worker"),
+    ("observeradded", "/observer/worker/worker_name"),
     ("observerack", "/namespace"),
     ("observerack-error", "/error"),
     ("invocationsobserved", "/items/0/namespace"),
@@ -323,6 +325,11 @@ fn fixtures_carry_the_documented_variants() {
     };
     assert!(source.args.is_none() && source.filters.is_none() && source.capture.is_none());
     assert!(metadata.is_none());
+
+    let Message::ObserverAdded { observer, .. } = message("observeradded") else {
+        panic!("observeradded");
+    };
+    assert!(observer.worker.is_some());
 
     let Message::ObserveResult {
         state,

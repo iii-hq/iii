@@ -4,12 +4,14 @@
 //! `["success", "error"]`), and a host that did not declare
 //! `observe.capture` (a 0.25 host, and an rc host that declared `observe.v2`
 //! only) also gets the legacy `on` it decides the outcomes that fire from.
+//! Every view also says which worker observes (decision 64).
 
 mod observe_support;
 
 use iii::observer::ObserversConfig;
-use observe_support::{Client, TestEngine, connect_with, eventually, spawn_engine};
+use observe_support::{Client, Setup, TestEngine, connect_with, eventually, spawn, spawn_engine};
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 /// A host built on a new SDK: it reads `fires_on`.
 const CAPTURE_HOST: &[&str] = &[
@@ -252,4 +254,216 @@ async fn the_observer_listing_names_the_outcomes_each_observer_fires_on() {
         let in_list = listed.iter().find(|o| o["id"] == id).unwrap();
         assert_eq!(in_list["fires_on"], fires, "`{id}` listed: {in_list}");
     }
+}
+
+/// `observe` of `orders::create` under `id`.
+fn observe_orders(id: &str) -> Value {
+    json!({
+        "id": id,
+        "source": { "function_id": "orders::create" },
+        "target": { "function_id": "sink::orders" },
+    })
+}
+
+/// A worker `name` hosting `sink::orders` in `default`.
+async fn sink(t: &TestEngine, name: &str) -> Client {
+    let mut sink = connect_with(t, name, CAPTURE_HOST).await;
+    sink.register_function("sink::orders").await;
+    observe_support::registered(&t.engine, "default", "sink::orders").await;
+    sink
+}
+
+async fn info(client: &mut Client, function_id: &str, input: Value) -> Value {
+    let call = client.call(function_id, input).await;
+    client.result(call).await["result"].clone()
+}
+
+/// The host learns who observes: the engine stamps the worker. It hears the
+/// same from `functionregistered`, and `engine::observers::list` and `get`
+/// say it too (decision 64).
+#[tokio::test]
+async fn the_host_learns_the_observing_worker() {
+    let t = spawn_engine(ObserversConfig::default()).await;
+    let (mut orders, _) = orders_host(&t, "orders", CAPTURE_HOST).await;
+    let mut harness = sink(&t, "harness").await;
+    // Another worker, in a namespace of its own.
+    let mut jobs = Client::open(t.port, "jobs").await;
+    jobs.send(json!({
+        "type": "invokefunction", "function_id": "engine::workers::register",
+        "data": { "runtime": "test", "name": "jobs", "namespace": "batch", "features": CAPTURE_HOST },
+        "action": { "type": "void" },
+    }))
+    .await;
+
+    let in_default =
+        json!({ "worker_id": harness.worker_id, "worker_name": "harness", "namespace": "default" });
+    let in_batch =
+        json!({ "worker_id": jobs.worker_id, "worker_name": "jobs", "namespace": "batch" });
+    let mut announced = Vec::new();
+    for (id, observing, worker) in [
+        ("obs-default", &mut harness, in_default),
+        ("obs-batch", &mut jobs, in_batch),
+    ] {
+        assert_eq!(
+            observing.observe(observe_orders(id)).await["state"],
+            "pending"
+        );
+        let view = added(&mut orders, id).await["observer"].clone();
+        assert_eq!(view["worker"], worker, "{view}");
+        announced.push(view);
+    }
+
+    let listed = info(&mut harness, "engine::observers::list", json!({})).await;
+    for view in &announced {
+        let id = &view["id"];
+        let one = info(&mut harness, "engine::observers::get", json!({ "id": id })).await;
+        let in_list = listed["observers"]
+            .as_array()
+            .and_then(|all| all.iter().find(|o| o["id"] == *id))
+            .unwrap_or_else(|| panic!("{id} listed: {listed}"));
+        for info in [&one, in_list] {
+            assert_eq!(info["worker"], view["worker"], "{info}");
+        }
+    }
+
+    // Registered again, the function lists them as they were announced.
+    orders.register_function("orders::create").await;
+    let registered = function_registered(&mut orders, "orders::create").await;
+    assert_eq!(registered["observers"], json!(announced));
+}
+
+/// The worker `harness` observes `orders::create` as `obs`, and leaves once
+/// the observer is active: the view `orders` had of it, and what `harness`
+/// presents to come back.
+async fn observed_then_left(t: &TestEngine, orders: &mut Client) -> (Value, (Uuid, String)) {
+    let mut harness = sink(t, "harness").await;
+    harness.observe(observe_orders("obs")).await;
+    let first = added(orders, "obs").await;
+    ack(orders, "orders::create", "obs", &first["revision"]).await;
+    harness.state_becomes("obs", "active").await;
+    let previous = (harness.worker_id, harness.reattach_token.clone());
+    harness.disconnect().await;
+    orders
+        .expect("observerremoved", |f| f["type"] == "observerremoved")
+        .await;
+    (first["observer"].clone(), previous)
+}
+
+/// An observer whose worker comes back is announced again with that worker's
+/// new connection id, and is otherwise the same.
+#[tokio::test]
+async fn a_reattach_announces_the_new_worker_id() {
+    let t = spawn_engine(ObserversConfig::default()).await;
+    let (mut orders, _) = orders_host(&t, "orders", CAPTURE_HOST).await;
+    let (first, previous) = observed_then_left(&t, &mut orders).await;
+    let mut back = Client::connect_with(t.port, "harness", true, Some(previous.clone())).await;
+    back.register_function("sink::orders").await;
+    let again = added(&mut orders, "obs").await;
+    let mut expected = first;
+    expected["worker"]["worker_id"] = json!(back.worker_id);
+    assert_ne!(previous.0, back.worker_id);
+    assert_eq!(again["observer"], expected);
+}
+
+/// A worker that comes back under another name, and in another namespace, is
+/// announced as the worker it is now: another live worker may hold the pair it
+/// left.
+#[tokio::test]
+async fn a_reattach_under_another_name_announces_that_name() {
+    let t = spawn_engine(ObserversConfig::default()).await;
+    let (mut orders, _) = orders_host(&t, "orders", CAPTURE_HOST).await;
+    let (_, previous) = observed_then_left(&t, &mut orders).await;
+    // The target stays in `default`, which the worker leaves.
+    orders.register_function("sink::orders").await;
+    let mut back = Client::open(t.port, "renamed").await;
+    back.send(json!({
+        "type": "reattach",
+        "previous_worker_id": previous.0.to_string(),
+        "reattach_token": previous.1,
+    }))
+    .await;
+    back.send(json!({
+        "type": "invokefunction", "function_id": "engine::workers::register",
+        "data": { "runtime": "test", "name": "renamed", "namespace": "batch", "features": CAPTURE_HOST },
+        "action": { "type": "void" },
+    }))
+    .await;
+    let again = added(&mut orders, "obs").await;
+    let worker =
+        json!({ "worker_id": back.worker_id, "worker_name": "renamed", "namespace": "batch" });
+    assert_eq!(again["observer"]["worker"], worker, "{again}");
+    let one = info(&mut back, "engine::observers::get", json!({ "id": "obs" })).await;
+    assert_eq!(one["worker"], worker, "{one}");
+}
+
+/// An engine whose grace timer fixes the namespace of a connection that does
+/// not register soon.
+async fn spawn_with_a_short_grace() -> TestEngine {
+    spawn(Setup {
+        namespace_grace_ms: Some(200),
+        ..Setup::default()
+    })
+    .await
+}
+
+/// A worker that comes back and declares no name before the grace timer fixes
+/// its namespace is announced under the name it had. A registration that
+/// declares no name leaves it, one that declares a name changes it, and the
+/// host is told of neither.
+#[tokio::test]
+async fn a_reattach_with_no_name_yet_keeps_the_name_it_had() {
+    let t = spawn_with_a_short_grace().await;
+    let (mut orders, _) = orders_host(&t, "orders", CAPTURE_HOST).await;
+    let (_, previous) = observed_then_left(&t, &mut orders).await;
+    let mut back = Client::open(t.port, "harness").await;
+    back.send(json!({
+        "type": "reattach",
+        "previous_worker_id": previous.0.to_string(),
+        "reattach_token": previous.1,
+    }))
+    .await;
+    back.register_function("sink::orders").await;
+    let again = added(&mut orders, "obs").await;
+    let named = |name: &str| json!({ "worker_id": back.worker_id, "worker_name": name, "namespace": "default" });
+    let (harness, jobs) = (named("harness"), named("jobs"));
+    assert_eq!(again["observer"]["worker"], harness, "{again}");
+
+    orders.discard_received();
+    for (registration, worker) in [
+        (json!({ "runtime": "test" }), harness),
+        (json!({ "runtime": "test", "name": "jobs" }), jobs),
+    ] {
+        let answer = info(&mut back, "engine::workers::register", registration).await;
+        assert_eq!(answer, json!({ "success": true }));
+        let one = info(&mut back, "engine::observers::get", json!({ "id": "obs" })).await;
+        assert_eq!(one["worker"], worker, "{one}");
+    }
+    // The answer to a call of its own comes after what it was sent before.
+    info(&mut orders, "engine::observers::list", json!({})).await;
+    assert!(!orders.has_seen(|f| f["type"] == "observeradded" || f["type"] == "observerremoved"));
+}
+
+/// A worker that registers after it observed, the grace timer having fixed
+/// its namespace, is the one its observers name: to the host that comes later,
+/// and in `engine::observers::get`.
+#[tokio::test]
+async fn a_registration_after_observe_names_the_worker() {
+    let t = spawn_with_a_short_grace().await;
+    let mut jobs = Client::open(t.port, "jobs").await;
+    jobs.register_function("sink::orders").await;
+    let answer = jobs.observe(observe_orders("obs")).await;
+    assert_eq!(answer["state"], "pending", "{answer}");
+    let get = json!({ "id": "obs" });
+    let one = info(&mut jobs, "engine::observers::get", get.clone()).await;
+    let mut worker = json!({ "worker_id": jobs.worker_id, "namespace": "default" });
+    assert_eq!(one["worker"], worker, "{one}");
+
+    let registration = json!({ "runtime": "test", "name": "jobs", "features": CAPTURE_HOST });
+    let answer = info(&mut jobs, "engine::workers::register", registration).await;
+    assert_eq!(answer, json!({ "success": true }));
+    worker["worker_name"] = json!("jobs");
+    let one = info(&mut jobs, "engine::observers::get", get).await;
+    assert_eq!(one["worker"], worker, "{one}");
+    let (_orders, registered) = orders_host(&t, "orders", CAPTURE_HOST).await;
+    assert_eq!(registered["observers"][0]["worker"], worker, "{registered}");
 }

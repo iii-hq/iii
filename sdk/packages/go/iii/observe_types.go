@@ -91,6 +91,20 @@ type Source struct {
 	Capture []Capture
 }
 
+// ObservingWorker is the worker that observes, as the engine knew it when it announced
+// the observer.
+type ObservingWorker struct {
+	// WorkerID is the observing connection's id, stamped by the engine (the nil UUID
+	// for an observer the engine owns). It can go stale: nothing is announced when a
+	// new instance of the worker takes the observer over.
+	WorkerID string `json:"worker_id"`
+	// WorkerName is the name the observing worker declared for itself, no proof of who
+	// it is; "" when it registered none.
+	WorkerName string `json:"worker_name,omitempty"`
+	// Namespace is the namespace that worker is in.
+	Namespace string `json:"namespace"`
+}
+
 // ObserverOptions are the observer's own settings: its id, policy and metadata. A zero
 // field is unset.
 type ObserverOptions struct {

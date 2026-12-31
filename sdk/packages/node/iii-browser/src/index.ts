@@ -53,6 +53,7 @@ export type {
   ObserverOptions,
   ObserverState,
   ObserveSource,
+  ObservingWorker,
   RemovedHook,
   Target,
 } from './observe-types'

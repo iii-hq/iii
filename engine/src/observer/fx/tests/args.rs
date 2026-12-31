@@ -263,7 +263,10 @@ async fn heard_with_no_tier(marked: bool) -> Vec<Value> {
     routes.serve(marked).await;
     take(&mut routes.hosted, &mut heard);
     take(&mut routes.answers, &mut heard);
-    heard
+    // The views name the connection of `free`, which each run makes anew.
+    let connection = routes.app.id.to_string();
+    let heard = serde_json::to_string(&heard).unwrap();
+    serde_json::from_str(&heard.replace(&connection, "free")).unwrap()
 }
 
 #[tokio::test]

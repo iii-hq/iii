@@ -822,7 +822,7 @@ The `iii-browser-sdk` package provides additional entry points:
 
 | Import path | Contents |
 |---|---|
-| `iii-browser-sdk` | `AddedHook`, `ApiRequest`, `ApiResponse`, `AuthInput`, `AuthResult`, `Call`, `CallAction`, `CallRequest`, `Caller`, `CallerInfo`, `Capture`, `DeliverHook`, `EngineFunctions`, `EngineSources`, `EnqueueResult`, `Filter`, `FunctionRef`, `IIIConnectionState`, `IIIReconnectionConfig`, `ISdk`, `InitOptions`, `InputStream`, `InputStreamSource`, `InvocationContext`, `InvocationError`, `InvocationErrorInit`, `Key`, `MatchHook`, `MatchKeys`, `MatchPredicate`, `MessageType`, `MiddlewareFunctionInput`, `ObserveReason`, `ObserveRejection`, `ObserveSource`, `Observed`, `Observer`, `ObserverHandle`, `ObserverOptions`, `ObserverState`, `OnFunctionRegistrationInput`, `OnFunctionRegistrationResult`, `OpenEnum`, `OutputStream`, `OutputStreamSink`, `Pipe`, `PipeOptions`, `RegisterFunctionFormat`, `RegisterFunctionInput`, `RegisterFunctionMessage`, `RegisterFunctionOptions`, `RegistrationRejectedError`, `RegistrationRejectedInit`, `RemoteFunctionHandler`, `RemovedHook`, `StreamAbortedError`, `StreamFrame`, `StreamInfo`, `Target`, `registerWorker` |
+| `iii-browser-sdk` | `AddedHook`, `ApiRequest`, `ApiResponse`, `AuthInput`, `AuthResult`, `Call`, `CallAction`, `CallRequest`, `Caller`, `CallerInfo`, `Capture`, `DeliverHook`, `EngineFunctions`, `EngineSources`, `EnqueueResult`, `Filter`, `FunctionRef`, `IIIConnectionState`, `IIIReconnectionConfig`, `ISdk`, `InitOptions`, `InputStream`, `InputStreamSource`, `InvocationContext`, `InvocationError`, `InvocationErrorInit`, `Key`, `MatchHook`, `MatchKeys`, `MatchPredicate`, `MessageType`, `MiddlewareFunctionInput`, `ObserveReason`, `ObserveRejection`, `ObserveSource`, `Observed`, `Observer`, `ObserverHandle`, `ObserverOptions`, `ObserverState`, `ObservingWorker`, `OnFunctionRegistrationInput`, `OnFunctionRegistrationResult`, `OpenEnum`, `OutputStream`, `OutputStreamSink`, `Pipe`, `PipeOptions`, `RegisterFunctionFormat`, `RegisterFunctionInput`, `RegisterFunctionMessage`, `RegisterFunctionOptions`, `RegistrationRejectedError`, `RegistrationRejectedInit`, `RemoteFunctionHandler`, `RemovedHook`, `StreamAbortedError`, `StreamFrame`, `StreamInfo`, `Target`, `registerWorker` |
 | `iii-browser-sdk/protocol` | `ChannelDirection`, `ChannelItem`, `StreamChannelRef`, `extractChannelRefs`, `isChannelRef` |
 | `iii-browser-sdk/state` | `DeleteResult`, `IState`, `StateDeleteInput`, `StateDeleteResult`, `StateEventData`, `StateEventType`, `StateGetInput`, `StateListInput`, `StateSetInput`, `StateSetResult`, `StateUpdateInput`, `StateUpdateResult` |
 | `iii-browser-sdk/stream` | `MergePath`, `UpdateAppend`, `UpdateDecrement`, `UpdateIncrement`, `UpdateMerge`, `UpdateOp`, `UpdateOpError`, `UpdateRemove`, `UpdateSet` |
@@ -831,7 +831,7 @@ The `iii-browser-sdk` package provides additional entry points:
 
 ### iii-browser-sdk
 
-[`AddedHook`](#addedhook) · [`ApiRequest`](#apirequest) · [`ApiResponse`](#apiresponse) · [`AuthInput`](#authinput) · [`AuthResult`](#authresult) · [`Call`](#call) · [`CallAction`](#callaction) · [`Caller`](#caller) · [`CallerInfo`](#callerinfo) · [`CallRequest`](#callrequest) · [`Capture`](#capture) · [`DeliverHook`](#deliverhook) · [`EngineFunctions`](#enginefunctions) · [`EngineSources`](#enginesources) · [`EnqueueResult`](#enqueueresult) · [`Filter`](#filter) · [`FunctionRef`](#functionref) · [`IIIConnectionState`](#iiiconnectionstate) · [`IIIReconnectionConfig`](#iiireconnectionconfig) · [`InitOptions`](#initoptions) · [`InputStream`](#inputstream) · [`InputStreamSource`](#inputstreamsource) · [`InvocationContext`](#invocationcontext) · [`InvocationError`](#invocationerror) · [`InvocationErrorInit`](#invocationerrorinit) · [`Key`](#key) · [`MatchHook`](#matchhook) · [`MatchKeys`](#matchkeys) · [`MatchPredicate`](#matchpredicate) · [`MessageType`](#messagetype) · [`MiddlewareFunctionInput`](#middlewarefunctioninput) · [`Observed`](#observed) · [`Observer`](#observer) · [`ObserveReason`](#observereason) · [`ObserveRejection`](#observerejection) · [`ObserverHandle`](#observerhandle) · [`ObserverOptions`](#observeroptions) · [`ObserverState`](#observerstate) · [`ObserveSource`](#observesource) · [`OnFunctionRegistrationInput`](#onfunctionregistrationinput) · [`OnFunctionRegistrationResult`](#onfunctionregistrationresult) · [`OpenEnum`](#openenum) · [`OutputStream`](#outputstream) · [`OutputStreamSink`](#outputstreamsink) · [`Pipe`](#pipe) · [`PipeOptions`](#pipeoptions) · [`RegisterFunctionFormat`](#registerfunctionformat) · [`RegisterFunctionInput`](#registerfunctioninput) · [`RegisterFunctionMessage`](#registerfunctionmessage) · [`RegisterFunctionOptions`](#registerfunctionoptions) · [`RegistrationRejectedError`](#registrationrejectederror) · [`RegistrationRejectedInit`](#registrationrejectedinit) · [`RemoteFunctionHandler`](#remotefunctionhandler) · [`RemovedHook`](#removedhook) · [`StreamAbortedError`](#streamabortederror) · [`StreamFrame`](#streamframe) · [`StreamInfo`](#streaminfo) · [`Target`](#target)
+[`AddedHook`](#addedhook) · [`ApiRequest`](#apirequest) · [`ApiResponse`](#apiresponse) · [`AuthInput`](#authinput) · [`AuthResult`](#authresult) · [`Call`](#call) · [`CallAction`](#callaction) · [`Caller`](#caller) · [`CallerInfo`](#callerinfo) · [`CallRequest`](#callrequest) · [`Capture`](#capture) · [`DeliverHook`](#deliverhook) · [`EngineFunctions`](#enginefunctions) · [`EngineSources`](#enginesources) · [`EnqueueResult`](#enqueueresult) · [`Filter`](#filter) · [`FunctionRef`](#functionref) · [`IIIConnectionState`](#iiiconnectionstate) · [`IIIReconnectionConfig`](#iiireconnectionconfig) · [`InitOptions`](#initoptions) · [`InputStream`](#inputstream) · [`InputStreamSource`](#inputstreamsource) · [`InvocationContext`](#invocationcontext) · [`InvocationError`](#invocationerror) · [`InvocationErrorInit`](#invocationerrorinit) · [`Key`](#key) · [`MatchHook`](#matchhook) · [`MatchKeys`](#matchkeys) · [`MatchPredicate`](#matchpredicate) · [`MessageType`](#messagetype) · [`MiddlewareFunctionInput`](#middlewarefunctioninput) · [`Observed`](#observed) · [`Observer`](#observer) · [`ObserveReason`](#observereason) · [`ObserveRejection`](#observerejection) · [`ObserverHandle`](#observerhandle) · [`ObserverOptions`](#observeroptions) · [`ObserverState`](#observerstate) · [`ObserveSource`](#observesource) · [`ObservingWorker`](#observingworker) · [`OnFunctionRegistrationInput`](#onfunctionregistrationinput) · [`OnFunctionRegistrationResult`](#onfunctionregistrationresult) · [`OpenEnum`](#openenum) · [`OutputStream`](#outputstream) · [`OutputStreamSink`](#outputstreamsink) · [`Pipe`](#pipe) · [`PipeOptions`](#pipeoptions) · [`RegisterFunctionFormat`](#registerfunctionformat) · [`RegisterFunctionInput`](#registerfunctioninput) · [`RegisterFunctionMessage`](#registerfunctionmessage) · [`RegisterFunctionOptions`](#registerfunctionoptions) · [`RegistrationRejectedError`](#registrationrejectederror) · [`RegistrationRejectedInit`](#registrationrejectedinit) · [`RemoteFunctionHandler`](#remotefunctionhandler) · [`RemovedHook`](#removedhook) · [`StreamAbortedError`](#streamabortederror) · [`StreamFrame`](#streamframe) · [`StreamInfo`](#streaminfo) · [`Target`](#target)
 
 #### AddedHook
 
@@ -1315,8 +1315,9 @@ Fields not captured, or that do not apply, are absent.
 #### Observer
 
 An observer as the worker that hosts its function sees it (the hooks,
-`FunctionRef.observers()`): its args, filters, target and capture.
-Who observes, the observer's metadata and its policy stay with the engine.
+`FunctionRef.observers()`): its args, filters, target and capture, and the
+worker that observes. The observer's metadata and its policy stay with the
+engine.
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
@@ -1326,6 +1327,7 @@ Who observes, the observer's metadata and its policy stay with the engine.
 | `function_id` | `string` | Yes | The observed function (one this worker hosts). |
 | `id` | `string` | Yes | - |
 | `target` | `string` | Yes | The target function id. |
+| `worker` | [`ObservingWorker`](#observingworker) | No | The worker that observes. `worker_id` is stamped by the engine;<br />`worker_name` is what that worker calls itself. Absent from an engine<br />that cannot say. |
 | `accepted` | `() => Promise<void>` | Yes | Resolves once the SDK has acked the observer. A call made after it<br />resolves reaches an active observer, so a provider sends an observer its<br />initial state from here: a call through it<br />(`iii.call({ observer: obs, payload })`), which runs its target alone<br />with the payload as given. Rejects with an<br />ObserveRejection when the observer is rejected first. |
 | `matches` | (call: Partial&lt;[`Call`](#call)&gt;) =&gt; boolean | Yes | Whether `call` reaches this observer: its `capture` fires on the call's<br />`status` (absent reads as `'success'`) and its filters match the call. |
 | `reject` | `(code: string, message: string) => void` | Yes | Late rejection of an active observer (e.g. after a config reload). It<br />stops receiving calls at once, its `onObserverRemoved` hooks run, and it<br />stays rejected across reconnects until the engine adds it again. |
@@ -1408,6 +1410,18 @@ The left side of `iii.observe`: what is observed.
 | `filters` | [`Filter`](#filter) | No | Which calls reach the target, by `input`, `output`, `error`, `caller` and `metadata`; `{}` (or absent) = every call. |
 | `function_id` | `string` | Yes | The observed function. |
 | `namespace` | `string` | No | Defaults to this worker's namespace (`engine::*` and `configuration::*` resolve to `default`). |
+
+---
+
+#### ObservingWorker
+
+The worker that observes, as the engine knew it when it announced the observer.
+
+| Name | Type | Required | Description |
+| --- | --- | --- | --- |
+| `namespace` | `string` | Yes | - |
+| `worker_id` | `string` | Yes | The observing connection's id, stamped by the engine (the nil UUID for an<br />observer the engine owns). It can go stale: nothing is announced when a<br />new instance of the worker takes the observer over. |
+| `worker_name` | `string` | No | The name the observing worker declared for itself, no proof of who it is. |
 
 ---
 

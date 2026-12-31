@@ -505,6 +505,71 @@ describe('onObserverAdded / onObserverRemoved', () => {
     ])
   })
 
+  it('an observer says who observes; an older engine does not, and unknown fields are ignored', async () => {
+    const { sdk, socket } = worker()
+    const seen: Observer[] = []
+    sdk
+      .registerFunction('who::f', (input: unknown) => input)
+      .onObserverAdded((obs) => {
+        seen.push(obs)
+      })
+    socket.open()
+    const who = { worker_id: 'w-1', worker_name: 'harness', namespace: 'batch' }
+    socket.deliver(
+      functionRegistered('who::f', [
+        { ...observerInfo('new', 't::a'), worker: { ...who, later: 1 }, later: 1 },
+        observerInfo('older', 't::a'),
+      ]),
+    )
+    await settle()
+    expect(seen.map((obs) => [obs.id, obs.worker])).toEqual([
+      ['new', who],
+      ['older', undefined],
+    ])
+    expect(JSON.parse(JSON.stringify(seen[0]))).toMatchObject({ worker: who })
+  })
+
+  it('a held observer announced from a worker of another name or namespace is removed, then added; with another worker_id alone, or no worker on either side, no hook runs (decision 64)', async () => {
+    const { sdk, socket } = worker()
+    const events: string[] = []
+    const nameOf = (obs: Observer) => `${obs.worker?.namespace}/${obs.worker?.worker_name}`
+    const ref = sdk
+      .registerFunction('wk::f', (input: unknown) => input)
+      .onObserverAdded((obs) => {
+        events.push(`add ${nameOf(obs)}`)
+      })
+      .onObserverRemoved((obs) => {
+        events.push(`remove ${nameOf(obs)}`)
+      })
+    socket.open()
+    const view = (who?: object) => ({ ...observerInfo('a', 't::a'), ...(who ? { worker: who } : {}) })
+    const harness = { worker_id: 'w-1', worker_name: 'harness', namespace: 'default' }
+    const other = { worker_id: 'w-2', worker_name: 'other', namespace: 'default' }
+    socket.deliver(functionRegistered('wk::f', [view(harness)], { revision: 1 }))
+    await settle()
+    expect(events.splice(0)).toEqual(['add default/harness'])
+
+    for (const [revision, who, ran] of [
+      [2, other, ['remove default/harness', 'add default/other']],
+      [3, { ...other, namespace: 'batch' }, ['remove default/other', 'add batch/other']],
+      [4, { worker_id: 'w-2', namespace: 'batch' }, ['remove batch/other', 'add batch/undefined']],
+      [5, undefined, []],
+      [6, harness, []],
+      [7, other, ['remove default/harness', 'add default/other']],
+      [8, { ...other, worker_id: 'w-3' }, []],
+      [9, { ...other, worker_id: 'w-4' }, []],
+    ] as const) {
+      // `functionregistered` and `observeradded` alike.
+      if (revision % 2 === 0) socket.deliver(functionRegistered('wk::f', [view(who)], { revision }))
+      else socket.deliver(observerAdded('wk::f', revision, view(who)))
+      await settle()
+      expect(events.splice(0)).toEqual(ran)
+      expect(ref.observers()[0].worker).toEqual(who)
+      expect(acks(socket)).toHaveLength(revision)
+      expect(acks(socket)[revision - 1]).toMatchObject({ id: 'a', revision })
+    }
+  })
+
   it('on a function matched by keys, a held observer served a changed view is filed under its new keys', async () => {
     const { sdk, socket } = worker()
     const added = vi.fn()

@@ -63,6 +63,8 @@ pub struct ObservingWorkerInfo {
     pub worker_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worker_name: Option<String>,
+    /// The namespace the observing worker registered in.
+    pub namespace: String,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -143,6 +145,7 @@ impl ObserverRegistry {
             worker: ObservingWorkerInfo {
                 worker_id: observing.connection.to_string(),
                 worker_name: observing.worker_name.as_deref().map(str::to_string),
+                namespace: observing.namespace.to_string(),
             },
             state: state.to_string(),
             reason: reason.map(|r| ReasonInfo {

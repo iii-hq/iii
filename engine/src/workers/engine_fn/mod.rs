@@ -1398,6 +1398,7 @@ impl EngineFunctionsWorker {
             input.isolation,
             input.namespace,
         );
+        self.engine.observers.worker_registered(worker_id);
         crate::workers::telemetry::collector::track_worker_registered();
         features_fixed
     }

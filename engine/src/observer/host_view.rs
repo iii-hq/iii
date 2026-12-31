@@ -277,6 +277,56 @@ mod tests {
         }
     }
 
+    /// The engine observes for itself as the nil connection id, under the
+    /// name `iii-engine`: what `engine::observers::list` says of it too.
+    #[tokio::test]
+    async fn the_view_of_an_engine_owned_observer_names_the_engine() {
+        use crate::{
+            observer::{EngineObserver, builtins::ListObserversInput, engine_owned::no_args},
+            protocol::DEFAULT_NAMESPACE,
+        };
+        let engine = Arc::new(Engine::new());
+        let _sink = test_support::capture(&engine, "test::sink");
+        let (host, mut rx) = host(&engine, &["observe.v1", "observe.v2", "observe.capture"]);
+        register(&engine, &host, "orders::create").await;
+        let key = |id: &str| (DEFAULT_NAMESPACE.to_string(), id.to_string());
+        engine
+            .observers
+            .observe_as_engine(EngineObserver {
+                id: "engine::watch".to_string(),
+                function: key("orders::create"),
+                args: no_args(),
+                filters: None,
+                target: key("test::sink"),
+                deliver: crate::observer::Deliver::Input,
+                metadata: None,
+            })
+            .unwrap();
+        let view = drain(&mut rx)
+            .into_iter()
+            .find_map(|message| match message {
+                Message::ObserverAdded { observer, .. } => Some(observer),
+                _ => None,
+            })
+            .expect("observeradded");
+        let worker = serde_json::to_value(view.worker).unwrap();
+        assert_eq!(
+            worker,
+            serde_json::json!({
+                "worker_id": "00000000-0000-0000-0000-000000000000",
+                "worker_name": "iii-engine",
+                "namespace": "default",
+            })
+        );
+        let listed = engine
+            .observers
+            .list_infos(&engine, None, &ListObserversInput::default());
+        assert_eq!(
+            serde_json::to_value(&listed.observers[0].worker).unwrap(),
+            worker
+        );
+    }
+
     /// The observer views of the shared protocol fixtures
     /// (`sdk/fixtures/protocol/observe`), which every SDK decodes and every
     /// SDK's mock engine models, are the views this engine sends: a host that

@@ -1228,7 +1228,7 @@ unregister_trigger_type(_args: Any = (), _kwargs: Any = {}) -> NoReturn
 
 ### iii
 
-[`Call`](#call) · [`CallAction`](#callaction) · [`CallActionEnqueue`](#callactionenqueue) · [`CallActionVoid`](#callactionvoid) · [`Caller`](#caller) · [`EnqueueResult`](#enqueueresult) · [`InitOptions`](#initoptions) · [`InputStream`](#inputstream) · [`InvocationContext`](#invocationcontext) · [`MatchKeys`](#matchkeys) · [`MiddlewareFunctionInput`](#middlewarefunctioninput) · [`Observed`](#observed) · [`Observer`](#observer) · [`ObserverHandle`](#observerhandle) · [`ObserverOptions`](#observeroptions) · [`ObserveSource`](#observesource) · [`OutputStream`](#outputstream) · [`Pipe`](#pipe) · [`StreamInfo`](#streaminfo) · [`StreamRequest`](#streamrequest) · [`StreamResponse`](#streamresponse) · [`TelemetryOptions`](#telemetryoptions)
+[`Call`](#call) · [`CallAction`](#callaction) · [`CallActionEnqueue`](#callactionenqueue) · [`CallActionVoid`](#callactionvoid) · [`Caller`](#caller) · [`EnqueueResult`](#enqueueresult) · [`InitOptions`](#initoptions) · [`InputStream`](#inputstream) · [`InvocationContext`](#invocationcontext) · [`MatchKeys`](#matchkeys) · [`MiddlewareFunctionInput`](#middlewarefunctioninput) · [`Observed`](#observed) · [`Observer`](#observer) · [`ObserverHandle`](#observerhandle) · [`ObserverOptions`](#observeroptions) · [`ObserveSource`](#observesource) · [`ObservingWorker`](#observingworker) · [`OutputStream`](#outputstream) · [`Pipe`](#pipe) · [`StreamInfo`](#streaminfo) · [`StreamRequest`](#streamrequest) · [`StreamResponse`](#streamresponse) · [`TelemetryOptions`](#telemetryoptions)
 
 #### Call
 
@@ -1432,8 +1432,8 @@ Fields not captured, or that do not apply, are absent.
 
 An observer as the worker that hosts its function sees it
 (``on_observer_added``, ``observers()``, a deliver hook's ``observers``):
-what was asked for. Never who observes, the observer's metadata or its
-policy.
+what was asked for and the worker that observes. Never the observer's
+metadata or its policy.
 
 The object stays the same for the observer's whole lifetime, so a worker
 keeps it in its own index (route table, consumers, ...).
@@ -1452,6 +1452,7 @@ keeps it in its own index (route table, consumers, ...).
 | `reject` | `(code: str, message: str) -> None` | Yes | Late rejection of an active observer (e.g. after a config reload). |
 | `target` | `str` | No | The target function id. |
 | `to_dict` | `() -> dict[str, Any]` | Yes | - |
+| `worker` | [`ObservingWorker`](#observingworker) \| None | No | The worker that observes (`ObservingWorker`): ``worker_id`` is stamped by the engine, ``worker_name`` is what that worker calls itself. ``None`` from an engine that cannot say. |
 
 ---
 
@@ -1504,6 +1505,18 @@ The left side of ``iii.observe``: what is observed.
 | `capture` | `list[Capture]` | No | What the target's payload carries, and with it which outcomes fire the target. Default ``["input", "output", "caller"]``. ``input`` and ``output`` fire on success, ``error`` fires on error; ``caller`` and ``metadata`` only add to the payload, so a ``capture`` must name at least one of ``input``, ``output``, ``error`` (``INVALID_ARGS`` otherwise). ``[]`` fires on success with the top-level fields only. The default fires on success, ``["error", "caller"]`` on errors, ``["input", "error"]`` on both. |
 | `filters` | `Filter` | No | Which calls reach the target; ``\{\}`` (or absent) = every call. |
 | `namespace` | `str` | No | Defaults to this worker's (``engine::*`` and ``configuration::*`` resolve to ``default``). |
+
+---
+
+#### ObservingWorker
+
+The worker that observes, as the engine knew it when it announced the observer.
+
+| Name | Type | Required | Description |
+| --- | --- | --- | --- |
+| `namespace` | `str` | Yes | The namespace that worker is in. |
+| `worker_id` | `str` | Yes | The observing connection's id, stamped by the engine (the nil UUID for an observer the engine owns). It can go stale: nothing is announced when a new instance of the worker takes the observer over. |
+| `worker_name` | `str` | No | The name the observing worker declared for itself, no proof of who it is. |
 
 ---
 

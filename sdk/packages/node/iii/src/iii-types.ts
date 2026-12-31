@@ -1,5 +1,5 @@
 import type { HttpInvocationConfig } from '@iii-dev/helpers/http'
-import type { Observer } from './observe-types'
+import type { Observer, ObservingWorker } from './observe-types'
 
 /**
  * Any JSON value: the TypeScript equivalent of the engine's arbitrary-JSON
@@ -156,7 +156,7 @@ export type ObserverStateChangedMessage = {
 
 /**
  * An observer as the host of its function sees it: never the observer's
- * metadata, policy or connection. `target` is the target function id.
+ * metadata or policy. `target` is the target function id.
  */
 export type ObserverInfoWire = {
   id: string
@@ -173,6 +173,8 @@ export type ObserverInfoWire = {
    * `error`, `complete`.
    */
   on?: string
+  /** Who observes; absent from an older engine, which cannot say. */
+  worker?: ObservingWorker
 }
 
 export type FunctionRegisteredMessage = {

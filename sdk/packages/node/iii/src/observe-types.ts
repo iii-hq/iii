@@ -18,6 +18,19 @@ export type Filter = Record<string, unknown>
 /** The right side of `iii.observe`: a registered function. */
 export type Target = string | { function_id: string; namespace?: string }
 
+/** The worker that observes, as the engine knew it when it announced the observer. */
+export interface ObservingWorker {
+  /**
+   * The observing connection's id, stamped by the engine (the nil UUID for an
+   * observer the engine owns). It can go stale: nothing is announced when a
+   * new instance of the worker takes the observer over.
+   */
+  worker_id: string
+  /** The name the observing worker declared for itself, no proof of who it is. */
+  worker_name?: string
+  namespace: string
+}
+
 /** A state reason or an error: a machine-readable code and a message. */
 export type ObserveReason = { code: string; message: string }
 
@@ -163,8 +176,9 @@ export interface Call<I = unknown, O = unknown> {
 
 /**
  * An observer as the worker that hosts its function sees it (the hooks,
- * `FunctionRef.observers()`): its args, filters, target and capture.
- * Who observes, the observer's metadata and its policy stay with the engine.
+ * `FunctionRef.observers()`): its args, filters, target and capture, and the
+ * worker that observes. The observer's metadata and its policy stay with the
+ * engine.
  */
 export interface Observer {
   readonly id: string
@@ -177,6 +191,12 @@ export interface Observer {
   /** The target function id. */
   readonly target: string
   readonly capture: Capture[]
+  /**
+   * The worker that observes. `worker_id` is stamped by the engine;
+   * `worker_name` is what that worker calls itself. Absent from an engine
+   * that cannot say.
+   */
+  readonly worker?: ObservingWorker
   /**
    * Whether `call` reaches this observer: its `capture` fires on the call's
    * `status` (absent reads as `'success'`) and its filters match the call.

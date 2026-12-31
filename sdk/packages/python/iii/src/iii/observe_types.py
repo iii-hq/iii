@@ -33,6 +33,27 @@ class TargetRef(TypedDict, total=False):
 Target = Union[str, TargetRef]
 
 
+class _ObservingWorkerRequired(TypedDict):
+    worker_id: str
+    namespace: str
+
+
+class ObservingWorker(_ObservingWorkerRequired, total=False):
+    """The worker that observes, as the engine knew it when it announced the observer.
+
+    Attributes:
+        worker_id: The observing connection's id, stamped by the engine (the
+            nil UUID for an observer the engine owns). It can go stale:
+            nothing is announced when a new instance of the worker takes the
+            observer over.
+        worker_name: The name the observing worker declared for itself, no
+            proof of who it is.
+        namespace: The namespace that worker is in.
+    """
+
+    worker_name: str
+
+
 class ObserveReason(TypedDict):
     """A state reason or an error: a machine-readable code and a message."""
 

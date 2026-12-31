@@ -544,8 +544,8 @@ type ObserverRemovedMessage struct {
 	ID         string `json:"id"`
 }
 
-// ObserverInfo is an observer as the host sees it: never its metadata, policy or the
-// observing worker. Filters are in normal form.
+// ObserverInfo is an observer as the host sees it: never its metadata or policy.
+// Filters are in normal form.
 type ObserverInfo struct {
 	ID      string          `json:"id"`
 	Args    json.RawMessage `json:"args,omitempty"`
@@ -558,6 +558,8 @@ type ObserverInfo struct {
 	// On is the legacy on of an engine without observe.capture (absent: success;
 	// "error"; "complete"), read only when FiresOn is nil. Deprecated.
 	On json.RawMessage `json:"on,omitempty"`
+	// Worker is who observes; nil from an older engine, which cannot say.
+	Worker *ObservingWorker `json:"worker,omitempty"`
 }
 
 // ObserveResultMessage is the engine's reply to an observe (also on a replay).

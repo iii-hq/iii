@@ -30,7 +30,9 @@ use crate::{
     hooks::{AddedSlot, Call, ErasedDeliverHook, ErasedRemovedHook, Level, Match, Matcher},
     iii::{IIIClient, IIIInner},
     observer_set::ObserverSet,
-    protocol::{Capture, ErrorBody, InvocationStatus, Message, ObserverView, observe_codes},
+    protocol::{
+        Capture, ErrorBody, InvocationStatus, Message, ObserverView, ObservingWorker, observe_codes,
+    },
     reporter::CaptureMask,
     types::TracePayloads,
 };
@@ -124,16 +126,17 @@ pub(crate) fn capture_mask(capture: &[Capture]) -> CaptureMask {
 }
 
 /// One observer of a function this worker hosts, as its host sees it: its
-/// id, args, filters, target and capture. Never its metadata, policy or
-/// observing worker.
+/// id, args, filters, target and capture, and the worker that observes. Never
+/// its metadata or policy.
 ///
 /// Cheap to clone (an `Arc`), so hooks take it by value and a worker keeps it
 /// in its own index. Two `Observer`s are equal when their ids are.
 ///
-/// The engine may announce an observer again with the same args and other
-/// filters, target or capture: it stays the same observer and no hook
-/// runs. Handles given out earlier keep the view they were made with, and
-/// [`IIIClient::observers`] returns the announced one.
+/// The engine may announce an observer again with the same args, from the same
+/// worker (its name and namespace), and other filters, target, capture or
+/// `worker_id`: it stays the same observer and no hook runs. Handles given out
+/// earlier keep the view they were made with, and [`IIIClient::observers`]
+/// returns the announced one.
 #[derive(Clone)]
 pub struct Observer {
     inner: Arc<ObserverInner>,
@@ -147,8 +150,9 @@ enum Acceptance {
     Refused(ErrorBody),
 }
 
-/// What the engine announced for an observer. A replay that keeps its args
-/// and changes anything else gets a new one, with the same [`ObserverState`].
+/// What the engine announced for an observer. A replay that keeps its args and
+/// its worker's name and namespace, and changes anything else, gets a new one,
+/// with the same [`ObserverState`].
 struct ObserverInner {
     view: ObserverView,
     filter: Filter,
@@ -312,6 +316,13 @@ impl Observer {
     /// The function each delivery invokes.
     pub fn target(&self) -> &str {
         &self.inner.view.target
+    }
+
+    /// The worker that observes, as of this announcement. `worker_id` is
+    /// stamped by the engine; `worker_name` is what that worker calls itself.
+    /// `None` from an engine that cannot say.
+    pub fn worker(&self) -> Option<&ObservingWorker> {
+        self.inner.view.worker.as_ref()
     }
 
     /// What deliveries ship to the target.
@@ -1259,7 +1270,7 @@ pub(crate) enum HookOp {
     Added {
         namespace: String,
         revision: u64,
-        observer: ObserverView,
+        observer: Box<ObserverView>,
     },
     Removed {
         revision: u64,
@@ -1379,7 +1390,8 @@ async fn run_hooks(
                     remove_member(&iii, &entry, &mut members, &id).await;
                 }
                 for view in fresh {
-                    // changed args: removed, then added as a new observer
+                    // changed args or worker: removed, then added as a new
+                    // observer
                     if members.contains_key(&view.id) {
                         remove_member(&iii, &entry, &mut members, &view.id).await;
                     }
@@ -1406,13 +1418,13 @@ async fn run_hooks(
                     &iii,
                     &entry,
                     &mut members,
-                    observer,
+                    *observer,
                     &namespace,
                     rev,
                     Replay::Added,
                 ) {
-                    // New, with changed args, or rejected earlier: a fresh
-                    // observer.
+                    // New, with changed args or worker, or rejected earlier: a
+                    // fresh observer.
                     if members.contains_key(&observer.id) {
                         remove_member(&iii, &entry, &mut members, &observer.id).await;
                     }
@@ -1459,10 +1471,12 @@ enum Replay {
 
 /// Acks again, at `revision` and without running any hook, an observer this
 /// SDK holds that the engine announced again as `view`: one with the same
-/// args, or (when `replay` is [`Replay::Listed`]) one rejected late, whose
-/// rejection is sent again. A held observer whose filters, target, capture or
-/// capture changed is served with the new view from the ack on. Returns `view`
-/// for an observer to add as a new one (after removing the one held).
+/// setup ([`ObserverView::same_setup`]), or (when `replay` is
+/// [`Replay::Listed`]) one rejected late, whose rejection is sent again. A
+/// held observer whose filters, target, capture or `worker_id` changed is
+/// served with the new view from the ack on.
+/// Returns `view` for an observer to add as a new one (after removing the one
+/// held).
 fn ack_held(
     iii: &IIIClient,
     entry: &FunctionEntry,
@@ -1476,12 +1490,13 @@ fn ack_held(
         return Some(view);
     };
     let _indexing = entry.lock_index();
-    // A changed view with the same args, prepared before the rejection lock
+    // A changed view with the same setup, prepared before the rejection lock
     // is taken (key functions are the worker's code). `Some(None)`: a view
     // the SDK cannot serve (a filter that does not compile, a key function
     // that panics), which makes it a new observer.
-    let changed = (held.view().args == view.args && held.view() != &view)
-        .then(|| updated(entry, &held, &view, namespace));
+    let same_setup = held.view().same_setup(&view);
+    let changed =
+        (same_setup && held.view() != &view).then(|| updated(entry, &held, &view, namespace));
     // Under the rejection lock, ordered with `reject()`.
     let rejection = held
         .state()
@@ -1491,7 +1506,7 @@ fn ack_held(
     let kept = match (rejection.is_some(), replay) {
         (true, Replay::Listed) => true,
         (true, Replay::Added) => false,
-        (false, _) => held.view().args == view.args,
+        (false, _) => same_setup,
     };
     if !kept {
         return Some(view);

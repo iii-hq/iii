@@ -504,6 +504,27 @@ func TestObserveFixturesLenientDecode(t *testing.T) {
 		t.Error("a present non-object filters must be INVALID_FILTER")
 	}
 
+	// an older engine sends no worker, null reads as absent, and fields this SDK does not
+	// know are ignored
+	dec, err = UnmarshalMessage([]byte(`{"type":"functionregistered","id":"f","namespace":"default","revision":3,"local_dispatch":true,"observers":[
+		{"id":"o1","target":"t::x"},{"id":"o2","target":"t::x","worker":null},
+		{"id":"o3","target":"t::x","later":1,"worker":{"worker_id":"w-1","namespace":"batch","later":1}}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, info := range dec.FunctionRegistered.Observers {
+		obs, err := newObserver(f, info, 3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i < 2 && obs.Worker != nil {
+			t.Errorf("%s: worker %+v, want none", obs.ID, obs.Worker)
+		}
+		if i == 2 && (obs.Worker == nil || *obs.Worker != (ObservingWorker{WorkerID: "w-1", Namespace: "batch"})) {
+			t.Errorf("%s: worker %+v", obs.ID, obs.Worker)
+		}
+	}
+
 	dec, err = UnmarshalMessage([]byte(`{"type":"observerstatechanged","id":"x","state":"hibernating","reason":null,"fires":2}`))
 	if err != nil || dec.ObserverStateChanged.State != "hibernating" || toObserverState("hibernating") != ObserverPending {
 		t.Errorf("unknown state: %v %+v", err, dec.ObserverStateChanged)

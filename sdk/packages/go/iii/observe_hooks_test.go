@@ -1400,6 +1400,75 @@ func TestAReplayWithTheSameArgsRunsNoHook(t *testing.T) {
 	}
 }
 
+// A held observer announced from a worker of another name, or in another namespace, is
+// removed and then added, so its added hook decides again. Another WorkerID alone runs no
+// hook, and neither does an announcement that does not say who observes (an older engine)
+// or the one after it: the observer keeps its pointer (decision 64).
+func TestAHeldObserverOfAnotherWorkerIsAddedAgain(t *testing.T) {
+	view := func(worker *ObservingWorker) ObserverInfo {
+		info := observerInfo("a", "t::a", `{"kind":"a"}`, "")
+		info.Worker = worker
+		return info
+	}
+	nameOf := func(obs *Observer) string {
+		if obs.Worker == nil {
+			return "unknown"
+		}
+		return obs.Worker.WorkerID + " " + obs.Worker.Namespace + "/" + obs.Worker.WorkerName
+	}
+	harness := func(id string) *ObservingWorker {
+		return &ObservingWorker{WorkerID: id, WorkerName: "harness", Namespace: "default"}
+	}
+	fe := newFakeEngine(t)
+	fe.setObservers("wk::fn", 1, view(harness("w-1")))
+	c := fe.newClient()
+	var l hookLog
+	c.OnObserverAddedFor("wk::fn", func(_ context.Context, obs *Observer) error {
+		l.event("add " + nameOf(obs))
+		return nil
+	})
+	c.OnObserverRemovedFor("wk::fn", func(_ context.Context, obs *Observer) {
+		l.event("remove " + nameOf(obs))
+	})
+	fe.connect(c)
+	registerHost(t, c, "wk::fn", echoHandler)
+	fe.waitAck("wk::fn", "a", 1)
+
+	want := []string{"add w-1 default/harness"}
+	for i, step := range []struct {
+		worker *ObservingWorker
+		ran    []string
+	}{
+		{harness("w-2"), nil},
+		{harness("w-3"), nil},
+		{&ObservingWorker{WorkerID: "w-4", WorkerName: "other", Namespace: "default"}, []string{"remove w-1 default/harness", "add w-4 default/other"}},
+		{&ObservingWorker{WorkerID: "w-4", WorkerName: "other", Namespace: "batch"}, []string{"remove w-4 default/other", "add w-4 batch/other"}},
+		{&ObservingWorker{WorkerID: "w-4", Namespace: "batch"}, []string{"remove w-4 batch/other", "add w-4 batch/"}},
+		{nil, nil},
+		{harness("w-5"), nil},
+		{&ObservingWorker{WorkerID: "w-5", WorkerName: "other", Namespace: "default"}, []string{"remove w-4 batch/", "add w-5 default/other"}},
+	} {
+		held := c.Observers("wk::fn")[0]
+		revision := uint64(i + 2)
+		if i%2 == 0 { // functionregistered and observeradded alike
+			fe.setObservers("wk::fn", revision, view(step.worker))
+			fe.reconnect(c)
+		} else {
+			fe.send(&ObserverAddedMessage{FunctionID: "wk::fn", Namespace: "default", Revision: revision, Observer: view(step.worker)})
+		}
+		if a := fe.waitAck("wk::fn", "a", revision); a.Error != nil {
+			t.Fatalf("ack %d: %+v", revision, a.Error)
+		}
+		want = append(want, step.ran...)
+		if events := l.eventList(); !slices.Equal(events, want) {
+			t.Fatalf("revision %d: hooks %q, want %q", revision, events, want)
+		}
+		if same := c.Observers("wk::fn")[0] == held; same != (step.ran == nil) {
+			t.Errorf("revision %d: same pointer %v", revision, same)
+		}
+	}
+}
+
 // On a function matched by keys, an observer served a changed view is filed under the
 // keys of that view, in place of the ones it had, and no hook runs.
 func TestAReplayedViewIsFiledUnderItsKeys(t *testing.T) {

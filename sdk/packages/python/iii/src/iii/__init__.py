@@ -49,6 +49,7 @@ from .observe_types import (
     ObserverOptions,
     ObserverState,
     ObserveSource,
+    ObservingWorker,
     RemovedHook,
     Target,
 )
@@ -127,6 +128,7 @@ __all__ = [
     "ObserverOptions",
     "ObserverState",
     "ObserveSource",
+    "ObservingWorker",
     "RemovedHook",
     "Target",
 ]

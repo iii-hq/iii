@@ -1860,9 +1860,9 @@ restart it: stop the old instance before the new one starts (`strategy: Recreate
 
 ## The `Observer` object
 
-Hooks get an `Observer`: the record of what the consumer asked for. Who observes, the observer's
-metadata and its policy stay with the engine. The object stays the same for the full life of the
-observer, so the worker can keep it, for example in a map.
+Hooks get an `Observer`: the record of what the consumer asked for, with the worker that observes.
+The observer's metadata and its policy stay with the engine. The object stays the same for the full
+life of the observer, so the worker can keep it, for example in a map.
 
 | Member                  | Meaning                                                                                                                             |
 | ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
@@ -1872,11 +1872,32 @@ observer, so the worker can keep it, for example in a map.
 | `filters`               | The observer's filters in [normal form](../reference/filters#normal-form).                                                          |
 | `target`                | The target function id.                                                                                                             |
 | `capture`               | Which parts of the call its payload carries, and with them which calls the observer gets (see [`capture`](../using-iii/observers#capture)). |
+| `worker`                | The worker that observes: `worker_id` (its connection id, stamped by the engine), `worker_name` (the name it declared, absent when it declared none), and `namespace`. Absent from an older engine. |
 | `matches(call)`         | Evaluates the observer's capture and filters on a call. The outcomes that fire it come from the engine's `fires_on`, or, from an engine without `observe.capture`, from the deprecated legacy `on`. |
 | `accepted()`            | Resolves once the SDK has acknowledged the observer. See [Send an observer its initial state](#send-an-observer-its-initial-state). |
 | `reject(code, message)` | Late rejection of an active observer. See [Reject an observer later](#reject-an-observer-later).                                    |
 
+In Rust, `worker` is a method, `worker()`; in Go it is the field `Worker`, `nil` when absent.
+
 To reject an observer from `onObserverAdded`, throw `new ObserveRejection(code, message)`.
+
+Know what each value of `worker` proves before you decide with it:
+
+- `worker.worker_id` comes from the engine, and is the connection id at the time the observer was
+  announced. It goes stale when a new instance of the worker takes the observer over.
+- `worker` as a whole is what the engine knew when it announced the observer. A worker that registers
+  its name after it observed is not announced again: your hook may see no `worker_name`.
+- `worker.worker_name` is the name the worker gave itself. It is unique among the live workers of its
+  namespace, except for names that start with `iii-cli:`, which CLI commands share:
+  `iii observe` is `iii-cli:observe`, unless its telemetry is off. Any worker can take a free name,
+  so the name does not prove who observes.
+
+When the observing worker disconnects, its observers are removed, and your hooks run again when it
+comes back. An observer that your worker still holds, for example after your own worker reconnects,
+runs no hook when it is announced again with the same `args`, from a worker with the same
+`worker_name` and `namespace`. A new `worker_id` alone is no change. If any of those three differ, it
+is removed and then added, so your hook decides again. An announcement that does not say who
+observes, from an older engine, is compared by its `args` alone.
 
 ## The `Call` object
 

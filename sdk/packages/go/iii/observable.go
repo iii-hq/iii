@@ -239,7 +239,8 @@ func (f *functionObservers) onObserverAdded(msg *ObserverAddedMessage, epoch uin
 			if f.reack(held, info, msg.Revision, msg.Namespace, epoch, releases, false) {
 				return
 			}
-			// other args, or rejected late: a fresh observer, after the one held is removed
+			// other args, another worker, or rejected late: a fresh observer, after the one
+			// held is removed
 			f.remove(info.ID)
 		}
 		f.add(info, msg.Revision, msg.Namespace, epoch, releases)
@@ -426,9 +427,9 @@ func (f *functionObservers) ack(id string, revision uint64, namespace string, ep
 
 // applySet diffs the engine's full set against what this SDK holds: removed ->
 // removed hooks; new -> added hooks; held -> acked again without the hooks (reack; the
-// engine marks a replayed set pending until acked). A held observer with other args is
-// removed, then added. Nothing is applied once the function was released after the
-// set arrived (releases is the release count then).
+// engine marks a replayed set pending until acked). A held observer with other args or
+// another worker is removed, then added. Nothing is applied once the function was
+// released after the set arrived (releases is the release count then).
 func (f *functionObservers) applySet(list []ObserverInfo, revision uint64, namespace string, epoch uint64, releases int) {
 	f.mu.Lock()
 	released := f.releasedSinceLocked(releases)
@@ -581,21 +582,25 @@ func (f *functionObservers) refuse(obs *Observer, revision uint64, namespace str
 }
 
 // reack acks again, at revision and without running any hook, an observer this SDK
-// holds that the engine announced again as info (decision 44): one with the same args,
-// served from the ack on with the filters, target, capture and on it was announced with,
-// or, when listed by functionregistered, one rejected late, whose rejection is sent
-// again (it stays in force until a fresh observeradded starts the observer over). A
-// changed view is a new *Observer sharing held's state, in held's place and filed under
-// its own keys. It reports false for an observer to add as a new one after removing the
-// one held: other args, a late rejection announced by observeradded, or a view this SDK
-// cannot serve (filters that do not compile, keys that panic).
+// holds that the engine announced again as info (decisions 44 and 64): one with the same
+// args and worker (its name and namespace), served from the ack on with the filters,
+// target, capture and on it was announced with, or, when listed by functionregistered,
+// one rejected late, whose rejection is sent again (it stays in force until a fresh
+// observeradded starts the observer over). A changed view is a new *Observer sharing
+// held's state, in held's place and filed under its own keys. It reports false for an
+// observer to add as a new one after removing the one held: other args, another worker, a
+// late rejection announced by observeradded, or a view this SDK cannot serve (filters
+// that do not compile, keys that panic).
 func (f *functionObservers) reack(held *Observer, info ObserverInfo, revision uint64, namespace string, epoch uint64, releases int, listed bool) bool {
 	argsKey, viewKey := viewKeysOf(info)
-	sameArgs := argsKey == held.argsKey
+	worker := workerKey(info.Worker)
+	// An older engine does not say who observes: then the worker is not compared.
+	sameWorker := worker == held.workerKey || worker == "" || held.workerKey == ""
+	sameSetup := argsKey == held.argsKey && sameWorker
 	// A changed view, prepared outside mu: key functions are the worker's code.
 	var next *Observer
 	served := true
-	if sameArgs && viewKey != held.viewKey {
+	if sameSetup && viewKey != held.viewKey {
 		next, served = f.nextView(held, info)
 	}
 	f.mu.Lock()
@@ -614,7 +619,7 @@ func (f *functionObservers) reack(held *Observer, info ObserverInfo, revision ui
 			f.mu.Unlock()
 			return false
 		}
-	case !sameArgs, !served:
+	case !sameSetup, !served:
 		f.mu.Unlock()
 		return false
 	case next != nil:
@@ -637,6 +642,7 @@ func (f *functionObservers) reack(held *Observer, info ObserverInfo, revision ui
 		}
 	}
 	held.revision = revision
+	held.workerKey = worker
 	f.mu.Unlock()
 	f.ack(held.id, revision, namespace, epoch, rejection)
 	return true
@@ -871,18 +877,18 @@ func (f *functionObservers) currentNamespace() string {
 }
 
 // Observer is an observer as the worker that hosts the observed function sees it (in
-// its hooks and in [Client.Observers]): its args, filters, target and capture.
-// Never its metadata, policy or the observing worker. Its fields are set when it is
+// its hooks and in [Client.Observers]): its args, filters, target and capture, and the
+// worker that observes. Never its metadata or policy. Its fields are set when it is
 // added; the SDK keeps its own copy of what it reads, so changing them changes nothing
 // but the host's view. The pointer is stable while the engine announces the same view
 // of the observer, so hosts keep it in their own index (expression -> observers, route
 // table).
 //
-// The engine may announce an observer again with the same args and other filters,
-// target or capture (a replay): it stays the same observer and no hook runs. From
-// then on it is served, and listed by [Client.Observers], as a new *Observer with that
-// view; Reject and Accepted act on the observer through either pointer, and pointers
-// handed out earlier keep the view they were made with.
+// The engine may announce an observer again with the same args, from the same worker (its
+// name and namespace), and other filters, target or capture (a replay): it stays the same
+// observer and no hook runs. From then on it is served, and listed by [Client.Observers],
+// as a new *Observer with that view; Reject and Accepted act on the observer through
+// either pointer, and pointers handed out earlier keep the view they were made with.
 type Observer struct {
 	ID string
 	// FunctionID is the observed function (the one this worker hosts).
@@ -897,6 +903,12 @@ type Observer struct {
 	Target string
 	// Capture is what the target's payload carries, and the outcomes that fire it.
 	Capture []Capture
+	// Worker is the worker that observes: its WorkerID is stamped by the engine, its
+	// WorkerName is what that worker calls itself. nil from an engine that cannot say.
+	// It is as of the announcement this *Observer was made from: a new connection of
+	// the same worker makes no new *Observer, so WorkerID can be an earlier
+	// connection's.
+	Worker *ObservingWorker
 
 	owner *functionObservers
 	// The SDK's own copies of what it reads: the exported fields are the host's.
@@ -935,6 +947,9 @@ type observerState struct {
 	// its added hook resolved, or the observer was accepted. tearDown clears it as it
 	// runs the level's removed hook (read and written on the function's queue only).
 	setUp [2]bool
+	// workerKey is the worker that observes as last announced (read and written on the
+	// function's queue only).
+	workerKey string
 	// guarded by owner.mu
 	revision  uint64
 	rejection *ErrorBody
@@ -954,7 +969,7 @@ func newObserver(f *functionObservers, info ObserverInfo, revision uint64) (*Obs
 	if err != nil {
 		return nil, err
 	}
-	obs.observerState = &observerState{revision: revision, settled: make(chan struct{})}
+	obs.observerState = &observerState{workerKey: workerKey(info.Worker), revision: revision, settled: make(chan struct{})}
 	return obs, nil
 }
 
@@ -966,6 +981,7 @@ func observerView(f *functionObservers, info ObserverInfo) (*Observer, error) {
 		FunctionID: f.functionID,
 		Target:     info.Target,
 		Capture:    capture,
+		Worker:     info.Worker,
 		owner:      f,
 	}
 	obs.id, obs.target, obs.capture = info.ID, info.Target, slices.Clone(capture)
@@ -994,13 +1010,24 @@ func viewDefaults(info ObserverInfo) []Capture {
 }
 
 // viewKeysOf identifies the view info announces: its args, and its filters, target,
-// capture.
+// capture. Not its worker: hosts index observers by pointer, and neither a new connection
+// of the same worker nor an engine that starts to say who observes may replace the one
+// they hold (see workerKey).
 func viewKeysOf(info ObserverInfo) (argsKey, viewKey string) {
 	capture := viewDefaults(info)
 	onSuccess, onError := viewFiring(info)
 	return canonicalJSON(objectOrEmpty(info.Args)),
 		canonicalJSON(objectOrEmpty(info.Filters)) + "\x00" + info.Target + "\x00" + fmt.Sprint(capture) +
 			"\x00" + fmt.Sprint(onSuccess, onError)
+}
+
+// workerKey identifies the worker that observes, whatever connection it is on: its name
+// and namespace, "" from an engine that cannot say.
+func workerKey(worker *ObservingWorker) string {
+	if worker == nil {
+		return ""
+	}
+	return worker.Namespace + "\x00" + worker.WorkerName
 }
 
 // settle resolves Accepted, once.

@@ -410,6 +410,41 @@ async fn an_observer_changes_hands_without_its_host_hearing_of_it() {
     assert!(eventually(|| t.engine.observers.is_empty()).await);
 }
 
+/// The host of an observer that changed hands reads who observes now the next
+/// time it is told of the observer.
+#[tokio::test]
+async fn an_observer_that_changed_hands_names_the_replacement() {
+    let t = engine().await;
+    let mut supervisor = connect(&t, "supervisor", true).await;
+    let mut source = connect(&t, "source", true).await;
+    source.register_function("source::event").await;
+    registered(&t.engine, "default", "source::event").await;
+    let observe = |id: &str| json!({ "type": "observe", "id": id, "source": { "function_id": "source::event" }, "target": { "function_id": "svc::on" } });
+
+    let mut old = connect(&t, "svc", true).await;
+    old.register_function("svc::on").await;
+    old.observe_active(observe(OLD)).await;
+    let id = opened(&mut supervisor, "svc").await;
+    let mut next = replacement(&t, &["svc::on"]).await;
+    next.send(observe(NEXT)).await;
+    let completing = complete(&mut supervisor, &id, 5_000).await;
+    let done = supervisor.result(completing).await;
+    assert_eq!(done["result"]["status"], "completed", "{done}");
+    next.expect("its observeresult", |f| f["type"] == "observeresult")
+        .await;
+
+    source.discard_received();
+    source.register_function("source::event").await;
+    let listed = source
+        .expect("functionregistered", |f| f["type"] == "functionregistered")
+        .await;
+    let view = listed["observers"]
+        .as_array()
+        .and_then(|all| all.iter().find(|view| view["id"] == OLD))
+        .unwrap_or_else(|| panic!("the observer that changed hands: {listed}"));
+    assert_eq!(view["worker"]["worker_id"], json!(next.worker_id), "{view}");
+}
+
 /// What the replacement registers another way, under the same id or not,
 /// takes the place of what the old worker had.
 #[tokio::test]

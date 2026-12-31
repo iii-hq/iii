@@ -989,9 +989,23 @@ pub struct ObserveTarget {
     pub namespace: Option<String>,
 }
 
+/// The worker that observes, as the engine knew it when it announced the
+/// observer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservingWorker {
+    /// The observing connection's id, stamped by the engine (the nil UUID for
+    /// an observer the engine owns). It can go stale: nothing is announced
+    /// when a new instance of the worker takes the observer over.
+    pub worker_id: String,
+    /// The name the observing worker declared for itself, no proof of who it
+    /// is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_name: Option<String>,
+    pub namespace: String,
+}
+
 /// An observer as its function's host sees it (`functionregistered`,
-/// `observeradded`): never the observer's metadata, policy or observing
-/// worker.
+/// `observeradded`): never the observer's metadata or policy.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ObserverView {
     pub id: String,
@@ -1018,9 +1032,27 @@ pub struct ObserverView {
     /// absent; deprecated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on: Option<Value>,
+    /// Who observes; absent from an older engine, which cannot say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<ObservingWorker>,
 }
 
 impl ObserverView {
+    /// Whether `other`, a view of the same observer, asks for the same setup:
+    /// the same args, from the same worker. One that does not is a new observer
+    /// for the function's added and removed hooks.
+    pub(crate) fn same_setup(&self, other: &Self) -> bool {
+        // Not by `worker_id`, which every reconnect changes; an older engine
+        // does not say who observes.
+        let same_worker = match (&self.worker, &other.worker) {
+            (Some(held), Some(new)) => {
+                held.worker_name == new.worker_name && held.namespace == new.namespace
+            }
+            _ => true,
+        };
+        self.args == other.args && same_worker
+    }
+
     /// Whether a call that ended in success (or not) fires this observer:
     /// from `fires_on`, or else from the legacy `on`, never from `capture`.
     pub fn fires_on(&self, success: bool) -> bool {

@@ -5360,7 +5360,7 @@ impl IIIClient {
                     HookOp::Added {
                         namespace,
                         revision,
-                        observer,
+                        observer: Box::new(observer),
                     },
                 ),
                 None => {

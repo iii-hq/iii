@@ -272,19 +272,16 @@ async fn an_observer_waits_for_its_owners_ack() {
         json!(["input", "output", "caller"]),
         "decision 62: the default captures no metadata"
     );
-    for key in [
-        "metadata",
-        "on",
-        "deliver",
-        "worker",
-        "max_in_flight",
-        "legacy",
-    ] {
+    for key in ["metadata", "on", "deliver", "max_in_flight", "legacy"] {
         assert!(
             view.get(key).is_none(),
             "`{key}` is not the owner's business: {view}"
         );
     }
+    assert_eq!(
+        view["worker"]["worker_name"], "sink",
+        "decision 64: the owner reads who observes: {view}"
+    );
 
     // Not acked: a routed call is not evaluated, and a report naming the
     // observer is dropped.

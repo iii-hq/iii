@@ -296,7 +296,7 @@ class ObserverStateChangedMessage(_WireModel):
 
 class ObserverInfoWire(_WireModel):
     """An observer as the host of its function sees it (``observeradded.observer``,
-    ``functionregistered.observers[]``): never its metadata, policy or worker."""
+    ``functionregistered.observers[]``): never its metadata or policy."""
 
     id: str = ""
     args: dict[str, Any] = Field(default_factory=dict)
@@ -312,6 +312,14 @@ class ObserverInfoWire(_WireModel):
     #: The legacy ``on`` of an engine without ``observe.capture`` (absent: success;
     #: ``"error"``; ``"complete"``), read only when ``fires_on`` is ``None``. Deprecated.
     on: Any = None
+    #: Who observes; ``None`` from an older engine, which cannot say.
+    worker: dict[str, Any] | None = None
+
+    @field_validator("worker", mode="before")
+    @classmethod
+    def _worker(cls, v: Any) -> Any:
+        keys = ("worker_id", "worker_name", "namespace")
+        return {k: v[k] for k in keys if isinstance(v.get(k), str)} if isinstance(v, dict) else None
 
     @field_validator("fires_on", mode="before")
     @classmethod

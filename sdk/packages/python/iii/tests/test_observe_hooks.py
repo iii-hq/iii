@@ -670,6 +670,76 @@ def test_changed_args_are_a_different_observer(engine: FakeEngine, connect: Any)
     assert log == ["added {'x': 1}", "removed {'x': 1}", "added {'x': 2}"]
 
 
+def test_an_observer_says_who_observes(engine: FakeEngine, connect: Any) -> None:
+    """An older engine does not say, and fields this SDK does not know are ignored."""
+    client = connect(engine)
+    seen: list[Observer] = []
+    client.on_observer_added("who::fn", seen.append)
+    client.register_function("who::fn", lambda data: data)
+    who = {"worker_id": "w-1", "worker_name": "harness", "namespace": "batch"}
+    newer = {**observer_info("new", "t::a"), "worker": {**who, "later": 1}, "later": 1}
+    engine.deliver(function_registered("who::fn", [newer, observer_info("older", "t::a")], revision=1))
+    engine.wait_for(lambda: len(acks(engine)) == 2, what="the acks")
+    assert [(obs.id, obs.worker) for obs in seen] == [("new", who), ("older", None)]
+
+
+def test_a_worker_announced_without_a_namespace_is_compared_without_one() -> None:
+    from iii.observable import _same_worker
+
+    assert _same_worker({"worker_id": "a"}, {"worker_id": "b"})
+    assert not _same_worker({"worker_id": "a"}, {"worker_id": "a", "namespace": "batch"})
+
+
+def test_a_held_observer_announced_from_another_worker_is_removed_and_then_added(
+    engine: FakeEngine, connect: Any
+) -> None:
+    """Decision 64: a worker of another name or namespace runs the hooks
+    again; another ``worker_id`` alone runs none and is served; an
+    announcement that does not say who observes (an older engine) runs none,
+    and neither does the one after it."""
+    client = connect(engine)
+    log: list[str] = []
+    client.on_observer_added("wk::fn", lambda obs: log.append(f"added {obs.worker}"))
+    client.on_observer_removed("wk::fn", lambda obs: log.append(f"removed {obs.worker}"))
+    ref = client.register_function("wk::fn", lambda data: data)
+
+    def view(worker: dict[str, Any] | None) -> dict[str, Any]:
+        info = observer_info("a", "t::a")
+        return info if worker is None else {**info, "worker": worker}
+
+    harness = {"worker_id": "w-1", "worker_name": "harness", "namespace": "default"}
+    reconnected = {**harness, "worker_id": "w-3"}
+    other = {"worker_id": "w-2", "worker_name": "other", "namespace": "default"}
+    in_batch = {**other, "namespace": "batch"}
+    unnamed = {"worker_id": "w-2", "namespace": "batch"}
+    engine.deliver(function_registered("wk::fn", [view(harness)], revision=1))
+    engine.wait_for(lambda: acks(engine), what="the ack")
+    assert log == [f"added {harness}"]
+
+    steps: list[tuple[dict[str, Any] | None, list[str]]] = [
+        (reconnected, []),
+        (harness, []),
+        (other, [f"removed {harness}", f"added {other}"]),
+        (in_batch, [f"removed {other}", f"added {in_batch}"]),
+        (unnamed, [f"removed {in_batch}", f"added {unnamed}"]),
+        (None, []),
+        (harness, []),
+        (other, [f"removed {harness}", f"added {other}"]),
+    ]
+    for revision, (worker, ran) in enumerate(steps, start=2):
+        log.clear()
+        # `functionregistered` and `observeradded` alike.
+        if revision % 2 == 0:
+            engine.deliver(function_registered("wk::fn", [view(worker)], revision=revision))
+        else:
+            engine.deliver(observer_added("wk::fn", revision, view(worker)))
+        engine.wait_for(lambda n=revision: len(acks(engine)) == n, what="the ack")
+        assert log == ran
+        assert _ack_ids(engine)[-1] == ("a", revision, None)
+        [held] = ref.observers()
+        assert held.worker == worker
+
+
 def test_an_observer_announced_again_with_the_same_args_runs_no_hook_and_is_served_with_that_view(
     engine: FakeEngine, connect: Any
 ) -> None:
