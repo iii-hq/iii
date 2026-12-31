@@ -831,6 +831,7 @@ impl ObserverRegistry {
             });
         }
 
+        self.name_observers(worker.id, std::slice::from_ref(&observer));
         engine.record_observer(worker, &observer);
         self.catch_up(&observer);
         // A sealed observer: an adapter that registered between the checks above and the
@@ -1138,6 +1139,26 @@ impl ObserverRegistry {
             Arc::from(namespace)
         };
         (name, namespace)
+    }
+
+    /// The worker on `connection` registered (`engine::workers::register`),
+    /// maybe after it observed: its observers say who it is from now on.
+    pub(crate) fn worker_registered(&self, connection: Uuid) {
+        self.name_observers(connection, &self.observing_for(connection));
+    }
+
+    /// Gives `observers` the name and namespace the worker on `connection`
+    /// registered with; one that declared no name leaves them as they are.
+    /// They are indexed under `connection` already, so a registration that
+    /// runs meanwhile finds them there or is read here. Their functions'
+    /// hosts hear nothing, as after a hand-over.
+    fn name_observers(&self, connection: Uuid, observers: &[Arc<Observer>]) {
+        let (Some(worker_name), namespace) = self.worker_identity(connection) else {
+            return;
+        };
+        for observer in observers {
+            observer.name_observing(connection, worker_name.clone(), namespace.clone());
+        }
     }
 
     /// Whether `worker`, observing under the id of `existing` (another
@@ -1500,25 +1521,16 @@ impl ObserverRegistry {
             .remove(&previous)
             .map(|(_, held)| held)
             .unwrap_or_default();
-        // The worker may be back under another name or namespace. One that has
-        // declared no name yet keeps the pair its observers had, which
-        // `left_behind_by` knows it by.
-        let (declared, declared_in) = self.worker_identity(connection);
         let mut admitted = Vec::new();
         for Held(observer) in held {
             let observing = observer.observing();
             if observing.connection != previous {
                 continue;
             }
-            let (worker_name, namespace) = if declared.is_some() {
-                (declared.clone(), declared_in.clone())
-            } else {
-                (observing.worker_name, observing.namespace)
-            };
             observer.set_observing(Observing {
                 connection,
-                worker_name,
-                namespace,
+                worker_name: observing.worker_name,
+                namespace: observing.namespace,
                 session: new_connection.session.clone(),
                 answered: false,
             });
@@ -1565,6 +1577,8 @@ impl ObserverRegistry {
             }
             admitted.push(observer);
         }
+        // The worker may be back under another name or namespace.
+        self.name_observers(connection, &admitted);
         let mut given = Vec::new();
         for mut tombstone in self.tombstones.iter_mut() {
             if tombstone.connection == previous {
@@ -1788,6 +1802,41 @@ mod tests {
         assert_eq!(&*a_namespace, crate::protocol::DEFAULT_NAMESPACE);
         assert!(Arc::ptr_eq(&a_namespace, &b_namespace));
         assert!(Arc::ptr_eq(&a_namespace, &c_namespace), "one `default`");
+    }
+
+    /// A registration handled while an `observe` of its connection is being
+    /// created, too early to find the observer, names it all the same.
+    #[tokio::test]
+    async fn a_registration_during_the_creation_names_the_observer() {
+        let engine = engine_with_functions();
+        let (worker, _socket) = test_support::worker(&engine);
+        let (registering, id) = (engine.clone(), worker.id);
+        *engine.observers.before_publish.lock().unwrap() = Some(Box::pin(async move {
+            registering.worker_registry.update_worker_metadata(
+                &id,
+                "node".to_string(),
+                None,
+                Some("jobs".to_string()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+            registering.observers.worker_registered(id);
+        }));
+        test_support::observe_request(
+            &engine,
+            &worker,
+            test_support::request("obs", "test::src", "test::dst", None),
+        )
+        .await;
+        let observer = engine.observers.get("obs").unwrap();
+        // Read for a connection the observer has left: not its name.
+        observer.name_observing(uuid::Uuid::new_v4(), Arc::from("left"), Arc::from("batch"));
+        let (name, namespace) = observer.observing_names();
+        assert_eq!((name.as_deref(), &*namespace), (Some("jobs"), "default"));
     }
 
     /// A refused `observe` leaves nothing in the engine (decision 56): its

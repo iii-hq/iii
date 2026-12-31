@@ -129,16 +129,19 @@ where
     Option::<T>::deserialize(deserializer).map(Option::unwrap_or_default)
 }
 
-/// Reads `observe.agent`: `null` is absent, and a value that is not an object
-/// fails (serde also reads a struct from an array).
+/// Reads `observe.agent`: `null` is absent, an empty `id` is no `id`, and a
+/// value that is not an object fails (serde also reads a struct from an array).
 fn deserialize_agent<'de, D>(deserializer: D) -> Result<Option<ObserverAgent>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    Option::<serde_json::Map<String, Value>>::deserialize(deserializer)?
-        .map(|agent| serde_json::from_value(Value::Object(agent)))
-        .transpose()
-        .map_err(serde::de::Error::custom)
+    let Some(agent) = Option::<serde_json::Map<String, Value>>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    let mut agent: ObserverAgent =
+        serde_json::from_value(Value::Object(agent)).map_err(serde::de::Error::custom)?;
+    agent.id = agent.id.filter(|id| !id.is_empty());
+    Ok(Some(agent))
 }
 
 /// Deserialize a present field as `Some(value)` even when the value is `null`.
@@ -917,12 +920,12 @@ pub struct ObservingWorker {
 }
 
 /// The agent behind an observer, as the observing worker (the one that runs
-/// the agent) declares it. The engine relays it unchanged and checks nothing
-/// but the length of `id`. Its absence does not mean that a person observes.
+/// the agent) declares it. The engine relays it and checks nothing but the
+/// length of `id`. Its absence does not mean that a person observes.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ObserverAgent {
     /// The observing worker's own id for the agent (a session id, for
-    /// example), at most 128 bytes.
+    /// example), at most 128 bytes. An empty one counts as none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
 }

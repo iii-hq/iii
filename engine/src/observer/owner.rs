@@ -2646,7 +2646,7 @@ fn waits_behind(entry: &FunctionEntry, observer: &Observer, announced: Announcem
 /// it fires on; a host without `observe.capture` (0.25, rc) decides them
 /// from `on` alone, so it also gets the legacy `on` (decision 61). `worker` is
 /// who observes now: a `Reattach` announces the observer again, a hand-over
-/// does not (decision 64).
+/// and a later registration do not (decision 64).
 pub(crate) fn view(observer: &Observer, host: HostView) -> ObserverView {
     let observing = observer.observing();
     ObserverView {

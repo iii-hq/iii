@@ -447,15 +447,23 @@ async fn a_reattach_under_another_name_announces_that_name() {
     assert_eq!(one["worker"], worker, "{one}");
 }
 
-/// A worker that comes back and declares no name before the grace timer fixes
-/// its namespace is announced under the name it had.
-#[tokio::test]
-async fn a_reattach_with_no_name_yet_keeps_the_name_it_had() {
-    let t = spawn(Setup {
+/// An engine whose grace timer fixes the namespace of a connection that does
+/// not register soon.
+async fn spawn_with_a_short_grace() -> TestEngine {
+    spawn(Setup {
         namespace_grace_ms: Some(200),
         ..Setup::default()
     })
-    .await;
+    .await
+}
+
+/// A worker that comes back and declares no name before the grace timer fixes
+/// its namespace is announced under the name it had. A registration that
+/// declares no name leaves it, one that declares a name changes it, and the
+/// host is told of neither.
+#[tokio::test]
+async fn a_reattach_with_no_name_yet_keeps_the_name_it_had() {
+    let t = spawn_with_a_short_grace().await;
     let (mut orders, _) = orders_host(&t, "orders", CAPTURE_HOST).await;
     let (_, previous) = observed_then_left(&t, &mut orders).await;
     let mut back = Client::open(t.port, "harness").await;
@@ -467,11 +475,69 @@ async fn a_reattach_with_no_name_yet_keeps_the_name_it_had() {
     .await;
     back.register_function("sink::orders").await;
     let again = added(&mut orders, "obs").await;
-    assert_eq!(
-        again["observer"]["worker"],
-        json!({ "worker_id": back.worker_id, "worker_name": "harness", "namespace": "default" }),
-        "{again}"
-    );
+    let named = |name: &str| json!({ "worker_id": back.worker_id, "worker_name": name, "namespace": "default" });
+    let (harness, jobs) = (named("harness"), named("jobs"));
+    assert_eq!(again["observer"]["worker"], harness, "{again}");
+
+    orders.discard_received();
+    for (registration, worker) in [
+        (json!({ "runtime": "test" }), harness),
+        (json!({ "runtime": "test", "name": "jobs" }), jobs),
+    ] {
+        let answer = info(&mut back, "engine::workers::register", registration).await;
+        assert_eq!(answer, json!({ "success": true }));
+        let one = info(&mut back, "engine::observers::get", json!({ "id": "obs" })).await;
+        assert_eq!(one["worker"], worker, "{one}");
+    }
+    // The answer to a call of its own comes after what it was sent before.
+    info(&mut orders, "engine::observers::list", json!({})).await;
+    assert!(!orders.has_seen(|f| f["type"] == "observeradded" || f["type"] == "observerremoved"));
+}
+
+/// A worker that registers after it observed, the grace timer having fixed
+/// its namespace, is the one its observers name: to the host that comes later,
+/// and in `engine::observers::get`.
+#[tokio::test]
+async fn a_registration_after_observe_names_the_worker() {
+    let t = spawn_with_a_short_grace().await;
+    let mut jobs = Client::open(t.port, "jobs").await;
+    jobs.register_function("sink::orders").await;
+    let answer = jobs.observe(observe_orders("obs", Value::Null)).await;
+    assert_eq!(answer["state"], "pending", "{answer}");
+    let get = json!({ "id": "obs" });
+    let one = info(&mut jobs, "engine::observers::get", get.clone()).await;
+    let mut worker = json!({ "worker_id": jobs.worker_id, "namespace": "default" });
+    assert_eq!(one["worker"], worker, "{one}");
+
+    let registration = json!({ "runtime": "test", "name": "jobs", "features": CAPTURE_HOST });
+    let answer = info(&mut jobs, "engine::workers::register", registration).await;
+    assert_eq!(answer, json!({ "success": true }));
+    worker["worker_name"] = json!("jobs");
+    let one = info(&mut jobs, "engine::observers::get", get).await;
+    assert_eq!(one["worker"], worker, "{one}");
+    let (_orders, registered) = orders_host(&t, "orders", CAPTURE_HOST).await;
+    assert_eq!(registered["observers"][0]["worker"], worker, "{registered}");
+}
+
+/// An empty `agent.id` is no `id`: `{ "id": "" }` and `{}` are the same mark,
+/// stored, relayed and replayed as `{}`.
+#[tokio::test]
+async fn an_empty_agent_id_counts_as_none() {
+    let t = spawn_engine(ObserversConfig::default()).await;
+    let (mut orders, _) = orders_host(&t, "orders", CAPTURE_HOST).await;
+    let mut harness = sink(&t, "harness").await;
+    for (id, first, replay) in [
+        ("obs-empty", json!({ "id": "" }), json!({})),
+        ("obs-none", json!({}), json!({ "id": "" })),
+    ] {
+        harness.observe(observe_orders(id, first)).await;
+        let view = added(&mut orders, id).await["observer"].clone();
+        assert_eq!(view["agent"], json!({}), "{view}");
+        let one = info(&mut harness, "engine::observers::get", json!({ "id": id })).await;
+        assert_eq!(one["agent"], json!({}), "{one}");
+        let answer = harness.observe(observe_orders(id, replay)).await;
+        assert_eq!(answer["state"], "pending", "{answer}");
+    }
 }
 
 /// An `agent` that is not an object, or whose `id` is not a string or is

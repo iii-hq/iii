@@ -1341,6 +1341,21 @@ impl Observer {
         self.status.write().observing = observing;
     }
 
+    /// Names its observing worker, unless it left `connection` meanwhile (a
+    /// hand-over, a `Reattach`).
+    pub(crate) fn name_observing(
+        &self,
+        connection: Uuid,
+        worker_name: Arc<str>,
+        namespace: Arc<str>,
+    ) {
+        let mut status = self.status.write();
+        if status.observing.connection == connection {
+            status.observing.worker_name = Some(worker_name);
+            status.observing.namespace = namespace;
+        }
+    }
+
     pub(crate) fn set_expiry_timer(&self, handle: tokio::task::AbortHandle) {
         let mut timers = self.timers.write();
         timers.expiry = Some(handle);
