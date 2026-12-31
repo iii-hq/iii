@@ -670,6 +670,66 @@ def test_changed_args_are_a_different_observer(engine: FakeEngine, connect: Any)
     assert log == ["added {'x': 1}", "removed {'x': 1}", "added {'x': 2}"]
 
 
+def test_an_observer_says_who_observes_and_for_which_agent(engine: FakeEngine, connect: Any) -> None:
+    """An older engine says neither, and fields this SDK does not know are ignored."""
+    client = connect(engine)
+    seen: list[Observer] = []
+    client.on_observer_added("who::fn", seen.append)
+    client.register_function("who::fn", lambda data: data)
+    who = {"worker_id": "w-1", "worker_name": "harness", "namespace": "batch"}
+    newer = {
+        **observer_info("new", "t::a"),
+        "worker": {**who, "later": 1},
+        "agent": {"id": "s-1", "later": 1},
+        "later": 1,
+    }
+    engine.deliver(function_registered("who::fn", [newer, observer_info("older", "t::a")], revision=1))
+    engine.wait_for(lambda: len(acks(engine)) == 2, what="the acks")
+    assert [(obs.id, obs.worker, obs.agent) for obs in seen] == [("new", who, {"id": "s-1"}), ("older", None, None)]
+
+
+def test_a_held_observer_announced_with_another_agent_is_removed_and_then_added(
+    engine: FakeEngine, connect: Any
+) -> None:
+    """Decision 64: another agent, one more or one less runs the hooks again;
+    another worker alone runs none and is served."""
+    client = connect(engine)
+    log: list[str] = []
+    client.on_observer_added("ag::fn", lambda obs: log.append(f"added {obs.agent}"))
+    client.on_observer_removed("ag::fn", lambda obs: log.append(f"removed {obs.agent}"))
+    ref = client.register_function("ag::fn", lambda data: data)
+
+    def view(worker_id: str, agent: dict[str, Any] | None) -> dict[str, Any]:
+        info = {**observer_info("a", "t::a"), "worker": {"worker_id": worker_id, "namespace": "default"}}
+        return info if agent is None else {**info, "agent": agent}
+
+    engine.deliver(function_registered("ag::fn", [view("w-1", {"id": "s-1"})], revision=1))
+    engine.wait_for(lambda: acks(engine), what="the ack")
+    assert log == ["added {'id': 's-1'}"]
+
+    steps: list[tuple[str, dict[str, Any] | None, list[str]]] = [
+        ("w-2", {"id": "s-1"}, []),
+        ("w-2", {"id": "s-2"}, ["removed {'id': 's-1'}", "added {'id': 's-2'}"]),
+        ("w-2", {}, ["removed {'id': 's-2'}", "added {}"]),
+        ("w-3", {}, []),
+        ("w-3", None, ["removed {}", "added None"]),
+        ("w-3", {}, ["removed None", "added {}"]),
+    ]
+    for revision, (worker_id, agent, ran) in enumerate(steps, start=2):
+        log.clear()
+        info = view(worker_id, agent)
+        # `functionregistered` and `observeradded` alike.
+        if revision % 2 == 0:
+            engine.deliver(function_registered("ag::fn", [info], revision=revision))
+        else:
+            engine.deliver(observer_added("ag::fn", revision, info))
+        engine.wait_for(lambda n=revision: len(acks(engine)) == n, what="the ack")
+        assert log == ran
+        assert _ack_ids(engine)[-1] == ("a", revision, None)
+        [held] = ref.observers()
+        assert (held.worker, held.agent) == ({"worker_id": worker_id, "namespace": "default"}, agent)
+
+
 def test_an_observer_announced_again_with_the_same_args_runs_no_hook_and_is_served_with_that_view(
     engine: FakeEngine, connect: Any
 ) -> None:

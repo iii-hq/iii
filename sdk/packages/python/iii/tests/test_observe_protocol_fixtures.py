@@ -222,6 +222,16 @@ def test_engine_only_fixtures_carry_the_0_25_observe_object_no_registration_here
             "alerts::payment-failed",
             {"id": "c81e2f4a-5b6c-4d7e-9f0a-1b2c3d4e5f60", "metadata": {"team": "payments-oncall"}, "max_in_flight": 4},
         ),
+        (
+            "observe-agent.json",
+            {"function_id": "orders::create", "capture": ["output"]},
+            "harness::deliver",
+            {
+                "id": "7a3e9c1d-5b2f-4d8a-9c6e-0f1b2d3a4c5e",
+                "metadata": {"session_id": "s_01hzx4"},
+                "agent": {"id": "s_01hzx4"},
+            },
+        ),
     ],
 )
 def test_observe_frames_equal_the_fixture(

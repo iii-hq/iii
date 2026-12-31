@@ -130,6 +130,7 @@ def build_observe_message(
         max_fires=opts.get("max_fires"),
         expires_in_ms=opts.get("expires_in_ms"),
         max_in_flight=opts.get("max_in_flight"),
+        agent=opts.get("agent"),
     )
 
 
