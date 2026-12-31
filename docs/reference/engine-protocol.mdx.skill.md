@@ -8,8 +8,8 @@
 <Note>
   This page documents the wire-level protocol the engine and SDK workers exchange. Most projects use
   a language SDK ([Node](./sdk-node), [Python](./sdk-python), [Rust](./sdk-rust), [Go](./sdk-go),
-  [Browser](./sdk-browser)) and never touch the protocol directly. The shapes below are the source
-  of truth those SDKs serialize to.
+  [Browser](./sdk-browser), [Kova](./sdk-kova), [Blood](./sdk-blood)) and never touch the protocol
+  directly. The shapes below are the source of truth those SDKs serialize to.
 </Note>
 
 <Note>

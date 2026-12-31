@@ -290,7 +290,9 @@
                   "next/reference/sdk-python",
                   "next/reference/sdk-rust",
                   "next/reference/sdk-go",
-                  "next/reference/sdk-browser"
+                  "next/reference/sdk-browser",
+                  "next/reference/sdk-kova",
+                  "next/reference/sdk-blood"
                 ]
               },
               {
@@ -453,7 +455,9 @@
                   "reference/sdk-python",
                   "reference/sdk-rust",
                   "reference/sdk-go",
-                  "reference/sdk-browser"
+                  "reference/sdk-browser",
+                  "reference/sdk-kova",
+                  "reference/sdk-blood"
                 ]
               },
               {

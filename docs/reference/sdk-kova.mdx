@@ -1,0 +1,134 @@
+---
+title: "Kova SDK"
+description: "API reference for the iii SDK for Kova."
+owner: "engineering"
+type: "reference"
+---
+
+{/* Hand-written: the source of this SDK is in github.com/iii-hq/kova-sdk, so docs/next/scripts/generate-api-docs.mts does not generate this page. */}
+
+The iii SDK for [Kova](https://github.com/kovalang-org/kova) is the `iii_sdk` package. Its source is
+in [`iii-hq/kova-sdk`](https://github.com/iii-hq/kova-sdk), and its version numbers are separate
+from the engine's.
+
+| Requirement | Value                                     |
+| ----------- | ----------------------------------------- |
+| Kova        | 0.2.0 or later                            |
+| Stability   | 0.x: a new 0.y version can change the API |
+
+## Installation
+
+```bash
+kova add https://github.com/iii-hq/kova-sdk
+```
+
+The command writes the version and its hash to the `kova.toml` of your package. `kova add iii_sdk`
+moves an installed SDK to the newest release.
+
+## Initialization
+
+`Worker<W>.new` makes a worker and `run` connects it. `W` is a type of your program: every function
+gets its value through `worker.app`.
+
+```kova src/main.kova
+import iii_sdk
+import std
+import std::env
+import std::serde
+
+struct App {}
+
+struct Input implements serde::Deserialize {
+    name: String #key("name"),
+}
+
+fn hello(_: iii_sdk::Worker<App>, call: iii_sdk::Call, _: std::Io) String!iii_sdk::ErrorBody {
+    let input: Input = try call.input<Input>()
+    return iii_sdk::to_json("Hello, ${input.name}!")
+}
+
+fn main(io: std::Io) !iii_sdk::StartError {
+    let url: ?String = env::get("III_URL", io)
+    let worker = try iii_sdk::Worker<App>.new(
+        iii_sdk::Options{
+            url: own url ?? "ws://127.0.0.1:49134",
+            name: "hello",
+            version: "1.0.0",
+            ..
+        },
+        App{},
+        iii_sdk::WorkerHooks<App>{ .. },
+        io,
+    )
+    let cpu: std::Cpu = io.cpu()
+    worker.register(iii_sdk::Registration{ id: "demo::hello", .. }, hello, cpu)
+    let stop = std::Stop.on([std::Signal.Interrupt, std::Signal.Terminate], io)
+    if worker.run(stop, io).error != null {
+        panic("the engine refused the worker")
+    }
+}
+```
+
+`kova run` starts the worker. `iii call demo::hello name=Ada` calls its function.
+
+### Options
+
+| Field         | Type                  | Default  | Description                                             |
+| ------------- | --------------------- | -------- | ------------------------------------------------------- |
+| `url`         | `String`              | required | WebSocket URL of the engine.                            |
+| `name`        | `String`              | required | Name of the worker. `III_WORKER_NAME` takes precedence. |
+| `version`     | `String`              | required | Version of the worker.                                  |
+| `description` | `?String`             | `null`   | One-line summary of the worker.                         |
+| `namespace`   | `?String`             | `null`   | Namespace of the worker. `null` reads `III_NAMESPACE`.  |
+| `headers`     | `Map<String, String>` | empty    | HTTP headers of the request that opens the connection.  |
+
+## Methods
+
+| Method                                                    | Description                                                                                               |
+| --------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| `worker.register(registration, run, cpu)`                 | Registers a function. A second registration of the same ID panics.                                        |
+| `worker.register_streaming(registration, run, cpu)`       | Registers a function that answers before it ends and continues to write to streams.                       |
+| `worker.register_observed(registration, run, hooks, cpu)` | Registers a function with hooks for its observers.                                                        |
+| `worker.register_http(registration, cpu)`                 | Registers a function that the engine calls over HTTP, at `registration.http`.                             |
+| `worker.unregister(function_id, cpu)`                     | Removes a function.                                                                                       |
+| `worker.call(request, from, io)`                          | Calls a function and waits for the result. `from` is the call that your function is answering, or `null`. |
+| `worker.client.call_void(request, from, cpu)`             | Calls a function and does not wait.                                                                       |
+| `worker.client.observe(observation, io)`                  | Runs `observation.target` each time `observation.source` runs. Returns the ID of the observer.            |
+| `worker.client.dispose(id, io)`                           | Removes an observer and waits up to 5 seconds for the engine to confirm.                                  |
+| `worker.run(stop, io)`                                    | Connects and serves calls until `stop`. Calls in progress then have 10 seconds to end.                    |
+
+Payloads, `args`, `filters`, `metadata`, and schemas are JSON text. For the filter syntax, see
+[Filter language](./filters).
+
+## Modules
+
+| Import             | Contents                                                               |
+| ------------------ | ---------------------------------------------------------------------- |
+| `iii_sdk`          | `Worker`, `Client`, `Request`, `Action`, `Registration`, `Observation` |
+| `iii_sdk::streams` | `Reference`, `Input`, and `Output`, the ends of a stream               |
+| `iii_sdk::filter`  | The evaluator of observer filters                                      |
+| `iii_sdk::http`    | The types of HTTP functions                                            |
+| `iii_sdk::queue`   | The types of the queue functions                                       |
+| `iii_sdk::otel`    | OpenTelemetry traces, metrics, and logs                                |
+| `iii_sdk::fake`    | An engine that runs in the process of your tests                       |
+
+The [README of the SDK](https://github.com/iii-hq/kova-sdk#modules) lists every module.
+
+## Environment variables
+
+| Variable          | Description                                                 |
+| ----------------- | ----------------------------------------------------------- |
+| `III_WORKER_NAME` | Name of the worker. Takes precedence over `Options.name`.   |
+| `III_NAMESPACE`   | Namespace of the worker when `Options.namespace` is `null`. |
+| `III_TOKEN`       | Bearer token that the SDK sends to the engine.              |
+| `OTEL_ENABLED`    | `false` turns off OpenTelemetry traces, metrics, and logs.  |
+
+The SDK does not read `III_URL`. The example reads it and passes it in `Options.url`.
+
+## Limits
+
+- A panic in a function stops the worker, because Kova cannot catch a panic. Return an `ErrorBody`
+  to report an error.
+- A function that opens a stream to write must end it with `close` or `abort`. Otherwise, the reader
+  gets an error.
+- JSON values nest up to 64 levels.

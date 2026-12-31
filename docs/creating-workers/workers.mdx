@@ -20,15 +20,16 @@ Once connected, a worker exposes:
 <Note>
   For the full SDK surface each worker can use when interacting with iii, see the complete SDK
   reference by language: [Node](../reference/sdk-node), [Python](../reference/sdk-python),
-  [Rust](../reference/sdk-rust), [Go](../reference/sdk-go), or [Browser](../reference/sdk-browser).
+  [Rust](../reference/sdk-rust), [Go](../reference/sdk-go), [Browser](../reference/sdk-browser),
+  [Kova](../reference/sdk-kova), or [Blood](../reference/sdk-blood).
 </Note>
 
 ## Create a new worker
 
 A worker is any process that installs an iii SDK, connects to an engine, and registers functions or
-observers. Create a normal TypeScript, JavaScript, Python, Rust, or Go project using that language's
-package tools, then add the corresponding iii SDK and an entrypoint such as `src/index.ts`,
-`src/main.py`, or `main.go`.
+observers. Create a normal TypeScript, JavaScript, Python, Rust, Go, Kova, or Blood project using
+that language's package tools, then add the corresponding iii SDK and an entrypoint such as
+`src/index.ts`, `src/main.py`, or `main.go`.
 
 To let Compose start a local worker, add an `iii.worker.yaml` at the project root:
 
@@ -48,7 +49,7 @@ packages.
 <Info title="Engine and SDK versions">
   The engine and SDK packages can have different patch versions within the same minor line. Keep the
   engine and SDKs on the same minor version, for example `0.11.x`, unless a release note says
-  otherwise.
+  otherwise. The Kova and Blood SDKs have their own version numbers, separate from the engine's.
 </Info>
 
 ## Connecting to the engine
