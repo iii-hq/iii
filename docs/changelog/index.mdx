@@ -7,6 +7,71 @@ type: "reference"
 
 <Visibility for="humans">
 
+<Update label="0.28.3" description="December 30, 2026">
+  ## Restart a worker without a gap
+
+  With `order: start-first`, a restart starts the new process beside the running one. The running
+  worker keeps serving until the new process has registered, answers the calls it already has, and is
+  stopped:
+
+  ```yaml worker-compose.yaml
+  containers:
+    api:
+      worker: path://./workers/api
+      restart:
+        condition: on-failure
+        order: start-first
+  ```
+
+  If the new process fails before it takes over, the running worker keeps serving and the restart
+  reports the error. The default stays `stop-first`. Use `start-first` only for a worker that can run
+  twice for a moment: one that listens on a fixed port, holds a lock, or keeps its data in a file
+  cannot. An older `iii` refuses a file that has `order`. See
+  [Restarting a worker without a gap](../using-iii/compose#restarting-a-worker-without-a-gap).
+
+  ## Replace a running copy of a project
+
+  `iii compose --up --take-over` starts a second copy of a project beside the running one and takes its
+  workers over without failing a request. The copies can be in different directories or on different
+  machines, and share only the engine:
+
+  ```bash
+  iii compose --up --take-over --engine ws://127.0.0.1:49134
+  ```
+
+  Nothing moves until every required worker of the second copy is ready. Two more options go with it:
+
+  - `--leave-running <NAME>` replaces a worker but keeps its old process until you stop the first copy,
+    for an `http` that a load balancer still sends requests to.
+  - `--config-function <ID>` asks a function for the last word on each worker's configuration before
+    Compose writes it. It also works without `--take-over`.
+
+  See [Replacing a running copy of a project](../using-iii/compose#replacing-a-running-copy-of-a-project).
+
+  ## Hand a worker over from your own supervisor
+
+  `engine::workers::handover` is the function behind both. A supervisor opens a handover for a worker
+  name, starts the replacement, and completes it: the engine moves the name, the functions, and the
+  observers. A listener with `rbac` must expose it, and a session of it replaces only workers with the
+  same auth `context`. `compose::down-alone` stops one worker and leaves the ones that depend on it
+  running. See
+  [Engine discovery functions](../reference/engine-protocol#engine-discovery-functions).
+
+  ## A faster engine on Linux with musl
+
+  The musl build of the engine has its own memory allocator. Its threads no longer wait for each other
+  when they build large answers. On a machine with 4 cores, 30,000 small calls took 2.8 s of processor
+  time instead of 5.4 s. Its peak memory is higher, close to that of the glibc build.
+
+  ## Other fixes
+
+  - A Python worker sends its `Logger` lines to the engine again when it has OpenTelemetry 1.46, which a
+    new install gets. Upgrade `iii-sdk` in Python workers.
+  - Compose no longer stops a healthy worker when the engine goes away twice in a row.
+
+  [Compare 0.28.2 to 0.28.3](https://github.com/iii-hq/iii/compare/iii%2Fv0.28.2...iii%2Fv0.28.3).
+</Update>
+
 <Update label="0.28.2" description="December 28, 2026">
   ## Security fixes for listeners open to clients you do not trust
 
